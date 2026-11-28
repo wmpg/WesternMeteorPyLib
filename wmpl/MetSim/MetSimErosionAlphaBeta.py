@@ -4,12 +4,15 @@ them at a fine time step.
 
 Between the events of a body (the start and the change of the erosion, the fragmentation entries, the
 disruption, the end) its velocity and mass follow the alpha-beta solution of the single-body equations
-(Gritsevich 2007, 2009) with mu = 2/3, and its light the closed-form light curve of Gritsevich & Koschny
-(2011) with MetSim's luminous efficiency. The coordinate of the solution is the slant column, the air column
-along the path, as in the fit of the entry lag in wmpl.Utils.AlphaBeta (AlphaBetaSlantColumn, WMPL pull
-request #242), and the length and the time along the path follow from it. The grains are released in epochs
-of the column, gravity is taken to first order around the closed form, and the light is summed exactly into
-the bins of a 1 ms grid. The functions whose names start with nb are compiled with numba.
+(Gritsevich 2007, 2009), and its light the closed-form light curve of Gritsevich & Koschny (2011) with
+MetSim's luminous efficiency. The cross-section of the main body and of the fragments goes as m^mu, with the
+shape change coefficient mu = const.shape_change_coeff from 0 (the cross-section kept) to MetSim's 2/3 (the
+shape kept), and 2/3 when it is not set; the grains keep 2/3. The coordinate of the solution is the slant
+column, the air column along the path, as in the fit of the entry lag in wmpl.Utils.AlphaBeta
+(AlphaBetaSlantColumn, WMPL pull request #242), and the length and the time along the path follow from it. The
+grains are released in epochs of the column, gravity is taken to first order around the closed form, and the
+light is summed exactly into the bins of a 1 ms grid. The functions whose names start with nb are compiled
+with numba.
 
 References:
     Gritsevich, M. I. (2007). Approximation of the observed motion of bolides by the analytical solution of
@@ -73,9 +76,28 @@ GAMMA_5_3 = 0.9027452929509337
 ACCURACY = {'fast': {'epochs_per_fold': 10, 'n_main': 300, 'dl_restart': 50.0, 'grav_rel': 0.03}, \
     'precise': {'epochs_per_fold': 15, 'n_main': 600, 'dl_restart': 20.0, 'grav_rel': 0.01}}
 
+# MetSim's shape change coefficient, a cross-section that goes as m^(2/3) as the shape is kept
+MU_METSIM = 2/3.0
+
 
 
 ### COMPILED KERNELS ###
+
+@njit(cache=True)
+def nbShapeRatio(mu):
+    """ Compute the mass loss parameter of a shape change coefficient relative to MetSim's, (1 - mu)/(1/3),
+        exactly 1 for MetSim's mu = 2/3.
+
+    Arguments:
+        mu: [float] Shape change coefficient.
+
+    Return:
+        [float] (1 - mu)/(1 - 2/3).
+    """
+
+    return (1.0 - mu)/(1.0 - MU_METSIM)
+
+
 
 @njit(cache=True)
 def nbLumEff(lum_eff_type, lum_eff, vel, lv, lm):
@@ -166,8 +188,8 @@ def nbDeltaEta(u, c0, beta, f_beta):
 
     Arguments:
         u: [float] Squared velocity relative to the start.
-        c0: [float] m_s^(1/3)/(2 K) of the body.
-        beta: [float] Mass loss parameter, sigma v_s^2/6.
+        c0: [float] m_s^(1/3)/(2 K) of the body, with the K at its start.
+        beta: [float] Mass loss parameter, (1 - mu) sigma v_s^2/2, which is sigma v_s^2/6 for mu = 2/3.
         f_beta: [float] exp(-beta) Ei(beta).
 
     Return:
@@ -334,16 +356,17 @@ def nbInterpIdx(x, xp, j):
 
 
 @njit(cache=True)
-def nbEvalBodies(path_eta, path_l, path_rho, eta_s, t_s, m_s, v_s, K, sigma, sigma_eff, u, lum_eff_type, \
-    lum_eff):
+def nbEvalBodies(path_eta, path_l, path_rho, eta_s, t_s, m_s, v_s, K, sigma, sigma_eff, mu, u, \
+    lum_eff_type, lum_eff):
     """ Evaluate bodies at their nodes of u = (v/v_s)^2.
 
     Arguments:
         path_eta, path_l, path_rho: [ndarray] Column (kg/m^2), length (m) and air density (kg/m^3) of the
             path.
         eta_s, t_s, m_s, v_s: [ndarray] Column, time, mass and velocity at the start of the bodies.
-        K, sigma, sigma_eff: [ndarray] Shape-density coefficient, ablation coefficient, and the ablation plus
-            erosion coefficient of the bodies.
+        K, sigma, sigma_eff: [ndarray] Shape-density coefficient at the start, ablation coefficient, and the
+            ablation plus erosion coefficient of the bodies.
+        mu: [ndarray] Shape change coefficients of the bodies.
         u: [ndarray] Nodes, one row per body.
         lum_eff_type: [int] Model of the luminous efficiency.
         lum_eff: [float] Constant luminous efficiency (percent).
@@ -366,9 +389,13 @@ def nbEvalBodies(path_eta, path_l, path_rho, eta_s, t_s, m_s, v_s, K, sigma, sig
     # Every body in turn
     for r in range(n):
         # Mass loss parameter and the constants of the closed form
-        beta = sigma_eff[r]*v_s[r]**2/6.0
+        ratio = nbShapeRatio(mu[r])
+        beta = sigma_eff[r]*v_s[r]**2/6.0*ratio
         c0 = m_s[r]**(1/3.0)/(2*K[r])
         f_beta = expEiScalar(beta)
+
+        # Exponent of the mass in 1 - u, sigma_eff v_s^2/2 for any mu
+        q = 3*beta/ratio
 
         # Ablated share of the mass loss, and the kinetic energy at the start
         abl = sigma[r]/sigma_eff[r]
@@ -392,12 +419,12 @@ def nbEvalBodies(path_eta, path_l, path_rho, eta_s, t_s, m_s, v_s, K, sigma, sig
 
             # Velocity and mass at the node
             v[r, i] = v_s[r]*np.sqrt(ui)
-            ex = np.exp(-3*beta*(1.0 - ui))
+            ex = np.exp(-q*(1.0 - ui))
             m[r, i] = m_s[r]*ex
 
             # Kinetic energy lost and the work of the drag since the start
             loss = e0*(1.0 - ui*ex)
-            work = e0*(-np.expm1(-3*beta*(1.0 - ui)))/(3*beta)
+            work = e0*(-np.expm1(-q*(1.0 - ui)))/q
 
             # Time and light of the interval
             if i == 0:
@@ -425,7 +452,7 @@ def nbEvalBodies(path_eta, path_l, path_rho, eta_s, t_s, m_s, v_s, K, sigma, sig
 
 @njit(cache=True)
 def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth, g0, lum_eff_type, lum_eff, \
-    v_kill, t, l, v, m, rho, K, sigma, sigma_eff, e_rad):
+    v_kill, t, l, v, m, rho, m_s, K, sigma, sigma_eff, mu, e_rad):
     """ Integrate the gain of gravity along the path of every body to first order around the closed form, with
         Heun's method over the nodes, and scale the radiated energy to the moved state.
 
@@ -438,7 +465,8 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
         lum_eff: [float] Constant luminous efficiency (percent).
         v_kill: [float] Kill velocity (m/s).
         t, l, v, m, rho: [ndarray] Time, length, velocity, mass and air density at the nodes of the bodies.
-        K, sigma, sigma_eff: [ndarray] Coefficients of the bodies.
+        m_s: [ndarray] Masses of the bodies at their start (kg).
+        K, sigma, sigma_eff, mu: [ndarray] Coefficients of the bodies, with K at their start.
         e_rad: [ndarray] Energy radiated between nodes, scaled in place (J).
 
     Return:
@@ -463,6 +491,10 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
 
     # Every body in turn
     for r in range(n):
+        # The cross-section relative to MetSim's goes as (m/m_s)^e, and the drag and the mass loss change with
+        #   the mass as (1 - mu) = ratio/3 and mu = (3 - ratio)/3
+        ratio = nbShapeRatio(mu[r])
+        e = mu[r] - MU_METSIM
 
         # Gravity, drag and mass loss at the nodes
         j = 0
@@ -477,8 +509,9 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
             gc[i] = g0/(1 + h_c/r_earth)**2*cos_z
 
             # Drag deceleration and mass loss rate at the node
-            drag[i] = K[r]*rho[r, i]*v[r, i]**2*m[r, i]**(-1/3.0)
-            md[i] = -K[r]*sigma_eff[r]*rho[r, i]*v[r, i]**3*m[r, i]**(2/3.0)
+            area = (m[r, i]/m_s[r])**e
+            drag[i] = K[r]*rho[r, i]*v[r, i]**2*m[r, i]**(-1/3.0)*area
+            md[i] = -K[r]*sigma_eff[r]*rho[r, i]*v[r, i]**3*m[r, i]**(2/3.0)*area
 
         # Heun's method for the linearized equations of the gain
         for i in range(k - 1):
@@ -489,8 +522,8 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
             m0 = dm[r, i]
 
             # Rates of the velocity and mass gains at the start
-            av0 = gc[i] - 2*drag[i]/v[r, i]*v0 - drag[i]*dlr[i]*l0 + drag[i]*m0/(3*m[r, i])
-            am0 = 3*md[i]/v[r, i]*v0 + md[i]*dlr[i]*l0 + 2*md[i]/(3*m[r, i])*m0
+            av0 = gc[i] - 2*drag[i]/v[r, i]*v0 - drag[i]*dlr[i]*l0 + drag[i]*m0*ratio/(3*m[r, i])
+            am0 = 3*md[i]/v[r, i]*v0 + md[i]*dlr[i]*l0 + (3 - ratio)*md[i]/(3*m[r, i])*m0
 
             # Euler predictor at the end of the interval
             l1 = l0 + h*v0
@@ -499,8 +532,8 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
 
             # Rates of the gains at the predicted end
             jn = i + 1
-            av1 = gc[jn] - 2*drag[jn]/v[r, jn]*v1 - drag[jn]*dlr[jn]*l1 + drag[jn]*m1/(3*m[r, jn])
-            am1 = 3*md[jn]/v[r, jn]*v1 + md[jn]*dlr[jn]*l1 + 2*md[jn]/(3*m[r, jn])*m1
+            av1 = gc[jn] - 2*drag[jn]/v[r, jn]*v1 - drag[jn]*dlr[jn]*l1 + drag[jn]*m1*ratio/(3*m[r, jn])
+            am1 = 3*md[jn]/v[r, jn]*v1 + md[jn]*dlr[jn]*l1 + (3 - ratio)*md[jn]/(3*m[r, jn])*m1
 
             # Heun corrector with the mean of the two rates
             dl[r, jn] = l0 + 0.5*h*(v0 + v1)
@@ -536,11 +569,11 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
             # Intensity of the closed form in the middle of the interval
             vm = max(vm, v_kill)
             i0 = nbLumEff(lum_eff_type, lum_eff, vm, np.log(vm/1000.0), np.log(mm))*vm**3*mm**(2/3.0) \
-                *(sigma[r]*vm**2/2 + 1)
+                *(mm/m_s[r])**e*(sigma[r]*vm**2/2 + 1)
 
             # Intensity of the moved state, with the ratio of the air densities
             i1 = nbLumEff(lum_eff_type, lum_eff, vp, np.log(vp/1000.0), np.log(mp))*np.exp(lr1 - lr0) \
-                *vp**3*mp**(2/3.0)*(sigma[r]*vp**2/2 + 1)
+                *vp**3*mp**(2/3.0)*(mp/m_s[r])**e*(sigma[r]*vp**2/2 + 1)
 
             # Scale the radiated energy by the ratio of the two
             if (i0 > 0) and np.isfinite(i1):
@@ -551,13 +584,14 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
 
 
 @njit(cache=True)
-def nbEndAtColumn(eta_stop, eta_s, m_s, K, beta, v_s, v_kill, m_kill):
+def nbEndAtColumn(eta_stop, eta_s, m_s, K, beta, mu, v_s, v_kill, m_kill):
     """ Find where a body ends: at the kill velocity or mass, or where it reaches a column.
 
     Arguments:
         eta_stop: [float] Column where the body stops (kg/m^2).
-        eta_s, m_s, K, beta, v_s: [float] Column, mass, shape-density coefficient, mass loss parameter and
-            velocity at the start of the body.
+        eta_s, m_s, K, beta: [float] Column, mass, shape-density coefficient and mass loss parameter at the
+            start of the body.
+        mu, v_s: [float] Shape change coefficient, and the velocity at the start (m/s).
         v_kill, m_kill: [float] Kill velocity (m/s) and mass (kg).
 
     Return:
@@ -571,7 +605,7 @@ def nbEndAtColumn(eta_stop, eta_s, m_s, K, beta, v_s, v_kill, m_kill):
 
     # Values of u at the kill velocity and mass, the higher reached first
     u_v = (v_kill/v_s)**2
-    u_m = 1.0 + np.log(m_kill/m_s)/(3*beta) if m_kill < m_s else 1.0
+    u_m = 1.0 + np.log(m_kill/m_s)/(3*beta/nbShapeRatio(mu)) if m_kill < m_s else 1.0
     u_lo = max(u_v, u_m)
 
     # Keep u_lo within [1e-12, 1]
@@ -1125,6 +1159,30 @@ def nbGrainTracks(path_tab, eta_kill, v_kill, m_kill, lum_eff_type, lum_eff, g_m
 
 
 @njit(cache=True)
+def nbDropVelocity(t, psi, forcing):
+    """ Integrate v' = forcing - psi' v from v = 0 with the trapezoids of exp(psi) forcing, interval by
+        interval so that the integrating factor never overflows.
+
+    Arguments:
+        t: [ndarray] Times (s).
+        psi: [ndarray] Integral of the rate of decay at the times.
+        forcing: [ndarray] Forcing at the times.
+
+    Return:
+        [ndarray] v at the times.
+    """
+
+    # From rest, each interval decays what came before and adds its own forcing
+    v = np.zeros(t.shape[0])
+    for i in range(1, t.shape[0]):
+        decay = np.exp(psi[i - 1] - psi[i])
+        v[i] = v[i - 1]*decay + 0.5*(t[i] - t[i - 1])*(forcing[i] + forcing[i - 1]*decay)
+
+    return v
+
+
+
+@njit(cache=True)
 def nbGridIndex(t, t0, dt, n):
     """ Index of the first point of a uniform grid at or after the time t, clipped to [0, n]. """
 
@@ -1483,6 +1541,45 @@ def sigmaOf(sigma):
 
 
 
+def shapeChangeCoeff(const):
+    """ Take the shape change coefficient mu of the main body and the fragments from const.shape_change_coeff,
+        MetSim's 2/3 when it is not set. Their cross-section goes as m^mu, from 0 (the cross-section kept) to
+        2/3 (the shape kept), as in wmpl.Utils.AlphaBeta.alphaBetaMasses.
+    """
+
+    # MetSim's value when the constants do not set it
+    mu = float(getattr(const, 'shape_change_coeff', MU_METSIM))
+
+    # Within 0 and 2/3, where 2/3 written to a few digits is taken as 2/3
+    if abs(mu - MU_METSIM) < 1e-3:
+        return MU_METSIM
+    if not (0 <= mu <= MU_METSIM):
+        raise ValueError("The shape change coefficient must be between 0 and 2/3, not {:g}".format(mu))
+
+    return mu
+
+
+
+def startTerms(K, sigma_eff, v_s, m_s, m_0, mu):
+    """ Compute the K of the closed form at the start of bodies and their mass loss parameter, for a
+        cross-section that is MetSim's times (m/m_0)^(mu - 2/3), m_0 being the mass at which the body took
+        MetSim's shape. The arrays broadcast.
+
+    Arguments:
+        K: [float or ndarray] MetSim's shape-density coefficient, gamma A rho^(-2/3).
+        sigma_eff: [float or ndarray] Ablation plus erosion coefficient (s^2/m^2).
+        v_s, m_s: [float or ndarray] Velocity (m/s) and mass (kg) at the start.
+        m_0: [float or ndarray] Mass with MetSim's shape (kg).
+        mu: [float] Shape change coefficient.
+
+    Return:
+        (K_s, beta): [tuple] K at the start and the mass loss parameter (1 - mu) sigma_eff v_s^2/2.
+    """
+
+    return K*(m_s/m_0)**(mu - MU_METSIM), sigma_eff*v_s**2/6.0*nbShapeRatio(mu)
+
+
+
 def killColumn(path, const):
     """ Column where bodies stop, at the kill height or at MetSim's kill length when it is set (kg/m^2). """
 
@@ -1526,14 +1623,16 @@ def uAtDeltaEta(d_eta, m_s, K, beta):
 
 
 class Bodies(object):
-    def __init__(self, path, eta_s, t_s, m_s, v_s, K, sigma, erosion, u_end, n_log=0, n_u=40, eta_floor=None):
+    def __init__(self, path, eta_s, t_s, m_s, v_s, K, sigma, erosion, u_end, n_log=0, n_u=40, \
+        eta_floor=None, mu=MU_METSIM, m_0=None):
         """ Bodies with the same kind of start, evaluated on nodes of u = (v/v_s)^2, one row per body.
 
         Arguments:
             path: [PathTable object] Path.
             eta_s, t_s, m_s, v_s: [ndarray] Column (kg/m^2), time (s), mass (kg) and velocity (m/s) at the
                 start.
-            K, sigma, erosion: [ndarray] Shape-density, ablation and erosion coefficients.
+            K, sigma, erosion: [ndarray] MetSim's shape-density coefficient, and the ablation and erosion
+                coefficients.
             u_end: [ndarray] u at the end of every body.
 
         Keyword arguments:
@@ -1541,18 +1640,21 @@ class Bodies(object):
             n_u: [int] Nodes uniform in u. 40 by default.
             eta_floor: [float] Lowest column of the nodes in the log of the column (kg/m^2). The second point
                 of the path by default.
+            mu: [float] Shape change coefficient. MetSim's 2/3 by default.
+            m_0: [ndarray] Masses at which the bodies took MetSim's shape (kg). m_s by default.
         """
 
         # Rows of the bodies, the scalars spread to all of them
         arrays = [np.atleast_1d(np.asarray(a, dtype=np.float64)) for a in (eta_s, t_s, m_s, v_s, K, sigma, \
-            erosion, u_end)]
+            erosion, u_end, m_s if m_0 is None else m_0)]
         n = max(len(a) for a in arrays)
-        (self.eta_s, self.t_s, self.m_s, self.v_s, self.K, self.sigma, self.erosion, u_end) = \
+        (self.eta_s, self.t_s, self.m_s, self.v_s, K, self.sigma, self.erosion, u_end, self.m_0) = \
             ((a if len(a) == n else np.full(n, a[0])).reshape(n, 1) for a in arrays)
 
-        # Ablation plus erosion, and the mass loss parameter
+        # Ablation plus erosion, and the K and mass loss parameter of the closed form at the start
+        self.mu = float(mu)
         self.sigma_eff = self.sigma + self.erosion
-        self.beta = self.sigma_eff*self.v_s**2/6.0
+        self.K, self.beta = startTerms(K, self.sigma_eff, self.v_s, self.m_s, self.m_0, self.mu)
 
         # Nodes uniform in u, from 1 down to u_end
         frac = np.linspace(0.0, 1.0, n_u)[None, :]
@@ -1597,8 +1699,15 @@ class Bodies(object):
         # State at the nodes and the energy radiated between them
         self.eta, self.l, self.t, self.v, self.m, self.rho, self.e_rad = nbEvalBodies(path.eta, path.l, \
             path.rho, self.eta_s[:, 0], self.t_s[:, 0], self.m_s[:, 0], self.v_s[:, 0], self.K[:, 0], \
-            self.sigma[:, 0], self.sigma_eff[:, 0], np.ascontiguousarray(self.u), int(const.lum_eff_type), \
-            float(const.lum_eff))
+            self.sigma[:, 0], self.sigma_eff[:, 0], np.full(len(self.u), self.mu), \
+            np.ascontiguousarray(self.u), int(const.lum_eff_type), float(const.lum_eff))
+
+
+
+    def nodeK(self):
+        """ Compute the K of the drag D = K rho v^2 m^(-1/3) at the nodes, constant for mu = 2/3. """
+
+        return self.K*(np.maximum(self.m, 1e-300)/self.m_s)**(self.mu - MU_METSIM)
 
 
 
@@ -1619,7 +1728,7 @@ class Bodies(object):
 
 
 
-def uLimit(const, v_s, m_s, beta):
+def uLimit(const, v_s, m_s, beta, mu):
     """ Compute the lowest u = (v/v_s)^2 bodies reach before the kill velocity or the kill mass. """
 
     # u at the kill velocity and at the kill mass
@@ -1627,7 +1736,7 @@ def uLimit(const, v_s, m_s, beta):
 
     # u at the kill mass, 1 for bodies not heavier than it
     with np.errstate(divide='ignore'):
-        u_m = np.where(const.m_kill < m_s, 1 + np.log(const.m_kill/m_s)/(3*beta), 1.0)
+        u_m = np.where(const.m_kill < m_s, 1 + np.log(const.m_kill/m_s)/(3*beta/nbShapeRatio(mu)), 1.0)
 
     return np.clip(np.maximum(u_v, u_m), 1e-12, 1.0)
 
@@ -1661,7 +1770,7 @@ def uEndAtColumn(eta_stop, eta_s, m_s, K, beta, u_lo):
 
 
 
-def endsByMass(const, v_s, m_s, beta, reaches):
+def endsByMass(const, v_s, m_s, beta, mu, reaches):
     """ Check whether bodies end by running out of mass, not at the kill velocity or height. """
 
     # u at the kill velocity and at the kill mass
@@ -1669,7 +1778,7 @@ def endsByMass(const, v_s, m_s, beta, reaches):
 
     # u at the kill mass, 1 for bodies not heavier than it
     with np.errstate(divide='ignore'):
-        u_m = np.where(const.m_kill < m_s, 1 + np.log(const.m_kill/m_s)/(3*beta), 1.0)
+        u_m = np.where(const.m_kill < m_s, 1 + np.log(const.m_kill/m_s)/(3*beta/nbShapeRatio(mu)), 1.0)
 
     return (~np.asarray(reaches)) & (np.asarray(u_m) >= np.asarray(u_v))
 
@@ -1678,11 +1787,11 @@ def endsByMass(const, v_s, m_s, beta, reaches):
 def bodyGravity(const, path, bodies, g0):
     """ Compute the gain of gravity along the path of every body to first order around the closed form. With
         the drag D = K rho v^2 m^(-1/3) and the mass loss mdot = -K sigma_eff rho v^3 m^(2/3) of the closed
-        form,
+        form, where K goes as m^(mu - 2/3),
 
-            dv' = g cos z - (2 D/v) dv - D (dln rho/dl) dl + D dm/(3 m),
+            dv' = g cos z - (2 D/v) dv - D (dln rho/dl) dl + (1 - mu) D dm/m,
             dl' = dv,
-            dm' = (3 mdot/v) dv + mdot (dln rho/dl) dl + (2 mdot/(3 m)) dm,
+            dm' = (3 mdot/v) dv + mdot (dln rho/dl) dl + (mu mdot/m) dm,
 
         integrated over the nodes, and the light of every interval scaled to the moved state. Sets bodies.dl,
         bodies.dv and bodies.dm.
@@ -1707,8 +1816,8 @@ def bodyGravity(const, path, bodies, g0):
     bodies.dl, bodies.dv, bodies.dm = nbGravity(path.l, path.h, path.log_rho, path.dlnrho_dl, \
         float(const.h_init), float(const.zenith_angle), float(const.r_earth), float(g0), \
         int(const.lum_eff_type), float(const.lum_eff), float(const.v_kill), bodies.t, bodies.l, bodies.v, \
-        bodies.m, bodies.rho, bodies.K[:, 0].copy(), bodies.sigma[:, 0].copy(), bodies.sigma_eff[:, \
-        0].copy(), bodies.e_rad)
+        bodies.m, bodies.rho, bodies.m_s[:, 0].copy(), bodies.K[:, 0].copy(), bodies.sigma[:, 0].copy(), \
+        bodies.sigma_eff[:, 0].copy(), np.full(len(bodies.t), bodies.mu), bodies.e_rad)
 
 
 
@@ -1740,8 +1849,14 @@ def dropTerms(const, path, lead, g0):
     # Integral of drag/v, the exponent of the integrating factor
     psi = scipy.integrate.cumulative_trapezoid(drag/v, t, initial=0)
 
-    # Velocity of the drop with the integrating factor exp(psi)
-    v_drop = np.exp(-psi)*scipy.integrate.cumulative_trapezoid(g*sin_z*np.exp(psi), t, initial=0)
+    # Velocity of the drop with the integrating factor exp(psi), interval by interval where it would
+    #   overflow, as the drag of a body that keeps its cross-section (mu < 2/3) grows without bound as the
+    #   body runs out of mass
+    if psi[-1] < 700:
+        v_drop = np.exp(-psi)*scipy.integrate.cumulative_trapezoid(g*sin_z*np.exp(psi), t, initial=0)
+    else:
+        v_drop = nbDropVelocity(np.ascontiguousarray(t, dtype=np.float64), psi, \
+            np.ascontiguousarray(g*sin_z, dtype=np.float64))
 
     return scipy.integrate.cumulative_trapezoid(v_drop*sin_z, t, initial=0), v_drop
 
@@ -2037,7 +2152,7 @@ def erosionEpochs(path, bodies, rows, n_epochs, mass_params, epochs_per_fold):
         u_ep[-1] = bodies.u[r, -1]
 
         # Eroded mass of every epoch, released at its middle
-        m_ep = m_s*np.exp(-3*beta*(1 - u_ep))
+        m_ep = m_s*np.exp(-3*beta/nbShapeRatio(bodies.mu)*(1 - u_ep))
         mass = -np.diff(m_ep)*bodies.erosion[r, 0]/bodies.sigma_eff[r, 0]
 
         # Middle of every epoch in the log of the column, and its u
@@ -2208,6 +2323,11 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
     # Column, time, mass and velocity at the start
     eta_s, t_s, m_s, v_s = 0.0, 0.0, const.m_init, const.v_init
 
+    # Shape change coefficient, and the mass with MetSim's shape, the initial mass until an entry breaks off
+    #   fragments or dust
+    mu = shapeChangeCoeff(const)
+    m_0 = m_s
+
     # Results of the chain, and the index of the next event
     segments, releases, seeds, a_events = [], [], [], []
     body_end = {}
@@ -2225,12 +2345,12 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
         eta_bound = path.etaAtHeight(events[ev_i][0]) if ev_i < len(events) else np.inf
         eta_stop = min(eta_bound, eta_kill)
 
-        # Mass loss parameter with the erosion
-        beta = (sigma + erosion)*v_s**2/6.0
+        # K at the start of the segment and the mass loss parameter with the erosion
+        K_s, beta = startTerms(K, sigma + erosion, v_s, m_s, m_0, mu)
 
         # End at the stop column, or at the kill velocity or mass
-        _, u_e, reach, _ = nbEndAtColumn(float(eta_stop), float(eta_s), float(m_s), float(K), float(beta), \
-            float(v_s), float(const.v_kill), float(const.m_kill))
+        _, u_e, reach, _ = nbEndAtColumn(float(eta_stop), float(eta_s), float(m_s), float(K_s), float(beta), \
+            mu, float(v_s), float(const.v_kill), float(const.m_kill))
 
         # As arrays of one body
         u_end = np.array([u_e])
@@ -2240,7 +2360,8 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
         restart = False
         if (g0 > 0) and (restarts < 50):
             # Coarse nodes of the segment with the gain of gravity
-            coarse = Bodies(path, eta_s, t_s, m_s, v_s, K, sigma, erosion, u_end, n_log=60, n_u=20)
+            coarse = Bodies(path, eta_s, t_s, m_s, v_s, K, sigma, erosion, u_end, n_log=60, n_u=20, mu=mu, \
+                m_0=m_0)
             bodyGravity(const, path, coarse, g0)
 
             # Nodes where the length, mass or velocity gained is no longer small
@@ -2254,14 +2375,15 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
                 reaches = np.ones(1, dtype=bool)
 
         # End column of the segment and the e-folds it flies
-        eta_end_seg = eta_s + nbDeltaEta(u_e, m_s**(1/3.0)/(2*K), beta, expEiScalar(beta))
+        eta_end_seg = eta_s + nbDeltaEta(u_e, m_s**(1/3.0)/(2*K_s), beta, expEiScalar(beta))
         n_fold = np.log(max(eta_end_seg, path.eta[1])/max(eta_s, path.eta[1]))
 
         # Sixty log nodes per e-fold, from 40 to n_main
         n_log = int(np.clip(60*n_fold, 40, n_main))
 
         # The segment on these nodes, with the gain of gravity
-        seg = Bodies(path, eta_s, t_s, m_s, v_s, K, sigma, erosion, u_end, n_log=n_log, n_u=max(n_log//2, 20))
+        seg = Bodies(path, eta_s, t_s, m_s, v_s, K, sigma, erosion, u_end, n_log=n_log, \
+            n_u=max(n_log//2, 20), mu=mu, m_0=m_0)
         bodyGravity(const, path, seg, g0)
 
         # Disrupt where the dynamic pressure passes the strength
@@ -2286,7 +2408,7 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
                         mid = 0.5*(lo + hi)
 
                         # Column at the middle, and its velocity with the gain of gravity
-                        eta_mid = eta_s + deltaEta(mid, m_s, K, beta)
+                        eta_mid = eta_s + deltaEta(mid, m_s, K_s, beta)
                         v_mid = v_s*np.sqrt(mid) + np.interp(-mid, -seg.u[0], seg.dv[0])
 
                         # Keep the half of the bracket that holds the crossing
@@ -2327,7 +2449,7 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
         # The main body ends here
         if (disruption is not None) or (not reaches[0]) or (eta_stop == eta_kill):
             # Whether it ends by the disruption or by running out of mass
-            ends = (disruption is not None) or bool(endsByMass(const, v_s, m_s, beta, \
+            ends = (disruption is not None) or bool(endsByMass(const, v_s, m_s, beta, mu, \
                 reaches if eta_stop == eta_kill else np.zeros(1, dtype=bool))[0])
 
             # Only then is what is left in its bins released
@@ -2398,6 +2520,9 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
                 m_one = m_s*(entry.mass_percent/100.0)/number
                 m_s = m_s - number*m_one
                 if m_one > 0:
+                    # The main body takes MetSim's shape again
+                    m_0 = m_s
+
                     # Sigma of the fragments, that of the main body when not given
                     sig_c = sigmaOf(entry.sigma) if entry.sigma is not None else sigma
 
@@ -2417,9 +2542,11 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
 
             # Dust released at once
             elif ft == 'D':
-                # Dust mass, taken from the main body
+                # Dust mass, taken from the main body, which then takes MetSim's shape again
                 dust = m_s*(entry.mass_percent/100.0)
                 m_s = m_s - dust
+                if dust > 0:
+                    m_0 = m_s
                 if with_grains and (dust > 0):
                     # Whole grains of the dust in MetSim's bins
                     m_b, n_b = massBins(const, dust, massIndex(entry.mass_index), entry.grain_mass_min, \
@@ -2540,9 +2667,10 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
             eroding ones, and the ends of their grain bins.
     """
 
-    # Kill column, shape and grain density
+    # Kill column, shape, shape change coefficient and grain density
     eta_kill = killColumn(path, const)
     shape = const.shape_factor
+    mu = shapeChangeCoeff(const)
     rho_grain = rhoGrain(const)
 
     # The "A" entries after the seed, by list order or by time
@@ -2552,19 +2680,19 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
     erosion = seed['erosion']
     pieces, releases, body_end = [], [], {}
 
-    # Queue of row sets, first all the fragments of the seed
+    # Queue of row sets, first all the fragments of the seed, with MetSim's shape at their birth mass m_0
     k0 = len(seed['m'])
     queue = [{'eta_s': np.full(k0, seed['eta']), 't_s': np.full(k0, seed['t']), 'm_s': np.array(seed['m'], \
         dtype=float), 'v_s': np.full(k0, seed['v']), 'K': np.full(k0, seed['K']), 'sigma': np.full(k0, \
         seed['sigma']), 'n': np.array(seed['n'], dtype=float), 'ids': list(seed['ids']), \
-        'gamma': seed['gamma'], 'ev': 0, 'restarts': 0}]
+        'gamma': seed['gamma'], 'ev': 0, 'restarts': 0, 'm_0': np.array(seed['m'], dtype=float)}]
 
     # Rows of fragments, from their start or from a cut
     while queue:
         # Take the next set of rows and its state
         q = queue.pop(0)
-        eta_s, t_s, m_s, v_s, K, sigma, n, ids = (q[k] for k in ('eta_s', 't_s', 'm_s', 'v_s', 'K', 'sigma', \
-            'n', 'ids'))
+        eta_s, t_s, m_s, v_s, K, sigma, n, ids, m_0 = (q[k] for k in ('eta_s', 't_s', 'm_s', 'v_s', 'K', \
+            'sigma', 'n', 'ids', 'm_0'))
 
         # Skip a set with no rows left
         if not len(m_s):
@@ -2584,19 +2712,19 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
             # Move to the next entry
             q['ev'] += 1
 
-        # Mass loss parameter of every row with the erosion
-        beta = (sigma + erosion)*v_s**2/6.0
+        # K at the start of every row and its mass loss parameter with the erosion
+        K_s, beta = startTerms(K, sigma + erosion, v_s, m_s, m_0, mu)
 
         # End of every row, at the kill column or before it
-        u_lo = uLimit(const, v_s, m_s, beta)
-        u_end, reaches = uEndAtColumn(eta_kill, eta_s, m_s, K, beta, u_lo)
+        u_lo = uLimit(const, v_s, m_s, beta, mu)
+        u_end, reaches = uEndAtColumn(eta_kill, eta_s, m_s, K_s, beta, u_lo)
 
         # Rows that end by running out of mass
-        ends_mass = endsByMass(const, v_s, m_s, beta, reaches)
+        ends_mass = endsByMass(const, v_s, m_s, beta, mu, reaches)
 
         # Nodes of the rows with the gain of gravity
         b = Bodies(path, eta_s, t_s, m_s, v_s, K, sigma, erosion, u_end, n_log=max(n_main//2, 60), \
-            n_u=max(n_main//4, 30), eta_floor=None)
+            n_u=max(n_main//4, 30), eta_floor=None, mu=mu, m_0=m_0)
         bodyGravity(const, path, b, g0)
 
         # Cut every row at the next "A" entry or gravity restart
@@ -2666,7 +2794,7 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
                 -1] for r in rows]), 'm_s': np.array([b.m[r, -1] + b.dm[r, -1] for r in rows]), \
                 'v_s': np.array([b.v[r, -1] + b.dv[r, -1] for r in rows]), 'K': K[rows].copy(), \
                 'sigma': sigma[rows].copy(), 'n': n[rows], 'ids': [ids[r] for r in rows], \
-                'gamma': q['gamma'], 'ev': q['ev'], 'restarts': q['restarts']}
+                'gamma': q['gamma'], 'ev': q['ev'], 'restarts': q['restarts'], 'm_0': m_0[rows].copy()}
 
             # Rows cut at the entry take its change of gamma and K
             if at_event:
@@ -2688,7 +2816,7 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
             keep = (nxt['v_s'] > const.v_kill) & (nxt['m_s'] > const.m_kill)
 
             # Keep only those rows in the next set
-            for key in ('eta_s', 't_s', 'm_s', 'v_s', 'K', 'sigma', 'n'):
+            for key in ('eta_s', 't_s', 'm_s', 'v_s', 'K', 'sigma', 'n', 'm_0'):
                 nxt[key] = nxt[key][keep]
             nxt['ids'] = [i for i, k in zip(nxt['ids'], keep) if k]
 
@@ -2980,7 +3108,7 @@ def leadingTrack(segments, pieces):
 
     # Mass and K at the nodes of every segment
     m = np.concatenate([s.m[0] for s in segments])
-    K = np.concatenate([np.full(s.u.shape[1], s.K[0, 0]) for s in segments])
+    K = np.concatenate([s.nodeK()[0] for s in segments])
 
     # Nodes in time order
     order = np.argsort(t, kind='stable')
@@ -3031,7 +3159,7 @@ def leadingTrack(segments, pieces):
         # Its velocity, mass and K there
         lead_v[idx] = np.interp(t_r[ahead], p.t[r], p.v[r] + p.dv[r])
         lead_m[idx] = np.interp(t_r[ahead], p.t[r], p.m[r])
-        lead_k[idx] = p.K[r, 0]
+        lead_k[idx] = np.interp(t_r[ahead], p.t[r], p.nodeK()[r])
 
     # Grid times where a body flies
     ok = np.isfinite(lead_l)

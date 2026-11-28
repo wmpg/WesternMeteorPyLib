@@ -16,6 +16,7 @@ import io
 
 import numpy as np
 import pytest
+import scipy.integrate
 
 import wmpl.MetSim.MetSimErosion as MetSimErosion
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults
@@ -521,3 +522,98 @@ def testLuminousEfficiencyAndAirDensityMatchMetSim():
         ref = np.array([atmDensity(h, const) for h in ht])
         rel = np.max(np.abs(airDensity(const, ht)/ref - 1))
         assert rel < 1e-9, "air density {:.2e} off".format(rel)
+
+
+
+def testShapeChangeOfMetSimIsTheDefault():
+    """ The shape change coefficient is MetSim's 2/3 when it is not set, also when written to a few digits,
+        and values outside 0 to 2/3 are refused.
+    """
+
+    # The eroding meteoroid without the coefficient, and with 2/3 and 0.6667
+    _, ref, _ = runSimulation(scenarioConstants('erosion'))
+    for mu in (2/3.0, 0.6667):
+        const = scenarioConstants('erosion')
+        const.shape_change_coeff = mu
+        _, results, _ = runSimulation(const)
+        assert np.array_equal(results, ref, equal_nan=True), "mu = {:g} is not MetSim's".format(mu)
+
+    # Outside 0 to 2/3
+    for mu in (-0.1, 0.8):
+        const = scenarioConstants('erosion')
+        const.shape_change_coeff = mu
+        with pytest.raises(ValueError, match='between'):
+            runSimulation(const)
+
+
+
+def testShapeChangeMatchesTheEquations():
+    """ Without gravity, a body whose cross-section goes as m^mu follows a direct integration of its
+        equations, its mass follows its velocity as exp(-sigma (v_init^2 - v^2)/2) for any mu, and it runs out
+        of mass sooner the more of its cross-section it keeps.
+    """
+
+    # Turn gravity off and restore it afterwards
+    g0 = MetSimErosion.G0
+    MetSimErosion.G0 = 0.0
+    try:
+        ends = []
+        for mu in (0.0, 1/3.0, 2/3.0):
+            # The single body, down to where it runs out of mass
+            const = scenarioConstants('single')
+            const.h_kill = 60000.0
+            const.shape_change_coeff = mu
+            _, results, _ = runSimulation(const)
+
+            # Its time, mass, length and velocity while it keeps 0.1% of its mass
+            t, mass, length, vel = results[:, 0], results[:, 16], results[:, 18], results[:, 19]
+            body = mass > 1e-3*const.m_init
+
+            # The mass from the velocity, the same for any mu, to the interpolation of the results
+            m_v = const.m_init*np.exp(-const.sigma*(const.v_init**2 - vel[body]**2)/2)
+            assert np.max(np.abs(mass[body]/m_v - 1)) < 2e-3, "mu = {:g}: mass off the velocity".format(mu)
+
+            # The equations of the length, the velocity and w = m^(1 - mu), as the cross-section is MetSim's
+            #   times (m/m_init)^(mu - 2/3)
+            K = const.gamma*const.shape_factor*const.rho**(-2/3.0)*const.m_init**(2/3.0 - mu)
+            r0, cz = const.h_init + const.r_earth, np.cos(const.zenith_angle)
+            def rates(_, y):
+                rho = atmDensity(np.sqrt(r0**2 - 2*y[0]*cz*r0 + y[0]**2) - const.r_earth, const)
+                return [y[1], -K*rho*y[1]**2/y[2], -(1 - mu)*K*const.sigma*rho*y[1]**3]
+
+            # Integrated directly over the flight of the body
+            sol = scipy.integrate.solve_ivp(rates, (0.0, t[body][-1]), [0.0, const.v_init, \
+                const.m_init**(1 - mu)], method='DOP853', rtol=1e-10, atol=[1e-6, 1e-6, \
+                1e-12*const.m_init**(1 - mu)], dense_output=True)
+            l_ode, v_ode, _ = sol.sol(t[body])
+
+            # Length within 1 m and velocity within 0.2%
+            assert np.max(np.abs(length[body] - l_ode)) < 1.0, "mu = {:g}: length off".format(mu)
+            assert np.max(np.abs(vel[body]/v_ode - 1)) < 2e-3, "mu = {:g}: velocity off".format(mu)
+
+            # When the body ends
+            ends.append(t[mass > 0][-1])
+
+    finally:
+        MetSimErosion.G0 = g0
+
+    # The body that keeps its cross-section runs out of mass first
+    assert ends[0] < ends[1] < ends[2]
+
+
+
+def testShapeChangeRunsWithEveryEvent():
+    """ A body that keeps its cross-section runs through the erosion, the disruption and the fragmentation
+        entries, and down to the kill mass.
+    """
+
+    # The meteoroids of the scenarios with mu = 0
+    for kind in ('single', 'erosion', 'disruption', 'entries'):
+        const = scenarioConstants(kind)
+        const.shape_change_coeff = 0.0
+        _, results, _ = runSimulation(const)
+
+        # Finite light and leading fragment
+        assert np.all(np.isfinite(results[:, 1])), "{:s}: the light is not finite".format(kind)
+        assert np.max(results[:, 1]) > 0, "{:s}: no light".format(kind)
+        assert np.all(np.isfinite(results[:, 12])), "{:s}: the leading fragment is not finite".format(kind)

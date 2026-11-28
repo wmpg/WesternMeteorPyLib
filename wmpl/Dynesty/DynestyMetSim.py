@@ -62,7 +62,7 @@ from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, loadConstants
     fitLagTimeOffset, lagTimeOffsetMax
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     constantsRelativeToGround, constantsToInertial, atmDensityDescription, Fragment
-from wmpl.MetSim.MetSimErosionAlphaBeta import runSimulation as runSimulationAlphaBeta
+from wmpl.MetSim.MetSimErosionAlphaBeta import runSimulation as runSimulationAlphaBeta, MU_METSIM
 from wmpl.MetSim.ML.GenerateSimulations import MetParam, generateErosionSim, saveProcessedList
 from wmpl.Utils.Math import lineFunc, meanAngle, mergeClosePoints
 from wmpl.Utils.Physics import calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
@@ -1827,6 +1827,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'grain_mass_min': r"$m_{l}$ [kg]",
         'grain_mass_max': r"$m_{u}$ [kg]",
         'mass_index': r"$s$",
+        'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]"
     }
@@ -1860,6 +1861,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'grain_mass_min': r"$m_{l}$ [kg]",
         'grain_mass_max': r"$m_{u}$ [kg]",
         'mass_index': r"$s$",
+        'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]"
     }
@@ -2991,6 +2993,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         "erosion_rho_change": (100, 4000),
         "erosion_sigma_change": (0.001/1e6, 0.05/1e6),
         "erosion_coeff_change": (1/1e12, 2/1e6),  # log transformation applied later
+        "shape_change_coeff": (0.0, MU_METSIM),  # with --alphabeta, from the cross-section to the shape kept
         "noise_lag": (10, object_meteor.noise_lag), # more of a peak around the real value
         "noise_lum": (5, object_meteor.noise_lum) # look for more values at higher uncertainty can be because of the noise
     }
@@ -3011,6 +3014,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         "erosion_coeff_change": ["log"],
         "erosion_rho_change": [],
         "erosion_sigma_change": [],
+        "shape_change_coeff": [],
         "noise_lag": ["invgamma"],
         "noise_lum": ["invgamma"]
     }
@@ -3035,6 +3039,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         default_bounds.pop("erosion_coeff_change")
         default_bounds.pop("erosion_rho_change")
         default_bounds.pop("erosion_sigma_change")
+        default_bounds.pop("shape_change_coeff")
 
         bounds = [default_bounds[key] for key in default_bounds]
         flags_dict = {key: default_flags.get(key, []) for key in default_bounds}
@@ -3106,6 +3111,8 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
                             fixed_values[name] = est
                         elif name == "erosion_height_start":
                             fixed_values[name] = h_beg
+                        elif name == "shape_change_coeff":
+                            fixed_values[name] = MU_METSIM
                         else:
                             fixed_values[name] = np.mean(default_bounds[name])
                     continue
@@ -6030,6 +6037,38 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
 
 
 
+def checkShapeChangeCoeff(bounds, flags_dict, fixed_values, alphabeta):
+    """ Refuse a shape change coefficient outside 0 to 2/3, or other than 2/3 without the alpha-beta engine,
+        as MetSim keeps the shape of the bodies.
+
+    Arguments:
+        bounds: [list] Bounds of the sampled parameters, in the order of flags_dict.
+        flags_dict: [dict] Flags of the sampled parameters.
+        fixed_values: [dict] Fixed parameters.
+        alphabeta: [bool] The run uses the alpha-beta engine.
+    """
+
+    # The bounds of a uniform or log-uniform prior when it is sampled, or its fixed value, MetSim's when not
+    #   given
+    sampled = 'shape_change_coeff' in flags_dict
+    if sampled:
+        flags = flags_dict['shape_change_coeff']
+        values = [float(v) for v in bounds[list(flags_dict).index('shape_change_coeff')]]
+        values = [10**v for v in values] if 'log' in flags else (values if not flags else [])
+    else:
+        values = [float(fixed_values.get('shape_change_coeff', MU_METSIM))]
+
+    # Within 0 and 2/3, where 2/3 written to a few digits is taken as 2/3
+    if any((v < 0) or (v > MU_METSIM + 1e-3) for v in values):
+        raise ValueError("The shape change coefficient (shape_change_coeff) must be between 0 and 2/3")
+
+    # Only MetSim's 2/3 without the alpha-beta engine
+    if (not alphabeta) and (sampled or (abs(values[0] - MU_METSIM) >= 1e-3)):
+        raise ValueError("A shape change coefficient (shape_change_coeff) other than 2/3 needs " \
+            "--alphabeta, as MetSim keeps the shape of the bodies")
+
+
+
 def simulateConstants(const, real_event):
     """ Run MetSim on the constants, or the alpha-beta engine when the observations ask for it.
 
@@ -6591,6 +6630,9 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
     """
 
     print("Starting dynesty run...")  
+
+    # A shape change coefficient other than MetSim's 2/3 needs the alpha-beta engine
+    checkShapeChangeCoeff(bounds, flags_dict, fixed_values, bool(getattr(obs_data, 'alphabeta', False)))
 
     # Refuse to resume a run made before MetSim was simulated relative to the ground
     marker_file = groundFrameMarkerPath(dynesty_file)
