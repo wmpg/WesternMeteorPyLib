@@ -73,6 +73,7 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
         station_ele = None
         station_id = None
         image_file = ''
+        refraction = {}
 
         # Load the station information from the ECSV file
         with open(ecsv_file) as f:
@@ -110,6 +111,10 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
 
                     if (station_id is None) and (key == 'dfn_camera_codename'):
                         station_id = text
+
+                    # What the astrometry removed from the directions (CroatianMeteorNetwork/RMS#1239)
+                    if key.startswith('refraction_'):
+                        refraction[key[len('refraction_'):]] = text
 
 
             if (station_lat is None) or (station_lon is None) or (station_ele is None) \
@@ -201,6 +206,13 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
 
             # The R.A./Dec. above were computed at each point's own time
             meteor.radec_per_point = radec_per_point
+
+            # Keep what the astrometry removed from the directions, if the file says it
+            meteor.refraction = None
+            if 'corrected' in refraction:
+                meteor.refraction = {'corrected': refraction['corrected'].lower() == 'true', \
+                    'target': refraction.get('target'), 'model': refraction.get('model'), \
+                    'scale': (float(refraction['scale']) if ('scale' in refraction) else None)}
 
             # Add data to meteor object
             for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag in zip(time_data, x_data, y_data, \
@@ -418,6 +430,10 @@ if __name__ == "__main__":
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
         action="store_true")
 
+    arg_parser.add_argument('--meteorrefraction', \
+        help="The directions had the refraction of a star removed, as RMS removes it. Raise them to the smaller refraction of the meteor at its distance (about 30 m at 15 deg elevation and 70 m at 10 deg). A file which says what was removed (CroatianMeteorNetwork/RMS#1239) is corrected by it, or left as it is if no star's refraction was.", \
+        action="store_true")
+
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
 
@@ -516,7 +532,7 @@ if __name__ == "__main__":
         air_rotation=(not cml_args.disableairrot), \
         drag_fit_timing=(not cml_args.disabledragfit), \
         pre_atm_correction=(not cml_args.disablepreatm), \
-        los_fit=cml_args.losfit, \
+        los_fit=cml_args.losfit, meteor_refraction=cml_args.meteorrefraction, \
         gravity_factor=cml_args.gfact,
         plot_all_spatial_residuals=cml_args.plotallspatial, plot_file_type=cml_args.imgformat, \
         show_plots=(not cml_args.hideplots), v_init_part=velpart, v_init_ht=vinitht, \
