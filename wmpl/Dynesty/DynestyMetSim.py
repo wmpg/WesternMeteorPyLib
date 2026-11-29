@@ -3597,8 +3597,7 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
 
     """
     
-    # Mean of the samples in (t - 1/fps, t] of every frame from cumulative sums, NaN for a frame without
-    #   samples or with a NaN sample
+    # Mean of the samples of every frame, NaN without valid samples
     order = np.argsort(np.asarray(all_simulated_time, dtype=np.float64), kind='stable')
     sim_time = np.asarray(all_simulated_time, dtype=np.float64)[order]
     lum = np.asarray(luminosity_arr, dtype=np.float64)[order]
@@ -6048,8 +6047,7 @@ def checkShapeChangeCoeff(bounds, flags_dict, fixed_values, alphabeta):
         alphabeta: [bool] The run uses the alpha-beta engine.
     """
 
-    # The bounds of a uniform or log-uniform prior when it is sampled, or its fixed value, MetSim's when not
-    #   given
+    # Bounds if sampled, or the fixed value (2/3 if not given)
     sampled = 'shape_change_coeff' in flags_dict
     if sampled:
         flags = flags_dict['shape_change_coeff']
@@ -6058,7 +6056,7 @@ def checkShapeChangeCoeff(bounds, flags_dict, fixed_values, alphabeta):
     else:
         values = [float(fixed_values.get('shape_change_coeff', MU_METSIM))]
 
-    # Within 0 and 2/3, where 2/3 written to a few digits is taken as 2/3
+    # Between 0 and 2/3, with a margin for 2/3 rounded
     if any((v < 0) or (v > MU_METSIM + 1e-3) for v in values):
         raise ValueError("The shape change coefficient (shape_change_coeff) must be between 0 and 2/3")
 
@@ -6646,7 +6644,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
     with open(marker_file, 'w') as f:
         f.write("MetSim simulated relative to the ground\n")
 
-    # Refuse to resume a run with another engine than the one it was made with, and mark the engine
+    # Resume a run only with its own engine, and mark the engine
     engine_marker = engineMarkerPath(dynesty_file)
     alphabeta = bool(getattr(obs_data, 'alphabeta', False))
     if os.path.exists(dynesty_file):
@@ -6681,8 +6679,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             obs_data.noise_lag = fixed_values['noise_lag']
             print("Fixed noise in lag to:", fixed_values['noise_lag'])
 
-    # Compile the alpha-beta engine before the workers start, at the middle of the priors, which also
-    #   stops a setup it does not take
+    # Compile the engine before the workers start, and check the setup
     if alphabeta:
         logLikelihoodDynesty(priorDynesty(np.full(ndim, 0.5), bounds, flags_dict), obs_data, flags_dict, \
             fixed_values, timeout=600)

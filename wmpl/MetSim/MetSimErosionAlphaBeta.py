@@ -38,7 +38,7 @@ try:
     from numba import njit
 
 except ImportError:
-    # If Numba is not available, define a no-op decorator that just returns the function unchanged
+    # Without Numba, a decorator that returns the function unchanged
     def njit(*args, **kwargs):
         """ Return the function unchanged, with or without the decorator's options. """
 
@@ -54,10 +54,10 @@ from wmpl.MetSim.MetSimErosion import usesAtmDensityTable, atmDensityTableArrays
 from wmpl.Utils.Math import expEi, expEiScalar
 
 
-# Target spacing of the returned results, a whole fraction of MetSim's step (s)
+# Spacing of the returned results, a fraction of MetSim's step (s)
 OUTPUT_STEP = 0.001
 
-# Least nodes of a grain, its log nodes per e-fold of the column, and their rounding step
+# Least nodes of a grain, nodes per e-fold and rounding step
 GRAIN_NODES = 40
 GRAIN_NODES_PER_FOLD = 12.0
 GRAIN_NODE_STEP = 5
@@ -65,18 +65,17 @@ GRAIN_NODE_STEP = 5
 # Latest grain groups that give the grains leading once the bodies end
 LEAD_GROUPS = 64
 
-# Smallest ablation coefficient (s^2/m^2), as a body that does not ablate is the limit of a small one
+# Smallest ablation coefficient (s^2/m^2), the limit of no ablation
 SIGMA_MIN = 1e-16
 
 # Gamma function of 5/3, for MetSim's gamma distribution of the grain diameters
 GAMMA_5_3 = 0.9027452929509337
 
-# Grain epochs per e-fold of the column, nodes of the main body, and the gravity restarts at a length gained
-#   (m) or a relative change of the mass or velocity
+# Grain epochs per e-fold, main body nodes and gravity restart limits
 ACCURACY = {'fast': {'epochs_per_fold': 10, 'n_main': 300, 'dl_restart': 50.0, 'grav_rel': 0.03}, \
     'precise': {'epochs_per_fold': 15, 'n_main': 600, 'dl_restart': 20.0, 'grav_rel': 0.01}}
 
-# MetSim's shape change coefficient, a cross-section that goes as m^(2/3) as the shape is kept
+# MetSim's shape change coefficient, the shape kept
 MU_METSIM = 2/3.0
 
 
@@ -215,10 +214,10 @@ def nbUAtDeltaEta(d_eta, c0, beta, f_beta, s_start):
         (u, s): [tuple] u = (v/v_s)^2 at the column, and its s.
     """
 
-    # Target of exp(-beta) Ei(beta u) at the column, for Newton's method in s = ln(beta u)
+    # Target of exp(-beta) Ei(beta u) for Newton's method in ln(beta u)
     target = f_beta - d_eta/c0
 
-    # Start from s_start, at most at s = ln(beta) where u = 1
+    # Start from s_start, at most at u = 1
     s_max = np.log(beta)
     s = min(s_start, s_max)
 
@@ -308,7 +307,7 @@ def nbLogNodes(eta_s, m_s, K, beta, eta_targets):
 
         # Target columns of the body in increasing order
         for i in range(k):
-            # A target at or before the start of the body keeps u = 1
+            # A target before the start keeps u = 1
             d = eta_targets[r, i] - eta_s[r]
             if d <= 0.0:
                 out[r, i] = 1.0
@@ -394,10 +393,10 @@ def nbEvalBodies(path_eta, path_l, path_rho, eta_s, t_s, m_s, v_s, K, sigma, sig
         c0 = m_s[r]**(1/3.0)/(2*K[r])
         f_beta = expEiScalar(beta)
 
-        # Exponent of the mass in 1 - u, sigma_eff v_s^2/2 for any mu
+        # Exponent of the mass in 1 - u
         q = 3*beta/ratio
 
-        # Ablated share of the mass loss, and the kinetic energy at the start
+        # Ablated share of the mass loss, and the starting kinetic energy
         abl = sigma[r]/sigma_eff[r]
         e0 = m_s[r]*v_s[r]**2/2.0
 
@@ -491,8 +490,7 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
 
     # Every body in turn
     for r in range(n):
-        # The cross-section relative to MetSim's goes as (m/m_s)^e, and the drag and the mass loss change with
-        #   the mass as (1 - mu) = ratio/3 and mu = (3 - ratio)/3
+        # Cross-section relative to MetSim's, as (m/m_s)^(mu - 2/3)
         ratio = nbShapeRatio(mu[r])
         e = mu[r] - MU_METSIM
 
@@ -553,7 +551,7 @@ def nbGravity(path_l, path_h, path_log_rho, path_dlnrho, h_init, zenith, r_earth
             mm = np.sqrt(m[r, i]*m[r, i + 1])
             lm = 0.5*(l[r, i] + l[r, i + 1])
 
-            # The same moved by the gains, with floors on the velocity and mass
+            # The same moved by the gains, with floors
             vp = max(vm + 0.5*(dv[r, i] + dv[r, i + 1]), v_kill)
             mp = max(mm + 0.5*(dm[r, i] + dm[r, i + 1]), 1e-3*mm)
             lp = lm + 0.5*(dl[r, i] + dl[r, i + 1])
@@ -603,7 +601,7 @@ def nbEndAtColumn(eta_stop, eta_s, m_s, K, beta, mu, v_s, v_kill, m_kill):
     c0 = m_s**(1/3.0)/(2*K)
     f_beta = expEiScalar(beta)
 
-    # Values of u at the kill velocity and mass, the higher reached first
+    # Values of u at the kill velocity and mass
     u_v = (v_kill/v_s)**2
     u_m = 1.0 + np.log(m_kill/m_s)/(3*beta/nbShapeRatio(mu)) if m_kill < m_s else 1.0
     u_lo = max(u_v, u_m)
@@ -721,7 +719,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
         frac = j/(n_u - 1) if n_u > 1 else 0.0
         u[j] = 1.0 - (1.0 - u_end)*frac
 
-    # Nodes at columns uniform in log, from the first node to the end
+    # Nodes at columns uniform in log
     for j in range(n_a):
         eta_j = eta_s0*ratio**(j/(n_a - 1) if n_a > 1 else 0.0)
 
@@ -738,7 +736,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
     # Sort the nodes by decreasing u
     u = -np.sort(-u)
 
-    # Pin the first node at the start and the last at the end
+    # Pin the first and last nodes
     u[0] = 1.0
     u[k - 1] = u_end
 
@@ -747,7 +745,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
     lm_s = np.log(m_s)
     lv_s = np.log(v_s/1000.0)
 
-    # The last node and its path interval, at the start of the piece
+    # Last node and its path interval at the start
     lm_prev = lm_s
     jp = 0
     t_prev = t_s
@@ -760,14 +758,14 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
     u_prev = 1.0
     eta_prev = eta_s
 
-    # Gain of gravity in length, velocity and relative mass, and the drop and its velocity
+    # Gravity gains in length, velocity and mass, and the drop
     dl_prev = 0.0
     dv_prev = 0.0
     dmu_prev = 0.0
     hd_prev = hd_s
     vd_prev = vd_s
 
-    # Integrals of the forcing at the start, dv/v^2 and v_drop/v under the drag of the closed form
+    # Integrals of the forcing, dv/v^2 and v_drop/v
     gain_int = 0.0
     drop_int = vd_s/v_s
 
@@ -777,7 +775,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
     gs_p = 0.0
     sz_p = 0.0
 
-    # Go through the nodes, from the start of the piece to its end
+    # Go through the nodes of the piece
     for jn in range(k):
         # Column of the node from its u
         ui = u[jn]
@@ -796,7 +794,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
         m_i = m_s*ex
         loss = e0*(1.0 - ui*ex)
 
-        # Gravity along and across the path, d ln(rho)/dl and the sine of the zenith angle at the node
+        # Gravity along and across the path, and d ln(rho)/dl
         gc_i = 0.0
         dr_i = 0.0
         gs_i = 0.0
@@ -809,7 +807,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
             gs_i = g0*(path_tab[4, jp] + w*(path_tab[4, jp + 1] - path_tab[4, jp]))
             sz_i = path_tab[5, jp] + w*(path_tab[5, jp + 1] - path_tab[5, jp])
 
-        # The gains and the drop at the node, carried over from the last one
+        # Gains and drop carried over from the last node
         dl_i = dl_prev
         dv_i = dv_prev
         dmu_i = dmu_prev
@@ -822,8 +820,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
         else:
             t_i = t_prev + (l_i - l_prev)*0.5*(1.0/v_i + 1.0/v_prev)
 
-            # Gain of gravity and drop over the interval, with the mean drag of the interval and the
-            #   couplings with the length and the mass taken at its start
+            # Gain of gravity and drop over the interval
             if (g0 > 0) and (t_i > t_prev):
                 # Duration and mean drag of the interval
                 h_t = t_i - t_prev
@@ -836,7 +833,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
                 # Drop at the node, with the sine of the zenith angle
                 hd_i = hd_prev + 0.5*h_t*(vd_prev*sz_p + vd_i*sz_i)
 
-                # Forcing along the path, with the drag changed by the mass and the air
+                # Forcing along the path, with the perturbed drag
                 couple = drag_m*(dmu_prev/3.0 - 0.5*(dr_p + dr_i)*dl_prev)
                 gain_int += 0.5*h_t*((gc_p + couple)/(v_prev*v_prev) + (gc_i + couple)/(v_i*v_i))
 
@@ -844,7 +841,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
                 dv_i = v_i*v_i*gain_int
                 dl_i = dl_prev + 0.5*h_t*(dv_prev + dv_i)
 
-                # The relative mass, as the mass loss grows with the velocity and the air
+                # Relative mass, as the mass loss grows with velocity and air
                 dmu_i = dmu_prev + (lm_i - lm_prev)*(1.5*(dv_prev + dv_i)/(v_prev + v_i) + 0.25*(dr_p \
                     + dr_i)*(dl_prev + dl_i) - dmu_prev/3.0)
 
@@ -852,7 +849,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
                 if dmu_i < -0.5:
                     dmu_i = -0.5
 
-            # End the piece at t_cut, at the length linear in time as the envelope takes it
+            # End the piece at t_cut
             if t_i > t_cut:
                 # Length at the cut, linear in time
                 f = (t_cut - t_prev)/(t_i - t_prev) if t_i > t_prev else 1.0
@@ -927,7 +924,7 @@ def nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, sigma, hd_s, vd_s, u_end, ra
             out_e[pos] = mult*tau*(loss - loss_p)
             pos += 1
 
-            # Longest grain and mass in flight at the grid times of the interval
+            # Longest grain and mass in flight on the grid
             n_env = env_l.shape[0]
             if (n_env > 0) and (t_i > env_t0):
                 # Grid points from the last node to this one
@@ -993,7 +990,7 @@ def nbGrainEnd(path_eta, eta_kill, eta_s, m_s, v_s, K, sigma, v_kill, m_kill):
     # Lowest u from the kill velocity
     u_lo = (v_kill/v_s)**2
 
-    # Raised to u at the kill mass when it is below the start mass
+    # Raised to u at the kill mass, if below the start mass
     if m_kill < m_s:
         u_m = 1.0 + np.log(m_kill/m_s)/(3*beta)
         if u_m > u_lo:
@@ -1143,7 +1140,7 @@ def nbGrainTracks(path_tab, eta_kill, v_kill, m_kill, lum_eff_type, lum_eff, g_m
             # Scale K by the ratio of the entry
             K = K*a_kratio[ev]
 
-            # Next piece from the state at the cut, up to the next entry
+            # Next piece from the cut, up to the next entry
             eta_s, t_s, m_s, v_s, hd_s, vd_s = eta_c, t_c, m_c, v_c, hd_c, vd_c
             ev += 1
 
@@ -1172,7 +1169,7 @@ def nbDropVelocity(t, psi, forcing):
         [ndarray] v at the times.
     """
 
-    # From rest, each interval decays what came before and adds its own forcing
+    # From rest, decay and force interval by interval
     v = np.zeros(t.shape[0])
     for i in range(1, t.shape[0]):
         decay = np.exp(psi[i - 1] - psi[i])
@@ -1262,7 +1259,7 @@ def nbDepositLight(t_a, t_b, energy, spread, q, t0, dt, n):
 
             # Linear ramps of the cumulative energy at the box edges
             for tt, s in ((ta, e1/w), (ta + w, -e1/w), (ta + h, e2/w), (ta + h + w, -e2/w)):
-                # Add the ramp at the first grid point at or after the edge
+                # Ramp at the first grid point from the edge
                 i = nbGridIndex(tt, t0, dt, n)
                 a1[i] += s
                 b1[i] += s*tt
@@ -1276,7 +1273,7 @@ def nbDepositLight(t_a, t_b, energy, spread, q, t0, dt, n):
             # Quadratic ramps of the cumulative energy at the knots
             for tt, s in ((ta, s1), (ta + sn, -s1), (ta + h, s2 - s1), (ta + sn + h, s1 - s2), (ta + sp, \
                 -s2), (ta + sn + sp, s2)):
-                # Add the ramp at the first grid point at or after the knot
+                # Ramp at the first grid point from the knot
                 i = nbGridIndex(tt, t0, dt, n)
                 a2[i] += s
                 b2[i] += s*tt
@@ -1384,13 +1381,13 @@ class PathTable(object):
         # Length of the path down to h_end
         disc = (cz*r0)**2 - (r0**2 - (h_end + r_earth)**2)
 
-        # A path that climbs back up before the kill height is not supported
+        # Paths that climb back above the kill height are not supported
         disc_kill = (cz*r0)**2 - (r0**2 - (const.h_kill + r_earth)**2)
         if (cz <= 0) or (disc_kill <= 0):
             raise NotImplementedError("Paths that climb back up above the kill height (grazing meteors) " \
                 "are not supported, use MetSimErosion")
 
-        # Down to h_end, or to the lowest point of the path above it
+        # Down to h_end, or to the lowest point above it
         l_end = cz*r0 - np.sqrt(disc) if disc > 0 else cz*r0
 
         # Lengths every dl to 2 km past the end, and their heights
@@ -1462,7 +1459,7 @@ class PathTable(object):
             [PathTable object] The lowered path.
         """
 
-        # Last point of the path before l_from, where the air is computed again
+        # Last path point before l_from, where the air is recomputed
         i0 = max(int(np.searchsorted(self.l, l_from)) - 1, 0)
 
         # Shallow copy with the new drop from i0 on
@@ -1550,7 +1547,7 @@ def shapeChangeCoeff(const):
     # MetSim's value when the constants do not set it
     mu = float(getattr(const, 'shape_change_coeff', MU_METSIM))
 
-    # Within 0 and 2/3, where 2/3 written to a few digits is taken as 2/3
+    # Between 0 and 2/3, taking 2/3 rounded as 2/3
     if abs(mu - MU_METSIM) < 1e-3:
         return MU_METSIM
     if not (0 <= mu <= MU_METSIM):
@@ -1651,7 +1648,7 @@ class Bodies(object):
         (self.eta_s, self.t_s, self.m_s, self.v_s, K, self.sigma, self.erosion, u_end, self.m_0) = \
             ((a if len(a) == n else np.full(n, a[0])).reshape(n, 1) for a in arrays)
 
-        # Ablation plus erosion, and the K and mass loss parameter of the closed form at the start
+        # Ablation plus erosion, and the K and beta at the start
         self.mu = float(mu)
         self.sigma_eff = self.sigma + self.erosion
         self.K, self.beta = startTerms(K, self.sigma_eff, self.v_s, self.m_s, self.m_0, self.mu)
@@ -1662,7 +1659,7 @@ class Bodies(object):
 
         # Add nodes uniform in the log of the column when asked
         if n_log:
-            # Range of the column, from the start or the floor to the end
+            # Column range from the start or floor to the end
             eta_end = self.eta_s + deltaEta(u_end, self.m_s, self.K, self.beta)
             eta_lo = np.maximum(self.eta_s, path.eta[1] if eta_floor is None else eta_floor)
             eta_end = np.maximum(eta_end, eta_lo)
@@ -1849,9 +1846,7 @@ def dropTerms(const, path, lead, g0):
     # Integral of drag/v, the exponent of the integrating factor
     psi = scipy.integrate.cumulative_trapezoid(drag/v, t, initial=0)
 
-    # Velocity of the drop with the integrating factor exp(psi), interval by interval where it would
-    #   overflow, as the drag of a body that keeps its cross-section (mu < 2/3) grows without bound as the
-    #   body runs out of mass
+    # Velocity of the drop, stepped where exp(psi) overflows for mu < 2/3
     if psi[-1] < 700:
         v_drop = np.exp(-psi)*scipy.integrate.cumulative_trapezoid(g*sin_z*np.exp(psi), t, initial=0)
     else:
@@ -1880,7 +1875,7 @@ def releaseDrop(path, drop, g):
     if drop is None:
         return np.zeros(len(g['m'])), np.zeros(len(g['m']))
 
-    # Drop from the path at the release, its velocity from the leading body
+    # Drop at the release, its velocity from the leading body
     t_d, _, _, w_d = drop
 
     # Length of the path at the release of every group
@@ -1948,7 +1943,7 @@ def pathPastBodies(const, path, drop, g, a_events, env_t0, env_dt, n_env, env_l0
     _, _, _, env_l, _, env_h, _, _ = trackGroups(path, const, sub, a_events, env_t0, env_dt, env_l0, \
         env_v0, env_smin, k_end, max(n_env, 1))
 
-    # Grid points past the end of the bodies with a grain in flight
+    # Grid points past the bodies with a grain in flight
     t_env = env_t0 + env_dt*np.arange(n_env)
     past = (np.arange(n_env) > k_end) & np.isfinite(env_l) & (t_env > t_d[-1])
 
@@ -2007,7 +2002,7 @@ def massBins(const, mass, mass_index, m_min, m_max, whole=True):
     # Whether the grains follow the gamma distribution
     gamma_model = getattr(const, 'erosion_grain_distribution', 'powerlaw') == 'gamma'
 
-    # MetSim's power law divides by zero when no bin fits between the masses
+    # MetSim's power law divides by zero without a mass bin
     if (k == 0) and (mass > 0) and (not gamma_model):
         raise ZeroDivisionError("No mass bin between the grain masses, as in MetSim's generateFragments")
 
@@ -2070,7 +2065,7 @@ def gammaNumbers(const, mass, mass_index, m_min, m_max, m_bins, c):
         [ndarray] Expected number of grains in every bin.
     """
 
-    # Log range of the grain masses, for the mean of the power law
+    # Log range of the grain masses
     log_range = np.log(m_max/m_min)
 
     # Indices 1 and 2, where one of the integrals is a logarithm
@@ -2142,7 +2137,7 @@ def erosionEpochs(path, bodies, rows, n_epochs, mass_params, epochs_per_fold):
         # Number of epochs, epochs_per_fold per e-fold, from 10 to 4 n_epochs
         n_ep = int(np.clip(epochs_per_fold*np.log(eta_end/lo), 10, 4*n_epochs))
 
-        # Bounds of the epochs uniform in the log of the column, and their u
+        # Epoch bounds uniform in log column, and their u
         log_ep = np.linspace(np.log(lo), np.log(eta_end), n_ep + 1)
         eta_ep = np.exp(log_ep)
         u_ep = uAtDeltaEta(eta_ep - eta_s, m_s, K, beta)
@@ -2155,7 +2150,7 @@ def erosionEpochs(path, bodies, rows, n_epochs, mass_params, epochs_per_fold):
         m_ep = m_s*np.exp(-3*beta/nbShapeRatio(bodies.mu)*(1 - u_ep))
         mass = -np.diff(m_ep)*bodies.erosion[r, 0]/bodies.sigma_eff[r, 0]
 
-        # Middle of every epoch in the log of the column, and its u
+        # Middle of every epoch in log column, and its u
         eta_mid = np.exp(0.5*(log_ep[1:] + log_ep[:-1]))
         u_mid = uAtDeltaEta(eta_mid - eta_s, m_s, K, beta)
 
@@ -2236,7 +2231,7 @@ def mainEvents(const):
             # Event at the entry height, in the order of the file
             ev.append((float(entry.height), i, 'entry', entry))
 
-    # From the top down, in the order of the entries at one height
+    # From the top down, entries at one height in order
     ev.sort(key=lambda e: (-e[0], e[1]))
 
     return ev
@@ -2323,8 +2318,7 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
     # Column, time, mass and velocity at the start
     eta_s, t_s, m_s, v_s = 0.0, 0.0, const.m_init, const.v_init
 
-    # Shape change coefficient, and the mass with MetSim's shape, the initial mass until an entry breaks off
-    #   fragments or dust
+    # Shape change coefficient, and the mass with MetSim's shape
     mu = shapeChangeCoeff(const)
     m_0 = m_s
 
@@ -2345,7 +2339,7 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
         eta_bound = path.etaAtHeight(events[ev_i][0]) if ev_i < len(events) else np.inf
         eta_stop = min(eta_bound, eta_kill)
 
-        # K at the start of the segment and the mass loss parameter with the erosion
+        # K and mass loss parameter at the start of the segment
         K_s, beta = startTerms(K, sigma + erosion, v_s, m_s, m_0, mu)
 
         # End at the stop column, or at the kill velocity or mass
@@ -2356,7 +2350,7 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
         u_end = np.array([u_e])
         reaches = np.array([reach])
 
-        # Restart where the gain of gravity is no longer small, up to 50 restarts
+        # Restart where the gravity gain is not small, up to 50 times
         restart = False
         if (g0 > 0) and (restarts < 50):
             # Coarse nodes of the segment with the gain of gravity
@@ -2542,7 +2536,7 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
 
             # Dust released at once
             elif ft == 'D':
-                # Dust mass, taken from the main body, which then takes MetSim's shape again
+                # Dust taken from the main body, which takes MetSim's shape again
                 dust = m_s*(entry.mass_percent/100.0)
                 m_s = m_s - dust
                 if dust > 0:
@@ -2680,7 +2674,7 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
     erosion = seed['erosion']
     pieces, releases, body_end = [], [], {}
 
-    # Queue of row sets, first all the fragments of the seed, with MetSim's shape at their birth mass m_0
+    # Queue of row sets, first the fragments of the seed
     k0 = len(seed['m'])
     queue = [{'eta_s': np.full(k0, seed['eta']), 't_s': np.full(k0, seed['t']), 'm_s': np.array(seed['m'], \
         dtype=float), 'v_s': np.full(k0, seed['v']), 'K': np.full(k0, seed['K']), 'sigma': np.full(k0, \
@@ -2698,7 +2692,7 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
         if not len(m_s):
             continue
 
-        # The "A" entries at the start of the rows, as those listed after the entry that made them
+        # The "A" entries at the start of the rows
         while (q['ev'] < len(later)) and (later[q['ev']][0] <= np.min(t_s)):
             # Scale gamma and K by the drag change of the entry
             _, sig_a, ratio = later[q['ev']]
@@ -2712,7 +2706,7 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
             # Move to the next entry
             q['ev'] += 1
 
-        # K at the start of every row and its mass loss parameter with the erosion
+        # K and mass loss parameter at the start of every row
         K_s, beta = startTerms(K, sigma + erosion, v_s, m_s, m_0, mu)
 
         # End of every row, at the kill column or before it
@@ -2938,7 +2932,7 @@ def grainGroups(const, releases, body_end, a_events):
         whole = np.floor(cumulative)
         counts = np.diff(whole, axis=0, prepend=0.0)
 
-        # Where the body releases what is left in its bins, if it does
+        # Where the body releases what is left in its bins
         end = body_end.get(body, False)
 
         # Mass left in the bins, part of the total active mass
@@ -2953,7 +2947,7 @@ def grainGroups(const, releases, body_end, a_events):
             cols['a_from'].append(np.full(len(m_bins), -1.0))
             cols['complex'].append(np.full(len(m_bins), cx))
 
-            # Released at the end of the body at once, with the last K
+            # Released at once at the body's end, with the last K
             for key, val in (('eta', end['eta']), ('t', end['t']), ('v', end['v']), ('sigma', end['sigma']), \
                 ('wa', 0.0), ('wb', 0.0), ('K', cat['K'][-1]), ('slope', 0.0)):
                 cols[key].append(np.full(len(m_bins), val))
@@ -2984,7 +2978,7 @@ def grainGroups(const, releases, body_end, a_events):
     if not len(g['m']):
         return None, bin_steps
 
-    # The first "A" entry of every group, after the entry that made it or after its release
+    # First "A" entry of every group
     a_t = np.array([e[0] for e in a_events], dtype=np.float64)
     g['a0'] = np.ascontiguousarray(np.where(g['a_from'] >= 0, g['a_from'], np.searchsorted(a_t, g['t'], \
         side='right')), dtype=np.int64)
@@ -3233,7 +3227,7 @@ def simulate(const, settings, dt_out):
     # Start the envelope from the leading body
     env_l0, env_v0, env_smin, k_end = envelopeStart(lead, env_t0, env_step, n_env)
 
-    # The grain groups, with the drop of gravity continued past the bodies along the grains that lead there
+    # Grain groups, with the drop continued past the bodies
     g, bin_steps = grainGroups(const, releases, body_end, a_events)
     if g is not None:
         # Drop of gravity of every group at its release
@@ -3251,7 +3245,7 @@ def simulate(const, settings, dt_out):
     # A longer envelope grid when grains fly past its end
     t_grains = max([float(np.max(d[1][d[2] > 0])) for d in grains[0] if np.any(d[2] > 0)] + [0.0])
     if t_grains > env_t0 + env_step*(n_env - 1):
-        # Grid to 1 s past the last light of the grains, with the leading body
+        # Grid to 1 s past the last grain light
         n_env = int(np.ceil((t_grains + 1.0)/env_step))
         env_l0, env_v0, env_smin, k_end = envelopeStart(lead, env_t0, env_step, n_env)
 
@@ -3263,7 +3257,7 @@ def simulate(const, settings, dt_out):
     grain_deposits, entry_deposits, env_l, env_v, env_m = grains
     deposits += grain_deposits
 
-    # Bodies and grains of the fragmentation entries, which MetSim leaves out of the eroded light
+    # Bodies and grains of the fragmentation entries, outside the eroded light
     for p in pieces:
         # Rows of the fragments made by the entries
         rows = [r for r, i in enumerate(p.ids) if isinstance(i, tuple) and (i[0] == 'entry')]
@@ -3371,7 +3365,7 @@ def setRunConstants(const, info, path, t, mt, ml, mv, mm, main_h, alive):
     const.main_bottom_ht = min(float(np.min(main_h[alive])) if np.any(alive) else const.h_init, \
         const.main_mass_exhaustion_ht)
 
-    # Height of the disruption, None without one or with no mass for fragments
+    # Disruption height, None without one or without fragment mass
     dis = info['disruption']
     no_fragments = (dis is None) or (const.disruption_mass_grain_ratio >= 1)
     const.disruption_height = None if no_fragments else float(np.interp(np.interp(dis['eta'], path.eta, \
@@ -3528,7 +3522,7 @@ def runSimulation(const, compute_wake=False, accuracy='fast'):
     order = np.argsort(main['t'], kind='stable')
     mt, ml, mv, mm = (main[k][order] for k in ('t', 'l', 'v', 'm'))
 
-    # Its length, velocity and mass at the times, zero after it ends as in MetSim
+    # Its length, velocity and mass, zero after it ends
     alive = t <= mt[-1]
     main_l = np.where(alive, np.interp(t, mt, ml), 0.0)
     main_v = np.where(alive, np.interp(t, mt, mv), 0.0)
@@ -3538,7 +3532,7 @@ def runSimulation(const, compute_wake=False, accuracy='fast'):
     main_h = np.where(alive, np.interp(main_l, path.l, path.h_rep), 0.0)
     main_p = np.where(alive, np.interp(main_l, path.l, path.rho)*main_v**2, 0.0)
 
-    # Times of MetSim's steps, or all the times when there are fewer than two
+    # Times of MetSim's steps, or all times if fewer than two
     tc = t[n_sub - 1::n_sub] if n_sub > 1 else t
     if len(tc) < 2:
         tc = t

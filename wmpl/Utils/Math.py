@@ -1433,7 +1433,7 @@ def expSegmentIntegral(rho_0, scale, dh):
 # Euler's constant
 EULER_GAMMA = 0.5772156649015329
 
-# Range, intervals per octave and degree of the Chebyshev fits of x exp(-x) Ei(x)
+# Range, intervals per octave and degree of the Chebyshev fits
 EXPEI_LO = 2.0**-24
 EXPEI_HI = 512.0
 EXPEI_PER_OCTAVE = 4

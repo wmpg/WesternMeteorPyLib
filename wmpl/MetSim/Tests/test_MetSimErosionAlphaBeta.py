@@ -146,7 +146,7 @@ def compareResults(ref, res, const):
     body = (ref[:, 16] > 0.01*const.m_init) & (t <= res[-1, 0])
     lead = np.max(np.abs(np.interp(t[body], res[:, 0], res[:, 12]) - ref[body, 12]))
 
-    # Frames above the kill height plus 1 km, within 3 magnitudes of the peak
+    # Frames above h_kill + 1 km, within 3 mag of the peak
     above = np.isfinite(ref[:, 11]) & (ref[:, 11] > const.h_kill + 1000.0)
     t_end = min(t[above][-1], res[-1, 0])
     mag_ref = frameMagnitudes(t, ref[:, 1], t_end)
@@ -240,7 +240,7 @@ def dynestyConstants():
     const.atm_table_ht = list(ht)
     const.atm_table_log10_rho = list(np.log10(1.2*np.exp(-ht/7200.0)))
 
-    # New sigma and grains from 96 km, and two fragments at 92 km
+    # New sigma and grains at 96 km, two fragments at 92 km
     const.fragmentation_on = True
     const.fragmentation_entries = [ \
         FragmentationEntry('M', 96000.0, None, None, 0.03e-6, None, None, 1e-9, 1e-7, 2.2), \
@@ -492,7 +492,7 @@ def testClimbingPathIsRefused():
         it back up.
     """
 
-    # The meteoroid at 87 deg, whose lowest point is above the kill height
+    # The meteoroid at 87 deg, lowest point above the kill height
     const = scenarioConstants('erosion')
     const.zenith_angle = np.radians(87.0)
 
@@ -506,8 +506,7 @@ def testLuminousEfficiencyAndAirDensityMatchMetSim():
         MetSim's.
     """
 
-    # Every type of the luminous efficiency over the velocities and masses of meteors, to the rounding of the
-    #   platform's math functions
+    # Every luminous efficiency type over meteor velocities and masses
     for lum_eff_type in range(9):
         for vel in (11000.0, 20000.0, 25371.0, 25373.0, 40000.0, 72000.0):
             for mass in (1e-12, 1e-6, 1e-2, 10.0):
@@ -516,7 +515,7 @@ def testLuminousEfficiencyAndAirDensityMatchMetSim():
                 assert abs(tau - ref) <= 1e-9*abs(ref), "type {:d}, {:.0f} m/s, {:.0e} kg: {:.2e} off" \
                     "".format(lum_eff_type, vel, mass, abs(tau/ref - 1))
 
-    # The density polynomial and a table between their heights, to the same rounding
+    # Density polynomial and a table, to the same rounding
     ht = np.linspace(60000.0, 180000.0, 97)
     for const in (scenarioConstants('single'), dynestyConstants()):
         ref = np.array([atmDensity(h, const) for h in ht])
@@ -565,16 +564,15 @@ def testShapeChangeMatchesTheEquations():
             const.shape_change_coeff = mu
             _, results, _ = runSimulation(const)
 
-            # Its time, mass, length and velocity while it keeps 0.1% of its mass
+            # Its time, mass, length and velocity above 0.1% of its mass
             t, mass, length, vel = results[:, 0], results[:, 16], results[:, 18], results[:, 19]
             body = mass > 1e-3*const.m_init
 
-            # The mass from the velocity, the same for any mu, to the interpolation of the results
+            # Mass from the velocity, the same for any mu
             m_v = const.m_init*np.exp(-const.sigma*(const.v_init**2 - vel[body]**2)/2)
             assert np.max(np.abs(mass[body]/m_v - 1)) < 2e-3, "mu = {:g}: mass off the velocity".format(mu)
 
-            # The equations of the length, the velocity and w = m^(1 - mu), as the cross-section is MetSim's
-            #   times (m/m_init)^(mu - 2/3)
+            # Equations of length, velocity and w = m^(1 - mu)
             K = const.gamma*const.shape_factor*const.rho**(-2/3.0)*const.m_init**(2/3.0 - mu)
             r0, cz = const.h_init + const.r_earth, np.cos(const.zenith_angle)
             def rates(_, y):
