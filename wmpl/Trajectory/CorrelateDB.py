@@ -39,6 +39,36 @@ from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 
 log = logging.getLogger("wmpl_logger")
 
+
+
+def splitTrajFilePath(traj_file_path):
+    """ Split the path of a trajectory file into the output root and the path relative to it, which starts with
+        the 'trajectories' folder made by the correlator. The last folder named exactly 'trajectories' is used,
+        so an output root whose name contains or is 'trajectories' is not cut.
+
+    Arguments:
+        traj_file_path: [str] Path to the trajectory pickle.
+
+    Return:
+        (root_path, rel_path):
+            - root_path: [str] Output root, ending with a separator, or None if the path has no 'trajectories'
+                folder.
+            - rel_path: [str] Path relative to the root, with forward slashes, or None.
+    """
+
+    parts = traj_file_path.replace('\\', '/').split('/')
+    if 'trajectories' not in parts[:-1]:
+        return None, None
+
+    # Take the last folder named 'trajectories'
+    ind = len(parts) - 2 - parts[:-1][::-1].index('trajectories')
+
+    root_path = '/'.join(parts[:ind])
+    if root_path:
+        root_path += '/'
+
+    return root_path, '/'.join(parts[ind:])
+
 ############################################################
 # classes to handle the Observation and Trajectory databases
 ############################################################
@@ -564,13 +594,14 @@ class TrajectoryDatabase():
         # if force_add is false, don't replace any existing entry
         # careful though - in distributed mode, an on-disk duplicate may get created with the same traj-id but different path
         if not force_add and hasattr(traj_reduced, 'traj_id') and traj_reduced.traj_id is not None:
-            rws = self.dbhandle.execute(f'select traj_id, traj_file_path from {tblname} where status=1 and traj_id=?', (traj_reduced.traj_id,)).fetchall()
+            # Active rows, and rows marked as being processed (status=2) whose claim must not be cleared
+            rws = self.dbhandle.execute(f'select traj_id, traj_file_path from {tblname} where status>=1 and traj_id=?', (traj_reduced.traj_id,)).fetchall()
             if len(rws) > 0:
-                # now check if the traj_file_path is the same. 
-                new_tr_path = traj_reduced.traj_file_path[traj_reduced.traj_file_path.find('trajectories'):].replace('\\','/')
-
-                # Root of the output tree, for turning the stored relative path back into a file path
-                root_path = traj_reduced.traj_file_path[:traj_reduced.traj_file_path.find('trajectories')]
+                # now check if the traj_file_path is the same. Root of the output tree, for turning the
+                #   stored relative path back into a file path
+                root_path, new_tr_path = splitTrajFilePath(traj_reduced.traj_file_path)
+                if root_path is None:
+                    root_path, new_tr_path = '', traj_reduced.traj_file_path.replace('\\','/')
 
                 for rw in rws:
                     db_tr_path = rw[1]
@@ -593,10 +624,10 @@ class TrajectoryDatabase():
             vals = copy.deepcopy(traj_reduced.__dict__)
 
             # remove the output_dir part from the path so that the data are location-independent
-            if hasattr(traj_reduced, 'traj_file_path') and 'trajectories' in traj_reduced.traj_file_path:
-                vals['traj_file_path'] = traj_reduced.traj_file_path[traj_reduced.traj_file_path.find('trajectories'):].replace('\\','/')
-            else:
-                vals['traj_file_path'] = ''
+            rel_path = None
+            if hasattr(traj_reduced, 'traj_file_path') and traj_reduced.traj_file_path:
+                _, rel_path = splitTrajFilePath(traj_reduced.traj_file_path)
+            vals['traj_file_path'] = rel_path if rel_path is not None else ''
 
             # fixup bad values and convert lists to sqlite-compatible format
             vals['traj_id'] = 'None' if not hasattr(traj_reduced, 'traj_id') or traj_reduced.traj_id is None else traj_reduced.traj_id
@@ -1117,13 +1148,23 @@ class CandidateDatabase():
         obs_ids_str = json.dumps(list(set(obs_ids)))
         for retry in range(10):
             try:
-                rws = self.dbhandle.execute('SELECT count(*) FROM candidates WHERE cand_id=?', (cand_id,)).fetchall()
-                if rws[0][0] == 0:
+                rws = self.dbhandle.execute('SELECT status FROM candidates WHERE cand_id=?', (cand_id,)).fetchall()
+                if len(rws) == 0:
                     self.dbhandle.execute('insert into candidates values (?,?,?,1)',(cand_id,ref_dt,obs_ids_str,))
                     self.dbhandle.commit()
                     if verbose:
                         log.info(f'{cand_id} was added to the database')
                     return True
+
+                # A candidate removed when its trajectory was rebuilt is replaced by the new one
+                elif rws[0][0] == 0:
+                    self.dbhandle.execute('update candidates set ref_dt=?, obs_ids=?, status=1 WHERE cand_id=?', 
+                        (ref_dt, obs_ids_str, cand_id,))
+                    self.dbhandle.commit()
+                    if verbose:
+                        log.info(f'{cand_id} was reactivated in the database')
+                    return True
+
                 else:
                     if verbose:
                         log.info(f'{cand_id} was already in the database')

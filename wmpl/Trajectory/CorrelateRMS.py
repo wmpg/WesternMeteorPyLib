@@ -30,7 +30,7 @@ from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
-from wmpl.Utils.remoteDataHandling import RemoteDataHandler
+from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase
 # from wmpl.Trajectory.Trajectory import Trajectory
 
@@ -385,7 +385,7 @@ class PlateparDummy:
 
 class RMSDataHandle(object):
     def __init__(self, dir_path, dt_range=None, db_dir=None, output_dir=None, mcmode=MCMODE_ALL, max_trajs=1000, 
-            verbose=False, archivemonths=0, auto=False, max_toffset=10):
+            verbose=False, archivemonths=0, auto=False, max_toffset=10, clear_flags=False):
         """ Handles data interfacing between the trajectory correlator and RMS data files on disk. 
     
         Arguments:
@@ -404,6 +404,8 @@ class RMSDataHandle(object):
             archivemonths: [int] how much data to keep online or to purge/archive
             auto: [bool] not used
             max_toffset: [float] timing offset to use when considering potential matched observations. Default 10s. 
+            clear_flags: [bool] Clear the 'being processed' flags left by a crashed run, before any work is
+                loaded. False by default.
         """
 
         self.mc_mode = mcmode
@@ -526,6 +528,12 @@ class RMSDataHandle(object):
             # in phase 2, initialise and collect data first as we need the phase1 traj on disk already
             self.trajectory_db = TrajectoryDatabase(db_dir)
             self.observations_db = None
+
+            # Clear the flags left by a crashed run before loading the phase1 trajectories, so their work is
+            #   picked up again
+            if clear_flags and (mcmode == MCMODE_PHASE2):
+                self.trajectory_db.clearProcessingFlag()
+
             self.initialiseRemoteDataHandling()
 
             dt_beg, dt_end = self.loadPhase1Trajectories()
@@ -536,6 +544,10 @@ class RMSDataHandle(object):
         if mcmode & MCMODE_CANDS or mcmode & MCMODE_PHASE1:
             daystokeep = daysback if mcmode == MCMODE_CANDS else 999
             self.candidate_db = CandidateDatabase(db_dir, keep=daystokeep)
+
+            # Clear the flags left by a crashed run, so its candidates are picked up again
+            if clear_flags and (mcmode == MCMODE_PHASE1):
+                self.candidate_db.clearProcessingFlag()
         
 
         ### Define country groups to speed up the processing ###
@@ -1792,7 +1804,21 @@ class RMSDataHandle(object):
         """
         pickle_name = f'{traj.longname}_trajectory.pickle'
         targ_dir = os.path.join(self.phase1_dir, 'processed')  
-        safeCopyOrMove(pickle_name, self.phase1_dir, targ_dir, move=True)
+        src_file = os.path.join(self.phase1_dir, pickle_name)
+        targ_file = os.path.join(targ_dir, pickle_name)
+
+        # A successful Monte Carlo run has already saved the completed trajectory under this name, which must not
+        #   be overwritten by the input, so only remove the input then
+        if os.path.isfile(src_file) and os.path.isfile(targ_file) \
+            and (os.path.getmtime(targ_file) >= os.path.getmtime(src_file)):
+            try:
+                os.remove(src_file)
+            except Exception:
+                log.warning("unable to remove {:s}".format(src_file))
+
+        else:
+            safeCopyOrMove(pickle_name, self.phase1_dir, targ_dir, move=True)
+
         if self.trajectory_db:
             self.trajectory_db.unmarkBeingProcessed(traj.traj_id)
 
@@ -1866,9 +1892,14 @@ class RMSDataHandle(object):
                     if os.path.isdir(os.path.join(remote_trajdir, traj)):
                         targ_path = os.path.join(self.output_dir, 'trajectories', traj[:4], traj[:6], traj[:8], traj)
                         src_path = os.path.join(remote_trajdir, traj)
+
+                        # Skip trajectories which the child is still uploading
+                        if not os.path.isfile(os.path.join(src_path, UPLOAD_COMPLETE_MARKER)):
+                            continue
+
                         for src_name in os.listdir(src_path):
                             full_src_name = os.path.join(src_path, src_name)
-                            if 'filepart' in src_name:
+                            if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
                                 continue
                             if not os.path.isfile(full_src_name):
                                 log.warning(f'{src_name} missing')
@@ -2482,7 +2513,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             # Make sure that we're not archiving data that we're still processing via the --auto flag
             # Note that the case where a specific timerange is given is already handled in the archiveOldRecords function
             if archivemonths:
-                archivemonths = max(archivemonths, cml_args.auto/30 + 1)
+                # Keep at least the days processed in auto mode, rounded up to whole months
+                archivemonths = max(archivemonths, int(np.ceil(cml_args.auto/30)) + 1)
 
         # Otherwise check if the time range is given
         else:
@@ -2513,16 +2545,12 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         dh = RMSDataHandle(
             cml_args.dir_path, dt_range=event_time_range, db_dir=cml_args.dbdir, output_dir=cml_args.outdir,
             mcmode=mcmode, max_trajs=max_trajs, verbose=verbose, archivemonths=archivemonths, auto=cml_args.auto,
-            max_toffset=cml_args.maxtoffset)
+            max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time))
 
-        # on the first pass, we clear the status flags on Cands and Trajectories. This ensures that if a process
-        # crashes, any left-behind data will get picked up. We do run a small risk of double-processing, but any 
-        # successfully-processed pickles are moved to the processed folders, so the number should be small. 
-        if not previous_start_time:
-            if mcmode == MCMODE_PHASE1 and dh.candidate_db:
-                dh.candidate_db.clearProcessingFlag()
-            elif mcmode == MCMODE_PHASE2 and dh.trajectory_db:
-                dh.trajectory_db.clearProcessingFlag()
+        # On the first pass, the status flags on candidates and trajectories are cleared when the data handle is
+        #   initialised, before any work is loaded. This ensures that if a process crashes, any left-behind data
+        #   will get picked up. We do run a small risk of double-processing, but any successfully-processed
+        #   pickles are moved to the processed folders, so the number should be small.
         
         # If there is nothing to process and we're in Candidate mode, stop
         if not dh.processing_list and (mcmode & MCMODE_CANDS):
@@ -2618,7 +2646,10 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                     bin_time_range = [bin_beg, bin_end]
                     num_done = tc.run(event_time_range=event_time_range, mcmode=mcmode, bin_time_range=bin_time_range, verbose=verbose)
 
-                    if dh.RemoteDatahandler and dh.RemoteDatahandler.mode == 'child' and num_done > 0:
+                    # Upload when work was solved, consumed (also when all fits failed), or left from a failed
+                    #   upload before
+                    if dh.RemoteDatahandler and dh.RemoteDatahandler.mode == 'child' \
+                        and ((num_done > 0) or dh.RemoteDatahandler.pendingUpload(dh.output_dir)):
                         log.info('uploading to remote node')
                         # close the databases and upload the data to the parent node
                         if mcmode != MCMODE_PHASE2:
@@ -2626,7 +2657,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                             dh.closeObservationsDatabase()
 
                         purge_records = False
-                        if dh.RemoteDatahandler.uploadToRemote(dh.output_dir, verbose=verbose):
+                        if dh.RemoteDatahandler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, verbose=verbose):
                             purge_records = True
 
                         # if we successfully uploaded data, truncate the tables here so they are clean for the next run

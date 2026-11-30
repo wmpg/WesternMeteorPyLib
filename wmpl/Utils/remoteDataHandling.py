@@ -34,6 +34,9 @@ from configparser import ConfigParser
 
 log = logging.getLogger("wmpl_logger")
 
+# Name of the empty file uploaded last into a trajectory folder, which marks that the upload is complete
+UPLOAD_COMPLETE_MARKER = 'upload_complete'
+
 
 def getKey(fname):
     key = None
@@ -297,14 +300,43 @@ class RemoteDataHandler():
         self.closeSFTPConnection()
         return True
 
-    def uploadToRemote(self, source_dir, verbose=False):
+    def pendingUpload(self, source_dir):
+        """
+        Check whether there is any output waiting to be uploaded to the parent node: processed candidates
+        or phase1 inputs, phase1 solutions or trajectories
+
+        parameters:
+        source_dir = root folder containing data, generally dh.output_dir
+        """
+
+        for datatype in ['candidates', 'phase1']:
+            if os.path.isfile(os.path.join(source_dir, 'processed_{:s}.txt'.format(datatype))):
+                return True
+
+        phase1_dir = os.path.join(source_dir, 'phase1')
+        if os.path.isdir(phase1_dir) and any('.pickle' in fil for fil in os.listdir(phase1_dir)):
+            return True
+
+        traj_dir = os.path.join(source_dir, 'trajectories')
+        if os.path.isdir(traj_dir):
+            for _, _, filenames in os.walk(traj_dir):
+                if filenames:
+                    return True
+
+        return False
+
+    def uploadToRemote(self, source_dir, db_dir=None, verbose=False):
         """
         upload the trajectory pickle and report to a remote host for integration
         into the solved dataset
 
         parameters:
         source_dir = root folder containing data, generally dh.output_dir
+        db_dir = folder containing the databases, generally dh.db_dir. Defaults to source_dir
         """
+
+        if db_dir is None:
+            db_dir = source_dir
 
         if not self.initialised or not self.getSFTPConnection(verbose=verbose):
             return 
@@ -393,6 +425,10 @@ class RemoteDataHandler():
                     # upload all files in the folder. If any upload fails, set the traj sucess flag to false
                     for fil in filenames:
 
+                        # The completion marker is uploaded last
+                        if fil == UPLOAD_COMPLETE_MARKER:
+                            continue
+
                         local_name = os.path.join(dirpath, fil)
                         rem_file = f'{rem_path}/{fil}'
 
@@ -403,6 +439,13 @@ class RemoteDataHandler():
                             if 'pickle' in local_name:
                                 i += 1
                         else:
+                            traj_success_flag = False
+
+                    # Mark the trajectory folder complete, so the parent does not take a partial upload
+                    if traj_success_flag:
+                        marker_name = os.path.join(dirpath, UPLOAD_COMPLETE_MARKER)
+                        open(marker_name, 'w').close()
+                        if not self.putWithRetry(marker_name, "{:s}/{:s}".format(rem_path, UPLOAD_COMPLETE_MARKER)):
                             traj_success_flag = False
 
                     # if this trajectory uploaded, remove the local files
@@ -427,7 +470,7 @@ class RemoteDataHandler():
 
         db_success_flag = True
         for fname in ['observations', 'trajectories']:
-            local_name = os.path.join(source_dir, f'{fname}.db')
+            local_name = os.path.join(db_dir, f'{fname}.db')
 
             if os.path.isfile(local_name):
                 rem_file = f'files/{fname}-{uuid_str}.db'
@@ -437,6 +480,11 @@ class RemoteDataHandler():
 
                 if not self.putWithRetry(local_name, rem_file):
                     db_success_flag = False
+
+            # A missing database is not uploaded, so it must not be purged either
+            else:
+                log.warning("database {:s} not found, not uploaded".format(local_name))
+                db_success_flag = False
 
         if db_success_flag:
             log.info('uploaded databases')

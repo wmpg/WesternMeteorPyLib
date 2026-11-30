@@ -26,6 +26,7 @@ import os
 import pytest
 import shutil
 import datetime
+import json
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, CandidateDatabase, ObservationsDatabase
 from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced
 from wmpl.Utils.TrajConversions import date2JD, datetime2JD
@@ -765,6 +766,131 @@ def test_updateTrajectoryDatabaseKeepsTrajectoriesWithARelativePath(tmp_path, mo
     assert trajdb.dbhandle.execute('select count(*) from trajectories where status=1').fetchall()[0][0] == 1
 
     trajdb.closeTrajDatabase()
+
+
+def test_splitTrajFilePathUsesTheTrajectoriesFolder():
+    """ The stored path starts at the last folder named exactly 'trajectories', so an output root whose name
+        contains or is 'trajectories' is kept in the root.
+    """
+
+    from wmpl.Trajectory.CorrelateDB import splitTrajFilePath
+
+    rel = 'trajectories/2026/202607/20260712/20260712_222508.099_UK/' + loaded_traj_path
+    assert splitTrajFilePath('/data/science_trajectories/' + rel) == ('/data/science_trajectories/', rel)
+    assert splitTrajFilePath('/data/trajectories/' + rel) == ('/data/trajectories/', rel)
+    assert splitTrajFilePath(rel) == ('', rel)
+    assert splitTrajFilePath('/data/out/' + loaded_traj_path) == (None, None)
+
+
+def test_removedCandidateIsReactivated(tmp_path):
+    """ A candidate removed when its trajectory is rebuilt with new observations is saved again with the new
+        observations, instead of being refused as already present.
+    """
+
+    cdb = CandidateDatabase(str(tmp_path), 'candidates.db', keep=0)
+    cand_id = '20260712_222508_099000_UK_c'
+
+    assert cdb.checkAndAddCand(cand_id, 1783895108.0, ['a', 'b'])
+    assert not cdb.checkAndAddCand(cand_id, 1783895108.0, ['a', 'b']), 'an active candidate is not added twice'
+
+    cdb.removeCandidate(cand_id)
+    assert cdb.checkAndAddCand(cand_id, 1783895108.0, ['a', 'b', 'c'])
+
+    rows = cdb.dbhandle.execute('select obs_ids, status from candidates where cand_id=?', (cand_id,)).fetchall()
+    assert len(rows) == 1
+    assert sorted(json.loads(rows[0][0])) == ['a', 'b', 'c']
+    assert rows[0][1] == 1
+
+    cdb.closeCandDatabase()
+
+
+def test_addTrajectoryKeepsTheProcessingClaim(tmp_path):
+    """ Rediscovering a trajectory which a Monte Carlo worker has marked as being processed does not clear
+        the claim.
+    """
+
+    traj_dir = os.path.join(str(tmp_path), 'trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK')
+    os.makedirs(traj_dir)
+    traj_file = os.path.join(traj_dir, loaded_traj_path)
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), traj_file)
+
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db')
+    traj_reduced = TrajectoryReduced(traj_file_path=traj_file)
+    assert trajdb.addTrajectory(traj_reduced, force_add=False) == 1
+
+    trajdb.markBeingProcessed(traj_reduced.traj_id)
+    assert trajdb.addTrajectory(traj_reduced, force_add=False) == 0
+
+    rows = trajdb.dbhandle.execute('select status from trajectories where traj_id=?',
+                                   (traj_reduced.traj_id,)).fetchall()
+    assert [rw[0] for rw in rows] == [2]
+
+    trajdb.closeTrajDatabase()
+
+
+def test_markTrajAsProcessedKeepsTheMonteCarloCopy(tmp_path):
+    """ Retiring a phase1 input does not overwrite the completed Monte Carlo trajectory saved under the same
+        name, but it still moves the input when no newer copy exists.
+    """
+
+    from wmpl.Trajectory.CorrelateRMS import RMSDataHandle
+
+    class FakeTraj(object):
+        longname = '20260712_222508.099_UK'
+        traj_id = loaded_traj_id
+
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.phase1_dir = os.path.join(str(tmp_path), 'phase1')
+    dh.trajectory_db = None
+    os.makedirs(os.path.join(dh.phase1_dir, 'processed'))
+
+    pickle_name = FakeTraj.longname + '_trajectory.pickle'
+    input_file = os.path.join(dh.phase1_dir, pickle_name)
+    processed_file = os.path.join(dh.phase1_dir, 'processed', pickle_name)
+
+    # The Monte Carlo copy is saved after the input
+    with open(input_file, 'w') as f:
+        f.write('input')
+    with open(processed_file, 'w') as f:
+        f.write('monte carlo')
+    os.utime(input_file, (1000, 1000))
+
+    dh.markTrajAsProcessed(FakeTraj())
+    assert not os.path.isfile(input_file)
+    assert open(processed_file).read() == 'monte carlo'
+
+    # Without a newer copy the input is moved
+    with open(input_file, 'w') as f:
+        f.write('input')
+    os.utime(processed_file, (1000, 1000))
+
+    dh.markTrajAsProcessed(FakeTraj())
+    assert not os.path.isfile(input_file)
+    assert open(processed_file).read() == 'input'
+
+
+def test_pendingUploadFindsConsumedWork(tmp_path):
+    """ A child has output to upload when inputs were consumed, even if no trajectory was solved. """
+
+    from wmpl.Utils.remoteDataHandling import RemoteDataHandler
+
+    rdh = RemoteDataHandler.__new__(RemoteDataHandler)
+    out_dir = str(tmp_path)
+    assert not rdh.pendingUpload(out_dir)
+
+    # All fits of the batch failed, but the inputs were moved to processed
+    with open(os.path.join(out_dir, 'processed_phase1.txt'), 'w') as f:
+        f.write('20260712_222508.099_UK_trajectory.pickle\n')
+    assert rdh.pendingUpload(out_dir)
+
+    os.remove(os.path.join(out_dir, 'processed_phase1.txt'))
+    traj_dir = os.path.join(out_dir, 'trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK')
+    os.makedirs(traj_dir)
+    assert not rdh.pendingUpload(out_dir), 'empty folders are nothing to upload'
+
+    with open(os.path.join(traj_dir, loaded_traj_path), 'w') as f:
+        f.write('x')
+    assert rdh.pendingUpload(out_dir)
 
 
 def test_mergeTrajDb():

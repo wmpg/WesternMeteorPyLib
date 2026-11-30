@@ -1101,6 +1101,12 @@ class TrajectoryCorrelator(object):
             else:
                 manage_phase1 = False
 
+            # Store the observation IDs before saving in every mode, so the saved trajectory carries them
+            traj.obs_ids = [obs.obs_id for obs in traj.observations \
+                if (obs.ignore_station is False) and (getattr(obs, 'obs_id', None) is not None)]
+            traj.ign_obs_ids = [obs.obs_id for obs in traj.observations \
+                if (obs.ignore_station is True) and (getattr(obs, 'obs_id', None) is not None)]
+
             log.info('Saving trajectory....')
             traj.cand_id = saved_cand_id
             self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, save_phase1=manage_phase1)
@@ -1109,8 +1115,6 @@ class TrajectoryCorrelator(object):
             # we do not need to update the database for phase2 
             if mcmode != MCMODE_PHASE2:
                 log.info('Updating database....')
-                traj.obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is False]
-                traj.ign_obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is True]
                 self.dh.addTrajectory(traj, verbose=verbose)
                 if matched_obs is not None: 
                     self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
