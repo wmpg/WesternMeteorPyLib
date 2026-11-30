@@ -6778,7 +6778,9 @@ class Trajectory(object):
 
                 all_times.append(t)
                 all_state_vect_dists.append(sv_dist)
-                all_inv_weights.append(1.0/w)
+
+                # Weight the squared residuals by the station weight, as the other fits do
+                all_inv_weights.append(1.0/np.sqrt(w))
 
 
         # If there are less than 4 points, don't estimate the initial velocity this way!
