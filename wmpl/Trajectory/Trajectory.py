@@ -2104,8 +2104,9 @@ def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', **kwargs):
 
     Return:
         [OptimizeResult] Fit result with the state vector moved to the meteor beginning, unit radiant vector,
-            formal per-station sandwich covariance of the line frame, frame tuple, and weighted residuals
-            (radians).
+            formal per-station sandwich covariance of the line frame, frame tuple, weighted residuals
+            (radians), and the response of the line to a calibration error of each station (see
+            calibrationResponse).
     """
 
     observations = args[0]
@@ -2175,15 +2176,93 @@ def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', **kwargs):
             bread_inv = np.linalg.inv(bread)
             covariance = bread_inv.dot(meat).dot(bread_inv)*n_res/(n_res - 4)
 
+    # Refit the line to first order to a calibration error of each station across its track
+    calibration = None
+    if covariance is not None:
+        calibration = calibrationResponse(observations, fit_args[1] if (len(fit_args) > 1) else None, \
+            params, jac, psi_prime)
+
     # Return the line with the state vector placed at the beginning of the meteor
     params[:3] = moveStateVector(params[:3], params[3:], observations)
     params[3:] = vectNorm(params[3:])
 
     result = scipy.optimize.OptimizeResult(x=params, fun=fun(params, *args), success=bool(solution.success), \
         status=solution.status, message=solution.message, nit=nit, nfev=nfev, covariance=covariance, \
-        frame=frame, residuals=residuals)
+        frame=frame, residuals=residuals, calibration=calibration)
 
     return result
+
+
+
+def calibrationResponse(observations, weights, params, jac, psi_prime):
+    """ Refit the line to first order to a calibration error of each station across its track: an offset of
+        all its lines of sight, and a tilt from -1 at one end of its part of the line to +1 at the other.
+        Such an error moves the plane of the station, and the residuals see only the part of it which the
+        other stations contradict, none with two stations.
+
+    Arguments:
+        observations: [list] A list of ObservedPoints objects.
+        weights: [list] Station weights of the fit, or None.
+        params: [ndarray] Fitted line (ECI state vector and radiant vector joined).
+        jac: [ndarray] Jacobian of the residuals to the line frame coordinates (see leastSquaresLine).
+        psi_prime: [ndarray] Derivative of the influence function of the loss at every residual.
+
+    Return:
+        [dict] Per station index, 'offset' and 'tilt', each (coords, visible): the move of the line frame
+            coordinates per radian of error (m), and the share of the error's square sum left in the
+            residuals after the refit.
+    """
+
+    weights = _resolveLosWeights(observations, weights)
+    stations = residualStations(observations, weights)
+    radiant = vectNorm(params[3:])
+
+    # Linear response of the frame coordinates to a change of the residuals, at the loss weights of the fit
+    gain = -np.linalg.solve((jac.T*psi_prime).dot(jac), jac.T*psi_prime)
+
+    response = {}
+    for i in np.unique(stations):
+
+        # Place the used points of the station along the line, from -1 to +1
+        obs = observations[i]
+        used = np.asarray(obs.ignore_list) == 0
+        _, rad_cpa, _ = findClosestPoints_vect(np.reshape(obs.stat_eci_los, (-1, 3))[used], \
+            np.reshape(obs.meas_eci_los, (-1, 3))[used], params[:3], radiant)
+        along = np.dot(rad_cpa - params[:3], radiant)
+        span = np.max(along) - np.min(along)
+        tilt = (2*(along - np.min(along))/span - 1) if (span > 0) else np.zeros(len(along))
+
+        response[int(i)] = {}
+        for name, shape in (('offset', np.ones(len(along))), ('tilt', tilt)):
+
+            # An error of the lines of sight across the track changes their weighted residuals by as much
+            error = np.zeros(len(stations))
+            error[stations == i] = np.sqrt(weights[i])*shape
+
+            coords = gain.dot(error)
+            left = error + jac.dot(coords)
+            total = np.sum(psi_prime*error**2)
+            response[int(i)][name] = (coords, (np.sum(psi_prime*left**2)/total) if (total > 0) else np.nan)
+
+    return response
+
+
+
+def calibrationMove(coords, frame):
+    """ Move of the line at the ends of the meteor (m) and of the radiant (rad), from frame coordinates.
+
+    Arguments:
+        coords: [ndarray] Rotation (2) and shift (2) of the line, as moves at the ends of the meteor (m).
+        frame: [tuple] Frame of the coordinates, as returned by lineFrame.
+
+    Return:
+        (move, radiant): [tuple] Largest move of the two ends (m), and the angle of the radiant (rad).
+    """
+
+    rotation, shift = coords[:2], coords[2:]
+
+    return max(np.linalg.norm(shift + rotation), np.linalg.norm(shift - rotation)), \
+        np.linalg.norm(rotation)/frame[1]
 
 
 
@@ -3140,6 +3219,7 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     # Keep the formal LoS covariance from the measured lines of sight rather than a noisy MC draw
     traj_best.los_covariance = getattr(traj, 'los_covariance', None)
     traj_best.los_frame = getattr(traj, 'los_frame', None)
+    traj_best.los_calibration = getattr(traj, 'los_calibration', None)
 
     # Attach Monte Carlo drag uncertainties and re-evaluate the pre-atmospheric velocity gate
     if getattr(traj, 'drag_timing_fit', None) is not None:
@@ -8253,6 +8333,23 @@ class Trajectory(object):
             out_str += " Position = {:.2f} m across the line\n".format(position_stddev)
             out_str += "\n"
 
+        # Write out how far a calibration error of each station moves the line, and how much the residuals see
+        calibration = getattr(self, 'los_calibration', None)
+        if (calibration is not None) and (getattr(self, 'los_frame', None) is not None):
+            out_str += "Line-of-sight fit moved by 1 arcmin of calibration error of a station across its " \
+                "track (first order),\nand share of the error left in the residuals:\n"
+            out_str += " Station          Offset: line  radiant  in residuals     Tilt: line  radiant  " \
+                "in residuals\n"
+            for i, response in sorted(calibration.items()):
+                columns = []
+                for name in ('offset', 'tilt'):
+                    coords, visible = response[name]
+                    move, radiant = calibrationMove(coords*np.radians(1/60), self.los_frame)
+                    columns.append("  {:10.1f} m {:7.1f}\" {:11.0f} %".format(move, \
+                        3600*np.degrees(radiant), 100*visible))
+                out_str += " {:<14s}".format(str(self.observations[i].station_id)) + "  ".join(columns) + "\n"
+            out_str += "\n"
+
 
         # Write out the state vector covariance matrix
         if self.state_vect_cov is not None:
@@ -10399,6 +10496,7 @@ class Trajectory(object):
         # Keep the formal covariance from the least squares line-of-sight fit when available
         self.los_covariance = getattr(minimize_solution, 'covariance', None)
         self.los_frame = getattr(minimize_solution, 'frame', None)
+        self.los_calibration = getattr(minimize_solution, 'calibration', None)
 
         # Unpack the fitted line, or fall back to the intersecting planes seed on failure
         self.los_mini_status = bool(minimize_solution.success)
