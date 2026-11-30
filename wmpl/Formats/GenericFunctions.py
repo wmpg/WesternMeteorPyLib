@@ -424,7 +424,7 @@ def addSolverOptions(arg_parser, skip_velpart=False):
 
     if not skip_velpart:
         arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', \
-            help='Fixed part from the beginning of the meteor on which the initial velocity estimation using the sliding fit will start. Default is 0.25 (25 percent), but for noisier data this might be bumped up to 0.5.', \
+            help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. Only used with --disabledragfit. Default is 0.25, but for noisier data this might be bumped up to 0.5.', \
             type=float, default=0.25)
 
     arg_parser.add_argument('-d', '--disablemc', \
@@ -462,6 +462,20 @@ def addSolverOptions(arg_parser, skip_velpart=False):
     arg_parser.add_argument('--disableairrot', \
         help="Keep the air at rest when computing the drop of the meteor across the path, i.e. do not take the drag against the air which rotates with the Earth into account.", \
         action="store_true")
+
+    arg_parser.add_argument('--disabledragfit', \
+        help="Disable the drag-coupled timing and velocity solver and use the legacy pairwise overlap " \
+        + "solver instead.", action="store_true")
+
+    arg_parser.add_argument('--disablepreatm', \
+        help="Disable the pre-atmospheric air-column drag velocity correction applied to v_inf in the " \
+        + "orbit calculation.", action="store_true")
+
+    arg_parser.add_argument('--losfit', metavar='LOS_FIT', default='huber', \
+        choices=['huber', 'least_squares', 'angles'], \
+        help="Cost function of the line-of-sight fit. 'huber' (default) fits signed across-track angles " \
+        + "with a Huber loss seeded by smooth L1 and reports formal line uncertainties. 'least_squares' " \
+        + "uses unweighted-tail L2 on signed angles. 'angles' uses the legacy Nelder-Mead sum of angles.")
 
     arg_parser.add_argument('--gfact', metavar='GRAVITY_FACTOR', \
         help='Gravity correction factor. 1.0 by default (full correction). Can be between 0 - 1. Lower values used for lift compensation.', 

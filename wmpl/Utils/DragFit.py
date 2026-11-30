@@ -61,6 +61,7 @@ grows faster if the meteor fragments, as the fragments have a larger area per ma
 
 from __future__ import print_function, division, absolute_import
 
+import copy
 import os
 import argparse
 
@@ -68,13 +69,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import scipy.optimize
 
-from wmpl.Trajectory.Trajectory import GRAVITY_DROP_MIN_VEL, applyGravityDrop, gravityDropOrigin, \
-    gravityDropVectors, solutionDropTimeOrigin
+from wmpl.Trajectory.Trajectory import GRAVITY_DROP_MIN_VEL, applyGravityDrop, buildRampsWithGaps, \
+    findObservedWindows, gravityDropOrigin, gravityDropVectors, solutionDropTimeOrigin
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
 from wmpl.Utils.Math import findClosestPoints, vectMag
 from wmpl.Utils.Physics import GAMMA_A, ballisticCoeffMass, earthRotationSpeed, earthRotationVelocity
 from wmpl.Utils.Pickling import loadPickle
-from wmpl.Utils.TrajConversions import EARTH, cartesian2Geo, ecef2LatLonAlt
+from wmpl.Utils.TrajConversions import EARTH, cartesian2Geo, derotatedRadiantAltAz, ecef2LatLonAlt
 
 
 # Gravitational acceleration at the surface of the Earth (m/s^2)
@@ -133,7 +134,7 @@ def usedPoints(traj):
 
 class DragFit(object):
     def __init__(self, traj, n_knots=None, h_top=200000.0, penalty=1.0, drag_above=False, max_bending=5.0, \
-        max_vel_growth=0.1, knot_hts=None, knot_spread=0.0):
+        max_vel_growth=0.1, knot_hts=None, knot_spread=0.0, gap_aware=True, gap_penalty_factor=5.0):
         """ Fit the drag model to the lengths and times of the used points of the given trajectory.
 
         Arguments:
@@ -161,6 +162,11 @@ class DragFit(object):
             knot_spread: [float] Height below each of knot_hts over which the ballistic coefficient grows
                 without penalty (m). 0 by default, for a jump, which takes one step of the grid of the
                 observed part (a thousandth of its length).
+            gap_aware: [bool] Detect unobserved zero-station gaps along the trajectory and place one
+                regularized ramp across each gap rather than letting uniform knots straddle gaps. True by
+                default.
+            gap_penalty_factor: [float] Relative penalty multiplier applied to gap ramps when gap_aware is
+                True and gaps exist. 5.0 by default.
         """
 
         self.traj = traj
@@ -187,13 +193,28 @@ class DragFit(object):
         self.air_vel_grid = None
         self._initLine(h_top)
 
-        # Set the ramps of the ballistic coefficient, uniformly spaced between the first and the last point
+        # Detect observed windows and unobserved gaps across stations for gap-aware ramp placement
+        station_lens = [np.asarray(obs.state_vect_dist, dtype=np.float64)[np.asarray(obs.ignore_list) == 0] \
+            for obs in traj.observations if (not obs.ignore_station) \
+            and np.any(np.asarray(obs.ignore_list) == 0)]
+        self.windows, self.gaps = findObservedWindows(station_lens) if gap_aware else \
+            ([(self.len_first, self.len_last)], [])
+
+        # Set the ramps of the ballistic coefficient (gap-aware when unobserved gaps exist, uniform otherwise)
         if n_knots is None:
             n_knots = int(np.clip(len(self.len_data)/25, 3, 15))
 
-        self.ramp_beg = np.linspace(self.len_first, self.len_last, n_knots + 1)[:-1]
-        self.ramp_len = np.full(n_knots, (self.len_last - self.len_first)/n_knots)
-        self.pen_weight = np.ones(n_knots)
+        if gap_aware and self.gaps:
+            obs_len_grid = self.len_grid[self.i_first:self.i_last + 1]
+            self.ramp_beg, self.ramp_len, self.is_gap_ramp = buildRampsWithGaps(obs_len_grid, self.windows, \
+                self.gaps, len(self.len_data), n_knots=n_knots)
+            self.pen_weight = np.where(self.is_gap_ramp, float(gap_penalty_factor), 1.0)
+            n_knots = len(self.ramp_beg)
+        else:
+            self.ramp_beg = np.linspace(self.len_first, self.len_last, n_knots + 1)[:-1]
+            self.ramp_len = np.full(n_knots, (self.len_last - self.len_first)/n_knots)
+            self.is_gap_ramp = np.zeros(n_knots, dtype=bool)
+            self.pen_weight = np.ones(n_knots)
 
         # Add a ramp without penalty below every fragmentation between the heights of the used points
         self.knot_hts = np.array([] if knot_hts is None else knot_hts, dtype=float)
@@ -208,6 +229,7 @@ class DragFit(object):
             knot_beg, knot_len = self._knotRamps()
             self.ramp_beg = np.append(self.ramp_beg, knot_beg)
             self.ramp_len = np.append(self.ramp_len, knot_len)
+            self.is_gap_ramp = np.append(self.is_gap_ramp, np.zeros(len(self.knot_hts), dtype=bool))
             self.pen_weight = np.append(self.pen_weight, np.zeros(len(self.knot_hts)))
             n_knots += len(self.knot_hts)
 
@@ -480,7 +502,7 @@ class DragFit(object):
 
             res = scipy.optimize.least_squares(lambda p: self._residuals(np.concatenate([p, \
                 np.zeros(self.n_knots)]), 0.0)[:len(self.len_data)], p0[:3], bounds=(lower[:3], upper[:3]), \
-                loss='soft_l1', f_scale=50.0, x_scale='jac', ftol=1e-6, xtol=1e-6)
+                loss='soft_l1', f_scale=50.0, x_scale='jac', ftol=1e-8, xtol=1e-9)
 
             if (best is None) or (res.cost < best.cost):
                 best = res
@@ -504,7 +526,7 @@ class DragFit(object):
             p0 = np.clip(p0, lower + 1e-9, upper - 1e-9)
 
             res = scipy.optimize.least_squares(self._residuals, p0, args=(w_pen,), bounds=(lower, upper), \
-                loss='soft_l1', f_scale=f_scale, x_scale='jac', ftol=1e-6, xtol=1e-6, max_nfev=1000)
+                loss='soft_l1', f_scale=f_scale, x_scale='jac', ftol=1e-8, xtol=1e-9, max_nfev=1000)
 
             if (best_full is None) or (res.cost < best_full.cost):
                 best_full = res
@@ -530,7 +552,7 @@ class DragFit(object):
         w_pen = np.sqrt(penalty)*f_scale
 
         res = scipy.optimize.least_squares(self._residuals, params, args=(w_pen,), bounds=(lower, upper), \
-            loss='soft_l1', f_scale=f_scale, x_scale='jac', ftol=1e-6, xtol=1e-6, max_nfev=1000)
+            loss='soft_l1', f_scale=f_scale, x_scale='jac', ftol=1e-8, xtol=1e-9, max_nfev=1000)
 
         self.params = res.x
 
@@ -1140,6 +1162,189 @@ class DragFit(object):
 
 
 
+    def groundVelocityAtLength(self, len_arr):
+        """ Compute the velocities relative to the ground at the given lengths along the trajectory.
+
+        Arguments:
+            len_arr: [float or ndarray] Lengths along the trajectory from the state vector (m).
+
+        Return:
+            [ndarray] Velocities relative to the ground (m/s), NaN outside the modelled part.
+        """
+
+        len_arr = np.atleast_1d(len_arr)
+
+        # Compute the modelled motion at the given lengths
+        vel = self.velocityAtLength(len_arr)
+
+        # Fixed-station solutions already report speeds relative to the ground
+        if getattr(self.traj, 'orbit_los_success', True) is False:
+            return vel
+
+        time_arr = self.timeAtLength(len_arr)
+        eci_arr = self.eciAtLength(len_arr)
+        radiant_arr = self.radiantAtLength(len_arr)
+
+        vel_norot = np.full(len(len_arr), np.nan)
+        for i in range(len(len_arr)):
+
+            # Skip the points outside the modelled part
+            if not (np.isfinite(vel[i]) and np.isfinite(time_arr[i])):
+                continue
+
+            # Derotate the velocity, with the ECI coordinates in the epoch of date
+            jd = self.traj.jdt_ref + time_arr[i]/86400.0
+            lat, lon, _ = cartesian2Geo(jd, *eci_arr[i])
+            _, _, vel_norot[i] = derotatedRadiantAltAz(vel[i]*radiant_arr[i], eci_arr[i], jd, lat, lon)
+
+
+        return vel_norot
+
+
+
+    def airDensityAtLength(self, len_arr):
+        """ Compute the air density used by the model at the given lengths along the trajectory.
+
+        Arguments:
+            len_arr: [float or ndarray] Lengths along the trajectory from the state vector (m).
+
+        Return:
+            [ndarray] Air densities (kg/m^3).
+        """
+
+        return np.exp(np.interp(self.heightAtLength(len_arr), self.ht_atm, self.log_rho_atm))
+
+
+
+    def decelerationAtLength(self, len_arr):
+        """ Compute the deceleration K*rho*v**2 - g_along of the model at the given lengths along the
+            trajectory, with the speed v relative to the air.
+
+        Arguments:
+            len_arr: [float or ndarray] Lengths along the trajectory from the state vector (m).
+
+        Return:
+            [ndarray] Decelerations (m/s^2), positive when the meteor slows down, NaN outside the modelled
+                part.
+        """
+
+        len_arr = np.atleast_1d(len_arr)
+
+        # Take the drag, which acts on the speed relative to the air, and the gravity along the path
+        k_arr, _ = self.ballisticCoeffAtLength(len_arr)
+        vel = self.velocityAtLength(len_arr) - getattr(self, 'v_rotation', 0.0)
+        g_along = np.interp(len_arr, self.len_grid, self.g_grid)
+
+        return k_arr*self.airDensityAtLength(len_arr)*vel*np.abs(vel) - g_along
+
+
+
+    def _motionGradients(self, coord_arr, by_time):
+        """ Compute the derivatives of the velocity and of the time or the length with respect to the
+            parameters by finite differences, with the gravity drop kept fixed.
+
+        Arguments:
+            coord_arr: [ndarray] Lengths along the trajectory from the state vector (m), or times (s).
+            by_time: [bool] If True, coord_arr are times and the derivatives of the lengths are computed. If
+                False, coord_arr are lengths and the derivatives of the times are computed.
+
+        Return:
+            (grad_vel, grad_coord):
+                - grad_vel: [ndarray] Derivatives of the velocities, one row per point.
+                - grad_coord: [ndarray] Derivatives of the times or the lengths, one row per point.
+        """
+
+        def motionAtParams(params):
+
+            # Solve the motion on a copy, which keeps this fit unchanged
+            drag_fit = copy.copy(self)
+            drag_fit.params = params
+            drag_fit._solveFull()
+
+            # Interpolate the velocity and the time or the length at the given points
+            valid = drag_fit._valid
+            if by_time:
+                x_arr, y_arr = drag_fit.time_grid[valid], drag_fit.len_grid[valid]
+            else:
+                x_arr, y_arr = drag_fit.len_grid[valid], drag_fit.time_grid[valid]
+
+            vel = np.interp(coord_arr, x_arr, drag_fit.vel_grid[valid], left=np.nan, right=np.nan)
+            coord = np.interp(coord_arr, x_arr, y_arr, left=np.nan, right=np.nan)
+
+            return np.column_stack([vel, coord])
+
+
+        # Solve the motion with the fitted parameters
+        n_params = len(self.params)
+        params_std = np.sqrt(np.maximum(np.diag(self.params_cov), 0.0))
+        nominal = motionAtParams(self.params)
+
+        grad = np.zeros((len(coord_arr), 2, n_params))
+        for j in range(n_params):
+
+            # Step by a tenth of the uncertainty of the parameter, capped at a local linear scale
+            step_max = 1e-3*max(abs(self.params[j]), 1.0) if (j == 1) else 1e-3
+            step = 0.1*params_std[j]
+            if not (np.isfinite(step) and (step > 0)):
+                step = 1e-6*max(abs(self.params[j]), 1.0)
+            step = min(step, step_max)
+
+            params_step = np.zeros(n_params)
+            params_step[j] = step
+            plus = motionAtParams(self.params + params_step)
+            minus = motionAtParams(self.params - params_step)
+
+            # Take central differences, one-sided where a step leaves the modelled part
+            grad_j = (plus - minus)/(2*step)
+            grad_j = np.where(np.isnan(minus), (plus - nominal)/step, grad_j)
+            grad_j = np.where(np.isnan(plus), (nominal - minus)/step, grad_j)
+            grad[:, :, j] = grad_j
+
+
+        return grad[:, 0, :], grad[:, 1, :]
+
+
+
+    def motionStdAtLength(self, len_arr):
+        """ Compute the uncertainties of the velocity and of the time at the given lengths along the
+            trajectory, from the covariance of the parameters (the noise of the points only).
+
+        Arguments:
+            len_arr: [float or ndarray] Lengths along the trajectory from the state vector (m).
+
+        Return:
+            (vel_std, time_std):
+                - vel_std: [ndarray] Standard deviations of the velocities (m/s), NaN outside the modelled
+                    part and infinite if they depend on a direction not constrained by the data.
+                - time_std: [ndarray] Standard deviations of the times (s).
+        """
+
+        grad_vel, grad_time = self._motionGradients(np.atleast_1d(len_arr).astype(np.float64), False)
+
+        return self._paramStd(grad_vel), self._paramStd(grad_time)
+
+
+
+    def motionStdAtTime(self, time_arr):
+        """ Compute the uncertainties of the velocity and of the length along the trajectory at the given
+            times, from the covariance of the parameters (the noise of the points only).
+
+        Arguments:
+            time_arr: [float or ndarray] Times relative to the reference Julian date (s).
+
+        Return:
+            (vel_std, len_std):
+                - vel_std: [ndarray] Standard deviations of the velocities (m/s), NaN outside the modelled
+                    part and infinite if they depend on a direction not constrained by the data.
+                - len_std: [ndarray] Standard deviations of the lengths along the trajectory (m).
+        """
+
+        grad_vel, grad_len = self._motionGradients(np.atleast_1d(time_arr).astype(np.float64), True)
+
+        return self._paramStd(grad_vel), self._paramStd(grad_len)
+
+
+
     def ballisticCoeffGrowth(self):
         """ Compute the growth of the ballistic coefficient between the first and the last observed point,
             and the equivalent mass loss of a single body.
@@ -1250,7 +1455,7 @@ class DragFit(object):
 
             # Compute the dynamic pressure at the beginning of the segment
             rho_beg = np.exp(np.interp(ht_seg[0], self.ht_atm, self.log_rho_atm))
-            dyn_pres = rho_beg*vel_seg[0]**2
+            dyn_pres = rho_beg*self.groundVelocityAtLength(len_seg[0])[0]**2
 
             # Compute the growth of K within the segment from all the ramps which overlap it, and its
             #   significance
@@ -1271,6 +1476,8 @@ class DragFit(object):
 
         out.append("The star * marks the segments where K grows significantly (more than 2 sigma). K std " \
             + "is the relative uncertainty of K at the segment end.")
+        out.append("Dyn pres is the dynamic pressure rho*v^2 at the segment beginning, with the velocity " \
+            + "relative to the air, assumed at rest relative to the ground.")
         out.append("The final dynamic mass is the mass of the leading body at the last point for the " \
             + "assumed Gamma*A and density, m = (Gamma*A/(K*rho_m^(2/3)))^3. Only the uncertainty of K is " \
             + "propagated.")
@@ -1376,6 +1583,14 @@ def plotDragFit(drag_fit, show=True, gamma_a=None, bulk_density=BULK_DENSITY):
 
     fig, (ax_ht, ax_vel, ax_k) = plt.subplots(ncols=3, sharey=True, figsize=(14, 5))
 
+    # Shade and hatch unobserved gaps when present
+    for idx_g, (g_beg, g_end) in enumerate(getattr(drag_fit, 'gaps', [])):
+        h0, h1 = drag_fit.heightAtLength(np.array([g_beg, g_end]))/1000.0
+        lbl = 'Unobserved gap' if idx_g == 0 else None
+        for ax_g in (ax_ht, ax_vel, ax_k):
+            ax_g.axhspan(min(h0, h1), max(h0, h1), facecolor='tab:orange', edgecolor='tab:orange', \
+                hatch='xxx', alpha=0.18, linewidth=0.0, label=(lbl if ax_g is ax_ht else None), zorder=1)
+
     # Plot the station data
     for obs in traj.observations:
 
@@ -1463,8 +1678,9 @@ def plotDragFit(drag_fit, show=True, gamma_a=None, bulk_density=BULK_DENSITY):
     time_margin = 0.2*(time_end - time_beg)
     ax_ht.set_xlim(time_beg - time_margin, time_end + time_margin)
 
+    # Limit the velocity axis by the finite observed velocities, which are NaN between points at the same time
     vel_obs = np.concatenate([obs.velocities[1:] for obs in traj.observations if not obs.ignore_station])
-    ax_vel.set_xlim(0, 1.2*np.percentile(vel_obs, 95)/1000)
+    ax_vel.set_xlim(0, 1.2*np.percentile(vel_obs[np.isfinite(vel_obs)], 95)/1000)
 
     ax_k.set_xscale('log')
     ax_k.set_xlim(k_min, k_max)
