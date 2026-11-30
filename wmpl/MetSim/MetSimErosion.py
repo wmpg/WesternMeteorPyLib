@@ -724,8 +724,11 @@ def erodeIntoGrains(const, frag, eroded_mass):
 
 
 def releaseGrainRemainder(const, frag):
-    """ Release the fractions of a grain left in the mass bins of an eroding fragment, as daughter fragments
-        which stand for a fraction of a grain, so that all of the eroded mass is released.
+    """ Release the fractions of a grain left in the mass bins of an eroding fragment as whole grains, so that
+        all of the eroded mass is released. The fraction of a grain in a bin is moved to the next smaller bin,
+        going from the largest grains to the smallest, and the grains are counted for all of the fragments
+        the eroding fragment stands for. What is left after the smallest bin, less than one smallest grain,
+        is released as a daughter which stands for a fraction of the smallest grain.
 
     Arguments:
         const: [object] Constants instance.
@@ -742,9 +745,28 @@ def releaseGrainRemainder(const, frag):
         _, _, mass_max, _, bins_per_10mass = frag.erosion_bin_params
         mass_bin_coeff = 10**(-1.0/bins_per_10mass)
 
+        leftover_mass = 0.0
         for i, n_grains in enumerate(frag.erosion_bin_counts):
-            if n_grains > 0:
-                frag_children.append(spawnGrains(const, frag, mass_max*mass_bin_coeff**i, n_grains))
+
+            # Count the grains in the bin for all of the fragments, with the mass moved from the larger bin
+            m_grain = mass_max*mass_bin_coeff**i
+            n_grains_bin = frag.n_grains*n_grains + leftover_mass/m_grain
+
+            # Move the fraction of a grain to the next smaller bin
+            n_grains_bin_round = int(math.floor(n_grains_bin))
+            leftover_mass = (n_grains_bin - n_grains_bin_round)*m_grain
+
+            # Release the whole grains, which are already counted for all of the fragments
+            if n_grains_bin_round > 0:
+                frag_child = spawnGrains(const, frag, m_grain, 1)
+                frag_child.n_grains = n_grains_bin_round
+                frag_children.append(frag_child)
+
+        # Release the mass left after the smallest bin as a fraction of the smallest grain
+        if leftover_mass > 0:
+            frag_child = spawnGrains(const, frag, m_grain, 1)
+            frag_child.n_grains = leftover_mass/m_grain
+            frag_children.append(frag_child)
 
         frag.erosion_bin_counts = None
         frag.erosion_bin_params = None
@@ -1317,8 +1339,9 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
             - brightest_height: [float] Height of the brightest fragment (m).
             - brightest_length: [float] Length of the brightest fragment along the path (m).
             - brightest_vel: [float] Velocity of the brightest fragment (m/s).
-            - leading_frag_height: [float] Height of the leading fragment (m), None if no fragment was
-                active.
+            - leading_frag_height: [float] Height of the leading fragment, the front-most of the fragments
+                which stand for at least one whole grain, or of all fragments if none does (m), None if no
+                fragment was active.
             - leading_frag_length: [float] Length of the leading fragment along the path (m), None if no
                 fragment was active.
             - leading_frag_vel: [float] Velocity of the leading fragment (m/s), None if no fragment was

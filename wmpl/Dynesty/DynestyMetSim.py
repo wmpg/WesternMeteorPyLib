@@ -632,11 +632,14 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
     # check if 'const' in the object obs_data.keys()
     if hasattr(obs_data, 'const'):
 
+        # Interpolate only up to the first rise or the end of the leading fragment
+        n_descent = leadingFragmentDescent(obs_data)
+
         ax0.plot(obs_data.abs_magnitude, obs_data.leading_frag_height_arr/1000, '--', color='black', linewidth=0.5, label='No Noise', zorder=2)
         # inerpoate the abs_magnitude_arr to the leading_frag_height_arr
         no_noise_mag = np.interp(obs_data.height_lum, 
-                                        np.flip(obs_data.leading_frag_height_arr), 
-                                        np.flip(obs_data.abs_magnitude))
+                                        np.flip(obs_data.leading_frag_height_arr[:n_descent]), 
+                                        np.flip(obs_data.abs_magnitude[:n_descent]))
         ax0.legend()
         # make the difference between the no_noise_mag and the obs_data.abs_magnitude
         diff_mag = no_noise_mag - obs_data.absolute_magnitudes
@@ -656,8 +659,8 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         
         # interpolate to make sure they are the same length and discard points after height starts increasing if it does at any point obs_metsim_obj.traj.observations[0].model_ht
         no_noise_lum = np.interp(obs_data.height_lum, 
-                                        np.flip(obs_data.leading_frag_height_arr), 
-                                        np.flip(obs_data.luminosity_arr))
+                                        np.flip(obs_data.leading_frag_height_arr[:n_descent]), 
+                                        np.flip(obs_data.luminosity_arr[:n_descent]))
 
         # make the difference between the no_noise_intensity and the obs_data.luminosity_arr
         diff_lum = obs_data.luminosity - no_noise_lum
@@ -673,8 +676,8 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
 
         # inerpoate the velocity_arr to the leading_frag_time_arr
         no_noise_vel = np.interp(obs_data.height_lag,
-                                    np.flip(obs_data.leading_frag_height_arr),
-                                    np.flip(obs_data.leading_frag_vel_arr))
+                                    np.flip(obs_data.leading_frag_height_arr[:n_descent]),
+                                    np.flip(obs_data.leading_frag_vel_arr[:n_descent]))
         
         # make the difference between the no_noise_vel and the obs_data.velocities
         diff_vel = obs_data.velocities - no_noise_vel
@@ -690,8 +693,8 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
 
         # inerpoate the lag_arr to the leading_frag_time_arr
         no_noise_lag = np.interp(obs_data.height_lag,
-                                    np.flip(obs_data.leading_frag_height_arr),
-                                    np.flip(lag_no_noise))
+                                    np.flip(obs_data.leading_frag_height_arr[:n_descent]),
+                                    np.flip(lag_no_noise[:n_descent]))
         
         # make the difference between the no_noise_lag and the obs_data.lag
         diff_lag = obs_data.lag - no_noise_lag 
@@ -716,10 +719,13 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         ax0.plot(sim_data.abs_magnitude, sim_data.leading_frag_height_arr/1000, color=color_sim, label=label_sim)
         ax0.legend()
         
+        # Interpolate only up to the first rise or the end of the leading fragment
+        n_descent = leadingFragmentDescent(sim_data)
+
         # inerpoate the abs_magnitude_arr to the leading_frag_height_arr
         sim_mag = np.interp(obs_data.height_lum, 
-                                        np.flip(sim_data.leading_frag_height_arr), 
-                                        np.flip(sim_data.abs_magnitude))
+                                        np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
+                                        np.flip(sim_data.abs_magnitude[:n_descent]))
         
         # make the difference between the no_noise_mag and the obs_data.abs_magnitude
         sim_diff_mag = sim_mag - obs_data.absolute_magnitudes
@@ -734,8 +740,8 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
 
         # interpolate to make sure they are the same length and discard points after height starts increasing if it does at any point obs_metsim_obj.traj.observations[0].model_ht
         sim_lum = np.interp(obs_data.height_lum, 
-                                        np.flip(sim_data.leading_frag_height_arr), 
-                                        np.flip(sim_data.luminosity_arr))
+                                        np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
+                                        np.flip(sim_data.luminosity_arr[:n_descent]))
         
         # make the difference between the no_noise_intensity and the obs_data.luminosity_arr
         sim_diff_lum = obs_data.luminosity - sim_lum
@@ -754,8 +760,8 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
 
         # inerpoate the velocity_arr to the leading_frag_time_arr
         sim_vel = np.interp(obs_data.height_lag,
-                                    np.flip(sim_data.leading_frag_height_arr),
-                                    np.flip(sim_data.leading_frag_vel_arr))
+                                    np.flip(sim_data.leading_frag_height_arr[:n_descent]),
+                                    np.flip(sim_data.leading_frag_vel_arr[:n_descent]))
         
         # make the difference between the no_noise_vel and the obs_data.velocities
         sim_diff_vel = obs_data.velocities - sim_vel
@@ -1672,10 +1678,13 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
 
         best_line, = ax_lag.plot(sim_lag, sim_data.leading_frag_height_arr/1000, color=color_sim, label=label_sim)
         
+        # Interpolate only up to the first rise or the end of the leading fragment
+        n_descent = leadingFragmentDescent(sim_data)
+
         # RESIDUALS (interpolated at obs heights)
-        lum_res = obs_data.luminosity - np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr), np.flip(sim_data.luminosity_arr))
-        mag_res = np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr), np.flip(sim_data.abs_magnitude)) - obs_data.absolute_magnitudes
-        vel_res = (obs_data.velocities - np.interp(obs_data.height_lag, np.flip(sim_data.leading_frag_height_arr), np.flip(sim_data.leading_frag_vel_arr)))/1000
+        lum_res = obs_data.luminosity - np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.luminosity_arr[:n_descent]))
+        mag_res = np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.abs_magnitude[:n_descent])) - obs_data.absolute_magnitudes
+        vel_res = (obs_data.velocities - np.interp(obs_data.height_lag, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.leading_frag_vel_arr[:n_descent])))/1000
         lag_res = obs_data.length - len_sim
 
         # ax_lum_res.plot(lum_res, obs_data.height_lum/1000, '.', color=color_sim)
@@ -2059,10 +2068,13 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     # rho_low95_approx, rho_median_approx, rho_high95_approx = _quantile(rho_total_arr, [0.025, 0.5, 0.975], weights=weights)
     print(f"Approx. mass weighted $\\rho$ : {rho_median_approx:.2f} 95CI ({rho_low95_approx:.2f} - {rho_high95_approx:.2f}) kg/m^3")
 
+    # Interpolate only up to the first rise or the end of the leading fragment
+    n_descent = leadingFragmentDescent(best_guess_obj_plot)
+
     # inerpoate the abs_magnitude_arr to the leading_frag_height_arr
     sim_mag = np.interp(obs_data.height_lum, 
-                                    np.flip(best_guess_obj_plot.leading_frag_height_arr), 
-                                    np.flip(best_guess_obj_plot.abs_magnitude))
+                                    np.flip(best_guess_obj_plot.leading_frag_height_arr[:n_descent]), 
+                                    np.flip(best_guess_obj_plot.abs_magnitude[:n_descent]))
     
     # make the difference between the no_noise_mag and the obs_data.abs_magnitude
     sim_diff_mag = sim_mag - obs_data.absolute_magnitudes
@@ -4682,8 +4694,11 @@ class ObservationData:
                            (self.v_init*(self.time_arr - self.time_arr[index]))
             lag_no_noise -= lag_no_noise[index]
 
+            # Interpolate only up to the first rise or the end of the leading fragment
+            n_descent = leadingFragmentDescent(self)
+
             # Interpolate to align with observed height_lag
-            self.lag = np.interp(self.height_lag, np.flip(self.leading_frag_height_arr), np.flip(lag_no_noise)) + np.random.normal(loc=0, scale=self.noise_lag, size=len(time_sampled_lag))
+            self.lag = np.interp(self.height_lag, np.flip(self.leading_frag_height_arr[:n_descent]), np.flip(lag_no_noise[:n_descent])) + np.random.normal(loc=0, scale=self.noise_lag, size=len(time_sampled_lag))
 
             self.length = len_interpol(time_sampled_lag) 
             self.length = self.length - self.length[0]
@@ -6259,19 +6274,22 @@ def leadingFragmentDescent(simulation_results):
     """ Count the time steps of the simulation before the first rise of the leading fragment. When the
         leading fragment ends while fragments behind it still fly, the next one takes the lead higher up. The
         observed heights are mapped onto the heights of the leading fragment by interpolation, which needs
-        them to fall, so the simulation is compared with the observations only up to the first rise.
+        them to fall, so the simulation is compared with the observations only up to the first rise. The
+        height of the leading fragment is NaN if no fragment is active, so the simulation is also taken only
+        up to the first NaN height.
 
     Arguments:
         simulation_results: [SimulationResults object] Simulation results.
 
     Return:
-        n_descent: [int] Number of time steps before the first rise of the leading fragment.
+        n_descent: [int] Number of time steps before the first rise or the end of the leading fragment.
     """
 
     ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
 
-    # Find the first time step on which the leading fragment is higher than on the step before
-    rises = np.flatnonzero(np.diff(ht_arr) > 0)
+    # Find the first time step on which the leading fragment is higher than on the step before, or on which
+    #   there is no leading fragment
+    rises = np.flatnonzero((np.diff(ht_arr) > 0) | np.isnan(ht_arr[1:]))
     if len(rises):
         return rises[0] + 1
 
