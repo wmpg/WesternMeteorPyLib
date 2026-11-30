@@ -1120,125 +1120,108 @@ class TrajectoryCorrelator(object):
         return successful_traj_fit
 
     def mergeBrokenCandidates(self, candidate_trajectories):
-        ### Merge all candidate trajectories which share the same observations ###
+        """ Merge candidate trajectories which share observations. Candidates are merged in groups, so a
+            candidate which shares observations with any member of a group joins the whole group. Two candidates
+            which share two or more observations are always merged, and those which share only one observation
+            are merged only if their mean intersecting planes radiants are close.
+
+        Arguments:
+            candidate_trajectories: [list] Candidates, each a list of [obs, met_obs, plane_intersection] entries.
+
+        Return:
+            (merged_candidate_trajectories, total_obs_used):
+                - merged_candidate_trajectories: [list] Merged candidates, each observation only once.
+                - total_obs_used: [int] Number of observations in all merged candidates.
+        """
+
         log.info("")
         log.info("---------------------------")
         log.info("3) MERGING BROKEN OBSERVATIONS")
         log.info("---------------------------")
-        log.info(f"Initially {len(candidate_trajectories)} candidates")
-        merged_candidate_trajectories = []
-        merged_indices = []
-        total_obs_used = 0
-        for i, traj_cand_ref in enumerate(candidate_trajectories):
+        log.info("Initially {:d} candidates".format(len(candidate_trajectories)))
 
-            # Skip candidate trajectories that have already been merged
-            if i in merged_indices:
-                continue
+        n_cand = len(candidate_trajectories)
 
-            
-            # Stop the search if the end has been reached
-            if (i + 1) == len(candidate_trajectories):
-                merged_candidate_trajectories.append(traj_cand_ref)
-                total_obs_used += len(traj_cand_ref)
-                break
+        # Take the time of the reference observation of each candidate, which is the last entry
+        cand_dts = [traj_cand[-1][1].mean_dt for traj_cand in candidate_trajectories]
+        cand_ids = [set(entry[1].id for entry in traj_cand) for traj_cand in candidate_trajectories]
 
+        # Compute the mean intersecting planes radiant of each candidate
+        cand_radiants = []
+        for traj_cand in candidate_trajectories:
+            plane_radiants = [entry[2].radiant_eq for entry in traj_cand]
+            cand_radiants.append((meanAngle([ra for ra, _ in plane_radiants]), \
+                np.mean([dec for _, dec in plane_radiants])))
 
-            # Get the mean time of the reference observation
-            ref_mean_dt = traj_cand_ref[0][1].mean_dt
+        # Group the candidates with a union-find structure
+        parents = list(range(n_cand))
 
-            obs_list_ref = [entry[1] for entry in traj_cand_ref]
-            merged_candidate = []
+        def findRoot(k):
+            while parents[k] != k:
+                parents[k] = parents[parents[k]]
+                k = parents[k]
+            return k
 
-            # Compute the mean radiant of the reference solution
-            plane_radiants_ref = [entry[2].radiant_eq for entry in traj_cand_ref]
-            ra_mean_ref = meanAngle([ra for ra, _ in plane_radiants_ref])
-            dec_mean_ref = np.mean([dec for _, dec in plane_radiants_ref])
+        # Visit the candidates in time order so the search can stop beyond the time window
+        time_order = sorted(range(n_cand), key=lambda k: cand_dts[k])
+        for pos, i in enumerate(time_order):
+            for j in time_order[(pos + 1):]:
 
-
-            # Check for pairs
-            found_first_pair = False
-            for j, traj_cand_test in enumerate(candidate_trajectories[(i + 1):]):
-                # Skip same observations
-                if traj_cand_ref[0] == traj_cand_test[0]:
-                    continue
-
-
-                # Get the mean time of the test observation
-                test_mean_dt = traj_cand_test[0][1].mean_dt
-
-                # Make sure the observations that are being compared are within the time window
-                time_diff = (test_mean_dt - ref_mean_dt).total_seconds()
-                if abs(time_diff) > self.traj_constraints.max_toffset:
-                    continue
-
-
-                # Break the search if the time went beyond the search. This can be done as observations 
-                #   are ordered in time
-                if time_diff > self.traj_constraints.max_toffset:
+                # Stop the search beyond the time window
+                if (cand_dts[j] - cand_dts[i]).total_seconds() > self.traj_constraints.max_toffset:
                     break
 
-
-
-                # Create a list of observations
-                obs_list_test = [entry[1] for entry in traj_cand_test]
-
-                # Check if there any any common observations between candidate trajectories and merge them
-                #   if that is the case
-                found_match = False
-                test_ids = [x.id for x in obs_list_test]
-                for obs1 in obs_list_ref:
-                    if obs1.id in test_ids:
-                        found_match = True
-                        break
-
-
-                # Compute the mean radiant of the reference solution
-                plane_radiants_test = [entry[2].radiant_eq for entry in traj_cand_test]
-                ra_mean_test = meanAngle([ra for ra, _ in plane_radiants_test])
-                dec_mean_test = np.mean([dec for _, dec in plane_radiants_test])
-
-                # Skip the merging attempt if the estimated radiants are too far off
-                if np.degrees(angleBetweenSphericalCoords(dec_mean_ref, ra_mean_ref, dec_mean_test, ra_mean_test)) > self.traj_constraints.max_merge_radiant_angle:
+                # Only candidates which share observations can be merged
+                n_shared = len(cand_ids[i] & cand_ids[j])
+                if n_shared == 0:
                     continue
 
+                # With only one shared observation, also require the radiants to be close
+                if n_shared == 1:
 
-                # Add the candidate trajectory to the common list if a match has been found
-                if found_match:
+                    ra_i, dec_i = cand_radiants[i]
+                    ra_j, dec_j = cand_radiants[j]
+                    rad_dist = np.degrees(angleBetweenSphericalCoords(dec_i, ra_i, dec_j, ra_j))
+                    if rad_dist > self.traj_constraints.max_merge_radiant_angle:
+                        continue
 
-                    ref_stations = [obs.station_code for obs in obs_list_ref]
+                # Join the groups of both candidates
+                root_i, root_j = findRoot(i), findRoot(j)
+                if root_i != root_j:
+                    parents[max(root_i, root_j)] = min(root_i, root_j)
 
-                    # Add observations that weren't present in the reference candidate
-                    for entry in traj_cand_test:
+        # Collect the groups, keeping the order of the candidates
+        groups = {}
+        for k in range(n_cand):
+            groups.setdefault(findRoot(k), []).append(k)
 
-                        # Make sure the added observation is not already added
-                        if entry[1] not in obs_list_ref:
+        merged_candidate_trajectories = []
+        total_obs_used = 0
+        for root in sorted(groups.keys()):
 
-                            # Print the reference and the merged radiants
-                            if not found_first_pair:
-                                log.info("")
-                                log.info("------")
-                                log.info("Reference time: {:s}".format(str(ref_mean_dt)))
-                                log.info("Reference stations: {:s}".format(", ".join(sorted(ref_stations))))
-                                log.info("Reference radiant: RA = {:.2f}, Dec = {:.2f}".format(np.degrees(ra_mean_ref), np.degrees(dec_mean_ref)))
-                                log.info("")
-                                found_first_pair = True
+            members = groups[root]
 
-                            log.info("Merging: {:s} {:s}".format(str(entry[1].mean_dt), str(entry[1].station_code)))
-                            traj_cand_ref.append(entry)
+            # Add every observation only once, as the first candidate which used it saw it
+            merged_candidate = []
+            added_ids = set()
+            for k in members:
+                for entry in candidate_trajectories[k]:
+                    if entry[1].id not in added_ids:
+                        merged_candidate.append(entry)
+                        added_ids.add(entry[1].id)
 
-                            log.info("Merged radiant:    RA = {:.2f}, Dec = {:.2f}".format(np.degrees(ra_mean_test), np.degrees(dec_mean_test)))
+            if len(members) > 1:
+                log.info("")
+                log.info("------")
+                log.info("Merged {:d} candidates at {:s}".format(len(members), str(cand_dts[members[0]])))
+                log.info("Stations: {:s}".format(", ".join(sorted(entry[1].station_code \
+                    for entry in merged_candidate))))
 
-                    # Mark that the current index has been processed
-                    merged_indices.append(i + j + 1)
-
-            # Add the reference candidate observations to the list
-            merged_candidate += traj_cand_ref
-            total_obs_used += len(traj_cand_ref)
-
-            # Add the merged observation to the final list
             merged_candidate_trajectories.append(merged_candidate)
+            total_obs_used += len(merged_candidate)
 
-        log.info(f"After merging, there are {len(merged_candidate_trajectories)} candidates")
+        log.info("After merging, there are {:d} candidates".format(len(merged_candidate_trajectories)))
+
         return merged_candidate_trajectories, total_obs_used
 
 
