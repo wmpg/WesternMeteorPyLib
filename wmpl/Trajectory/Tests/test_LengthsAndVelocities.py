@@ -15,6 +15,7 @@ matplotlib.use('Agg')
 from wmpl.Trajectory.Trajectory import jacchiaLagFunc
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_DURATION, STRAIGHT_N_POINTS, \
     STRAIGHT_V_INIT, observeStraightMeteor
+from wmpl.Utils.Math import medianStddev
 
 
 # Noise of the measurements (rad), 20 arcsec
@@ -119,9 +120,35 @@ def testIgnoredPicksAreNotFittedForTheStation():
 
 
 
+def ignoreSlowStation(obs):
+    """ Run the clock of station C 30% slow and ignore the station. """
+
+    if obs.station_id == 'C':
+        obs.time_data = 1.3*obs.time_data
+        obs.ignore_station = True
+
+
+
+def testIgnoredStationDoesNotSetTheMedianVelocity():
+    """ Check that without timing estimation, the legacy solver takes the initial velocity and its standard
+        deviation as the median of the used stations only. Before the fix, the ignored station C with a slow
+        clock was in the median too.
+    """
+
+    traj = observeEdited(edit=ignoreSlowStation, drag_fit_timing=False, estimate_timing_vel=False).run()
+
+    used = [obs for obs in traj.observations if not obs.ignore_station]
+    assert [obs.station_id for obs in used] == ['A', 'B']
+
+    assert abs(traj.v_init - np.median([obs.v_init for obs in used])) < 1e-6
+    assert abs(traj.v_init_stddev - medianStddev([obs.v_init_stddev for obs in used])) < 1e-9
+
+
+
 if __name__ == "__main__":
 
     testLengthsAreSignedAlongTheMotion()
     testIgnoredPicksAreNotFittedForTheStation()
+    testIgnoredStationDoesNotSetTheMedianVelocity()
 
     print("All tests passed.")

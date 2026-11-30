@@ -6955,8 +6955,12 @@ class Trajectory(object):
 
         """
 
-        # Take the initial velocity as the median velocity between all sites
-        v_init_list = np.array([obs.v_init for obs in observations if obs.v_init is not None])
+        # Take the initial velocity as the median velocity of the used sites, or of all sites if none is used
+        v_init_obs = [obs for obs in observations if (obs.v_init is not None) and (not obs.ignore_station)]
+        if not v_init_obs:
+            v_init_obs = [obs for obs in observations if obs.v_init is not None]
+
+        v_init_list = np.array([obs.v_init for obs in v_init_obs])
         v_init = np.median(v_init_list)
         vel_stddev = 0
 
@@ -6970,7 +6974,7 @@ class Trajectory(object):
             self.timing_res = timingResiduals(np.zeros(1), observations, fixed_time_dict, weights=weights)
 
             # Compute the standard deviation of the median velocity from the fits of individual stations
-            vel_stddev = medianStddev([obs.v_init_stddev for obs in observations if obs.v_init is not None])
+            vel_stddev = medianStddev([obs.v_init_stddev for obs in v_init_obs])
 
             return True, np.zeros(2), v_init, vel_stddev, time_diffs, observations
 
