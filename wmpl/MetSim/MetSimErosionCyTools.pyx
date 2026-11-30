@@ -1368,13 +1368,14 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
             - brightest_length: [float] Length of the brightest fragment along the path (m).
             - brightest_vel: [float] Velocity of the brightest fragment (m/s).
             - leading_frag_height: [float] Height of the leading fragment, the front-most of the fragments
-                which stand for at least one whole grain (m), None if no such fragment was active.
+                which stand for at least one whole grain, or of all fragments if none does (m), None if no
+                fragment was active.
             - leading_frag_length: [float] Length of the leading fragment along the path (m), None if no
-                fragment which stands for at least one whole grain was active.
-            - leading_frag_vel: [float] Velocity of the leading fragment (m/s), None if no fragment which
-                stands for at least one whole grain was active.
+                fragment was active.
+            - leading_frag_vel: [float] Velocity of the leading fragment (m/s), None if no fragment was
+                active.
             - leading_frag_dyn_press: [float] Dynamic pressure on the leading fragment (Pa), None if no
-                fragment which stands for at least one whole grain was active.
+                fragment was active.
             - mass_total_active: [float] Mass of all active fragments, also in their mass bins (kg).
             - main_mass: [float] Mass of the main fragment (kg).
             - main_height: [float] Height of the main fragment (m).
@@ -1426,9 +1427,11 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     cdef list fragments_active_at_tick_start
     cdef dict fragmentation_entry_by_id
 
-    # Fragment in the loop, the leading fragment, and the indices in the fragments and in a light curve
+    # Fragment in the loop, the leading fragment, the front-most fragment of any number of grains, and the
+    #   indices in the fragments and in a light curve
     cdef FragmentCy frag
     cdef FragmentCy leading_frag = None
+    cdef FragmentCy front_frag = None
     cdef Py_ssize_t i, n_data
 
     # Results of the Runge-Kutta integration of a fragment, written by ablationStepRK4C
@@ -1795,6 +1798,10 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     for frag_obj in fragments_active_at_tick_start:
         frag = <FragmentCy?>frag_obj
 
+        # Keep the front-most fragment of any number of grains
+        if (front_frag is None) or (frag.length > front_frag.length):
+            front_frag = frag
+
         # Only a fragment which stands for at least one whole grain can lead, as a fraction of a grain is
         #   only the expected value of the grains left in the mass bins of an eroding fragment
         if frag.n_grains_double < 1.0:
@@ -1802,6 +1809,10 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
 
         if (leading_frag is None) or (frag.length > leading_frag.length):
             leading_frag = frag
+
+    # If only fractions of a grain fly, the front-most of them leads, as all of the light comes from them
+    if leading_frag is None:
+        leading_frag = front_frag
 
     # Take the parameters of the leading fragment
     if leading_frag is not None:

@@ -179,14 +179,14 @@ def testFirstRiseOfTheLeadingFragmentIsFound():
 
 
 def testEndOfTheLeadingFragmentIsLeftOut():
-    """ Check that a simulation in which only fractions of a grain fly after the leading fragment ends, so
-        that there is no leading fragment and its height is NaN, is compared with the observations up to the
-        end of the leading fragment.
+    """ Check that a simulation in which no fragment flies for some steps after the leading fragment ends,
+        so that there is no leading fragment and its height is NaN, is compared with the observations up to
+        the end of the leading fragment.
     """
 
     sim = makeRisingSim()
 
-    # Only fractions of a grain fly after the leading fragment ends
+    # No fragment flies after the leading fragment ends
     sim.leading_frag_height_arr[32:] = np.nan
     sim.leading_frag_length_arr[32:] = np.nan
     sim.leading_frag_vel_arr[32:] = np.nan

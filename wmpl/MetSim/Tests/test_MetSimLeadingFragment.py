@@ -5,7 +5,8 @@ speed. The tests check that:
     - the fractions are released as whole grains, with the fraction of a grain moved to the next smaller bin,
         and only what is left after the smallest bin as a fraction of the smallest grain, so that the mass is
         kept,
-    - the leading fragment is the front-most of the fragments which stand for at least one whole grain,
+    - the leading fragment is the front-most of the fragments which stand for at least one whole grain, or
+        the front-most fraction of a grain if only fractions fly,
     - the leading fragment stays in front when the main fragment ends,
     - while the main fragment flies, the leading fragment is the front-most of all fragments.
 
@@ -24,6 +25,10 @@ from wmpl.MetSim.Tests.DefaultFragment import initFragment
 
 # Initial masses (kg), speeds (m/s) and the disruption of the eroding meteoroids
 EROSION_CASES = [(1e-5, 30000.0, False), (1e-5, 30000.0, True), (1e-3, 20000.0, False)]
+
+# Initial mass (kg) and speed (m/s) of an eroding meteoroid with one mass bin of grains, of which only a
+#   fraction of a grain is left at the end
+SINGLE_BIN_CASE = (1e-6, 40000.0)
 
 # Number of time steps after the end of the main fragment in which the leading fragment has to move forward
 STEPS_AFTER_MAIN_END = 10
@@ -225,13 +230,37 @@ def testReleasesInASimulationAreWholeGrains(m_init, v_init, disruption_on):
 @pytest.mark.parametrize('m_init, v_init, disruption_on', EROSION_CASES)
 def testLeadingFragmentStandsForAWholeGrain(m_init, v_init, disruption_on):
     """ Check that the leading fragment is the front-most of the fragments which stand for at least one
-        whole grain.
+        whole grain, or of all fragments if none does.
     """
 
     steps = runAndTrackLeader(erodingConstants(m_init, v_init, disruption_on))
 
-    for leader, _, front_whole, _ in steps:
-        assert leader == front_whole
+    for leader, front_all, front_whole, _ in steps:
+        if front_whole[0] is None:
+            assert leader == front_all
+        else:
+            assert leader == front_whole
+
+
+
+def testOnlyAFractionOfAGrainLeft():
+    """ Check that the front-most fraction of a grain leads when only fractions of a grain fly, so that
+        there is a leading fragment on every step.
+    """
+
+    # Make the grains of one mass bin, so that what is left in the bin at the end is a fraction of a grain
+    const = erodingConstants(SINGLE_BIN_CASE[0], SINGLE_BIN_CASE[1], False)
+    const.erosion_mass_min = 0.8*const.erosion_mass_max
+
+    steps = runAndTrackLeader(const)
+
+    # Take the steps on which no fragment stands for a whole grain
+    fraction_steps = [(leader, front_all) for leader, front_all, front_whole, _ in steps \
+        if front_whole[0] is None]
+
+    assert len(fraction_steps) > 0
+    assert all([leader == front_all for leader, front_all in fraction_steps])
+    assert all([leader[0] is not None for leader, _, _, _ in steps])
 
 
 

@@ -205,12 +205,8 @@ def testNewFragmentsTakeTheDefaultMassIndex():
     const.fragmentation_entries = entries
 
     _, results_list, _ = MetSimErosion.runSimulation(const)
-    results = np.array(results_list, dtype=np.float64)
 
-    # The leading fragment (the columns 11 to 14) is NaN on the steps on which only fractions of a grain fly
-    leading = results[:, 11:15]
-    assert np.all(np.isfinite(np.delete(results, range(11, 15), axis=1)))
-    assert np.all(np.isfinite(leading).all(axis=1) | np.isnan(leading).all(axis=1))
+    assert np.all(np.isfinite(np.array(results_list, dtype=np.float64)))
 
 
 

@@ -1243,10 +1243,8 @@ def computeWake(const, fragments, leading_frag_length, leading_frag_height, comp
     Arguments:
         const: [Constants object] Simulation constants.
         fragments: [list] Fragments.
-        leading_frag_length: [float] Length of the leading fragment (m), None if no fragment which stands for
-            at least one whole grain is active.
-        leading_frag_height: [float] Height of the leading fragment (m), None if no fragment which stands for
-            at least one whole grain is active.
+        leading_frag_length: [float] Length of the leading fragment (m), None if no fragment is active.
+        leading_frag_height: [float] Height of the leading fragment (m), None if no fragment is active.
         compute_wake: [bool] Compute the wake at every time step.
         wake_heights_queue: [list] Heights at which the wake is computed, descending (m). The heights the
             leading fragment has passed are removed from it. None to use compute_wake.
@@ -1342,13 +1340,14 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
             - brightest_length: [float] Length of the brightest fragment along the path (m).
             - brightest_vel: [float] Velocity of the brightest fragment (m/s).
             - leading_frag_height: [float] Height of the leading fragment, the front-most of the fragments
-                which stand for at least one whole grain (m), None if no such fragment was active.
+                which stand for at least one whole grain, or of all fragments if none does (m), None if no
+                fragment was active.
             - leading_frag_length: [float] Length of the leading fragment along the path (m), None if no
-                fragment which stands for at least one whole grain was active.
-            - leading_frag_vel: [float] Velocity of the leading fragment (m/s), None if no fragment which
-                stands for at least one whole grain was active.
+                fragment was active.
+            - leading_frag_vel: [float] Velocity of the leading fragment (m/s), None if no fragment was
+                active.
             - leading_frag_dyn_press: [float] Dynamic pressure on the leading fragment (Pa), None if no
-                fragment which stands for at least one whole grain was active.
+                fragment was active.
             - mass_total_active: [float] Mass of all active fragments, also in their mass bins (kg).
             - main_mass: [float] Mass of the main fragment (kg).
             - main_height: [float] Height of the main fragment (m).

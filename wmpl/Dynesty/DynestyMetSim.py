@@ -6275,8 +6275,8 @@ def leadingFragmentDescent(simulation_results):
         leading fragment ends while fragments behind it still fly, the next one takes the lead higher up. The
         observed heights are mapped onto the heights of the leading fragment by interpolation, which needs
         them to fall, so the simulation is compared with the observations only up to the first rise. The
-        leading fragment stands for at least one whole grain, and its height is NaN once only fractions of
-        a grain fly, so the simulation is also taken only up to the first NaN height.
+        height of the leading fragment is NaN if no fragment is active, so the simulation is also taken only
+        up to the first NaN height.
 
     Arguments:
         simulation_results: [SimulationResults object] Simulation results.
