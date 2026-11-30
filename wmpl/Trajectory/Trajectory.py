@@ -6691,11 +6691,12 @@ class Trajectory(object):
             # Calculate the time differences from point to point
             time_diffs = obs.time_data - time_shifted
 
-            # Replace zeros in time by machine precision value to avoid division by zero errors
-            time_diffs[time_diffs == 0] = np.finfo(np.float64).eps
+            # Calculate velocity for every point, NaN if no time passed between the points
+            with np.errstate(divide='ignore', invalid='ignore'):
+                obs.velocities = np.where(time_diffs == 0, np.nan, dists_diffs/time_diffs)
 
-            # Calculate velocity for every point
-            obs.velocities = dists_diffs/time_diffs
+            # The first velocity is always 0
+            obs.velocities[0] = 0.0
 
             ### ###
 
@@ -9321,8 +9322,8 @@ class Trajectory(object):
                 continue
 
             # Determine the max/min velocity and height, as this is needed for plotting both height/time axes
-            vel_max = max(np.max(obs.velocities[1:]/1000), vel_max)
-            vel_min = min(np.min(obs.velocities[1:]/1000), vel_min)
+            vel_max = max(np.nanmax(obs.velocities[1:]/1000), vel_max)
+            vel_min = min(np.nanmin(obs.velocities[1:]/1000), vel_min)
 
             # Skip the NaN heights of an ignored station whose clock is far off
             if np.any(np.isfinite(obs.meas_ht)):

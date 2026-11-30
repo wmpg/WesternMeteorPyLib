@@ -581,7 +581,7 @@ def groundAlphaBetaFit(traj):
         if obs.ignore_station:
             continue
 
-        filter_mask = (obs.ignore_list == 0) & (obs.velocities != 0)
+        filter_mask = (obs.ignore_list == 0) & (obs.velocities != 0) & np.isfinite(obs.velocities)
 
         ht_data += obs.model_ht[filter_mask].tolist()
         lat_data += obs.model_lat[filter_mask].tolist()

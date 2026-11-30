@@ -6,6 +6,8 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import tempfile
+
 import numpy as np
 import scipy.optimize
 
@@ -145,10 +147,37 @@ def testIgnoredStationDoesNotSetTheMedianVelocity():
 
 
 
+def repeatTime(obs):
+    """ Give the 11th point of every station the time of the 10th. """
+
+    obs.time_data = np.copy(obs.time_data)
+    obs.time_data[10] = obs.time_data[9]
+
+
+
+def testNoTimeBetweenPointsGivesNaNVelocity(tmp_path):
+    """ Check that two points at the same time get a NaN point-to-point velocity, and that the plots are
+        still made. Before the fix, the velocity was the length between the points divided by the machine
+        precision, about 1e19 m/s.
+    """
+
+    for drag_fit_timing in [True, False]:
+
+        traj = observeEdited(edit=repeatTime, drag_fit_timing=drag_fit_timing).run()
+
+        for obs in traj.observations:
+            assert np.isnan(obs.velocities[10])
+            assert np.all(np.isfinite(np.delete(obs.velocities, 10)))
+
+    traj.savePlots(str(tmp_path), 'repeated_time', show_plots=False)
+
+
+
 if __name__ == "__main__":
 
     testLengthsAreSignedAlongTheMotion()
     testIgnoredPicksAreNotFittedForTheStation()
     testIgnoredStationDoesNotSetTheMedianVelocity()
+    testNoTimeBetweenPointsGivesNaNVelocity(tempfile.mkdtemp())
 
     print("All tests passed.")
