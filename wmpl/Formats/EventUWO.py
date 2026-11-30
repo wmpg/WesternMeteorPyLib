@@ -270,7 +270,7 @@ if __name__ == "__main__":
         max_toffset = cml_args.maxtoffset[0]
 
     velpart = None
-    if cml_args.velpart:
+    if cml_args.velpart is not None:
         velpart = cml_args.velpart
 
     vinitht = None
