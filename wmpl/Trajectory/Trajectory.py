@@ -63,9 +63,9 @@ from wmpl.Utils.Plotting import savePlot, stationColors
 from wmpl.Utils.PlotOrbits import plotOrbits
 from wmpl.Utils.PlotCelestial import CelestialPlot
 from wmpl.Utils.PlotMap import GroundMap
-from wmpl.Utils.TrajConversions import EARTH, G, ecef2ENU, enu2ECEF, geo2Cartesian, geo2Cartesian_vect, \
-    cartesian2Geo, altAz2RADec_vect, raDec2AltAz, raDec2AltAz_vect, raDec2ECI, eci2RaDec, jd2Date, \
-    datetime2JD, derotatedRadiantAltAz
+from wmpl.Utils.TrajConversions import EARTH, G, ecef2ENU, enu2ECEF, ecef2LatLonAlt, geo2Cartesian, \
+    geo2Cartesian_vect, cartesian2Geo, altAz2RADec_vect, raDec2AltAz, raDec2AltAz_vect, raDec2ECI, \
+    eci2RaDec, jd2Date, datetime2JD, derotatedRadiantAltAz
 from wmpl.Utils.PyDomainParallelizer import parallelComputeGenerator
 
 
@@ -3700,6 +3700,21 @@ DRAG_TRAJ_MIN_GAP = 2000.0
 # Factor of the local point spacing above which an intra-station gap splits an observed window
 DRAG_TRAJ_GAP_FACTOR = 3.0
 
+# Entry angle below which the automatic choice uses the drag-coupled solver (deg)
+DRAG_AUTO_MAX_ENTRY_ANGLE = 10.0
+
+# Minimum duration of a deep meteor for which the automatic choice uses the drag-coupled solver (s)
+DRAG_AUTO_MIN_DURATION = 2.0
+
+# Maximum end height of a long meteor for which the automatic choice uses the drag-coupled solver (m)
+DRAG_AUTO_MAX_END_HT = 50000.0
+
+# Minimum unobserved gap for the automatic choice, as a fraction of the observed length
+DRAG_AUTO_MIN_GAP_FRAC = 0.1
+
+# Minimum number of points on each side of an unobserved gap for the automatic choice
+DRAG_AUTO_MIN_GAP_POINTS = 3
+
 # Maximum number of fixed-point iterations for the rotating-air drag scale
 DRAG_TRAJ_AIR_MAX_ITER = 10
 
@@ -5995,9 +6010,11 @@ class Trajectory(object):
             air_rotation: [bool] Take the drag against the air, which rotates with the Earth, into account in
                 the gravity drop across the path (see gravityDropTable). True by default. If False, the air
                 is at rest in ECI.
-            drag_fit_timing: [bool] Couple the line-of-sight solver with the physical drag fit to estimate
-                station timing offsets and initial velocity (handles zero-overlap stations and unobserved
-                gaps). True by default. Set False to use the legacy pairwise overlap timing solver.
+            drag_fit_timing: [bool or str] Couple the line-of-sight solver with the physical drag fit to
+                estimate station timing offsets and initial velocity (handles zero-overlap stations and
+                unobserved gaps). True by default. Set False to use the legacy pairwise overlap timing solver.
+                Set 'auto' to use the drag fit only when the meteor has an unobserved gap, a shallow entry
+                angle, or is long and deep, see dragFitNeeded().
             pre_atm_correction: [bool] Apply the gated pre-atmospheric air-column drag velocity correction to
                 v_inf when computing the orbit. True by default.
             drag_max_iter: [int] Maximum coupled LoS and drag-timing iterations. DRAG_TRAJ_MAX_ITER by
@@ -6139,7 +6156,8 @@ class Trajectory(object):
         self.air_rotation = air_rotation
 
         # Drag-coupled timing and pre-atmospheric air-column correction settings
-        self.drag_fit_timing = drag_fit_timing
+        self.drag_fit_auto = (drag_fit_timing == 'auto')
+        self.drag_fit_timing = True if self.drag_fit_auto else bool(drag_fit_timing)
         self.pre_atm_correction = pre_atm_correction
         self.drag_max_iter = drag_max_iter
         self.drag_dt_tol = drag_dt_tol
@@ -11073,6 +11091,102 @@ class Trajectory(object):
 
 
 
+    def dragFitNeeded(self):
+        """ Decide whether the deceleration of the meteor needs the drag-coupled solver, from the
+            intersecting planes solution. The drag fit is used if the observations of all stations have an
+            unobserved gap longer than a part of the observed length, if the entry angle is shallow, or if the
+            meteor is both long and deep.
+
+        Return:
+            [bool] True if the drag-coupled solver should be used.
+        """
+
+        nonignored_observations = [obs for obs in self.observations if not obs.ignore_station]
+        if len(nonignored_observations) < 2:
+            return False
+
+        # Take the intersection of the pair of stations with the largest convergence angle
+        intersection_list = []
+        for i, obs1 in enumerate(nonignored_observations):
+            for obs2 in nonignored_observations[i + 1:]:
+                intersection_list.append(PlaneIntersection(obs1, obs2))
+
+        best_inter = max(intersection_list, key=attrgetter('conv_angle'))
+        radiant_eci = best_inter.radiant_eci
+
+        # Project the used points of all stations on the trajectory line
+        len_list = []
+        point_list = []
+        time_list = []
+        for obs in nonignored_observations:
+
+            used_picks = np.array(obs.ignore_list) == 0
+            if not np.any(used_picks):
+                continue
+
+            _, rad_cpa, _ = findClosestPoints_vect(obs.stat_eci_los[used_picks], \
+                obs.meas_eci_los[used_picks], best_inter.cpa_eci, radiant_eci)
+
+            # Measure the lengths in the direction of flight
+            len_list.append(np.dot(rad_cpa - best_inter.cpa_eci, -radiant_eci))
+            point_list.append(rad_cpa)
+            time_list.append(obs.time_data[used_picks])
+
+        if not len_list:
+            return False
+
+        len_all = np.concatenate(len_list)
+        point_all = np.vstack(point_list)
+        time_all = np.concatenate(time_list)
+
+        # Take the largest of the median point spacings of the stations
+        step_list = [np.median(np.diff(np.sort(len_arr))) for len_arr in len_list if len(len_arr) > 1]
+        med_step = max(step_list) if step_list else 0.0
+
+        # Find gaps between the points of all stations which are longer than a part of the observed length
+        #   and than a few frames, with enough points on both sides not to count isolated points
+        len_sorted = np.sort(len_all)
+        gap_thresh = max(DRAG_TRAJ_MIN_GAP, DRAG_TRAJ_GAP_FACTOR*med_step, \
+            DRAG_AUTO_MIN_GAP_FRAC*(len_sorted[-1] - len_sorted[0]))
+        gap_indices = np.flatnonzero(np.diff(len_sorted) > gap_thresh)
+        gap_indices = gap_indices[(gap_indices + 1 >= DRAG_AUTO_MIN_GAP_POINTS) \
+            & (len(len_sorted) - gap_indices - 1 >= DRAG_AUTO_MIN_GAP_POINTS)]
+
+        # Use the drag fit if there is an unobserved gap
+        if len(gap_indices):
+            if self.verbose:
+                print("Drag fit used, the observations have an unobserved gap of {:.1f} km".format(\
+                    np.max(np.diff(len_sorted)[gap_indices])/1000))
+            return True
+
+        # Compute the entry angle as the elevation of the radiant at the beginning of the meteor
+        beg_point = point_all[np.argmin(len_all)]
+        entry_angle = np.pi/2 - angleBetweenVectors(radiant_eci, vectNorm(beg_point))
+
+        if np.degrees(entry_angle) < DRAG_AUTO_MAX_ENTRY_ANGLE:
+            if self.verbose:
+                print("Drag fit used, the entry angle is {:.1f} deg".format(np.degrees(entry_angle)))
+            return True
+
+        # Compute the duration and the end height
+        duration = np.max(time_all) - np.min(time_all)
+        end_point = point_all[np.argmax(len_all)]
+        _, _, ht_end = ecef2LatLonAlt(*end_point)
+
+        if (duration > DRAG_AUTO_MIN_DURATION) and (ht_end < DRAG_AUTO_MAX_END_HT):
+            if self.verbose:
+                print("Drag fit used, the duration is {:.2f} s and the end height {:.1f} km".format(\
+                    duration, ht_end/1000))
+            return True
+
+        if self.verbose:
+            print("Drag fit not used, entry angle {:.1f} deg, duration {:.2f} s, end height {:.1f} km"\
+                .format(np.degrees(entry_angle), duration, ht_end/1000))
+
+        return False
+
+
+
     def run(self, _rerun_timing=False, _rerun_bad_picks=False, _mc_run=False, _orig_obs=None, 
         _prev_toffsets=None):
         """ Estimate the trajectory from the given input points. 
@@ -11116,6 +11230,12 @@ class Trajectory(object):
         # Trajectories pickled before the rotation of the air was added are solved with it
         if not hasattr(self, 'air_rotation'):
             self.air_rotation = True
+
+        # Choose the solver for this meteor in the automatic mode (Monte Carlo runs keep the nominal choice)
+        if getattr(self, 'drag_fit_auto', False) and (not _mc_run) and (not _rerun_timing) \
+            and (not _rerun_bad_picks):
+
+            self.drag_fit_timing = self.dragFitNeeded()
 
         # Dispatch to the integrated drag-coupled solver when enabled
         if getattr(self, 'drag_fit_timing', False) and (not _rerun_timing) and (not _rerun_bad_picks):
