@@ -3087,7 +3087,9 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
                 line = line.strip()
                 if line.startswith('#') or not line:
                     continue
-                parts = line.split('#')[0].strip().split(',')
+
+                # Split the line into its parts, without the spaces around them
+                parts = [part.strip() for part in line.split('#')[0].split(',')]
                 name = parts[0].strip()
 
                 if "fix" in parts:
@@ -3324,7 +3326,8 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
                 type_counts[current_type] += 1
                 continue
 
-            parts = line.split('#')[0].strip().split(',')
+            # Split the line into its parts, without the spaces around them
+            parts = [part.strip() for part in line.split('#')[0].split(',')]
             name = parts[0].strip()
             var_name = f"{name}_{current_type}{current_index}"
 
@@ -4794,6 +4797,55 @@ class ObservationData:
 
 
 
+def defaultKillVelocity(velocities, time_data, v_init, window=9):
+    """ Compute the velocity below which the simulated fragments are stopped. It has to be below the slowest
+        velocity of the meteor, so that the simulation reaches every observed point. The fragments are stopped
+        5 km/s below the slowest observed velocity. The point to point velocities are noisy and some can be
+        much lower than the velocity of the meteor, so if the slowest of them is more than 10 km/s below the
+        initial velocity, the slowest velocity is taken from their running median instead, and the fragments
+        are stopped 5 km/s below it, but not lower than half of it, so that the grains of a strongly
+        decelerating fireball are not simulated until they almost stop, which takes a long time.
+
+    Arguments:
+        velocities: [ndarray] Observed point to point velocities (m/s).
+        time_data: [ndarray] Observed times of the velocities (s).
+        v_init: [float] Initial velocity (m/s).
+
+    Keyword arguments:
+        window: [int] Number of points in the running median. 9 by default.
+
+    Return:
+        v_kill: [float] Velocity below which the fragments are stopped (m/s).
+    """
+
+    velocities = np.asarray(velocities, dtype=np.float64)
+    v_min = np.nanmin(velocities)
+
+    # Stop 5 km/s below the slowest velocity of a meteor which slows down by less than 10 km/s
+    if v_min >= v_init - 10000:
+        v_kill = v_min - 5000
+
+    else:
+
+        # Take the slowest velocity from the running median of the velocities in time, which is not affected
+        #   by a few noisy points
+        velocities_sorted = velocities[np.argsort(time_data)]
+        half_window = window//2
+        v_slow = np.nanmin([np.nanmedian(velocities_sorted[max(i - half_window, 0):i + half_window + 1]) \
+            for i in range(len(velocities_sorted))])
+
+        # Stop 5 km/s below the slowest velocity, but not lower than half of it
+        v_kill = max(v_slow - 5000, v_slow/2)
+
+    # Keep the velocity positive
+    if v_kill < 0:
+        v_kill = 1.0
+
+
+    return v_kill
+
+
+
 ###############################################################################
 # find dynestyfile and priors
 ###############################################################################
@@ -4919,14 +4971,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             # check if the h_kill is smaller than 0
             if obs_data.h_kill < 0:
                 obs_data.h_kill = 1
-            # check if np.min(obs_data.velocity[-1]) is smaller than v_init-10000
-            if np.min(obs_data.velocities) < obs_data.v_init-10000:
-                obs_data.v_kill = obs_data.v_init-10000
-            else:
-                obs_data.v_kill = np.min(obs_data.velocities)-5000
-            # check if the v_kill is smaller than 0
-            if obs_data.v_kill < 0:
-                obs_data.v_kill = 1
+
+            # Stop the simulated fragments below the slowest observed velocity
+            obs_data.v_kill = defaultKillVelocity(obs_data.velocities, obs_data.time_lag, obs_data.v_init)
 
             ##################################################################################################
             if save_backup:
@@ -5348,7 +5395,9 @@ def readSimParams(file_path, user_inputs=None, object_meteor=None):
             line = line.strip()
             if line.startswith('#') or not line:
                 continue
-            parts = line.split('#')[0].strip().split(',')
+
+            # Split the line into its parts, without the spaces around them
+            parts = [part.strip() for part in line.split('#')[0].split(',')]
             name = parts[0].strip()
 
             if name not in ["noise_lag", "noise_lum", "fps", "P_0m"]:
@@ -6206,6 +6255,31 @@ def addFragToConst(const_nominal, var_frag_dic):
 # Function: dynesty
 ###############################################################################
 
+def leadingFragmentDescent(simulation_results):
+    """ Count the time steps of the simulation before the first rise of the leading fragment. When the
+        leading fragment ends while fragments behind it still fly, the next one takes the lead higher up. The
+        observed heights are mapped onto the heights of the leading fragment by interpolation, which needs
+        them to fall, so the simulation is compared with the observations only up to the first rise.
+
+    Arguments:
+        simulation_results: [SimulationResults object] Simulation results.
+
+    Return:
+        n_descent: [int] Number of time steps before the first rise of the leading fragment.
+    """
+
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
+
+    # Find the first time step on which the leading fragment is higher than on the step before
+    rises = np.flatnonzero(np.diff(ht_arr) > 0)
+    if len(rises):
+        return rises[0] + 1
+
+
+    return len(ht_arr)
+
+
+
 def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
     """ Compute the simulated lengths of the leading fragment at the times of the observed lag points. The
         simulation passes the height of the first lag point, where the observed length is zero, at the time
@@ -6224,10 +6298,13 @@ def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
             - time_offset: [float] Time at which the simulation passes the height of the first lag point (s).
     """
 
-    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
-    len_arr = np.asarray(simulation_results.leading_frag_length_arr, dtype=np.float64)
-    time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)
-    vel_arr = np.asarray(simulation_results.leading_frag_vel_arr, dtype=np.float64)
+    # Take the simulation up to the first rise of the leading fragment
+    n_descent = leadingFragmentDescent(simulation_results)
+
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)[:n_descent]
+    len_arr = np.asarray(simulation_results.leading_frag_length_arr, dtype=np.float64)[:n_descent]
+    time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)[:n_descent]
+    vel_arr = np.asarray(simulation_results.leading_frag_vel_arr, dtype=np.float64)[:n_descent]
 
     time_data = np.asarray(obs_metsim_obj.time_lag, dtype=np.float64)
     len_data = np.asarray(obs_metsim_obj.length, dtype=np.float64)
@@ -6348,9 +6425,13 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         
     ### LUM CALC ###
 
+    # Map the observed heights onto the simulation up to the first rise of the leading fragment
+    n_descent = leadingFragmentDescent(simulation_results)
+    ht_descent = np.flip(simulation_results.leading_frag_height_arr[:n_descent])
+
     simulated_time = np.interp(obs_metsim_obj.height_lum,
-                                       np.flip(simulation_results.leading_frag_height_arr),
-                                       np.flip(simulation_results.time_arr),
+                                       ht_descent,
+                                       np.flip(simulation_results.time_arr[:n_descent]),
                                        left=np.nan, right=np.nan)
     # check if the length of the lag_sim is the same as the length of the obs_metsim_obj.lag
     if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(obs_metsim_obj.time_lum)):
@@ -6368,8 +6449,8 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
     else:
         # too high frame rate, just interpolate the luminosity
         simulated_lc_intensity = np.interp(obs_metsim_obj.height_lum,
-                                           np.flip(simulation_results.leading_frag_height_arr),
-                                           np.flip(simulation_results.luminosity_arr),
+                                           ht_descent,
+                                           np.flip(simulation_results.luminosity_arr[:n_descent]),
                                            left=np.nan, right=np.nan)
         # check if the length of the simulated_lc_intensity is the same as the length of the obs_metsim_obj.luminosity
         if np.sum(~np.isnan(simulated_lc_intensity)) != np.sum(~np.isnan(obs_metsim_obj.luminosity)):
