@@ -173,11 +173,29 @@ def testNoTimeBetweenPointsGivesNaNVelocity(tmp_path):
 
 
 
+def testAverageVelocitiesAreTheLineFitsOfThePreviousPoints():
+    """ Check that the average velocity up to each point is the slope of the least squares line through the
+        first 4 points, or through all points up to it after the first 4.
+    """
+
+    traj, _, _ = observeStraightMeteor(noise=NOISE, seed=1)
+    traj = traj.run()
+
+    # Compare with the slopes of the lines fitted by numpy
+    for obs in traj.observations:
+        for i in range(len(obs.time_data)):
+            n = max(i + 1, 4)
+            slope = np.polyfit(obs.time_data[:n], obs.length[:n], 1)[0]
+            assert abs(obs.velocities_prev_point[i] - slope) < 1e-6*abs(slope)
+
+
+
 if __name__ == "__main__":
 
     testLengthsAreSignedAlongTheMotion()
     testIgnoredPicksAreNotFittedForTheStation()
     testIgnoredStationDoesNotSetTheMedianVelocity()
     testNoTimeBetweenPointsGivesNaNVelocity(tempfile.mkdtemp())
+    testAverageVelocitiesAreTheLineFitsOfThePreviousPoints()
 
     print("All tests passed.")

@@ -6624,49 +6624,30 @@ class Trajectory(object):
 
 
             ### Calculate average velocity including all points up to the given point ###
-            velocities_prev_point = []
-            for i, (t, l) in enumerate(zip(obs.time_data, obs.length)):
 
-                # For the first 4 points compute the velocity using the first 4 points
-                if i < 4:
-                    time_part = obs.time_data[:4]
-                    len_part = obs.length[:4]
+            # Fit the line through all points up to every point, but at least through the first 4 points
+            last_ind = np.minimum(np.maximum(np.arange(len(obs.time_data)), 3), len(obs.time_data) - 1)
 
-                # Otherwise include all points up to the current point
-                else:
-                    time_part = obs.time_data[: i+1]
-                    len_part = obs.length[: i+1]
+            # Take the finite times and lengths, relative to the first finite point
+            good = np.isfinite(obs.time_data) & np.isfinite(obs.length)
+            time_rel = np.zeros(len(obs.time_data))
+            len_rel = np.zeros(len(obs.time_data))
+            if np.any(good):
+                time_rel[good] = obs.time_data[good] - obs.time_data[good][0]
+                len_rel[good] = obs.length[good] - obs.length[good][0]
 
-                # If there are NaNs or infs, drop them
-                filter_mask = np.logical_not(np.isnan(time_part) | np.isinf(time_part) | np.isnan(len_part) \
-                    | np.isinf(len_part))
+            # Compute the least squares slopes of the lines from the cumulative sums
+            n_sum = np.cumsum(good)[last_ind]
+            t_sum = np.cumsum(time_rel)[last_ind]
+            l_sum = np.cumsum(len_rel)[last_ind]
+            tt_sum = np.cumsum(time_rel**2)[last_ind]
+            tl_sum = np.cumsum(time_rel*len_rel)[last_ind]
+            denom = n_sum*tt_sum - t_sum**2
 
-                time_part = time_part[filter_mask]
-                len_part = len_part[filter_mask]
-
-                if len(time_part) > 1:
-
-                    # Fit a line through time vs. length data
-                    try:
-                        popt, _ = scipy.optimize.curve_fit(lineFunc, time_part, len_part)
-
-                    # Check for this fit error, which happens extremely rarely:
-                    # RuntimeError: Optimal parameters not found: gtol=0.000000 is too small, func(x) is 
-                    # orthogonal to the columns of the Jacobian to machine precision.
-                    except RuntimeError:
-                        print("A velocity fit failed with a RuntimeError, skipping this iteration.")
-                        popt = [np.nan]
-
-                    velocities_prev_point.append(popt[0])
-
-                else:
-
-                    # If there are no good points to estimate the velocity on, use NaN
-                    velocities_prev_point.append(np.nan)
-
-
-
-            obs.velocities_prev_point = np.array(velocities_prev_point)
+            # If there are no good points to estimate the velocity on, use NaN
+            with np.errstate(divide='ignore', invalid='ignore'):
+                obs.velocities_prev_point = np.where((n_sum > 1) & (denom > 0), \
+                    (n_sum*tl_sum - t_sum*l_sum)/denom, np.nan)
 
 
             ### ###
