@@ -7,10 +7,12 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
+import scipy.optimize
 
 import matplotlib
 matplotlib.use('Agg')
 
+from wmpl.Trajectory.Trajectory import jacchiaLagFunc
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_DURATION, STRAIGHT_N_POINTS, \
     STRAIGHT_V_INIT, observeStraightMeteor
 
@@ -84,8 +86,42 @@ def testLengthsAreSignedAlongTheMotion():
 
 
 
+def ignoreMovedPicks(obs):
+    """ Move the first 3 picks of station A by 0.3 deg in elevation and ignore them. """
+
+    if obs.station_id == 'A':
+        obs.meas2[:3] += np.radians(0.3)
+        obs.ignore_list[:3] = 1
+
+
+
+def testIgnoredPicksAreNotFittedForTheStation():
+    """ Check that the line fitted to the first part of a station in the legacy solver and the Jacchia fit
+        of the station leave out its ignored picks. Before the fix, the 3 ignored picks moved by 0.3 deg
+        changed the velocity of station A by 1100 m/s.
+    """
+
+    clean = observeEdited(drag_fit_timing=False).run()
+    moved = observeEdited(edit=ignoreMovedPicks, drag_fit_timing=False).run()
+
+    # The velocity of the station without the ignored picks changes only by the noise
+    assert abs(moved.observations[0].v_init - clean.observations[0].v_init) < 20.0
+
+    # The Jacchia fit of the station is fitted to the used picks only, in both solvers
+    for traj in [moved, observeEdited(edit=ignoreMovedPicks).run()]:
+
+        obs = traj.observations[0]
+        used = obs.ignore_list == 0
+        jacchia_fit, _ = scipy.optimize.curve_fit(jacchiaLagFunc, obs.time_data[used], obs.lag[used], \
+            p0=np.zeros(2))
+
+        assert np.allclose(obs.jacchia_fit, np.abs(jacchia_fit), rtol=1e-9, atol=1e-12)
+
+
+
 if __name__ == "__main__":
 
     testLengthsAreSignedAlongTheMotion()
+    testIgnoredPicksAreNotFittedForTheStation()
 
     print("All tests passed.")

@@ -6817,17 +6817,22 @@ class Trajectory(object):
 
             if velocity_fit is None:
 
+                # Take the used points, or all points if fewer than 4 are used
+                used = obs.ignore_list == 0
+                if np.count_nonzero(used) < 4:
+                    used = np.ones(len(obs.time_data), dtype=bool)
+
                 # Fit a line to the first part of the points
-                init_part_size = int(self.v_init_part*len(obs.time_data))
+                init_part_size = int(self.v_init_part*np.count_nonzero(used))
 
                 # If the size is smaller than 4 points, take all point
                 if init_part_size < 4:
-                    init_part_size = len(obs.time_data)
+                    init_part_size = np.count_nonzero(used)
 
                 # Cut the length and time to the first quarter, without the length gained from gravity along
                 #   the path, so that the slope is the velocity at the beginning
-                quart_time = obs.time_data[:init_part_size]
-                quart_length = obs.length[:init_part_size] \
+                quart_time = obs.time_data[used][:init_part_size]
+                quart_length = obs.length[used][:init_part_size] \
                     - self.gravityLengthAlongPath(observations, quart_time)
 
                 # Fit a line to the data, estimate the velocity and its standard deviation
@@ -6869,8 +6874,14 @@ class Trajectory(object):
             # Initial parameters
             p0 = np.zeros(2)
 
+            # Take the used points, or all points if fewer than 4 are used
+            used = obs.ignore_list == 0
+            if np.count_nonzero(used) < 4:
+                used = np.ones(len(obs.time_data), dtype=bool)
+
             try:
-                obs.jacchia_fit, _ = scipy.optimize.curve_fit(jacchiaLagFunc, obs.time_data, obs.lag, p0=p0)
+                obs.jacchia_fit, _ = scipy.optimize.curve_fit(jacchiaLagFunc, obs.time_data[used], \
+                    obs.lag[used], p0=p0)
 
             # If the maximum number of iterations have been reached, skip Jacchia fitting
             except RuntimeError:
@@ -6884,9 +6895,9 @@ class Trajectory(object):
 
 
         # Get the time and lag points from all sites
-        time_all = np.hstack([obs.time_data[obs.ignore_list == 0] for obs in self.observations \
+        time_all = np.hstack([obs.time_data[obs.ignore_list == 0] for obs in observations \
             if not obs.ignore_station])
-        lag_all = np.hstack([obs.lag[obs.ignore_list == 0] for obs in self.observations \
+        lag_all = np.hstack([obs.lag[obs.ignore_list == 0] for obs in observations \
             if not obs.ignore_station])
         time_lag = np.c_[time_all, lag_all]
 
