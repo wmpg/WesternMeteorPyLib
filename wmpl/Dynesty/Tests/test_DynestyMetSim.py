@@ -1,7 +1,7 @@
 """ Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, and
     compares the observations with the simulation only up to the first rise of the leading fragment, that the
-    default kill velocity is below the slowest observed velocity, and that the marginal mode of the results is
-    computed from the finite samples only.
+    default kill velocity is below the slowest observed velocity, that the prior files are read with spaces
+    around their parts, and that the marginal mode of the results is computed from the finite samples only.
 
 The simulations are stand-ins, so the tests run without MetSim or dynesty.
 
@@ -11,6 +11,8 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import pathlib
+import tempfile
 import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -198,6 +200,56 @@ def testKillVelocityIsBelowTheSlowestVelocity():
 
 
 
+def testPriorFileWithSpacesIsRead(tmp_path):
+    """ Check that the prior files are read when there are spaces around the parts of a line, as in the
+        examples of the README.
+    """
+
+    obs = makeObs(m_init=1e-5, zenith_angle=0.5, \
+        absolute_magnitudes=np.array([2.0, 1.0, 0.0, 1.0, 2.0]))
+
+    # Write the prior file of the README, with a space before every part
+    prior_path = tmp_path/'spaces.prior'
+    prior_path.write_text("""v_init, 500, nan, norm
+zenith_angle, nan, fix
+m_init, nan, nan
+rho, 10, 4000
+sigma, 0.001/1e6, 0.05/1e6
+erosion_height_start, nan, nan
+erosion_coeff, 0.0, 1e-6, log
+erosion_mass_index, 1, 3
+erosion_mass_min, 5e-12, 1e-9, log
+erosion_mass_max, 1e-10, 1e-7, log
+noise_lag, 10, nan, invgamma
+noise_lum, 5, nan, invgamma
+P_0m, 840, fix
+fps, 20, fix
+""")
+
+    # The zenith angle is fixed to the observed one
+    _, flags_dict, fixed_values = DynestyMetSim.loadPriorsAndGenerateBounds(obs, str(prior_path))
+    assert fixed_values['zenith_angle'] == 0.5
+    assert 'zenith_angle' not in flags_dict
+
+    # The camera settings are fixed
+    _, _, fps, P_0m = DynestyMetSim.readSimParams(str(prior_path))
+    assert fps == 20
+    assert P_0m == 840
+
+    # The fragments of an extra prior file are fixed
+    extraprior_path = tmp_path/'spaces.extraprior'
+    extraprior_path.write_text("""- F
+height, 96000, fix
+number, 3, fix
+mass_percent, 10, fix
+sigma, 1e-8, fix
+""")
+
+    _, _, fixed_values = DynestyMetSim.appendExtraPriorsToBounds(obs, [], {}, {}, str(extraprior_path))
+    assert fixed_values['height_F0'] == 96000
+
+
+
 def testWeightedHistogramMode():
     """ Check that the weighted histogram of normal samples peaks at their mean. """
 
@@ -218,6 +270,7 @@ if __name__ == "__main__":
     testRiseOfTheLeadingFragmentIsLeftOut()
     testFirstRiseOfTheLeadingFragmentIsFound()
     testKillVelocityIsBelowTheSlowestVelocity()
+    testPriorFileWithSpacesIsRead(pathlib.Path(tempfile.mkdtemp()))
     testWeightedHistogramMode()
 
     print('All tests passed.')

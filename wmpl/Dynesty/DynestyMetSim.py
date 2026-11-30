@@ -3087,7 +3087,9 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
                 line = line.strip()
                 if line.startswith('#') or not line:
                     continue
-                parts = line.split('#')[0].strip().split(',')
+
+                # Split the line into its parts, without the spaces around them
+                parts = [part.strip() for part in line.split('#')[0].split(',')]
                 name = parts[0].strip()
 
                 if "fix" in parts:
@@ -3324,7 +3326,8 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
                 type_counts[current_type] += 1
                 continue
 
-            parts = line.split('#')[0].strip().split(',')
+            # Split the line into its parts, without the spaces around them
+            parts = [part.strip() for part in line.split('#')[0].split(',')]
             name = parts[0].strip()
             var_name = f"{name}_{current_type}{current_index}"
 
@@ -5392,7 +5395,9 @@ def readSimParams(file_path, user_inputs=None, object_meteor=None):
             line = line.strip()
             if line.startswith('#') or not line:
                 continue
-            parts = line.split('#')[0].strip().split(',')
+
+            # Split the line into its parts, without the spaces around them
+            parts = [part.strip() for part in line.split('#')[0].split(',')]
             name = parts[0].strip()
 
             if name not in ["noise_lag", "noise_lum", "fps", "P_0m"]:
