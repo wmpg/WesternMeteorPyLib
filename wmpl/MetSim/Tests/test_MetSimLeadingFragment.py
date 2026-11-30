@@ -1,11 +1,13 @@
-""" Tests of the choice of the leading fragment of MetSim.
+""" Tests of the end of an eroding fragment and of the choice of the leading fragment of MetSim.
 
-An eroding fragment which ends releases the fractions of a grain left in its mass bins, as fragments which
-stand for less than one grain, at its own position and speed. The tests check that:
-    - the leading fragment is the front-most of the fragments which stand for at least one whole grain, and
-        there is none if only fractions of a grain fly,
-    - while the main fragment flies, the leading fragment is the front-most of all fragments, as before the
-        fractions of a grain were left out.
+An eroding fragment which ends releases the fractions of a grain left in its mass bins at its own position and
+speed. The tests check that:
+    - the fractions are released as whole grains, with the fraction of a grain moved to the next smaller bin,
+        and only what is left after the smallest bin as a fraction of the smallest grain, so that the mass is
+        kept,
+    - the leading fragment is the front-most of the fragments which stand for at least one whole grain,
+    - the leading fragment stays in front when the main fragment ends,
+    - while the main fragment flies, the leading fragment is the front-most of all fragments.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_MetSimLeadingFragment.py -v
@@ -13,14 +15,18 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import numpy as np
 import pytest
 
 import wmpl.MetSim.MetSimErosion as MetSimErosion
+from wmpl.MetSim.Tests.DefaultFragment import initFragment
 
 
-# Initial masses (kg), speeds (m/s) and the disruption of the meteoroids in which a fraction of a grain is
-#   front-most after the main fragment ends
-FRACTION_CASES = [(1e-5, 30000.0, False), (1e-5, 30000.0, True), (1e-3, 20000.0, False)]
+# Initial masses (kg), speeds (m/s) and the disruption of the eroding meteoroids
+EROSION_CASES = [(1e-5, 30000.0, False), (1e-5, 30000.0, True), (1e-3, 20000.0, False)]
+
+# Number of time steps after the end of the main fragment in which the leading fragment has to move forward
+STEPS_AFTER_MAIN_END = 10
 
 
 
@@ -43,6 +49,77 @@ def erodingConstants(m_init, v_init, disruption_on):
     const.disruption_on = disruption_on
 
     return const
+
+
+
+def releaseAndCheck(const, frag, release):
+    """ Release the grains left in the mass bins of an eroding fragment and check that they are whole grains,
+        except at most one fraction of the smallest grain, which together have the mass of the bins.
+
+    Arguments:
+        const: [Constants object] Constants of the meteoroid.
+        frag: [Fragment object] Eroding fragment with grains in its mass bins.
+        release: [function] Function which releases the grains, releaseGrainRemainder.
+
+    Return:
+        frag_children: [list] Released grains.
+    """
+
+    # Take the mass of the smallest grain and the mass in the bins before they are released
+    _, _, mass_max, _, bins_per_10mass = frag.erosion_bin_params
+    m_grain_min = mass_max*(10**(-1.0/bins_per_10mass))**(len(frag.erosion_bin_counts) - 1)
+    bin_mass = MetSimErosion.erosionBinMass(frag)
+
+    frag_children = release(const, frag)
+
+    # The released grains are whole, except at most one fraction of the smallest grain
+    fractions = [frag_child for frag_child in frag_children if frag_child.n_grains < 1]
+    assert len(fractions) <= 1
+    assert all([frag_child.m == pytest.approx(m_grain_min, rel=1e-12) for frag_child in fractions])
+    assert all([frag_child.n_grains == int(frag_child.n_grains) for frag_child in frag_children \
+        if frag_child.n_grains >= 1])
+
+    # The released grains have the mass of the bins
+    released_mass = sum([frag_child.n_grains*frag_child.m for frag_child in frag_children])
+    assert released_mass == pytest.approx(bin_mass, rel=1e-12)
+
+    return frag_children
+
+
+
+def runAndCheckReleases(const):
+    """ Run the simulation and check every release of the grains left in the mass bins of a fragment.
+
+    Arguments:
+        const: [Constants object] Constants of the meteoroid.
+
+    Return:
+        n_whole: [int] Number of whole grains released from the mass bins.
+    """
+
+    n_whole = [0]
+
+    release_grain_remainder = MetSimErosion.releaseGrainRemainder
+
+    def releaseGrainRemainder(const, frag):
+
+        if frag.erosion_bin_counts is None:
+            return release_grain_remainder(const, frag)
+
+        frag_children = releaseAndCheck(const, frag, release_grain_remainder)
+        n_whole[0] += sum([frag_child.n_grains for frag_child in frag_children if frag_child.n_grains >= 1])
+
+        return frag_children
+
+    MetSimErosion.releaseGrainRemainder = releaseGrainRemainder
+
+    try:
+        MetSimErosion.runSimulation(const)
+
+    finally:
+        MetSimErosion.releaseGrainRemainder = release_grain_remainder
+
+    return n_whole[0]
 
 
 
@@ -110,30 +187,72 @@ def frontMost(fragments):
 
 
 
-@pytest.mark.parametrize('m_init, v_init, disruption_on', FRACTION_CASES)
+@pytest.mark.parametrize('n_grains', [1, 5])
+def testRemainderIsReleasedAsWholeGrains(n_grains):
+    """ Check that the fractions of a grain in the mass bins of a fragment, which stands for one or for
+        several fragments, are released as whole grains and one fraction of the smallest grain, with the mass
+        of the bins.
+    """
+
+    frag, const = initFragment(MetSimErosion)
+    frag.n_grains = n_grains
+
+    # Start the mass bins of the fragment, and put a fraction of a grain into every bin
+    MetSimErosion.erodeIntoGrains(const, frag, 0.0)
+    rng = np.random.default_rng(0)
+    frag.erosion_bin_counts = rng.uniform(0.0, 1.0, len(frag.erosion_bin_counts)).tolist()
+
+    frag_children = releaseAndCheck(const, frag, MetSimErosion.releaseGrainRemainder)
+
+    # The fractions add up to whole grains, and the bins are emptied
+    assert any([frag_child.n_grains >= 1 for frag_child in frag_children])
+    assert frag.erosion_bin_counts is None
+
+
+
+@pytest.mark.parametrize('m_init, v_init, disruption_on', EROSION_CASES)
+def testReleasesInASimulationAreWholeGrains(m_init, v_init, disruption_on):
+    """ Check that every fragment which ends in a simulation releases the grains left in its mass bins as
+        whole grains and at most one fraction of the smallest grain, with the mass of the bins.
+    """
+
+    n_whole = runAndCheckReleases(erodingConstants(m_init, v_init, disruption_on))
+
+    assert n_whole > 0
+
+
+
+@pytest.mark.parametrize('m_init, v_init, disruption_on', EROSION_CASES)
 def testLeadingFragmentStandsForAWholeGrain(m_init, v_init, disruption_on):
     """ Check that the leading fragment is the front-most of the fragments which stand for at least one
-        whole grain, also when a fraction of a grain is ahead of them.
+        whole grain.
     """
 
     steps = runAndTrackLeader(erodingConstants(m_init, v_init, disruption_on))
 
-    fraction_ahead_steps = 0
-    for leader, front_all, front_whole, _ in steps:
-
-        # The leader is the front-most of the fragments of at least one whole grain
+    for leader, _, front_whole, _ in steps:
         assert leader == front_whole
 
-        # Count the steps on which a fraction of a grain is ahead of all whole grains
-        if front_all != front_whole:
-            fraction_ahead_steps += 1
-
-    # The meteoroid must have fractions of a grain ahead, otherwise the test does not check the rule
-    assert fraction_ahead_steps > 0
 
 
+@pytest.mark.parametrize('m_init, v_init, disruption_on', EROSION_CASES)
+def testLeadingFragmentStaysInFrontWhenTheMainFragmentEnds(m_init, v_init, disruption_on):
+    """ Check that the leading fragment moves forward through the end of the main fragment, as the grains
+        released at its end are at its position and speed.
+    """
 
-@pytest.mark.parametrize('m_init, v_init, disruption_on', FRACTION_CASES)
+    steps = runAndTrackLeader(erodingConstants(m_init, v_init, disruption_on))
+
+    # Take the steps up to a few after the end of the main fragment
+    main_steps = sum([main_active for _, _, _, main_active in steps])
+    lengths = [leader[1] for leader, _, _, _ in steps[:main_steps + STEPS_AFTER_MAIN_END]]
+
+    assert None not in lengths
+    assert np.all(np.diff(lengths) > 0)
+
+
+
+@pytest.mark.parametrize('m_init, v_init, disruption_on', EROSION_CASES)
 def testLeadingFragmentWhileTheMainFragmentFlies(m_init, v_init, disruption_on):
     """ Check that while the main fragment flies, the leading fragment is the front-most of all fragments,
         so the simulation is the same as before the fractions of a grain were left out.
