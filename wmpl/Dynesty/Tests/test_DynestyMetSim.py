@@ -1,5 +1,6 @@
-""" Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, and
-    that the marginal mode of the results is computed from the finite samples only.
+""" Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, that
+    the default kill velocity is below the slowest observed velocity, and that the marginal mode of the results
+    is computed from the finite samples only.
 
 The simulations are stand-ins, so the tests run without MetSim or dynesty.
 
@@ -118,6 +119,29 @@ def testFailedSimulationIsRejected():
 
 
 
+def testKillVelocityIsBelowTheSlowestVelocity():
+    """ Check that the default kill velocity is below the slowest velocity of a fireball which slows down by
+        more than 10 km/s, is not lowered by a few noisy velocities, and is 5 km/s below the slowest velocity
+        of a meteor which slows down less.
+    """
+
+    # Fireball which slows down from 13.9 to 3.0 km/s
+    time_data = np.arange(20)*0.5
+    velocities = np.linspace(13900.0, 3000.0, 20)
+    v_kill = DynestyMetSim.defaultKillVelocity(velocities, time_data, 13900.0)
+    assert 0 < v_kill < 3000.0
+
+    # A few noisy velocities do not change it
+    velocities_noisy = np.copy(velocities)
+    velocities_noisy[[5, 12]] = [-10000.0, 500.0]
+    assert DynestyMetSim.defaultKillVelocity(velocities_noisy, time_data, 13900.0) == v_kill
+
+    # Meteor which slows down from 30 to 27 km/s
+    assert DynestyMetSim.defaultKillVelocity(np.array([30000.0, 29000.0, 27000.0]), np.arange(3)*0.1, \
+        30000.0) == 22000.0
+
+
+
 def testWeightedHistogramMode():
     """ Check that the weighted histogram of normal samples peaks at their mean. """
 
@@ -135,6 +159,7 @@ if __name__ == "__main__":
     testSimulationEndingAboveTheObservationsIsRejected()
     testIntegratedLuminosityOutsideTheSimulationIsRejected()
     testFailedSimulationIsRejected()
+    testKillVelocityIsBelowTheSlowestVelocity()
     testWeightedHistogramMode()
 
     print('All tests passed.')

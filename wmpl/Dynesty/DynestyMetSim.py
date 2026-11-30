@@ -4794,6 +4794,55 @@ class ObservationData:
 
 
 
+def defaultKillVelocity(velocities, time_data, v_init, window=9):
+    """ Compute the velocity below which the simulated fragments are stopped. It has to be below the slowest
+        velocity of the meteor, so that the simulation reaches every observed point. The fragments are stopped
+        5 km/s below the slowest observed velocity. The point to point velocities are noisy and some can be
+        much lower than the velocity of the meteor, so if the slowest of them is more than 10 km/s below the
+        initial velocity, the slowest velocity is taken from their running median instead, and the fragments
+        are stopped 5 km/s below it, but not lower than half of it, so that the grains of a strongly
+        decelerating fireball are not simulated until they almost stop, which takes a long time.
+
+    Arguments:
+        velocities: [ndarray] Observed point to point velocities (m/s).
+        time_data: [ndarray] Observed times of the velocities (s).
+        v_init: [float] Initial velocity (m/s).
+
+    Keyword arguments:
+        window: [int] Number of points in the running median. 9 by default.
+
+    Return:
+        v_kill: [float] Velocity below which the fragments are stopped (m/s).
+    """
+
+    velocities = np.asarray(velocities, dtype=np.float64)
+    v_min = np.nanmin(velocities)
+
+    # Stop 5 km/s below the slowest velocity of a meteor which slows down by less than 10 km/s
+    if v_min >= v_init - 10000:
+        v_kill = v_min - 5000
+
+    else:
+
+        # Take the slowest velocity from the running median of the velocities in time, which is not affected
+        #   by a few noisy points
+        velocities_sorted = velocities[np.argsort(time_data)]
+        half_window = window//2
+        v_slow = np.nanmin([np.nanmedian(velocities_sorted[max(i - half_window, 0):i + half_window + 1]) \
+            for i in range(len(velocities_sorted))])
+
+        # Stop 5 km/s below the slowest velocity, but not lower than half of it
+        v_kill = max(v_slow - 5000, v_slow/2)
+
+    # Keep the velocity positive
+    if v_kill < 0:
+        v_kill = 1.0
+
+
+    return v_kill
+
+
+
 ###############################################################################
 # find dynestyfile and priors
 ###############################################################################
@@ -4919,14 +4968,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             # check if the h_kill is smaller than 0
             if obs_data.h_kill < 0:
                 obs_data.h_kill = 1
-            # check if np.min(obs_data.velocity[-1]) is smaller than v_init-10000
-            if np.min(obs_data.velocities) < obs_data.v_init-10000:
-                obs_data.v_kill = obs_data.v_init-10000
-            else:
-                obs_data.v_kill = np.min(obs_data.velocities)-5000
-            # check if the v_kill is smaller than 0
-            if obs_data.v_kill < 0:
-                obs_data.v_kill = 1
+
+            # Stop the simulated fragments below the slowest observed velocity
+            obs_data.v_kill = defaultKillVelocity(obs_data.velocities, obs_data.time_lag, obs_data.v_init)
 
             ##################################################################################################
             if save_backup:
