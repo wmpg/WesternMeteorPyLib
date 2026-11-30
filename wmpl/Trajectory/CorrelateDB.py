@@ -91,9 +91,9 @@ class ObservationsDatabase():
         """
         self.db_path = db_path
         self.db_name = db_name
-        db_full_name = os.path.join(db_path, f'{db_name}')
+        db_full_name = os.path.join(db_path, '{}'.format(db_name))
         if verbose:
-            log.info(f'opening database {db_full_name}')
+            log.info('opening database {}'.format(db_full_name))
         con = sqlite3.connect(db_full_name)
         self.dbhandle = con
         con.execute('pragma journal_mode=wal')
@@ -145,7 +145,7 @@ class ObservationsDatabase():
         if cur.fetchone() is None:
             paired = False
         if verbose:
-            log.info(f'{obs_id} is {"Paired" if paired else "Unpaired"}')
+            log.info('{} is {}'.format(obs_id, "Paired" if paired else "Unpaired"))
         return paired 
 
     def addPairedObservations(self, obs_ids, jdt_refs, verbose=False):
@@ -166,15 +166,15 @@ class ObservationsDatabase():
             vals.append({"obs_id":obs_id, "obs_dt":jdt_ref, "status":1})        
 
         if verbose:
-            log.info(f'adding {obs_ids} to paired_obs table')
+            log.info('adding {} to paired_obs table'.format(obs_ids))
         for retry in range(10):
             try:
                 self.dbhandle.executemany('insert or replace into paired_obs values(:obs_id, :obs_dt, :status)', vals)
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed add paired_obs  {vals}, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed add paired_obs  {}, try {}/10'.format(vals, retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('unable to insert paired ops')
@@ -200,19 +200,19 @@ class ObservationsDatabase():
         qmarks = '?,'*len(obs_ids)
 
         if verbose:
-            log.info(f'unpairing {obs_ids}')
+            log.info('unpairing {}'.format(obs_ids))
         for retry in range(10):
             try:
-                self.dbhandle.execute(f'update paired_obs set status = 0 where obs_id in ({qmarks[:-1]})', obs_ids)
+                self.dbhandle.execute('update paired_obs set status = 0 where obs_id in ({})'.format(qmarks[:-1]), obs_ids)
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to update {obs_ids} in database, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to update {} in database, try {}/10'.format(obs_ids, retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning(f'failed to unpair {obs_ids}')
-                log.warning(f'reason: {e}')
+                log.warning('failed to unpair {}'.format(obs_ids))
+                log.warning('reason: {}'.format(e))
                 return False
         # if we get to here, the retries failed
         return False   
@@ -225,12 +225,12 @@ class ObservationsDatabase():
         jdt_ref     : the julian reference date of the trajectory
 
         """
-        cur = self.dbhandle.execute(f"SELECT obs_id FROM paired_obs WHERE obs_dt=? and status=1", (round(jdt_ref,10),))
+        cur = self.dbhandle.execute("SELECT obs_id FROM paired_obs WHERE obs_dt=? and status=1".format(), (round(jdt_ref,10),))
         return [x[0] for x in cur.fetchall()]
 
     def safeDetachDatabase(self, dbname):
         try:
-            self.dbhandle.execute(f"detach database '{dbname}'")
+            self.dbhandle.execute("detach database '{}'".format(dbname))
         except Exception:
             pass
 
@@ -249,7 +249,7 @@ class ObservationsDatabase():
             archdate_jd = datetime2JD(archdate)
 
         purge_ok = True
-        log.info(f'{"Archiving" if arch_prefix else "Purging"} observations database')
+        log.info('{} observations database'.format("Archiving" if arch_prefix else "Purging"))
 
         # create the database if it doesnt exist
 
@@ -257,11 +257,11 @@ class ObservationsDatabase():
             try:
                 if arch_prefix:
                     # open and close to create it if needed, then attach, copy records and delete from original db
-                    archdb_name = f'{arch_prefix}_observations.db'
+                    archdb_name = '{}_observations.db'.format(arch_prefix)
                     archdb = ObservationsDatabase(db_path, archdb_name)
                     archdb.closeObsDatabase()
-                    archdb_fullname = os.path.join(db_path, f'{archdb_name}')
-                    self.dbhandle.execute(f"attach database '{archdb_fullname}' as archdb")
+                    archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
+                    self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
                     # check the table exists before trying to copy from it
                     res = self.dbhandle.execute("SELECT count(name) FROM archdb.sqlite_master WHERE name='paired_obs'").fetchall()
                     if res[0][0] > 0:
@@ -272,14 +272,14 @@ class ObservationsDatabase():
                     self.dbhandle.execute("detach database 'archdb'")
                 return self.purgeObsDatabase(archdate_jd=archdate_jd) 
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to archive observations, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to archive observations, try {}/10'.format(retry+1))
+                log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 sleep(1)
             except Exception as e:
                 log.warning('unable to archive observations database')
-                log.warning(f'reason: {e}')
+                log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 return False
@@ -303,17 +303,17 @@ class ObservationsDatabase():
         for retry in range(10):
             try:
                 res = self.dbhandle.execute('select count(*) from paired_obs where obs_dt < ?', (archdate_jd,)).fetchall()
-                log.info(f'  purging {res[0][0]} records from paired_obs')
+                log.info('  purging {} records from paired_obs'.format(res[0][0]))
                 self.dbhandle.execute('delete from paired_obs where obs_dt < ?', (archdate_jd,))
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to purge observations database, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to purge observations database, try {}/10'.format(retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning(f'failed to purge observations database')
-                log.warning(f'reason: {e}')
+                log.warning('failed to purge observations database'.format())
+                log.warning('reason: {}'.format(e))
                 return False
         # if we got this far, the retries failed
         return  False
@@ -334,7 +334,7 @@ class ObservationsDatabase():
 
         log.info('-----------------------------')
         log.info('moving recent observations to sqlite - this may take some time....')
-        log.info(f'observation date range {dt_beg.isoformat()} to {dt_end.isoformat()}')
+        log.info('observation date range {} to {}'.format(dt_beg.isoformat(), dt_end.isoformat()))
 
         i = 0
         keylist = paired_obs.keys()
@@ -350,9 +350,9 @@ class ObservationsDatabase():
                     self.addPairedObservations([obs_id], [datetime2JD(obs_date)])
                     i += 1
                 if not i % 100000 and i != 0:
-                    log.info(f'moved {i} observations')
+                    log.info('moved {} observations'.format(i))
         self.dbhandle.commit()
-        log.info(f'done - moved {i} observations')
+        log.info('done - moved {} observations'.format(i))
         log.info('-----------------------------')
         return 
 
@@ -365,16 +365,16 @@ class ObservationsDatabase():
         """
 
         if not os.path.isfile(source_db_path):
-            log.warning(f'source database missing: {source_db_path}')
+            log.warning('source database missing: {}'.format(source_db_path))
             return False
 
         for retry in range(10):
             try:
-                self.dbhandle.execute(f"attach database '{source_db_path}' as sourcedb")
+                self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
                 rws = self.dbhandle.execute("SELECT count(name) FROM sourcedb.sqlite_master WHERE name='paired_obs'").fetchall()
                 if rws[0][0] == 0:
                     # table is missing so nothing to do
-                    log.info(f'  no records in {source_db_path} to merge')
+                    log.info('  no records in {} to merge'.format(source_db_path))
                 else:
                     self.dbhandle.execute('insert or replace into paired_obs ' \
                                           'select obs_id, obs_dt, status from sourcedb.paired_obs')
@@ -382,8 +382,8 @@ class ObservationsDatabase():
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to merge paired_obs from {source_db_path}, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to merge paired_obs from {}, try {}/10'.format(source_db_path, retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
@@ -418,8 +418,8 @@ class TrajectoryDatabase():
         """
         self.db_path = db_path
         self.db_name = db_name
-        db_full_name = os.path.join(db_path, f'{db_name}')
-        log.info(f'opening database {db_full_name}')
+        db_full_name = os.path.join(db_path, '{}'.format(db_name))
+        log.info('opening database {}'.format(db_full_name))
         con = sqlite3.connect(db_full_name)
         # use write-ahead logging to allow writer and concurrent multiple readers
         con.execute('pragma journal_mode=wal')
@@ -491,12 +491,12 @@ class TrajectoryDatabase():
         dbsql = res[0][0]
         for col in cols_to_add:
             if col[0] not in dbsql:
-                res = self.dbhandle.execute(f'alter table trajectories add {col[0]} {col[1]}')
+                res = self.dbhandle.execute('alter table trajectories add {} {}'.format(col[0], col[1]))
         res = self.dbhandle.execute('select sql from sqlite_schema where name = "failed_trajectories"').fetchall()
         dbsql = res[0][0]
         for col in cols_to_add:
             if col[0] not in dbsql:
-                res = self.dbhandle.execute(f'alter table failed_trajectories add {col[0]} {col[1]}')
+                res = self.dbhandle.execute('alter table failed_trajectories add {} {}'.format(col[0], col[1]))
         self.dbhandle.commit()
         return 
 
@@ -533,12 +533,12 @@ class TrajectoryDatabase():
                     self.dbhandle = None
                     return 
                 except sqlite3.OperationalError as e:
-                    log.warning(f'failed to commit and close {self.db_name}, try {retry+1}/10')
-                    log.warning(f'reason: {e}')
+                    log.warning('failed to commit and close {}, try {}/10'.format(self.db_name, retry+1))
+                    log.warning('reason: {}'.format(e))
                     sleep(1)
                 except Exception as e:
-                    log.warning(f'unable to close traj database')
-                    log.warning(f'reason: {e}')
+                    log.warning('unable to close traj database'.format())
+                    log.warning('reason: {}'.format(e))
                     sleep(2)
         # if we got this far, the retries failed
         return 
@@ -595,7 +595,7 @@ class TrajectoryDatabase():
         # careful though - in distributed mode, an on-disk duplicate may get created with the same traj-id but different path
         if not force_add and hasattr(traj_reduced, 'traj_id') and traj_reduced.traj_id is not None:
             # Active rows, and rows marked as being processed (status=2) whose claim must not be cleared
-            rws = self.dbhandle.execute(f'select traj_id, traj_file_path from {tblname} where status>=1 and traj_id=?', (traj_reduced.traj_id,)).fetchall()
+            rws = self.dbhandle.execute('select traj_id, traj_file_path from {} where status>=1 and traj_id=?'.format(tblname), (traj_reduced.traj_id,)).fetchall()
             if len(rws) > 0:
                 # now check if the traj_file_path is the same. Root of the output tree, for turning the
                 #   stored relative path back into a file path
@@ -618,7 +618,7 @@ class TrajectoryDatabase():
                         return -1
             
         if verbose:
-            log.info(f"    adding {traj_reduced.traj_id if hasattr(traj_reduced, 'traj_id') else traj_reduced.jdt_ref} to {tblname}")
+            log.info("    adding {} to {}".format(traj_reduced.traj_id if hasattr(traj_reduced, 'traj_id') else traj_reduced.jdt_ref, tblname))
 
         try:
             vals = copy.deepcopy(traj_reduced.__dict__)
@@ -663,12 +663,12 @@ class TrajectoryDatabase():
                 self.dbhandle.commit()
                 return 1
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to insert {vals["traj_id"]}, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to insert {}, try {}/10'.format(vals["traj_id"], retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning(f'unable to insert {vals["traj_id"]} into traj database')
-                log.warning(f'reason: {e}')
+                log.warning('unable to insert {} into traj database'.format(vals["traj_id"]))
+                log.warning('reason: {}'.format(e))
                 return 0
         # if we got this far, the retries failed
         return 0
@@ -688,20 +688,20 @@ class TrajectoryDatabase():
             return False
 
         if verbose:
-            log.info(f'removing {traj_id}')
+            log.info('removing {}'.format(traj_id))
 
         table_name = 'failed_trajectories' if failed else 'trajectories'
         for retry in range(10):
             try:
-                self.dbhandle.execute(f"update {table_name} set status=0 where traj_id=?", (traj_id,))
+                self.dbhandle.execute("update {} set status=0 where traj_id=?".format(table_name), (traj_id,))
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to mark {traj_id} deleted, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to mark {} deleted, try {}/10'.format(traj_id, retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning(f'failed to mark {traj_id} deleted')
+                log.warning('failed to mark {} deleted'.format(traj_id))
                 log.warning(e)
                 return False
         # if we got this far, the retries failed
@@ -744,14 +744,14 @@ class TrajectoryDatabase():
         req_fields = failed_traj_fields if failed else traj_fields
 
         if verbose:
-            log.info(f'getting trajectories between {jd2Date(jdt_start, dt_obj=True).strftime("%Y%m%d_%M%M%S.%f")} and {jd2Date(jdt_end, dt_obj=True).strftime("%Y%m%d_%M%M%S.%f")}')
+            log.info('getting trajectories between {} and {}'.format(jd2Date(jdt_start, dt_obj=True).strftime("%Y%m%d_%H%M%S.%f"), jd2Date(jdt_end, dt_obj=True).strftime("%Y%m%d_%H%M%S.%f")))
 
         if not jdt_end:
-            rows = self.dbhandle.execute(f"SELECT {req_fields} " \
-                                         f"FROM {table_name} WHERE jdt_ref>=? {sts_test}", (jdt_start,)).fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? {}".format(req_fields, table_name, \
+                sts_test), (jdt_start,)).fetchall()
         else:
-            rows = self.dbhandle.execute(f"SELECT {req_fields} FROM {table_name} " \
-                                         f"WHERE jdt_ref>=? and jdt_ref<=? {sts_test}", (jdt_start,jdt_end,)).fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? and jdt_ref<=? {}".format(req_fields, \
+                table_name, sts_test), (jdt_start, jdt_end,)).fetchall()
         trajs = []
         for rw in rows:
             rw = [np.nan if x == 'NaN' else x for x in rw]   
@@ -801,13 +801,13 @@ class TrajectoryDatabase():
         table_name = 'failed_trajectories' if failed else 'trajectories'
         col_list = ','.join(['jdt_ref', 'traj_id', 'traj_file_path', 'obs_ids', 'ign_obs_ids', 'cand_id'])
         if not jdt_start:
-            rows = self.dbhandle.execute(f"SELECT {col_list} FROM {table_name} where status=1 order by jdt_ref").fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} where status=1 order by jdt_ref".format(col_list, table_name)).fetchall()
         elif not jdt_end:
-            rows = self.dbhandle.execute(f"SELECT {col_list} FROM {table_name} WHERE jdt_ref=? " \
-                                         "and status=1 order by jdt_ref", (jdt_start,)).fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref=? and status=1 order by jdt_ref".format(\
+                col_list, table_name), (jdt_start,)).fetchall()
         else:
-            rows = self.dbhandle.execute(f"SELECT {col_list} FROM {table_name} WHERE jdt_ref>=? and jdt_ref<=? " \
-                                         "and status=1 order by jdt_ref", (jdt_start, jdt_end,)).fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? and jdt_ref<=? and status=1 " \
+                "order by jdt_ref".format(col_list, table_name), (jdt_start, jdt_end,)).fetchall()
         trajs = []
         for rw in rows:
             trajs.append({'jdt_ref':rw[0], 'traj_id':rw[1], 'traj_file_path':os.path.join(output_dir, rw[2]), 
@@ -827,7 +827,7 @@ class TrajectoryDatabase():
         """
 
         table_name = 'failed_trajectories' if failed else 'trajectories'
-        rows = self.dbhandle.execute(f"select jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids from {table_name} where traj_id=?", (traj_id,)).fetchall()
+        rows = self.dbhandle.execute("select jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids from {} where traj_id=?".format(table_name), (traj_id,)).fetchall()
         trajs = []
         for rw in rows:
             trajs.append({'jdt_ref':rw[0], 'traj_id':rw[1], 'traj_file_path':os.path.join(output_dir, rw[2]), 
@@ -855,8 +855,8 @@ class TrajectoryDatabase():
                 return False
             return True
         except Exception as e:
-            log.warning(f'problem checking if {traj_id} is already being processed')
-            log.warning(f'reason: {e}')
+            log.warning('problem checking if {} is already being processed'.format(traj_id))
+            log.warning('reason: {}'.format(e))
             return False
 
     def markBeingProcessed(self, traj_id, clear=False):
@@ -878,10 +878,10 @@ class TrajectoryDatabase():
                 self.dbhandle.commit()
                 return self.isBeingProcessed(traj_id, clear)
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to update {traj_id} to {statuscode}, retry {retry+1}/10')
+                log.warning('failed to update {} to {}, retry {}/10'.format(traj_id, statuscode, retry+1))
                 sleep(1)
             except Exception:
-                log.warning(f'problem marking {traj_id} as being processed')
+                log.warning('problem marking {} as being processed'.format(traj_id))
                 log.warning(str(e))
                 return False
         # if we get to here, the retries failed
@@ -901,12 +901,12 @@ class TrajectoryDatabase():
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to reset processing flag on trajectory database, retry {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to reset processing flag on trajectory database, retry {}/10'.format(retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('failed to reset processing flag on trajectory database')
-                log.warning(f'reason: {e}')
+                log.warning('reason: {}'.format(e))
                 return False
         # if we get to here, the retries failed
         return False   
@@ -914,7 +914,7 @@ class TrajectoryDatabase():
 
     def safeDetachDatabase(self, dbname):
         try:
-            self.dbhandle.execute(f"detach database '{dbname}'")
+            self.dbhandle.execute("detach database '{}'".format(dbname))
         except Exception:
             pass
         return
@@ -934,31 +934,31 @@ class TrajectoryDatabase():
             archdate = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
             archdate_jd = datetime2JD(archdate)
 
-        log.info(f'{"Archiving" if arch_prefix else "Purging"} trajectories database')
+        log.info('{} trajectories database'.format("Archiving" if arch_prefix else "Purging"))
 
         for retry in range(10):
             try:
-                archdb_name = f'{arch_prefix}_trajectories.db'
+                archdb_name = '{}_trajectories.db'.format(arch_prefix)
                 if arch_prefix:
                     # attach the arch db, copy the records then delete them        
                     archdb = TrajectoryDatabase(db_path, archdb_name)
                     archdb.closeTrajDatabase()
-                    archdb_fullname = os.path.join(db_path, f'{archdb_name}')
-                    cur = self.dbhandle.execute(f"attach database '{archdb_fullname}' as archdb")
+                    archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
+                    cur = self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
                     for table_name in ['trajectories', 'failed_trajectories']:
-                        cur.execute(f'insert or replace into archdb.{table_name} select * from {table_name} where jdt_ref<?',(archdate_jd,))
+                        cur.execute('insert or replace into archdb.{} select * from {} where jdt_ref<?'.format(table_name, table_name),(archdate_jd,))
                     self.dbhandle.commit()
                     self.dbhandle.execute("detach database 'archdb'")
                 return self.purgeTrajDatabase(archdate_jd=archdate_jd)
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to {"archive" if arch_prefix else "purge"} trajectories, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to {} trajectories, try {}/10'.format("archive" if arch_prefix else "purge", retry+1))
+                log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 sleep(1)
             except Exception as e:
-                log.warning(f'failed to {"archive" if arch_prefix else "purge"} trajectories')
-                log.warning(f'reason: {e}')
+                log.warning('failed to {} trajectories'.format("archive" if arch_prefix else "purge"))
+                log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 return False
@@ -986,19 +986,19 @@ class TrajectoryDatabase():
                 #   trajectories and then never deletes them, so they accumulate and are duplicated
                 #   into the archive on every run
                 for table_name in ['trajectories', 'failed_trajectories']:
-                    res = self.dbhandle.execute(f'select count(*) from {table_name} where jdt_ref<?', (archdate_jd,)).fetchall()
-                    log.info(f'  purging {res[0][0]} records from {table_name}')
-                    self.dbhandle.execute(f'delete from {table_name} where jdt_ref<?', (archdate_jd,))
+                    res = self.dbhandle.execute('select count(*) from {} where jdt_ref<?'.format(table_name), (archdate_jd,)).fetchall()
+                    log.info('  purging {} records from {}'.format(res[0][0], table_name))
+                    self.dbhandle.execute('delete from {} where jdt_ref<?'.format(table_name), (archdate_jd,))
                     self.dbhandle.commit()
 
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to purge trajectory database, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to purge trajectory database, try {}/10'.format(retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('unable to purge trajectory database')
-                log.warning(f'reason: {e}')
+                log.warning('reason: {}'.format(e))
                 return False
         # if we got this far, the retries failed
         return  False
@@ -1019,8 +1019,8 @@ class TrajectoryDatabase():
         jd_end = datetime2JD(dt_range[1])
         jd_beg = max(datetime2JD(dt_range[0]), jd_end - max_days)
 
-        log.info(f'moving recent {"" if failed is False else "failed"} trajectories to sqlite - this may take some time....')
-        log.info(f'trajectory date range {jd2Date(jd_beg, dt_obj=True).isoformat()} to {dt_range[1].isoformat()}')
+        log.info('moving recent {} trajectories to sqlite - this may take some time....'.format("" if failed is False else "failed"))
+        log.info('trajectory date range {} to {}'.format(jd2Date(jd_beg, dt_obj=True).isoformat(), dt_range[1].isoformat()))
 
         keylist = [k for k in trajectories.keys() if float(k) >= jd_beg and float(k) <= jd_end]
         i = 0 # just in case there aren't any trajectories to move
@@ -1029,9 +1029,9 @@ class TrajectoryDatabase():
             i += 1
             if not i % 10000:
                 self._commitTrajDatabase()
-                log.info(f'moved {i} {"" if failed is False else "failed"} trajectories')
+                log.info('moved {} {} trajectories'.format(i, "" if failed is False else "failed"))
         self._commitTrajDatabase()
-        log.info(f'done - moved {i} {"" if failed is False else "failed"} trajectories')
+        log.info('done - moved {} {} trajectories'.format(i, "" if failed is False else "failed"))
 
         return 
     
@@ -1045,25 +1045,25 @@ class TrajectoryDatabase():
         """
 
         if not os.path.isfile(source_db_path):
-            log.warning(f'source database missing: {source_db_path}')
+            log.warning('source database missing: {}'.format(source_db_path))
             return False
 
         for retry in range(10):
             try:
-                self.dbhandle.execute(f"attach database '{source_db_path}' as sourcedb")
+                self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
                 for table_name in ['trajectories', 'failed_trajectories']:
-                    self.dbhandle.execute(f'insert or replace into {table_name} select * from sourcedb.{table_name}')
+                    self.dbhandle.execute('insert or replace into {} select * from sourcedb.{}'.format(table_name, table_name))
                     self.dbhandle.commit()
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to merge {source_db_path}, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to merge {}, try {}/10'.format(source_db_path, retry+1))
+                log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
                 sleep(1)
             except Exception as e:
-                log.warning(f'failed to merge {source_db_path}')
+                log.warning('failed to merge {}'.format(source_db_path))
                 log.warning(e)
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
@@ -1094,9 +1094,9 @@ class CandidateDatabase():
         """
         self.db_path = db_path
         self.db_name = db_name
-        db_full_name = os.path.join(db_path, f'{db_name}')
+        db_full_name = os.path.join(db_path, '{}'.format(db_name))
         if verbose:
-            log.info(f'opening database {db_full_name}')
+            log.info('opening database {}'.format(db_full_name))
         con = sqlite3.connect(db_full_name)
         con.execute('pragma journal_mode=wal')
         res = con.execute("SELECT name FROM sqlite_master WHERE name='candidates'")
@@ -1153,7 +1153,7 @@ class CandidateDatabase():
                     self.dbhandle.execute('insert into candidates values (?,?,?,1)',(cand_id,ref_dt,obs_ids_str,))
                     self.dbhandle.commit()
                     if verbose:
-                        log.info(f'{cand_id} was added to the database')
+                        log.info('{} was added to the database'.format(cand_id))
                     return True
 
                 # A candidate removed when its trajectory was rebuilt is replaced by the new one
@@ -1162,20 +1162,20 @@ class CandidateDatabase():
                         (ref_dt, obs_ids_str, cand_id,))
                     self.dbhandle.commit()
                     if verbose:
-                        log.info(f'{cand_id} was reactivated in the database')
+                        log.info('{} was reactivated in the database'.format(cand_id))
                     return True
 
                 else:
                     if verbose:
-                        log.info(f'{cand_id} was already in the database')
+                        log.info('{} was already in the database'.format(cand_id))
                     return False
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to insert {cand_id} , try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to insert {} , try {}/10'.format(cand_id, retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning(f'failed to insert {cand_id}')
-                log.warning(f'reason: {e}')
+                log.warning('failed to insert {}'.format(cand_id))
+                log.warning('reason: {}'.format(e))
                 return False
         # if we got this far, the retries failed
         return  False
@@ -1199,7 +1199,7 @@ class CandidateDatabase():
         if rw is not None:
             obs_ids= json.loads(rw[0])
         if verbose:
-            log.info(f'{cand_id} contains {obs_ids}')
+            log.info('{} contains {}'.format(cand_id, obs_ids))
         return obs_ids
 
     def isBeingProcessed(self, cand_id:str, clear=False):
@@ -1226,7 +1226,7 @@ class CandidateDatabase():
                 return False
             return True
         except Exception as e:
-            log.warning(f'problem checking if {cand_id} is already being processed')
+            log.warning('problem checking if {} is already being processed'.format(cand_id))
             return False
 
     def markBeingProcessed(self, cand_id:str, clear=False):
@@ -1251,11 +1251,11 @@ class CandidateDatabase():
                 self.dbhandle.commit()
                 return self.isBeingProcessed(cand_id, clear)
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to set {cand_id} status, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to set {} status, try {}/10'.format(cand_id, retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning(f'problem marking {cand_id} as being processed')
+                log.warning('problem marking {} as being processed'.format(cand_id))
                 log.warning(e)
                 return False
         # if we get to here, the retries failed
@@ -1275,12 +1275,12 @@ class CandidateDatabase():
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to reset processing flag on candidate database, retry {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to reset processing flag on candidate database, retry {}/10'.format(retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('failed to reset processing flag on candidate database')
-                log.warning(f'reason: {e}')
+                log.warning('reason: {}'.format(e))
                 return False
         # if we get to here, the retries failed
         return False  
@@ -1295,11 +1295,11 @@ class CandidateDatabase():
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to set {cand_id} status, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to set {} status, try {}/10'.format(cand_id, retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning(f'problem marking {cand_id} as being processed')
+                log.warning('problem marking {} as being processed'.format(cand_id))
                 log.warning(e)
                 return False
         # if we get to here, the retries failed
@@ -1307,7 +1307,7 @@ class CandidateDatabase():
 
     def safeDetachDatabase(self, dbname):
         try:
-            self.dbhandle.execute(f"detach database '{dbname}'")
+            self.dbhandle.execute("detach database '{}'".format(dbname))
         except Exception:
             pass
         return 
@@ -1331,23 +1331,23 @@ class CandidateDatabase():
         for retry in range(10):
             try:
                 if arch_prefix: 
-                    archdb_name = f'{arch_prefix}_candidates.db'
+                    archdb_name = '{}_candidates.db'.format(arch_prefix)
                     archdb = CandidateDatabase(db_path, archdb_name, keep=0)
                     archdb.closeCandDatabase()
-                    archdb_fullname = os.path.join(db_path, f'{archdb_name}')
-                    self.dbhandle.execute(f"attach database '{archdb_fullname}' as archdb")
+                    archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
+                    self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
                     self.dbhandle.execute('insert or replace into archdb.candidates select * from candidates where ref_dt < ?', (keep_dt.timestamp(),))
                     self.dbhandle.commit()
                     self.dbhandle.execute("detach database 'archdb'")
                 return self.purgeCandDatabase(archdate_jd=archdate_jd)
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to {"archive" if arch_prefix else "purge"}, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to {}, try {}/10'.format("archive" if arch_prefix else "purge", retry+1))
+                log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 sleep(1)
             except Exception as e:
-                log.warning(f'failed to {"archive" if arch_prefix else "purge"}')
+                log.warning('failed to {}'.format("archive" if arch_prefix else "purge"))
                 log.warning(e)
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
@@ -1368,18 +1368,18 @@ class CandidateDatabase():
         else:
             keep_dt = jd2Date(archdate_jd,dt_obj=True)
 
-        log.info(f'purging candidates older than {keep_dt.isoformat()}')
+        log.info('purging candidates older than {}'.format(keep_dt.isoformat()))
         for retry in range(10):
             try:
                 self.dbhandle.execute('delete from candidates where ref_dt < ?', (keep_dt.timestamp(),))
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to purge cand db, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to purge cand db, try {}/10'.format(retry+1))
+                log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning(f'failed to purge cand db')
+                log.warning('failed to purge cand db'.format())
                 log.warning(e)
                 return False
         return  False
@@ -1394,23 +1394,23 @@ class CandidateDatabase():
         """
 
         if not os.path.isfile(source_db_path):
-            log.warning(f'source database missing: {source_db_path}')
+            log.warning('source database missing: {}'.format(source_db_path))
             return 
 
         for retry in range(10):
             try:
-                self.dbhandle.execute(f"attach database '{source_db_path}' as sourcedb")
+                self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
                 try:
-                    self.dbhandle.execute(f'insert or replace into candidates select * from sourcedb.candidates')
+                    self.dbhandle.execute('insert or replace into candidates select * from sourcedb.candidates'.format())
                 except Exception as e:
-                    log.warning(f'skipping  {source_db_path}')
-                    log.warning(f'reason: {e}')
+                    log.warning('skipping  {}'.format(source_db_path))
+                    log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:
-                log.warning(f'failed to merge records from {source_db_path}, try {retry+1}/10')
-                log.warning(f'reason: {e}')
+                log.warning('failed to merge records from {}, try {}/10'.format(source_db_path, retry+1))
+                log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
                 sleep(1)
@@ -1512,7 +1512,7 @@ if __name__ == '__main__':
 
     # Init the file handler
     timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    log_file = os.path.join(log_dir, f'correlate_db_{timestamp}.log')
+    log_file = os.path.join(log_dir, 'correlate_db_{}.log'.format(timestamp))
     file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when='midnight', backupCount=7)
     file_handler.setFormatter(log_formatter)
     log.addHandler(file_handler)
@@ -1562,9 +1562,9 @@ if __name__ == '__main__':
                     print(rw)
             if action == 'status':
                 res = canddb.dbhandle.execute('select count(*) from candidates where status=1').fetchall()
-                print(f'there are {res[0][0] if res else 0} candidates')
+                print('there are {} candidates'.format(res[0][0] if res else 0))
                 res = canddb.dbhandle.execute('select count(*) from candidates where status=0').fetchall()
-                print(f'and       {res[0][0] if res else 0} deleted candidates')
+                print('and       {} deleted candidates'.format(res[0][0] if res else 0))
             if action == 'execute':
                 print(stmt)
                 cur = canddb.dbhandle.execute(stmt)
@@ -1581,7 +1581,7 @@ if __name__ == '__main__':
                     res = canddb.dbhandle.execute('delete from candidates where ref_dt >= ? and ref_dt <= ?', (ts_beg, ts_end))
                     res = canddb.dbhandle.execute('select count(*) from candidates').fetchone()
                     final_count = res[0]
-                    print(f'removed {orig_count - final_count} candidates')
+                    print('removed {} candidates'.format(orig_count - final_count))
                     canddb._commitCandDatabase()
 
             canddb.closeCandDatabase()
@@ -1595,9 +1595,9 @@ if __name__ == '__main__':
                     print(rw)
             if action == 'status':
                 res = obsdb.dbhandle.execute('select count(*) from paired_obs where status=1').fetchall()
-                print(f'there are {res[0][0] if res else 0} paired obs')
+                print('there are {} paired obs'.format(res[0][0] if res else 0))
                 res = obsdb.dbhandle.execute('select count(*) from paired_obs where status=0').fetchall()
-                print(f'and       {res[0][0] if res else 0} unpaired obs')
+                print('and       {} unpaired obs'.format(res[0][0] if res else 0))
             if action == 'execute':
                 print(stmt)
                 cur = obsdb.dbhandle.execute(stmt)
@@ -1615,7 +1615,7 @@ if __name__ == '__main__':
                                                   (jdt_beg, jdt_end))
                     res = obsdb.dbhandle.execute('select count(*) from paired_obs').fetchone()
                     final_count = res[0]
-                    print(f'removed {orig_count - final_count} observations')
+                    print('removed {} observations'.format(orig_count - final_count))
                     obsdb._commitObsDatabase()
 
             obsdb.closeObsDatabase()
@@ -1634,9 +1634,9 @@ if __name__ == '__main__':
                     print(rw)
             if action == 'status':
                 res = trajdb.dbhandle.execute('select count(*) from trajectories where status=1').fetchall()
-                print(f'there are {res[0][0] if res else 0} successful trajectories')
+                print('there are {} successful trajectories'.format(res[0][0] if res else 0))
                 res = trajdb.dbhandle.execute('select count(*) from failed_trajectories').fetchall()
-                print(f'and       {res[0][0] if res else 0} failed trajectories')
+                print('and       {} failed trajectories'.format(res[0][0] if res else 0))
             if action == 'execute':
                 print(stmt)
                 cur = trajdb.dbhandle.execute(stmt)
