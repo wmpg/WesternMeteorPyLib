@@ -13,8 +13,10 @@ import scipy.optimize
 
 import matplotlib
 matplotlib.use('Agg')
+import matplotlib.pyplot as plt
 
 from wmpl.Trajectory.Trajectory import jacchiaLagFunc
+from wmpl.Utils.DragFit import DragFit, plotDragFit
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_DURATION, STRAIGHT_N_POINTS, \
     STRAIGHT_V_INIT, observeStraightMeteor
 from wmpl.Utils.Math import medianStddev
@@ -170,6 +172,11 @@ def testNoTimeBetweenPointsGivesNaNVelocity(tmp_path):
             assert np.all(np.isfinite(np.delete(obs.velocities, 10)))
 
     traj.savePlots(str(tmp_path), 'repeated_time', show_plots=False)
+
+    # The plot of the drag fit is also made
+    fig = plotDragFit(DragFit(traj), show=False)
+    assert np.all(np.isfinite(fig.axes[1].get_xlim()))
+    plt.close(fig)
 
 
 
