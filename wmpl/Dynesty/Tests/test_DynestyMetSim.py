@@ -1,7 +1,8 @@
 """ Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, and
-    compares the observations with the simulation only up to the first rise of the leading fragment, that the
-    default kill velocity is below the slowest observed velocity, that the prior files are read with spaces
-    around their parts, and that the marginal mode of the results is computed from the finite samples only.
+    compares the observations with the simulation only up to the first rise or the end of the leading
+    fragment, that the default kill velocity is below the slowest observed velocity, that the prior files are
+    read with spaces around their parts, and that the marginal mode of the results is computed from the finite
+    samples only.
 
 The simulations are stand-ins, so the tests run without MetSim or dynesty.
 
@@ -174,6 +175,35 @@ def testFirstRiseOfTheLeadingFragmentIsFound():
 
     sim = makeSim()
     assert DynestyMetSim.leadingFragmentDescent(sim) == len(sim.leading_frag_height_arr)
+
+
+
+def testEndOfTheLeadingFragmentIsLeftOut():
+    """ Check that a simulation in which only fractions of a grain fly after the leading fragment ends, so
+        that there is no leading fragment and its height is NaN, is compared with the observations up to the
+        end of the leading fragment.
+    """
+
+    sim = makeRisingSim()
+
+    # Only fractions of a grain fly after the leading fragment ends
+    sim.leading_frag_height_arr[32:] = np.nan
+    sim.leading_frag_length_arr[32:] = np.nan
+    sim.leading_frag_vel_arr[32:] = np.nan
+
+    assert DynestyMetSim.leadingFragmentDescent(sim) == 32
+
+    # Observe the leading fragment down to 70 km
+    height_lag = np.array([98000.0, 90000.0, 82000.0, 75000.0, 70000.0])
+    obs = makeObs(height_lag=height_lag, time_lag=(98000.0 - height_lag)/1000.0, \
+        length=98000.0 - height_lag, stations_lag=np.array(['A']*5), fit_lag_time_offset=False)
+
+    # The lengths are those of the leading fragment
+    len_sim, _ = DynestyMetSim.simulatedLengthsDynesty(sim, obs)
+    assert np.allclose(len_sim, obs.length)
+
+    with patch.object(DynestyMetSim, 'runSimulationDynesty', return_value=sim):
+        assert np.isfinite(DynestyMetSim.logLikelihoodDynesty([1.0], obs, {'v_init': []}, {}))
 
 
 

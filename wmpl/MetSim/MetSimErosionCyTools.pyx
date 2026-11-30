@@ -1367,14 +1367,14 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
             - brightest_height: [float] Height of the brightest fragment (m).
             - brightest_length: [float] Length of the brightest fragment along the path (m).
             - brightest_vel: [float] Velocity of the brightest fragment (m/s).
-            - leading_frag_height: [float] Height of the leading fragment (m), None if no fragment was
-                active.
+            - leading_frag_height: [float] Height of the leading fragment, the front-most of the fragments
+                which stand for at least one whole grain (m), None if no such fragment was active.
             - leading_frag_length: [float] Length of the leading fragment along the path (m), None if no
-                fragment was active.
-            - leading_frag_vel: [float] Velocity of the leading fragment (m/s), None if no fragment was
-                active.
+                fragment which stands for at least one whole grain was active.
+            - leading_frag_vel: [float] Velocity of the leading fragment (m/s), None if no fragment which
+                stands for at least one whole grain was active.
             - leading_frag_dyn_press: [float] Dynamic pressure on the leading fragment (Pa), None if no
-                fragment was active.
+                fragment which stands for at least one whole grain was active.
             - mass_total_active: [float] Mass of all active fragments, also in their mass bins (kg).
             - main_mass: [float] Mass of the main fragment (kg).
             - main_height: [float] Height of the main fragment (m).
@@ -1794,6 +1794,12 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     #   max() of Python picks it), so that a fragment which died in this tick is still a candidate for it
     for frag_obj in fragments_active_at_tick_start:
         frag = <FragmentCy?>frag_obj
+
+        # Only a fragment which stands for at least one whole grain can lead, as a fraction of a grain is
+        #   only the expected value of the grains left in the mass bins of an eroding fragment
+        if frag.n_grains_double < 1.0:
+            continue
+
         if (leading_frag is None) or (frag.length > leading_frag.length):
             leading_frag = frag
 
