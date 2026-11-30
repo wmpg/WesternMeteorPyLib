@@ -390,8 +390,9 @@ def loadFTPDetectInfo(ftpdetectinfo_file_name, stations, time_offsets=None,
             # Recompute the frames
             frames = 256.0 + met2.frames
 
-            # Recompute the time data
-            time_data = frames/met1.fps
+            # Recompute the time data from the reference times of both FF files, which are not always
+            #   exactly 256 frames apart
+            time_data = (met2.jdt_ref - met1.jdt_ref)*86400.0 + met2.time_data
 
             # Add the observations to first meteor object
             met1.frames = np.append(met1.frames, frames)

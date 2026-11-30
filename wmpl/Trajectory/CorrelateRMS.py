@@ -780,7 +780,7 @@ class RMSDataHandle(object):
             stations_dict = {station_code: [np.radians(pp.lat), np.radians(pp.lon), pp.elev]}
 
             # Load the FTPdetectinfo file
-            meteor_list = loadFTPDetectInfo(ftpdetectinfo_path, stations_dict, join_broken_meteors=False)
+            meteor_list = loadFTPDetectInfo(ftpdetectinfo_path, stations_dict, join_broken_meteors=True)
 
         else:
             meteor_list = []
@@ -904,23 +904,23 @@ class RMSDataHandle(object):
                     #log.info(f'skipping {cams_met_obs.ff_name} as outside current bucket')
                     continue
 
-                # Get the platepar
-                if cams_met_obs.ff_name in platepars_recalibrated_dict:
-                    pp_dict = platepars_recalibrated_dict[cams_met_obs.ff_name]
-                else:
+                # Get the platepars of all FF files, a meteor joined across FF files has their names
+                #   separated by commas
+                ff_names = cams_met_obs.ff_name.split(',')
+                if not all(ff_name in platepars_recalibrated_dict for ff_name in ff_names):
                     if verbose:
                         log.info("    Skipping {:s}, not found in platepar dict".format(cams_met_obs.ff_name))
                     continue
 
-                pp = PlateparDummy(**pp_dict)
+                pp_list = [PlateparDummy(**platepars_recalibrated_dict[ff_name]) for ff_name in ff_names]
+                pp = pp_list[0]
 
 
                 # Skip observations which weren't recalibrated
-                if hasattr(pp, "auto_recalibrated"):
-                    if not pp.auto_recalibrated:
-                        if verbose:
-                            log.info("    Skipping {:s}, not recalibrated!".format(cams_met_obs.ff_name))
-                        continue
+                if not all(getattr(pp_temp, "auto_recalibrated", True) for pp_temp in pp_list):
+                    if verbose:
+                        log.info("    Skipping {:s}, not recalibrated!".format(cams_met_obs.ff_name))
+                    continue
 
 
                 # Init meteor data
