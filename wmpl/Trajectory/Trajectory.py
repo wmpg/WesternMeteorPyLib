@@ -6608,8 +6608,8 @@ class Trajectory(object):
                         ref_point = np.copy(rad_cpa)
 
                     # Calculate the distance from the first observed point to the projected point on the
-                    #   radiant line
-                    dist = vectMag(ref_point - rad_cpa)
+                    #   radiant line, negative for a point before the first point
+                    dist = np.dot(ref_point - rad_cpa, radiant_eci)
                 
                     first_pt_distances.append(dist)
 

@@ -1,0 +1,91 @@
+""" Tests of the lengths along the trail and of the velocities computed from them for every station.
+
+Run with pytest:
+    python -m pytest wmpl/Trajectory/Tests/test_LengthsAndVelocities.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import numpy as np
+
+import matplotlib
+matplotlib.use('Agg')
+
+from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_DURATION, STRAIGHT_N_POINTS, \
+    STRAIGHT_V_INIT, observeStraightMeteor
+
+
+# Noise of the measurements (rad), 20 arcsec
+NOISE = np.radians(20.0/3600)
+
+# Distance between two points of the straight meteor (m)
+SPACING = STRAIGHT_V_INIT*STRAIGHT_DURATION/(STRAIGHT_N_POINTS - 1)
+
+
+
+def observeEdited(edit=None, **kwargs):
+    """ Observe the straight meteor of SyntheticTrajectory and edit the observations of the stations.
+
+    Keyword arguments:
+        edit: [function] Called with the observations of every station, changes them in place. None by
+            default.
+        kwargs: [dict] Passed to the Trajectory object.
+
+    Return:
+        traj: [Trajectory object] Trajectory object with the edited observations, not yet solved.
+    """
+
+    traj, _, _ = observeStraightMeteor(noise=NOISE, seed=1, filter_picks=False, **kwargs)
+
+    for obs in traj.observations:
+        obs.meas1, obs.meas2 = np.array(obs.azim_data), np.array(obs.elev_data)
+        if edit is not None:
+            edit(obs)
+
+    # Add the observations again to recompute the lines of sight
+    obs_list = traj.observations
+    traj.observations = []
+    for obs in obs_list:
+        traj.infillWithObs(obs)
+
+    return traj
+
+
+
+def swapFirstPicks(obs):
+    """ Swap the directions of the first two picks of station A, keeping their times. """
+
+    if obs.station_id == 'A':
+        obs.meas1[[0, 1]] = obs.meas1[[1, 0]]
+        obs.meas2[[0, 1]] = obs.meas2[[1, 0]]
+
+
+
+def testLengthsAreSignedAlongTheMotion():
+    """ Check that a point which projects before the first point of its station has a negative length.
+        Before the fix, the length was the distance from the first point, so the second point of station A
+        was about 1900 m after it instead of before it.
+    """
+
+    for drag_fit_timing in [True, False]:
+
+        traj = observeEdited(edit=swapFirstPicks, drag_fit_timing=drag_fit_timing).run()
+
+        obs = traj.observations[0]
+        assert obs.length[1] < 0
+        assert abs(obs.length[1] + SPACING) < 0.2*SPACING
+
+        # The lengths differ from the distances from the state vector only by a constant
+        assert np.allclose(obs.length, obs.state_vect_dist - obs.state_vect_dist[0], rtol=0, atol=1e-6)
+
+        # The meteor moves backwards between the swapped points
+        assert obs.velocities[1] < 0
+        assert abs(obs.velocities[2] - 2*STRAIGHT_V_INIT) < 0.2*STRAIGHT_V_INIT
+
+
+
+if __name__ == "__main__":
+
+    testLengthsAreSignedAlongTheMotion()
+
+    print("All tests passed.")
