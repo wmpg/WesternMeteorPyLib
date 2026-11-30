@@ -5874,6 +5874,29 @@ def plotDragTrajectory(traj, output_dir='.', file_name=None, show_plots=True, sa
 
 
 
+# Fraction of the points from the beginning of the meteor at which the scan of the sliding fit for the
+#   initial velocity ends
+V_INIT_PART_MAX = 0.8
+
+
+
+def checkVInitPart(v_init_part):
+    """ Check that the part of the meteor at which the sliding fit for the initial velocity starts is a
+        fraction of the points inside the scan, and not a percentage.
+
+    Arguments:
+        v_init_part: [float] Fraction of the points from the beginning of the meteor at which the sliding
+            fit starts.
+    """
+
+    # Raise an error if the fraction is not positive or the scan up to V_INIT_PART_MAX would be empty
+    if not (0 < v_init_part < V_INIT_PART_MAX):
+        raise ValueError("v_init_part (-p/--velpart) = {} is outside the valid range. It is a fraction " \
+            "of the points between 0 and {:.1f} (exclusive), not a percentage, e.g. 0.4 and not 40.".format(\
+            v_init_part, V_INIT_PART_MAX))
+
+
+
 class Trajectory(object):
     """ Meteor trajectory solver designed at the University of Western Ontario.
 
@@ -5918,9 +5941,11 @@ class Trajectory(object):
                         3 = Azimuth +west of due south for meas1, Zenith angle for meas2
                         4 = Azimuth +north of due east for meas1, Zenith angle for meas2
             verbose: [bool] Print out the results and status messages, True by default.
-            v_init_part: [float] Fixed part from the beginning of the meteor on which the automated initial
-                velocity estimation using the sliding fit will start. Default is 0.25 (25%), but for noisier 
-                data this might be bumped up to 0.5.
+            v_init_part: [float] Fraction of the points from the beginning of the meteor (between 0 and 0.8,
+                not a percentage) at which the sliding fit for the automated initial velocity estimation
+                starts, the fit is then scanned up to 0.8 of the points. Only used by the legacy solver
+                (drag_fit_timing=False). A ValueError is raised for a value outside the range. None by
+                default, in which case 0.25 is used, but for noisier data this might be bumped up to 0.5.
             v_init_ht: [float] If given, the initial velocity will be estimated as the average velocity
                 above the given height in kilometers using data from all stations. None by default, in which
                 case the initial velocity will be estimated using the automated sliding fit.
@@ -6015,6 +6040,9 @@ class Trajectory(object):
         #   sliding fit will start
         if v_init_part is None:
             v_init_part = 0.25
+
+        # Make sure the part is a fraction inside the scan, not a percentage
+        checkVInitPart(v_init_part)
         self.v_init_part = v_init_part
 
         # (Optional) Height in kilometers above which points will be taken for estimating the initial
@@ -7259,7 +7287,7 @@ class Trajectory(object):
             for part_beg in range(4):
 
                 # Find the best fit on different portions of the trajectory
-                for part in np.arange(self.v_init_part, 0.8, 0.05):
+                for part in np.arange(self.v_init_part, V_INIT_PART_MAX, 0.05):
 
                     # Get the index of the end of the first portion of points
                     part_end = int(part*len(times))

@@ -424,7 +424,7 @@ def addSolverOptions(arg_parser, skip_velpart=False):
 
     if not skip_velpart:
         arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', \
-            help='Fixed part from the beginning of the meteor on which the initial velocity estimation using the sliding fit will start. Default is 0.25 (25 percent), but for noisier data this might be bumped up to 0.5.', \
+            help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. Only used with --disabledragfit. Default is 0.25, but for noisier data this might be bumped up to 0.5.', \
             type=float, default=0.25)
 
     arg_parser.add_argument('-d', '--disablemc', \

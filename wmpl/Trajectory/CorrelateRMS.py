@@ -23,6 +23,7 @@ import numpy as np
 
 from wmpl.Formats.CAMS import loadFTPDetectInfo
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints
+from wmpl.Trajectory.Trajectory import checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -1736,7 +1737,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         type=float, default=25.0)
 
     arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', 
-        help='Fixed part from the beginning of the meteor on which the initial velocity estimation using the sliding fit will start. Default is 0.4 (40 percent), but for noisier data this should be bumped up to 0.5.', 
+        help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. It has no effect on the drag-coupled solver used by the correlator. Default is 0.4.',
         type=float, default=0.40)
 
     arg_parser.add_argument('-d', '--disablemc', 
@@ -1795,6 +1796,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
+
+    # Make sure the initial velocity part is a fraction, before any data is loaded
+    checkVInitPart(cml_args.velpart)
 
     ############################
 
