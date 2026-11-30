@@ -1,6 +1,7 @@
-""" Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, that
-    the default kill velocity is below the slowest observed velocity, and that the marginal mode of the results
-    is computed from the finite samples only.
+""" Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, and
+    compares the observations with the simulation only up to the first rise of the leading fragment, that the
+    default kill velocity is below the slowest observed velocity, and that the marginal mode of the results is
+    computed from the finite samples only.
 
 The simulations are stand-ins, so the tests run without MetSim or dynesty.
 
@@ -119,6 +120,61 @@ def testFailedSimulationIsRejected():
 
 
 
+def makeRisingSim():
+    """ Make a stand-in for SimulationResults in which the leading fragment descends from 100 to 69 km at
+        1 km/s and ends, and the fragment behind it takes the lead at 74 km.
+
+    Return:
+        [SimpleNamespace] The simulation.
+    """
+
+    sim = makeSim(height_max=100000.0, height_min=69000.0, n=32)
+
+    # Add the fragment which takes the lead higher up
+    sim.leading_frag_height_arr = np.append(sim.leading_frag_height_arr, [74000.0, 73000.0, 72000.0])
+    sim.time_arr = np.append(sim.time_arr, [32.0, 33.0, 34.0])
+    sim.leading_frag_length_arr = np.append(sim.leading_frag_length_arr, [26000.0, 27000.0, 28000.0])
+    sim.leading_frag_vel_arr = np.zeros(35) + 1000.0
+    sim.luminosity_arr = np.linspace(50.0, 150.0, 35)
+
+    return sim
+
+
+
+def testRiseOfTheLeadingFragmentIsLeftOut():
+    """ Check that a simulation whose leading fragment ends below the observations, after which a fragment
+        behind it takes the lead higher up, is compared with the observations up to the end of the leading
+        fragment.
+    """
+
+    sim = makeRisingSim()
+
+    # Observe the leading fragment down to 70 km
+    height_lag = np.array([98000.0, 90000.0, 82000.0, 75000.0, 70000.0])
+    obs = makeObs(height_lag=height_lag, time_lag=(98000.0 - height_lag)/1000.0, \
+        length=98000.0 - height_lag, stations_lag=np.array(['A']*5), fit_lag_time_offset=False)
+
+    # The lengths are those of the leading fragment
+    len_sim, _ = DynestyMetSim.simulatedLengthsDynesty(sim, obs)
+    assert np.allclose(len_sim, obs.length)
+
+    with patch.object(DynestyMetSim, 'runSimulationDynesty', return_value=sim):
+        assert np.isfinite(DynestyMetSim.logLikelihoodDynesty([1.0], obs, {'v_init': []}, {}))
+
+
+
+def testFirstRiseOfTheLeadingFragmentIsFound():
+    """ Check that the simulation is taken up to the first rise of the leading fragment, or whole if the
+        leading fragment only descends.
+    """
+
+    assert DynestyMetSim.leadingFragmentDescent(makeRisingSim()) == 32
+
+    sim = makeSim()
+    assert DynestyMetSim.leadingFragmentDescent(sim) == len(sim.leading_frag_height_arr)
+
+
+
 def testKillVelocityIsBelowTheSlowestVelocity():
     """ Check that the default kill velocity is below the slowest velocity of a fireball which slows down by
         more than 10 km/s, is not lowered by a few noisy velocities, and is 5 km/s below the slowest velocity
@@ -159,6 +215,8 @@ if __name__ == "__main__":
     testSimulationEndingAboveTheObservationsIsRejected()
     testIntegratedLuminosityOutsideTheSimulationIsRejected()
     testFailedSimulationIsRejected()
+    testRiseOfTheLeadingFragmentIsLeftOut()
+    testFirstRiseOfTheLeadingFragmentIsFound()
     testKillVelocityIsBelowTheSlowestVelocity()
     testWeightedHistogramMode()
 

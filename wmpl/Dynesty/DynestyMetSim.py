@@ -6250,6 +6250,31 @@ def addFragToConst(const_nominal, var_frag_dic):
 # Function: dynesty
 ###############################################################################
 
+def leadingFragmentDescent(simulation_results):
+    """ Count the time steps of the simulation before the first rise of the leading fragment. When the
+        leading fragment ends while fragments behind it still fly, the next one takes the lead higher up. The
+        observed heights are mapped onto the heights of the leading fragment by interpolation, which needs
+        them to fall, so the simulation is compared with the observations only up to the first rise.
+
+    Arguments:
+        simulation_results: [SimulationResults object] Simulation results.
+
+    Return:
+        n_descent: [int] Number of time steps before the first rise of the leading fragment.
+    """
+
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
+
+    # Find the first time step on which the leading fragment is higher than on the step before
+    rises = np.flatnonzero(np.diff(ht_arr) > 0)
+    if len(rises):
+        return rises[0] + 1
+
+
+    return len(ht_arr)
+
+
+
 def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
     """ Compute the simulated lengths of the leading fragment at the times of the observed lag points. The
         simulation passes the height of the first lag point, where the observed length is zero, at the time
@@ -6268,10 +6293,13 @@ def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
             - time_offset: [float] Time at which the simulation passes the height of the first lag point (s).
     """
 
-    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
-    len_arr = np.asarray(simulation_results.leading_frag_length_arr, dtype=np.float64)
-    time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)
-    vel_arr = np.asarray(simulation_results.leading_frag_vel_arr, dtype=np.float64)
+    # Take the simulation up to the first rise of the leading fragment
+    n_descent = leadingFragmentDescent(simulation_results)
+
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)[:n_descent]
+    len_arr = np.asarray(simulation_results.leading_frag_length_arr, dtype=np.float64)[:n_descent]
+    time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)[:n_descent]
+    vel_arr = np.asarray(simulation_results.leading_frag_vel_arr, dtype=np.float64)[:n_descent]
 
     time_data = np.asarray(obs_metsim_obj.time_lag, dtype=np.float64)
     len_data = np.asarray(obs_metsim_obj.length, dtype=np.float64)
@@ -6392,9 +6420,13 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         
     ### LUM CALC ###
 
+    # Map the observed heights onto the simulation up to the first rise of the leading fragment
+    n_descent = leadingFragmentDescent(simulation_results)
+    ht_descent = np.flip(simulation_results.leading_frag_height_arr[:n_descent])
+
     simulated_time = np.interp(obs_metsim_obj.height_lum,
-                                       np.flip(simulation_results.leading_frag_height_arr),
-                                       np.flip(simulation_results.time_arr),
+                                       ht_descent,
+                                       np.flip(simulation_results.time_arr[:n_descent]),
                                        left=np.nan, right=np.nan)
     # check if the length of the lag_sim is the same as the length of the obs_metsim_obj.lag
     if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(obs_metsim_obj.time_lum)):
@@ -6412,8 +6444,8 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
     else:
         # too high frame rate, just interpolate the luminosity
         simulated_lc_intensity = np.interp(obs_metsim_obj.height_lum,
-                                           np.flip(simulation_results.leading_frag_height_arr),
-                                           np.flip(simulation_results.luminosity_arr),
+                                           ht_descent,
+                                           np.flip(simulation_results.luminosity_arr[:n_descent]),
                                            left=np.nan, right=np.nan)
         # check if the length of the simulated_lc_intensity is the same as the length of the obs_metsim_obj.luminosity
         if np.sum(~np.isnan(simulated_lc_intensity)) != np.sum(~np.isnan(obs_metsim_obj.luminosity)):
