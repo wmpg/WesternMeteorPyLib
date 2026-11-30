@@ -1574,8 +1574,9 @@ class RMSDataHandle(object):
         Remove the trajectory from the database and disk. 
         """
 
-        # in mcmode 2 the database isn't loaded but we still need to delete updated trajectories
-        if self.mc_mode & MCMODE_PHASE2: 
+        # in mcmode 2 the database isn't loaded but we still need to delete updated trajectories. When all
+        #   phases run in one process, the trajectory must also be removed from the database below
+        if self.mc_mode == MCMODE_PHASE2: 
             if os.path.isfile(traj_reduced.traj_file_path):
                 traj_dir = os.path.dirname(traj_reduced.traj_file_path)
                 shutil.rmtree(traj_dir, ignore_errors=True)
