@@ -1102,6 +1102,11 @@ class TrajectoryDatabase():
                     if set(json.loads(child_obs_ids or '[]')) <= set(json.loads(parent_obs_ids or '[]')):
                         superseded_ids.append(traj_id)
 
+                # A child's phase1 record of a trajectory whose Monte Carlo solution the parent has is skipped too
+                rws = self.dbhandle.execute('select s.traj_id from sourcedb.trajectories s join trajectories t on '
+                    's.traj_id = t.traj_id where t.phase_1_only = 0 and s.phase_1_only = 1').fetchall()
+                superseded_ids += [rw[0] for rw in rws if rw[0] not in superseded_ids]
+
                 superseded_test = ''
                 if superseded_ids:
                     superseded_test = ' and traj_id not in ({})'.format(','.join(['?']*len(superseded_ids)))

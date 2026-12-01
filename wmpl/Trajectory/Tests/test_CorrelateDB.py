@@ -58,7 +58,7 @@ with ZipFile(os.path.join(dbloc,'test_dbs.zip'),'r') as zip_ref:
 ## themselves once the calendar moved past them and every expected count here would fail. The purge
 ## on open is exercised deliberately in test_CandDbKeepPurgesOnOpen instead.
 
-def test_CandDb():
+def testCandDb():
     cdb = CandidateDatabase(dbloc, 'test_cands.db', keep=0)
     cand_id = '1784513127.942391_UK'
     ref_dt = 1784513127.942391
@@ -108,7 +108,7 @@ def test_CandDb():
 
     cdb.closeCandDatabase()
 
-def test_archAndPurgeCandDb():
+def testArchAndPurgeCandDb():
     shutil.copyfile(os.path.join(dbloc, 'test_cands.db'), os.path.join(dbloc, 'candidates.db'))
     cdb = CandidateDatabase(dbloc, 'candidates.db', keep=0)
     rws = cdb.dbhandle.execute('select ref_dt from candidates order by ref_dt asc').fetchall()
@@ -133,7 +133,7 @@ def test_archAndPurgeCandDb():
     cdb.closeCandDatabase()
     os.remove(os.path.join(dbloc, 'candidates.db'))
 
-def test_mergeCandDb():
+def testMergeCandDb():
     shutil.copyfile(os.path.join(dbloc, 'test_cands.db'), os.path.join(dbloc, 'candidates.db'))
     cdb = CandidateDatabase(dbloc, 'candidates.db', keep=0)
     assert cdb.mergeCandDatabase(os.path.join(dbloc, 'test_mc.db'))
@@ -142,7 +142,7 @@ def test_mergeCandDb():
     cdb.closeCandDatabase()
     os.remove(os.path.join(dbloc, 'candidates.db'))
 
-def test_CandDbKeepPurgesOnOpen():
+def testCandDbKeepPurgesOnOpen():
     """ Opening with a keep window drops rows older than it, and keep=0 disables that. """
 
     shutil.copyfile(os.path.join(dbloc, 'test_cands.db'), os.path.join(dbloc, 'candidates.db'))
@@ -166,7 +166,7 @@ def test_CandDbKeepPurgesOnOpen():
 ###################################################
 ## Observations database tests
 
-def test_PairinAndUnpairingObs():
+def testPairinAndUnpairingObs():
     odb = ObservationsDatabase(dbloc, 'test_obs.db')
     # test checking for a nonexistent and real already-paired observation 
     assert odb.checkObsPaired('abcdedgf') is False
@@ -213,7 +213,7 @@ def test_PairinAndUnpairingObs():
     odb.closeObsDatabase()
 
 
-def test_createObsDatabase():
+def testCreateObsDatabase():
     odb = ObservationsDatabase(dbloc, 'dummy.db')
     assert os.path.isfile(os.path.join(dbloc, 'dummy.db'))
     odb.closeObsDatabase()
@@ -221,7 +221,7 @@ def test_createObsDatabase():
     return 
 
 
-def test_ArchAndPurgeObsDb():
+def testArchAndPurgeObsDb():
 
     # test archiving half the data
     shutil.copyfile(os.path.join(dbloc, 'test_obs.db'), os.path.join(dbloc, 'observations.db'))
@@ -248,7 +248,7 @@ def test_ArchAndPurgeObsDb():
     cdb.closeObsDatabase()
     os.remove(os.path.join(dbloc, 'observations.db'))
 
-def test_mergeObsDb():
+def testMergeObsDb():
     shutil.copyfile(os.path.join(dbloc, 'test_obs.db'), os.path.join(dbloc, 'observations.db'))
     cdb = ObservationsDatabase(dbloc, 'observations.db')
     assert cdb.mergeObsDatabase(os.path.join(dbloc, 'test_mo.db'))
@@ -271,14 +271,14 @@ def reset_trajdb(trajdb):
     trajdb.dbhandle.execute("delete from trajectories where traj_id = '{}'".format(loaded_traj_id))
     trajdb.dbhandle.execute('commit')
 
-def test_createTrajDatabase():
+def testCreateTrajDatabase():
     odb = TrajectoryDatabase(dbloc, 'dummy.db')
     assert os.path.isfile(os.path.join(dbloc, 'dummy.db'))
     odb.closeTrajDatabase()
     os.remove(os.path.join(dbloc, 'dummy.db')) 
     return 
 
-def test_getTrajectories():
+def testGetTrajectories():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
     reset_trajdb(trajdb)
 
@@ -326,7 +326,7 @@ def test_getTrajectories():
 
     trajdb.closeTrajDatabase()
 
-def test_ProcessingFlags():
+def testProcessingFlags():
 
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
     reset_trajdb(trajdb)
@@ -352,7 +352,7 @@ def test_ProcessingFlags():
 
 ############################################
 # tests for getTrajBasics
-def test_getTrajBasics():
+def testGetTrajBasics():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
     reset_trajdb(trajdb)
     # retrieve from success table
@@ -389,7 +389,7 @@ def test_getTrajBasics():
 
 ############################################
 # tests for checkTrajIfFailed
-def test_checkTrajIfFailed():
+def testCheckTrajIfFailed():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
     reset_trajdb(trajdb)
 
@@ -439,7 +439,7 @@ def test_checkTrajIfFailed():
 
 ############################################
 # tests for addTrajectory
-def test_addTrajectory():
+def testAddTrajectory():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
     reset_trajdb(trajdb)
 
@@ -481,7 +481,7 @@ def test_addTrajectory():
 
 ############################################
 # tests for removeTrajectoryById
-def test_removeTrajectoryById():
+def testRemoveTrajectoryById():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
     reset_trajdb(trajdb)
     
@@ -510,7 +510,7 @@ def test_removeTrajectoryById():
     trajdb.closeTrajDatabase()
 
 
-def test_archAndPurgeTrajDb():
+def testArchAndPurgeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')
     rws = cdb.dbhandle.execute('select jdt_ref from trajectories order by jdt_ref asc').fetchall()
@@ -534,7 +534,7 @@ def test_archAndPurgeTrajDb():
     cdb.closeTrajDatabase()
     os.remove(os.path.join(dbloc, 'trajectories.db'))
 
-def test_purgeTrajDbClearsBothTables():
+def testPurgeTrajDbClearsBothTables():
     """ Purging must empty failed_trajectories as well as trajectories.
 
     Archiving copies rows out and then calls purge to delete them, so a purge that stops after the
@@ -564,7 +564,7 @@ def test_purgeTrajDbClearsBothTables():
     os.remove(os.path.join(dbloc, 'trajectories.db'))
 
 
-def test_clearProcessingFlagResetsAndReports():
+def testClearProcessingFlagResetsAndReports():
     """ Rows left mid-processing by a crash are returned to the live state, and success is reported. """
 
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
@@ -583,7 +583,7 @@ def test_clearProcessingFlagResetsAndReports():
     os.remove(os.path.join(dbloc, 'trajectories.db'))
 
 
-def test_databasesAreDetachedAfterMergeAndArchive():
+def testDatabasesAreDetachedAfterMergeAndArchive():
     """ Every attached database is detached again, whichever name it was attached under.
 
     A merge attaches the other database as "sourcedb" and an archive attaches as "archdb". Leaving
@@ -618,7 +618,7 @@ def test_databasesAreDetachedAfterMergeAndArchive():
     os.remove(os.path.join(dbloc, 'candidates.db'))
 
 
-def test_failedMergeStillDetachesTheSource():
+def testFailedMergeStillDetachesTheSource():
     """ A merge that fails must leave nothing attached, or the next merge cannot attach the name.
 
     The success path detaches explicitly, so only a failure reaches safeDetachDatabase. A source
@@ -649,7 +649,7 @@ def test_failedMergeStillDetachesTheSource():
     os.remove(bad_src)
 
 
-def test_safeDetachDatabaseDetachesTheNameItIsGiven():
+def testSafeDetachDatabaseDetachesTheNameItIsGiven():
     """ safeDetachDatabase must detach the database it is asked to, under either name.
 
     It runs on the error paths of the merge and archive functions, which attach as "sourcedb" and
@@ -688,7 +688,7 @@ def test_safeDetachDatabaseDetachesTheNameItIsGiven():
     os.remove(os.path.join(dbloc, 'candidates.db'))
 
 
-def test_addTrajectoryOnlyFlagsARealDuplicate(tmp_path):
+def testAddTrajectoryOnlyFlagsARealDuplicate(tmp_path):
     """ A second on-disk copy with the same traj_id is a duplicate (-1) only while the copy the
         database points at exists. If that copy is gone, the row is stale and is pointed at the new copy.
 
@@ -726,7 +726,7 @@ def test_addTrajectoryOnlyFlagsARealDuplicate(tmp_path):
 
 
 @pytest.mark.parametrize("mc_mode", [1, 7])
-def test_updateTrajectoryDatabaseKeepsTrajectoriesWithARelativePath(tmp_path, monkeypatch, mc_mode):
+def testUpdateTrajectoryDatabaseKeepsTrajectoriesWithARelativePath(tmp_path, monkeypatch, mc_mode):
     """ A relative data path must not make live trajectories look deleted.
 
     getTrajBasics returns paths already joined to output_dir. Joining output_dir onto them again is
@@ -768,7 +768,7 @@ def test_updateTrajectoryDatabaseKeepsTrajectoriesWithARelativePath(tmp_path, mo
     trajdb.closeTrajDatabase()
 
 
-def test_splitTrajFilePathUsesTheTrajectoriesFolder():
+def testSplitTrajFilePathUsesTheTrajectoriesFolder():
     """ The stored path starts at the last folder named exactly 'trajectories', so an output root whose name
         contains or is 'trajectories' is kept in the root.
     """
@@ -782,7 +782,7 @@ def test_splitTrajFilePathUsesTheTrajectoriesFolder():
     assert splitTrajFilePath('/data/out/' + loaded_traj_path) == (None, None)
 
 
-def test_removedCandidateIsReactivated(tmp_path):
+def testRemovedCandidateIsReactivated(tmp_path):
     """ A candidate removed when its trajectory is rebuilt with new observations is saved again with the new
         observations, instead of being refused as already present.
     """
@@ -804,7 +804,7 @@ def test_removedCandidateIsReactivated(tmp_path):
     cdb.closeCandDatabase()
 
 
-def test_addTrajectoryKeepsTheProcessingClaim(tmp_path):
+def testAddTrajectoryKeepsTheProcessingClaim(tmp_path):
     """ Rediscovering a trajectory which a Monte Carlo worker has marked as being processed does not clear
         the claim.
     """
@@ -828,7 +828,7 @@ def test_addTrajectoryKeepsTheProcessingClaim(tmp_path):
     trajdb.closeTrajDatabase()
 
 
-def test_markTrajAsProcessedKeepsTheMonteCarloCopy(tmp_path):
+def testMarkTrajAsProcessedKeepsTheMonteCarloCopy(tmp_path):
     """ Retiring a phase1 input does not overwrite the completed Monte Carlo trajectory saved under the same
         name, but it still moves the input when no newer copy exists.
     """
@@ -869,7 +869,7 @@ def test_markTrajAsProcessedKeepsTheMonteCarloCopy(tmp_path):
     assert open(processed_file).read() == 'input'
 
 
-def test_pendingUploadFindsConsumedWork(tmp_path):
+def testPendingUploadFindsConsumedWork(tmp_path):
     """ A child has output to upload when inputs were consumed, even if no trajectory was solved. """
 
     from wmpl.Utils.remoteDataHandling import RemoteDataHandler
@@ -893,7 +893,7 @@ def test_pendingUploadFindsConsumedWork(tmp_path):
     assert rdh.pendingUpload(out_dir)
 
 
-def test_legacyRecordWithoutNewFieldsIsAdded(tmp_path):
+def testLegacyRecordWithoutNewFieldsIsAdded(tmp_path):
     """ A record of the legacy JSON database, without the candidate ID and the other newer fields, is added. """
 
     from wmpl.Trajectory.CorrelateDB import DummyTrajReduced
@@ -914,7 +914,7 @@ def test_legacyRecordWithoutNewFieldsIsAdded(tmp_path):
     trajdb.closeTrajDatabase()
 
 
-def test_changedCandidateIsRequeued(tmp_path):
+def testChangedCandidateIsRequeued(tmp_path):
     """ A candidate whose group of observations changed, e.g. a failed two-station candidate which gained a
         third station, is requeued, while an unchanged one is not.
     """
@@ -934,7 +934,7 @@ def test_changedCandidateIsRequeued(tmp_path):
     cdb.closeCandDatabase()
 
 
-def test_mergeKeepsParentProcessingAndRemovedRows(tmp_path):
+def testMergeKeepsParentProcessingAndRemovedRows(tmp_path):
     """ Merging a child snapshot does not clear the parent's processing claim or bring back a removed
         trajectory, but adds new trajectories.
     """
@@ -975,7 +975,7 @@ def test_mergeKeepsParentProcessingAndRemovedRows(tmp_path):
     parentdb.closeTrajDatabase()
 
 
-def test_claimNeedsAnActiveRow(tmp_path):
+def testClaimNeedsAnActiveRow(tmp_path):
     """ A trajectory can be claimed for processing only once and only while active, so a removed trajectory is
         not brought back and an input without a row is not taken.
     """
@@ -1002,7 +1002,7 @@ def test_claimNeedsAnActiveRow(tmp_path):
     trajdb.closeTrajDatabase()
 
 
-def test_candidateNeedsSavingDoesNotRecord(tmp_path):
+def testCandidateNeedsSavingDoesNotRecord(tmp_path):
     """ Checking whether a candidate must be saved does not record it, so a save which fails is retried. """
 
     cdb = CandidateDatabase(str(tmp_path), 'candidates.db', keep=0)
@@ -1018,7 +1018,7 @@ def test_candidateNeedsSavingDoesNotRecord(tmp_path):
     cdb.closeCandDatabase()
 
 
-def test_mergeSkipsALateResultOfAnOlderCandidate(tmp_path):
+def testMergeSkipsALateResultOfAnOlderCandidate(tmp_path):
     """ A child's result of an older, smaller candidate of a meteor does not replace the parent's newer
         trajectory of the same meteor, but a result with more observations does.
     """
@@ -1054,7 +1054,7 @@ def test_mergeSkipsALateResultOfAnOlderCandidate(tmp_path):
         parentdb.closeTrajDatabase()
 
 
-def test_mergeTrajDb():
+def testMergeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')
     assert cdb.mergeTrajDatabase(os.path.join(dbloc, 'test_mt.db'))
@@ -1075,7 +1075,7 @@ def worker(db_file):
         conn.execute("drop TABLE IF EXISTS tasks")
         conn.commit()
 
-def test_lockedTrajDb():
+def testLockedTrajDb():
     # launch a thread that locks the database for two seconds
     thread = threading.Thread(target=worker, args=(os.path.join(dbloc, 'test_traj.db'),))
     thread.start()

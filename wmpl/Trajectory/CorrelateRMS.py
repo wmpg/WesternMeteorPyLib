@@ -1246,7 +1246,16 @@ class RMSDataHandle(object):
                     traj_df['overlapids'] = traj_df.apply(lambda row: atleastOneObs(row.obs_ids, row.obs_ids_next), axis=1)
                     common_obs = traj_df[traj_df.overlapids]
 
+                    # Observations of every trajectory, to unpair only those which no surviving trajectory uses
+                    obs_by_traj = {rw_tmp.traj_id: set(rw_tmp.obs_ids + rw_tmp.ign_obs_ids) 
+                        for _, rw_tmp in traj_df.iterrows()}
+                    removed_ids = set()
+
                     for idx, rw in common_obs.iterrows():
+
+                        # Skip pairs with a trajectory removed earlier in this loop
+                        if (rw.traj_id in removed_ids) or (rw.traj_id_next in removed_ids):
+                            continue
 
                         log.info('  - checking mergeable events {} and {}'.format(rw.traj_id, rw.traj_id_next))
                         traj_ids = rw.obs_ids + rw.ign_obs_ids
@@ -1254,14 +1263,22 @@ class RMSDataHandle(object):
                         if len(traj_ids) >= len(next_ids):
                             remove_id = rw.traj_id_next
                             remove_path = rw.traj_path_next
-                            unpair_ids = [id for id in next_ids if id not in traj_ids]
+                            removed_obs = next_ids
                         else:
                             remove_id = rw.traj_id
                             remove_path = rw.traj_file_path
-                            unpair_ids = [id for id in traj_ids if id not in next_ids]
+                            removed_obs = traj_ids
 
                         log.info('   - removing mergeable {}'.format(remove_id))
                         self.trajectory_db.removeTrajectoryById(remove_id)
+                        removed_ids.add(remove_id)
+
+                        # Unpair only the observations which no surviving trajectory uses
+                        used_obs = set()
+                        for traj_id_tmp, obs_tmp in obs_by_traj.items():
+                            if traj_id_tmp not in removed_ids:
+                                used_obs |= obs_tmp
+                        unpair_ids = [obs_id for obs_id in removed_obs if obs_id not in used_obs]
 
                         if len(unpair_ids) > 0: 
                             log.info('   - unpairing {} from {}'.format(unpair_ids, remove_id))
@@ -1610,6 +1627,41 @@ class RMSDataHandle(object):
                     log.info("    - and removing the phase1 input {:s}".format(phase1_file))
                 except Exception:
                     log.warning("unable to remove {:s}".format(phase1_file))
+
+    def isSupersededUpload(self, uploaded_traj, installed_file):
+        """ Check whether an uploaded solution is older than the installed solution of the same meteor: one of
+            an older candidate whose observations the installed one has, or a phase1 solution of a trajectory
+            whose Monte Carlo solution is installed.
+
+        Arguments:
+            uploaded_traj: [Trajectory object] Uploaded solution.
+            installed_file: [str] Path to the installed pickle of the same meteor, which may not exist.
+
+        Return:
+            [bool] True if the upload is superseded and must not be installed.
+        """
+
+        if (installed_file is None) or (not os.path.isfile(installed_file)):
+            return False
+
+        try:
+            installed_traj = loadPickle(*os.path.split(installed_file))
+        except Exception:
+            return False
+
+        uploaded_obs = set(getattr(uploaded_traj, 'obs_ids', None) or [])
+        installed_obs = set(getattr(installed_traj, 'obs_ids', None) or [])
+
+        # A result of an older candidate of the same meteor
+        if (installed_traj.traj_id != uploaded_traj.traj_id) and (uploaded_obs <= installed_obs):
+            return True
+
+        # A phase1 solution of a trajectory which already has its Monte Carlo solution
+        if (installed_traj.traj_id == uploaded_traj.traj_id) and getattr(uploaded_traj, 'phase_1_only', False) \
+            and (not getattr(installed_traj, 'phase_1_only', False)):
+            return True
+
+        return False
 
     def isRemoteChild(self):
         """ Return True if this process is a child node of distributed processing. """
@@ -1976,17 +2028,8 @@ class RMSDataHandle(object):
                             uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id)
                         # A late result of an older candidate does not replace the installed solution of the same
                         #   meteor, which has all of its observations
-                        superseded = False
-                        if (uploaded_traj is not None) and pickle_names \
-                            and os.path.isfile(os.path.join(targ_path, pickle_names[0])):
-                            try:
-                                installed_traj = loadPickle(targ_path, pickle_names[0])
-                                if (installed_traj.traj_id != uploaded_traj.traj_id) \
-                                    and set(getattr(uploaded_traj, 'obs_ids', None) or []) \
-                                        <= set(getattr(installed_traj, 'obs_ids', None) or []):
-                                    superseded = True
-                            except Exception:
-                                pass
+                        superseded = (uploaded_traj is not None) and bool(pickle_names) \
+                            and self.isSupersededUpload(uploaded_traj, os.path.join(targ_path, pickle_names[0]))
 
                         if (uploaded_traj is not None) and (superseded or ((self.trajectory_db is not None) \
                             and ((uploaded_status == 0) or ((uploaded_status is None) \
@@ -2049,6 +2092,20 @@ class RMSDataHandle(object):
                 for i, fil in enumerate([x for x in os.listdir(remote_ph1dir) if x.endswith('.pickle')]):
                     if 'filepart' in fil:
                         continue
+
+                    # Discard a phase1 input which is older than the installed solution of the same meteor, so it
+                    #   does not replace newer queued work
+                    try:
+                        ph1_traj = loadPickle(remote_ph1dir, fil)
+                        installed_file = os.path.join(self.generateTrajOutputDirectoryPath(ph1_traj, make_dirs=False), 
+                            ph1_traj.file_name + '_trajectory.pickle')
+                        if self.isSupersededUpload(ph1_traj, installed_file):
+                            log.info("{:s} is superseded, discarding the upload".format(fil))
+                            os.remove(os.path.join(remote_ph1dir, fil))
+                            continue
+                    except Exception:
+                        pass
+
                     safeCopyOrMove(fil, remote_ph1dir, self.phase1_dir, move=True)
 
                 if i > 0:
