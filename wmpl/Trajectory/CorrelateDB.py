@@ -642,6 +642,12 @@ class TrajectoryDatabase():
             vals['radiant_eci_mini'] = json.dumps([0,0,0]) if traj_reduced.radiant_eci_mini is None else json.dumps(traj_reduced.radiant_eci_mini)
             vals['state_vect_mini'] = json.dumps([0,0,0]) if traj_reduced.state_vect_mini is None else json.dumps(traj_reduced.state_vect_mini)
             vals['status'] = stsflag
+
+            # Records from the legacy JSON database do not have the newer fields
+            vals['cand_id'] = getattr(traj_reduced, 'cand_id', None)
+            for key in ['jdt_ref', 'phase_1_only', 'gravity_factor', 'v0z', 'v_avg', 'rbeg_jd', 'rend_jd', 
+                    'rbeg_lat', 'rbeg_lon', 'rbeg_ele', 'rend_lat', 'rend_lon', 'rend_ele']:
+                vals.setdefault(key, None)
         except Exception as e:
             log.warning('malformed trajectory')
             log.warning(e)

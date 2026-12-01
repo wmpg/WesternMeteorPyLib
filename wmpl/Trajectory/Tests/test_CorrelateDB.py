@@ -893,6 +893,27 @@ def test_pendingUploadFindsConsumedWork(tmp_path):
     assert rdh.pendingUpload(out_dir)
 
 
+def test_legacyRecordWithoutNewFieldsIsAdded(tmp_path):
+    """ A record of the legacy JSON database, without the candidate ID and the other newer fields, is added. """
+
+    from wmpl.Trajectory.CorrelateDB import DummyTrajReduced
+
+    legacy_dict = {'jdt_ref': exact_jdt_fail, 'traj_id': failed_traj_id, 'traj_file_path': '',
+        'participating_stations': ['UK0001', 'UK0002'], 'ignored_stations': [], 'radiant_eci_mini': None,
+        'state_vect_mini': None, 'phase_1_only': False, 'v_init': 30000.0, 'gravity_factor': 1.0}
+
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db')
+    assert trajdb.addTrajectory(DummyTrajReduced(json_dict=dict(legacy_dict)), failed=True) == 1
+    assert trajdb.addTrajectory(DummyTrajReduced(json_dict=dict(legacy_dict))) == 1
+
+    for table_name in ['failed_trajectories', 'trajectories']:
+        rows = trajdb.dbhandle.execute('select cand_id from {} where traj_id=?'.format(table_name),
+                                       (failed_traj_id,)).fetchall()
+        assert rows == [(None,)]
+
+    trajdb.closeTrajDatabase()
+
+
 def test_mergeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')

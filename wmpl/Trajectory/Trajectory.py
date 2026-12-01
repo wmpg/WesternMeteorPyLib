@@ -406,7 +406,7 @@ class ObservedPoints(object):
 
             else:
 
-                log.warning(f'Excluded time range {self.excluded_time} is outside the observation times!')
+                log.warning('Excluded time range {} is outside the observation times!'.format(self.excluded_time))
 
 
         ######################################################################################################
@@ -2922,7 +2922,7 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False):
     mc_results = [mc_traj for mc_traj in mc_results if (getattr(mc_traj, 'orbit', None) is not None) \
         and (mc_traj.orbit.ra_g is not None) and (mc_traj.orbit.dec_g is not None)]
 
-    log.info(f'{len(mc_results)} successful MC runs done...')
+    log.info('{} successful MC runs done...'.format(len(mc_results)))
 
     return mc_results
 
@@ -2946,7 +2946,7 @@ def _MCTrajSolve(params):
     i, traj, observations = params
 
     # note: as this is in a spawned or forked child process, no logger is available
-    print(f'Run No. {i + 1}')
+    print('Run No. {}'.format(i + 1))
 
     # Clear nominal solution fields so a failed MC run is never mistaken for a valid clone of traj
     traj.los_mini_status = False
@@ -3096,7 +3096,7 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         mc_runs = mc_runs*mc_pick_multiplier
 
 
-    log.info(f"Doing {mc_runs} successful Monte Carlo runs...")
+    log.info("Doing {} successful Monte Carlo runs...".format(mc_runs))
 
 
     # Init the trajectory noise generator
@@ -6107,7 +6107,7 @@ class Trajectory(object):
                 self.fixed_time_offsets[station] = float(offset)
                 self.fixed_time_offsets_copy[station] = float(offset)
 
-            self.log.info(f"Fixed timing given: {self.fixed_time_offsets}")
+            self.log.info("Fixed timing given: {}".format(self.fixed_time_offsets))
 
             self.estimate_timing_vel = False
 
@@ -6433,7 +6433,7 @@ class Trajectory(object):
         # Skip the observation if all points were ignored
         if ignore_list is not None:
             if np.all(ignore_list):
-                self.log.info(f'All points from station {station_id} are ignored, not using this station in the solution!')
+                self.log.info('All points from station {} are ignored, not using this station in the solution!'.format(station_id))
 
 
         # Init a new structure which will contain the observed data from the given site
@@ -6843,7 +6843,7 @@ class Trajectory(object):
 
         # If there are less than 4 points, don't estimate the initial velocity this way!
         if len(all_times) < 4:
-            self.log.warning(f'!!! Error, there are less than 4 points for velocity estimation above the given height of {bottom_ht/1000:.2f} km!')
+            self.log.warning('!!! Error, there are less than 4 points for velocity estimation above the given height of {:.2f} km!'.format(bottom_ht/1000))
             self.log.info('Using automated velocity estimation with the sliding fit...')
             return None, None, None
 
@@ -6952,7 +6952,7 @@ class Trajectory(object):
             obs.jacchia_fit = np.abs(obs.jacchia_fit)
 
             if self.verbose:
-                self.log.info(f'Jacchia fit params for station: {obs.station_id}: {obs.jacchia_fit}')
+                self.log.info('Jacchia fit params for station: {}: {}'.format(obs.station_id, obs.jacchia_fit))
 
 
         # Get the time and lag points from all sites
@@ -7075,7 +7075,7 @@ class Trajectory(object):
             
 
             if self.verbose:
-                self.log.info(f'Initial function evaluation: {timingResiduals(p0, observations, self.stations_time_dict, weights=weights)}')
+                self.log.info('Initial function evaluation: {}'.format(timingResiduals(p0, observations, self.stations_time_dict, weights=weights)))
 
             # Set bounds for timing to +/- given maximum time offset
             max_toffset = self.max_toffset if _max_toffset is None else _max_toffset
@@ -7115,13 +7115,13 @@ class Trajectory(object):
                     self.timing_res = timing_mini.fun
 
                     if self.verbose:
-                        self.log.info(f'Successful timing optimization with {opt_method}')
-                        self.log.info(f'Final function evaluation: {timing_mini.fun}')
+                        self.log.info('Successful timing optimization with {}'.format(opt_method))
+                        self.log.info('Final function evaluation: {}'.format(timing_mini.fun))
 
                     break
 
                 else:
-                    self.log.warning(f'Unsuccessful timing optimization with {opt_method}')
+                    self.log.warning('Unsuccessful timing optimization with {}'.format(opt_method))
 
             ### ###
 
@@ -7266,7 +7266,7 @@ class Trajectory(object):
                     time_diffs[i] = t_diff_copy
 
                     if self.verbose:
-                        self.log.info(f'STATION {str(obs.station_id)} TIME OFFSET = {str(t_diff_copy)} s (fixed offset applied)')
+                        self.log.info('STATION {} TIME OFFSET = {} s (fixed offset applied)'.format(str(obs.station_id), str(t_diff_copy)))
 
                 # Otherwise read the estimated offset
                 else:
@@ -7277,7 +7277,7 @@ class Trajectory(object):
                     time_diffs[i] = t_diff
 
                     if self.verbose:
-                        self.log.info(f'STATION {str(obs.station_id)} TIME OFFSET = {str(t_diff)} s')
+                        self.log.info('STATION {} TIME OFFSET = {} s'.format(str(obs.station_id), str(t_diff)))
 
 
                 # Skip NaN and inf time offsets
@@ -7434,7 +7434,7 @@ class Trajectory(object):
 
 
             if self.verbose:
-                self.log.info(f'ESTIMATED Vinit: {v_init_mini:.2f} +/- {vel_stddev:.2f} m/s')
+                self.log.info('ESTIMATED Vinit: {:.2f} +/- {:.2f} m/s'.format(v_init_mini, vel_stddev))
 
             
 
@@ -11260,7 +11260,7 @@ class Trajectory(object):
         if self.verbose:
             self.log.info('timing data entering optimisation')
             for obs in self.observations:
-                self.log.info(f'{obs.station_id}: {obs.time_data}')
+                self.log.info('{}: {}'.format(obs.station_id, obs.time_data))
 
         # Estimate the timing difference between stations and the initial velocity and update the time
         (
@@ -11484,7 +11484,7 @@ class Trajectory(object):
                     if self.verbose:
                         self.log.info("")
                         self.log.info("---------------------------------------------------------------------------------")
-                        self.log.info(f"Updating the solution after rejecting {picks_rejected} bad picks...")
+                        self.log.info("Updating the solution after rejecting {} bad picks...".format(picks_rejected))
                         self.log.info("---------------------------------------------------------------------------------")
 
                     # Reinitialize the observations without the bad picks

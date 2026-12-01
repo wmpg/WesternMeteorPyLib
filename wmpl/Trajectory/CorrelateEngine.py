@@ -907,11 +907,12 @@ class TrajectoryCorrelator(object):
             traj_status.obs_ids = [obs.obs_id for obs in traj_status.observations if obs.ignore_station is False]
             traj_status.ign_obs_ids = [obs.obs_id for obs in traj_status.observations if obs.ignore_station is True]
 
-            # If there are only two stations, make sure to reject solutions which have stations with 
-            #   residuals higher than the maximum limit
-            if len(traj_status.observations) == 2:
+            # If there are only two active stations, make sure to reject solutions which have stations with 
+            #   residuals higher than the maximum limit (the ignored observations are kept for bookkeeping)
+            active_observations = [obstmp for obstmp in traj_status.observations if not obstmp.ignore_station]
+            if len(active_observations) == 2:
                 if np.any([(obstmp.ang_res_std > np.radians(self.traj_constraints.max_arcsec_err/3600)) 
-                        for obstmp in traj_status.observations]):
+                        for obstmp in active_observations]):
 
                     ref_dt = jd2Date(min([met_obs.jdt_ref for met_obs in traj.observations]), dt_obj=True)
                     traj_status.obs_ids = [obs.obs_id for obs in traj_status.observations if obs.ignore_station is False]
@@ -1101,6 +1102,11 @@ class TrajectoryCorrelator(object):
                     manage_phase1 = False
             else:
                 manage_phase1 = False
+
+            # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage, also when it is
+            #   made outside the simple stage, e.g. when a legacy trajectory is extended in the candidate stage
+            if (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2):
+                manage_phase1 = True
 
             # Store the observation IDs before saving in every mode, so the saved trajectory carries them
             traj.obs_ids = [obs.obs_id for obs in traj.observations \
@@ -1564,10 +1570,12 @@ class TrajectoryCorrelator(object):
                                 # Re-run the trajectory fit
                                 # pass in orig_traj here so that it can be deleted from disk if the new solution succeeds
                                 # pass the new candidates in so that they can be marked paired if the new soln succeeds
-                                # Note: mcmode must be phase1 here to force a recompute
+                                # Note: mcmode must include phase1 here to force a recompute, and the Monte Carlo
+                                #   phase is run too if this process runs it, otherwise the solution is queued for it
                                 traj_full.cand_id = cand_id
                                 traj_reduced.cand_id = cand_id
-                                successful_traj_fit = self.solveTrajectory(traj_full, traj_full.mc_runs, mcmode=MCMODE_PHASE1, 
+                                augment_mcmode = MCMODE_PHASE1 | (self.dh.mc_mode & MCMODE_PHASE2)
+                                successful_traj_fit = self.solveTrajectory(traj_full, traj_full.mc_runs, mcmode=augment_mcmode, 
                                                         matched_obs=candidate_observations, orig_traj=traj_reduced, verbose=verbose)
                                 
                                 # If the new trajectory solution succeeded, remove the now-paired observations from the in memory list

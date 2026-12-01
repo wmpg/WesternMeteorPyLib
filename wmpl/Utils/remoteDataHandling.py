@@ -488,7 +488,8 @@ class RemoteDataHandler():
                 db_success_flag = False
 
         if db_success_flag:
-            log.info('uploaded databases')
+            if db_names:
+                log.info('uploaded databases')
         else:
             log.warning('unable to upload at least one of the databases, will retry in next loop')
             success_flag = db_success_flag

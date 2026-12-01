@@ -1970,6 +1970,7 @@ class RMSDataHandle(object):
                             shutil.rmtree(src_path, ignore_errors=True)
                             continue
 
+                        copy_ok = True
                         for src_name in os.listdir(src_path):
                             full_src_name = os.path.join(src_path, src_name)
                             if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
@@ -1988,7 +1989,13 @@ class RMSDataHandle(object):
                                         log.info(f'removing {pre_path}')
                                         if os.path.isdir(pre_path):
                                             shutil.rmtree(pre_path, ignore_errors=True)
-                                safeCopyOrMove(src_name, src_path, targ_path)
+                                if not safeCopyOrMove(src_name, src_path, targ_path):
+                                    copy_ok = False
+
+                        # Keep the upload to retry on the next pass if any file could not be copied
+                        if not copy_ok:
+                            log.warning("unable to copy all files of {:s}, will try later".format(src_path))
+                            continue
 
                         # Point the database at the new folder of a Monte Carlo solution
                         if (uploaded_traj is not None) and (not getattr(uploaded_traj, 'phase_1_only', False)):
@@ -2730,7 +2737,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                             dh.closeObservationsDatabase()
 
                         purge_records = False
-                        db_names = ('trajectories',) if mcmode == MCMODE_PHASE2 else ('observations', 'trajectories')
+                        # The Monte Carlo stage does not write the databases (the parent updates them when the
+                        #   solutions arrive), so a Monte Carlo child uploads none
+                        db_names = () if mcmode == MCMODE_PHASE2 else ('observations', 'trajectories')
                         if dh.RemoteDatahandler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, db_names=db_names, 
                                 verbose=verbose):
                             purge_records = True
