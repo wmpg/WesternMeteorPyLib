@@ -1084,8 +1084,12 @@ class TrajectoryDatabase():
         for retry in range(10):
             try:
                 self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
+                # The rows of the parent which are being processed or were removed are kept, so a replayed child
+                #   snapshot cannot clear a processing claim or bring back a removed trajectory
                 for table_name in ['trajectories', 'failed_trajectories']:
-                    self.dbhandle.execute('insert or replace into {} select * from sourcedb.{}'.format(table_name, table_name))
+                    self.dbhandle.execute('insert or replace into {0} select * from sourcedb.{0} where traj_id not in '
+                        '(select traj_id from {0} where status<>1) and jdt_ref not in '
+                        '(select jdt_ref from {0} where status<>1)'.format(table_name))
                     self.dbhandle.commit()
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
@@ -1189,13 +1193,14 @@ class CandidateDatabase():
                         log.info('{} was added to the database'.format(cand_id))
                     return True
 
-                # A candidate removed when its trajectory was rebuilt is replaced by the new one
-                elif rws[0][0] == 0:
+                # A candidate removed when its trajectory was rebuilt, or a candidate (e.g. a failed one) whose
+                #   group of observations has changed since, is replaced by the new one
+                elif (rws[0][0] == 0) or ((rws[0][0] == 1) and (set(self.getCandidateObs(cand_id)) != set(obs_ids))):
                     self.dbhandle.execute('update candidates set ref_dt=?, obs_ids=?, status=1 WHERE cand_id=?', 
                         (ref_dt, obs_ids_str, cand_id,))
                     self.dbhandle.commit()
                     if verbose:
-                        log.info('{} was reactivated in the database'.format(cand_id))
+                        log.info('{} was requeued in the database'.format(cand_id))
                     return True
 
                 else:
@@ -1222,8 +1227,6 @@ class CandidateDatabase():
 
         Returns: 
             the observations linked to the candidate
-
-        This function is currently unused
         """
         
         obs_ids = []

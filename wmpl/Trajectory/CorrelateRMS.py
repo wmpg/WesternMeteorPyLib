@@ -34,7 +34,8 @@ from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MAR
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase
 # from wmpl.Trajectory.Trajectory import Trajectory
 
-from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH
+from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, \
+    BIN_EDGE_MARGIN
 
 ### CONSTANTS ###
 
@@ -2716,8 +2717,10 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                         log.info("-----------------------------")
                         log.info("")
 
+                        # Load the observations with a margin, so meteors at the edges of the bin are paired
+                        bin_margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN)
                         dh.unpaired_observations = dh.loadUnpairedObservations(dh.processing_list, 
-                            dt_range=(bin_beg, bin_end))
+                            dt_range=(bin_beg - bin_margin, bin_end + bin_margin))
                         log.info(f'loaded {len(dh.unpaired_observations)} observations')
 
                     # Run the trajectory correlator

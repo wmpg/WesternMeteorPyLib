@@ -914,6 +914,67 @@ def test_legacyRecordWithoutNewFieldsIsAdded(tmp_path):
     trajdb.closeTrajDatabase()
 
 
+def test_changedCandidateIsRequeued(tmp_path):
+    """ A candidate whose group of observations changed, e.g. a failed two-station candidate which gained a
+        third station, is requeued, while an unchanged one is not.
+    """
+
+    cdb = CandidateDatabase(str(tmp_path), 'candidates.db', keep=0)
+    cand_id = '20260712_222508_099000_UK_c'
+
+    assert cdb.checkAndAddCand(cand_id, 1783895108.0, ['a', 'b'])
+    assert not cdb.checkAndAddCand(cand_id, 1783895108.0, ['b', 'a'])
+    assert cdb.checkAndAddCand(cand_id, 1783895108.0, ['a', 'b', 'c'])
+    assert sorted(cdb.getCandidateObs(cand_id)) == ['a', 'b', 'c']
+
+    # A candidate being processed is left alone
+    cdb.markBeingProcessed(cand_id)
+    assert not cdb.checkAndAddCand(cand_id, 1783895108.0, ['a', 'b', 'c', 'd'])
+
+    cdb.closeCandDatabase()
+
+
+def test_mergeKeepsParentProcessingAndRemovedRows(tmp_path):
+    """ Merging a child snapshot does not clear the parent's processing claim or bring back a removed
+        trajectory, but adds new trajectories.
+    """
+
+    parent_dir = os.path.join(str(tmp_path), 'parent')
+    child_dir = os.path.join(str(tmp_path), 'child')
+    day_dir = os.path.join('trajectories', '2026', '202607', '20260712')
+
+    reduced = {}
+    for base_dir in [parent_dir, child_dir]:
+        for k, name in enumerate(['20260712_222508.099_UK', '20260712_222508.200_UK', '20260712_222508.300_UK']):
+            traj_dir = os.path.join(base_dir, day_dir, name)
+            os.makedirs(traj_dir)
+            traj_file = os.path.join(traj_dir, loaded_traj_path)
+            shutil.copyfile(os.path.join(dbloc, loaded_traj_path), traj_file)
+            traj_reduced = TrajectoryReduced(traj_file_path=traj_file)
+            traj_reduced.traj_id = name
+            traj_reduced.jdt_ref += k/86400.0
+            reduced[(base_dir, name)] = traj_reduced
+
+    parentdb = TrajectoryDatabase(parent_dir, 'trajectories.db')
+    childdb = TrajectoryDatabase(child_dir, 'trajectories.db')
+
+    # The parent claims one trajectory for Monte Carlo and removed another
+    parentdb.addTrajectory(reduced[(parent_dir, '20260712_222508.099_UK')])
+    parentdb.addTrajectory(reduced[(parent_dir, '20260712_222508.200_UK')])
+    parentdb.markBeingProcessed('20260712_222508.099_UK')
+    parentdb.removeTrajectoryById('20260712_222508.200_UK')
+
+    for name in ['20260712_222508.099_UK', '20260712_222508.200_UK', '20260712_222508.300_UK']:
+        childdb.addTrajectory(reduced[(child_dir, name)])
+    childdb.closeTrajDatabase()
+
+    assert parentdb.mergeTrajDatabase(os.path.join(child_dir, 'trajectories.db'))
+    statuses = dict(parentdb.dbhandle.execute('select traj_id, status from trajectories').fetchall())
+    assert statuses == {'20260712_222508.099_UK': 2, '20260712_222508.200_UK': 0, '20260712_222508.300_UK': 1}
+
+    parentdb.closeTrajDatabase()
+
+
 def test_mergeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')

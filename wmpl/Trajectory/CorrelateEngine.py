@@ -26,6 +26,10 @@ MCMODE_SIMPLE = MCMODE_CANDS + MCMODE_PHASE1
 MCMODE_BOTH = MCMODE_PHASE1 + MCMODE_PHASE2
 MCMODE_ALL = MCMODE_CANDS + MCMODE_PHASE1 + MCMODE_PHASE2
 
+# Observations from this far beyond the edges of a time bin are loaded with it, so a meteor whose stations have FF
+#   files starting on both sides of the edge is paired. Candidates are kept by the bin in which they begin (s)
+BIN_EDGE_MARGIN = 60.0
+
 
 # Grab the logger from the main thread
 log = logging.getLogger("wmpl_logger")
@@ -1361,9 +1365,11 @@ class TrajectoryCorrelator(object):
                     log.info("")
 
 
-                    # Select observations in the given time bin
+                    # Select observations in the given time bin, with a margin on both sides
+                    bin_margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN)
                     unpaired_observations = [met_obs for met_obs in unpaired_observations_all 
-                        if (met_obs.reference_dt >= bin_beg) and (met_obs.reference_dt <= bin_end)]
+                        if (met_obs.reference_dt >= bin_beg - bin_margin) \
+                            and (met_obs.reference_dt <= bin_end + bin_margin)]
 
                     total_unpaired = len(unpaired_observations)
                     log.info(f'Analysing {total_unpaired} observations in this bucket...')
@@ -1700,6 +1706,17 @@ class TrajectoryCorrelator(object):
                         # Check for mergeable candidate combinations 
                         merged_candidate_trajectories, num_obs_paired = self.mergeBrokenCandidates(candidate_trajectories)
                         candidate_trajectories = merged_candidate_trajectories
+
+                        # Keep only the candidates which begin in this bin. The observations from the margins
+                        #   only complete them, the candidates beginning in a neighbouring bin are kept by it
+                        own_beg, own_end = bin_beg, bin_end
+                        if bin_time_range:
+                            own_beg = max(own_beg, bin_time_range[0])
+                            own_end = min(own_end, bin_time_range[1])
+
+                        candidate_trajectories = [traj_cand for traj_cand in candidate_trajectories 
+                            if own_beg <= min(entry[1].reference_dt for entry in traj_cand) < own_end]
+                        num_obs_paired = sum(len(traj_cand) for traj_cand in candidate_trajectories)
 
                     log.info("-----------------------")
                     log.info(f'There are {total_unpaired - num_obs_paired} remaining unpaired observations in this bucket.')
