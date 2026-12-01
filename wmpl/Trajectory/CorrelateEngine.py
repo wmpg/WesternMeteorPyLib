@@ -1390,6 +1390,13 @@ class TrajectoryCorrelator(object):
                         if (met_obs.reference_dt >= bin_beg - bin_margin) \
                             and (met_obs.reference_dt <= bin_end + bin_margin)]
 
+                    # This run keeps the candidates which begin in its part of the bin. The observations from the
+                    #   margins only complete them, the candidates beginning outside are kept by another run
+                    own_beg, own_end = bin_beg, bin_end
+                    if bin_time_range:
+                        own_beg = max(own_beg, bin_time_range[0])
+                        own_end = min(own_end, bin_time_range[1])
+
                     total_unpaired = len(unpaired_observations)
                     log.info('Analysing {} observations in this bucket...'.format(total_unpaired))
                     num_obs_paired = 0
@@ -1523,6 +1530,20 @@ class TrajectoryCorrelator(object):
                             # Skip the candidate trajectory if it couldn't be loaded from disk
                             if skip_traj_check:
                                 continue
+
+                            # A trajectory whose rebuilt candidate would begin outside the part of the bin this run
+                            #   keeps is left to the run which keeps it, so it is not removed without a replacement
+                            if candidate_observations:
+                                rebuilt_beg = min([jd2Date(traj_reduced.jdt_ref, dt_obj=True, 
+                                    tzinfo=datetime.timezone.utc)] + [met_obs.reference_dt 
+                                        for _, met_obs in candidate_observations])
+                                if not (own_beg <= rebuilt_beg < own_end):
+                                    log.info("Trajectory {:s} begins outside this run, leaving it".format(
+                                        str(traj_reduced.traj_id)))
+                                    for _, met_obs in candidate_observations:
+                                        met_obs.held_back = True
+                                        met_obs.processed = True
+                                    continue
 
                             # A trajectory which is being processed by a Monte Carlo run cannot be rebuilt now. Hold
                             #   back its new observations so they do not form a second trajectory of the same
@@ -1730,13 +1751,7 @@ class TrajectoryCorrelator(object):
                         merged_candidate_trajectories, num_obs_paired = self.mergeBrokenCandidates(candidate_trajectories)
                         candidate_trajectories = merged_candidate_trajectories
 
-                        # Keep only the candidates which begin in this bin. The observations from the margins
-                        #   only complete them, the candidates beginning in a neighbouring bin are kept by it
-                        own_beg, own_end = bin_beg, bin_end
-                        if bin_time_range:
-                            own_beg = max(own_beg, bin_time_range[0])
-                            own_end = min(own_end, bin_time_range[1])
-
+                        # Keep only the candidates which begin in this part of the bin
                         candidate_trajectories = [traj_cand for traj_cand in candidate_trajectories 
                             if own_beg <= min(entry[1].reference_dt for entry in traj_cand) < own_end]
                         num_obs_paired = sum(len(traj_cand) for traj_cand in candidate_trajectories)

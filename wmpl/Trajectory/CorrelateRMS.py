@@ -1894,8 +1894,13 @@ class RMSDataHandle(object):
                     if self.dt_range and (pickle_dt < self.dt_range[0] or pickle_dt > self.dt_range[1]):
                         log.info('skipping {} as outside date range'.format(fil))
                         continue
+                    # Take only the candidates which this process could claim, e.g. not one whose database
+                    #   row is not written yet (a child node has no rows to claim)
+                    if self.candidate_db and (not self.candidate_db.markBeingProcessed(fil)) \
+                        and (not self.isRemoteChild()):
+                        log.info('{} could not be claimed, skipped for now'.format(fil))
+                        continue
                     candidate_trajectories.append(loadedpickle)
-                    self.candidate_db.markBeingProcessed(fil)
                 else:
                     log.info('malformed candidate {}'.format(fil))
 
@@ -2120,6 +2125,11 @@ class RMSDataHandle(object):
                 for i, fil in enumerate([x for x in os.listdir(remote_canddir) if x.endswith('.pickle')]):
                     if 'filepart' in fil:
                         continue
+
+                    # The child consumed the candidate, solved or not, so release the claim
+                    if self.candidate_db:
+                        self.candidate_db.unmarkBeingProcessed(fil)
+
                     safeCopyOrMove(fil, remote_canddir, targ_dir, targ_name='{}-{}'.format(fil, node.nodename), move=True)
 
                 if i > 0:
@@ -2135,6 +2145,16 @@ class RMSDataHandle(object):
                 for i, fil in enumerate([x for x in os.listdir(remote_ph1dir) if x.endswith('.pickle')]):
                     if 'filepart' in fil:
                         continue
+
+                    # The child consumed the input, solved or not, so release the claim. A solved one has already
+                    #   updated the row when its solution arrived
+                    if self.trajectory_db:
+                        try:
+                            receipt_traj = loadPickle(remote_ph1dir, fil)
+                            self.trajectory_db.unmarkBeingProcessed(receipt_traj.traj_id)
+                        except Exception:
+                            pass
+
                     safeCopyOrMove(fil, remote_ph1dir, targ_dir, targ_name='{}-{}'.format(fil, node.nodename), move=True)
 
                 if i > 0:
@@ -2186,6 +2206,8 @@ class RMSDataHandle(object):
                     log.info('{} stopfile has appeared, moving candidates'.format(node.nodename))
                     for full_name in files_to_move:
                         src_path, src_name = os.path.split(full_name)
+                        if self.candidate_db:
+                            self.candidate_db.unmarkBeingProcessed(src_name)
                         safeCopyOrMove(src_name, src_path, self.candidate_dir, move=True)
 
                 files_to_move = glob.glob(os.path.join(node.dirpath, 'files', 'phase1', '*.pickle'))
@@ -2206,13 +2228,17 @@ class RMSDataHandle(object):
                     max_to_move = int(len(glob.glob(os.path.join(self.candidate_dir, '*.pickle'))) / 2 )
                     max_capacity = min(max_capacity, max_to_move)
                     for i, full_name in enumerate(glob.glob(os.path.join(self.candidate_dir, '*.pickle'))):
-                        # only redistribute if the candidate isn't already being processed
-                        if self.candidate_db and self.candidate_db.isBeingProcessed(full_name):
+                        # Only redistribute a candidate which this process could claim, so the local simple
+                        #   stage cannot take it at the same time. The claim is released if the move fails
+                        if self.candidate_db and (not self.candidate_db.markBeingProcessed(full_name)):
                             continue
                         log.info('moving {} to {}'.format(full_name, node.nodename))
 
                         src_path, src_name = os.path.split(full_name)
-                        safeCopyOrMove(src_name, src_path, targ_dir, move=True)
+                        if not safeCopyOrMove(src_name, src_path, targ_dir, move=True):
+                            if self.candidate_db:
+                                self.candidate_db.unmarkBeingProcessed(full_name)
+                            continue
                         i +=1 
                         if i >= max_capacity:
                             break
@@ -2251,6 +2277,8 @@ class RMSDataHandle(object):
             for full_name in glob.glob(os.path.join(node.dirpath, 'files', 'candidates', '*.pickle')):
                 if os.stat(full_name).st_mtime < refdt:
                     src_path, src_name = os.path.split(full_name)
+                    if self.candidate_db:
+                        self.candidate_db.unmarkBeingProcessed(src_name)
                     safeCopyOrMove(src_name, src_path, self.candidate_dir, move=True)
 
             for full_name in glob.glob(os.path.join(node.dirpath, 'files', 'phase1', '*.pickle')):

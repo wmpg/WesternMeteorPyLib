@@ -1330,11 +1330,16 @@ class CandidateDatabase():
             cand_id = os.path.split(cand_id)[1]
             cand_id = os.path.splitext(cand_id)[0]
         statuscode = 1 if clear else 2
+        prev_status = 2 if clear else 1
         for retry in range(10):
             try:
-                self.dbhandle.execute('update candidates set status=? WHERE cand_id=?', (statuscode, cand_id,))
+                # Claim only an active row, and release only a claimed one, so two workers cannot both claim it
+                cur = self.dbhandle.execute('update candidates set status=? WHERE cand_id=? and status=?', 
+                    (statuscode, cand_id, prev_status,))
                 self.dbhandle.commit()
-                return self.isBeingProcessed(cand_id, clear)
+                if clear:
+                    return self.isBeingProcessed(cand_id, clear)
+                return cur.rowcount > 0
             except sqlite3.OperationalError as e:
                 log.warning('failed to set {} status, try {}/10'.format(cand_id, retry+1))
                 log.warning('reason: {}'.format(e))
