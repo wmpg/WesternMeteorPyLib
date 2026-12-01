@@ -74,7 +74,7 @@ def splitTrajFilePath(traj_file_path):
 ############################################################
 
 
-class ObservationsDatabase():
+class ObservationsDatabase(object):
     """
     A class to handle the sqlite observations database transparently.
     """
@@ -402,7 +402,7 @@ class ObservationsDatabase():
 ############################################################
 
 
-class TrajectoryDatabase():
+class TrajectoryDatabase(object):
     """
     A class to handle the sqlite trajectory database transparently.
     """
@@ -1142,7 +1142,7 @@ class TrajectoryDatabase():
 ############################################################
 
 
-class CandidateDatabase():
+class CandidateDatabase(object):
     """
     A class to handle the sqlite candidates database transparently.
     """
@@ -1521,7 +1521,7 @@ class CandidateDatabase():
 # We can't import from CorrelateRMS as this would create a circular reference 
 
 
-class DummyTrajReduced():
+class DummyTrajReduced(object):
     """
     a dummy class for handling TrajReduced objects.
     We can't import CorrelateRMS as that would create a circular dependency
@@ -1535,7 +1535,7 @@ class DummyTrajReduced():
             self.__dict__ = json_dict
 
 
-class dummyDatabaseJSON():
+class dummyDatabaseJSON(object):
     """
     Dummy class to handle the old Json data format
     We can't import CorrelateRMS as that would create a circular dependency

@@ -483,6 +483,16 @@ class RMSDataHandle(object):
 
         log.info("")
 
+        # Open the candidate database first, as importing the uploads of remote nodes uses it
+        self.candidate_db = None
+        if mcmode & MCMODE_CANDS or mcmode & MCMODE_PHASE1:
+            daystokeep = daysback if mcmode == MCMODE_CANDS else 999
+            self.candidate_db = CandidateDatabase(db_dir, keep=daystokeep)
+
+            # Clear the flags left by a crashed run, so its candidates are picked up again
+            if clear_flags and (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_CANDS):
+                self.candidate_db.clearProcessingFlag()
+
         if mcmode != MCMODE_PHASE2:
 
             # no need to load the legacy JSON file if we already have the sqlite databases
@@ -541,15 +551,6 @@ class RMSDataHandle(object):
             self.processing_list = None
             self.dt_range=[dt_beg, dt_end]
 
-        self.candidate_db = None
-        if mcmode & MCMODE_CANDS or mcmode & MCMODE_PHASE1:
-            daystokeep = daysback if mcmode == MCMODE_CANDS else 999
-            self.candidate_db = CandidateDatabase(db_dir, keep=daystokeep)
-
-            # Clear the flags left by a crashed run, so its candidates are picked up again
-            if clear_flags and (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_CANDS):
-                self.candidate_db.clearProcessingFlag()
-        
 
         ### Define country groups to speed up the processing ###
 
@@ -1877,11 +1878,13 @@ class RMSDataHandle(object):
         # the oldest data first
         candidates = glob.glob1(self.candidate_dir, '*.pickle')
         candidates.sort()
-        # truncate the list at max_trajs if we are in auto-mode as we will pick up another batch on the next pass
-        if self.auto_mode:
-            candidates = candidates[:self.max_trajs]
 
         for fil in candidates:
+
+            # Stop at max_trajs accepted candidates in auto mode, the rest are picked up on the next pass
+            if self.auto_mode and (len(candidate_trajectories) >= self.max_trajs):
+                break
+
             if '.pickle' not in fil: 
                 continue
             if self.candidate_db and self.candidate_db.isBeingProcessed(fil):
@@ -2222,12 +2225,12 @@ class RMSDataHandle(object):
                 if len(glob.glob(os.path.join(targ_dir, '*.pickle'))) == 0 and node.mode == MCMODE_PHASE1 and node.capacity !=0:
                     # the node is waiting for data
                     log.info('{} idle, giving it extra candidates'.format(node.nodename))
-                    i = 0
                     # limit child capacity to 1000 if its set to -1, and don't reallocate more than half all data
                     max_capacity = node.capacity if node.capacity >= 0 else 1000
                     max_to_move = int(len(glob.glob(os.path.join(self.candidate_dir, '*.pickle'))) / 2 )
                     max_capacity = min(max_capacity, max_to_move)
-                    for i, full_name in enumerate(glob.glob(os.path.join(self.candidate_dir, '*.pickle'))):
+                    i = 0
+                    for full_name in glob.glob(os.path.join(self.candidate_dir, '*.pickle')):
                         # Only redistribute a candidate which this process could claim, so the local simple
                         #   stage cannot take it at the same time. The claim is released if the move fails
                         if self.candidate_db and (not self.candidate_db.markBeingProcessed(full_name)):
@@ -2247,12 +2250,12 @@ class RMSDataHandle(object):
                 if len(glob.glob(os.path.join(targ_dir, '*.pickle'))) == 0 and node.mode == MCMODE_PHASE2 and node.capacity !=0:
                     # the node is waiting for data
                     log.info('{} idle, giving it extra phase1 data'.format(node.nodename))
-                    i = 0
                     # limit child capacity to 1000 if its set to -1, and don't reallocate more than half all data
                     max_capacity = node.capacity if node.capacity >= 0 else 1000
                     max_to_move = int(len(glob.glob(os.path.join(self.phase1_dir, '*.pickle'))) / 2 )
                     max_capacity = min(max_capacity, max_to_move)
-                    for i, full_name in enumerate(glob.glob(os.path.join(self.phase1_dir, '*.pickle'))):
+                    i = 0
+                    for full_name in glob.glob(os.path.join(self.phase1_dir, '*.pickle')):
                         # Only redistribute a trajectory which this process could claim, so the local Monte Carlo
                         #   stage cannot take it at the same time. The claim is released if the move fails
                         tmp_traj = None

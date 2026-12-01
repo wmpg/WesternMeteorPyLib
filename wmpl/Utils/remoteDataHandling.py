@@ -52,7 +52,7 @@ def getKey(fname):
             pass
     return key
 
-class RemoteNode():
+class RemoteNode(object):
     def __init__(self, nodename, dirpath, capacity, mode, active=False):
         self.nodename = nodename
         self.dirpath = dirpath
@@ -61,7 +61,7 @@ class RemoteNode():
         self.active = active
 
 
-class RemoteDataHandler():
+class RemoteDataHandler(object):
     def __init__(self, cfg_file):
         self.initialised = False
         if not os.path.isfile(cfg_file):
