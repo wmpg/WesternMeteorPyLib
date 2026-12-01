@@ -459,11 +459,11 @@ class RMSDataHandle(object):
 
         # Clear down candidates older than daysback days to save space
         num_removed_cands = self.purgeProcessedData(os.path.join(self.candidate_dir, 'processed'), days_back=daysback, verbose=verbose)
-        log.info(f'removed {num_removed_cands} processed candidates')
+        log.info('removed {} processed candidates'.format(num_removed_cands))
 
         # Clear down phase1 older than 2x daysback days to save space 
         num_removed_ph1 = self.purgeProcessedData(os.path.join(self.phase1_dir, 'processed'), days_back=daysback*2, verbose=verbose)
-        log.info(f'removed {num_removed_ph1} processed phase1')
+        log.info('removed {} processed phase1'.format(num_removed_ph1))
 
         # In a previous incarnation, if the solver crashed it could leave some `.pickle_processing files`.
         self.cleanupPartialProcessing()
@@ -603,21 +603,21 @@ class RMSDataHandle(object):
 
         refdt = time.time() - days_back*86400
         num_removed = 0
-        log.info(f'purging processed data from {dir_path} thats older than {days_back} days')
+        log.info('purging processed data from {} thats older than {} days'.format(dir_path, days_back))
 
         for file_name in glob.glob(os.path.join(dir_path,'*.pickle*')):
             try:
                 file_dt = os.stat(file_name).st_mtime 
                 if file_dt < refdt:
                     if verbose: 
-                        log.info(f'removing {file_name}')
+                        log.info('removing {}'.format(file_name))
                     os.remove(file_name)
                     num_removed += 1
             except FileNotFoundError:
-                log.warning(f"File disappeared: {file_name}")
+                log.warning("File disappeared: {}".format(file_name))
                 continue
             except Exception as e:
-                log.error(f"Error removing file {file_name}: {e}")
+                log.error("Error removing file {}: {}".format(file_name, e))
 
         return num_removed
 
@@ -631,20 +631,20 @@ class RMSDataHandle(object):
                     os.remove(file_name)
                     i += 1
                 except FileNotFoundError:
-                    log.warning(f"Unable to remove partially-processed file: {file_name}")
+                    log.warning("Unable to remove partially-processed file: {}".format(file_name))
                     continue
                 except Exception as e:
-                    log.error(f"Unknown error removing partially-processed file: {file_name}: {e}")
+                    log.error("Unknown error removing partially-processed file: {}: {}".format(file_name, e))
             else:
                 try:
                     os.replace(file_name, new_name)
                     i += 1
                 except FileNotFoundError:
-                    log.warning(f"Unable to rename partially-processed file: {file_name}")
+                    log.warning("Unable to rename partially-processed file: {}".format(file_name))
                     continue
                 except Exception as e:
-                    log.error(f"Unknown error renaming partially-processed file: {file_name}: {e}")
-        log.info(f'updated {i} partially-processed files')
+                    log.error("Unknown error renaming partially-processed file: {}: {}".format(file_name, e))
+        log.info('updated {} partially-processed files'.format(i))
         return 
 
     def archiveOldRecords(self, older_than=0):
@@ -671,7 +671,7 @@ class RMSDataHandle(object):
             arch_prefix = None
         archdate_jd = datetime2JD(archdate)
 
-        log.info(f'{"Purging" if older_than == 0 else "Archiving"} database records prior to {archdate.isoformat()}....')
+        log.info('{} database records prior to {}....'.format("Purging" if older_than == 0 else "Archiving", archdate.isoformat()))
 
         # purge or archive the Observations and Trajectories
         # note: no need to do candidates as we already only keep at most 21 days of these
@@ -731,7 +731,7 @@ class RMSDataHandle(object):
                     night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), 
                         "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
                 except:
-                    log.info(f'Could not parse the date of the night dir: {night_name}')
+                    log.info('Could not parse the date of the night dir: {}'.format(night_name))
                     night_dt = None
                     continue
                 if self.dt_range is not None:
@@ -767,7 +767,7 @@ class RMSDataHandle(object):
                     night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), 
                         "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
                 except:
-                    log.info(f'Could not parse the date of the night dir: {night_name}')
+                    log.info('Could not parse the date of the night dir: {}'.format(night_name))
                     night_dt = None
                     continue
                 # skip folders more than a day older the requested date range
@@ -830,7 +830,7 @@ class RMSDataHandle(object):
 
             if verbose:
                 log.info("")
-                log.info(f"Processing station: {station_code} {rel_proc_path}")
+                log.info("Processing station: {} {}".format(station_code, rel_proc_path))
 
             ftpdetectinfo_name = None
             platepar_recalibrated_name = None
@@ -871,7 +871,7 @@ class RMSDataHandle(object):
             # Skip these observations if no data files were found inside
             if (ftpdetectinfo_name is None) or (platepar_recalibrated_name is None):
                 if verbose:
-                    log.info(f"  Skipping {rel_proc_path} due to missing data files...")
+                    log.info("  Skipping {} due to missing data files...".format(rel_proc_path))
                 continue
 
             if len(platepars_recalibrated_dict) == 0:
@@ -970,7 +970,7 @@ class RMSDataHandle(object):
                     unpaired_met_obs_list.append(met_obs)
 
             if verbose:
-                log.info(f'  Added {added_count} observations!')
+                log.info('  Added {} observations!'.format(added_count))
 
 
         if verbose:
@@ -1118,8 +1118,8 @@ class RMSDataHandle(object):
 
         log.info("Updating trajectory database...")
         if self.dt_range is not None:
-            log.info(f"  Datetime range: {dt_beg.strftime('%Y-%m-%d %H:%M:%S')} - {dt_end.strftime('%Y-%m-%d %H:%M:%S')}")
-        log.info(f"  Removing deleted trajectories no longer in: {traj_dir_path}")
+            log.info("  Datetime range: {} - {}".format(dt_beg.strftime('%Y-%m-%d %H:%M:%S'), dt_end.strftime('%Y-%m-%d %H:%M:%S')))
+        log.info("  Removing deleted trajectories no longer in: {}".format(traj_dir_path))
             
         jdt_range = [datetime2JD(dt_beg), datetime2JD(dt_end)]
 
@@ -1129,18 +1129,18 @@ class RMSDataHandle(object):
             # check phase1-path as well in case the traj upload from remote nodes is still pending
             try:
                 ph1_path = os.path.split(traj['traj_file_path'])[0]
-                ph1_path = os.path.join(self.phase1_dir, f'{os.path.split(ph1_path)[1]}_trajectory.pickle')
+                ph1_path = os.path.join(self.phase1_dir, '{}_trajectory.pickle'.format(os.path.split(ph1_path)[1]))
                 # getTrajBasics has already joined output_dir onto the stored path, so use it as it is.
                 #   Joining output_dir again is harmless for an absolute output_dir but doubles a relative
                 #   one (data/data/trajectories/...), so every trajectory looks missing and is deleted.
                 traj_path = traj['traj_file_path']
                 if not os.path.isfile(traj_path) and not os.path.isfile(ph1_path):
-                    log.info(f'    removing nonexistent traj {jd2Date(traj["jdt_ref"],dt_obj=True).strftime("%Y%m%d_%H%M%S.%f")} {traj["traj_file_path"]} from database')
+                    log.info('    removing nonexistent traj {} {} from database'.format(jd2Date(traj["jdt_ref"],dt_obj=True).strftime("%Y%m%d_%H%M%S.%f"), traj["traj_file_path"]))
                     self.removeTrajectory(TrajectoryReduced(None, json_dict=traj))
                     i += 1
             except Exception:
                 pass
-        log.info(f'  removed {i} deleted trajectories')
+        log.info('  removed {} deleted trajectories'.format(i))
 
         #
         # Now look for duplicate trajectories and ones with shared observations. In theory these should not exist
@@ -1193,12 +1193,12 @@ class RMSDataHandle(object):
                 # first check that both trajectories exist on disk. If either traj doesn't exist on disk
                 # remove it from the database and move onto the next row
                 if not os.path.isfile(rw.traj_file_path):
-                    log.info(f'   - removing nonexistent trajectory {rw.traj_id} from database')
+                    log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id))
                     self.trajectory_db.removeTrajectoryById(rw.traj_id)
                     traj_df.drop(idx, inplace=True)
                     continue
                 if not os.path.isfile(rw.traj_path_next):
-                    log.info(f'   - removing nonexistent trajectory {rw.traj_id_next} from database')
+                    log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id_next))
                     self.trajectory_db.removeTrajectoryById(rw.traj_id_next)
                     traj_df.drop(idx, inplace=True)
                     continue
@@ -1216,18 +1216,18 @@ class RMSDataHandle(object):
                     else:
                         remove_id = rw.traj_id
                         remove_path = rw.traj_file_path
-                    log.info(f'   - removing duplicate trajectory {remove_id} from database')
+                    log.info('   - removing duplicate trajectory {} from database'.format(remove_id))
                     self.trajectory_db.removeTrajectoryById(remove_id)
                 else:
                     # If the locations are different, remove the first one. 
                     remove_id = rw.traj_id
                     remove_path = rw.traj_file_path
-                    log.info(f'   - removing duplicate trajectory {remove_id} from database')
+                    log.info('   - removing duplicate trajectory {} from database'.format(remove_id))
                     self.trajectory_db.removeTrajectoryById(remove_id)
-                    log.info(f'    - and removing files from {remove_path}')
+                    log.info('    - and removing files from {}'.format(remove_path))
                     shutil.rmtree(os.path.split(remove_path)[0], ignore_errors=True)
                     if os.path.isfile(remove_path):
-                        log.warning(f'unable to remove {remove_path}')
+                        log.warning('unable to remove {}'.format(remove_path))
                     self.removePhase1Input(remove_path)
 
                 # remove the row from the dataframe to avoid reprocessing it
@@ -1248,7 +1248,7 @@ class RMSDataHandle(object):
 
                     for idx, rw in common_obs.iterrows():
 
-                        log.info(f'  - checking mergeable events {rw.traj_id} and {rw.traj_id_next}')
+                        log.info('  - checking mergeable events {} and {}'.format(rw.traj_id, rw.traj_id_next))
                         traj_ids = rw.obs_ids + rw.ign_obs_ids
                         next_ids = rw.obs_ids_next + rw.ign_obs_ids_next
                         if len(traj_ids) >= len(next_ids):
@@ -1260,19 +1260,19 @@ class RMSDataHandle(object):
                             remove_path = rw.traj_file_path
                             unpair_ids = [id for id in traj_ids if id not in next_ids]
 
-                        log.info(f'   - removing mergeable {remove_id}')
+                        log.info('   - removing mergeable {}'.format(remove_id))
                         self.trajectory_db.removeTrajectoryById(remove_id)
 
                         if len(unpair_ids) > 0: 
-                            log.info(f'   - unpairing {unpair_ids} from {remove_id}')
+                            log.info('   - unpairing {} from {}'.format(unpair_ids, remove_id))
                             self.observations_db.unpairObs(unpair_ids)
 
                         # only remove the physical on-disk files if the locations are different! 
                         if (rw.traj_file_path != rw.traj_path_next) and os.path.isfile(remove_path):
-                            log.info(f'   - removing mergeable {os.path.split(remove_path)[0]} from disk')
+                            log.info('   - removing mergeable {} from disk'.format(os.path.split(remove_path)[0]))
                             shutil.rmtree(os.path.split(remove_path)[0], ignore_errors=True)
                             if os.path.isfile(remove_path):
-                                log.warning(f'unable to remove {remove_path}')
+                                log.warning('unable to remove {}'.format(remove_path))
                             self.removePhase1Input(remove_path)
 
 
@@ -1293,12 +1293,12 @@ class RMSDataHandle(object):
 
         for d in range(dt_diff):
             curr_dt = dt_beg + datetime.timedelta(days=d)
-            log.info(f'checking {curr_dt}')
+            log.info('checking {}'.format(curr_dt))
             yyyy = curr_dt.year
-            yyyymm = f'{yyyy}{curr_dt.month:02d}'
-            yyyymmdd = f'{yyyy}{curr_dt.month:02d}{curr_dt.day:02d}'
+            yyyymm = '{}{:02d}'.format(yyyy, curr_dt.month)
+            yyyymmdd = '{}{:02d}{:02d}'.format(yyyy, curr_dt.month, curr_dt.day)
 
-            yyyymmdd_dir_path = os.path.join(traj_dir_path, f'{yyyy}', f'{yyyymm}', f'{yyyymmdd}')
+            yyyymmdd_dir_path = os.path.join(traj_dir_path, '{}'.format(yyyy), '{}'.format(yyyymm), '{}'.format(yyyymmdd))
 
             # catch for folder not existing for some reason
             if os.path.isdir(yyyymmdd_dir_path):
@@ -1314,7 +1314,7 @@ class RMSDataHandle(object):
                             if self.trajectoryFileInDtRange(short_name, dt_range=dt_range):
 
                                 if verbose:
-                                    log.info(f'adding {short_name} to database')
+                                    log.info('adding {} to database'.format(short_name))
                                 add_sts = self.trajectory_db.addTrajectory(TrajectoryReduced(file_name), force_add=False, verbose=True)
                                 if add_sts > 0:
                                     # trajectory added
@@ -1322,19 +1322,19 @@ class RMSDataHandle(object):
                                 elif add_sts < 0:
                                     # the trajectory is already in the database but with a different on-disk location
                                     # so remove the second version. 
-                                    log.info(f'   - removing {traj_dir} from disk as its a duplicate')
+                                    log.info('   - removing {} from disk as its a duplicate'.format(traj_dir))
                                     shutil.rmtree(full_traj_dir, ignore_errors=True)
                                     if os.path.isfile(full_traj_dir):
-                                        log.warning(f'unable to remove {full_traj_dir}')
+                                        log.warning('unable to remove {}'.format(full_traj_dir))
 
                                 # Print every 1000th trajectory
                                 if counter % 1000 == 0 and counter > 0:
-                                    log.info(f"   Added {counter:6d} trajectories")
+                                    log.info("   Added {:6d} trajectories".format(counter))
 
                         dir_paths.append(full_traj_dir)
 
         dur = (datetime.datetime.now() - start_time).total_seconds()
-        log.info(f"  Added {counter:6d} trajectories in {dur:.0f} seconds")
+        log.info("  Added {:6d} trajectories in {:.0f} seconds".format(counter, dur))
 
     def getComputedTrajectories(self, jd_beg, jd_end, inc_processing=False):
         """ Returns a list of computed trajectories between the Julian dates. If inc_processing is True, the
@@ -1539,21 +1539,21 @@ class RMSDataHandle(object):
         # Save the pickled trajectory structure
         savePickle(traj, output_dir, traj.file_name + '_trajectory.pickle')
         if not os.path.isfile(os.path.join(output_dir, traj.file_name + '_trajectory.pickle')):
-            log.warning(f'unable to save {os.path.join(output_dir, traj.file_name + "_trajectory.pickle")}')
+            log.warning('unable to save {}'.format(os.path.join(output_dir, traj.file_name + "_trajectory.pickle")))
         else:
-            log.info(f'saved {traj.traj_id} to {output_dir}')
+            log.info('saved {} to {}'.format(traj.traj_id, output_dir))
 
         if (self.mc_mode & MCMODE_PHASE1 and not self.mc_mode & MCMODE_PHASE2) or save_phase1:
-            self.saveCandOrTraj(traj, f'{traj.longname}_trajectory.pickle', verbose=verbose)
+            self.saveCandOrTraj(traj, '{}_trajectory.pickle'.format(traj.longname), verbose=verbose)
             
         elif self.mc_mode & MCMODE_PHASE2:
             # the MC phase may alter the trajectory details and if later on 
             # we're including additional observations we need to use the most recent version of the trajectory
-            savePickle(traj, os.path.join(self.phase1_dir, 'processed'), f'{traj.pre_mc_longname}_trajectory.pickle')
-            if not os.path.isfile(os.path.join(self.phase1_dir, 'processed', f'{traj.pre_mc_longname}_trajectory.pickle')):
-                log.warning(f'unable to save {os.path.join(self.phase1_dir, "processed", f"{traj.pre_mc_longname}_trajectory.pickle")}')
+            savePickle(traj, os.path.join(self.phase1_dir, 'processed'), '{}_trajectory.pickle'.format(traj.pre_mc_longname))
+            if not os.path.isfile(os.path.join(self.phase1_dir, 'processed', '{}_trajectory.pickle'.format(traj.pre_mc_longname))):
+                log.warning('unable to save {}'.format(os.path.join(self.phase1_dir, "processed", "{}_trajectory.pickle".format(traj.pre_mc_longname))))
             else:
-                log.info(f'saved {traj.traj_id} to {os.path.join(self.phase1_dir, "processed")}')
+                log.info('saved {} to {}'.format(traj.traj_id, os.path.join(self.phase1_dir, "processed")))
 
         # Save the plots
         if save_plots:
@@ -1666,27 +1666,27 @@ class RMSDataHandle(object):
         if (self.mc_mode & MCMODE_PHASE1 or self.mc_mode & MCMODE_CANDS) and remove_phase1:
             # remove any solution from the phase1 folder
             if hasattr(traj_reduced, 'pre_mc_longname'):
-                phase1_traj = os.path.join(self.phase1_dir, f'{traj_reduced.pre_mc_longname}_trajectory.pickle')
+                phase1_traj = os.path.join(self.phase1_dir, '{}_trajectory.pickle'.format(traj_reduced.pre_mc_longname))
             else:
                 output_dir = os.path.split(traj_reduced.traj_file_path)[0]
-                phase1_traj = os.path.join(self.phase1_dir, f'{os.path.split(output_dir)[-1]}_trajectory.pickle')
+                phase1_traj = os.path.join(self.phase1_dir, '{}_trajectory.pickle'.format(os.path.split(output_dir)[-1]))
             if os.path.isfile(phase1_traj):
                 try:
                     os.remove(phase1_traj)
-                    log.info(f'removed phase1 file {phase1_traj}')
+                    log.info('removed phase1 file {}'.format(phase1_traj))
                 except Exception: 
                     pass
             else:
-                log.info(f'phase1 file {phase1_traj} not found')
+                log.info('phase1 file {} not found'.format(phase1_traj))
 
         # Remove the trajectory folder from the disk
         if os.path.isfile(traj_reduced.traj_file_path):
             traj_dir = os.path.dirname(traj_reduced.traj_file_path)
             shutil.rmtree(traj_dir, ignore_errors=True)
             if os.path.isfile(traj_reduced.traj_file_path):
-                log.warning(f'unable to remove {traj_dir}')
+                log.warning('unable to remove {}'.format(traj_dir))
             else:
-                log.info(f'removed {traj_dir} from disk')
+                log.info('removed {} from disk'.format(traj_dir))
 
         self.trajectory_db.removeTrajectoryById(traj_reduced.traj_id)
 
@@ -1729,7 +1729,7 @@ class RMSDataHandle(object):
         if not os.path.isfile(full_traj_loc):
             full_traj_loc = os.path.join(self.phase1_dir, 'processed', phase1_name)
         if not os.path.isfile(full_traj_loc):
-            log.info(f'File {full_traj_loc} not found!')
+            log.info('File {} not found!'.format(full_traj_loc))
             return None
 
         try:
@@ -1746,7 +1746,7 @@ class RMSDataHandle(object):
             return traj
 
         except FileNotFoundError:
-            log.info(f'File {full_traj_loc} not found!')
+            log.info('File {} not found!'.format(full_traj_loc))
             
             return None
 
@@ -1800,10 +1800,10 @@ class RMSDataHandle(object):
 
                 self.trajectory_db.markBeingProcessed(traj.traj_id)
                 self.phase1Trajectories.append(traj)
-                log.info(f'loaded {traj.traj_id}')
+                log.info('loaded {}'.format(traj.traj_id))
             except Exception as e:
                 # if the file couldn't be read, then skip it for now - we'll get it in the next pass
-                log.info(f'File {pick} skipped for now')
+                log.info('File {} skipped for now'.format(pick))
                 log.info(e)
         return dt_beg, dt_end
 
@@ -1833,15 +1833,15 @@ class RMSDataHandle(object):
                     # check the date of the event here to make sure its inside the window
                     pickle_dt = jd2Date(loadedpickle[0][0].jdt_ref, dt_obj=True).replace(tzinfo=datetime.timezone.utc)
                     if self.dt_range and (pickle_dt < self.dt_range[0] or pickle_dt > self.dt_range[1]):
-                        log.info(f'skipping {fil} as outside date range')
+                        log.info('skipping {} as outside date range'.format(fil))
                         continue
                     candidate_trajectories.append(loadedpickle)
                     self.candidate_db.markBeingProcessed(fil)
                 else:
-                    log.info(f'malformed candidate {fil}')
+                    log.info('malformed candidate {}'.format(fil))
 
             except Exception as e: 
-                log.info(f'Candidate {fil} unable to be loaded, possibly not a candidate file')
+                log.info('Candidate {} unable to be loaded, possibly not a candidate file'.format(fil))
                 log.info(e)
         log.info("-----------------------")
         log.info('LOADED {} CANDIDATES'.format(len(candidate_trajectories)))
@@ -1853,10 +1853,10 @@ class RMSDataHandle(object):
         """
         Clear the being-processed flag and move the candidate to the processed/ folder
         """
-        pickle_name = f'{cand_id}.pickle'
+        pickle_name = '{}.pickle'.format(cand_id)
         targ_dir = os.path.join(self.candidate_dir, 'processed')  
         if verbose:
-            log.info(f'moving {pickle_name} from {self.candidate_dir} to {targ_dir}')
+            log.info('moving {} from {} to {}'.format(pickle_name, self.candidate_dir, targ_dir))
         safeCopyOrMove(pickle_name, self.candidate_dir, targ_dir, move=True)
         if self.candidate_db:
             self.candidate_db.unmarkBeingProcessed(cand_id)
@@ -1865,7 +1865,7 @@ class RMSDataHandle(object):
         """
         Clear the being-processed flag and move the trajectory to the processed/ folder
         """
-        pickle_name = f'{traj.longname}_trajectory.pickle'
+        pickle_name = '{}_trajectory.pickle'.format(traj.longname)
         targ_dir = os.path.join(self.phase1_dir, 'processed')  
         src_file = os.path.join(self.phase1_dir, pickle_name)
         targ_file = os.path.join(targ_dir, pickle_name)
@@ -1899,7 +1899,7 @@ class RMSDataHandle(object):
 
         self.candidate_db.removeCandidate(traj_reduced.cand_id)
 
-        cand_file = f'{traj_reduced.cand_id}_trajectory.pickle'
+        cand_file = '{}_trajectory.pickle'.format(traj_reduced.cand_id)
         safeCopyOrMove(cand_file, self.candidate_dir, os.path.join(self.candidate_dir, 'processed'), move=True)
         return True
 
@@ -1912,45 +1912,45 @@ class RMSDataHandle(object):
         log.info('merging in any remotely processed data')
         for node in self.RemoteDatahandler.nodes:
             if node.nodename == 'localhost' or self.observations_db is None or self.trajectory_db is None:
-                log.info(f'skipping node {node.nodename}')
+                log.info('skipping node {}'.format(node.nodename))
                 continue
 
             # if the remote node upload path doesn't exist skip it
             if not os.path.isdir(os.path.join(node.dirpath,'files')):
-                log.info(f'skipping node {node.nodename} as no files folder')
+                log.info('skipping node {} as no files folder'.format(node.nodename))
                 continue
 
             # merge the databases
             if verbose:
-                log.info(f"checking for uploaded obs databases in {os.path.join(node.dirpath,'files')}")
+                log.info("checking for uploaded obs databases in {}".format(os.path.join(node.dirpath,'files')))
             for obsdb_path in glob.glob(os.path.join(node.dirpath,'files','observations*.db')):
                 if self.observations_db.mergeObsDatabase(obsdb_path):
                     try:
                         os.remove(obsdb_path)
-                        os.remove(f'{obsdb_path}-wal')
-                        os.remove(f'{obsdb_path}-shm')
+                        os.remove('{}-wal'.format(obsdb_path))
+                        os.remove('{}-shm'.format(obsdb_path))
                     except Exception:
-                        log.warning(f'unable to fully merge the remote obs database {obsdb_path}, will try again later')
+                        log.warning('unable to fully merge the remote obs database {}, will try again later'.format(obsdb_path))
                         pass
 
             
             if verbose:
-                log.info(f"checking for uploaded traj databases in {os.path.join(node.dirpath,'files')}")
+                log.info("checking for uploaded traj databases in {}".format(os.path.join(node.dirpath,'files')))
             for trajdb_path in glob.glob(os.path.join(node.dirpath,'files','trajectories*.db')):
                 if self.trajectory_db.mergeTrajDatabase(trajdb_path):
                     try:
                         os.remove(trajdb_path)
-                        os.remove(f'{trajdb_path}-wal')
-                        os.remove(f'{trajdb_path}-shm')
+                        os.remove('{}-wal'.format(trajdb_path))
+                        os.remove('{}-shm'.format(trajdb_path))
                     except Exception:
-                        log.warning(f'unable to fully merge the remote traj database {trajdb_path}, will try again later')
+                        log.warning('unable to fully merge the remote traj database {}, will try again later'.format(trajdb_path))
                         pass
                 
             i = 0
             remote_trajdir = os.path.join(node.dirpath, 'files', 'trajectories')
             if os.path.isdir(remote_trajdir):
                 if verbose:
-                    log.info(f'checking for uploaded trajectories in {remote_trajdir}')
+                    log.info('checking for uploaded trajectories in {}'.format(remote_trajdir))
                 for i,traj in enumerate(os.listdir(remote_trajdir)):
                     if os.path.isdir(os.path.join(remote_trajdir, traj)):
                         targ_path = os.path.join(self.output_dir, 'trajectories', traj[:4], traj[:6], traj[:8], traj)
@@ -1972,24 +1972,23 @@ class RMSDataHandle(object):
                             continue
 
                         copy_ok = True
+                        pre_path = None
                         for src_name in os.listdir(src_path):
                             full_src_name = os.path.join(src_path, src_name)
                             if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
                                 continue
                             if not os.path.isfile(full_src_name):
-                                log.warning(f'{src_name} missing')
+                                log.warning('{} missing'.format(src_name))
                             else:
                                 if src_name.endswith('.pickle'):
-                                    log.info(f'moving {src_name} to {targ_path}')
+                                    log.info('moving {} to {}'.format(src_name, targ_path))
                                     traj = loadPickle(src_path, src_name)
                                     if hasattr(traj, 'pre_mc_longname') and traj.pre_mc_longname != traj.longname:
-                                        # When saving MC-phase solns we need to check if the MC phase has changed the reference time
-                                        # slightly, and if so, remove the original folder to ensure no duplicates.
+                                        # When saving MC-phase solns we need to check if the MC phase has changed the
+                                        #   reference time slightly, and if so, remove the original folder to ensure no
+                                        #   duplicates, once the new solution is installed
                                         pretraj = traj.pre_mc_longname
                                         pre_path = os.path.join(self.output_dir, 'trajectories', pretraj[:4], pretraj[:6], pretraj[:8], pretraj)
-                                        log.info(f'removing {pre_path}')
-                                        if os.path.isdir(pre_path):
-                                            shutil.rmtree(pre_path, ignore_errors=True)
                                 if not safeCopyOrMove(src_name, src_path, targ_path):
                                     copy_ok = False
 
@@ -2003,17 +2002,23 @@ class RMSDataHandle(object):
                             uploaded_traj.traj_file_path = os.path.join(targ_path, pickle_names[0])
                             self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
 
+                        # Remove the folder of the solution before the Monte Carlo run, now that it is replaced
+                        if (pre_path is not None) and (os.path.normpath(pre_path) != os.path.normpath(targ_path)) \
+                            and os.path.isdir(pre_path):
+                            log.info("removing {:s}".format(pre_path))
+                            shutil.rmtree(pre_path, ignore_errors=True)
+
                         try:
                             shutil.rmtree(src_path,ignore_errors=False)
                         except Exception:
-                            log.warning(f'unable to remove {src_name}, will try later')
+                            log.warning('unable to remove {}, will try later'.format(src_name))
             if i > 0:
-                log.info(f'moved {i+1} trajectories')
+                log.info('moved {} trajectories'.format(i+1))
 
             # if the node was in mode 1 then move any uploaded phase1 solutions
             remote_ph1dir = os.path.join(node.dirpath, 'files', 'phase1')
             if os.path.isdir(remote_ph1dir) and node.mode==MCMODE_PHASE1:
-                log.info(f'checking for uploaded phase1 in {remote_ph1dir}')
+                log.info('checking for uploaded phase1 in {}'.format(remote_ph1dir))
                 os.makedirs(self.phase1_dir, exist_ok=True)
                 i = 0
                 for i, fil in enumerate([x for x in os.listdir(remote_ph1dir) if x.endswith('.pickle')]):
@@ -2022,36 +2027,36 @@ class RMSDataHandle(object):
                     safeCopyOrMove(fil, remote_ph1dir, self.phase1_dir, move=True)
 
                 if i > 0:
-                    log.info(f'moved {i+1} new phase 1 solutions from {node.nodename}')
+                    log.info('moved {} new phase 1 solutions from {}'.format(i+1, node.nodename))
             
             # if the node was in mode 1 then move any uploaded processed candidates
             remote_canddir = os.path.join(node.dirpath, 'files', 'candidates', 'processed')
             if os.path.isdir(remote_canddir) and node.mode==MCMODE_PHASE1:
-                log.info(f'checking for processed candidates in {remote_canddir}')
+                log.info('checking for processed candidates in {}'.format(remote_canddir))
                 i = 0
                 targ_dir = os.path.join(self.candidate_dir, 'processed')
                 for i, fil in enumerate([x for x in os.listdir(remote_canddir) if x.endswith('.pickle')]):
                     if 'filepart' in fil:
                         continue
-                    safeCopyOrMove(fil, remote_canddir, targ_dir, targ_name=f'{fil}-{node.nodename}', move=True)
+                    safeCopyOrMove(fil, remote_canddir, targ_dir, targ_name='{}-{}'.format(fil, node.nodename), move=True)
 
                 if i > 0:
-                    log.info(f'moved {i+1} processed candidates from {node.nodename}')
+                    log.info('moved {} processed candidates from {}'.format(i+1, node.nodename))
             
             # if the node was in mode 2 then move any processed phase1 solutions
             remote_ph1dir = os.path.join(node.dirpath, 'files', 'phase1', 'processed')
             if os.path.isdir(remote_ph1dir) and node.mode==MCMODE_PHASE2:
-                log.info(f'checking for processed phase1 in {remote_ph1dir}')
+                log.info('checking for processed phase1 in {}'.format(remote_ph1dir))
                 targ_dir = os.path.join(self.phase1_dir, 'processed')
                 os.makedirs(targ_dir, exist_ok=True)
                 i = 0
                 for i, fil in enumerate([x for x in os.listdir(remote_ph1dir) if x.endswith('.pickle')]):
                     if 'filepart' in fil:
                         continue
-                    safeCopyOrMove(fil, remote_ph1dir, targ_dir, targ_name=f'{fil}-{node.nodename}', move=True)
+                    safeCopyOrMove(fil, remote_ph1dir, targ_dir, targ_name='{}-{}'.format(fil, node.nodename), move=True)
 
                 if i > 0:
-                    log.info(f'moved {i+1} processed phase 1 solutions from {node.nodename}')
+                    log.info('moved {} processed phase 1 solutions from {}'.format(i+1, node.nodename))
             
         return True
 
@@ -2078,14 +2083,14 @@ class RMSDataHandle(object):
             if os.path.isfile(os.path.join(node.dirpath, 'files','stop')):
                 files_to_move = glob.glob(os.path.join(node.dirpath, 'files', 'candidates', '*.pickle'))
                 if len(files_to_move) > 0: 
-                    log.info(f'{node.nodename} stopfile has appeared, moving candidates')
+                    log.info('{} stopfile has appeared, moving candidates'.format(node.nodename))
                     for full_name in files_to_move:
                         src_path, src_name = os.path.split(full_name)
                         safeCopyOrMove(src_name, src_path, self.candidate_dir, move=True)
 
                 files_to_move = glob.glob(os.path.join(node.dirpath, 'files', 'phase1', '*.pickle'))
                 if len(files_to_move) > 0: 
-                    log.info(f'{node.nodename} stopfile has appeared, moving phase1 files')
+                    log.info('{} stopfile has appeared, moving phase1 files'.format(node.nodename))
                     for full_name in files_to_move:
                         src_path, src_name = os.path.split(full_name)
                         safeCopyOrMove(src_name, src_path, self.phase1_dir, move=True)
@@ -2094,7 +2099,7 @@ class RMSDataHandle(object):
                 targ_dir = os.path.join(node.dirpath, 'files', 'candidates')
                 if len(glob.glob(os.path.join(targ_dir, '*.pickle'))) == 0 and node.mode == MCMODE_PHASE1 and node.capacity !=0:
                     # the node is waiting for data
-                    log.info(f'{node.nodename} idle, giving it extra candidates')
+                    log.info('{} idle, giving it extra candidates'.format(node.nodename))
                     i = 0
                     # limit child capacity to 1000 if its set to -1, and don't reallocate more than half all data
                     max_capacity = node.capacity if node.capacity >= 0 else 1000
@@ -2104,7 +2109,7 @@ class RMSDataHandle(object):
                         # only redistribute if the candidate isn't already being processed
                         if self.candidate_db and self.candidate_db.isBeingProcessed(full_name):
                             continue
-                        log.info(f'moving {full_name} to {node.nodename}')
+                        log.info('moving {} to {}'.format(full_name, node.nodename))
 
                         src_path, src_name = os.path.split(full_name)
                         safeCopyOrMove(src_name, src_path, targ_dir, move=True)
@@ -2115,7 +2120,7 @@ class RMSDataHandle(object):
                 targ_dir = os.path.join(node.dirpath, 'files', 'phase1')
                 if len(glob.glob(os.path.join(targ_dir, '*.pickle'))) == 0 and node.mode == MCMODE_PHASE2 and node.capacity !=0:
                     # the node is waiting for data
-                    log.info(f'{node.nodename} idle, giving it extra phase1 data')
+                    log.info('{} idle, giving it extra phase1 data'.format(node.nodename))
                     i = 0
                     # limit child capacity to 1000 if its set to -1, and don't reallocate more than half all data
                     max_capacity = node.capacity if node.capacity >= 0 else 1000
@@ -2127,7 +2132,7 @@ class RMSDataHandle(object):
                             tmp_traj = loadPickle(*os.path.split(full_name))
                             if self.trajectory_db.isBeingProcessed(tmp_traj.traj_id):
                                 continue
-                        log.info(f'moving {full_name} to {node.nodename}')
+                        log.info('moving {} to {}'.format(full_name, node.nodename))
                         src_path, src_name = os.path.split(full_name)
                         safeCopyOrMove(src_name, src_path, targ_dir, move=True)
                         i +=1 
@@ -2137,7 +2142,7 @@ class RMSDataHandle(object):
             # if the files have been in the node folder for more than wait_time hours, move them
             #    
             refdt = time.time() - wait_time*3600
-            log.info(f'moving any stale data assigned to {node.nodename}')
+            log.info('moving any stale data assigned to {}'.format(node.nodename))
             for full_name in glob.glob(os.path.join(node.dirpath, 'files', 'candidates', '*.pickle')):
                 if os.stat(full_name).st_mtime < refdt:
                     src_path, src_name = os.path.split(full_name)
@@ -2182,7 +2187,7 @@ class RMSDataHandle(object):
         ctry_list = list(set([met_obs.station_code[:2] for _, met_obs, _ in matched_observations]))
         ctry_list.sort()
         ctries = '_'.join(ctry_list)
-        cand_id = f"{ref_dt.strftime('%Y%m%d_%H%M%S_%f')}_{ctries}_c"
+        cand_id = "{}_{}_c".format(ref_dt.strftime('%Y%m%d_%H%M%S_%f'), ctries)
         return cand_id
 
     def saveCandidates(self, candidate_trajectories, verbose=False):
@@ -2204,17 +2209,17 @@ class RMSDataHandle(object):
             # check if the candidate was already found and added to the database.
 
             if self.candidate_db.checkAndAddCand(cand_id, ref_dt.timestamp(), obs_ids, verbose=False):
-                picklename = f'{cand_id}.pickle'
+                picklename = '{}.pickle'.format(cand_id)
 
                 if verbose:
-                    log.info(f'Candidate {picklename} contains {len(matched_observations)} observations')
+                    log.info('Candidate {} contains {} observations'.format(picklename, len(matched_observations)))
 
                 if self.saveCandOrTraj(matched_observations, picklename, 'candidates', verbose=True):
                     num_saved += 1
-        log.info(f'skipped {len(candidate_trajectories)-num_saved} as marked already-processed')
+        log.info('skipped {} as marked already-processed'.format(len(candidate_trajectories)-num_saved))
 
         log.info("-----------------------")
-        log.info(f'Saved {num_saved} candidates')
+        log.info('Saved {} candidates'.format(num_saved))
         log.info("-----------------------")
 
     def saveCandOrTraj(self, traj, file_name, savetype='phase1', verbose=True):
@@ -2279,7 +2284,7 @@ class RMSDataHandle(object):
 
                     if tmp_save_dir != save_dir:
                         # log it if we are saving to a child node, so we can track what got farmed out
-                        log.info(f'saving {file_name} to {tmp_save_dir}')
+                        log.info('saving {} to {}'.format(file_name, tmp_save_dir))
                     
                     # set the save dir if the bucket is usable
                     save_dir = tmp_save_dir
@@ -2287,7 +2292,7 @@ class RMSDataHandle(object):
 
         savePickle(traj, save_dir, file_name)
         if not os.path.isfile(os.path.join(save_dir, file_name)):
-            log.warning(f'unable to save {os.path.join(save_dir, file_name)}')
+            log.warning('unable to save {}'.format(os.path.join(save_dir, file_name)))
         return True
 
 
@@ -2428,8 +2433,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     mcmodestr = getMcModeStr(mcmode, 1)
     pid_file = None
     if mcmodestr:
-        pid_file = os.path.join(db_dir, f'.{mcmodestr}.pid')
-        open(pid_file,'w').write(f'{os.getpid()}')
+        pid_file = os.path.join(db_dir, '.{}.pid'.format(mcmodestr))
+        open(pid_file,'w').write('{}'.format(os.getpid()))
 
     # signal handler created inline here as it needs access to db_dir
     def signal_handler(sig, frame):
@@ -2477,11 +2482,11 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     # Init the file handler
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_file = os.path.join(log_dir, f"correlate_rms_{timestamp}.log")
+    log_file = os.path.join(log_dir, "correlate_rms_{}.log".format(timestamp))
     if cml_args.addlogsuffix:
         modestr = getMcModeStr(cml_args.mcmode, 1)
         if modestr:
-            log_file = os.path.join(log_dir, f"correlate_rms_{timestamp}_{modestr}.log")
+            log_file = os.path.join(log_dir, "correlate_rms_{}_{}.log".format(timestamp, modestr))
        
     file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when="midnight", backupCount=7)
     file_handler.setFormatter(log_formatter)
@@ -2539,7 +2544,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         max_trajs = int(cml_args.maxtrajs)
         
     if mcmode == MCMODE_PHASE2:
-        log.info(f'Reloading at most {max_trajs} phase1 trajectories.')
+        log.info('Reloading at most {} phase1 trajectories.'.format(max_trajs))
 
     # Set the number of CPU cores
     cpu_cores = cml_args.cpucores
@@ -2721,7 +2726,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                         bin_margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN)
                         dh.unpaired_observations = dh.loadUnpairedObservations(dh.processing_list, 
                             dt_range=(bin_beg - bin_margin, bin_end + bin_margin))
-                        log.info(f'loaded {len(dh.unpaired_observations)} observations')
+                        log.info('loaded {} observations'.format(len(dh.unpaired_observations)))
 
                     # Run the trajectory correlator
                     tc = TrajectoryCorrelator(dh, trajectory_constraints, cml_args.velpart, data_in_j2000=True, \

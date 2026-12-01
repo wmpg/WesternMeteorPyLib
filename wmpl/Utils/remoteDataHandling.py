@@ -43,7 +43,7 @@ def getKey(fname):
     for pkey_class in (paramiko.RSAKey, paramiko.ECDSAKey, paramiko.Ed25519Key):
         try:
             key = pkey_class.from_private_key_file(fname)
-            print(f'keytype was', pkey_class.__name__)
+            print('keytype was'.format(), pkey_class.__name__)
             break
         except Exception as e:
             pass
@@ -62,7 +62,7 @@ class RemoteDataHandler():
     def __init__(self, cfg_file):
         self.initialised = False
         if not os.path.isfile(cfg_file):
-            log.warning(f'unable to find {cfg_file}, not enabling remote processing')
+            log.warning('unable to find {}, not enabling remote processing'.format(cfg_file))
             return 
         
         self.nodenames = None
@@ -110,7 +110,7 @@ class RemoteDataHandler():
             self.nodes.append(RemoteNode('localhost', None, -1, -1))
             self.nodes = [n for n in self.nodes if n.capacity!=0 and n.mode!=0]
             activenodes = [n.nodename for n in self.nodes]
-            log.info(f' using nodes {activenodes}')
+            log.info(' using nodes {}'.format(activenodes))
         else:
             # 'child' mode
             if 'sftp' not in cfg.sections() or 'key' not in cfg['sftp'] or 'host' not in cfg['sftp'] or 'user' not in cfg['sftp']:
@@ -135,10 +135,10 @@ class RemoteDataHandler():
         if self.sftp_client:
             return True
         
-        log.info(f'Connecting to {self.host}:{self.port} as {self.user}....')
+        log.info('Connecting to {}:{} as {}....'.format(self.host, self.port, self.user))
 
         if not os.path.isfile(os.path.expanduser(self.key)):
-            log.warning(f'ssh keyfile {self.key} missing')
+            log.warning('ssh keyfile {} missing'.format(self.key))
             return False
         
         self.ssh_client = paramiko.SSHClient()
@@ -153,7 +153,7 @@ class RemoteDataHandler():
             except Exception as e:
                 pass
         if pkey is None:
-            log.warning(f'ssh keyfile {self.key} type unknown, cannot be used')
+            log.warning('ssh keyfile {} type unknown, cannot be used'.format(self.key))
             return False
         try:
             if verbose:
@@ -198,7 +198,7 @@ class RemoteDataHandler():
 
         if not os.path.isfile(local_name):
             return False
-        temp_rem_name = f'{rem_name}.filepart'
+        temp_rem_name = '{}.filepart'.format(rem_name)
         errmsg = ''
         for i in range(10): 
             try:
@@ -221,8 +221,8 @@ class RemoteDataHandler():
             except Exception as e:
                 errmsg = e
             time.sleep(1)
-        log.warning(f'upload of {local_name} failed after 10 retries, will be re-attempted on the next loop')
-        log.warning(f'reason: {errmsg}')
+        log.warning('upload of {} failed after 10 retries, will be re-attempted on the next loop'.format(local_name))
+        log.warning('reason: {}'.format(errmsg))
         return False
 
     def getWithRetry(self, rem_name, local_name):
@@ -243,8 +243,8 @@ class RemoteDataHandler():
             except Exception as e:
                 errmsg = e
             time.sleep(1)
-        log.warning(f'download of {rem_name} failed after 10 retries')
-        log.warning(f'reason: {errmsg}')
+        log.warning('download of {} failed after 10 retries'.format(rem_name))
+        log.warning('reason: {}'.format(errmsg))
         return False
     
     def collectRemoteData(self, datatype, output_dir, verbose=False):
@@ -269,7 +269,7 @@ class RemoteDataHandler():
         
         try:
             download_list = []
-            rem_dir = f'files/{datatype}'
+            rem_dir = 'files/{}'.format(datatype)
             files = self.sftp_client.listdir(rem_dir)
             files = [f for f in files if '.pickle' in f]
             if len(files) == 0:
@@ -282,17 +282,17 @@ class RemoteDataHandler():
                 os.makedirs(local_dir, exist_ok=True)
             num_received = 0
             for trajfile in files:
-                fullname = f'{rem_dir}/{trajfile}'
+                fullname = '{}/{}'.format(rem_dir, trajfile)
                 localname = os.path.join(local_dir, trajfile)
                 if verbose:
-                    log.info(f'downloading {fullname} to {localname}')
+                    log.info('downloading {} to {}'.format(fullname, localname))
 
                 if self.getWithRetry(fullname, localname):
                     num_received += 1
                     download_list.append(trajfile)
 
             if num_received > 0:
-                open(os.path.join(output_dir, f'processed_{datatype}.txt'),'w').write('\n'.join(download_list))
+                open(os.path.join(output_dir, 'processed_{}.txt'.format(datatype)),'w').write('\n'.join(download_list))
         except Exception as e:
             log.warning('Problem with download')
             log.info(e)
@@ -358,16 +358,16 @@ class RemoteDataHandler():
             data_dir = os.path.join(source_dir, datatype)
             if os.path.isdir(data_dir):
                 i = 0
-                if not os.path.isfile(os.path.join(source_dir, f'processed_{datatype}.txt')):
+                if not os.path.isfile(os.path.join(source_dir, 'processed_{}.txt'.format(datatype))):
                     continue
-                fils = open(os.path.join(source_dir, f'processed_{datatype}.txt'),'r').readlines()
+                fils = open(os.path.join(source_dir, 'processed_{}.txt'.format(datatype)),'r').readlines()
                 failed_names = []
                 for local_name in fils:
                     local_name = local_name.strip()
                     if not local_name:
                         continue
                     local_full_name = os.path.join(data_dir, 'processed', local_name)
-                    rem_name = f'files/{datatype}/processed/{local_name}'
+                    rem_name = 'files/{}/processed/{}'.format(datatype, local_name)
 
                     # Keep the receipts which did not upload, to retry them on the next pass. A receipt whose
                     #   processed file is gone was already acknowledged
@@ -379,17 +379,17 @@ class RemoteDataHandler():
                         continue
 
                     try:
-                        self.sftp_client.remove(f'files/{datatype}/{local_name}')
+                        self.sftp_client.remove('files/{}/{}'.format(datatype, local_name))
                     except Exception:
-                        log.warning(f'unable to remove {local_name} from server, it will be processed again on the next pass')
+                        log.warning('unable to remove {} from server, it will be processed again on the next pass'.format(local_name))
                     if os.path.isfile(local_full_name):
                         try:
                             os.remove(local_full_name)
                         except Exception:
-                            log.warning(f'unable to remove local {local_name}, it will be processed again on the next pass')
+                            log.warning('unable to remove local {}, it will be processed again on the next pass'.format(local_name))
                     i += 1
                 if i > 0:
-                    log.info(f'uploaded {i} processed {datatype}')
+                    log.info('uploaded {} processed {}'.format(i, datatype))
 
                 # Rewrite the receipt list with the failed uploads only
                 receipt_file = os.path.join(source_dir, 'processed_{:s}.txt'.format(datatype))
@@ -411,9 +411,9 @@ class RemoteDataHandler():
                 local_ph1_name = os.path.join(phase1_dir, fil)
                 if os.path.isdir(local_ph1_name):
                     continue
-                rem_ph1_name = f'files/phase1/{fil}'
+                rem_ph1_name = 'files/phase1/{}'.format(fil)
                 if verbose:
-                    log.info(f'uploading {local_name} to {rem_ph1_name}')
+                    log.info('uploading {} to {}'.format(local_name, rem_ph1_name))
                 # If the upload is successful, we can delete the local file
                 if self.putWithRetry(local_ph1_name, rem_ph1_name): 
                     os.remove(local_ph1_name)
@@ -422,7 +422,7 @@ class RemoteDataHandler():
                     success_flag = False
 
             if i > 0:
-                log.info(f'uploaded {i} phase1 solutions')
+                log.info('uploaded {} phase1 solutions'.format(i))
             if not success_flag:
                 log.info('some files didnt upload, will retry on next loop')
 
@@ -437,7 +437,7 @@ class RemoteDataHandler():
                     # flag to indicate whether this specific trajectory upload succeeded
                     traj_success_flag = True
 
-                    rem_path = f'files/trajectories/{os.path.basename(dirpath)}'
+                    rem_path = 'files/trajectories/{}'.format(os.path.basename(dirpath))
                     try:
                         self.sftp_client.mkdir(rem_path)
                         self.sftp_client.chmod(rem_path, 0o777)
@@ -452,10 +452,10 @@ class RemoteDataHandler():
                             continue
 
                         local_name = os.path.join(dirpath, fil)
-                        rem_file = f'{rem_path}/{fil}'
+                        rem_file = '{}/{}'.format(rem_path, fil)
 
                         if verbose:
-                            log.info(f'uploading {local_name} to {rem_file}')
+                            log.info('uploading {} to {}'.format(local_name, rem_file))
 
                         if self.putWithRetry(local_name, rem_file):
                             if 'pickle' in local_name:
@@ -480,7 +480,7 @@ class RemoteDataHandler():
 
             
             if i > 0:
-                log.info(f'uploaded {i} trajectories')
+                log.info('uploaded {} trajectories'.format(i))
 
             # if everything uploaded we can remove the entire 'trajectories' folder
             if success_flag: 
@@ -492,13 +492,13 @@ class RemoteDataHandler():
 
         db_success_flag = True
         for fname in db_names:
-            local_name = os.path.join(db_dir, f'{fname}.db')
+            local_name = os.path.join(db_dir, '{}.db'.format(fname))
 
             if os.path.isfile(local_name):
-                rem_file = f'files/{fname}-{uuid_str}.db'
+                rem_file = 'files/{}-{}.db'.format(fname, uuid_str)
 
                 if verbose:
-                    log.info(f'uploading {local_name} to {rem_file}')
+                    log.info('uploading {} to {}'.format(local_name, rem_file))
 
                 if not self.putWithRetry(local_name, rem_file):
                     db_success_flag = False
