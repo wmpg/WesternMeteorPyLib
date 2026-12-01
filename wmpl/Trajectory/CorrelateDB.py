@@ -906,10 +906,16 @@ class TrajectoryDatabase():
         """
         for retry in range(10):
             try:
+                # Claim only an active row, and release only a claimed one, so a removed trajectory is not
+                #   brought back and two workers cannot both claim the same row
                 statuscode = 1 if clear else 2
-                self.dbhandle.execute('update trajectories set status=? WHERE traj_id=?', (statuscode, traj_id,))
+                prev_status = 2 if clear else 1
+                cur = self.dbhandle.execute('update trajectories set status=? WHERE traj_id=? and status=?', 
+                    (statuscode, traj_id, prev_status,))
                 self.dbhandle.commit()
-                return self.isBeingProcessed(traj_id, clear)
+                if clear:
+                    return self.isBeingProcessed(traj_id, clear)
+                return cur.rowcount > 0
             except sqlite3.OperationalError as e:
                 log.warning('failed to update {} to {}, retry {}/10'.format(traj_id, statuscode, retry+1))
                 sleep(1)
@@ -1119,7 +1125,7 @@ class CandidateDatabase():
     A class to handle the sqlite candidates database transparently.
     """
 
-    def __init__(self, db_path:str, db_name='candidates.db', keep=21, verbose=False):
+    def __init__(self, db_path, db_name='candidates.db', keep=21, verbose=False):
         """
         Create a database instance
 
@@ -1168,6 +1174,27 @@ class CandidateDatabase():
             self.dbhandle.close()
             self.dbhandle = None
         return 
+
+    def candidateNeedsSaving(self, cand_id, obs_ids):
+        """
+        Check, without changing the database, whether a candidate is new, was removed, or has a changed group
+        of observations, so its pickle must be written before checkAndAddCand records it
+
+        Parameters:
+        cand_id     : candidate ID
+        obs_ids     : list of observation IDs
+
+        Returns:
+            True if the candidate must be saved
+        """
+        rws = self.dbhandle.execute('SELECT status FROM candidates WHERE cand_id=?', (cand_id,)).fetchall()
+        if len(rws) == 0:
+            return True
+        if rws[0][0] == 0:
+            return True
+        if (rws[0][0] == 1) and (set(self.getCandidateObs(cand_id)) != set(obs_ids)):
+            return True
+        return False
 
     def checkAndAddCand(self, cand_id, ref_dt, obs_ids, verbose=False):
         """
@@ -1218,7 +1245,7 @@ class CandidateDatabase():
         # if we got this far, the retries failed
         return  False
 
-    def getCandidateObs(self, cand_id:str, verbose=False):
+    def getCandidateObs(self, cand_id, verbose=False):
         """
         retrieve a list of observations linked to a candidate
 
@@ -1238,7 +1265,7 @@ class CandidateDatabase():
             log.info('{} contains {}'.format(cand_id, obs_ids))
         return obs_ids
 
-    def isBeingProcessed(self, cand_id:str, clear=False):
+    def isBeingProcessed(self, cand_id, clear=False):
         """
         Check if a candidate is already being processed
 
@@ -1265,7 +1292,7 @@ class CandidateDatabase():
             log.warning('problem checking if {} is already being processed'.format(cand_id))
             return False
 
-    def markBeingProcessed(self, cand_id:str, clear=False):
+    def markBeingProcessed(self, cand_id, clear=False):
         """
         Mark or unmark a candidate as being processed.
          
@@ -1297,7 +1324,7 @@ class CandidateDatabase():
         # if we get to here, the retries failed
         return False
 
-    def unmarkBeingProcessed(self, cand_id:str):
+    def unmarkBeingProcessed(self, cand_id):
         return self.markBeingProcessed(cand_id, clear=True)
 
     def clearProcessingFlag(self):

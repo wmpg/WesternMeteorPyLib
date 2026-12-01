@@ -1798,7 +1798,12 @@ class RMSDataHandle(object):
                 if not hasattr(traj, 'fixed_time_offsets'):
                     traj.fixed_time_offsets = {}
 
-                self.trajectory_db.markBeingProcessed(traj.traj_id)
+                # Take only the work which this process could claim, e.g. not an input whose database row is
+                #   not written yet or which another worker has claimed (a child node has no rows to claim)
+                if (not self.trajectory_db.markBeingProcessed(traj.traj_id)) and (not self.isRemoteChild()):
+                    log.info('{} could not be claimed, skipped for now'.format(traj.traj_id))
+                    continue
+
                 self.phase1Trajectories.append(traj)
                 log.info('loaded {}'.format(traj.traj_id))
             except Exception as e:
@@ -2206,15 +2211,16 @@ class RMSDataHandle(object):
             ref_dt = jd2Date(min([obs.jdt_ref for obs, _, _ in matched_observations]), dt_obj=True, tzinfo=datetime.timezone.utc)
             obs_ids = [met_obs.id for _, met_obs, _ in matched_observations]
 
-            # check if the candidate was already found and added to the database.
-
-            if self.candidate_db.checkAndAddCand(cand_id, ref_dt.timestamp(), obs_ids, verbose=False):
+            # Check if the candidate was already found and added to the database. The pickle is written before
+            #   the database records it, so a failed or interrupted save is retried on the next pass
+            if self.candidate_db.candidateNeedsSaving(cand_id, obs_ids):
                 picklename = '{}.pickle'.format(cand_id)
 
                 if verbose:
                     log.info('Candidate {} contains {} observations'.format(picklename, len(matched_observations)))
 
                 if self.saveCandOrTraj(matched_observations, picklename, 'candidates', verbose=True):
+                    self.candidate_db.checkAndAddCand(cand_id, ref_dt.timestamp(), obs_ids, verbose=False)
                     num_saved += 1
         log.info('skipped {} as marked already-processed'.format(len(candidate_trajectories)-num_saved))
 
@@ -2279,6 +2285,11 @@ class RMSDataHandle(object):
 
                 os.makedirs(tmp_save_dir, exist_ok=True)
 
+                # Do not send a new version of work which a child still holds, as its acknowledgement of the
+                #   old version would remove the new one
+                if (bucket.nodename != 'localhost') and os.path.isfile(os.path.join(tmp_save_dir, file_name)):
+                    continue
+
                 current_workload = len(glob.glob(os.path.join(tmp_save_dir, '*.pickle')))
                 if bucket_capacity < 0 or current_workload < bucket_capacity:
 
@@ -2293,6 +2304,7 @@ class RMSDataHandle(object):
         savePickle(traj, save_dir, file_name)
         if not os.path.isfile(os.path.join(save_dir, file_name)):
             log.warning('unable to save {}'.format(os.path.join(save_dir, file_name)))
+            return False
         return True
 
 

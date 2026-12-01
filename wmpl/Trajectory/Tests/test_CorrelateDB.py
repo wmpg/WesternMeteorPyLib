@@ -82,7 +82,7 @@ def test_CandDb():
     assert 'a' in obslist
    
     # cleanup
-    cdb.dbhandle.execute(f"delete from candidates where cand_id = '{cand_id}'")
+    cdb.dbhandle.execute("delete from candidates where cand_id = '{}'".format(cand_id))
 
     # check nonexistent candidate
     obslist = cdb.getCandidateObs('potato_123')
@@ -262,13 +262,13 @@ def test_mergeObsDb():
 
 def reset_trajdb(trajdb):
     # delete any previously-added or modified traj just in case
-    trajdb.dbhandle.execute(f"delete from trajectories where traj_id = '{loaded_traj_id}'")
-    trajdb.dbhandle.execute(f"delete from failed_trajectories where traj_id = '{loaded_traj_id}'")
-    trajdb.dbhandle.execute(f"update trajectories set status=1 where jdt_ref = {exact_jdt_succ}")
-    trajdb.dbhandle.execute(f"update failed_trajectories set status=1 where jdt_ref = {exact_jdt_fail}")
+    trajdb.dbhandle.execute("delete from trajectories where traj_id = '{}'".format(loaded_traj_id))
+    trajdb.dbhandle.execute("delete from failed_trajectories where traj_id = '{}'".format(loaded_traj_id))
+    trajdb.dbhandle.execute("update trajectories set status=1 where jdt_ref = {}".format(exact_jdt_succ))
+    trajdb.dbhandle.execute("update failed_trajectories set status=1 where jdt_ref = {}".format(exact_jdt_fail))
 
-    trajdb.dbhandle.execute(f"delete from failed_trajectories where traj_id = '{loaded_traj_id}'")
-    trajdb.dbhandle.execute(f"delete from trajectories where traj_id = '{loaded_traj_id}'")
+    trajdb.dbhandle.execute("delete from failed_trajectories where traj_id = '{}'".format(loaded_traj_id))
+    trajdb.dbhandle.execute("delete from trajectories where traj_id = '{}'".format(loaded_traj_id))
     trajdb.dbhandle.execute('commit')
 
 def test_createTrajDatabase():
@@ -447,7 +447,7 @@ def test_addTrajectory():
     traj_reduced = TrajectoryReduced(traj_file_path=os.path.join(dbloc, loaded_traj_path))
     assert trajdb.addTrajectory(traj_reduced, failed=False) == 1
     
-    cur = trajdb.dbhandle.execute(f"select count(*) from trajectories where traj_id = '{traj_reduced.traj_id}'")
+    cur = trajdb.dbhandle.execute("select count(*) from trajectories where traj_id = '{}'".format(traj_reduced.traj_id))
     dta = cur.fetchall()
     numrows = dta[0][0]
     assert numrows == 1
@@ -486,15 +486,15 @@ def test_removeTrajectoryById():
     reset_trajdb(trajdb)
     
     # test a real successful trajectory
-    trajdb.removeTrajectoryById(f'{test_traj_id}')
-    cur = trajdb.dbhandle.execute(f"select count(*) from trajectories where traj_id = '{test_traj_id}' and status=0")
+    trajdb.removeTrajectoryById('{}'.format(test_traj_id))
+    cur = trajdb.dbhandle.execute("select count(*) from trajectories where traj_id = '{}' and status=0".format(test_traj_id))
     dta = cur.fetchall()
     numrows = dta[0][0]
     assert numrows == 1
 
     # and from the failed table
     trajdb.removeTrajectoryById(failed_traj_id, failed=True)
-    cur = trajdb.dbhandle.execute(f"select count(*) from failed_trajectories where traj_id = '{failed_traj_id}' and status=0")
+    cur = trajdb.dbhandle.execute("select count(*) from failed_trajectories where traj_id = '{}' and status=0".format(failed_traj_id))
     dta = cur.fetchall()
     numrows = dta[0][0]
     assert numrows == 1
@@ -975,6 +975,49 @@ def test_mergeKeepsParentProcessingAndRemovedRows(tmp_path):
     parentdb.closeTrajDatabase()
 
 
+def test_claimNeedsAnActiveRow(tmp_path):
+    """ A trajectory can be claimed for processing only once and only while active, so a removed trajectory is
+        not brought back and an input without a row is not taken.
+    """
+
+    traj_dir = os.path.join(str(tmp_path), 'trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK')
+    os.makedirs(traj_dir)
+    traj_file = os.path.join(traj_dir, loaded_traj_path)
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), traj_file)
+
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db')
+    traj_reduced = TrajectoryReduced(traj_file_path=traj_file)
+
+    assert not trajdb.markBeingProcessed(traj_reduced.traj_id), 'no row to claim yet'
+
+    trajdb.addTrajectory(traj_reduced)
+    assert trajdb.markBeingProcessed(traj_reduced.traj_id)
+    assert not trajdb.markBeingProcessed(traj_reduced.traj_id), 'already claimed'
+    assert trajdb.unmarkBeingProcessed(traj_reduced.traj_id)
+
+    trajdb.removeTrajectoryById(traj_reduced.traj_id)
+    assert not trajdb.markBeingProcessed(traj_reduced.traj_id), 'a removed trajectory is not claimed'
+    assert trajdb.getTrajStatus(traj_reduced.traj_id) == 0
+
+    trajdb.closeTrajDatabase()
+
+
+def test_candidateNeedsSavingDoesNotRecord(tmp_path):
+    """ Checking whether a candidate must be saved does not record it, so a save which fails is retried. """
+
+    cdb = CandidateDatabase(str(tmp_path), 'candidates.db', keep=0)
+    cand_id = '20260712_222508_099000_UK_c'
+
+    assert cdb.candidateNeedsSaving(cand_id, ['a', 'b'])
+    assert cdb.candidateNeedsSaving(cand_id, ['a', 'b']), 'nothing was recorded'
+
+    cdb.checkAndAddCand(cand_id, 1783895108.0, ['a', 'b'])
+    assert not cdb.candidateNeedsSaving(cand_id, ['b', 'a'])
+    assert cdb.candidateNeedsSaving(cand_id, ['a', 'b', 'c'])
+
+    cdb.closeCandDatabase()
+
+
 def test_mergeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')
@@ -1005,8 +1048,8 @@ def test_lockedTrajDb():
     #reset_trajdb(trajdb)
 
     # test a real successful trajectory
-    trajdb.removeTrajectoryById(f'{test_traj_id}')
-    cur = trajdb.dbhandle.execute(f"select count(*) from trajectories where traj_id = '{test_traj_id}' and status=0")
+    trajdb.removeTrajectoryById('{}'.format(test_traj_id))
+    cur = trajdb.dbhandle.execute("select count(*) from trajectories where traj_id = '{}' and status=0".format(test_traj_id))
     dta = cur.fetchall()
     numrows = dta[0][0]
     assert numrows == 1

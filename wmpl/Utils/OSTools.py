@@ -26,7 +26,7 @@ def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
     if not os.path.isfile(full_src_name):
         return False
     full_targ_name = os.path.join(targ_path, targ_name) if targ_name else os.path.join(targ_path, src_name)
-    tmp_name = os.path.join(targ_path, f'{src_name.replace(".", "_")}.{str(uuid.uuid4())}')
+    tmp_name = os.path.join(targ_path, '{}.{}'.format(src_name.replace(".", "_"), str(uuid.uuid4())))
     try:
         shutil.copyfile(full_src_name, tmp_name)
 

@@ -35,6 +35,24 @@ BIN_EDGE_MARGIN = 60.0
 log = logging.getLogger("wmpl_logger")
 
 
+def normalizeObservationTimes(met_obs):
+    """ Move the reference time of an observation to its first point, so the relative time of the first point
+        is 0 s. Applying it again changes nothing.
+
+    Arguments:
+        met_obs: [MeteorObsRMS object] Observation, changed in place.
+    """
+
+    # Correct the reference time
+    t_zero = met_obs.data[0].time_rel
+    met_obs.reference_dt = met_obs.reference_dt + datetime.timedelta(seconds=t_zero)
+
+    # Normalize all observation times so that the first time is t = 0 s
+    for i in range(len(met_obs.data)):
+        met_obs.data[i].time_rel -= t_zero
+
+
+
 def getMcModeStr(mcmode, strtype=0):
     modestrs = {4:'cands', 1:'simple', 2:'mcphase', 5:'candsimple', 3:'simplemc',7:'full',0:'full'}
     fullmodestrs = {4:'CANDIDATE STAGE', 1:'SIMPLE STAGE', 2:'MONTE CARLO STAGE', 7:'FULL',0:'FULL'}
@@ -1305,14 +1323,7 @@ class TrajectoryCorrelator(object):
 
                 # Normalize all reference times and time data so that the reference time is at t = 0 s
                 for met_obs in unpaired_observations_all:
-
-                    # Correct the reference time
-                    t_zero = met_obs.data[0].time_rel
-                    met_obs.reference_dt = met_obs.reference_dt + datetime.timedelta(seconds=t_zero)
-
-                    # Normalize all observation times so that the first time is t = 0 s
-                    for i in range(len(met_obs.data)):
-                        met_obs.data[i].time_rel -= t_zero
+                    normalizeObservationTimes(met_obs)
             else: 
                 event_time_range = self.dh.dt_range
             
@@ -1556,7 +1567,11 @@ class TrajectoryCorrelator(object):
                                     self.dh.observations_db.unpairObs(unpair_ids)
                                     tmp_processing_list, tmp_dt_range = self.dh.dummyProcessingList(unpair_ids)
                                     new_unpaired = self.dh.loadUnpairedObservations(tmp_processing_list, dt_range=tmp_dt_range, verbose=False)
+
+                                    # Normalize the reloaded observations as the others, so the candidate is
+                                    #   kept by the bin of its first detection
                                     for obs in new_unpaired:
+                                        normalizeObservationTimes(obs)
                                         unpaired_observations.append(obs)
 
                                     log.info('  removing previous candidate for {}'.format(traj_reduced.traj_id))
