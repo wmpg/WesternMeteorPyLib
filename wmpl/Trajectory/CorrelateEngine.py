@@ -1083,7 +1083,8 @@ class TrajectoryCorrelator(object):
                 traj.traj_id = saved_traj_id
                 traj.phase_1_only = False
 
-            if mcmode == MCMODE_PHASE1:
+            # Solutions without the Monte Carlo phase (modes 1 and 5) are phase 1 only
+            if (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2):
                 traj.phase_1_only = True
 
             if orig_traj:
@@ -1112,8 +1113,14 @@ class TrajectoryCorrelator(object):
             self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, save_phase1=manage_phase1)
             #log.info(f'cand id is now {traj.cand_id}')
 
-            # we do not need to update the database for phase2 
-            if mcmode != MCMODE_PHASE2:
+            # A Monte Carlo solution only updates the existing row (a child node leaves it to the parent, which
+            #   updates it when the upload arrives)
+            if mcmode == MCMODE_PHASE2:
+                if not self.dh.isRemoteChild():
+                    log.info('Updating database....')
+                    self.dh.updateTrajectoryAfterMC(traj, verbose=verbose)
+
+            else:
                 log.info('Updating database....')
                 self.dh.addTrajectory(traj, verbose=verbose)
                 if matched_obs is not None: 
@@ -1199,8 +1206,7 @@ class TrajectoryCorrelator(object):
         for k in range(n_cand):
             groups.setdefault(findRoot(k), []).append(k)
 
-        merged_candidate_trajectories = []
-        total_obs_used = 0
+        group_candidates = []
         for root in sorted(groups.keys()):
 
             members = groups[root]
@@ -1220,6 +1226,32 @@ class TrajectoryCorrelator(object):
                 log.info("Merged {:d} candidates at {:s}".format(len(members), str(cand_dts[members[0]])))
                 log.info("Stations: {:s}".format(", ".join(sorted(entry[1].station_code \
                     for entry in merged_candidate))))
+
+            group_candidates.append(merged_candidate)
+
+        # An observation shared by groups which were not merged (one shared observation, distant radiants) is
+        #   kept only in the group with the most observations, so it does not end up in two trajectories
+        obs_groups = {}
+        for g, merged_candidate in enumerate(group_candidates):
+            for entry in merged_candidate:
+                obs_groups.setdefault(entry[1].id, []).append(g)
+
+        for obs_id, group_list in obs_groups.items():
+            if len(group_list) < 2:
+                continue
+
+            keep_group = max(group_list, key=lambda g: (len(group_candidates[g]), -g))
+            for g in group_list:
+                if g != keep_group:
+                    group_candidates[g] = [entry for entry in group_candidates[g] if entry[1].id != obs_id]
+                    log.info("Observation {:s} kept only in one candidate".format(str(obs_id)))
+
+        # Keep only the candidates which still have observations from at least two stations
+        merged_candidate_trajectories = []
+        total_obs_used = 0
+        for merged_candidate in group_candidates:
+            if len(set(entry[1].station_code for entry in merged_candidate)) < 2:
+                continue
 
             merged_candidate_trajectories.append(merged_candidate)
             total_obs_used += len(merged_candidate)
@@ -1349,11 +1381,13 @@ class TrajectoryCorrelator(object):
                         if bin_time_range:
                             # restrict checks to the bin range supplied to run() plus a day to allow for data upload times
                             log.info(f'Getting computed trajectories for bin {str(bin_time_range[0])} to {str(bin_time_range[1])}')
-                            computed_traj_list = self.dh.getComputedTrajectories(datetime2JD(bin_time_range[0]), datetime2JD(bin_time_range[1])+1)
+                            computed_traj_list = self.dh.getComputedTrajectories(datetime2JD(bin_time_range[0]), datetime2JD(bin_time_range[1])+1, 
+                                inc_processing=True)
                         else:
                             # use the current bin. 
                             log.info(f'Getting computed trajectories for {str(bin_beg)} to {str(bin_end)}')
-                            computed_traj_list = self.dh.getComputedTrajectories(datetime2JD(bin_beg), datetime2JD(bin_end))
+                            computed_traj_list = self.dh.getComputedTrajectories(datetime2JD(bin_beg), datetime2JD(bin_end), 
+                                inc_processing=True)
 
                         # Find all unpaired observations that match already existing trajectories
                         for traj_reduced in computed_traj_list:
@@ -1457,6 +1491,18 @@ class TrajectoryCorrelator(object):
 
                             # Skip the candidate trajectory if it couldn't be loaded from disk
                             if skip_traj_check:
+                                continue
+
+                            # A trajectory which is being processed by a Monte Carlo run cannot be rebuilt now. Hold
+                            #   back its new observations so they do not form a second trajectory of the same
+                            #   meteor, and add them on a later pass, when the run is done
+                            if candidate_observations and getattr(traj_reduced, 'being_processed', False):
+                                log.info("Trajectory {:s} is being processed, holding back:".format(
+                                    str(traj_reduced.traj_id)))
+                                for obs_new, met_obs in candidate_observations:
+                                    log.info("  {:s}".format(str(obs_new.obs_id)))
+                                    met_obs.held_back = True
+                                    met_obs.processed = True
                                 continue
 
                             # Issue #168

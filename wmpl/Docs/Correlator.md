@@ -71,10 +71,15 @@ Adding them gives the combined modes:
 | `7` | `MCMODE_ALL` | Everything | The default full pipeline |
 | `0` | — | Everything, remapped to `7` | The flag is omitted, or a one-off analysis |
 
-**In the combined modes the intermediate files are not written.** A run with `--mcmode 5` keeps the
-candidates in memory and goes straight on to solving them, so `candidates/` stays empty. Only the
-single-stage modes hand work to the next stage through the file system, which is what makes the
-stages separable across processes and servers.
+**In the combined modes the candidates are not written.** A run with `--mcmode 5` keeps the
+candidates in memory and goes straight on to solving them, so `candidates/` stays empty. It does write
+its simple solutions to `phase1/`, so a separate `--mcmode 2` process can add the uncertainties. The
+stages hand work to each other through the file system, which is what makes them separable across
+processes and servers.
+
+**`--mcmode 1` on its own only solves the candidates in `candidates/`.** It needs a `--mcmode 4` process
+to produce them, and solves nothing without one. To find and solve candidates in one process, use
+`--mcmode 5`.
 
 **An unrecognised value is treated as a full run.** `getMcModeStr` only knows 0, 1, 2, 3, 4, 5 and
 7, and anything else falls through to the full pipeline with a log suffix of `MIXED`.
@@ -172,7 +177,7 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `--cpucores` | Cores to use. `-1` means all but one. Default: `-1`. |
 | `--mcmode` | Stage bitmask. See [Operation modes](#operation-modes). Default: `0`, meaning everything. |
 | `--maxtrajs` | Most candidates or solutions to load per pass in a single-stage run. Default: unlimited. |
-| `--dbdir` | Where the databases and `wmpl_remote.cfg` live. Default: the data directory. |
+| `--dbdir` | Where the databases and `wmpl_remote.cfg` live. Default: the data directory. Must be on a local disk, see [The databases](#the-databases). |
 | `--outdir` | Where trajectories and intermediate files go. Default: the data directory. |
 | `--logdir` | Where logs go. Default: the output directory. |
 | `--archivemonths` | Months of history to keep before archiving. Default: `0`, which purges instead. |
@@ -200,6 +205,18 @@ a busy archive is better served by three processes at three cadences. Measured o
 
 The Monte Carlo stage dominates the cost, which is why it is the one worth moving onto other
 machines.
+
+The GMN server runs two processes at the same time, one finding and solving candidates and one adding
+the uncertainties:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 5 --cpucores 4 --autofreq 60
+python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 2 --cpucores 8 --autofreq 60
+```
+
+While the Monte Carlo process works on a trajectory, the other process does not rebuild it. New
+observations of that meteor are held back and added on a later pass, once the Monte Carlo solution
+is saved.
 
 ## Distributed processing
 
@@ -408,7 +425,9 @@ three kinds of record keeps the stages from blocking each other.
 | `trajectories.db` | `trajectories`, `failed_trajectories` | The simple and Monte Carlo stages |
 | `candidates.db` | `candidates` | The candidate stage |
 
-All three use write-ahead logging. Every row carries a status:
+All three use write-ahead logging, which needs shared memory between the processes. **Keep `--dbdir` on
+a local disk**: SQLite write-ahead logging does not work on network file systems such as NFS or SMB,
+even when the data directory is on one. Every row carries a status:
 
 | `status` | Meaning |
 | :--- | :--- |
@@ -421,9 +440,15 @@ Rows stuck at `2` after a crash are reset to `1` at the next startup, so the wor
 ### Migrating from the JSON database
 
 The conversion is automatic and happens once. On startup, if **neither** `observations.db` **nor**
-`trajectories.db` exists, the legacy `processed_trajectories.json` is read and its recent records
-are copied across. Only the lookback window is copied, which is five days under a plain `-a`. The
-JSON file is then never read again and is left in place as a historical record.
+`trajectories.db` exists in `--dbdir`, the legacy `processed_trajectories.json` **in `--dbdir`** is read
+and its recent records are copied across. When moving the databases to a new `--dbdir`, copy or link
+the JSON file there first, and make sure no old `*.db` files are in it, or the conversion is skipped.
+
+Only the lookback window is copied, which is five days under a plain `-a`, and only the paired
+observations and the failed trajectories. The successful trajectories of that window are added to
+`trajectories.db` by the scan of `trajectories/` on the first pass. They have no observation IDs, so
+when new observations arrive for them, they are extended with the older method instead of being
+rebuilt. The JSON file is then never read again and is left in place as a historical record.
 
 ### Historic reruns
 

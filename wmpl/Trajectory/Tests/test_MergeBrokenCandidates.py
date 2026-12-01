@@ -127,8 +127,19 @@ def testOneSharedObservationNeedsCloseRadiants():
     merged = mergeCandidates([makeCandidate([b, a], ra=100.0), makeCandidate([c, b], ra=105.0)])
     assert merged == [['a', 'b', 'c']]
 
+    # Not merged, and the shared observation stays only in one candidate, which leaves the other with one
+    #   station
     merged = mergeCandidates([makeCandidate([b, a], ra=100.0), makeCandidate([c, b], ra=130.0)])
-    assert merged == [['a', 'b'], ['b', 'c']]
+    assert merged == [['a', 'b']]
+
+    # The shared observation goes to the larger candidate, and the smaller one is dropped when it is left with
+    #   one station, but kept when it still has two
+    d, e, f = FakeObs('d', 'D', 3.0), FakeObs('e', 'E', 1.5), FakeObs('f', 'F', 3.5)
+    merged = mergeCandidates([makeCandidate([b, a], ra=100.0), makeCandidate([c, d, b], ra=130.0)])
+    assert merged == [['b', 'c', 'd']]
+
+    merged = mergeCandidates([makeCandidate([e, b, a], ra=100.0), makeCandidate([c, d, f, b], ra=130.0)])
+    assert merged == [['a', 'e'], ['b', 'c', 'd', 'f']]
 
 
 
@@ -139,7 +150,8 @@ def testDistantCandidatesAreNotMerged():
     merged = mergeCandidates([makeCandidate([b, a]), makeCandidate([d, c])])
     assert merged == [['a', 'b'], ['c', 'd']]
 
-    # A shared observation, but reference observations more than the maximum time offset apart
-    f = FakeObs('f', 'F', 31.0)
-    merged = mergeCandidates([makeCandidate([b, a]), makeCandidate([a, f])])
-    assert merged == [['a', 'b'], ['a', 'f']]
+    # A shared observation, but reference observations more than the maximum time offset apart. The shared
+    #   observation stays in one candidate
+    f, g = FakeObs('f', 'F', 31.0), FakeObs('g', 'G', 31.5)
+    merged = mergeCandidates([makeCandidate([b, a]), makeCandidate([a, g, f])])
+    assert merged == [['a', 'f', 'g']]

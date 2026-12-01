@@ -325,7 +325,7 @@ class RemoteDataHandler():
 
         return False
 
-    def uploadToRemote(self, source_dir, db_dir=None, verbose=False):
+    def uploadToRemote(self, source_dir, db_dir=None, db_names=('observations', 'trajectories'), verbose=False):
         """
         upload the trajectory pickle and report to a remote host for integration
         into the solved dataset
@@ -333,6 +333,7 @@ class RemoteDataHandler():
         parameters:
         source_dir = root folder containing data, generally dh.output_dir
         db_dir = folder containing the databases, generally dh.db_dir. Defaults to source_dir
+        db_names = databases to upload, the observations database is not used in the Monte Carlo phase
         """
 
         if db_dir is None:
@@ -469,7 +470,7 @@ class RemoteDataHandler():
         uuid_str = str(uuid.uuid4())
 
         db_success_flag = True
-        for fname in ['observations', 'trajectories']:
+        for fname in db_names:
             local_name = os.path.join(db_dir, f'{fname}.db')
 
             if os.path.isfile(local_name):

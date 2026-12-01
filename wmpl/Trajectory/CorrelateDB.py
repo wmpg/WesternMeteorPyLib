@@ -707,7 +707,8 @@ class TrajectoryDatabase():
         # if we got this far, the retries failed
         return  False
     
-    def getTrajectories(self, output_dir, jdt_range, failed=False, inc_deleted=False, verbose=False):
+    def getTrajectories(self, output_dir, jdt_range, failed=False, inc_deleted=False, inc_processing=False, 
+            verbose=False):
         """
         Get a list of trajectories between two julian dates 
 
@@ -716,6 +717,7 @@ class TrajectoryDatabase():
         jdt_range   : tuple of julian dates to retrieve data between. if the 2nd date is None, retrieve all data to today
         failed      : boolean - if true, retrieve failed traj rather than successful ones
         inc_deleted : include logically-deleted trajectories
+        inc_processing : include trajectories being processed (status=2), flagged with being_processed=True
 
         Returns:
         trajs: json list of traj_reduced objects
@@ -729,7 +731,7 @@ class TrajectoryDatabase():
                             'v0z', 'v_avg', 'rbeg_jd', 'rend_jd', 
                             'rbeg_lat', 'rbeg_lon', 'rbeg_ele', 
                             'rend_lat', 'rend_lon', 'rend_ele',
-                            'obs_ids', 'ign_obs_ids','cand_id'])
+                            'obs_ids', 'ign_obs_ids','cand_id', 'status'])
 
         failed_traj_fields = ','.join(['jdt_ref', 'traj_id', 'traj_file_path',
                          'participating_stations','ignored_stations',
@@ -738,7 +740,12 @@ class TrajectoryDatabase():
                          'obs_ids', 'ign_obs_ids','cand_id'])
         
         jdt_start, jdt_end = jdt_range
-        sts_test = 'and status=1' if not inc_deleted else ''
+        if inc_deleted:
+            sts_test = ''
+        elif inc_processing:
+            sts_test = 'and status>=1'
+        else:
+            sts_test = 'and status=1'
 
         table_name = 'failed_trajectories' if failed else 'trajectories'
         req_fields = failed_traj_fields if failed else traj_fields
@@ -777,7 +784,7 @@ class TrajectoryDatabase():
                          'rbeg_lat': rw[14], 'rbeg_lon': rw[15], 'rbeg_ele': rw[16], 
                          'rend_lat': rw[17], 'rend_lon': rw[18], 'rend_ele': rw[19],
                          'obs_ids': json.loads(rw[20]), 'ign_obs_ids': json.loads(rw[21]),
-                         'cand_id': rw[22],
+                         'cand_id': rw[22], 'being_processed': (rw[23] == 2),
                          }
             
             trajs.append(json_dict)
@@ -834,6 +841,26 @@ class TrajectoryDatabase():
                 'obs_ids':json.loads(rw[3]), 'ign_obs_ids':json.loads(rw[4])})
         return trajs
     
+    def getTrajStatus(self, traj_id):
+        """
+        Get the status of a trajectory: 1 active, 2 being processed, 0 removed
+
+        Parameters:
+        traj_id:    [string]    the trajectory ID
+
+        Returns
+        the status, or None if the trajectory is not in the database
+        """
+        try:
+            rws = self.dbhandle.execute('select status from trajectories WHERE traj_id=?', (traj_id,)).fetchall()
+        except Exception as e:
+            log.warning('problem reading the status of {}'.format(traj_id))
+            log.warning('reason: {}'.format(e))
+            return None
+        if len(rws) == 0:
+            return None
+        return max(rw[0] for rw in rws)
+
     def isBeingProcessed(self, traj_id, clear=False):
         """
         Check if a trajectory is already being processed

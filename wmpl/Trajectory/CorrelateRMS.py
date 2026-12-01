@@ -1227,6 +1227,7 @@ class RMSDataHandle(object):
                     shutil.rmtree(os.path.split(remove_path)[0], ignore_errors=True)
                     if os.path.isfile(remove_path):
                         log.warning(f'unable to remove {remove_path}')
+                    self.removePhase1Input(remove_path)
 
                 # remove the row from the dataframe to avoid reprocessing it
                 traj_df.drop(idx, inplace=True)
@@ -1271,6 +1272,7 @@ class RMSDataHandle(object):
                             shutil.rmtree(os.path.split(remove_path)[0], ignore_errors=True)
                             if os.path.isfile(remove_path):
                                 log.warning(f'unable to remove {remove_path}')
+                            self.removePhase1Input(remove_path)
 
 
         # Finally, scan the disk for trajectories that need to be added to the database.
@@ -1333,11 +1335,12 @@ class RMSDataHandle(object):
         dur = (datetime.datetime.now() - start_time).total_seconds()
         log.info(f"  Added {counter:6d} trajectories in {dur:.0f} seconds")
 
-    def getComputedTrajectories(self, jd_beg, jd_end):
-        """ Returns a list of computed trajectories between the Julian dates.
+    def getComputedTrajectories(self, jd_beg, jd_end, inc_processing=False):
+        """ Returns a list of computed trajectories between the Julian dates. If inc_processing is True, the
+            trajectories being processed by a Monte Carlo run are included, with being_processed set.
         """
         jd_range = [jd_beg, jd_end]
-        json_dicts = self.trajectory_db.getTrajectories(self.output_dir, jd_range)
+        json_dicts = self.trajectory_db.getTrajectories(self.output_dir, jd_range, inc_processing=inc_processing)
         trajs = [TrajectoryReduced(None, json_dict=j) for j in json_dicts]
         return trajs
 
@@ -1409,6 +1412,10 @@ class RMSDataHandle(object):
         for met_obs2 in unpaired_observations:
 
             if self.checkIfObsPaired(met_obs2.id, verbose=verbose):
+                continue
+
+            # Skip observations held back for a trajectory which is being processed
+            if getattr(met_obs2, 'held_back', False):
                 continue
 
             # Take only observations from different stations
@@ -1580,6 +1587,61 @@ class RMSDataHandle(object):
             traj_reduced.jdt_ref = failed_jdt_ref
 
         self.trajectory_db.addTrajectory(traj_reduced, failed=(failed_jdt_ref is not None), verbose=verbose)
+
+    def removePhase1Input(self, traj_file_path):
+        """ Remove the phase1 input of a removed trajectory, so it is not solved with Monte Carlo later and the
+            trajectory does not come back.
+
+        Arguments:
+            traj_file_path: [str] Path to the trajectory pickle, in the folder whose name the phase1 input has.
+        """
+
+        phase1_dir = getattr(self, 'phase1_dir', None)
+        if phase1_dir is None:
+            return
+
+        phase1_name = os.path.basename(os.path.dirname(traj_file_path)) + '_trajectory.pickle'
+        for name in [phase1_name, phase1_name + '_processing']:
+            phase1_file = os.path.join(phase1_dir, name)
+            if os.path.isfile(phase1_file):
+                try:
+                    os.remove(phase1_file)
+                    log.info("    - and removing the phase1 input {:s}".format(phase1_file))
+                except Exception:
+                    log.warning("unable to remove {:s}".format(phase1_file))
+
+    def isRemoteChild(self):
+        """ Return True if this process is a child node of distributed processing. """
+
+        remote_handler = getattr(self, 'RemoteDatahandler', None)
+
+        return (remote_handler is not None) and (remote_handler.mode == 'child')
+
+    def updateTrajectoryAfterMC(self, traj, verbose=False):
+        """ Point the database row of a trajectory at its Monte Carlo solution, whose folder may have a new name
+            if the run shifted the reference time. If the trajectory was removed while the run was going, because
+            it was rebuilt with new observations, the Monte Carlo solution is discarded instead.
+
+        Arguments:
+            traj: [Trajectory object] Monte Carlo solution, already saved.
+
+        Return:
+            [bool] True if the solution was kept.
+        """
+
+        if self.trajectory_db is None:
+            return True
+
+        if self.trajectory_db.getTrajStatus(traj.traj_id) == 0:
+            traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
+            log.info("{:s} was removed during the Monte Carlo run, discarding {:s}".format(str(traj.traj_id), 
+                traj_dir))
+            shutil.rmtree(traj_dir, ignore_errors=True)
+            return False
+
+        self.addTrajectory(traj, verbose=verbose)
+
+        return True
 
     def removeTrajectory(self, traj_reduced, remove_phase1=False):
         """ 
@@ -1897,6 +1959,17 @@ class RMSDataHandle(object):
                         if not os.path.isfile(os.path.join(src_path, UPLOAD_COMPLETE_MARKER)):
                             continue
 
+                        # Discard the solution of a trajectory which was removed while the child was solving it,
+                        #   because it was rebuilt with new observations
+                        pickle_names = [x for x in os.listdir(src_path) if x.endswith('_trajectory.pickle')]
+                        uploaded_traj = loadPickle(src_path, pickle_names[0]) if pickle_names else None
+                        if (uploaded_traj is not None) and (self.trajectory_db is not None) \
+                            and (self.trajectory_db.getTrajStatus(uploaded_traj.traj_id) == 0):
+                            log.info("{:s} was removed during the Monte Carlo run, discarding the upload".format(
+                                str(uploaded_traj.traj_id)))
+                            shutil.rmtree(src_path, ignore_errors=True)
+                            continue
+
                         for src_name in os.listdir(src_path):
                             full_src_name = os.path.join(src_path, src_name)
                             if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
@@ -1916,6 +1989,12 @@ class RMSDataHandle(object):
                                         if os.path.isdir(pre_path):
                                             shutil.rmtree(pre_path, ignore_errors=True)
                                 safeCopyOrMove(src_name, src_path, targ_path)
+
+                        # Point the database at the new folder of a Monte Carlo solution
+                        if (uploaded_traj is not None) and (not getattr(uploaded_traj, 'phase_1_only', False)):
+                            uploaded_traj.traj_file_path = os.path.join(targ_path, pickle_names[0])
+                            self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
+
                         try:
                             shutil.rmtree(src_path,ignore_errors=False)
                         except Exception:
@@ -2151,20 +2230,18 @@ class RMSDataHandle(object):
 
         if self.RemoteDatahandler and self.RemoteDatahandler.mode == 'parent':
 
-            # Select a random bucket, check its not already full, and then save the pickle there.
-            # Make sure to break out once all buckets have been tested
+            # Try the buckets in a random order, and save the pickle in the first one which is not full.
             # Fallback/default is to use the local dir. 
-            tested_buckets = []
-            bucket_num = -1
             bucket_list = self.RemoteDatahandler.nodes
             bucket_list[-1].dirpath = save_dir
 
-            while bucket_num not in tested_buckets:
-                bucket_num = secrets.randbelow(len(bucket_list))
+            bucket_order = list(range(len(bucket_list)))
+            secrets.SystemRandom().shuffle(bucket_order)
+
+            for bucket_num in bucket_order:
                 bucket = bucket_list[bucket_num]
 
                 if bucket.capacity == 0 or bucket.mode != required_mode:
-                    tested_buckets.append(bucket_num)
                     continue
 
                 # if the child isn't the right mode, or the stop-flag exists, skip it
@@ -2172,11 +2249,9 @@ class RMSDataHandle(object):
                     stop_sts = os.path.isfile(os.path.join(bucket.dirpath, 'files', 'stop'))
                 except Exception:
                     # node is inaccessible, consider it unusable
-                    tested_buckets.append(bucket_num)
                     continue
 
                 if (bucket.mode != required_mode and bucket.mode != -1) or stop_sts:
-                    tested_buckets.append(bucket_num)
                     continue
 
                 #set a temporary save-dir name so we can check capacity
@@ -2202,8 +2277,6 @@ class RMSDataHandle(object):
                     save_dir = tmp_save_dir
                     break
 
-                tested_buckets.append(bucket_num)
-                
         savePickle(traj, save_dir, file_name)
         if not os.path.isfile(os.path.join(save_dir, file_name)):
             log.warning(f'unable to save {os.path.join(save_dir, file_name)}')
@@ -2657,7 +2730,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                             dh.closeObservationsDatabase()
 
                         purge_records = False
-                        if dh.RemoteDatahandler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, verbose=verbose):
+                        db_names = ('trajectories',) if mcmode == MCMODE_PHASE2 else ('observations', 'trajectories')
+                        if dh.RemoteDatahandler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, db_names=db_names, 
+                                verbose=verbose):
                             purge_records = True
 
                         # if we successfully uploaded data, truncate the tables here so they are clean for the next run
