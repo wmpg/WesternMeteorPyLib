@@ -1018,6 +1018,42 @@ def test_candidateNeedsSavingDoesNotRecord(tmp_path):
     cdb.closeCandDatabase()
 
 
+def test_mergeSkipsALateResultOfAnOlderCandidate(tmp_path):
+    """ A child's result of an older, smaller candidate of a meteor does not replace the parent's newer
+        trajectory of the same meteor, but a result with more observations does.
+    """
+
+    parent_dir = os.path.join(str(tmp_path), 'parent')
+    traj_dir = os.path.join(parent_dir, 'trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK')
+    os.makedirs(traj_dir)
+    traj_file = os.path.join(traj_dir, loaded_traj_path)
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), traj_file)
+
+    def makeReduced(traj_id, obs_ids):
+        traj_reduced = TrajectoryReduced(traj_file_path=traj_file)
+        traj_reduced.traj_id = traj_id
+        traj_reduced.obs_ids = obs_ids
+        traj_reduced.ign_obs_ids = []
+        return traj_reduced
+
+    for child_name, child_obs, expected_id in [('late', ['a', 'b'], 'abc'), ('more', ['a', 'b', 'c', 'd'], 'abcd')]:
+
+        parentdb = TrajectoryDatabase(parent_dir, 'trajectories_{}.db'.format(child_name))
+        parentdb.addTrajectory(makeReduced('abc', ['a', 'b', 'c']))
+
+        child_dir = os.path.join(str(tmp_path), child_name)
+        os.makedirs(child_dir)
+        childdb = TrajectoryDatabase(child_dir, 'trajectories.db')
+        childdb.addTrajectory(makeReduced(expected_id if child_name == 'more' else 'ab', child_obs))
+        childdb.closeTrajDatabase()
+
+        assert parentdb.mergeTrajDatabase(os.path.join(child_dir, 'trajectories.db'))
+        rows = parentdb.dbhandle.execute('select traj_id from trajectories where status=1').fetchall()
+        assert rows == [(expected_id,)]
+
+        parentdb.closeTrajDatabase()
+
+
 def test_mergeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')

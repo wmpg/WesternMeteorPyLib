@@ -547,7 +547,7 @@ class RMSDataHandle(object):
             self.candidate_db = CandidateDatabase(db_dir, keep=daystokeep)
 
             # Clear the flags left by a crashed run, so its candidates are picked up again
-            if clear_flags and (mcmode == MCMODE_PHASE1):
+            if clear_flags and (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_CANDS):
                 self.candidate_db.clearProcessingFlag()
         
 
@@ -1974,9 +1974,23 @@ class RMSDataHandle(object):
                         uploaded_status = None
                         if (uploaded_traj is not None) and (self.trajectory_db is not None):
                             uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id)
-                        if (uploaded_traj is not None) and (self.trajectory_db is not None) \
+                        # A late result of an older candidate does not replace the installed solution of the same
+                        #   meteor, which has all of its observations
+                        superseded = False
+                        if (uploaded_traj is not None) and pickle_names \
+                            and os.path.isfile(os.path.join(targ_path, pickle_names[0])):
+                            try:
+                                installed_traj = loadPickle(targ_path, pickle_names[0])
+                                if (installed_traj.traj_id != uploaded_traj.traj_id) \
+                                    and set(getattr(uploaded_traj, 'obs_ids', None) or []) \
+                                        <= set(getattr(installed_traj, 'obs_ids', None) or []):
+                                    superseded = True
+                            except Exception:
+                                pass
+
+                        if (uploaded_traj is not None) and (superseded or ((self.trajectory_db is not None) \
                             and ((uploaded_status == 0) or ((uploaded_status is None) \
-                                and (not getattr(uploaded_traj, 'phase_1_only', False)))):
+                                and (not getattr(uploaded_traj, 'phase_1_only', False)))))):
                             log.info("{:s} was removed during the Monte Carlo run, discarding the upload".format(
                                 str(uploaded_traj.traj_id)))
                             shutil.rmtree(src_path, ignore_errors=True)
@@ -2071,6 +2085,24 @@ class RMSDataHandle(object):
             
         return True
 
+    def returnPhase1Input(self, src_path, src_name):
+        """ Take a phase1 input back from a child node to the local phase1 folder, and release the claim taken
+            when it was given to the child.
+
+        Arguments:
+            src_path: [str] Folder of the input in the node's folder.
+            src_name: [str] File name of the input.
+        """
+
+        if self.trajectory_db:
+            try:
+                tmp_traj = loadPickle(src_path, src_name)
+                self.trajectory_db.unmarkBeingProcessed(tmp_traj.traj_id)
+            except Exception:
+                pass
+
+        safeCopyOrMove(src_name, src_path, self.phase1_dir, move=True)
+
     def checkAndRedistribCands(self, wait_time=6, verbose=False):
         """
         Check child nodes and 
@@ -2104,7 +2136,7 @@ class RMSDataHandle(object):
                     log.info('{} stopfile has appeared, moving phase1 files'.format(node.nodename))
                     for full_name in files_to_move:
                         src_path, src_name = os.path.split(full_name)
-                        safeCopyOrMove(src_name, src_path, self.phase1_dir, move=True)
+                        self.returnPhase1Input(src_path, src_name)
             else:
                 # if the stop file isn't present and the nodes are idle, give them something to do
                 targ_dir = os.path.join(node.dirpath, 'files', 'candidates')
@@ -2167,16 +2199,7 @@ class RMSDataHandle(object):
             for full_name in glob.glob(os.path.join(node.dirpath, 'files', 'phase1', '*.pickle')):
                 if os.stat(full_name).st_mtime < refdt:
                     src_path, src_name = os.path.split(full_name)
-
-                    # Release the claim taken when the work was given to the child
-                    if self.trajectory_db:
-                        try:
-                            tmp_traj = loadPickle(src_path, src_name)
-                            self.trajectory_db.unmarkBeingProcessed(tmp_traj.traj_id)
-                        except Exception:
-                            pass
-
-                    safeCopyOrMove(src_name, src_path, self.phase1_dir, move=True)
+                    self.returnPhase1Input(src_path, src_name)
 
         return 
 
