@@ -1633,7 +1633,9 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return True
 
-        if self.trajectory_db.getTrajStatus(traj.traj_id) == 0:
+        # The row was claimed before the run, so a removed row, or a missing one (replaced by a rebuilt
+        #   trajectory with the same reference time), means the solution was superseded
+        if self.trajectory_db.getTrajStatus(traj.traj_id) in (None, 0):
             traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
             log.info("{:s} was removed during the Monte Carlo run, discarding {:s}".format(str(traj.traj_id), 
                 traj_dir))
@@ -1969,8 +1971,12 @@ class RMSDataHandle(object):
                         #   because it was rebuilt with new observations
                         pickle_names = [x for x in os.listdir(src_path) if x.endswith('_trajectory.pickle')]
                         uploaded_traj = loadPickle(src_path, pickle_names[0]) if pickle_names else None
+                        uploaded_status = None
+                        if (uploaded_traj is not None) and (self.trajectory_db is not None):
+                            uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id)
                         if (uploaded_traj is not None) and (self.trajectory_db is not None) \
-                            and (self.trajectory_db.getTrajStatus(uploaded_traj.traj_id) == 0):
+                            and ((uploaded_status == 0) or ((uploaded_status is None) \
+                                and (not getattr(uploaded_traj, 'phase_1_only', False)))):
                             log.info("{:s} was removed during the Monte Carlo run, discarding the upload".format(
                                 str(uploaded_traj.traj_id)))
                             shutil.rmtree(src_path, ignore_errors=True)
@@ -2132,14 +2138,19 @@ class RMSDataHandle(object):
                     max_to_move = int(len(glob.glob(os.path.join(self.phase1_dir, '*.pickle'))) / 2 )
                     max_capacity = min(max_capacity, max_to_move)
                     for i, full_name in enumerate(glob.glob(os.path.join(self.phase1_dir, '*.pickle'))):
-                        # only redistribute if the trajectory isn't already being processed
+                        # Only redistribute a trajectory which this process could claim, so the local Monte Carlo
+                        #   stage cannot take it at the same time. The claim is released if the move fails
+                        tmp_traj = None
                         if self.trajectory_db:
                             tmp_traj = loadPickle(*os.path.split(full_name))
-                            if self.trajectory_db.isBeingProcessed(tmp_traj.traj_id):
+                            if not self.trajectory_db.markBeingProcessed(tmp_traj.traj_id):
                                 continue
                         log.info('moving {} to {}'.format(full_name, node.nodename))
                         src_path, src_name = os.path.split(full_name)
-                        safeCopyOrMove(src_name, src_path, targ_dir, move=True)
+                        if not safeCopyOrMove(src_name, src_path, targ_dir, move=True):
+                            if tmp_traj is not None:
+                                self.trajectory_db.unmarkBeingProcessed(tmp_traj.traj_id)
+                            continue
                         i +=1 
                         if i >= max_capacity:
                             break
@@ -2156,6 +2167,15 @@ class RMSDataHandle(object):
             for full_name in glob.glob(os.path.join(node.dirpath, 'files', 'phase1', '*.pickle')):
                 if os.stat(full_name).st_mtime < refdt:
                     src_path, src_name = os.path.split(full_name)
+
+                    # Release the claim taken when the work was given to the child
+                    if self.trajectory_db:
+                        try:
+                            tmp_traj = loadPickle(src_path, src_name)
+                            self.trajectory_db.unmarkBeingProcessed(tmp_traj.traj_id)
+                        except Exception:
+                            pass
+
                     safeCopyOrMove(src_name, src_path, self.phase1_dir, move=True)
 
         return 
@@ -2749,7 +2769,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                     # Upload when work was solved, consumed (also when all fits failed), or left from a failed
                     #   upload before
                     if dh.RemoteDatahandler and dh.RemoteDatahandler.mode == 'child' \
-                        and ((num_done > 0) or dh.RemoteDatahandler.pendingUpload(dh.output_dir)):
+                        and ((num_done > 0) or dh.RemoteDatahandler.pendingUpload(dh.output_dir, db_dir=dh.db_dir)):
                         log.info('uploading to remote node')
                         # close the databases and upload the data to the parent node
                         if mcmode != MCMODE_PHASE2:

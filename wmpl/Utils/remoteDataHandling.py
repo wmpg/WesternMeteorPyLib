@@ -37,6 +37,9 @@ log = logging.getLogger("wmpl_logger")
 # Name of the empty file uploaded last into a trajectory folder, which marks that the upload is complete
 UPLOAD_COMPLETE_MARKER = 'upload_complete'
 
+# Name of the file in the database folder which marks that the last database upload failed
+DB_UPLOAD_PENDING_MARKER = 'db_upload_pending'
+
 
 def getKey(fname):
     key = None
@@ -300,14 +303,21 @@ class RemoteDataHandler():
         self.closeSFTPConnection()
         return True
 
-    def pendingUpload(self, source_dir):
+    def pendingUpload(self, source_dir, db_dir=None):
         """
         Check whether there is any output waiting to be uploaded to the parent node: processed candidates
-        or phase1 inputs, phase1 solutions or trajectories
+        or phase1 inputs, phase1 solutions, trajectories, or databases whose last upload failed
 
         parameters:
         source_dir = root folder containing data, generally dh.output_dir
+        db_dir = folder containing the databases, generally dh.db_dir. Defaults to source_dir
         """
+
+        if db_dir is None:
+            db_dir = source_dir
+
+        if os.path.isfile(os.path.join(db_dir, DB_UPLOAD_PENDING_MARKER)):
+            return True
 
         for datatype in ['candidates', 'phase1']:
             if os.path.isfile(os.path.join(source_dir, 'processed_{:s}.txt'.format(datatype))):
@@ -507,6 +517,14 @@ class RemoteDataHandler():
             else:
                 log.warning("database {:s} not found, not uploaded".format(local_name))
                 db_success_flag = False
+
+        # Mark a failed database upload, so it is retried even when there is no new work
+        pending_marker = os.path.join(db_dir, DB_UPLOAD_PENDING_MARKER)
+        if db_success_flag:
+            if os.path.isfile(pending_marker):
+                os.remove(pending_marker)
+        else:
+            open(pending_marker, 'w').close()
 
         if db_success_flag:
             if db_names:
