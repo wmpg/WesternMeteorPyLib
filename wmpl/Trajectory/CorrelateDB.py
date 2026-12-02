@@ -850,6 +850,25 @@ class TrajectoryDatabase(object):
                 'obs_ids':json.loads(rw[3]), 'ign_obs_ids':json.loads(rw[4])})
         return trajs
     
+    def obsUsedByActive(self, obs_ids):
+        """
+        Find which of the given observations are used by an active trajectory
+
+        Parameters:
+        obs_ids     : list of observation IDs
+
+        Returns
+        the set of the given observation IDs which an active trajectory uses
+        """
+        used = set()
+        for obs_id in obs_ids:
+            pattern = '%"{}"%'.format(obs_id)
+            rws = self.dbhandle.execute('select count(*) from trajectories where status=1 and '
+                '(obs_ids like ? or ign_obs_ids like ?)', (pattern, pattern)).fetchall()
+            if rws[0][0] > 0:
+                used.add(obs_id)
+        return used
+
     def getTrajStatus(self, traj_id):
         """
         Get the status of a trajectory: 1 active, 2 being processed, 0 removed
@@ -1059,7 +1078,9 @@ class TrajectoryDatabase(object):
 
         """
         jd_end = datetime2JD(dt_range[1])
-        jd_beg = max(datetime2JD(dt_range[0]), jd_end - max_days)
+        jd_beg = datetime2JD(dt_range[0])
+        if max_days is not None:
+            jd_beg = max(jd_beg, jd_end - max_days)
 
         log.info('moving recent {} trajectories to sqlite - this may take some time....'.format("" if failed is False else "failed"))
         log.info('trajectory date range {} to {}'.format(jd2Date(jd_beg, dt_obj=True).isoformat(), dt_range[1].isoformat()))
@@ -1085,6 +1106,8 @@ class TrajectoryDatabase(object):
         source_db_path  : the full name of the source database from which to merge in records
 
         """
+
+        self.merged_obs = []
 
         if not os.path.isfile(source_db_path):
             log.warning('source database missing: {}'.format(source_db_path))
@@ -1122,6 +1145,15 @@ class TrajectoryDatabase(object):
                         '(select jdt_ref from {0} where status<>1){1}'.format(table_name, superseded_test), 
                         superseded_ids)
                     self.dbhandle.commit()
+
+                # Keep the observations of the child trajectories which were accepted, so the caller can mark them
+                #   paired
+                self.merged_obs = []
+                rws = self.dbhandle.execute('select t.obs_ids, t.ign_obs_ids, t.jdt_ref from trajectories t join '
+                    'sourcedb.trajectories s on t.traj_id = s.traj_id where t.status = 1').fetchall()
+                for obs_ids, ign_obs_ids, jdt_ref in rws:
+                    for obs_id in json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]'):
+                        self.merged_obs.append((obs_id, jdt_ref))
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:
@@ -1617,6 +1649,10 @@ if __name__ == '__main__':
 
     if cml_args.database:
         dbname = cml_args.database.lower()
+
+        # The documented selectors name the databases without the extension
+        if dbname in ['observations', 'trajectories', 'candidates']:
+            dbname = dbname + '.db'
     action = cml_args.action.lower()
 
     stmt = cml_args.stmt
@@ -1642,8 +1678,8 @@ if __name__ == '__main__':
             obsdb.copyObsJsonRecords(jsondb.paired_obs, dt_range)
             obsdb.closeObsDatabase()
             trajdb = TrajectoryDatabase(cml_args.dir_path)
-            trajdb.copyTrajJsonRecords(jsondb.failed_trajectories, dt_range, failed=True)
-            trajdb.copyTrajJsonRecords(jsondb.trajectories, dt_range, failed=False)
+            trajdb.copyTrajJsonRecords(jsondb.failed_trajectories, dt_range, failed=True, max_days=None)
+            trajdb.copyTrajJsonRecords(jsondb.trajectories, dt_range, failed=False, max_days=None)
             trajdb.closeTrajDatabase()
     else:
         if dbname.startswith('candidates'):

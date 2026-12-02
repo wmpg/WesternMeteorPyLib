@@ -1138,6 +1138,7 @@ class RMSDataHandle(object):
                 if not os.path.isfile(traj_path) and not os.path.isfile(ph1_path):
                     log.info('    removing nonexistent traj {} {} from database'.format(jd2Date(traj["jdt_ref"],dt_obj=True).strftime("%Y%m%d_%H%M%S.%f"), traj["traj_file_path"]))
                     self.removeTrajectory(TrajectoryReduced(None, json_dict=traj))
+                    self.releaseUnusedObservations((traj.get('obs_ids') or []) + (traj.get('ign_obs_ids') or []))
                     i += 1
             except Exception:
                 pass
@@ -1664,6 +1665,23 @@ class RMSDataHandle(object):
 
         return False
 
+    def releaseUnusedObservations(self, obs_ids):
+        """ Unpair the observations of a removed trajectory which no active trajectory uses, so they are paired
+            again, e.g. when the trajectory was recorded but its files were never published.
+
+        Arguments:
+            obs_ids: [list] Observation IDs of the removed trajectory.
+        """
+
+        if (not obs_ids) or (self.observations_db is None) or (self.trajectory_db is None):
+            return
+
+        used = self.trajectory_db.obsUsedByActive(obs_ids)
+        unpair_ids = [obs_id for obs_id in obs_ids if obs_id not in used]
+        if unpair_ids:
+            log.info("    - unpairing {} of the removed trajectory".format(unpair_ids))
+            self.observations_db.unpairObs(unpair_ids)
+
     def isRemoteChild(self):
         """ Return True if this process is a child node of distributed processing. """
 
@@ -2027,6 +2045,13 @@ class RMSDataHandle(object):
                 log.info("checking for uploaded traj databases in {}".format(os.path.join(node.dirpath,'files')))
             for trajdb_path in glob.glob(os.path.join(node.dirpath,'files','trajectories*.db')):
                 if self.trajectory_db.mergeTrajDatabase(trajdb_path):
+
+                    # Mark the observations of the accepted child trajectories paired, also those which this node
+                    #   unpaired to rebuild their trajectory
+                    merged_obs = getattr(self.trajectory_db, 'merged_obs', [])
+                    if merged_obs and (self.observations_db is not None):
+                        self.observations_db.addPairedObservations([obs_id for obs_id, _ in merged_obs], 
+                            [jdt_ref for _, jdt_ref in merged_obs])
                     try:
                         os.remove(trajdb_path)
                         os.remove('{}-wal'.format(trajdb_path))

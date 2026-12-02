@@ -1054,6 +1054,30 @@ def testMergeSkipsALateResultOfAnOlderCandidate(tmp_path):
         parentdb.closeTrajDatabase()
 
 
+def testObsUsedByActive(tmp_path):
+    """ Only observations of active trajectories count as used, so those of a removed trajectory can be
+        released.
+    """
+
+    traj_dir = os.path.join(str(tmp_path), 'trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK')
+    os.makedirs(traj_dir)
+    traj_file = os.path.join(traj_dir, loaded_traj_path)
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), traj_file)
+
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db')
+    traj_reduced = TrajectoryReduced(traj_file_path=traj_file)
+    traj_reduced.obs_ids = ['UK0001_a', 'UK0002_b']
+    traj_reduced.ign_obs_ids = ['UK0003_c']
+    trajdb.addTrajectory(traj_reduced)
+
+    assert trajdb.obsUsedByActive(['UK0001_a', 'UK0003_c', 'UK0004_d']) == {'UK0001_a', 'UK0003_c'}
+
+    trajdb.removeTrajectoryById(traj_reduced.traj_id)
+    assert trajdb.obsUsedByActive(['UK0001_a', 'UK0003_c']) == set()
+
+    trajdb.closeTrajDatabase()
+
+
 def testMergeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')
