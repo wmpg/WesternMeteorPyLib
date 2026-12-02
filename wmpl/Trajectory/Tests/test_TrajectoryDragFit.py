@@ -841,6 +841,7 @@ def testTerminalDarkFlightStatePropagatesToThreeKmPerSec(tmp_path):
     df_state = traj.drag_timing_fit.terminalDarkFlightState()
     assert df_state is not None
     assert df_state['vel_gnd'] > 3000.0
+    assert df_state['k_end_lo'] < df_state['k_end'] < df_state['k_end_hi']
 
     df_end = df_state['darkflight_end']
     assert df_end is not None
@@ -850,20 +851,35 @@ def testTerminalDarkFlightStatePropagatesToThreeKmPerSec(tmp_path):
     assert df_end['ht'] < df_state['ht']
     assert df_end['mass'] < df_state['mass']
     assert df_end['mass_lo'] < df_end['mass'] < df_end['mass_hi']
+    assert df_end['k_end'] > df_state['k_end']
+    assert df_end['k_end_lo'] < df_end['k_end'] < df_end['k_end_hi']
 
-    # Smaller -1 sigma mass decelerates higher and larger +1 sigma mass penetrates deeper
+    # The -1 sigma mass branch has the high ballistic coeff K and the +1 sigma branch has the low K
+    assert df_end['end_lo']['k_end'] == df_end['k_end_hi']
+    assert df_end['end_hi']['k_end'] == df_end['k_end_lo']
     assert df_end['end_lo']['ht'] > df_end['ht'] > df_end['end_hi']['ht']
 
-    # Opting out of propagation leaves darkflight_end as None
+    # Ballistic coefficient K and reported mass stay mutually consistent at 3 km/s
+    k_mass_pairs = [(df_end['k_end'], df_end['mass']), \
+        (df_end['end_lo']['k_end'], df_end['end_lo']['mass']), \
+        (df_end['end_hi']['k_end'], df_end['end_hi']['mass'])]
+    for k_val, m_val in k_mass_pairs:
+        assert abs(ballisticCoeffMass(k_val, df_state['bulk_density'], df_state['gamma_a']) - m_val) \
+            < 1e-9*m_val
+
+    # Opting out of propagation leaves darkflight_end as None while retaining terminal K bounds
     df_noprop = traj.drag_timing_fit.terminalDarkFlightState(propagate_to_vel=None)
     assert df_noprop is not None
     assert df_noprop['darkflight_end'] is None
+    assert df_noprop['k_end_lo'] < df_noprop['k_end'] < df_noprop['k_end_hi']
 
-    # Verify the trajectory report includes the 3 km/s dark-flight section and mass
+    # Verify the trajectory report includes K and mass in both dark-flight blocks
     traj.saveReport(str(tmp_path), "test_report.txt")
     report_txt = (tmp_path/"test_report.txt").read_text()
     assert "Dark-flight initial state" in report_txt
     assert "Dark-flight state propagated to 3.0 km/s" in report_txt
+    assert report_txt.count("Ballistic coeff = ") == 2
     assert "Final mass" in report_txt
     assert "-1 sigma end" in report_txt
     assert "+1 sigma end" in report_txt
+    assert "K = " in report_txt
