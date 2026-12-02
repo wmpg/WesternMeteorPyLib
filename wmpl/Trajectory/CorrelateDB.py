@@ -20,8 +20,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-""" Python scripts to manage the WMPL SQLite databases
-"""
+""" Python scripts to manage the WMPL SQLite databases. """
+
 import os
 import sys
 import sqlite3
@@ -42,9 +42,9 @@ log = logging.getLogger("wmpl_logger")
 
 
 def splitTrajFilePath(traj_file_path):
-    """ Split the path of a trajectory file into the output root and the path relative to it, which starts with
-        the 'trajectories' folder made by the correlator. The last folder named exactly 'trajectories' is used,
-        so an output root whose name contains or is 'trajectories' is not cut.
+    """ Split the path of a trajectory file into the output root and the path relative to it, which starts
+        with the 'trajectories' folder made by the correlator. The last folder named exactly 'trajectories' is
+        used, so an output root whose name contains or is 'trajectories' is not cut.
 
     Arguments:
         traj_file_path: [str] Path to the trajectory pickle.
@@ -70,25 +70,25 @@ def splitTrajFilePath(traj_file_path):
     return root_path, '/'.join(parts[ind:])
 
 ############################################################
-# classes to handle the Observation and Trajectory databases
+# Classes to handle the Observation and Trajectory databases
 ############################################################
 
 
 class ObservationsDatabase(object):
-    """
-    A class to handle the sqlite observations database transparently.
-    """
+    """ A class to handle the sqlite observations database transparently. """
 
     def __init__(self, db_path, db_name='observations.db', purge_records=False, verbose=False):
-        """
-        Create an observations database instance
+        """ Create an observations database instance.
 
-        Parameters:
-        db_path         : path to the location of the database
-        db_name         : name to use, typically observations.db
-        purge_records   : boolean, if true then delete any existing records
+        Arguments:
+            db_path: [str] Path to the location of the database.
 
+        Keyword arguments:
+            db_name: [str] Name of the database file. observations.db by default.
+            purge_records: [bool] Delete any existing records if True. False by default.
+            verbose: [bool] Log the database operations. False by default.
         """
+
         self.db_path = db_path
         self.db_name = db_name
         db_full_name = os.path.join(db_path, '{}'.format(db_name))
@@ -107,9 +107,8 @@ class ObservationsDatabase(object):
         self._commitObsDatabase()
 
     def _commitObsDatabase(self):
-        """
-        Commit the obs db. This function exists so we can do lazy writes
-        """
+        """ Commit the observations database. This function exists so we can do lazy writes. """
+
         self.dbhandle.commit()
         try:
             self.dbhandle.execute('pragma wal_checkpoint(TRUNCATE)')
@@ -118,9 +117,7 @@ class ObservationsDatabase(object):
         return 
 
     def closeObsDatabase(self):
-        """
-        Close the database, making sure we commit any pending updates
-        """
+        """ Close the database, making sure we commit any pending updates. """
 
         if self.dbhandle:
             self._commitObsDatabase()
@@ -129,17 +126,19 @@ class ObservationsDatabase(object):
         return 
 
     def checkObsPaired(self, obs_id, verbose=False):
-        """
-        Check if an observation is already marked paired
-        return True if there is an observation with the correct obs id and with status = 1 
+        """ Check if an observation is already marked paired, i.e. if there is an observation with the
+            given obs_id and with status = 1.
 
-        Parameters:
-        obs_id  : observation ID to check
+        Arguments:
+            obs_id: [str] Observation ID to check.
 
-        Returns: 
-            True if paired, False otherwise
+        Keyword arguments:
+            verbose: [bool] Log the result. False by default.
+
+        Return:
+            [bool] True if paired, False otherwise.
         """
-        
+
         paired = True
         cur = self.dbhandle.execute('SELECT obs_id FROM paired_obs WHERE obs_id=? and status=1', (obs_id,))
         if cur.fetchone() is None:
@@ -149,12 +148,17 @@ class ObservationsDatabase(object):
         return paired 
 
     def addPairedObservations(self, obs_ids, jdt_refs, verbose=False):
-        """
-        Add or update a list of observations paired, setting status = 1
+        """ Add or update a list of paired observations, setting status = 1.
 
-        Parameters:
-        obs_ids          : list of observation IDs
-        jdt_refs         : list of julian reference dates of the observations
+        Arguments:
+            obs_ids: [list] Observation IDs.
+            jdt_refs: [list] Julian reference dates of the observations.
+
+        Keyword arguments:
+            verbose: [bool] Log the added observations. False by default.
+
+        Return:
+            [bool] True if the observations were added, False otherwise.
         """
 
         if obs_ids is None or jdt_refs is None or len(jdt_refs) != len(obs_ids):
@@ -180,19 +184,23 @@ class ObservationsDatabase(object):
                 log.warning('unable to insert paired ops')
                 log.warning(e)
                 return False
-        # if we get this far, the retries failed but no other error occured
+        # If we get this far, the retries failed but no other error occurred
         return  False
 
 
     def unpairObs(self, obs_ids, verbose=False):
-        """
-        Mark an observation unpaired.
-        If an entry exists in the database, update the status to 0. 
-        ** Currently unused. **
+        """ Mark observations unpaired. If an entry exists in the database, its status is updated to 0.
 
-        Parameters:
-        met_obs_list    : a list of observation IDs
+        Arguments:
+            obs_ids: [list] Observation IDs.
+
+        Keyword arguments:
+            verbose: [bool] Log the unpaired observations. False by default.
+
+        Return:
+            [bool] True if the observations were updated, False otherwise.
         """
+
         if len(obs_ids) < 1:
             log.warning('no obs_ids supplied to unpairObs')
             return False
@@ -214,34 +222,47 @@ class ObservationsDatabase(object):
                 log.warning('failed to unpair {}'.format(obs_ids))
                 log.warning('reason: {}'.format(e))
                 return False
-        # if we get to here, the retries failed
+        # If we get to here, the retries failed
         return False   
 
     def getLinkedObservations(self, jdt_ref):
-        """
-        Return a list of observation IDs linked with a trajectory based on the jdt_ref of the traj
+        """ Return a list of observation IDs linked with a trajectory, based on the jdt_ref of the
+            trajectory.
 
-        Parameters
-        jdt_ref     : the julian reference date of the trajectory
+        Arguments:
+            jdt_ref: [float] Julian reference date of the trajectory.
 
+        Return:
+            [list] Observation IDs linked with the trajectory.
         """
+
         cur = self.dbhandle.execute("SELECT obs_id FROM paired_obs WHERE obs_dt=? and status=1", (round(jdt_ref,10),))
         return [x[0] for x in cur.fetchall()]
 
     def safeDetachDatabase(self, dbname):
+        """ Detach an attached database, ignoring any errors.
+
+        Arguments:
+            dbname: [str] Name under which the database is attached.
+        """
+
         try:
             self.dbhandle.execute("detach database '{}'".format(dbname))
         except Exception:
             pass
 
     def archiveObsDatabase(self, db_path, arch_prefix, archdate_jd):
-        """
-        archive records older than archdate_jd to a database {arch_prefix}_observations.db
+        """ Archive the records older than archdate_jd to a database {arch_prefix}_observations.db.
 
-        Parameters:
-        db_path     : path to the location of the archive database   
-        arch_prefix : prefix to apply - typically of the form yyyymm. Set this to None to purge without archiving.
-        archdate_jd : julian date before which to archive data. Set this to None to purge anything older than 21 days.
+        Arguments:
+            db_path: [str] Path to the location of the archive database.
+            arch_prefix: [str] Prefix to apply, typically of the form yyyymm. Set this to None to purge
+                without archiving.
+            archdate_jd: [float] Julian date before which to archive the data. Set this to None to archive
+                or purge anything older than 21 days.
+
+        Return:
+            [bool] True if the records were archived and purged, False otherwise.
         """
 
         if archdate_jd is None:
@@ -251,18 +272,19 @@ class ObservationsDatabase(object):
         purge_ok = True
         log.info('{} observations database'.format("Archiving" if arch_prefix else "Purging"))
 
-        # create the database if it doesnt exist
+        # Create the archive database if it does not exist
 
         for retry in range(10):
             try:
                 if arch_prefix:
-                    # open and close to create it if needed, then attach, copy records and delete from original db
+                    # Open and close to create it if needed, then attach, copy the records and delete them
+                    #   from the original db
                     archdb_name = '{}_observations.db'.format(arch_prefix)
                     archdb = ObservationsDatabase(db_path, archdb_name)
                     archdb.closeObsDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
                     self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
-                    # check the table exists before trying to copy from it
+                    # Check the table exists before trying to copy from it
                     res = self.dbhandle.execute("SELECT count(name) FROM archdb.sqlite_master WHERE name='paired_obs'").fetchall()
                     if res[0][0] > 0:
                         self.dbhandle.execute('insert or replace into archdb.paired_obs '\
@@ -283,19 +305,22 @@ class ObservationsDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 return False
-        # if we got this far, the retries failed or 
+        # If we got this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('archdb')
         return  False
 
     def purgeObsDatabase(self, archdate_jd=None):
-        """
-        purge records from before a specified julian date. 
+        """ Purge the records from before a specified julian date.
 
-        parameters:
-        archdate_jd :    julian date before which to purge. Default None will purge records more than 21 days old
-    
+        Keyword arguments:
+            archdate_jd: [float] Julian date before which to purge. Records more than 21 days old are
+                purged if None. None by default.
+
+        Return:
+            [bool] True if the records were purged, False otherwise.
         """
+
         if archdate_jd is None:
             archdate = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
             archdate_jd = datetime2JD(archdate)
@@ -315,20 +340,20 @@ class ObservationsDatabase(object):
                 log.warning('failed to purge observations database')
                 log.warning('reason: {}'.format(e))
                 return False
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         return  False
 
     def copyObsJsonRecords(self, paired_obs, dt_range):
-        """ 
-        Copy data from the legacy Json database to the new database between the dates specified in dt_range. 
-        Note that copying large date ranges will be extremely slow. 
+        """ Copy the data from the legacy JSON database to the new database between the dates specified
+            in dt_range. Copying large date ranges is extremely slow.
 
-        Parameters:
-        paired_obs  : a json list of paired observations from the old database.
-        dt_range    : a date range to operate on.
-
+        Arguments:
+            paired_obs: [dict] JSON dictionary of the paired observations from the old database, keyed by
+                station ID.
+            dt_range: [list] Date range to operate on, as (beg, end) datetime objects.
         """
-        # only copy recent observations since 
+
+        # Only copy the recent observations, within the given date range
         dt_end = dt_range[1]
         dt_beg = dt_range[0]
 
@@ -357,11 +382,13 @@ class ObservationsDatabase(object):
         return 
 
     def mergeObsDatabase(self, source_db_path):
-        """
-        Merge in records from another database 'source_db_path', for example from a remote node
+        """ Merge in the records from another database, for example from a remote node.
 
-        Parameters:
-        source_db_path  : full name and path to the source database to merge from 
+        Arguments:
+            source_db_path: [str] Full name and path of the source database to merge from.
+
+        Return:
+            [bool] True if the records were merged, False otherwise.
         """
 
         if not os.path.isfile(source_db_path):
@@ -373,7 +400,7 @@ class ObservationsDatabase(object):
                 self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
                 rws = self.dbhandle.execute("SELECT count(name) FROM sourcedb.sqlite_master WHERE name='paired_obs'").fetchall()
                 if rws[0][0] == 0:
-                    # table is missing so nothing to do
+                    # The table is missing so there is nothing to do
                     log.info('  no records in {} to merge'.format(source_db_path))
                 else:
                     # Observations which the parent unpaired (to rebuild their trajectory) stay unpaired, so a
@@ -396,7 +423,7 @@ class ObservationsDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
                 return False
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('sourcedb')
         return  False
@@ -406,25 +433,26 @@ class ObservationsDatabase(object):
 
 
 class TrajectoryDatabase(object):
-    """
-    A class to handle the sqlite trajectory database transparently.
-    """
+    """ A class to handle the sqlite trajectory database transparently. """
 
     def __init__(self, db_path, db_name='trajectories.db', purge_records=False, verbose=False):
-        """
-        initialise the trajectory database
+        """ Init the trajectory database.
 
-        Parameters:
-        db_path         : path to the location to store the database
-        db_name         : database name
-        purge_records   : boolean, if true, delete any existing records
+        Arguments:
+            db_path: [str] Path to the location to store the database.
+
+        Keyword arguments:
+            db_name: [str] Database name. trajectories.db by default.
+            purge_records: [bool] Delete any existing records if True. False by default.
+            verbose: [bool] Log the database operations. False by default.
         """
+
         self.db_path = db_path
         self.db_name = db_name
         db_full_name = os.path.join(db_path, '{}'.format(db_name))
         log.info('opening database {}'.format(db_full_name))
         con = sqlite3.connect(db_full_name)
-        # use write-ahead logging to allow writer and concurrent multiple readers
+        # Use write-ahead logging to allow a writer and multiple concurrent readers
         con.execute('pragma journal_mode=wal')
         if purge_records:
             con.execute('drop table if exists trajectories')
@@ -462,7 +490,7 @@ class TrajectoryDatabase(object):
 
         res = con.execute("SELECT name FROM sqlite_master WHERE name='failed_trajectories'")
         if res.fetchone() is None:
-            # note: traj_id not set as unique as some fails will have traj-id None
+            # NOTE: traj_id is not set as unique as some fails will have traj_id None
             if verbose:
                 log.info('create table failed_trajectories')
             con.execute("""CREATE TABLE failed_trajectories(
@@ -483,11 +511,13 @@ class TrajectoryDatabase(object):
    
         con.commit()
         self.dbhandle = con
-        # the table structure may change. This updates the structure as needed
+        # Update the table structure as needed, as it may change between versions
         self.checkAndAddNewCols()
         return 
 
     def checkAndAddNewCols(self):
+        """ Add any new columns missing from the trajectories and failed_trajectories tables. """
+
         cols_to_add = [('cand_id', 'VARCHAR')]
 
         res = self.dbhandle.execute('select sql from sqlite_schema where name = "trajectories"').fetchall()
@@ -504,9 +534,10 @@ class TrajectoryDatabase(object):
         return 
 
     def _commitTrajDatabase(self, verbose=False):
-        """
-        commit the traj db. 
-        This function exists so we can do lazy writes 
+        """ Commit the trajectory database. This function exists so we can do lazy writes.
+
+        Keyword arguments:
+            verbose: [bool] Log the commit. False by default.
         """
 
         if verbose:
@@ -522,8 +553,10 @@ class TrajectoryDatabase(object):
         return 
 
     def closeTrajDatabase(self, verbose=False):
-        """
-        close the database, making sure we commit any pending updates
+        """ Close the database, making sure we commit any pending updates.
+
+        Keyword arguments:
+            verbose: [bool] Log the closing. False by default.
         """
 
         if verbose:
@@ -543,19 +576,21 @@ class TrajectoryDatabase(object):
                     log.warning('unable to close traj database')
                     log.warning('reason: {}'.format(e))
                     sleep(2)
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         return 
 
     def checkTrajIfFailed(self, traj_reduced, verbose=False):
-        """
-        Check if a Trajectory was marked failed
+        """ Check if a trajectory was marked failed.
 
-        Parameters:
-        traj_reduced    : a TrajReduced object
+        Arguments:
+            traj_reduced: [TrajectoryReduced object] Trajectory to check.
 
-        Returns 
-        True if there is a failed trajectory with the same traj_id or jdt_ref and matching list of stations
+        Keyword arguments:
+            verbose: [bool] Not used. False by default.
 
+        Return:
+            [bool] True if there is a failed trajectory with the same traj_id or jdt_ref and a matching
+                list of stations, False otherwise.
         """
 
         if not hasattr(traj_reduced, 'jdt_ref') or not hasattr(traj_reduced, 'participating_stations') or not hasattr(traj_reduced, 'ignored_stations'):
@@ -578,29 +613,32 @@ class TrajectoryDatabase(object):
         return found
 
     def addTrajectory(self, traj_reduced, failed=False, force_add=True, verbose=False):
-        """
-        add or update an entry in the database, setting status = 1
+        """ Add or update an entry in the database, setting status = 1.
 
-        Parameters:
-        traj_reduced    : a TrajReduced object
-        failed          : boolean, if true, add the traj to the fails list
+        Arguments:
+            traj_reduced: [TrajectoryReduced object] Trajectory to add.
 
-        Returns:
-            1 if the trajectory was added (or its stale path corrected), 0 if it exists in the database
-            already, -1 if it is an on-disk duplicate of a copy the database points at and which exists
+        Keyword arguments:
+            failed: [bool] Add the trajectory to the fails list if True. False by default.
+            force_add: [bool] Replace any existing entry if True. True by default.
+            verbose: [bool] Log the added trajectory. False by default.
 
+        Return:
+            [int] 1 if the trajectory was added (or its stale path corrected), 0 if it exists in the
+                database already, -1 if it is an on-disk duplicate of a copy the database points at and
+                which exists.
         """
 
         tblname = 'failed_trajectories' if failed else 'trajectories'
         stsflag = 1
 
-        # if force_add is false, don't replace any existing entry
-        # careful though - in distributed mode, an on-disk duplicate may get created with the same traj-id but different path
+        # If force_add is False, do not replace any existing entry (in distributed mode, an on-disk
+        #   duplicate may get created with the same traj_id but a different path)
         if not force_add and hasattr(traj_reduced, 'traj_id') and traj_reduced.traj_id is not None:
             # Active rows, and rows marked as being processed (status=2) whose claim must not be cleared
             rws = self.dbhandle.execute('select traj_id, traj_file_path from {} where status>=1 and traj_id=?'.format(tblname), (traj_reduced.traj_id,)).fetchall()
             if len(rws) > 0:
-                # now check if the traj_file_path is the same. Root of the output tree, for turning the
+                # Check if the traj_file_path is the same, using the root of the output tree to turn the
                 #   stored relative path back into a file path
                 root_path, new_tr_path = splitTrajFilePath(traj_reduced.traj_file_path)
                 if root_path is None:
@@ -609,14 +647,14 @@ class TrajectoryDatabase(object):
                 for rw in rws:
                     db_tr_path = rw[1]
                     if new_tr_path == db_tr_path:
-                        # database already contains this trajectory, so skip it
+                        # The database already contains this trajectory, so skip it
                         return 0
 
                     # A copy at another path is only a duplicate if the copy the database points at still
-                    #   exists. If it does not, the row is stale (the folder was renamed or moved, e.g. by a
-                    #   Monte Carlo run that shifted jdt_ref, without the database being updated) and this is
-                    #   the only copy left, so fall through and point the row at it instead. Returning -1
-                    #   here would make the caller delete the only copy.
+                    #   exists, otherwise the row is stale (the folder was renamed or moved, e.g. by a Monte
+                    #   Carlo run that shifted jdt_ref, without the database being updated) and this is the
+                    #   only copy left, so fall through and point the row at it instead (returning -1 here
+                    #   would make the caller delete the only copy)
                     if os.path.isfile(os.path.join(root_path, db_tr_path)):
                         return -1
             
@@ -626,13 +664,13 @@ class TrajectoryDatabase(object):
         try:
             vals = copy.deepcopy(traj_reduced.__dict__)
 
-            # remove the output_dir part from the path so that the data are location-independent
+            # Remove the output_dir part from the path so that the data are location-independent
             rel_path = None
             if hasattr(traj_reduced, 'traj_file_path') and traj_reduced.traj_file_path:
                 _, rel_path = splitTrajFilePath(traj_reduced.traj_file_path)
             vals['traj_file_path'] = rel_path if rel_path is not None else ''
 
-            # fixup bad values and convert lists to sqlite-compatible format
+            # Fix up bad values and convert lists to sqlite-compatible format
             vals['traj_id'] = 'None' if not hasattr(traj_reduced, 'traj_id') or traj_reduced.traj_id is None else traj_reduced.traj_id
 
             vals['participating_stations'] = json.dumps([]) if not hasattr(traj_reduced, 'participating_stations') or traj_reduced.participating_stations is None else json.dumps(traj_reduced.participating_stations)
@@ -679,19 +717,25 @@ class TrajectoryDatabase(object):
                 log.warning('unable to insert {} into traj database'.format(vals["traj_id"]))
                 log.warning('reason: {}'.format(e))
                 return 0
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         return 0
                 
    
     def removeTrajectoryById(self, traj_id, failed=False, verbose=False):
-        """
-        Mark a trajectory removed, matching on the traj_id
-        If an entry exists, update the status to 0. 
+        """ Mark a trajectory removed, matching on the traj_id. If an entry exists, its status is updated
+            to 0.
 
-        Parameters:
-        traj_id         : a trajectory ID
-        failed          : boolean, if true then remove from the fails list
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            failed: [bool] Remove the trajectory from the fails list if True. False by default.
+            verbose: [bool] Log the removal. False by default.
+
+        Return:
+            [bool] True if the trajectory was marked removed, False otherwise.
         """
+
         if traj_id is None:
             log.info('not possible to remove if traj_id is None')
             return False
@@ -713,26 +757,32 @@ class TrajectoryDatabase(object):
                 log.warning('failed to mark {} deleted'.format(traj_id))
                 log.warning(e)
                 return False
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         return  False
     
     def getTrajectories(self, output_dir, jdt_range, failed=False, inc_deleted=False, inc_processing=False, 
             verbose=False):
+        """ Get a list of trajectories between two julian dates.
+
+        Arguments:
+            output_dir: [str] output_dir specified when invoking CorrelateRMS, which is prepended to the
+                trajectory path.
+            jdt_range: [tuple] Julian dates to retrieve the data between. If the second date is None, all
+                data up to today are retrieved.
+
+        Keyword arguments:
+            failed: [bool] Retrieve the failed trajectories rather than the successful ones if True. False
+                by default.
+            inc_deleted: [bool] Include logically deleted trajectories. False by default.
+            inc_processing: [bool] Include trajectories being processed (status=2), flagged with
+                being_processed=True. False by default.
+            verbose: [bool] Log the date range. False by default.
+
+        Return:
+            trajs: [list] JSON dictionaries of the reduced trajectories.
         """
-        Get a list of trajectories between two julian dates 
 
-        Parameters: 
-        output_dir  : output_dir specified when invoking CorrelateRMS - will be prepended to the trajectory path
-        jdt_range   : tuple of julian dates to retrieve data between. if the 2nd date is None, retrieve all data to today
-        failed      : boolean - if true, retrieve failed traj rather than successful ones
-        inc_deleted : include logically-deleted trajectories
-        inc_processing : include trajectories being processed (status=2), flagged with being_processed=True
-
-        Returns:
-        trajs: json list of traj_reduced objects
-
-        """
-        # explicitly specify columns here to avoid column-order issues
+        # Explicitly specify the columns here to avoid column-order issues
         traj_fields = ','.join(['jdt_ref', 'traj_id', 'traj_file_path',
                             'participating_stations','ignored_stations',
                             'radiant_eci_mini', 'state_vect_mini',
@@ -800,17 +850,22 @@ class TrajectoryDatabase(object):
         return trajs
 
     def getTrajBasics(self, output_dir, jdt_range, failed=False, verbose=False):
-        """
-        Get a list of minimal trajectory details between two dates
+        """ Get a list of minimal trajectory details between two dates.
 
-        Parameters:
-        output_dir  : output_dir specified when invoking CorrelateRMS - will be prepended to the trajectory path
-        jdt_range   : tuple of julian dates to retrieve data between
-        failed      : boolean, if true retrieve names of fails, otherwise retrieve successful 
-    
-        Returns:
-        trajs: a json list of trajectory data suitable for feeding into TrajReduced
+        Arguments:
+            output_dir: [str] output_dir specified when invoking CorrelateRMS, which is prepended to the
+                trajectory path.
+            jdt_range: [tuple] Julian dates to retrieve the data between. All trajectories are retrieved if
+                the first date is None, and only those at exactly the first date if the second is None.
 
+        Keyword arguments:
+            failed: [bool] Retrieve the fails if True, otherwise the successful trajectories. False by
+                default.
+            verbose: [bool] Not used. False by default.
+
+        Return:
+            trajs: [list] JSON dictionaries of trajectory data, suitable for feeding into
+                TrajectoryReduced.
         """
 
         jdt_start, jdt_end = jdt_range
@@ -831,15 +886,21 @@ class TrajectoryDatabase(object):
         return trajs
 
     def getTrajById(self, output_dir, traj_id, failed=False, verbose=False):
-        """
-        Get basic trajectory details based on a traj_id
-        Arguments
-        output_dir  : output_dir specified when invoking CorrelateRMS - will be prepended to the trajectory path
-        traj_id     : trajectory ID
-        failed      : boolean, if true retrieve names of fails, otherwise retrieve successful 
+        """ Get the basic trajectory details based on a traj_id.
 
-        Returns:
-        trajs: a json list of trajectory data suitable for feeding into TrajReduced
+        Arguments:
+            output_dir: [str] output_dir specified when invoking CorrelateRMS, which is prepended to the
+                trajectory path.
+            traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            failed: [bool] Retrieve the fails if True, otherwise the successful trajectories. False by
+                default.
+            verbose: [bool] Not used. False by default.
+
+        Return:
+            trajs: [list] JSON dictionaries of trajectory data, suitable for feeding into
+                TrajectoryReduced.
         """
 
         table_name = 'failed_trajectories' if failed else 'trajectories'
@@ -851,15 +912,15 @@ class TrajectoryDatabase(object):
         return trajs
     
     def obsUsedByActive(self, obs_ids):
-        """
-        Find which of the given observations are used by an active trajectory, or one being processed
+        """ Find which of the given observations are used by an active trajectory, or one being processed.
 
-        Parameters:
-        obs_ids     : list of observation IDs
+        Arguments:
+            obs_ids: [list] Observation IDs.
 
-        Returns
-        the set of the given observation IDs which an active trajectory uses
+        Return:
+            used: [set] The given observation IDs which an active trajectory uses.
         """
+
         used = set()
         for obs_id in obs_ids:
             pattern = '%"{}"%'.format(obs_id)
@@ -870,15 +931,15 @@ class TrajectoryDatabase(object):
         return used
 
     def getTrajStatus(self, traj_id):
-        """
-        Get the status of a trajectory: 1 active, 2 being processed, 0 removed
+        """ Get the status of a trajectory, 1 if active, 2 if being processed and 0 if removed.
 
-        Parameters:
-        traj_id:    [string]    the trajectory ID
+        Arguments:
+            traj_id: [str] Trajectory ID.
 
-        Returns
-        the status, or None if the trajectory is not in the database
+        Return:
+            [int] The status, or None if the trajectory is not in the database.
         """
+
         try:
             rws = self.dbhandle.execute('select status from trajectories WHERE traj_id=?', (traj_id,)).fetchall()
         except Exception as e:
@@ -890,17 +951,19 @@ class TrajectoryDatabase(object):
         return max(rw[0] for rw in rws)
 
     def isBeingProcessed(self, traj_id, clear=False):
+        """ Check if a trajectory is already being processed.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            clear: [bool] Check instead that the trajectory is not being processed if True. False by
+                default.
+
+        Return:
+            [bool] True if the trajectory is found and has the expected status, False otherwise.
         """
-        Check if a trajectory is already being processed
 
-        Parameters:
-        traj_id:    [string]    the trajectory ID
-        clear:      [bool]      True if we want to check that a trajectory ISNT being processed
-
-        Returns
-        Bool - True if the traj is found and has the expected status, False otherwise 
-
-        """
         try:
             if not clear:
                 chk = self.dbhandle.execute('select traj_id from trajectories WHERE traj_id=? and status<>1', (traj_id,)).fetchall()
@@ -915,17 +978,19 @@ class TrajectoryDatabase(object):
             return False
 
     def markBeingProcessed(self, traj_id, clear=False):
-        """
-        Mark or unmark a trajectory as being processed.
-         
-        Parameters:
-        traj_id:    [string] trajectory ID
-        clear:      [bool] clear the 'being processed' marker instead of setting it. Default false
+        """ Mark or unmark a trajectory as being processed.
 
-        Returns
-        Bool -  True if the trajetory is found and was then marked being processed
-                False if there was an error
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            clear: [bool] Clear the 'being processed' marker instead of setting it. False by default.
+
+        Return:
+            [bool] True if the trajectory is found and was then marked being processed, False if there
+                was an error.
         """
+
         for retry in range(10):
             try:
                 # Claim only an active row, and release only a claimed one, so a removed trajectory is not
@@ -945,17 +1010,29 @@ class TrajectoryDatabase(object):
                 log.warning('problem marking {} as being processed'.format(traj_id))
                 log.warning(str(e))
                 return False
-        # if we get to here, the retries failed
+        # If we get to here, the retries failed
         return False   
 
     def unmarkBeingProcessed(self, traj_id):
+        """ Clear the 'being processed' marker of a trajectory.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [bool] True if the trajectory is found with the marker cleared, False otherwise.
+        """
+
         return self.markBeingProcessed(traj_id, clear=True)
 
     def clearProcessingFlag(self):
+        """ Clear the processing flag from the trajectories by setting status=1. This is used at startup
+            to ensure any trajectories left behind by a crash are picked up.
+
+        Return:
+            [bool] True if the flag was cleared, False otherwise.
         """
-        Clear the processing flag from trajectories by setting status=1
-        This is used at startup to ensure any trajectories left behind by a crash are picked up
-        """
+
         for retry in range(10):
             try:
                 self.dbhandle.execute('update trajectories set status=1 WHERE status=2')
@@ -969,11 +1046,17 @@ class TrajectoryDatabase(object):
                 log.warning('failed to reset processing flag on trajectory database')
                 log.warning('reason: {}'.format(e))
                 return False
-        # if we get to here, the retries failed
+        # If we get to here, the retries failed
         return False   
 
 
     def safeDetachDatabase(self, dbname):
+        """ Detach an attached database, ignoring any errors.
+
+        Arguments:
+            dbname: [str] Name under which the database is attached.
+        """
+
         try:
             self.dbhandle.execute("detach database '{}'".format(dbname))
         except Exception:
@@ -981,16 +1064,20 @@ class TrajectoryDatabase(object):
         return
 
     def archiveTrajDatabase(self, db_path, arch_prefix, archdate_jd):
-        """
-        archive records older than archdate_jd to a database {arch_prefix}_trajectories.db
+        """ Archive the records older than archdate_jd to a database {arch_prefix}_trajectories.db.
 
-        Parameters:
-        db_path     : path to the location of the archive database   
-        arch_prefix : prefix to apply - typically of the form yyyymm. Set to None to purge data without archiving.
-        archdate_jd : julian date before which to archive data. Default is today - 21 days
+        Arguments:
+            db_path: [str] Path to the location of the archive database.
+            arch_prefix: [str] Prefix to apply, typically of the form yyyymm. Set to None to purge the
+                data without archiving.
+            archdate_jd: [float] Julian date before which to archive the data. Today minus 21 days if
+                None.
 
+        Return:
+            [bool] True if the records were archived and purged, False otherwise.
         """
-        # if no archdate is set, then set it to 21 days
+
+        # If no archdate is set, then set it to 21 days ago
         if archdate_jd is None:
             archdate = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
             archdate_jd = datetime2JD(archdate)
@@ -1001,7 +1088,7 @@ class TrajectoryDatabase(object):
             try:
                 archdb_name = '{}_trajectories.db'.format(arch_prefix)
                 if arch_prefix:
-                    # attach the arch db, copy the records then delete them        
+                    # Attach the arch db, copy the records, then delete them
                     archdb = TrajectoryDatabase(db_path, archdb_name)
                     archdb.closeTrajDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
@@ -1023,20 +1110,23 @@ class TrajectoryDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 return False
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('archdb')
         return  False
 
     
     def purgeTrajDatabase(self, archdate_jd=None):
-        """
-        purge records from before a specified julian date. 
+        """ Purge the records from before a specified julian date.
 
-        parameters:
-            archdate_jd:    julian date before which to purge. Default None will purge records more than 21 days old
-    
+        Keyword arguments:
+            archdate_jd: [float] Julian date before which to purge. Records more than 21 days old are
+                purged if None. None by default.
+
+        Return:
+            [bool] True if the records were purged, False otherwise.
         """
+
         if archdate_jd is None:
             archdate = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
             archdate_jd = datetime2JD(archdate)
@@ -1061,22 +1151,24 @@ class TrajectoryDatabase(object):
                 log.warning('unable to purge trajectory database')
                 log.warning('reason: {}'.format(e))
                 return False
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         return  False
 
     def copyTrajJsonRecords(self, trajectories, dt_range, failed=True, max_days=14):
+        """ Copy the trajectories from the old JSON database. Generally only recent records are copied,
+            since a run for a historic date will likely reanalyse all available data.
+
+        Arguments:
+            trajectories: [dict] JSON dictionary of the trajectories extracted from the old JSON database,
+                keyed by jdt_ref.
+            dt_range: [list] Date range to use, as (beg, end) datetime objects.
+
+        Keyword arguments:
+            failed: [bool] Move the failed trajectories if True. True by default.
+            max_days: [float] Copy at most this many days before the end of the range, or the whole range
+                if None. 14 by default.
         """
-        Copy trajectories from the old Json database 
-        We generally only copy recent records since if we ever run for an historic date
-        its likely we will want to reanalyse all available data
 
-        Parameters:
-
-        trajectories    : json list of trajetories extracted from the old Json DB
-        dt_range:       : date range to use, at most fourteen days at a time
-        failed          : boolean, default true to move failed traj
-
-        """
         jd_end = datetime2JD(dt_range[1])
         jd_beg = datetime2JD(dt_range[0])
         if max_days is not None:
@@ -1086,7 +1178,8 @@ class TrajectoryDatabase(object):
         log.info('trajectory date range {} to {}'.format(jd2Date(jd_beg, dt_obj=True).isoformat(), dt_range[1].isoformat()))
 
         keylist = [k for k in trajectories.keys() if float(k) >= jd_beg and float(k) <= jd_end]
-        i = 0 # just in case there aren't any trajectories to move
+        # Init the counter in case there are no trajectories to move
+        i = 0
         for i,jdt_ref in enumerate(keylist):
             self.addTrajectory(trajectories[jdt_ref], failed=failed)
             i += 1
@@ -1099,12 +1192,14 @@ class TrajectoryDatabase(object):
         return 
     
     def mergeTrajDatabase(self, source_db_path):
-        """
-        merge in records from another database, for example from a remote node
+        """ Merge in the records from another database, for example from a remote node. The observations
+            of the accepted child trajectories are kept in self.merged_obs.
 
-        Parameters:
-        source_db_path  : the full name of the source database from which to merge in records
+        Arguments:
+            source_db_path: [str] Full name of the source database from which to merge in the records.
 
+        Return:
+            [bool] True if the records were merged, False otherwise.
         """
 
         self.merged_obs = []
@@ -1128,13 +1223,14 @@ class TrajectoryDatabase(object):
                     if set(json.loads(child_obs_ids or '[]')) <= set(json.loads(parent_obs_ids or '[]')):
                         superseded_ids.append(traj_id)
 
-                # A child's phase1 record of a trajectory whose Monte Carlo solution the parent has is skipped too
+                # Also skip a child's phase1 record of a trajectory whose Monte Carlo solution the parent has
                 rws = self.dbhandle.execute('select s.traj_id from sourcedb.trajectories s join trajectories t on '
                     's.traj_id = t.traj_id where t.phase_1_only = 0 and s.phase_1_only = 1').fetchall()
                 superseded_ids += [rw[0] for rw in rws if rw[0] not in superseded_ids]
 
-                # A child trajectory with the reference time of a trajectory the parent removed replaces it only if
-                #   it is a newer solution with more observations (e.g. rebuilt with a new station), not a replay
+                # A child trajectory with the reference time of a trajectory the parent removed replaces it
+                #   only if it is a newer solution with more observations (e.g. rebuilt with a new station),
+                #   not a replay
                 rws = self.dbhandle.execute('select s.traj_id, s.obs_ids, t.obs_ids from sourcedb.trajectories s '
                     'join trajectories t on s.jdt_ref = t.jdt_ref where s.traj_id <> t.traj_id and t.status = 0'
                     ).fetchall()
@@ -1148,8 +1244,8 @@ class TrajectoryDatabase(object):
                 if superseded_ids:
                     superseded_test = ' and traj_id not in ({})'.format(','.join(['?']*len(superseded_ids)))
 
-                # The rows of the parent which are being processed or were removed are kept, so a replayed child
-                #   snapshot cannot clear a processing claim or bring back a removed trajectory
+                # The rows of the parent which are being processed or were removed are kept, so a replayed
+                #   child snapshot cannot clear a processing claim or bring back a removed trajectory
                 self.dbhandle.execute('insert or replace into trajectories select * from sourcedb.trajectories where '
                     'traj_id not in (select traj_id from trajectories where status<>1) and jdt_ref not in '
                     '(select jdt_ref from trajectories where status=2){}'.format(superseded_test), superseded_ids)
@@ -1159,8 +1255,8 @@ class TrajectoryDatabase(object):
                     'status<>1) and jdt_ref not in (select jdt_ref from failed_trajectories where status<>1)')
                 self.dbhandle.commit()
 
-                # Keep the observations of the child trajectories which were accepted, so the caller can mark them
-                #   paired
+                # Keep the observations of the child trajectories which were accepted, so the caller can
+                #   mark them paired
                 self.merged_obs = []
                 rws = self.dbhandle.execute('select t.obs_ids, t.ign_obs_ids, t.jdt_ref from trajectories t join '
                     'sourcedb.trajectories s on t.traj_id = s.traj_id where t.status = 1').fetchall()
@@ -1181,7 +1277,7 @@ class TrajectoryDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
                 return False
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('sourcedb')
         return  False
@@ -1191,20 +1287,21 @@ class TrajectoryDatabase(object):
 
 
 class CandidateDatabase(object):
-    """
-    A class to handle the sqlite candidates database transparently.
-    """
+    """ A class to handle the sqlite candidates database transparently. """
 
     def __init__(self, db_path, db_name='candidates.db', keep=21, verbose=False):
-        """
-        Create a database instance
+        """ Create a candidates database instance.
 
-        Parameters:
-        db_path         : path to the location of the database
-        db_name         : name to use, typically candidates.db
-        keep            : Amount of data to keep. Default 21 days
+        Arguments:
+            db_path: [str] Path to the location of the database.
 
+        Keyword arguments:
+            db_name: [str] Name of the database file. candidates.db by default.
+            keep: [int] Number of days of data to keep, older candidates are purged when the database is
+                opened and 0 disables the purge. 21 by default.
+            verbose: [bool] Log the database operations. False by default.
         """
+
         self.db_path = db_path
         self.db_name = db_name
         db_full_name = os.path.join(db_path, '{}'.format(db_name))
@@ -1225,9 +1322,8 @@ class CandidateDatabase(object):
             self.purgeCandDatabase(archdate_jd=keep_jd)
 
     def _commitCandDatabase(self):
-        """
-        Commit the db. This function exists so we can do lazy writes
-        """
+        """ Commit the database. This function exists so we can do lazy writes. """
+
         self.dbhandle.commit()
         try:
             self.dbhandle.execute('pragma wal_checkpoint(TRUNCATE)')
@@ -1236,9 +1332,8 @@ class CandidateDatabase(object):
         return 
 
     def closeCandDatabase(self):
-        """
-        Close database, making sure we commit any pending updates
-        """
+        """ Close the database, making sure we commit any pending updates. """
+
         if self.dbhandle:
             self._commitCandDatabase()
             self.dbhandle.close()
@@ -1246,17 +1341,17 @@ class CandidateDatabase(object):
         return 
 
     def candidateNeedsSaving(self, cand_id, obs_ids):
-        """
-        Check, without changing the database, whether a candidate is new, was removed, or has a changed group
-        of observations, so its pickle must be written before checkAndAddCand records it
+        """ Check, without changing the database, whether a candidate is new, was removed, or has a
+            changed group of observations, so its pickle must be written before checkAndAddCand records it.
 
-        Parameters:
-        cand_id     : candidate ID
-        obs_ids     : list of observation IDs
+        Arguments:
+            cand_id: [str] Candidate ID.
+            obs_ids: [list] Observation IDs.
 
-        Returns:
-            True if the candidate must be saved
+        Return:
+            [bool] True if the candidate must be saved, False otherwise.
         """
+
         rws = self.dbhandle.execute('SELECT status FROM candidates WHERE cand_id=?', (cand_id,)).fetchall()
         if len(rws) == 0:
             return True
@@ -1267,18 +1362,20 @@ class CandidateDatabase(object):
         return False
 
     def checkAndAddCand(self, cand_id, ref_dt, obs_ids, verbose=False):
-        """
-        Check and add a candidate if its not already there
+        """ Check and add a candidate if it is not already there.
 
-        Parameters:
-        cand_id     : candidate ID
-        ref_dt      : reference date as a timestamp
-        obs_ids     : list of observation IDs
+        Arguments:
+            cand_id: [str] Candidate ID.
+            ref_dt: [float] Reference date as a timestamp.
+            obs_ids: [list] Observation IDs.
 
-        Returns: 
-            True if added, False if its already present or the insert failed
+        Keyword arguments:
+            verbose: [bool] Log the result. False by default.
+
+        Return:
+            [bool] True if added, False if it is already present or the insert failed.
         """
-        
+
         obs_ids_str = json.dumps(list(set(obs_ids)))
         for retry in range(10):
             try:
@@ -1290,8 +1387,8 @@ class CandidateDatabase(object):
                         log.info('{} was added to the database'.format(cand_id))
                     return True
 
-                # A candidate removed when its trajectory was rebuilt, or a candidate (e.g. a failed one) whose
-                #   group of observations has changed since, is replaced by the new one
+                # A candidate removed when its trajectory was rebuilt, or a candidate (e.g. a failed one)
+                #   whose group of observations has changed since, is replaced by the new one
                 elif (rws[0][0] == 0) or ((rws[0][0] == 1) and (set(self.getCandidateObs(cand_id)) != set(obs_ids))):
                     self.dbhandle.execute('update candidates set ref_dt=?, obs_ids=?, status=1 WHERE cand_id=?', 
                         (ref_dt, obs_ids_str, cand_id,))
@@ -1312,20 +1409,22 @@ class CandidateDatabase(object):
                 log.warning('failed to insert {}'.format(cand_id))
                 log.warning('reason: {}'.format(e))
                 return False
-        # if we got this far, the retries failed
+        # If we got this far, the retries failed
         return  False
 
     def getCandidateObs(self, cand_id, verbose=False):
-        """
-        retrieve a list of observations linked to a candidate
+        """ Retrieve a list of observations linked to a candidate.
 
-        Parameters:
-        cand_id     : candidate ID
+        Arguments:
+            cand_id: [str] Candidate ID.
 
-        Returns: 
-            the observations linked to the candidate
+        Keyword arguments:
+            verbose: [bool] Log the observations. False by default.
+
+        Return:
+            obs_ids: [list] Observations linked to the candidate.
         """
-        
+
         obs_ids = []
         cur = self.dbhandle.execute('SELECT obs_ids FROM candidates WHERE cand_id=? and status=1', (cand_id,))
         rw = cur.fetchone()
@@ -1336,17 +1435,20 @@ class CandidateDatabase(object):
         return obs_ids
 
     def isBeingProcessed(self, cand_id, clear=False):
+        """ Check if a candidate is already being processed.
+
+        Arguments:
+            cand_id: [str] Either a pickle name or the candidate ID.
+
+        Keyword arguments:
+            clear: [bool] Check instead that the candidate is not being processed if True. False by
+                default.
+
+        Return:
+            [bool] True if the candidate is found and has a status other than 1 (or 1 if clear is True),
+                False otherwise. True is deliberately returned for logically deleted candidates.
         """
-        Check if a candidate is already being processed
 
-        Parameters:
-        cand_id:    [string] either a pickle name or the candidate id
-
-        Returns
-        Bool - True if the candidate is found and has != 1 , False otherwise 
-        (nb: returns true for logically deleted cands, this is deliberate)
-
-        """
         if cand_id.endswith('.pickle'):
             cand_id = os.path.split(cand_id)[1]
             cand_id = os.path.splitext(cand_id)[0]
@@ -1363,17 +1465,19 @@ class CandidateDatabase(object):
             return False
 
     def markBeingProcessed(self, cand_id, clear=False):
-        """
-        Mark or unmark a candidate as being processed.
-         
-        Parameters:
-        cand_id:    [string] either a pickle name or the candidate id
-        clear:      [bool] clear the 'being processed' marker instead of setting it. Default false
+        """ Mark or unmark a candidate as being processed.
 
-        Returns
-        Bool -  True if the candidate is found and was then marked being processed
-                False if there was an error
+        Arguments:
+            cand_id: [str] Either a pickle name or the candidate ID.
+
+        Keyword arguments:
+            clear: [bool] Clear the 'being processed' marker instead of setting it. False by default.
+
+        Return:
+            [bool] True if the candidate is found and was then marked being processed, False if there
+                was an error.
         """
+
         if cand_id.endswith('.pickle'):
             cand_id = os.path.split(cand_id)[1]
             cand_id = os.path.splitext(cand_id)[0]
@@ -1381,7 +1485,8 @@ class CandidateDatabase(object):
         prev_status = 2 if clear else 1
         for retry in range(10):
             try:
-                # Claim only an active row, and release only a claimed one, so two workers cannot both claim it
+                # Claim only an active row, and release only a claimed one, so two workers cannot both
+                #   claim it
                 cur = self.dbhandle.execute('update candidates set status=? WHERE cand_id=? and status=?', 
                     (statuscode, cand_id, prev_status,))
                 self.dbhandle.commit()
@@ -1396,17 +1501,29 @@ class CandidateDatabase(object):
                 log.warning('problem marking {} as being processed'.format(cand_id))
                 log.warning(e)
                 return False
-        # if we get to here, the retries failed
+        # If we get to here, the retries failed
         return False
 
     def unmarkBeingProcessed(self, cand_id):
+        """ Clear the 'being processed' marker of a candidate.
+
+        Arguments:
+            cand_id: [str] Either a pickle name or the candidate ID.
+
+        Return:
+            [bool] True if the candidate is found with the marker cleared, False otherwise.
+        """
+
         return self.markBeingProcessed(cand_id, clear=True)
 
     def clearProcessingFlag(self):
+        """ Clear the processing flag from the candidates by setting status=1. This is used at startup to
+            ensure any candidates left behind by a crash are picked up.
+
+        Return:
+            [bool] True if the flag was cleared, False otherwise.
         """
-        Clear the processing flag from candidates by setting status=1
-        This is used at startup to ensure any candidates left behind by a crash are picked up
-        """
+
         for retry in range(10):
             try:
                 self.dbhandle.execute('update candidates set status=1 WHERE status=2')
@@ -1420,13 +1537,19 @@ class CandidateDatabase(object):
                 log.warning('failed to reset processing flag on candidate database')
                 log.warning('reason: {}'.format(e))
                 return False
-        # if we get to here, the retries failed
+        # If we get to here, the retries failed
         return False  
 
     def removeCandidate(self, cand_id):
+        """ Remove a candidate by marking it logically deleted, which allows it to be reprocessed.
+
+        Arguments:
+            cand_id: [str] Candidate ID.
+
+        Return:
+            [bool] True if the candidate was marked removed, False otherwise.
         """
-        Remove a candidate by marking it logically-deleted. This allows it to be reprocessed
-        """
+
         for retry in range(10):
             try:
                 self.dbhandle.execute('update candidates set status=? WHERE cand_id=?', (0, cand_id,))
@@ -1440,10 +1563,16 @@ class CandidateDatabase(object):
                 log.warning('problem marking {} as being processed'.format(cand_id))
                 log.warning(e)
                 return False
-        # if we get to here, the retries failed
+        # If we get to here, the retries failed
         return False
 
     def safeDetachDatabase(self, dbname):
+        """ Detach an attached database, ignoring any errors.
+
+        Arguments:
+            dbname: [str] Name under which the database is attached.
+        """
+
         try:
             self.dbhandle.execute("detach database '{}'".format(dbname))
         except Exception:
@@ -1451,14 +1580,17 @@ class CandidateDatabase(object):
         return 
     
     def archiveCandDatabase(self, db_path, arch_prefix, archdate_jd):
-        """
-        archive records older than archdate_jd to a database {arch_prefix}_candidates.db
+        """ Archive the records older than archdate_jd to a database {arch_prefix}_candidates.db.
 
-        Parameters:
-        db_path     : path to the location of the archive database   
-        arch_prefix : prefix to apply - typically of the form yyyymm
-        archdate_jd : julian date before which to archive data
+        Arguments:
+            db_path: [str] Path to the location of the archive database.
+            arch_prefix: [str] Prefix to apply, typically of the form yyyymm. The data are only purged if
+                None.
+            archdate_jd: [float] Julian date before which to archive the data. Today minus 21 days if
+                None.
 
+        Return:
+            [bool] True if the records were archived and purged, False otherwise.
         """
 
         if archdate_jd is None:
@@ -1495,12 +1627,16 @@ class CandidateDatabase(object):
         return  False
 
     def purgeCandDatabase(self, archdate_jd=None):
-        """
-        purge old candidates after 'keep' weeks
+        """ Purge the old candidates.
 
-        Parameters:
-        keep    : days to keep data for, default 21
+        Keyword arguments:
+            archdate_jd: [float] Julian date before which to purge. Candidates more than 21 days old are
+                purged if None. None by default.
+
+        Return:
+            [bool] True if the candidates were purged, False otherwise.
         """
+
         if archdate_jd is None:
             keep_dt = datetime.datetime.now().replace(tzinfo=datetime.timezone.utc) - datetime.timedelta(days=21)
         else:
@@ -1523,12 +1659,14 @@ class CandidateDatabase(object):
         return  False
 
     def mergeCandDatabase(self, source_db_path):
-        """
-        merge in records from another observation database, for example from a remote node
+        """ Merge in the records from another candidates database, for example from a remote node.
 
-        Parameters:
-        source_db_path  : the full name of the source database from which to merge in records
+        Arguments:
+            source_db_path: [str] Full name of the source database from which to merge in the records.
 
+        Return:
+            [bool] True if the records were merged, False otherwise, and None if the source database is
+                missing.
         """
 
         if not os.path.isfile(source_db_path):
@@ -1558,23 +1696,33 @@ class CandidateDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
                 return False
-        # if we get this far, the retries failed. 
+        # If we get this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('sourcedb')
         return  False
     
 
 ##################################################################################
-# dummy classes for use in the above.
-# We can't import from CorrelateRMS as this would create a circular reference 
+# Dummy classes for use in the above, which cannot be imported from CorrelateRMS as this would create a
+#   circular reference
 
 
 class DummyTrajReduced(object):
+    """ A dummy class for handling TrajectoryReduced objects, as importing CorrelateRMS would create a
+        circular dependency.
     """
-    a dummy class for handling TrajReduced objects.
-    We can't import CorrelateRMS as that would create a circular dependency
-    """
+
     def __init__(self, jdt_ref=None, traj_id=None, traj_file_path=None, json_dict=None):
+        """ Init the reduced trajectory from the given values, or from a JSON dictionary.
+
+        Keyword arguments:
+            jdt_ref: [float] Julian reference date. None by default.
+            traj_id: [str] Trajectory ID. None by default.
+            traj_file_path: [str] Path to the trajectory pickle. None by default.
+            json_dict: [dict] JSON dictionary of all attributes, which is used instead of the other
+                arguments if given. None by default.
+        """
+
         if json_dict is None:
             self.jdt_ref = jdt_ref
             self.traj_id = traj_id
@@ -1584,11 +1732,20 @@ class DummyTrajReduced(object):
 
 
 class dummyDatabaseJSON(object):
+    """ Dummy class to handle the old JSON data format, as importing CorrelateRMS would create a circular
+        dependency.
     """
-    Dummy class to handle the old Json data format
-    We can't import CorrelateRMS as that would create a circular dependency
-    """
+
     def __init__(self, db_dir, dt_range=None):
+        """ Load the old JSON database.
+
+        Arguments:
+            db_dir: [str] Folder containing processed_trajectories.json.
+
+        Keyword arguments:
+            dt_range: [list] Not used. None by default.
+        """
+
         self.db_file_path = os.path.join(db_dir, 'processed_trajectories.json')
         self.paired_obs = {}
         self.failed_trajectories = {}
