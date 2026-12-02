@@ -25,7 +25,8 @@ from wmpl.Trajectory.Trajectory import DragTimingFit, Trajectory, _MCTrajSolve, 
     checkMCTrajectories, computeStationCoverage, findObservedWindows, plotDragTrajectory, sampleMCVelocities
 from wmpl.Utils.DragFit import DragFit
 from wmpl.Utils.Math import angleBetweenVectors
-from wmpl.Utils.Physics import trajectoryLightCurve
+from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, ballisticCoeffMass, \
+    propagateSingleBodyAblation, trajectoryLightCurve
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.PlotCelestial import CelestialPlot
 from wmpl.Utils.SampleTrajectoryPositions import sampleTrajectory
@@ -750,3 +751,113 @@ def testDragMCVelocityUncertaintyIncludesDirectFitSpread():
     t_slow.v_init_stddev = 1200.0
     out_slow = sampleMCVelocities([t_slow]*15)
     assert all((t_s.v_init > 0.0) and (t_s.orbit.ra_g is not None) for t_s in out_slow)
+
+
+
+def testPropagateSingleBodyAblation():
+    """ Verify 3D single-body ablation propagation down to 3 km/s, mass loss agreement with the classical
+        ablation integral, gravity-turn steepening, height-floor cutoff and edge-case handling.
+    """
+
+    lat0 = np.radians(45.0)
+    lon0 = np.radians(-80.0)
+    ht0 = 28000.0
+    azim0 = np.radians(120.0)
+    elev0 = np.radians(45.0)
+    v0 = 7000.0
+    mass0 = 0.5
+    rho_m = 3500.0
+    k0 = GAMMA_A/(mass0**(1.0/3.0)*rho_m**(2.0/3.0))
+
+    # Nominal propagation down to 3 km/s
+    res = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, v0, k0, v_end=3000.0, \
+        ht_min=15000.0, sigma=ABLATION_COEFF_CHONDRITE)
+
+    assert res['propagated'] is True
+    assert res['stop_reason'] == 'velocity'
+    assert abs(res['vel_gnd'] - 3000.0) < 2.0
+    assert 15000.0 < res['ht'] < ht0
+    assert res['dt'] > 0.0
+    assert res['length'] > 0.0
+    assert res['decel'] > 0.0
+
+    # Surviving mass fraction must closely match classical exp(-sigma/2*(v0^2 - v_end^2))
+    expected_frac = np.exp(-0.5*ABLATION_COEFF_CHONDRITE*(v0**2 - 3000.0**2))
+    assert abs(res['mass_frac'] - expected_frac) < 0.02
+
+    # Gravity turn steepens the local elevation angle during descent
+    assert res['elev'] > elev0
+
+    # Already below target velocity returns the starting state unpropagated
+    res_slow = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, 2800.0, k0)
+    assert res_slow['propagated'] is False
+    assert res_slow['stop_reason'] == 'velocity'
+    assert res_slow['dt'] == 0.0
+    assert res_slow['mass_frac'] == 1.0
+    assert res_slow['ht'] == ht0
+
+    # Very massive steep body hits the 15 km height limit before slowing to 3 km/s
+    k_huge = GAMMA_A/(10000.0**(1.0/3.0)*rho_m**(2.0/3.0))
+    res_huge = propagateSingleBodyAblation(lat0, lon0, 25000.0, JDT_REF, azim0, np.radians(70.0), \
+        10000.0, k_huge, v_end=3000.0, ht_min=15000.0)
+    assert res_huge['propagated'] is True
+    assert res_huge['stop_reason'] == 'height'
+    assert abs(res_huge['ht'] - 15000.0) < 25.0
+    assert res_huge['vel_gnd'] > 3000.0
+
+    # External atmosphere table works in both ascending and descending height order
+    ht_prof = np.linspace(10000.0, 35000.0, 40)
+    log10_rho_prof = np.log10(1.225*np.exp(-ht_prof/7160.0))
+    res_asc = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, v0, k0, \
+        atm_table=(ht_prof, log10_rho_prof))
+    res_desc = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, v0, k0, \
+        atm_table=(ht_prof[::-1], log10_rho_prof[::-1]))
+    assert abs(res_asc['ht'] - res_desc['ht']) < 1e-6
+    assert abs(res_asc['mass_frac'] - res_desc['mass_frac']) < 1e-9
+
+
+
+def testTerminalDarkFlightStatePropagatesToThreeKmPerSec(tmp_path):
+    """ Verify that DragTimingFit.terminalDarkFlightState propagates a deep meteorite-dropping fireball to
+        3 km/s with ordered 1-sigma mass and height endpoints and writes them into the trajectory report.
+    """
+
+    # Deep meteorite-dropping fireball ending around 27-32 km above 4 km/s
+    meteor = DragMeteor(15000.0, 85.0, 50.0, 0.004, 0.004, 3.0, 8.0, ground_drag=True)
+    traj = observeMeteor(meteor, noise=15.0, fps=25.0, seed=5, stations=STATIONS, \
+        clock_offsets={'B': 0.03, 'C': -0.02}, gravity_correction=False, calc_orbit=True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj = traj.run()
+
+    assert traj is not None
+    assert traj.drag_timing_fit is not None
+
+    df_state = traj.drag_timing_fit.terminalDarkFlightState()
+    assert df_state is not None
+    assert df_state['vel_gnd'] > 3000.0
+
+    df_end = df_state['darkflight_end']
+    assert df_end is not None
+    assert df_end['propagated'] is True
+    assert df_end['stop_reason'] == 'velocity'
+    assert abs(df_end['vel_gnd'] - 3000.0) < 2.0
+    assert df_end['ht'] < df_state['ht']
+    assert df_end['mass'] < df_state['mass']
+    assert df_end['mass_lo'] < df_end['mass'] < df_end['mass_hi']
+
+    # Smaller -1 sigma mass decelerates higher and larger +1 sigma mass penetrates deeper
+    assert df_end['end_lo']['ht'] > df_end['ht'] > df_end['end_hi']['ht']
+
+    # Opting out of propagation leaves darkflight_end as None
+    df_noprop = traj.drag_timing_fit.terminalDarkFlightState(propagate_to_vel=None)
+    assert df_noprop is not None
+    assert df_noprop['darkflight_end'] is None
+
+    # Verify the trajectory report includes the 3 km/s dark-flight section and mass
+    traj.saveReport(str(tmp_path), "test_report.txt")
+    report_txt = (tmp_path/"test_report.txt").read_text()
+    assert "Dark-flight initial state" in report_txt
+    assert "Dark-flight state propagated to 3.0 km/s" in report_txt
+    assert "Final mass" in report_txt
+    assert "-1 sigma end" in report_txt
+    assert "+1 sigma end" in report_txt
