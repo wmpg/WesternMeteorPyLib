@@ -22,18 +22,24 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-import os
-import pytest
-import shutil
+""" Unit tests for the CorrelateDB SQLite database classes. """
+
+from __future__ import print_function, division, absolute_import
+
 import datetime
 import json
+import os
+import shutil
+import sqlite3
+import threading
+import time
+from zipfile import ZipFile
+
+import pytest
+
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, CandidateDatabase, ObservationsDatabase
 from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced
 from wmpl.Utils.TrajConversions import date2JD, datetime2JD
-import sqlite3
-import time
-import threading
-from zipfile import ZipFile
 
 dbloc = os.path.split(__file__)[0]
 jdt_beg = date2JD(2026,7,2,0,0,0)
@@ -1164,9 +1170,8 @@ def testLockedTrajDb():
     thread.start()
 
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
-    #resetTrajDb(trajdb)
 
-    # test a real successful trajectory
+    # Test a real successful trajectory
     trajdb.removeTrajectoryById('{}'.format(test_traj_id))
     cur = trajdb.dbhandle.execute("select count(*) from trajectories where traj_id = '{}' and status=0".format(test_traj_id))
     dta = cur.fetchall()

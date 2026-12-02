@@ -22,16 +22,18 @@
 
 """ Data exchange over SFTP between the parent and the child nodes of distributed trajectory processing. """
 
-import os
-import paramiko
-import logging
-import shutil
-import uuid
-import time
-import platform
-import glob
+from __future__ import print_function, division, absolute_import
 
+import glob
+import logging
+import os
+import platform
+import shutil
+import time
+import uuid
 from configparser import ConfigParser
+
+import paramiko
 
 
 log = logging.getLogger("wmpl_logger")
@@ -57,9 +59,9 @@ def getKey(fname):
     for pkey_class in (paramiko.RSAKey, paramiko.ECDSAKey, paramiko.Ed25519Key):
         try:
             key = pkey_class.from_private_key_file(fname)
-            print('keytype was', pkey_class.__name__)
+            log.debug("Loaded SSH key type {}".format(pkey_class.__name__))
             break
-        except Exception as e:
+        except Exception:
             pass
     return key
 

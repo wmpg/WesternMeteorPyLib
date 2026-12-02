@@ -25,18 +25,16 @@ import sys
 import secrets
 
 from wmpl.Formats.CAMS import loadFTPDetectInfo
-from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr
+from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
+    splitTrajFilePath
+from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr, \
+    MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER
-from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
-    splitTrajFilePath
-
-from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, \
-    BIN_EDGE_MARGIN
 
 ### CONSTANTS ###
 
@@ -466,7 +464,7 @@ class RMSDataHandle(object):
         num_removed_ph1 = self.purgeProcessedData(os.path.join(self.phase1_dir, 'processed'), days_back=daysback*2, verbose=verbose)
         log.info('removed {} processed phase1'.format(num_removed_ph1))
 
-        # In a previous incarnation, if the solver crashed it could leave some `.pickle_processing files`.
+        # Recover any partial phase1 files left by an interrupted run
         self.cleanupPartialProcessing()
 
         self.verbose = verbose
@@ -582,8 +580,8 @@ class RMSDataHandle(object):
     def checkRemoteDataMode(self):
         remote_cfg = os.path.join(self.db_dir, 'wmpl_remote.cfg')
         if os.path.isfile(remote_cfg):
-            self.RemoteDatahandler = RemoteDataHandler(remote_cfg)
-            return self.RemoteDatahandler.mode
+            self.remote_data_handler = RemoteDataHandler(remote_cfg)
+            return self.remote_data_handler.mode
         else:
             return 'none'
 
@@ -593,16 +591,16 @@ class RMSDataHandle(object):
         remote_cfg = os.path.join(self.db_dir, 'wmpl_remote.cfg')
         if os.path.isfile(remote_cfg):
             log.info('remote data management requested, initialising')
-            self.RemoteDatahandler = RemoteDataHandler(remote_cfg)
-            if self.RemoteDatahandler.mode == 'child':
-                self.RemoteDatahandler.clearStopFlag()
+            self.remote_data_handler = RemoteDataHandler(remote_cfg)
+            if self.remote_data_handler.mode == 'child':
+                self.remote_data_handler.clearStopFlag()
                 status = self.getRemoteData(verbose=False)
             else:
                 status = self.moveUploadedData(verbose=False)                
             if not status:
                 log.info('no remote data yet')
         else:
-            self.RemoteDatahandler = None
+            self.remote_data_handler = None
 
     def purgeProcessedData(self, dir_path, days_back=14, verbose=False):
         """ Purge processed candidate or phase1 data if it is older than a default of 14 days. """
@@ -1846,7 +1844,7 @@ class RMSDataHandle(object):
     def isRemoteChild(self):
         """ Return True if this process is a child node of distributed processing. """
 
-        remote_handler = getattr(self, 'RemoteDatahandler', None)
+        remote_handler = getattr(self, 'remote_data_handler', None)
 
         return (remote_handler is not None) and (remote_handler.mode == 'child')
 
@@ -2241,7 +2239,7 @@ class RMSDataHandle(object):
 
         """
         log.info('merging in any remotely processed data')
-        for node in self.RemoteDatahandler.nodes:
+        for node in self.remote_data_handler.nodes:
             if node.nodename == 'localhost' or self.observations_db is None or self.trajectory_db is None:
                 log.info('skipping node {}'.format(node.nodename))
                 continue
@@ -2482,7 +2480,7 @@ class RMSDataHandle(object):
         wait_time   : time in hours to wait before data is considered stale
 
         """
-        for node in self.RemoteDatahandler.nodes:
+        for node in self.remote_data_handler.nodes:
             if node.nodename == 'localhost' or self.observations_db is None or self.trajectory_db is None:
                 continue
             # if the remote node upload path doesn't exist skip it
@@ -2584,15 +2582,15 @@ class RMSDataHandle(object):
         Used in 'child' mode: Wrapper around the remote data handling function to 
         download data from the master for local processing. 
         """
-        if not self.RemoteDatahandler:
+        if not self.remote_data_handler:
             log.info('remote data handler not initialised')
             return False
         
         # collect candidates or phase1 solutions from the master node
         if self.mc_mode == MCMODE_PHASE1 or self.mc_mode == MCMODE_BOTH:
-            status = self.RemoteDatahandler.collectRemoteData('candidates', self.output_dir, verbose=verbose)
+            status = self.remote_data_handler.collectRemoteData('candidates', self.output_dir, verbose=verbose)
         elif self.mc_mode == MCMODE_PHASE2:
-            status = self.RemoteDatahandler.collectRemoteData('phase1', self.output_dir, verbose=verbose)
+            status = self.remote_data_handler.collectRemoteData('phase1', self.output_dir, verbose=verbose)
         else:
             status = False
         return status
@@ -2666,11 +2664,11 @@ class RMSDataHandle(object):
             save_dir = self.candidate_dir
             required_mode = MCMODE_PHASE1
 
-        if self.RemoteDatahandler and self.RemoteDatahandler.mode == 'parent':
+        if self.remote_data_handler and self.remote_data_handler.mode == 'parent':
 
             # Try the buckets in a random order, and save the pickle in the first one which is not full.
             # Fallback/default is to use the local dir. 
-            bucket_list = self.RemoteDatahandler.nodes
+            bucket_list = self.remote_data_handler.nodes
             bucket_list[-1].dirpath = save_dir
 
             bucket_order = list(range(len(bucket_list)))
@@ -2880,7 +2878,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         open(pid_file,'w').write('{}'.format(os.getpid()))
 
     # signal handler created inline here as it needs access to db_dir
-    def signal_handler(sig, frame):
+    def signalHandler(sig, frame):
         signal.signal(sig, signal.SIG_IGN) # ignore additional signals
         log.info('======================================')
         log.info('CTRL-C pressed, exiting gracefully....')
@@ -2896,7 +2894,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         log.info('======================================')
         sys.exit(0)
 
-    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGINT, signalHandler)
 
     ### Init logging - roll over every day ###
 
@@ -3179,8 +3177,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
                     # Upload when work was solved, consumed (also when all fits failed), or left from a failed
                     #   upload before
-                    if dh.RemoteDatahandler and dh.RemoteDatahandler.mode == 'child' \
-                        and ((num_done > 0) or dh.RemoteDatahandler.pendingUpload(dh.output_dir, db_dir=dh.db_dir)):
+                    if dh.remote_data_handler and dh.remote_data_handler.mode == 'child' \
+                        and ((num_done > 0) or dh.remote_data_handler.pendingUpload(dh.output_dir, db_dir=dh.db_dir)):
                         log.info('uploading to remote node')
                         # close the databases and upload the data to the parent node
                         if mcmode != MCMODE_PHASE2:
@@ -3191,7 +3189,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                         # The Monte Carlo stage does not write the databases (the parent updates them when the
                         #   solutions arrive), so a Monte Carlo child uploads none
                         db_names = () if mcmode == MCMODE_PHASE2 else ('observations', 'trajectories')
-                        if dh.RemoteDatahandler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, db_names=db_names, 
+                        if dh.remote_data_handler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, db_names=db_names, 
                                 verbose=verbose):
                             purge_records = True
 
@@ -3201,7 +3199,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                             dh.trajectory_db = TrajectoryDatabase(dh.db_dir, purge_records=purge_records)
                             dh.observations_db = ObservationsDatabase(dh.db_dir, purge_records=purge_records)
 
-                    if dh.RemoteDatahandler and dh.RemoteDatahandler.mode == 'parent':
+                    if dh.remote_data_handler and dh.remote_data_handler.mode == 'parent':
                         # move any uploaded data and then check and rebalance any pending cands or phase1s
                         dh.moveUploadedData(verbose=verbose)
                         dh.checkAndRedistribCands(wait_time=6, verbose=verbose)
@@ -3230,8 +3228,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         # Break after one loop if auto mode is not on
         if cml_args.auto is None:
             # clear the remote data ready flag to indicate we're shutting down
-            if dh.RemoteDatahandler and dh.RemoteDatahandler.mode == 'child':
-                dh.RemoteDatahandler.setStopFlag()
+            if dh.remote_data_handler and dh.remote_data_handler.mode == 'child':
+                dh.remote_data_handler.setStopFlag()
             if pid_file and os.path.isfile(pid_file):
                 os.remove(pid_file)
             break
@@ -3246,8 +3244,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                 - (datetime.datetime.now(datetime.timezone.utc) - t1)).total_seconds()
 
             # remove the remote data stop flag to indicate we're open for business
-            if dh.RemoteDatahandler and dh.RemoteDatahandler.mode == 'child':
-                dh.RemoteDatahandler.clearStopFlag()
+            if dh.remote_data_handler and dh.remote_data_handler.mode == 'child':
+                dh.remote_data_handler.clearStopFlag()
 
             # Run immediately if the wait time has elapsed
             if wait_time < 0:

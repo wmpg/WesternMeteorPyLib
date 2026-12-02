@@ -22,18 +22,21 @@
 
 """ Python scripts to manage the WMPL SQLite databases. """
 
-import os
-import sys
+from __future__ import print_function, division, absolute_import
+
+import argparse
+import copy
+import datetime
 import hashlib
-import sqlite3
+import json
 import logging
 import logging.handlers
-import argparse
-import datetime
-import json
-import numpy as np
-import copy
+import os
+import sqlite3
+import sys
 from time import sleep
+
+import numpy as np
 
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 
@@ -1984,7 +1987,7 @@ class DummyTrajReduced(object):
             self.__dict__ = json_dict
 
 
-class dummyDatabaseJSON(object):
+class DummyDatabaseJSON(object):
     """ Dummy class to handle the old JSON data format, as importing CorrelateRMS would create a circular
         dependency.
     """
@@ -2101,7 +2104,7 @@ if __name__ == '__main__':
             log.info('Date range must be provided for copy operation')
         else:
             dt_range_jd = [datetime2JD(dt_range[0]),datetime2JD(dt_range[1])]
-            jsondb = dummyDatabaseJSON(db_dir=cml_args.dir_path)
+            jsondb = DummyDatabaseJSON(db_dir=cml_args.dir_path)
             obsdb = ObservationsDatabase(cml_args.dir_path)
             obsdb.copyObsJsonRecords(jsondb.paired_obs, dt_range)
             obsdb.closeObsDatabase()

@@ -1623,20 +1623,8 @@ class TrajectoryCorrelator(object):
                                     met_obs.processed = True
                                 continue
 
-                            # Issue #168
-                            # There are two approaches to adding new observations to existing solutions:
-                            #
-                            # If the solution includes observation IDs, we invalidate and remove the existing solution, 
-                            # add the observations to the unpaired list, and allow the next step of the solver to 
-                            # find a new candidate group.
-                            # This is the safest approach as it ensures all observations are treated equally. 
-                            #
-                            # However, legacy trajectories don't include obs_ids; in that case we must fall back on the 
-                            # previous approach of attempting to augment the existing solution. 
-                            # This is less reliable because sometimes the augmentation fails, leaving two or more 
-                            # 'unpaired' observations. These will then be formed into a duplicate solution in the next step.  
-                            # Analysis of historical data by @AstroEloy indicates about 15% may fall into this category.
-
+                            # Rebuild solutions that carry observation IDs from their raw inputs so all
+                            #   observations are paired equally, or augment legacy solutions below
                             if candidate_observations and hasattr(traj_reduced, 'obs_ids') \
                                 and hasattr(traj_reduced,'ign_obs_ids') \
                                 and hasattr(traj_reduced,'cand_id') and traj_reduced.cand_id is not None:
@@ -2109,10 +2097,11 @@ class TrajectoryCorrelator(object):
                     for obs_temp, met_obs, _ in matched_observations:
 
                         # Normalize the observations to the reference Julian date
-                        jdt_ref_curr = obs_temp.jdt_ref # datetime2JD(met_obs.reference_dt)
+                        jdt_ref_curr = obs_temp.jdt_ref
                         obs_temp.time_data += (jdt_ref_curr - jdt_ref)*86400
-                        # we have normalised the time data to jdt_ref, now we need to reset jdt_ref for each obs too
-                        obs_temp.jdt_ref = jdt_ref 
+
+                        # Reset jdt_ref for each observation after normalizing times
+                        obs_temp.jdt_ref = jdt_ref
                         obs_temp.obs_id = obs_temp.id
                         traj.infillWithObs(obs_temp)
 

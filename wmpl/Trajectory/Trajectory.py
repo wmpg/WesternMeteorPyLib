@@ -344,7 +344,7 @@ class ObservedPoints(object):
 
         else:
 
-            print("Measurement type 'meastype' =", meastype, 'invalid!')
+            log.error("Measurement type 'meastype' = {} invalid!".format(meastype))
             sys.exit()
 
         
@@ -7086,9 +7086,7 @@ class Trajectory(object):
 
             ### Try different methods of optimization until it is successful ##
 
-            # If there are more than self.l_bfgs_b_cutoff stations, use the slower L-BFGS-B method.
-            # Default is five, but in testing the correlator delivered more solutions with the cutoff set to seven. (MJMM, 2026)
-
+            # Use L-BFGS-B directly when the station count reaches the cutoff
             if len(self.observations) >= self.l_bfgs_b_cutoff:
                 methods = [None]
                 opt_list = ['maxiter']
@@ -7215,8 +7213,8 @@ class Trajectory(object):
                         off_obs.ignore_list = np.ones(len(off_obs.time_data), dtype=np.uint8)
 
                         if self.verbose:
-                            print("Station {:s} ignored, its clock is off by more than {:.2f} s".format(\
-                                str(off_obs.station_id), self.max_toffset))
+                            self.log.info("Station {:s} ignored, its clock is off by more than " \
+                                "{:.2f} s".format(str(off_obs.station_id), self.max_toffset))
 
                         return self.estimateTimingAndVelocity(observations, weights, \
                             estimate_timing_vel=estimate_timing_vel)
@@ -8029,7 +8027,7 @@ class Trajectory(object):
             date_formatted = ', '.join(map(str, [yyyy, MM, DD, hh, mm, ss]))
             f.write('m->jdt_ref = JulianDate( ' + date_formatted + ');\n')
         
-        print('Measurements dumped into ', os.path.join(dir_path, file_name))
+        self.log.info("Measurements dumped into {}".format(os.path.join(dir_path, file_name)))
 
 
 
@@ -10267,8 +10265,9 @@ class Trajectory(object):
 
                 plane_intersection = PlaneIntersection(obs1, obs2)
                 if self.verbose:
-                    print('Convergence angle between stations', obs1.station_id, 'and', obs2.station_id)
-                    print(' Q =', np.degrees(plane_intersection.conv_angle), 'deg')
+                    self.log.info("Convergence angle between stations {} and {}".format( \
+                        obs1.station_id, obs2.station_id))
+                    self.log.info(" Q = {} deg".format(np.degrees(plane_intersection.conv_angle)))
 
                 self.intersection_list.append(plane_intersection)
 
@@ -10283,7 +10282,7 @@ class Trajectory(object):
         self.radiant_eq = eci2RaDec(self.avg_radiant)
 
         if self.verbose:
-            print('Multi-Track Weighted IP radiant:', np.degrees(self.radiant_eq))
+            self.log.info("Multi-Track Weighted IP radiant: {}".format(np.degrees(self.radiant_eq)))
 
 
         ### Select seed line and compute station weights ###
@@ -10291,7 +10290,8 @@ class Trajectory(object):
         # Choose the pair with the largest convergence angle as the LoS seed
         self.best_conv_inter = max(self.intersection_list, key=attrgetter('conv_angle'))
         if self.verbose:
-            print('Best Convergence Angle IP radiant:', np.degrees(self.best_conv_inter.radiant_eq))
+            self.log.info("Best Convergence Angle IP radiant: {}".format( \
+                np.degrees(self.best_conv_inter.radiant_eq)))
 
         # Place the initial state vector at the beginning of the meteor along the seed line
         self.state_vect = moveStateVector(self.best_conv_inter.cpa_eci, self.best_conv_inter.radiant_eci, \
@@ -10314,10 +10314,10 @@ class Trajectory(object):
             obs.weight = w
 
         if self.verbose:
-            print('LoS statistical weights:')
+            self.log.info("LoS statistical weights:")
             for obs in self.observations:
-                print("{:>12s}, {:.3f}".format(obs.station_id, obs.weight))
-            print('Intersecting planes solution:', self.state_vect)
+                self.log.info("{:>12s}, {:.3f}".format(obs.station_id, obs.weight))
+            self.log.info("Intersecting planes solution: {}".format(self.state_vect))
 
         return weights
 
@@ -10339,7 +10339,7 @@ class Trajectory(object):
             return leastSquaresLine, {'loss': 'huber'}
 
         elif los_fit != 'angles':
-            print("Unknown line-of-sight fit '{:s}', fitting the angles".format(str(los_fit)))
+            self.log.warning("Unknown line-of-sight fit '{:s}', fitting the angles".format(str(los_fit)))
 
         return nelderMeadLine, {}
 
@@ -10377,14 +10377,14 @@ class Trajectory(object):
         """
 
         if self.verbose:
-            print('Minimizing angle deviations...')
+            self.log.info("Minimizing angle deviations...")
 
             # Print the initial angular cost before minimization
             angle_sum = angleSumMeasurements2Line(self.observations, self.state_vect, \
                 self.best_conv_inter.radiant_eci, weights=weights, gravity=use_gravity, \
                 gravity_factor=self.gravity_factor, v0z=self.v0z, r0=self.gravity_r0, \
                 gravity_vel=self.gravity_vel, air_rotation=self.air_rotation)
-            print('Initial angle sum:', angle_sum)
+            self.log.info("Initial angle sum: {}".format(angle_sum))
 
         # Seed minimization from the best-convergence intersecting planes solution
         p0 = np.r_[self.state_vect, self.best_conv_inter.radiant_eci]
@@ -10424,8 +10424,8 @@ class Trajectory(object):
         if stateVectorDiverged(minimize_solution.x[:3], self.state_vect):
 
             if self.verbose:
-                print('WARNING! Unbounded state vector optimization failed!')
-                print('Trying bounded minimization to +/-10% of state vector position.')
+                self.log.warning("WARNING! Unbounded state vector optimization failed!")
+                self.log.info("Trying bounded minimization to +/-10% of state vector position.")
 
             bounds = [sorted([0.9*val, 1.1*val]) for val in self.state_vect] \
                 + [sorted([0.75*val, 1.25*val]) for val in self.best_conv_inter.radiant_eci]
@@ -10439,11 +10439,11 @@ class Trajectory(object):
                 minimize_solution = unbounded_solution
 
         if self.verbose:
-            print('Minimization info:')
-            print(' Message:', minimize_solution.message)
-            print(' Iterations:', minimize_solution.nit)
-            print(' Success:', minimize_solution.success)
-            print(' Final function value:', minimize_solution.fun)
+            self.log.info("Minimization info:")
+            self.log.info(" Message: {}".format(minimize_solution.message))
+            self.log.info(" Iterations: {}".format(minimize_solution.nit))
+            self.log.info(" Success: {}".format(minimize_solution.success))
+            self.log.info(" Final function value: {}".format(minimize_solution.fun))
 
         # Keep the formal covariance from the least squares line-of-sight fit when available
         self.los_covariance = getattr(minimize_solution, 'covariance', None)
@@ -10459,13 +10459,14 @@ class Trajectory(object):
             self.radiant_eq_mini = eci2RaDec(self.radiant_eci_mini)
 
             if self.verbose:
-                print('Position and radiant LMS solution:')
-                print(' State vector:', self.state_vect_mini)
-                print(' Ra', np.degrees(self.radiant_eq_mini[0]), 'Dec:', np.degrees(self.radiant_eq_mini[1]))
+                self.log.info("Position and radiant LMS solution:")
+                self.log.info(" State vector: {}".format(self.state_vect_mini))
+                self.log.info(" Ra {} Dec: {}".format( \
+                    np.degrees(self.radiant_eq_mini[0]), np.degrees(self.radiant_eq_mini[1])))
 
         else:
             if self.verbose:
-                print('Angle minimization failed altogether!')
+                self.log.warning("Angle minimization failed altogether!")
 
             self.radiant_eci_mini = vectNorm(self.best_conv_inter.radiant_eci)
             self.radiant_eq_mini = eci2RaDec(self.radiant_eci_mini)
@@ -10595,7 +10596,7 @@ class Trajectory(object):
 
         except ValueError as err:
             if self.verbose:
-                print("Drag timing fit failed: {:s}".format(str(err)))
+                self.log.info("Drag timing fit failed: {:s}".format(str(err)))
             return False, None, np.zeros(len(self.observations)), 0.0, 0.0, [0.0, 0.0]
 
 
@@ -10667,8 +10668,8 @@ class Trajectory(object):
                         off_obs.ignore_station = True
                         off_obs.ignore_list = np.ones(len(off_obs.time_data), dtype=np.uint8)
                         if self.verbose:
-                            print("Station {:s} ignored, its clock is off by more than {:.2f} s".format( \
-                                str(off_obs.station_id), self.max_toffset))
+                            self.log.info("Station {:s} ignored, its clock is off by more than " \
+                                "{:.2f} s".format(str(off_obs.station_id), self.max_toffset))
                         return self.estimateDragTiming(weights, drop_grid_func=drop_grid_func, \
                             penalty=penalty, gap_penalty_factor=gap_penalty_factor, n_knots=n_knots, \
                             check_clock_outliers=True, max_k0=max_k0)
@@ -10680,7 +10681,7 @@ class Trajectory(object):
         for obs, t_diff in zip(self.observations, time_diffs):
 
             if self.verbose and self.estimate_timing_vel:
-                print("STATION {:s} TIME OFFSET = {:.6f} s".format(str(obs.station_id), t_diff))
+                self.log.info("STATION {:s} TIME OFFSET = {:.6f} s".format(str(obs.station_id), t_diff))
 
             if np.isnan(t_diff) or np.isinf(t_diff):
                 continue
@@ -10835,7 +10836,7 @@ class Trajectory(object):
             self.timing_minimization_successful = success
             if not success:
                 if self.verbose:
-                    print("Unable to minimize drag-coupled timing")
+                    self.log.info("Unable to minimize drag-coupled timing")
                 return False
 
             # Accumulate station timing offsets and store updated velocity parameters
@@ -10941,15 +10942,18 @@ class Trajectory(object):
 
             if picks_rejected:
                 if self.verbose:
-                    print()
-                    print("---------------------------------------------------------------------------------")
-                    print("Updating the solution after rejecting", picks_rejected, "bad picks...")
-                    print("---------------------------------------------------------------------------------")
+                    self.log.info("")
+                    self.log.info( \
+                        "---------------------------------------------------------------------------------")
+                    self.log.info("Updating the solution after rejecting {} bad picks...".format( \
+                        picks_rejected))
+                    self.log.info( \
+                        "---------------------------------------------------------------------------------")
                 self._reinitObservations()
                 return self._runDragCoupledCore(_rerun_bad_picks=True, _mc_run=False, _orig_obs=None)
 
             elif self.verbose:
-                print("All picks are within {:.1f} sigma...".format(self.reject_n_sigma_outliers))
+                self.log.info("All picks are within {:.1f} sigma...".format(self.reject_n_sigma_outliers))
 
         return True
 
@@ -10994,7 +10998,7 @@ class Trajectory(object):
                 dv_pre_atm=self.dv_pre_atm)
 
             if self.verbose:
-                print(self.orbit.__repr__(v_init_ht=self.v_init_ht))
+                self.log.info(self.orbit.__repr__(v_init_ht=self.v_init_ht))
 
 
         ######################################################################################################
@@ -11064,7 +11068,7 @@ class Trajectory(object):
                 if self.save_results:
 
                     if self.verbose:
-                        print('Saving Monte Carlo results...')
+                        self.log.info("Saving Monte Carlo results...")
 
                     # Save the picked trajectory structure with Monte Carlo points
                     savePickle(traj_best, mc_output_dir, mc_file_name + '_trajectory.pickle')
@@ -11084,7 +11088,7 @@ class Trajectory(object):
             if self.save_results:
 
                 if self.verbose:
-                    print('Saving results with original picks...')
+                    self.log.info("Saving results with original picks...")
 
                 # Save the picked trajectory structure with original points
                 savePickle(self, self.output_dir, self.file_name + '_trajectory.pickle')
@@ -11102,7 +11106,7 @@ class Trajectory(object):
                             measured=getattr(self, 'kml_measured', False))
 
                     except Exception as e:
-                        print("WARNING: The 3D KML could not be saved: {:s}".format(repr(e)))
+                        self.log.warning("WARNING: The 3D KML could not be saved: {:s}".format(repr(e)))
 
 
             # Save and show plots
@@ -11625,5 +11629,5 @@ if __name__ == "__main__":
     fig_pickle_dict = traj_solve.savePlots(None, None, show_plots=False, ret_figs=True)
 
     for key in fig_pickle_dict:
-        print(key)
+        log.info(str(key))
         fig = pickle.loads(fig_pickle_dict[key])

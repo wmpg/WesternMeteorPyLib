@@ -3,18 +3,16 @@
 The correlator hands its own logger to every Trajectory it builds, so that solver output lands in the
 correlator's log file. That has to work without affecting anything else in the process: a library
 class must not redirect the logging of its own module, and must not accumulate handlers.
-
-Run under pytest, or directly:
-
-    python -m wmpl.Trajectory.Tests.test_TrajectoryLogging
 """
+
+from __future__ import print_function, division, absolute_import
 
 import io
 import logging
 
 import pytest
 
-import wmpl.Trajectory.Trajectory as TrajectoryModule
+import wmpl.Trajectory.Trajectory as trajectory_module
 from wmpl.Trajectory.Trajectory import Trajectory
 
 
@@ -26,25 +24,25 @@ TRAJ_KWARGS = dict(jdt_ref=2451545.0, output_dir="/tmp", meastype=2)
 def restoreModuleLogger():
     """ Leave the module logger exactly as it was found, whatever a test does to it. """
 
-    module_logger = TrajectoryModule.log
+    module_logger = trajectory_module.log
     handlers = list(module_logger.handlers)
 
     yield
 
-    TrajectoryModule.log = module_logger
+    trajectory_module.log = module_logger
     module_logger.handlers = handlers
 
 
 def testParentLoggerIsUsedWithoutTouchingTheModule():
     """ A parent logger applies to that trajectory only, and leaves the module logger alone. """
 
-    module_logger = TrajectoryModule.log
+    module_logger = trajectory_module.log
     parent = logging.getLogger("test_parent_logger")
 
     traj = Trajectory(parentlogger=parent, **TRAJ_KWARGS)
 
     assert traj.log is parent
-    assert TrajectoryModule.log is module_logger, "the module logger was rebound by a constructor"
+    assert trajectory_module.log is module_logger, "the module logger was rebound by a constructor"
 
     # A later trajectory without a parent logger is unaffected by the earlier one
     assert Trajectory(**TRAJ_KWARGS).log is module_logger
@@ -57,7 +55,7 @@ def testHandlersDoNotAccumulateAcrossTrajectories():
     objects, which in the correlator is once per solved meteor.
     """
 
-    module_logger = TrajectoryModule.log
+    module_logger = trajectory_module.log
 
     # Start from a known state, so the count does not depend on what ran before
     module_logger.handlers = []
@@ -73,7 +71,7 @@ def testHandlersDoNotAccumulateAcrossTrajectories():
 def testParentLoggerOutputDoesNotReachTheModuleLogger():
     """ Lines logged by a trajectory with a parent logger stay out of the module's own logger. """
 
-    module_logger = TrajectoryModule.log
+    module_logger = trajectory_module.log
     parent = logging.getLogger("test_isolated_parent_logger")
     parent.handlers = []
 
@@ -109,12 +107,12 @@ def testTheLoggerIsNotStoredOnTheInstance():
     traj = Trajectory(**TRAJ_KWARGS)
 
     assert "log" not in traj.__dict__, "the logger object is in the instance dictionary"
-    assert traj.__dict__["logger_name"] == TrajectoryModule.log.name
+    assert traj.__dict__["logger_name"] == trajectory_module.log.name
 
     # The three things a Trajectory has to survive
     as_json = json.loads(traj.toJson())
     assert "log" not in as_json
-    assert as_json["logger_name"] == TrajectoryModule.log.name
+    assert as_json["logger_name"] == trajectory_module.log.name
 
     assert copy.deepcopy(traj).log is traj.log
 
@@ -128,7 +126,7 @@ def testALegacyTrajectoryWithoutALoggerNameStillLogs():
     traj = Trajectory(**TRAJ_KWARGS)
     del traj.__dict__["logger_name"]
 
-    assert traj.log is TrajectoryModule.log
+    assert traj.log is trajectory_module.log
     traj.log.debug("usable")
 
 

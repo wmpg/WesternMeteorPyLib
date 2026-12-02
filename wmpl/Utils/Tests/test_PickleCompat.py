@@ -164,12 +164,8 @@ def testBothSpellingsOfUncertaintiesArePresent():
 
 
 def testSavePickleSurvivesAnyFileName(tmp_path):
-    """ savePickle writes through a temporary file, which must not collide with the target name.
-
-    The temporary name used to be file_name.replace('.p', '_x'), a global substring replace. A name
-    containing no '.p' produced a temporary name equal to the target, so the just-written file was
-    removed and the rename then raised. It must also stay invisible to the correlator, which globs
-    for "*.pickle*" to find work, and it must not be left behind.
+    """ Verify that savePickle writes through a temporary file that never collides with the target name,
+        stays invisible to correlator globs for '*.pickle*', and is not left behind.
     """
 
     # Its own directory, so the listing assertions below hold under pytest and under the standalone
