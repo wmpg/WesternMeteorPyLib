@@ -57,7 +57,8 @@ from wmpl.Utils.Math import vectNorm, vectMag, meanAngle, findClosestPoints, fin
     confidenceInterval, medianStddev, isGraphConnected, integratedAutocorrTime
 from wmpl.Utils.Misc import valueFormat
 from wmpl.Utils.OSTools import mkdirP
-from wmpl.Utils.Physics import GAMMA_A, ballisticCoeffMass, earthRotationVelocity
+from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, ballisticCoeffMass, \
+    earthRotationVelocity, propagateSingleBodyAblation
 from wmpl.Utils.Pickling import savePickle
 from wmpl.Utils.Plotting import savePlot, stationColors
 from wmpl.Utils.PlotOrbits import plotOrbits
@@ -3739,9 +3740,12 @@ DRAG_TRAJ_PRE_ATM_MIN_DV_FRAC = 0.03
 DRAG_TRAJ_PRE_ATM_MAX_LOG_K_STD = 1.5
 DRAG_TRAJ_PRE_ATM_MAX_DV_FRAC = 0.15
 
-# Thresholds for reporting dark-flight initial conditions at the terminal point (height < 35 km, mass > 10 g)
+# Thresholds for reporting dark-flight initial conditions and single-body ablation to 3 km/s
 DRAG_TRAJ_DARKFLIGHT_MAX_HT = 35000.0
 DRAG_TRAJ_DARKFLIGHT_MIN_MASS = 0.01
+DRAG_TRAJ_DARKFLIGHT_END_VEL = 3000.0
+DRAG_TRAJ_DARKFLIGHT_MIN_HT = 10000.0
+DRAG_TRAJ_DARKFLIGHT_SIGMA = ABLATION_COEFF_CHONDRITE
 
 # Minimum dynamic pressure (Pa) required to report a dynamical K-change episode
 DRAG_TRAJ_CHANGE_MIN_DYN_PRES = 2000.0
@@ -5242,10 +5246,12 @@ class DragTimingFit(object):
 
 
     def terminalDarkFlightState(self, stations_fixed=False, gamma_a=GAMMA_A, \
-        bulk_density=DRAG_TRAJ_BULK_DENSITY):
+        bulk_density=DRAG_TRAJ_BULK_DENSITY, propagate_to_vel=DRAG_TRAJ_DARKFLIGHT_END_VEL, \
+        ht_min=DRAG_TRAJ_DARKFLIGHT_MIN_HT, sigma=DRAG_TRAJ_DARKFLIGHT_SIGMA, atm_table=None):
         """ Compute dark-flight initial conditions at the terminal point when the terminal height is below
             DRAG_TRAJ_DARKFLIGHT_MAX_HT (35 km) and the terminal dynamic mass exceeds
-            DRAG_TRAJ_DARKFLIGHT_MIN_MASS (10 g).
+            DRAG_TRAJ_DARKFLIGHT_MIN_MASS (10 g), and optionally propagate the fragment by single-body
+            ablation down to propagate_to_vel (3 km/s by default) or ht_min (10 km by default).
 
         The local radiant azimuth and altitude and the terminal speed relative to the ground are evaluated
         at the terminal position along the gravity-dropped tangent using
@@ -5256,12 +5262,22 @@ class DragTimingFit(object):
                 already ground-fixed). False by default.
             gamma_a: [float] Product of drag coefficient Gamma and shape factor A. GAMMA_A by default.
             bulk_density: [float] Assumed meteoroid bulk density (kg/m^3). DRAG_TRAJ_BULK_DENSITY by default.
+            propagate_to_vel: [float or None] Target ground-relative speed (m/s) for single-body ablation
+                propagation down to the end of luminous flight. Set to None to skip propagation.
+                DRAG_TRAJ_DARKFLIGHT_END_VEL (3000 m/s) by default.
+            ht_min: [float] Minimum stopping height MSL for single-body propagation (m).
+                DRAG_TRAJ_DARKFLIGHT_MIN_HT (10000 m) by default.
+            sigma: [float] Single-body ablation coefficient (s^2/m^2). DRAG_TRAJ_DARKFLIGHT_SIGMA by
+                default.
+            atm_table: [tuple] Optional atmosphere profile (table_ht, table_log10_rho) with heights in m
+                and log10 air density in kg/m^3. None by default (MSIS model).
 
         Return:
             [dict or None] Dictionary with keys 'jd', 'time' (s), 'lat' (rad), 'lon' (rad, -pi..pi),
                 'ht' (m MSL), 'azim' (rad, +E of N), 'elev' (rad), 'vel' (m/s inertial), 'vel_gnd' (m/s
-                ground-relative), 'mass' (kg), 'mass_lo' (kg), 'mass_hi' (kg), 'gamma_a', 'bulk_density' and
-                'ablation_active' (bool), or None if the height or mass criteria are not met.
+                ground-relative), 'mass' (kg), 'mass_lo' (kg), 'mass_hi' (kg), 'gamma_a', 'bulk_density',
+                'ablation_active' (bool) and 'darkflight_end' (dict or None with the 3 km/s propagated
+                state and 1-sigma endpoints), or None if the height or mass criteria are not met.
         """
 
         # Require a constrained terminal dynamic mass above the dark-flight threshold
@@ -5292,6 +5308,79 @@ class DragTimingFit(object):
 
         lon_wrap = float((lon_end + np.pi)%(2.0*np.pi) - np.pi)
 
+        # Propagate nominal and 1-sigma masses down to propagate_to_vel using single-body ablation
+        darkflight_end = None
+        if (propagate_to_vel is not None) and (vel_gnd > 0.0):
+
+            k_nom = float(term_mass['k_end'])
+            log_k_std = float(term_mass['log_k_std'])
+            k_hi = float(k_nom*np.exp(log_k_std))
+            k_lo = float(k_nom*np.exp(-log_k_std))
+
+            prop_nom = propagateSingleBodyAblation(lat_end, lon_wrap, ht_end, jd_end, azim_end, elev_end, \
+                vel_gnd, k_nom, v_end=propagate_to_vel, ht_min=ht_min, sigma=sigma, atm_table=atm_table)
+            prop_lo = propagateSingleBodyAblation(lat_end, lon_wrap, ht_end, jd_end, azim_end, elev_end, \
+                vel_gnd, k_hi, v_end=propagate_to_vel, ht_min=ht_min, sigma=sigma, atm_table=atm_table)
+            prop_hi = propagateSingleBodyAblation(lat_end, lon_wrap, ht_end, jd_end, azim_end, elev_end, \
+                vel_gnd, k_lo, v_end=propagate_to_vel, ht_min=ht_min, sigma=sigma, atm_table=atm_table)
+
+            mass_nom_end = float(term_mass['mass']*prop_nom['mass_frac'])
+            mass_lo_end = float(term_mass['mass_lo']*prop_lo['mass_frac'])
+            mass_hi_end = float(term_mass['mass_hi']*prop_hi['mass_frac'])
+
+            end_lo = {
+                'jd': prop_lo['jd'],
+                'time': t_end + prop_lo['dt'],
+                'lat': prop_lo['lat'],
+                'lon': prop_lo['lon'],
+                'ht': prop_lo['ht'],
+                'azim': prop_lo['azim'],
+                'elev': prop_lo['elev'],
+                'vel_gnd': prop_lo['vel_gnd'],
+                'decel': prop_lo['decel'],
+                'mass': mass_lo_end,
+                'stop_reason': prop_lo['stop_reason'],
+            }
+            end_hi = {
+                'jd': prop_hi['jd'],
+                'time': t_end + prop_hi['dt'],
+                'lat': prop_hi['lat'],
+                'lon': prop_hi['lon'],
+                'ht': prop_hi['ht'],
+                'azim': prop_hi['azim'],
+                'elev': prop_hi['elev'],
+                'vel_gnd': prop_hi['vel_gnd'],
+                'decel': prop_hi['decel'],
+                'mass': mass_hi_end,
+                'stop_reason': prop_hi['stop_reason'],
+            }
+
+            darkflight_end = {
+                'jd': prop_nom['jd'],
+                'time': t_end + prop_nom['dt'],
+                'dt': prop_nom['dt'],
+                'lat': prop_nom['lat'],
+                'lon': prop_nom['lon'],
+                'ht': prop_nom['ht'],
+                'azim': prop_nom['azim'],
+                'elev': prop_nom['elev'],
+                'vel_gnd': prop_nom['vel_gnd'],
+                'decel': prop_nom['decel'],
+                'mass': mass_nom_end,
+                'mass_lo': mass_lo_end,
+                'mass_hi': mass_hi_end,
+                'mass_frac': prop_nom['mass_frac'],
+                'k_end': prop_nom['k_end'],
+                'length': prop_nom['length'],
+                'sigma': float(sigma),
+                'v_target': float(propagate_to_vel),
+                'ht_min': float(ht_min),
+                'propagated': prop_nom['propagated'],
+                'stop_reason': prop_nom['stop_reason'],
+                'end_lo': end_lo,
+                'end_hi': end_hi,
+            }
+
         return {
             'jd': jd_end,
             'time': t_end,
@@ -5308,6 +5397,7 @@ class DragTimingFit(object):
             'gamma_a': float(term_mass['gamma_a']),
             'bulk_density': float(term_mass['bulk_density']),
             'ablation_active': bool(term_mass['ablation_active']),
+            'darkflight_end': darkflight_end,
         }
 
 
@@ -8547,6 +8637,45 @@ class Trajectory(object):
                 out_str += ("  Terminal mass   = {:.3g} kg ({:.3g} - {:.3g} kg, 1 sigma; " \
                     + "Gamma*A = {:.2f}, rho_m = {:.0f} kg/m^3)\n").format(df_state['mass'], \
                     df_state['mass_lo'], df_state['mass_hi'], df_state['gamma_a'], df_state['bulk_density'])
+
+                # Report single-body ablation state propagated down to 3 km/s when still above target speed
+                df_end = df_state.get('darkflight_end')
+                if (df_end is not None) and df_end['propagated']:
+                    stop_note = ""
+                    if df_end['stop_reason'] == 'height':
+                        stop_note = "; stopped at {:.1f} km height limit".format(df_end['ht_min']/1000.0)
+                    elif df_end['stop_reason'] != 'velocity':
+                        stop_note = "; stopped ({:s})".format(df_end['stop_reason'])
+                    out_str += "\n"
+                    out_str += ("Dark-flight state propagated to {:.1f} km/s " \
+                        + "(single-body ablation, sigma = {:.4g} s^2/km^2{:s}):\n").format( \
+                        df_end['v_target']/1000.0, df_end['sigma']*1e6, stop_note)
+                    out_str += "  Time            = {:s} UTC (t = {:.3f} s, dt = +{:.3f} s)\n".format( \
+                        str(jd2Date(df_end['jd'], dt_obj=True)), df_end['time'], df_end['dt'])
+                    out_str += "  Lat (+N)        = {:>11.6f} deg\n".format(np.degrees(df_end['lat']))
+                    out_str += "  Lon (+E)        = {:>11.6f} deg\n".format(np.degrees(df_end['lon']))
+                    out_str += "  Ht MSL          = {:>11.2f} m ({:.2f} km)\n".format(df_end['ht'], \
+                        df_end['ht']/1000.0)
+                    out_str += "  Radiant azim    = {:>10.5f} deg (+E of due N, ground-fixed)\n".format( \
+                        np.degrees(df_end['azim']))
+                    out_str += "  Radiant alt     = {:>10.5f} deg (above horizon, ground-fixed)\n".format( \
+                        np.degrees(df_end['elev']))
+                    out_str += ("  End speed       = {:>8.3f} km/s (ground-relative; " \
+                        + "decel = {:.3f} km/s^2)\n").format(df_end['vel_gnd']/1000.0, \
+                        df_end['decel']/1000.0)
+                    out_str += ("  Final mass      = {:.3g} kg ({:.3g} - {:.3g} kg, 1 sigma; " \
+                        + "Gamma*A = {:.2f}, rho_m = {:.0f} kg/m^3)\n").format(df_end['mass'], \
+                        df_end['mass_lo'], df_end['mass_hi'], df_state['gamma_a'], df_state['bulk_density'])
+                    end_lo = df_end['end_lo']
+                    end_hi = df_end['end_hi']
+                    out_str += ("  -1 sigma end    = Lat {:>10.6f} deg, Lon {:>11.6f} deg, " \
+                        + "Ht {:>6.2f} km (v = {:.2f} km/s, m = {:.3g} kg)\n").format( \
+                        np.degrees(end_lo['lat']), np.degrees(end_lo['lon']), end_lo['ht']/1000.0, \
+                        end_lo['vel_gnd']/1000.0, end_lo['mass'])
+                    out_str += ("  +1 sigma end    = Lat {:>10.6f} deg, Lon {:>11.6f} deg, " \
+                        + "Ht {:>6.2f} km (v = {:.2f} km/s, m = {:.3g} kg)\n").format( \
+                        np.degrees(end_hi['lat']), np.degrees(end_hi['lon']), end_hi['ht']/1000.0, \
+                        end_hi['vel_gnd']/1000.0, end_hi['mass'])
 
             out_str += "\n"
 
