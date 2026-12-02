@@ -1151,16 +1151,19 @@ class TrajectoryCorrelator(object):
 
             traj.cand_id = saved_cand_id
 
-            # A new solution is recorded in the database before its files are published, so the Monte Carlo
-            #   stage (local or remote) always finds its row
+            # A new solution is saved, then recorded in the database, and only then queued for the Monte Carlo
+            #   stage, so the clean-up never sees a row without its files and the Monte Carlo stage (local or
+            #   remote) always finds the row
+            log.info('Saving trajectory....')
+            self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, save_phase1=manage_phase1, 
+                publish_phase1=(mcmode == MCMODE_PHASE2))
+
             if mcmode != MCMODE_PHASE2:
                 log.info('Updating database....')
                 self.dh.addTrajectory(traj, verbose=verbose)
                 if matched_obs is not None: 
                     self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
-
-            log.info('Saving trajectory....')
-            self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, save_phase1=manage_phase1)
+                self.dh.publishPhase1Input(traj, save_phase1=manage_phase1, verbose=verbose)
 
             # A Monte Carlo solution only updates the existing row (a child node leaves it to the parent, which
             #   updates it when the upload arrives)

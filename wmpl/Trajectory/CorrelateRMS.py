@@ -86,7 +86,7 @@ class TrajectoryReduced(object):
                     log.info("Pickle file not found: " + traj_file_path)
                     return None
                 
-                except:
+                except Exception:
                     log.info("Pickle file could not be loaded: " + traj_file_path)
                     return None
 
@@ -768,7 +768,7 @@ class RMSDataHandle(object):
                 try:
                     night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), 
                         "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
-                except:
+                except Exception:
                     log.info('Could not parse the date of the night dir: {}'.format(night_name))
                     night_dt = None
                     continue
@@ -1524,7 +1524,21 @@ class RMSDataHandle(object):
 
         return out_path
 
-    def saveTrajectoryResults(self, traj, save_plots, save_phase1=False, verbose=False):
+    def publishPhase1Input(self, traj, save_phase1=False, verbose=False):
+        """ Queue a solution without the Monte Carlo phase for the Monte Carlo stage.
+
+        Arguments:
+            traj: [Trajectory object] Saved solution.
+
+        Keyword arguments:
+            save_phase1: [bool] Queue it also outside the simple stage. False by default.
+            verbose: [bool] Verbose logging. False by default.
+        """
+
+        if (self.mc_mode & MCMODE_PHASE1 and not self.mc_mode & MCMODE_PHASE2) or save_phase1:
+            self.saveCandOrTraj(traj, '{}_trajectory.pickle'.format(traj.longname), verbose=verbose)
+
+    def saveTrajectoryResults(self, traj, save_plots, save_phase1=False, publish_phase1=True, verbose=False):
         """ 
         Save trajectory results to the disk. 
 
@@ -1532,6 +1546,8 @@ class RMSDataHandle(object):
         traj:       [traj]    the trajectory to save 
         save_plots: [bool]    true if we also want to generate plots of the data
         save_phase1:[bool]    true if we also want to save a phase1 copy of the traj
+        publish_phase1: [bool] queue the phase1 input here. False when the caller queues it with
+            publishPhase1Input() after recording the solution in the database
         """
 
 
@@ -1561,7 +1577,8 @@ class RMSDataHandle(object):
             log.info('saved {} to {}'.format(traj.traj_id, output_dir))
 
         if (self.mc_mode & MCMODE_PHASE1 and not self.mc_mode & MCMODE_PHASE2) or save_phase1:
-            self.saveCandOrTraj(traj, '{}_trajectory.pickle'.format(traj.longname), verbose=verbose)
+            if publish_phase1:
+                self.publishPhase1Input(traj, save_phase1=save_phase1, verbose=verbose)
             
         elif self.mc_mode & MCMODE_PHASE2:
             # the MC phase may alter the trajectory details and if later on 
@@ -2115,6 +2132,29 @@ class RMSDataHandle(object):
                         superseded = (uploaded_traj is not None) and bool(pickle_names) \
                             and self.isSupersededUpload(uploaded_traj, os.path.join(targ_path, pickle_names[0]))
 
+                        # The folder of the solution before the Monte Carlo run, if the run renamed it. It is
+                        #   removed after the installation only if it still holds this trajectory, and the upload is
+                        #   discarded if it now holds a newer solution of the same meteor
+                        pre_path = None
+                        pre_owned = False
+                        if (uploaded_traj is not None) and hasattr(uploaded_traj, 'pre_mc_longname') \
+                            and (uploaded_traj.pre_mc_longname != getattr(uploaded_traj, 'longname', None)):
+                            pretraj = uploaded_traj.pre_mc_longname
+                            pre_path = os.path.join(self.output_dir, 'trajectories', pretraj[:4], pretraj[:6], 
+                                pretraj[:8], pretraj)
+                            pre_files = []
+                            if os.path.isdir(pre_path):
+                                pre_files = [x for x in os.listdir(pre_path) if x.endswith('_trajectory.pickle')]
+                            for pre_file in pre_files:
+                                try:
+                                    pre_traj = loadPickle(pre_path, pre_file)
+                                except Exception:
+                                    continue
+                                if pre_traj.traj_id == uploaded_traj.traj_id:
+                                    pre_owned = True
+                                elif self.isSupersededUpload(uploaded_traj, os.path.join(pre_path, pre_file)):
+                                    superseded = True
+
                         if (uploaded_traj is not None) and (superseded or ((self.trajectory_db is not None) \
                             and ((uploaded_status == 0) or ((uploaded_status is None) \
                                 and (not getattr(uploaded_traj, 'phase_1_only', False)))))):
@@ -2124,7 +2164,6 @@ class RMSDataHandle(object):
                             continue
 
                         copy_ok = True
-                        pre_path = None
                         for src_name in os.listdir(src_path):
                             full_src_name = os.path.join(src_path, src_name)
                             if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
@@ -2134,13 +2173,6 @@ class RMSDataHandle(object):
                             else:
                                 if src_name.endswith('.pickle'):
                                     log.info('moving {} to {}'.format(src_name, targ_path))
-                                    traj = loadPickle(src_path, src_name)
-                                    if hasattr(traj, 'pre_mc_longname') and traj.pre_mc_longname != traj.longname:
-                                        # When saving MC-phase solns we need to check if the MC phase has changed the
-                                        #   reference time slightly, and if so, remove the original folder to ensure no
-                                        #   duplicates, once the new solution is installed
-                                        pretraj = traj.pre_mc_longname
-                                        pre_path = os.path.join(self.output_dir, 'trajectories', pretraj[:4], pretraj[:6], pretraj[:8], pretraj)
                                 if not safeCopyOrMove(src_name, src_path, targ_path):
                                     copy_ok = False
 
@@ -2155,7 +2187,7 @@ class RMSDataHandle(object):
                             self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
 
                         # Remove the folder of the solution before the Monte Carlo run, now that it is replaced
-                        if (pre_path is not None) and (os.path.normpath(pre_path) != os.path.normpath(targ_path)) \
+                        if pre_owned and (os.path.normpath(pre_path) != os.path.normpath(targ_path)) \
                             and os.path.isdir(pre_path):
                             log.info("removing {:s}".format(pre_path))
                             shutil.rmtree(pre_path, ignore_errors=True)
@@ -2508,9 +2540,21 @@ class RMSDataHandle(object):
                     save_dir = tmp_save_dir
                     break
 
+        # Phase1 work sent to a child is claimed first, as in the redistribution, and kept locally if the claim
+        #   fails
+        claimed = False
+        if (savetype == 'phase1') and (save_dir != self.phase1_dir) and self.trajectory_db \
+            and hasattr(traj, 'traj_id'):
+            if self.trajectory_db.markBeingProcessed(traj.traj_id):
+                claimed = True
+            else:
+                save_dir = self.phase1_dir
+
         savePickle(traj, save_dir, file_name)
         if not os.path.isfile(os.path.join(save_dir, file_name)):
             log.warning('unable to save {}'.format(os.path.join(save_dir, file_name)))
+            if claimed:
+                self.trajectory_db.unmarkBeingProcessed(traj.traj_id)
             return False
         return True
 

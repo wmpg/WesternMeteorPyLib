@@ -557,7 +557,7 @@ class RemoteDataHandler(object):
         try:
             self.sftp_client.remove('files/stop')
             log.info('removed stop flag')
-        except:
+        except Exception:
             pass
         self.closeSFTPConnection()
         return
