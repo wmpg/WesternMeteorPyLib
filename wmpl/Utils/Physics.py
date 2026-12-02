@@ -14,6 +14,7 @@ except ImportError:
     from scipy.integrate import trapz as trapezoid
 
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
+from wmpl.Utils.GeoidHeightEGM96 import mslToWGS84Height, wgs84toMSLHeight
 from wmpl.Utils.TrajConversions import EARTH, G, ecef2ENU, ecef2LatLonAlt, enu2ECEF, latLonAlt2ECEF
 
 
@@ -1034,7 +1035,7 @@ def calcPE(mass, rho_e=None, zangle=None, v_0=None, traj=None):
 
 
 def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic_coeff, v_end=3000.0, \
-    ht_min=15000.0, sigma=ABLATION_COEFF_CHONDRITE, dt=0.01, max_time=30.0, atm_table=None):
+    ht_min=10000.0, sigma=ABLATION_COEFF_CHONDRITE, dt=0.01, max_time=30.0, atm_table=None):
     """ Propagate a single-body meteoroid fragment in 3D ECEF coordinates from an observed terminal state
         until it slows to v_end (typically 3 km/s, where ablation stops) or reaches ht_min.
 
@@ -1048,7 +1049,7 @@ def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic
     Arguments:
         lat: [float] Starting geodetic latitude (rad, +N).
         lon: [float] Starting geodetic longitude (rad, +E).
-        ht: [float] Starting height above WGS84 ellipsoid (m).
+        ht: [float] Starting height MSL (m).
         jd: [float] Starting Julian date.
         azim: [float] Starting apparent ground-fixed radiant azimuth (rad, +E of due N).
         elev: [float] Starting apparent ground-fixed radiant elevation above local horizon (rad).
@@ -1057,16 +1058,16 @@ def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic
 
     Keyword arguments:
         v_end: [float] Target ground-relative speed at which ablation ceases (m/s). 3000.0 by default.
-        ht_min: [float] Minimum stopping height (m). 15000.0 by default.
+        ht_min: [float] Minimum stopping height MSL (m). 10000.0 by default.
         sigma: [float] Classical ablation coefficient (s^2/m^2). ABLATION_COEFF_CHONDRITE (5e-9 s^2/m^2,
             i.e. 0.005 s^2/km^2) by default.
         dt: [float] Maximum RK4 integration time step (s). 0.01 by default.
         max_time: [float] Maximum integration duration (s). 30.0 by default.
-        atm_table: [tuple] Optional atmosphere profile (table_ht, table_log10_rho) with heights in m and
-            log10 air density in kg/m^3. None by default (MSIS model).
+        atm_table: [tuple] Optional atmosphere profile (table_ht, table_log10_rho) with heights in m MSL
+            and log10 air density in kg/m^3. None by default (MSIS model).
 
     Return:
-        [dict] Dictionary with keys 'jd', 'dt' (s), 'lat' (rad), 'lon' (rad, -pi..pi), 'ht' (m), 'azim'
+        [dict] Dictionary with keys 'jd', 'dt' (s), 'lat' (rad), 'lon' (rad, -pi..pi), 'ht' (m MSL), 'azim'
             (rad, +E of N), 'elev' (rad), 'vel_gnd' (m/s), 'decel' (m/s^2, positive magnitude),
             'mass_frac' (m_end/m_init), 'k_end' (m^2/kg), 'length' (m), 'propagated' (bool) and
             'stop_reason' (str: 'velocity', 'height', 'ablated', 'ascending' or 'max_time').
@@ -1096,8 +1097,9 @@ def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic
             np.full_like(ht_tab, jd))
         log_rho_tab = np.log(np.maximum(rho_tab, 1e-30))
 
-    # Convert starting geodetic position and ground-fixed radiant velocity into ECEF
-    r_vec = np.array(latLonAlt2ECEF(lat, lon_wrap, ht), dtype=np.float64)
+    # Convert starting MSL height to WGS84 ellipsoid height and build initial ECEF state
+    ht_wgs84 = float(mslToWGS84Height(lat, lon_wrap, ht))
+    r_vec = np.array(latLonAlt2ECEF(lat, lon_wrap, ht_wgs84), dtype=np.float64)
     rad_enu = np.array([np.sin(azim)*np.cos(elev), np.cos(azim)*np.cos(elev), np.sin(elev)], \
         dtype=np.float64)
     v_enu = -vel_gnd*rad_enu
@@ -1112,10 +1114,19 @@ def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic
     u_min_ablate = -30.0
 
 
+    def _ecef2MSL(r_in):
+        """ Convert an ECEF position vector to geodetic latitude, longitude and MSL height. """
+
+        lat_in, lon_in, h_wgs84_in = ecef2LatLonAlt(r_in[0], r_in[1], r_in[2])
+        h_msl_in = float(wgs84toMSLHeight(lat_in, lon_in, h_wgs84_in))
+
+        return float(lat_in), float(lon_in), h_msl_in
+
+
     def _derivs(r_in, v_in, u_in):
         """ Evaluate ECEF position, velocity and log-mass derivatives. """
 
-        _, _, h_in = ecef2LatLonAlt(r_in[0], r_in[1], r_in[2])
+        _, _, h_in = _ecef2MSL(r_in)
         rho_in = float(np.exp(np.interp(h_in, ht_tab, log_rho_tab)))
         v_mag = float(np.linalg.norm(v_in))
         k_in = ballistic_coeff*np.exp(-max(u_in, -36.0)/3.0)
@@ -1181,7 +1192,7 @@ def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic
 
         r_new, v_new, u_new = _rk4Step(r_vec, v_vec, u_val, dt_step)
         v_new_mag = float(np.linalg.norm(v_new))
-        _, _, h_new = ecef2LatLonAlt(r_new[0], r_new[1], r_new[2])
+        _, _, h_new = _ecef2MSL(r_new)
 
         # Stop cleanly if the fragment ablates completely
         if (u_new <= u_min_ablate) or (not np.isfinite(v_new_mag)) or (not np.isfinite(u_new)):
@@ -1210,7 +1221,7 @@ def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic
                 length += 0.5*(v_cur + v_sub)*dt_sub
                 v_cur = v_sub
                 t_cur += dt_sub
-                _, _, h_cur = ecef2LatLonAlt(r_vec[0], r_vec[1], r_vec[2])
+                _, _, h_cur = _ecef2MSL(r_vec)
             break
 
         length += 0.5*(v_cur + v_new_mag)*dt_step
@@ -1224,8 +1235,8 @@ def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic
             stop_reason = 'ascending'
             break
 
-    # Convert final ECEF state back to geodetic coordinates and local ground-fixed radiant
-    lat_f, lon_f, ht_f = ecef2LatLonAlt(r_vec[0], r_vec[1], r_vec[2])
+    # Convert final ECEF state back to geodetic MSL coordinates and local ground-fixed radiant
+    lat_f, lon_f, ht_f = _ecef2MSL(r_vec)
     lon_f = float((lon_f + np.pi)%(2.0*np.pi) - np.pi)
     v_f = float(np.linalg.norm(v_vec))
     e_rad, n_rad, u_rad = ecef2ENU(lat_f, lon_f, -v_vec[0], -v_vec[1], -v_vec[2])

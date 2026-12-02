@@ -3744,7 +3744,7 @@ DRAG_TRAJ_PRE_ATM_MAX_DV_FRAC = 0.15
 DRAG_TRAJ_DARKFLIGHT_MAX_HT = 35000.0
 DRAG_TRAJ_DARKFLIGHT_MIN_MASS = 0.01
 DRAG_TRAJ_DARKFLIGHT_END_VEL = 3000.0
-DRAG_TRAJ_DARKFLIGHT_MIN_HT = 15000.0
+DRAG_TRAJ_DARKFLIGHT_MIN_HT = 10000.0
 DRAG_TRAJ_DARKFLIGHT_SIGMA = ABLATION_COEFF_CHONDRITE
 
 # Minimum dynamic pressure (Pa) required to report a dynamical K-change episode
@@ -5251,7 +5251,7 @@ class DragTimingFit(object):
         """ Compute dark-flight initial conditions at the terminal point when the terminal height is below
             DRAG_TRAJ_DARKFLIGHT_MAX_HT (35 km) and the terminal dynamic mass exceeds
             DRAG_TRAJ_DARKFLIGHT_MIN_MASS (10 g), and optionally propagate the fragment by single-body
-            ablation down to propagate_to_vel (3 km/s by default) or ht_min (15 km by default).
+            ablation down to propagate_to_vel (3 km/s by default) or ht_min (10 km by default).
 
         The local radiant azimuth and altitude and the terminal speed relative to the ground are evaluated
         at the terminal position along the gravity-dropped tangent using
@@ -5265,8 +5265,8 @@ class DragTimingFit(object):
             propagate_to_vel: [float or None] Target ground-relative speed (m/s) for single-body ablation
                 propagation down to the end of luminous flight. Set to None to skip propagation.
                 DRAG_TRAJ_DARKFLIGHT_END_VEL (3000 m/s) by default.
-            ht_min: [float] Minimum stopping height for single-body propagation (m).
-                DRAG_TRAJ_DARKFLIGHT_MIN_HT (15000 m) by default.
+            ht_min: [float] Minimum stopping height MSL for single-body propagation (m).
+                DRAG_TRAJ_DARKFLIGHT_MIN_HT (10000 m) by default.
             sigma: [float] Single-body ablation coefficient (s^2/m^2). DRAG_TRAJ_DARKFLIGHT_SIGMA by
                 default.
             atm_table: [tuple] Optional atmosphere profile (table_ht, table_log10_rho) with heights in m

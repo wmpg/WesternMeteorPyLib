@@ -771,12 +771,12 @@ def testPropagateSingleBodyAblation():
 
     # Nominal propagation down to 3 km/s
     res = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, v0, k0, v_end=3000.0, \
-        ht_min=15000.0, sigma=ABLATION_COEFF_CHONDRITE)
+        ht_min=10000.0, sigma=ABLATION_COEFF_CHONDRITE)
 
     assert res['propagated'] is True
     assert res['stop_reason'] == 'velocity'
     assert abs(res['vel_gnd'] - 3000.0) < 2.0
-    assert 15000.0 < res['ht'] < ht0
+    assert 10000.0 < res['ht'] < ht0
     assert res['dt'] > 0.0
     assert res['length'] > 0.0
     assert res['decel'] > 0.0
@@ -796,17 +796,23 @@ def testPropagateSingleBodyAblation():
     assert res_slow['mass_frac'] == 1.0
     assert res_slow['ht'] == ht0
 
-    # Very massive steep body hits the 15 km height limit before slowing to 3 km/s
+    # Very massive steep body hits the 10 km height limit before slowing to 3 km/s
     k_huge = GAMMA_A/(10000.0**(1.0/3.0)*rho_m**(2.0/3.0))
     res_huge = propagateSingleBodyAblation(lat0, lon0, 25000.0, JDT_REF, azim0, np.radians(70.0), \
-        10000.0, k_huge, v_end=3000.0, ht_min=15000.0)
+        10000.0, k_huge, v_end=3000.0, ht_min=10000.0)
     assert res_huge['propagated'] is True
     assert res_huge['stop_reason'] == 'height'
-    assert abs(res_huge['ht'] - 15000.0) < 25.0
+    assert abs(res_huge['ht'] - 10000.0) < 25.0
     assert res_huge['vel_gnd'] > 3000.0
 
+    # MSL datum is preserved across a large geoid undulation (Indian Ocean geoid low ~ -105 m)
+    res_geoid = propagateSingleBodyAblation(np.radians(5.0), np.radians(80.0), 25000.0, JDT_REF, \
+        azim0, np.radians(60.0), 3050.0, k0, v_end=3000.0, ht_min=10000.0)
+    assert res_geoid['propagated'] is True
+    assert 24800.0 < res_geoid['ht'] < 25000.0
+
     # External atmosphere table works in both ascending and descending height order
-    ht_prof = np.linspace(10000.0, 35000.0, 40)
+    ht_prof = np.linspace(8000.0, 35000.0, 40)
     log10_rho_prof = np.log10(1.225*np.exp(-ht_prof/7160.0))
     res_asc = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, v0, k0, \
         atm_table=(ht_prof, log10_rho_prof))
