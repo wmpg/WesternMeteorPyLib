@@ -225,7 +225,7 @@ class ObservationsDatabase(object):
         jdt_ref     : the julian reference date of the trajectory
 
         """
-        cur = self.dbhandle.execute("SELECT obs_id FROM paired_obs WHERE obs_dt=? and status=1".format(), (round(jdt_ref,10),))
+        cur = self.dbhandle.execute("SELECT obs_id FROM paired_obs WHERE obs_dt=? and status=1", (round(jdt_ref,10),))
         return [x[0] for x in cur.fetchall()]
 
     def safeDetachDatabase(self, dbname):
@@ -312,7 +312,7 @@ class ObservationsDatabase(object):
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning('failed to purge observations database'.format())
+                log.warning('failed to purge observations database')
                 log.warning('reason: {}'.format(e))
                 return False
         # if we got this far, the retries failed
@@ -540,7 +540,7 @@ class TrajectoryDatabase(object):
                     log.warning('reason: {}'.format(e))
                     sleep(1)
                 except Exception as e:
-                    log.warning('unable to close traj database'.format())
+                    log.warning('unable to close traj database')
                     log.warning('reason: {}'.format(e))
                     sleep(2)
         # if we got this far, the retries failed
@@ -1504,7 +1504,7 @@ class CandidateDatabase(object):
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                log.warning('failed to purge cand db'.format())
+                log.warning('failed to purge cand db')
                 log.warning(e)
                 return False
         return  False
@@ -1526,7 +1526,7 @@ class CandidateDatabase(object):
             try:
                 self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
                 try:
-                    self.dbhandle.execute('insert or replace into candidates select * from sourcedb.candidates'.format())
+                    self.dbhandle.execute('insert or replace into candidates select * from sourcedb.candidates')
                 except Exception as e:
                     log.warning('skipping  {}'.format(source_db_path))
                     log.warning('reason: {}'.format(e))

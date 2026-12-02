@@ -46,7 +46,7 @@ def getKey(fname):
     for pkey_class in (paramiko.RSAKey, paramiko.ECDSAKey, paramiko.Ed25519Key):
         try:
             key = pkey_class.from_private_key_file(fname)
-            print('keytype was'.format(), pkey_class.__name__)
+            print('keytype was', pkey_class.__name__)
             break
         except Exception as e:
             pass

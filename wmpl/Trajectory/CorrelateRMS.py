@@ -32,7 +32,6 @@ from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase
-# from wmpl.Trajectory.Trajectory import Trajectory
 
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, \
     BIN_EDGE_MARGIN
@@ -486,7 +485,9 @@ class RMSDataHandle(object):
         # Open the candidate database first, as importing the uploads of remote nodes uses it
         self.candidate_db = None
         if mcmode & MCMODE_CANDS or mcmode & MCMODE_PHASE1:
-            daystokeep = daysback if mcmode == MCMODE_CANDS else 999
+            # The stages which consume candidates keep at least the requested lookback, so historical runs are not
+            #   purged before they are solved
+            daystokeep = daysback if mcmode == MCMODE_CANDS else max(999, daysback)
             self.candidate_db = CandidateDatabase(db_dir, keep=daystokeep)
 
             # Clear the flags left by a crashed run, so its candidates are picked up again
@@ -876,7 +877,6 @@ class RMSDataHandle(object):
                 continue
 
             if len(platepars_recalibrated_dict) == 0:
-                #log.info(f"  Skipping {rel_proc_path} due to no observations...")
                 continue
 
             # More accurate check that the night datetime is within the given range of times, if the range is given
@@ -893,7 +893,6 @@ class RMSDataHandle(object):
                 # latest observaton is before the bucket start date.
 
                 if (latest_obs < dt_beg) or (night_dt > dt_end):
-                    # log.info(f'skipping {rel_proc_path} as no relevant observations')
                     continue
 
             if station_code != prev_station:
@@ -915,7 +914,6 @@ class RMSDataHandle(object):
                 obs_dt = jd2Date(cams_met_obs.jdt_ref, dt_obj=True, tzinfo=datetime.timezone.utc)
 
                 if dt_range and (obs_dt < dt_beg or obs_dt > dt_end):
-                    #log.info(f'skipping {cams_met_obs.ff_name} as outside current bucket')
                     continue
 
                 # Get the platepars of all FF files, a meteor joined across FF files has their names
@@ -1599,7 +1597,6 @@ class RMSDataHandle(object):
 
         # Convert the full trajectory object into the reduced trajectory object
         traj_reduced = TrajectoryReduced(None, traj_obj=traj)
-        # log.info(f'cand_id is {traj_reduced.cand_id}')
 
         # If the trajectory failed, keep track of the original reference Julian date, as it might have been
         #   changed during trajectory estimation

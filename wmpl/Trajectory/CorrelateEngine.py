@@ -700,7 +700,6 @@ class TrajectoryCorrelator(object):
         saved_cand_id = traj.cand_id
         log.info("")
         log.info("Solving the trajectory at {}...".format(jd2Date(jdt_ref, dt_obj=True, tzinfo=datetime.timezone.utc).strftime('%Y-%m-%dZ%H:%M:%S.%f')))
-        #log.info(f'cand id is {traj.cand_id}')
 
         # make a note of how many observations are already marked ignored.
         initial_ignore_count = len([obs for obs in traj.observations if obs.ignore_station])
@@ -1026,7 +1025,6 @@ class TrajectoryCorrelator(object):
                 # Reinitialize the observations, rejecting ignored stations
                 for obs in obs_selected:
                     if not obs.ignore_station:
-                        #log.info(f'adding obs_id {obs.obs_id}')
                         traj.infillWithObs(obs)
 
 
@@ -1163,7 +1161,6 @@ class TrajectoryCorrelator(object):
 
             log.info('Saving trajectory....')
             self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, save_phase1=manage_phase1)
-            #log.info(f'cand id is now {traj.cand_id}')
 
             # A Monte Carlo solution only updates the existing row (a child node leaves it to the parent, which
             #   updates it when the upload arrives)
@@ -1462,7 +1459,6 @@ class TrajectoryCorrelator(object):
 
                             # Skip trajectory if there are no new observations
                             if not traj_time_pairs:
-                                #log.info(f'no traj pairs for {traj_reduced.traj_id}')
                                 continue
 
 
@@ -1598,19 +1594,31 @@ class TrajectoryCorrelator(object):
                                     tmp_processing_list, tmp_dt_range = self.dh.dummyProcessingList(unpair_ids)
                                     new_unpaired = self.dh.loadUnpairedObservations(tmp_processing_list, dt_range=tmp_dt_range, verbose=False)
 
-                                    # Normalize the reloaded observations as the others, so the candidate is
-                                    #   kept by the bin of its first detection
-                                    for obs in new_unpaired:
-                                        normalizeObservationTimes(obs)
-                                        unpaired_observations.append(obs)
+                                    # Rebuild only if all observations used by the solution could be reloaded (the
+                                    #   raw inputs may be gone). Otherwise pair them again and extend the solution
+                                    #   instead, below
+                                    reloaded_ids = set(obs.id for obs in new_unpaired)
+                                    if not set(traj_reduced.obs_ids) <= reloaded_ids:
+                                        log.info('  the observations of {} could not be reloaded, extending it '
+                                            'instead'.format(traj_reduced.traj_id))
+                                        self.dh.observations_db.addPairedObservations(unpair_ids, 
+                                            [traj_reduced.jdt_ref]*len(unpair_ids))
 
-                                    log.info('  removing previous candidate for {}'.format(traj_reduced.traj_id))
-                                    if not self.dh.removeCandidate(traj_reduced):
-                                        log.warning('unable to remove candidate'.format())
+                                    else:
 
-                                    log.info('  removing previous solution {}'.format(traj_reduced.traj_id))
-                                    self.dh.removeTrajectory(traj_reduced, remove_phase1=True)
-                                    continue
+                                        # Normalize the reloaded observations as the others, so the candidate is
+                                        #   kept by the bin of its first detection
+                                        for obs in new_unpaired:
+                                            normalizeObservationTimes(obs)
+                                            unpaired_observations.append(obs)
+
+                                        log.info('  removing previous candidate for {}'.format(traj_reduced.traj_id))
+                                        if not self.dh.removeCandidate(traj_reduced):
+                                            log.warning('unable to remove candidate')
+
+                                        log.info('  removing previous solution {}'.format(traj_reduced.traj_id))
+                                        self.dh.removeTrajectory(traj_reduced, remove_phase1=True)
+                                        continue
 
                             # okay, if we get to here, we have a legacy style trajectory without usable obs ids 
                             # so we have to check if we can augment the old solution 
@@ -1947,7 +1955,6 @@ class TrajectoryCorrelator(object):
                     # Init the solver (use the earliest date as the reference)
                     jdt_ref = min([obs_temp.jdt_ref for obs_temp, _, _ in matched_observations])
 
-                    #log.info(f'ref_dt {jd2Date(jdt_ref, dt_obj=True)}')
                     traj = self.initTrajectory(jdt_ref, mc_runs, verbose=verbose)
 
 
@@ -1973,17 +1980,14 @@ class TrajectoryCorrelator(object):
 
                     # If the first time is not 0, normalize times so that the earliest time is 0
                     if t0 != 0.0:
-                        #log.info(f'adjusting by {t0}')
                         # Offset all times by t0
                         for i in range(len(traj.observations)):
                             traj.observations[i].time_data -= t0
-                            # log.info(f'obs jdt_ref is {jd2Date(traj.observations[i].jdt_ref, dt_obj=True)}')
 
                         # Recompute the reference JD to corresponds with t0
                         traj.jdt_ref = traj.jdt_ref + t0/86400.0
 
 
-                    #log.info(f'ref_dt {jd2Date(traj.jdt_ref, dt_obj=True)}')
                     # If this trajectory already failed to be computed, don't try to recompute it again unless
                     #   new observations are added
                     if self.dh.checkTrajIfFailed(traj):
