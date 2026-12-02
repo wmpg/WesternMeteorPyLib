@@ -1737,11 +1737,14 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         type=float, default=25.0)
 
     arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', 
-        help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. It has no effect on the drag-coupled solver used by the correlator. Default is 0.4.',
+        help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. It has no effect on meteors solved with the drag-coupled solver (see --dragfit). Default is 0.4.',
         type=float, default=0.40)
 
     arg_parser.add_argument('-d', '--disablemc', 
         help='Disable Monte Carlo.', action="store_true")
+
+    arg_parser.add_argument('--dragfit', choices=['auto', 'on', 'off'], default='auto',
+        help="Use the drag-coupled trajectory solver. 'auto' (default) uses it only for meteors with an unobserved gap, an entry angle below 10 deg, or a duration longer than 2 s with an end height below 50 km, and the legacy solver for all others. 'on' uses it for all meteors, 'off' for none.")
 
     arg_parser.add_argument('-u', '--uncerttime', 
         help="Compute uncertainties by culling solutions with worse value of the time fit than the LoS solution. This may increase the computation time considerably.", 
@@ -1870,6 +1873,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     trajectory_constraints.save_plots = cml_args.saveplots
     trajectory_constraints.geometric_uncert = not cml_args.uncerttime
     trajectory_constraints.max_stations = max_stations
+    trajectory_constraints.drag_fit_timing = {'auto': 'auto', 'on': True, 'off': False}[cml_args.dragfit]
 
     if cml_args.minerr is not None:
         trajectory_constraints.min_arcsec_err = cml_args.minerr
