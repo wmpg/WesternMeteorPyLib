@@ -433,3 +433,104 @@ def testHarmonicsAreSymmetricAboutTheSpinAxis(realReb):
     assert dv_same < 1e-6
     # The ecliptic pole as the axis is m/s off (measured 5.2 m/s on Winchcombe)
     assert dv_z > 0.5
+
+
+
+### Pre-atmospheric air-column drag velocity correction ###
+
+
+def testTrajectoryPreAtmCorrectionPrecedence(reb):
+    """ Pre-atmospheric correction prefers traj.orbit.dv_pre_atm and falls back cleanly. """
+
+    # Orbit dv_pre_atm takes precedence even when zero, keeping REBOUND aligned with traj.orbit
+    traj_orbit_zero = SimpleNamespace(dv_pre_atm=250.0, orbit=SimpleNamespace(dv_pre_atm=0.0))
+    assert reb.trajectoryPreAtmCorrection(traj_orbit_zero) == 0.0
+
+    # Positive correction on orbit is returned
+    traj_orbit_pos = SimpleNamespace(dv_pre_atm=100.0, orbit=SimpleNamespace(dv_pre_atm=275.5))
+    assert reb.trajectoryPreAtmCorrection(traj_orbit_pos) == pytest.approx(275.5)
+
+    # Fallback to traj.dv_pre_atm when orbit is absent or lacks dv_pre_atm
+    traj_no_orbit = SimpleNamespace(dv_pre_atm=180.0, orbit=None)
+    assert reb.trajectoryPreAtmCorrection(traj_no_orbit) == pytest.approx(180.0)
+
+    traj_legacy_orbit = SimpleNamespace(dv_pre_atm=120.0, orbit=SimpleNamespace())
+    assert reb.trajectoryPreAtmCorrection(traj_legacy_orbit) == pytest.approx(120.0)
+
+    # Legacy pickles without dv_pre_atm or non-finite values default to 0.0
+    assert reb.trajectoryPreAtmCorrection(SimpleNamespace()) == 0.0
+    assert reb.trajectoryPreAtmCorrection(SimpleNamespace(dv_pre_atm=None, orbit=None)) == 0.0
+    assert reb.trajectoryPreAtmCorrection(SimpleNamespace(dv_pre_atm=np.nan, orbit=None)) == 0.0
+    assert reb.trajectoryPreAtmCorrection(SimpleNamespace(dv_pre_atm=np.inf, orbit=None)) == 0.0
+
+
+
+def testTrajectoryInitialStateVectorAddsPreAtmVelocity(reb):
+    """ Initial state vector adds dv_pre_atm along radiant_eci_mini while keeping position fixed. """
+
+    pos = np.array([1.0e6, -2.0e6, 5.0e6])
+    rad = np.array([0.3, -0.4, np.sqrt(1.0 - 0.09 - 0.16)])
+
+    traj = SimpleNamespace(
+        state_vect_mini=pos,
+        radiant_eci_mini=rad,
+        v_init=14000.0,
+        dv_pre_atm=250.0,
+        orbit=SimpleNamespace(dv_pre_atm=250.0),
+    )
+
+    state_vect, dv_pre_atm = reb.trajectoryInitialStateVector(traj)
+
+    assert dv_pre_atm == pytest.approx(250.0)
+    assert np.allclose(state_vect[:3], pos)
+    assert np.allclose(state_vect[3:], 14250.0*rad)
+
+    # Uncorrected legacy trajectory reproduces v_init*radiant_eci_mini exactly
+    traj_legacy = SimpleNamespace(state_vect_mini=pos, radiant_eci_mini=rad, v_init=14000.0)
+    state_legacy, dv_legacy = reb.trajectoryInitialStateVector(traj_legacy)
+
+    assert dv_legacy == 0.0
+    assert np.allclose(state_legacy[:3], pos)
+    assert np.allclose(state_legacy[3:], 14000.0*rad)
+
+
+
+def testReboundSimulateAppliesPreAtmCorrection(realReb):
+    """ Passing a Trajectory with dv_pre_atm integrates from v_init + dv_pre_atm. """
+
+    import copy
+    from wmpl.Config import config
+    from wmpl.Utils.Pickling import loadPickle
+
+    if not os.path.isfile(config.jpl_ephem_file):
+        pytest.skip("DE430 ephemeris not found: {}".format(config.jpl_ephem_file))
+
+    if not os.path.isfile(os.path.join(EXAMPLE_DIR, EXAMPLE_FILE)):
+        pytest.skip("Example trajectory not found")
+
+    traj_base = loadPickle(EXAMPLE_DIR, EXAMPLE_FILE)
+    traj_corr = copy.deepcopy(traj_base)
+    dv_corr = 250.0
+    traj_corr.dv_pre_atm = dv_corr
+    traj_corr.orbit.dv_pre_atm = dv_corr
+
+    # Integrate from the corrected trajectory and from the matching explicit state vector
+    out_traj, _ = realReb.reboundSimulate(
+        None, None, traj=traj_corr, direction="backward", sim_days=10, n_outputs=20, mc_runs=1, n_cpu=1,
+        show_progress=False, random_seed=42)
+
+    x, y, z = traj_base.state_vect_mini
+    vx, vy, vz = (traj_base.v_init + dv_corr)*traj_base.radiant_eci_mini
+    out_explicit, _ = realReb.reboundSimulate(
+        traj_base.jdt_ref, [x, y, z, vx, vy, vz], traj=None, direction="backward", sim_days=10,
+        n_outputs=20, mc_runs=1, n_cpu=1, show_progress=False, random_seed=42)
+
+    # Corrected trajectory run must match the explicit v_init + dv_pre_atm run to machine precision
+    assert out_traj[-1][2].a == pytest.approx(out_explicit[-1][2].a, rel=1e-12)
+    assert out_traj[-1][2].e == pytest.approx(out_explicit[-1][2].e, rel=1e-12)
+
+    # And differ meaningfully from the uncorrected trajectory
+    out_uncorr, _ = realReb.reboundSimulate(
+        None, None, traj=traj_base, direction="backward", sim_days=10, n_outputs=20, mc_runs=1, n_cpu=1,
+        show_progress=False, random_seed=42)
+    assert abs(out_traj[-1][2].a - out_uncorr[-1][2].a) > 0.5

@@ -2277,6 +2277,61 @@ def integrationEpochs(jd_ref_utc, elapsed_days):
 
 
 
+def trajectoryPreAtmCorrection(traj):
+    """ Return the pre-atmospheric air-column drag velocity correction applied to a trajectory (m/s).
+
+    Matches wmpl.Trajectory.Orbit.calcOrbit: reads traj.orbit.dv_pre_atm when present, falling back to
+    traj.dv_pre_atm, and returns 0.0 for older pickles or non-finite values.
+
+    Arguments:
+        traj: [Trajectory] Trajectory object.
+
+    Return:
+        [float] Pre-atmospheric velocity correction (m/s).
+    """
+
+    # Prefer the correction recorded on the orbit so REBOUND stays consistent with traj.orbit
+    dv_pre_atm = None
+    if getattr(traj, "orbit", None) is not None:
+        dv_pre_atm = getattr(traj.orbit, "dv_pre_atm", None)
+
+    if dv_pre_atm is None:
+        dv_pre_atm = getattr(traj, "dv_pre_atm", 0.0)
+
+    if (dv_pre_atm is None) or (not np.isfinite(dv_pre_atm)):
+        return 0.0
+
+    return float(dv_pre_atm)
+
+
+
+def trajectoryInitialStateVector(traj):
+    """ Extract the ECI pre-atmospheric initial state vector from a Trajectory object.
+
+    Adds the applied pre-atmospheric air-column drag velocity correction (dv_pre_atm) to traj.v_init so
+    the vacuum N-body integration starts from the same pre-entry speed (v_inf) used by
+    wmpl.Trajectory.Orbit.calcOrbit.
+
+    Arguments:
+        traj: [Trajectory] Trajectory object.
+
+    Return:
+        (state_vect, dv_pre_atm):
+            - state_vect: [list] ECI state vector [x, y, z, vx, vy, vz] (m and m/s).
+            - dv_pre_atm: [float] Applied pre-atmospheric velocity correction (m/s).
+    """
+
+    # Add any applied pre-atmospheric air-column drag correction to v_init
+    dv_pre_atm = trajectoryPreAtmCorrection(traj)
+    v_entry = traj.v_init + dv_pre_atm
+
+    x, y, z = traj.state_vect_mini
+    vx, vy, vz = v_entry*traj.radiant_eci_mini
+
+    return [x, y, z, vx, vy, vz], dv_pre_atm
+
+
+
 def reboundSimulate(
         julian_date, state_vect, traj=None,
         direction="forward", sim_days=60, n_outputs=500, obj_name="obj", obj_mass=0.0, mc_runs=100,
@@ -2295,7 +2350,8 @@ def reboundSimulate(
 
     Keyword arguments:
         traj: [Trajectory] Trajectory object with the meteoroid data. If given, the julian_date and state_vect
-            arguments will be ignored.
+            arguments will be ignored, and any applied pre-atmospheric velocity correction (dv_pre_atm) is
+            added to traj.v_init so the vacuum integration matches traj.orbit.v_inf.
         direction: [str] Direction of the simulation, either "forward" or "backward".
         sim_days: [float] Length of integration in days, default is 60 days.
         n_outputs: [int] Number of outputs (samples along the simulation), default is 500.
@@ -2364,10 +2420,12 @@ def reboundSimulate(
     # If the trajectory is given, override the julian_date and state_vect arguments
     if traj is not None:
 
-        # Extract the state vector from the trajectory
-        x, y, z = traj.state_vect_mini
-        vx, vy, vz = traj.v_init*traj.radiant_eci_mini
-        state_vect = [x, y, z, vx, vy, vz]
+        # Extract the pre-atmospheric ECI state vector from the trajectory
+        state_vect, dv_pre_atm = trajectoryInitialStateVector(traj)
+
+        if verbose and (dv_pre_atm != 0.0):
+            print("Applying pre-atmospheric velocity correction: {:+.1f} m/s (v_inf = {:.3f} km/s)".format(
+                dv_pre_atm, (traj.v_init + dv_pre_atm)/1000.0))
 
         # Extract the Julian date from the trajectory
         julian_date = traj.jdt_ref
@@ -2808,9 +2866,13 @@ if __name__ == "__main__":
     
     # State the integration span up front, so it is visible while the integration is running and
     # not only in the summary printed at the end
+    dv_pre_atm = trajectoryPreAtmCorrection(traj)
     start_epochs = integrationEpochs(traj.jdt_ref, 0.0)
     print("Integrating {:.2f} days {:s} from the reference epoch {:.6f} JD (TDB) = {:s} UTC.".format(
         sim_days, direction, start_epochs["start_jd_tdb"], start_epochs["start_utc"]))
+    if dv_pre_atm != 0.0:
+        print("Applying pre-atmospheric velocity correction: {:+.1f} m/s (v_inf = {:.3f} km/s).".format(
+            dv_pre_atm, (traj.v_init + dv_pre_atm)/1000.0))
 
     # Run the simulation for the given number of days from the epoch of the trajectory
     t_run_start = time.time()
@@ -3005,6 +3067,9 @@ if __name__ == "__main__":
         else "gravity + GR + Earth J2/J4{:s} + radiation (beta = {:.3e})".format(j2_axis, beta)))
     print("  Start epoch  : {:.6f} JD (TDB)  =  {:s} UTC".format(epochs["start_jd_tdb"], epochs["start_utc"]))
     print("  Final epoch  : {:.6f} JD (TDB)  =  {:s} UTC".format(final_epoch_jd, epochs["final_utc"]))
+    if dv_pre_atm != 0.0:
+        print("  Pre-atm corr : {:+.1f} m/s (v_inf = {:.3f} km/s)".format(
+            dv_pre_atm, (traj.v_init + dv_pre_atm)/1000.0))
     if len(sim_outputs_mc):
         print("  Monte Carlo  : {:d} realizations on {:d} core(s), seed {:d}".format(
             len(sim_outputs_mc), n_cpu, random_seed))
@@ -3323,6 +3388,9 @@ if __name__ == "__main__":
                 nominal_diag["energy_rel_drift"]))
 
         f.write("Integrator: {:s}\n".format(integrator_str))
+        if dv_pre_atm != 0.0:
+            f.write("Pre-atmospheric velocity correction: {:+.1f} m/s (v_inf = {:.5f} km/s)\n".format(
+                dv_pre_atm, (traj.v_init + dv_pre_atm)/1000.0))
         if whfast_warning:
             f.write("\n{:s}\n".format(whfast_warning))
 
@@ -3660,6 +3728,7 @@ if __name__ == "__main__":
             "ephemeris": "horizons" if args.horizons else "local_de430",
             "n_outputs": args.outputs,
             "beta": beta,
+            "dv_pre_atm_ms": dv_pre_atm,
             "start_epoch_jd_tdb": epochs["start_jd_tdb"],
             "start_epoch_jd_utc": epochs["start_jd_utc"],
             "final_epoch_jd_tdb": final_epoch_jd,
