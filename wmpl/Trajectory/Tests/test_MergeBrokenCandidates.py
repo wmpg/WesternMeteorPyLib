@@ -1,9 +1,6 @@
 """ Tests of the merging of correlator candidates which share observations: candidates are merged in groups,
     so the merging does not depend on the order of the candidates, two shared observations are enough to merge
     them, and one shared observation needs close radiants.
-
-Run with pytest:
-    python -m pytest wmpl/Trajectory/Tests/test_MergeBrokenCandidates.py -v
 """
 
 from __future__ import print_function, division, absolute_import

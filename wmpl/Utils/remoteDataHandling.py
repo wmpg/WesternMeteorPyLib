@@ -45,6 +45,7 @@ UPLOAD_COMPLETE_MARKER = 'upload_complete'
 DB_UPLOAD_PENDING_MARKER = 'db_upload_pending'
 
 
+
 def getKey(fname):
     """ Load a private SSH key, trying the RSA, ECDSA and Ed25519 key types in turn.
 
@@ -65,7 +66,11 @@ def getKey(fname):
             pass
     return key
 
+
+
 class RemoteNode(object):
+    """ Representation of a remote child node for distributed trajectory processing. """
+
     def __init__(self, nodename, dirpath, capacity, mode, active=False):
         """ A node which takes part in distributed trajectory processing.
 
@@ -88,7 +93,10 @@ class RemoteNode(object):
         self.active = active
 
 
+
 class RemoteDataHandler(object):
+    """ SFTP data exchange handler between parent and child processing nodes. """
+
     def __init__(self, cfg_file):
         """ Data exchange between the parent and the child nodes. Reads the remote configuration file and
             sets up the parent or the child mode.
@@ -100,8 +108,8 @@ class RemoteDataHandler(object):
         self.initialised = False
         if not os.path.isfile(cfg_file):
             log.warning('unable to find {}, not enabling remote processing'.format(cfg_file))
-            return 
-        
+            return
+
         self.nodenames = None
         self.nodes = None
         self.capacity = None
@@ -118,21 +126,22 @@ class RemoteDataHandler(object):
         if not cfg.has_option('mode', 'mode'):
             log.warning('remote cfg: [mode] section/key missing, not enabling remote processing')
             self.mode = 'none'
-            return        
+            return
         self.mode = cfg['mode']['mode'].lower()
-        self.mode = 'parent' if self.mode=='master' else self.mode
+        self.mode = 'parent' if self.mode == 'master' else self.mode
         if self.mode not in ['master', 'child', 'parent']:
             log.warning('remote cfg: mode must be parent or child, not enabling remote processing')
-            return 
+            return
         if self.mode == 'master' or self.mode == 'parent':
             if 'children' not in cfg.sections():
                 log.warning('remote cfg: children section missing, not enabling remote processing')
-                return 
-            
+                return
+
             # Create a list of available nodes, disabling any that are malformed in the config file
             self.nodenames = [k for k in cfg['children'].keys()]
             self.nodes = [k.split(',') for k in cfg['children'].values()]
-            self.nodes = [RemoteNode(nn,x[0],x[1],x[2]) for nn,x in zip(self.nodenames,self.nodes) if len(x)==3]
+            self.nodes = [RemoteNode(nn, x[0], x[1], x[2]) for nn, x in zip(self.nodenames, \
+                self.nodes) if len(x) == 3]
             for i in range(0, len(self.nodes)):
                 # Make sure the node's files are accessible
                 sts = False
@@ -143,28 +152,31 @@ class RemoteDataHandler(object):
                     self.nodes[i].capacity = 0
                 if not sts:
                     self.nodes[i].capacity = 0
-                    
+
             self.nodes.append(RemoteNode('localhost', None, -1, -1))
-            self.nodes = [n for n in self.nodes if n.capacity!=0 and n.mode!=0]
+            self.nodes = [n for n in self.nodes if n.capacity != 0 and n.mode != 0]
             activenodes = [n.nodename for n in self.nodes]
             log.info(' using nodes {}'.format(activenodes))
         else:
             # Child mode
-            if 'sftp' not in cfg.sections() or 'key' not in cfg['sftp'] or 'host' not in cfg['sftp'] or 'user' not in cfg['sftp']:
+            if 'sftp' not in cfg.sections() or 'key' not in cfg['sftp'] or 'host' not in cfg['sftp'] \
+                or 'user' not in cfg['sftp']:
                 log.warning('remote cfg: sftp user, key or host missing, not enabling remote processing')
                 return
-            
+
             self.host = cfg['sftp']['host']
             self.user = cfg['sftp']['user']
             self.key = os.path.normpath(os.path.expanduser(cfg['sftp']['key']))
             if 'port' not in cfg['sftp']:
                 self.port = 22
-            else: 
+            else:
                 self.port = int(cfg['sftp']['port'])
 
         self.initialised = True
-        return 
-    
+        return
+
+
+
     def getSFTPConnection(self, verbose=False):
         """ Connect to the parent node over SFTP, if not already connected.
 
@@ -177,16 +189,16 @@ class RemoteDataHandler(object):
 
         if not self.initialised:
             return False
-        
+
         if self.sftp_client:
             return True
-        
+
         log.info('Connecting to {}:{} as {}....'.format(self.host, self.port, self.user))
 
         if not os.path.isfile(os.path.expanduser(self.key)):
             log.warning('ssh keyfile {} missing'.format(self.key))
             return False
-        
+
         self.ssh_client = paramiko.SSHClient()
         if verbose:
             log.info('created paramiko ssh client....')
@@ -204,7 +216,7 @@ class RemoteDataHandler(object):
         try:
             if verbose:
                 log.info('connecting....')
-            self.ssh_client.connect(hostname=self.host, username=self.user, port=self.port, 
+            self.ssh_client.connect(hostname=self.host, username=self.user, port=self.port, \
                 pkey=pkey, look_for_keys=False, timeout=10)
             if verbose:
                 log.info('connected....')
@@ -212,27 +224,31 @@ class RemoteDataHandler(object):
             if verbose:
                 log.info('created client')
             return True
-        
+
         except Exception as e:
 
             log.warning('sftp connection to remote host failed')
             log.warning(e)
             self.closeSFTPConnection()
             return False
-        
+
+
+
     def closeSFTPConnection(self):
         """ Close the SFTP and the SSH connections. """
 
         if self.sftp_client:
             self.sftp_client.close()
             self.sftp_client = None
-        if self.ssh_client: 
+        if self.ssh_client:
             self.ssh_client.close()
             self.ssh_client = None
         return
-    
+
     ########################################################
     # Functions used by the client nodes
+
+
 
     def putWithRetry(self, local_name, rem_name):
         """ Upload a file to the parent node. A temporary name is used, which is then renamed, because the
@@ -249,8 +265,8 @@ class RemoteDataHandler(object):
         if not os.path.isfile(local_name):
             return False
         temp_rem_name = '{}.filepart'.format(rem_name)
-        errmsg = ''
-        for i in range(10): 
+        errmsg = ""
+        for i in range(10):
             try:
                 # Put the file under the temporary name and then rename it, retrying if this fails
                 self.sftp_client.put(local_name, temp_rem_name)
@@ -261,7 +277,7 @@ class RemoteDataHandler(object):
                     self.sftp_client.remove(rem_name)
                 except Exception:
                     pass
-                try:                    
+                try:
                     self.sftp_client.rename(temp_rem_name, rem_name)
                     return True
                 except Exception as e:
@@ -269,9 +285,12 @@ class RemoteDataHandler(object):
             except Exception as e:
                 errmsg = e
             time.sleep(1)
-        log.warning('upload of {} failed after 10 retries, will be re-attempted on the next loop'.format(local_name))
+        log.warning('upload of {} failed after 10 retries, will be re-attempted on the next loop'.format( \
+            local_name))
         log.warning('reason: {}'.format(errmsg))
         return False
+
+
 
     def getWithRetry(self, rem_name, local_name):
         """ Retrieve a file from the parent node, retrying up to ten times. The remote file is not removed,
@@ -286,8 +305,8 @@ class RemoteDataHandler(object):
             [bool] True if the download succeeded, False otherwise.
         """
 
-        errmsg = ''
-        for i in range(10): 
+        errmsg = ""
+        for i in range(10):
             try:
                 self.sftp_client.get(rem_name, local_name)
                 return True
@@ -297,7 +316,9 @@ class RemoteDataHandler(object):
         log.warning('download of {} failed after 10 retries'.format(rem_name))
         log.warning('reason: {}'.format(errmsg))
         return False
-    
+
+
+
     def collectRemoteData(self, datatype, output_dir, verbose=False):
         """ Collect the trajectory or candidate pickles from the parent node for local processing.
 
@@ -315,14 +336,14 @@ class RemoteDataHandler(object):
         if not self.initialised or not self.getSFTPConnection(verbose=verbose):
             return False
 
-        for pth in ['files', 'files/candidates', 'files/phase1', 'files/trajectories', 
-                    'files/candidates/processed','files/phase1/processed']:
+        for pth in ['files', 'files/candidates', 'files/phase1', 'files/trajectories', \
+            'files/candidates/processed', 'files/phase1/processed']:
             try:
                 self.sftp_client.mkdir(pth)
                 self.sftp_client.chmod(pth, 0o777)
             except Exception:
                 pass
-        
+
         try:
             download_list = []
             rem_dir = 'files/{}'.format(datatype)
@@ -332,7 +353,7 @@ class RemoteDataHandler(object):
                 log.info('no data available at this time')
                 self.closeSFTPConnection()
                 return False
-            
+
             local_dir = os.path.join(output_dir, datatype)
             if not os.path.isdir(local_dir):
                 os.makedirs(local_dir, exist_ok=True)
@@ -348,13 +369,16 @@ class RemoteDataHandler(object):
                     download_list.append(trajfile)
 
             if num_received > 0:
-                open(os.path.join(output_dir, 'processed_{}.txt'.format(datatype)),'w').write('\n'.join(download_list))
+                open(os.path.join(output_dir, 'processed_{}.txt'.format(datatype)), \
+                    'w').write('\n'.join(download_list))
         except Exception as e:
             log.warning('Problem with download')
             log.info(e)
 
         self.closeSFTPConnection()
         return True
+
+
 
     def pendingUpload(self, source_dir, db_dir=None):
         """ Check whether there is any output waiting to be uploaded to the parent node, i.e. processed
@@ -394,7 +418,10 @@ class RemoteDataHandler(object):
 
         return False
 
-    def uploadToRemote(self, source_dir, db_dir=None, db_names=('observations', 'trajectories'), verbose=False):
+
+
+    def uploadToRemote(self, source_dir, db_dir=None, db_names=('observations', 'trajectories'), \
+        verbose=False):
         """ Upload the trajectory pickles and reports to the parent node for integration into the solved
             dataset, together with the processed candidates and phase1 inputs, the phase1 solutions and the
             databases.
@@ -417,13 +444,13 @@ class RemoteDataHandler(object):
             db_dir = source_dir
 
         if not self.initialised or not self.getSFTPConnection(verbose=verbose):
-            return 
+            return
 
         # Overall success flag, which any failed upload sets to False
         success_flag = True
 
-        for pth in ['files', 'files/candidates', 'files/phase1', 'files/trajectories', 
-                    'files/candidates/processed','files/phase1/processed']:
+        for pth in ['files', 'files/candidates', 'files/phase1', 'files/trajectories', \
+            'files/candidates/processed', 'files/phase1/processed']:
             try:
                 self.sftp_client.mkdir(pth)
                 self.sftp_client.chmod(pth, 0o777)
@@ -438,7 +465,7 @@ class RemoteDataHandler(object):
                 i = 0
                 if not os.path.isfile(os.path.join(source_dir, 'processed_{}.txt'.format(datatype))):
                     continue
-                fils = open(os.path.join(source_dir, 'processed_{}.txt'.format(datatype)),'r').readlines()
+                fils = open(os.path.join(source_dir, 'processed_{}.txt'.format(datatype)), 'r').readlines()
                 failed_names = []
                 for local_name in fils:
                     local_name = local_name.strip()
@@ -459,12 +486,14 @@ class RemoteDataHandler(object):
                     try:
                         self.sftp_client.remove('files/{}/{}'.format(datatype, local_name))
                     except Exception:
-                        log.warning('unable to remove {} from server, it will be processed again on the next pass'.format(local_name))
+                        log.warning('unable to remove {} from server, it will be processed again on the ' \
+                            'next pass'.format(local_name))
                     if os.path.isfile(local_full_name):
                         try:
                             os.remove(local_full_name)
                         except Exception:
-                            log.warning('unable to remove local {}, it will be processed again on the next pass'.format(local_name))
+                            log.warning('unable to remove local {}, it will be processed again on the next ' \
+                                'pass'.format(local_name))
                     i += 1
                 if i > 0:
                     log.info('uploaded {} processed {}'.format(i, datatype))
@@ -474,7 +503,7 @@ class RemoteDataHandler(object):
                 if failed_names:
                     with open(receipt_file, 'w') as f:
                         f.write('\n'.join(failed_names) + '\n')
-                    log.info("{:d} processed {:s} did not upload, will retry on next loop".format(
+                    log.info("{:d} processed {:s} did not upload, will retry on next loop".format( \
                         len(failed_names), datatype))
                 else:
                     os.remove(receipt_file)
@@ -483,7 +512,7 @@ class RemoteDataHandler(object):
         #   the local copies
         phase1_dir = os.path.join(source_dir, 'phase1')
         if os.path.isdir(phase1_dir):
-            i=0
+            i = 0
             fils = os.listdir(phase1_dir)
             for fil in [f for f in fils if '.pickle' in f]:
                 local_ph1_name = os.path.join(phase1_dir, fil)
@@ -492,8 +521,9 @@ class RemoteDataHandler(object):
                 rem_ph1_name = 'files/phase1/{}'.format(fil)
                 if verbose:
                     log.info('uploading {} to {}'.format(local_name, rem_ph1_name))
+
                 # If the upload is successful, we can delete the local file
-                if self.putWithRetry(local_ph1_name, rem_ph1_name): 
+                if self.putWithRetry(local_ph1_name, rem_ph1_name):
                     os.remove(local_ph1_name)
                     i += 1
                 else:
@@ -505,8 +535,8 @@ class RemoteDataHandler(object):
                 log.info('some files didnt upload, will retry on next loop')
 
         # Upload any data in the 'trajectories' folder, flattening it to make it simpler to handle
-        i=0
-        
+        i = 0
+
         traj_dir = os.path.join(source_dir, 'trajectories')
         if os.path.isdir(traj_dir):
             for (dirpath, dirnames, filenames) in os.walk(traj_dir):
@@ -546,23 +576,24 @@ class RemoteDataHandler(object):
                     if traj_success_flag:
                         marker_name = os.path.join(dirpath, UPLOAD_COMPLETE_MARKER)
                         open(marker_name, 'w').close()
-                        if not self.putWithRetry(marker_name, "{:s}/{:s}".format(rem_path, UPLOAD_COMPLETE_MARKER)):
+                        if not self.putWithRetry(marker_name, "{:s}/{:s}".format(rem_path, \
+                            UPLOAD_COMPLETE_MARKER)):
                             traj_success_flag = False
 
                     # Remove the local files if this trajectory uploaded, otherwise set the overall status
                     #   to False
-                    if traj_success_flag: 
+                    if traj_success_flag:
                         shutil.rmtree(dirpath, ignore_errors=True)
-                    else: 
+                    else:
                         log.info('some files didnt upload, will retry on next loop')
                         success_flag = traj_success_flag
 
-            
+
             if i > 0:
                 log.info('uploaded {} trajectories'.format(i))
 
             # If everything uploaded, remove the entire 'trajectories' folder
-            if success_flag: 
+            if success_flag:
                 shutil.rmtree(traj_dir, ignore_errors=True)
 
         # Upload the databases with a random name for uniqueness on the server side, marking the status
@@ -605,7 +636,9 @@ class RemoteDataHandler(object):
         self.closeSFTPConnection()
 
         return success_flag
-    
+
+
+
     def setStopFlag(self, verbose=False):
         """ Set the stop flag on the parent node, which tells the parent to stop assigning data to this
             child.
@@ -615,17 +648,19 @@ class RemoteDataHandler(object):
         """
 
         if not self.initialised or not self.getSFTPConnection():
-            return 
+            return
         try:
-            readyfile = os.path.join(os.getenv('TMP', default='/tmp'),'stop')
-            open(readyfile,'w').write('stop')
-            self.sftp_client.put(readyfile, 'files/stop')                      
+            readyfile = os.path.join(os.getenv('TMP', default='/tmp'), 'stop')
+            open(readyfile, 'w').write('stop')
+            self.sftp_client.put(readyfile, 'files/stop')
         except Exception:
             log.warning('unable to set stop flag, parent will continue to assign data')
         time.sleep(2)
         self.closeSFTPConnection()
         log.info('set stop flag')
         return
+
+
 
     def clearStopFlag(self, verbose=False):
         """ Remove the stop flag from the parent node, so the parent assigns data to this child again.
@@ -635,7 +670,7 @@ class RemoteDataHandler(object):
         """
 
         if not self.initialised or not self.getSFTPConnection():
-            return 
+            return
         try:
             self.sftp_client.remove('files/stop')
             log.info('removed stop flag')

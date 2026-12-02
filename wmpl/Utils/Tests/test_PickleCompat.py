@@ -163,6 +163,7 @@ def testBothSpellingsOfUncertaintiesArePresent():
         "the two spellings must be the same object, not two copies that can drift apart"
 
 
+
 def testSavePickleSurvivesAnyFileName(tmp_path):
     """ Verify that savePickle writes through a temporary file that never collides with the target name,
         stays invisible to correlator globs for '*.pickle*', and is not left behind.
@@ -190,6 +191,7 @@ def testSavePickleSurvivesAnyFileName(tmp_path):
     savePickle({"v": 2}, tmp_dir, "t.pickle")
     assert loadPickle(tmp_dir, "t.pickle") == {"v": 2}
     assert os.listdir(tmp_dir) == ["t.pickle"]
+
 
 
 def testLoadBackFillsTheLbfgsbCutoff(tmp_path):
@@ -241,10 +243,10 @@ if __name__ == "__main__":
         testStoredTrajectoryKeepsItsAttributeNames,
         testStoredObservationsKeepTheirAttributeNames,
         testBothSpellingsOfUncertaintiesArePresent,
-        testOrbitSurvivesTheRoundTrip,
-        testLoadBackFillsTheLegacyMisspelling,
-        testSavePickleSurvivesAnyFileName,
-        testLoadBackFillsTheLbfgsbCutoff,
+        testOrbitSurvivesTheRoundTrip, \
+        testLoadBackFillsTheLegacyMisspelling, \
+        testSavePickleSurvivesAnyFileName, \
+        testLoadBackFillsTheLbfgsbCutoff, \
         ]
 
     tmp_holder = tempfile.mkdtemp()
@@ -253,7 +255,7 @@ if __name__ == "__main__":
     for test_func in test_functions:
 
         try:
-            if test_func in (testLoadBackFillsTheLegacyMisspelling, testSavePickleSurvivesAnyFileName,
+            if test_func in (testLoadBackFillsTheLegacyMisspelling, testSavePickleSurvivesAnyFileName, \
                              testLoadBackFillsTheLbfgsbCutoff):
                 test_func(tmp_holder)
             else:

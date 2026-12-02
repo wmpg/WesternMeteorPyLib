@@ -78,6 +78,7 @@ def splitTrajFilePath(traj_file_path):
 ############################################################
 
 
+
 class ObservationsDatabase(object):
     """ A class to handle the sqlite observations database transparently. """
 
@@ -112,6 +113,8 @@ class ObservationsDatabase(object):
         con.execute('CREATE TABLE IF NOT EXISTS migration_meta(key VARCHAR UNIQUE, value VARCHAR)')
         self._commitObsDatabase()
 
+
+
     def setMigrationState(self, state):
         """ Record the JSON migration state in the observations database.
 
@@ -135,6 +138,8 @@ class ObservationsDatabase(object):
                 return False
         return False
 
+
+
     def _commitObsDatabase(self):
         """ Commit the observations database. This function exists so we can do lazy writes. """
 
@@ -143,7 +148,9 @@ class ObservationsDatabase(object):
             self.dbhandle.execute('pragma wal_checkpoint(TRUNCATE)')
         except Exception:
             self.dbhandle.execute('pragma wal_checkpoint(PASSIVE)')
-        return 
+        return
+
+
 
     def closeObsDatabase(self):
         """ Close the database, making sure we commit any pending updates. """
@@ -152,7 +159,9 @@ class ObservationsDatabase(object):
             self._commitObsDatabase()
             self.dbhandle.close()
             self.dbhandle = None
-        return 
+        return
+
+
 
     def checkObsPaired(self, obs_id, verbose=False):
         """ Check if an observation is already marked paired, i.e. if there is an observation with the
@@ -174,7 +183,9 @@ class ObservationsDatabase(object):
             paired = False
         if verbose:
             log.info('{} is {}'.format(obs_id, "Paired" if paired else "Unpaired"))
-        return paired 
+        return paired
+
+
 
     def addPairedObservations(self, obs_ids, jdt_refs, verbose=False):
         """ Add or update a list of paired observations, setting status = 1.
@@ -193,28 +204,31 @@ class ObservationsDatabase(object):
         if obs_ids is None or jdt_refs is None or len(jdt_refs) != len(obs_ids):
             log.warning('malformed observations data')
             return False
-        
+
         vals = []
         for obs_id, jdt_ref in zip(obs_ids, jdt_refs):
-            vals.append({"obs_id":obs_id, "obs_dt":jdt_ref, "status":1})        
+            vals.append({"obs_id": obs_id, "obs_dt": jdt_ref, "status": 1})
 
         if verbose:
             log.info('adding {} to paired_obs table'.format(obs_ids))
         for retry in range(10):
             try:
-                self.dbhandle.executemany('insert or replace into paired_obs values(:obs_id, :obs_dt, :status)', vals)
+                self.dbhandle.executemany('insert or replace into paired_obs values(:obs_id, :obs_dt, ' \
+                    ':status)', vals)
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed add paired_obs  {}, try {}/10'.format(vals, retry+1))
+                log.warning('failed add paired_obs  {}, try {}/10'.format(vals, retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('unable to insert paired ops')
                 log.warning(e)
                 return False
+
         # If we get this far, the retries failed but no other error occurred
         return  False
+
 
 
     def unpairObs(self, obs_ids, verbose=False):
@@ -240,19 +254,23 @@ class ObservationsDatabase(object):
             log.info('unpairing {}'.format(obs_ids))
         for retry in range(10):
             try:
-                self.dbhandle.execute('update paired_obs set status = 0 where obs_id in ({})'.format(qmarks[:-1]), obs_ids)
+                self.dbhandle.execute('update paired_obs set status = 0 where obs_id in ({})'.format( \
+                    qmarks[:-1]), obs_ids)
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to update {} in database, try {}/10'.format(obs_ids, retry+1))
+                log.warning('failed to update {} in database, try {}/10'.format(obs_ids, retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('failed to unpair {}'.format(obs_ids))
                 log.warning('reason: {}'.format(e))
                 return False
+
         # If we get to here, the retries failed
-        return False   
+        return False
+
+
 
     def getLinkedObservations(self, jdt_ref):
         """ Return a list of observation IDs linked with a trajectory, based on the jdt_ref of the
@@ -265,8 +283,11 @@ class ObservationsDatabase(object):
             [list] Observation IDs linked with the trajectory.
         """
 
-        cur = self.dbhandle.execute("SELECT obs_id FROM paired_obs WHERE obs_dt=? and status=1", (round(jdt_ref,10),))
+        cur = self.dbhandle.execute("SELECT obs_id FROM paired_obs WHERE obs_dt=? and status=1", \
+            (round(jdt_ref, 10),))
         return [x[0] for x in cur.fetchall()]
+
+
 
     def safeDetachDatabase(self, dbname):
         """ Detach an attached database, ignoring any errors.
@@ -279,6 +300,8 @@ class ObservationsDatabase(object):
             self.dbhandle.execute("detach database '{}'".format(dbname))
         except Exception:
             pass
+
+
 
     def archiveObsDatabase(self, db_path, arch_prefix, archdate_jd):
         """ Archive the records older than archdate_jd to a database {arch_prefix}_observations.db.
@@ -313,17 +336,19 @@ class ObservationsDatabase(object):
                     archdb.closeObsDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
                     self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
+
                     # Check the table exists before trying to copy from it
-                    res = self.dbhandle.execute("SELECT count(name) FROM archdb.sqlite_master WHERE name='paired_obs'").fetchall()
+                    res = self.dbhandle.execute("SELECT count(name) FROM archdb.sqlite_master WHERE " \
+                        "name='paired_obs'").fetchall()
                     if res[0][0] > 0:
                         self.dbhandle.execute('insert or replace into archdb.paired_obs '\
-                                              'select obs_id, obs_dt, status from paired_obs where obs_dt < ?', 
-                                              (archdate_jd,))
+                            'select obs_id, obs_dt, status from paired_obs where obs_dt < ?', \
+                            (archdate_jd,))
                     self.dbhandle.commit()
                     self.dbhandle.execute("detach database 'archdb'")
-                return self.purgeObsDatabase(archdate_jd=archdate_jd) 
+                return self.purgeObsDatabase(archdate_jd=archdate_jd)
             except sqlite3.OperationalError as e:
-                log.warning('failed to archive observations, try {}/10'.format(retry+1))
+                log.warning('failed to archive observations, try {}/10'.format(retry + 1))
                 log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
@@ -334,10 +359,13 @@ class ObservationsDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 return False
+
         # If we got this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('archdb')
         return  False
+
+
 
     def purgeObsDatabase(self, archdate_jd=None):
         """ Purge the records from before a specified julian date.
@@ -356,21 +384,25 @@ class ObservationsDatabase(object):
 
         for retry in range(10):
             try:
-                res = self.dbhandle.execute('select count(*) from paired_obs where obs_dt < ?', (archdate_jd,)).fetchall()
+                res = self.dbhandle.execute('select count(*) from paired_obs where obs_dt < ?', \
+                    (archdate_jd,)).fetchall()
                 log.info('  purging {} records from paired_obs'.format(res[0][0]))
                 self.dbhandle.execute('delete from paired_obs where obs_dt < ?', (archdate_jd,))
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to purge observations database, try {}/10'.format(retry+1))
+                log.warning('failed to purge observations database, try {}/10'.format(retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('failed to purge observations database')
                 log.warning('reason: {}'.format(e))
                 return False
+
         # If we got this far, the retries failed
         return  False
+
+
 
     def copyObsJsonRecords(self, paired_obs, dt_range):
         """ Copy the data from the legacy JSON database to the new database between the dates specified
@@ -435,6 +467,8 @@ class ObservationsDatabase(object):
         log.info('-----------------------------')
         return
 
+
+
     def mergeObsDatabase(self, source_db_path):
         """ Merge in the records from another database, for example from a remote node.
 
@@ -452,7 +486,8 @@ class ObservationsDatabase(object):
         for retry in range(10):
             try:
                 self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
-                rws = self.dbhandle.execute("SELECT count(name) FROM sourcedb.sqlite_master WHERE name='paired_obs'").fetchall()
+                rws = self.dbhandle.execute("SELECT count(name) FROM sourcedb.sqlite_master WHERE " \
+                    "name='paired_obs'").fetchall()
                 if rws[0][0] == 0:
                     # The table is missing so there is nothing to do
                     log.info('  no records in {} to merge'.format(source_db_path))
@@ -460,13 +495,13 @@ class ObservationsDatabase(object):
                     # Observations which the parent unpaired (to rebuild their trajectory) stay unpaired, so a
                     #   replayed child snapshot cannot pair them again
                     self.dbhandle.execute('insert or replace into paired_obs ' \
-                                          'select obs_id, obs_dt, status from sourcedb.paired_obs where obs_id not in ' \
-                                          '(select obs_id from paired_obs where status=0)')
+                        'select obs_id, obs_dt, status from sourcedb.paired_obs where obs_id not in ' \
+                        '(select obs_id from paired_obs where status=0)')
                 self.dbhandle.commit()
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to merge paired_obs from {}, try {}/10'.format(source_db_path, retry+1))
+                log.warning('failed to merge paired_obs from {}, try {}/10'.format(source_db_path, retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
                 self.dbhandle.commit()
@@ -477,6 +512,7 @@ class ObservationsDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
                 return False
+
         # If we got this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('sourcedb')
@@ -484,6 +520,7 @@ class ObservationsDatabase(object):
 
 
 ############################################################
+
 
 
 class TrajectoryDatabase(object):
@@ -506,6 +543,7 @@ class TrajectoryDatabase(object):
         db_full_name = os.path.join(db_path, '{}'.format(db_name))
         log.info('opening database {}'.format(db_full_name))
         con = sqlite3.connect(db_full_name)
+
         # Use write-ahead logging to allow a writer and multiple concurrent readers
         con.execute('pragma journal_mode=wal')
         if purge_records:
@@ -521,7 +559,7 @@ class TrajectoryDatabase(object):
                         jdt_ref REAL UNIQUE,
                         traj_id VARCHAR UNIQUE,
                         traj_file_path VARCHAR,
-                        participating_stations VARCHAR, 
+                        participating_stations VARCHAR,
                         ignored_stations VARCHAR,
                         radiant_eci_mini VARCHAR,
                         state_vect_mini VARCHAR,
@@ -530,12 +568,12 @@ class TrajectoryDatabase(object):
                         gravity_factor REAL,
                         v0z REAL,
                         v_avg REAL,
-                        rbeg_jd REAL, 
+                        rbeg_jd REAL,
                         rend_jd REAL,
-                        rbeg_lat REAL, 
-                        rbeg_lon REAL, 
+                        rbeg_lat REAL,
+                        rbeg_lon REAL,
                         rbeg_ele REAL,
-                        rend_lat REAL, 
+                        rend_lat REAL,
                         rend_lon REAL,
                         rend_ele REAL,
                         obs_ids VARCHAR,
@@ -550,9 +588,9 @@ class TrajectoryDatabase(object):
                 log.info('create table failed_trajectories')
             con.execute("""CREATE TABLE failed_trajectories(
                         jdt_ref REAL UNIQUE,
-                        traj_id VARCHAR, 
+                        traj_id VARCHAR,
                         traj_file_path VARCHAR,
-                        participating_stations VARCHAR, 
+                        participating_stations VARCHAR,
                         ignored_stations VARCHAR,
                         radiant_eci_mini VARCHAR,
                         state_vect_mini VARCHAR,
@@ -563,14 +601,17 @@ class TrajectoryDatabase(object):
                         ign_obs_ids VARCHAR,
                         status INTEGER,
                         cand_id VARCHAR) """)
-   
+
         con.execute('CREATE TABLE IF NOT EXISTS rejected_obs(' \
             'traj_id VARCHAR, obs_id VARCHAR, UNIQUE(traj_id, obs_id))')
         con.commit()
         self.dbhandle = con
+
         # Update the table structure as needed, as it may change between versions
         self.checkAndAddNewCols()
         return
+
+
 
     def checkAndAddNewCols(self):
         """ Add any new columns missing from the trajectories and failed_trajectories tables. """
@@ -585,6 +626,8 @@ class TrajectoryDatabase(object):
                     self.dbhandle.execute('alter table {} add {} {}'.format(table_name, col_name, col_type))
         self.dbhandle.commit()
         return
+
+
 
     def _commitTrajDatabase(self, verbose=False):
         """ Commit the trajectory database. This function exists so we can do lazy writes.
@@ -603,7 +646,9 @@ class TrajectoryDatabase(object):
                 self.dbhandle.execute('pragma wal_checkpoint(PASSIVE)')
             except Exception:
                 pass
-        return 
+        return
+
+
 
     def closeTrajDatabase(self, verbose=False):
         """ Close the database, making sure we commit any pending updates.
@@ -620,17 +665,20 @@ class TrajectoryDatabase(object):
                     self._commitTrajDatabase(verbose=verbose)
                     self.dbhandle.close()
                     self.dbhandle = None
-                    return 
+                    return
                 except sqlite3.OperationalError as e:
-                    log.warning('failed to commit and close {}, try {}/10'.format(self.db_name, retry+1))
+                    log.warning('failed to commit and close {}, try {}/10'.format(self.db_name, retry + 1))
                     log.warning('reason: {}'.format(e))
                     sleep(1)
                 except Exception as e:
                     log.warning('unable to close traj database')
                     log.warning('reason: {}'.format(e))
                     sleep(2)
+
         # If we got this far, the retries failed
-        return 
+        return
+
+
 
     def checkTrajIfFailed(self, traj_reduced, verbose=False):
         """ Check if a trajectory was marked failed.
@@ -667,6 +715,8 @@ class TrajectoryDatabase(object):
                 return True
         return False
 
+
+
     def _prepareTrajValues(self, traj_reduced, failed=False, stsflag=1):
         """ Convert a reduced trajectory into a dictionary of SQLite-compatible column values.
 
@@ -687,7 +737,7 @@ class TrajectoryDatabase(object):
         rel_path = None
         if hasattr(traj_reduced, 'traj_file_path') and traj_reduced.traj_file_path:
             _, rel_path = splitTrajFilePath(traj_reduced.traj_file_path)
-        vals['traj_file_path'] = rel_path if rel_path is not None else ''
+        vals['traj_file_path'] = rel_path if rel_path is not None else ""
 
         # Generate a deterministic unique ID for legacy non-failed trajectories missing traj_id
         raw_traj_id = getattr(traj_reduced, 'traj_id', None)
@@ -695,7 +745,7 @@ class TrajectoryDatabase(object):
             if failed:
                 vals['traj_id'] = 'None'
             else:
-                path_key = vals['traj_file_path'] or str(getattr(traj_reduced, 'traj_file_path', ''))
+                path_key = vals['traj_file_path'] or str(getattr(traj_reduced, 'traj_file_path', ""))
                 path_hash = hashlib.md5(path_key.encode('utf-8')).hexdigest()[:8]
                 jdt_val = getattr(traj_reduced, 'jdt_ref', None)
                 if jdt_val is not None:
@@ -732,6 +782,8 @@ class TrajectoryDatabase(object):
 
         return vals
 
+
+
     def addTrajectory(self, traj_reduced, failed=False, force_add=True, verbose=False):
         """ Add or update an entry in the database, setting status = 1.
 
@@ -765,7 +817,7 @@ class TrajectoryDatabase(object):
             # Active rows, and rows marked as being processed (status=2) whose claim must not be cleared
             rws = self.dbhandle.execute( \
                 'select traj_id, traj_file_path, status from {} where status>=1 and traj_id=?'.format( \
-                    tblname), (check_traj_id,)).fetchall()
+                tblname), (check_traj_id,)).fetchall()
             if len(rws) > 0:
                 # Never overwrite or clear an active Monte Carlo claim (status=2) during a disk scan
                 for rw in rws:
@@ -776,7 +828,7 @@ class TrajectoryDatabase(object):
                 #   stored relative path back into a file path
                 root_path, new_tr_path = splitTrajFilePath(traj_reduced.traj_file_path)
                 if root_path is None:
-                    root_path, new_tr_path = '', traj_reduced.traj_file_path.replace('\\', '/')
+                    root_path, new_tr_path = "", traj_reduced.traj_file_path.replace('\\', '/')
 
                 for rw in rws:
                     db_tr_path = rw[1]
@@ -798,28 +850,34 @@ class TrajectoryDatabase(object):
         for retry in range(10):
             try:
                 if failed:
-                    self.dbhandle.execute('insert or replace into failed_trajectories values(:jdt_ref,:traj_id,:traj_file_path,:participating_stations,:ignored_stations,' \
-                                        ':radiant_eci_mini,:state_vect_mini,:phase_1_only,:v_init,:gravity_factor,' \
-                                        ':obs_ids,:ign_obs_ids,:status,:cand_id)', \
-                                        vals)
+                    self.dbhandle.execute('insert or replace into failed_trajectories values(' \
+                        ':jdt_ref,:traj_id,:traj_file_path,:participating_stations,:ignored_stations,' \
+                        ':radiant_eci_mini,:state_vect_mini,:phase_1_only,:v_init,:gravity_factor,' \
+                        ':obs_ids,:ign_obs_ids,:status,:cand_id)', \
+                        vals)
                 else:
-                    self.dbhandle.execute('insert or replace into trajectories values(:jdt_ref,:traj_id,:traj_file_path,:participating_stations,:ignored_stations,' \
-                                        ':radiant_eci_mini,:state_vect_mini,:phase_1_only,:v_init,:gravity_factor,' \
-                                        ':v0z,:v_avg,:rbeg_jd,:rend_jd,:rbeg_lat,:rbeg_lon,:rbeg_ele,:rend_lat,:rend_lon,:rend_ele,' \
-                                        ':obs_ids,:ign_obs_ids,:status,:cand_id)', \
-                                        vals)
+                    self.dbhandle.execute('insert or replace into trajectories values(' \
+                        ':jdt_ref,:traj_id,:traj_file_path,:participating_stations,:ignored_stations,' \
+                        ':radiant_eci_mini,:state_vect_mini,:phase_1_only,:v_init,:gravity_factor,' \
+                        ':v0z,:v_avg,:rbeg_jd,:rend_jd,:rbeg_lat,:rbeg_lon,:rbeg_ele,' \
+                        ':rend_lat,:rend_lon,:rend_ele,' \
+                        ':obs_ids,:ign_obs_ids,:status,:cand_id)', \
+                        vals)
                 self.dbhandle.commit()
                 return 1
             except sqlite3.OperationalError as e:
-                log.warning('failed to insert {}, try {}/10'.format(vals["traj_id"], retry+1))
+                log.warning('failed to insert {}, try {}/10'.format(vals["traj_id"], retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('unable to insert {} into traj database'.format(vals["traj_id"]))
                 log.warning('reason: {}'.format(e))
                 return 0
+
         # If we got this far, the retries failed
         return 0
+
+
 
     def updateTrajectoryAfterMC(self, traj_reduced, verbose=False):
         """ Atomically update an active or claimed trajectory row with its Monte Carlo solution so a
@@ -880,6 +938,8 @@ class TrajectoryDatabase(object):
                 return False
         return False
 
+
+
     def addRejectedObs(self, traj_id, obs_ids):
         """ Record observations that failed to extend a trajectory so step 1b skips them on future passes.
 
@@ -911,6 +971,8 @@ class TrajectoryDatabase(object):
                 return False
         return False
 
+
+
     def getRejectedObs(self, traj_id):
         """ Retrieve observations previously recorded as unable to extend the given trajectory.
 
@@ -932,8 +994,9 @@ class TrajectoryDatabase(object):
             log.warning('unable to read rejected obs for {}'.format(traj_id))
             log.warning('reason: {}'.format(e))
             return set()
-                
-   
+
+
+
     def removeTrajectoryById(self, traj_id, failed=False, verbose=False):
         """ Mark a trajectory removed, matching on the traj_id. If an entry exists, its status is updated
             to 0.
@@ -965,17 +1028,20 @@ class TrajectoryDatabase(object):
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to mark {} deleted, try {}/10'.format(traj_id, retry+1))
+                log.warning('failed to mark {} deleted, try {}/10'.format(traj_id, retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('failed to mark {} deleted'.format(traj_id))
                 log.warning(e)
                 return False
+
         # If we got this far, the retries failed
         return  False
-    
-    def getTrajectories(self, output_dir, jdt_range, failed=False, inc_deleted=False, inc_processing=False, 
+
+
+
+    def getTrajectories(self, output_dir, jdt_range, failed=False, inc_deleted=False, inc_processing=False, \
             verbose=False):
         """ Get a list of trajectories between two julian dates.
 
@@ -998,24 +1064,24 @@ class TrajectoryDatabase(object):
         """
 
         # Explicitly specify the columns here to avoid column-order issues
-        traj_fields = ','.join(['jdt_ref', 'traj_id', 'traj_file_path',
-                            'participating_stations','ignored_stations',
-                            'radiant_eci_mini', 'state_vect_mini',
-                            'phase_1_only', 'v_init','gravity_factor',
-                            'v0z', 'v_avg', 'rbeg_jd', 'rend_jd', 
-                            'rbeg_lat', 'rbeg_lon', 'rbeg_ele', 
-                            'rend_lat', 'rend_lon', 'rend_ele',
-                            'obs_ids', 'ign_obs_ids','cand_id', 'status'])
+        traj_fields = ','.join(['jdt_ref', 'traj_id', 'traj_file_path', \
+            'participating_stations', 'ignored_stations', \
+            'radiant_eci_mini', 'state_vect_mini', \
+            'phase_1_only', 'v_init', 'gravity_factor', \
+            'v0z', 'v_avg', 'rbeg_jd', 'rend_jd', \
+            'rbeg_lat', 'rbeg_lon', 'rbeg_ele', \
+            'rend_lat', 'rend_lon', 'rend_ele', \
+            'obs_ids', 'ign_obs_ids', 'cand_id', 'status'])
 
-        failed_traj_fields = ','.join(['jdt_ref', 'traj_id', 'traj_file_path',
-                         'participating_stations','ignored_stations',
-                         'radiant_eci_mini', 'state_vect_mini',
-                         'phase_1_only', 'v_init','gravity_factor',
-                         'obs_ids', 'ign_obs_ids','cand_id'])
-        
+        failed_traj_fields = ','.join(['jdt_ref', 'traj_id', 'traj_file_path', \
+            'participating_stations', 'ignored_stations', \
+            'radiant_eci_mini', 'state_vect_mini', \
+            'phase_1_only', 'v_init', 'gravity_factor', \
+            'obs_ids', 'ign_obs_ids', 'cand_id'])
+
         jdt_start, jdt_end = jdt_range
         if inc_deleted:
-            sts_test = ''
+            sts_test = ""
         elif inc_processing:
             sts_test = 'and status>=1'
         else:
@@ -1025,44 +1091,50 @@ class TrajectoryDatabase(object):
         req_fields = failed_traj_fields if failed else traj_fields
 
         if verbose:
-            log.info('getting trajectories between {} and {}'.format(jd2Date(jdt_start, dt_obj=True).strftime("%Y%m%d_%H%M%S.%f"), jd2Date(jdt_end, dt_obj=True).strftime("%Y%m%d_%H%M%S.%f")))
+            log.info('getting trajectories between {} and {}'.format( \
+                jd2Date(jdt_start, dt_obj=True).strftime("%Y%m%d_%H%M%S.%f"), \
+                jd2Date(jdt_end, dt_obj=True).strftime("%Y%m%d_%H%M%S.%f")))
 
         if not jdt_end:
-            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? {}".format(req_fields, table_name, \
-                sts_test), (jdt_start,)).fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? {}".format( \
+                req_fields, table_name, sts_test), (jdt_start,)).fetchall()
         else:
-            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? and jdt_ref<=? {}".format(req_fields, \
-                table_name, sts_test), (jdt_start, jdt_end,)).fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? and jdt_ref<=? {}".format( \
+                req_fields, table_name, sts_test), (jdt_start, jdt_end,)).fetchall()
         trajs = []
         for rw in rows:
-            rw = [np.nan if x == 'NaN' else x for x in rw]   
+            rw = [np.nan if x == 'NaN' else x for x in rw]
             if failed:
-                json_dict = {'jdt_ref':rw[0], 'traj_id':rw[1], 'traj_file_path':os.path.join(output_dir, rw[2]),
-                         'participating_stations': json.loads(rw[3]),
-                         'ignored_stations': json.loads(rw[4]),
-                         'radiant_eci_mini': json.loads(rw[5]),
-                         'state_vect_mini': json.loads(rw[6]),
-                         'phase_1_only': rw[7], 'v_init': rw[8],'gravity_factor': rw[9],
-                         'obs_ids': json.loads(rw[10]), 'ign_obs_ids': json.loads(rw[11]),
-                         'cand_id': rw[12],
-                         }
-            else:  
-                json_dict = {'jdt_ref':rw[0], 'traj_id':rw[1], 'traj_file_path':os.path.join(output_dir, rw[2]),
-                         'participating_stations': json.loads(rw[3]),
-                         'ignored_stations': json.loads(rw[4]),
-                         'radiant_eci_mini': json.loads(rw[5]),
-                         'state_vect_mini': json.loads(rw[6]),
-                         'phase_1_only': rw[7], 'v_init': rw[8],'gravity_factor': rw[9],
-                         'v0z': rw[10], 'v_avg': rw[11], 
-                         'rbeg_jd': rw[12], 'rend_jd': rw[13], 
-                         'rbeg_lat': rw[14], 'rbeg_lon': rw[15], 'rbeg_ele': rw[16], 
-                         'rend_lat': rw[17], 'rend_lon': rw[18], 'rend_ele': rw[19],
-                         'obs_ids': json.loads(rw[20]), 'ign_obs_ids': json.loads(rw[21]),
-                         'cand_id': rw[22], 'being_processed': (rw[23] == 2),
-                         }
-            
+                json_dict = {'jdt_ref': rw[0], 'traj_id': rw[1], \
+                    'traj_file_path': os.path.join(output_dir, rw[2]), \
+                    'participating_stations': json.loads(rw[3]), \
+                    'ignored_stations': json.loads(rw[4]), \
+                    'radiant_eci_mini': json.loads(rw[5]), \
+                    'state_vect_mini': json.loads(rw[6]), \
+                    'phase_1_only': rw[7], 'v_init': rw[8], 'gravity_factor': rw[9], \
+                    'obs_ids': json.loads(rw[10]), 'ign_obs_ids': json.loads(rw[11]), \
+                    'cand_id': rw[12], \
+                    }
+            else:
+                json_dict = {'jdt_ref': rw[0], 'traj_id': rw[1], \
+                    'traj_file_path': os.path.join(output_dir, rw[2]), \
+                    'participating_stations': json.loads(rw[3]), \
+                    'ignored_stations': json.loads(rw[4]), \
+                    'radiant_eci_mini': json.loads(rw[5]), \
+                    'state_vect_mini': json.loads(rw[6]), \
+                    'phase_1_only': rw[7], 'v_init': rw[8], 'gravity_factor': rw[9], \
+                    'v0z': rw[10], 'v_avg': rw[11], \
+                    'rbeg_jd': rw[12], 'rend_jd': rw[13], \
+                    'rbeg_lat': rw[14], 'rbeg_lon': rw[15], 'rbeg_ele': rw[16], \
+                    'rend_lat': rw[17], 'rend_lon': rw[18], 'rend_ele': rw[19], \
+                    'obs_ids': json.loads(rw[20]), 'ign_obs_ids': json.loads(rw[21]), \
+                    'cand_id': rw[22], 'being_processed': (rw[23] == 2), \
+                    }
+
             trajs.append(json_dict)
         return trajs
+
+
 
     def getTrajBasics(self, output_dir, jdt_range, failed=False, verbose=False):
         """ Get a list of minimal trajectory details between two dates.
@@ -1087,18 +1159,22 @@ class TrajectoryDatabase(object):
         table_name = 'failed_trajectories' if failed else 'trajectories'
         col_list = ','.join(['jdt_ref', 'traj_id', 'traj_file_path', 'obs_ids', 'ign_obs_ids', 'cand_id'])
         if not jdt_start:
-            rows = self.dbhandle.execute("SELECT {} FROM {} where status=1 order by jdt_ref".format(col_list, table_name)).fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} where status=1 order by jdt_ref".format( \
+                col_list, table_name)).fetchall()
         elif not jdt_end:
-            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref=? and status=1 order by jdt_ref".format(\
-                col_list, table_name), (jdt_start,)).fetchall()
+            rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref=? and status=1 " \
+                "order by jdt_ref".format(col_list, table_name), (jdt_start,)).fetchall()
         else:
             rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? and jdt_ref<=? and status=1 " \
                 "order by jdt_ref".format(col_list, table_name), (jdt_start, jdt_end,)).fetchall()
         trajs = []
         for rw in rows:
-            trajs.append({'jdt_ref':rw[0], 'traj_id':rw[1], 'traj_file_path':os.path.join(output_dir, rw[2]), 
-                'obs_ids':json.loads(rw[3]), 'ign_obs_ids':json.loads(rw[4]), 'cand_id':rw[5]})
+            trajs.append({'jdt_ref': rw[0], 'traj_id': rw[1], \
+                'traj_file_path': os.path.join(output_dir, rw[2]), \
+                'obs_ids': json.loads(rw[3]), 'ign_obs_ids': json.loads(rw[4]), 'cand_id': rw[5]})
         return trajs
+
+
 
     def getTrajById(self, output_dir, traj_id, failed=False, verbose=False):
         """ Get the basic trajectory details based on a traj_id.
@@ -1119,13 +1195,17 @@ class TrajectoryDatabase(object):
         """
 
         table_name = 'failed_trajectories' if failed else 'trajectories'
-        rows = self.dbhandle.execute("select jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids from {} where traj_id=?".format(table_name), (traj_id,)).fetchall()
+        rows = self.dbhandle.execute("select jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids from " \
+            "{} where traj_id=?".format(table_name), (traj_id,)).fetchall()
         trajs = []
         for rw in rows:
-            trajs.append({'jdt_ref':rw[0], 'traj_id':rw[1], 'traj_file_path':os.path.join(output_dir, rw[2]), 
-                'obs_ids':json.loads(rw[3]), 'ign_obs_ids':json.loads(rw[4])})
+            trajs.append({'jdt_ref': rw[0], 'traj_id': rw[1], \
+                'traj_file_path': os.path.join(output_dir, rw[2]), \
+                'obs_ids': json.loads(rw[3]), 'ign_obs_ids': json.loads(rw[4])})
         return trajs
-    
+
+
+
     def obsUsedByActive(self, obs_ids):
         """ Find which of the given observations are used by an active trajectory, or one being processed.
 
@@ -1169,6 +1249,8 @@ class TrajectoryDatabase(object):
                 break
         return used
 
+
+
     def getTrajStatus(self, traj_id):
         """ Get the status of a trajectory, 1 if active, 2 if being processed and 0 if removed.
 
@@ -1180,7 +1262,8 @@ class TrajectoryDatabase(object):
         """
 
         try:
-            rws = self.dbhandle.execute('select status from trajectories WHERE traj_id=?', (traj_id,)).fetchall()
+            rws = self.dbhandle.execute('select status from trajectories WHERE traj_id=?', (traj_id, \
+                )).fetchall()
         except Exception as e:
             log.warning('problem reading the status of {}'.format(traj_id))
             log.warning('reason: {}'.format(e))
@@ -1188,6 +1271,8 @@ class TrajectoryDatabase(object):
         if len(rws) == 0:
             return None
         return max(rw[0] for rw in rws)
+
+
 
     def isBeingProcessed(self, traj_id, clear=False):
         """ Check if a trajectory is already being processed.
@@ -1218,6 +1303,8 @@ class TrajectoryDatabase(object):
             log.warning('reason: {}'.format(e))
             return False
 
+
+
     def markBeingProcessed(self, traj_id, clear=False):
         """ Mark or unmark a trajectory as being processed.
 
@@ -1238,21 +1325,24 @@ class TrajectoryDatabase(object):
                 #   brought back and two workers cannot both claim the same row
                 statuscode = 1 if clear else 2
                 prev_status = 2 if clear else 1
-                cur = self.dbhandle.execute('update trajectories set status=? WHERE traj_id=? and status=?', 
+                cur = self.dbhandle.execute('update trajectories set status=? WHERE traj_id=? and status=?', \
                     (statuscode, traj_id, prev_status,))
                 self.dbhandle.commit()
                 if clear:
                     return self.isBeingProcessed(traj_id, clear)
                 return cur.rowcount > 0
             except sqlite3.OperationalError as e:
-                log.warning('failed to update {} to {}, retry {}/10'.format(traj_id, statuscode, retry+1))
+                log.warning('failed to update {} to {}, retry {}/10'.format(traj_id, statuscode, retry + 1))
                 sleep(1)
             except Exception as e:
                 log.warning('problem marking {} as being processed'.format(traj_id))
                 log.warning(str(e))
                 return False
+
         # If we get to here, the retries failed
-        return False   
+        return False
+
+
 
     def unmarkBeingProcessed(self, traj_id):
         """ Clear the 'being processed' marker of a trajectory.
@@ -1265,6 +1355,8 @@ class TrajectoryDatabase(object):
         """
 
         return self.markBeingProcessed(traj_id, clear=True)
+
+
 
     def clearProcessingFlag(self):
         """ Clear the processing flag from the trajectories by setting status=1. This is used at startup
@@ -1280,15 +1372,18 @@ class TrajectoryDatabase(object):
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to reset processing flag on trajectory database, retry {}/10'.format(retry+1))
+                log.warning('failed to reset processing flag on trajectory database, retry {}/10'.format( \
+                    retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('failed to reset processing flag on trajectory database')
                 log.warning('reason: {}'.format(e))
                 return False
+
         # If we get to here, the retries failed
-        return False   
+        return False
+
 
 
     def safeDetachDatabase(self, dbname):
@@ -1303,6 +1398,8 @@ class TrajectoryDatabase(object):
         except Exception:
             pass
         return
+
+
 
     def archiveTrajDatabase(self, db_path, arch_prefix, archdate_jd):
         """ Archive the records older than archdate_jd to a database {arch_prefix}_trajectories.db.
@@ -1344,7 +1441,8 @@ class TrajectoryDatabase(object):
                     self.dbhandle.execute("detach database 'archdb'")
                 return self.purgeTrajDatabase(archdate_jd=archdate_jd)
             except sqlite3.OperationalError as e:
-                log.warning('failed to {} trajectories, try {}/10'.format("archive" if arch_prefix else "purge", retry+1))
+                log.warning('failed to {} trajectories, try {}/10'.format( \
+                    "archive" if arch_prefix else "purge", retry + 1))
                 log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
@@ -1355,12 +1453,14 @@ class TrajectoryDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
                 return False
+
         # If we got this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('archdb')
         return  False
 
-    
+
+
     def purgeTrajDatabase(self, archdate_jd=None):
         """ Purge the records from before a specified julian date. Claimed trajectories (status=2) and
             active phase-1-only rows awaiting Monte Carlo (status=1 and phase_1_only=1) are never purged.
@@ -1396,15 +1496,18 @@ class TrajectoryDatabase(object):
 
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to purge trajectory database, try {}/10'.format(retry+1))
+                log.warning('failed to purge trajectory database, try {}/10'.format(retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('unable to purge trajectory database')
                 log.warning('reason: {}'.format(e))
                 return False
+
         # If we got this far, the retries failed
         return  False
+
+
 
     def copyTrajJsonRecords(self, trajectories, dt_range, failed=True, max_days=14, force_add=False):
         """ Copy the trajectories from the old JSON database. Generally only recent records are copied,
@@ -1427,23 +1530,28 @@ class TrajectoryDatabase(object):
         if max_days is not None:
             jd_beg = max(jd_beg, jd_end - max_days)
 
-        log.info('moving recent {} trajectories to sqlite - this may take some time....'.format("" if failed is False else "failed"))
-        log.info('trajectory date range {} to {}'.format(jd2Date(jd_beg, dt_obj=True).isoformat(), dt_range[1].isoformat()))
+        log.info('moving recent {} trajectories to sqlite - this may take some time....'.format( \
+            "" if failed is False else "failed"))
+        log.info('trajectory date range {} to {}'.format(jd2Date(jd_beg, dt_obj=True).isoformat(), \
+            dt_range[1].isoformat()))
 
         keylist = [k for k in trajectories.keys() if float(k) >= jd_beg and float(k) <= jd_end]
+
         # Init the counter in case there are no trajectories to move
         i = 0
-        for i,jdt_ref in enumerate(keylist):
+        for i, jdt_ref in enumerate(keylist):
             self.addTrajectory(trajectories[jdt_ref], failed=failed, force_add=force_add)
             i += 1
-            if not i % 10000:
+            if not i%10000:
                 self._commitTrajDatabase()
                 log.info('moved {} {} trajectories'.format(i, "" if failed is False else "failed"))
         self._commitTrajDatabase()
         log.info('done - moved {} {} trajectories'.format(i, "" if failed is False else "failed"))
 
-        return 
-    
+        return
+
+
+
     def mergeTrajDatabase(self, source_db_path):
         """ Merge in the records from another database, for example from a remote node. The observations
             of the accepted child trajectories are kept in self.merged_obs.
@@ -1469,9 +1577,11 @@ class TrajectoryDatabase(object):
                 #   reference time, another ID) whose observations include all of its own is a late result of
                 #   an older candidate, and is skipped
                 superseded_ids = []
+
                 # The observations considered by each solution include the ones it rejected
-                rws = self.dbhandle.execute('select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids '
-                    'from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref '
+                rws = self.dbhandle.execute( \
+                    'select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids ' \
+                    'from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref ' \
                     'where s.traj_id <> t.traj_id and t.status = 1').fetchall()
                 for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
                     child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
@@ -1480,15 +1590,17 @@ class TrajectoryDatabase(object):
                         superseded_ids.append(traj_id)
 
                 # Also skip a child's phase1 record of a trajectory whose Monte Carlo solution the parent has
-                rws = self.dbhandle.execute('select s.traj_id from sourcedb.trajectories s join trajectories t on '
+                rws = self.dbhandle.execute( \
+                    'select s.traj_id from sourcedb.trajectories s join trajectories t on ' \
                     's.traj_id = t.traj_id where t.phase_1_only = 0 and s.phase_1_only = 1').fetchall()
                 superseded_ids += [rw[0] for rw in rws if rw[0] not in superseded_ids]
 
                 # A child trajectory with the reference time of a trajectory the parent removed replaces it
                 #   only if it is a newer solution with more observations (e.g. rebuilt with a new station),
                 #   not a replay
-                rws = self.dbhandle.execute('select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids '
-                    'from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref '
+                rws = self.dbhandle.execute( \
+                    'select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids ' \
+                    'from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref ' \
                     'where s.traj_id <> t.traj_id and t.status = 0').fetchall()
                 for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
                     child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
@@ -1496,25 +1608,29 @@ class TrajectoryDatabase(object):
                     if (not child_obs > parent_obs) and (traj_id not in superseded_ids):
                         superseded_ids.append(traj_id)
 
-                superseded_test = ''
+                superseded_test = ""
                 if superseded_ids:
                     superseded_test = ' and traj_id not in ({})'.format(','.join(['?']*len(superseded_ids)))
 
                 # The rows of the parent which are being processed or were removed are kept, so a replayed
                 #   child snapshot cannot clear a processing claim or bring back a removed trajectory
-                self.dbhandle.execute('insert or replace into trajectories select * from sourcedb.trajectories where '
-                    'traj_id not in (select traj_id from trajectories where status<>1) and jdt_ref not in '
-                    '(select jdt_ref from trajectories where status=2){}'.format(superseded_test), superseded_ids)
+                self.dbhandle.execute( \
+                    'insert or replace into trajectories select * from sourcedb.trajectories where ' \
+                    'traj_id not in (select traj_id from trajectories where status<>1) and jdt_ref not in ' \
+                    '(select jdt_ref from trajectories where status=2){}'.format(superseded_test), \
+                    superseded_ids)
                 self.dbhandle.commit()
-                self.dbhandle.execute('insert or replace into failed_trajectories select * from '
-                    'sourcedb.failed_trajectories where traj_id not in (select traj_id from failed_trajectories where '
-                    'status<>1) and jdt_ref not in (select jdt_ref from failed_trajectories where status<>1)')
+                self.dbhandle.execute('insert or replace into failed_trajectories select * from ' \
+                    'sourcedb.failed_trajectories where traj_id not in (select traj_id from ' \
+                    'failed_trajectories where status<>1) and jdt_ref not in ' \
+                    '(select jdt_ref from failed_trajectories where status<>1)')
                 self.dbhandle.commit()
 
                 # Keep the observations of the child trajectories which were accepted, so the caller can
                 #   mark them paired
                 self.merged_obs = []
-                rws = self.dbhandle.execute('select t.obs_ids, t.ign_obs_ids, t.jdt_ref from trajectories t join '
+                rws = self.dbhandle.execute( \
+                    'select t.obs_ids, t.ign_obs_ids, t.jdt_ref from trajectories t join ' \
                     'sourcedb.trajectories s on t.traj_id = s.traj_id where t.status = 1').fetchall()
                 for obs_ids, ign_obs_ids, jdt_ref in rws:
                     for obs_id in json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]'):
@@ -1522,7 +1638,7 @@ class TrajectoryDatabase(object):
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to merge {}, try {}/10'.format(source_db_path, retry+1))
+                log.warning('failed to merge {}, try {}/10'.format(source_db_path, retry + 1))
                 log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
@@ -1533,6 +1649,7 @@ class TrajectoryDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
                 return False
+
         # If we got this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('sourcedb')
@@ -1540,6 +1657,7 @@ class TrajectoryDatabase(object):
 
 
 ############################################################
+
 
 
 class CandidateDatabase(object):
@@ -1569,13 +1687,16 @@ class CandidateDatabase(object):
         if res.fetchone() is None:
             if verbose:
                 log.info('create table candidates')
-            con.execute('CREATE TABLE candidates(cand_id VARCHAR UNIQUE, ref_dt REAL, obs_ids VARCHAR, status INTEGER)')
+            con.execute('CREATE TABLE candidates(cand_id VARCHAR UNIQUE, ref_dt REAL, obs_ids VARCHAR, ' \
+                'status INTEGER)')
         con.commit()
         self.dbhandle = con
         if keep > 0:
             keep_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=keep)
             keep_jd = datetime2JD(keep_dt)
             self.purgeCandDatabase(archdate_jd=keep_jd)
+
+
 
     def _commitCandDatabase(self):
         """ Commit the database. This function exists so we can do lazy writes. """
@@ -1585,7 +1706,9 @@ class CandidateDatabase(object):
             self.dbhandle.execute('pragma wal_checkpoint(TRUNCATE)')
         except Exception:
             self.dbhandle.execute('pragma wal_checkpoint(PASSIVE)')
-        return 
+        return
+
+
 
     def closeCandDatabase(self):
         """ Close the database, making sure we commit any pending updates. """
@@ -1594,7 +1717,9 @@ class CandidateDatabase(object):
             self._commitCandDatabase()
             self.dbhandle.close()
             self.dbhandle = None
-        return 
+        return
+
+
 
     def candidateNeedsSaving(self, cand_id, obs_ids):
         """ Check, without changing the database, whether a candidate is new, was removed, or has a
@@ -1617,6 +1742,8 @@ class CandidateDatabase(object):
             return True
         return False
 
+
+
     def checkAndAddCand(self, cand_id, ref_dt, obs_ids, verbose=False):
         """ Check and add a candidate if it is not already there.
 
@@ -1635,9 +1762,11 @@ class CandidateDatabase(object):
         obs_ids_str = json.dumps(list(set(obs_ids)))
         for retry in range(10):
             try:
-                rws = self.dbhandle.execute('SELECT status FROM candidates WHERE cand_id=?', (cand_id,)).fetchall()
+                rws = self.dbhandle.execute('SELECT status FROM candidates WHERE cand_id=?', (cand_id, \
+                    )).fetchall()
                 if len(rws) == 0:
-                    self.dbhandle.execute('insert into candidates values (?,?,?,1)',(cand_id,ref_dt,obs_ids_str,))
+                    self.dbhandle.execute('insert into candidates values (?,?,?,1)', (cand_id, ref_dt, \
+                        obs_ids_str,))
                     self.dbhandle.commit()
                     if verbose:
                         log.info('{} was added to the database'.format(cand_id))
@@ -1645,8 +1774,10 @@ class CandidateDatabase(object):
 
                 # A candidate removed when its trajectory was rebuilt, or a candidate (e.g. a failed one)
                 #   whose group of observations has changed since, is replaced by the new one
-                elif (rws[0][0] == 0) or ((rws[0][0] == 1) and (set(self.getCandidateObs(cand_id)) != set(obs_ids))):
-                    self.dbhandle.execute('update candidates set ref_dt=?, obs_ids=?, status=1 WHERE cand_id=?', 
+                elif (rws[0][0] == 0) or ((rws[0][0] == 1) and (set(self.getCandidateObs(cand_id)) \
+                    != set(obs_ids))):
+                    self.dbhandle.execute( \
+                        'update candidates set ref_dt=?, obs_ids=?, status=1 WHERE cand_id=?', \
                         (ref_dt, obs_ids_str, cand_id,))
                     self.dbhandle.commit()
                     if verbose:
@@ -1658,15 +1789,18 @@ class CandidateDatabase(object):
                         log.info('{} was already in the database'.format(cand_id))
                     return False
             except sqlite3.OperationalError as e:
-                log.warning('failed to insert {} , try {}/10'.format(cand_id, retry+1))
+                log.warning('failed to insert {} , try {}/10'.format(cand_id, retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('failed to insert {}'.format(cand_id))
                 log.warning('reason: {}'.format(e))
                 return False
+
         # If we got this far, the retries failed
         return  False
+
+
 
     def getCandidateObs(self, cand_id, verbose=False):
         """ Retrieve a list of observations linked to a candidate.
@@ -1685,10 +1819,12 @@ class CandidateDatabase(object):
         cur = self.dbhandle.execute('SELECT obs_ids FROM candidates WHERE cand_id=? and status=1', (cand_id,))
         rw = cur.fetchone()
         if rw is not None:
-            obs_ids= json.loads(rw[0])
+            obs_ids = json.loads(rw[0])
         if verbose:
             log.info('{} contains {}'.format(cand_id, obs_ids))
         return obs_ids
+
+
 
     def isBeingProcessed(self, cand_id, clear=False):
         """ Check if a candidate is already being processed.
@@ -1710,15 +1846,19 @@ class CandidateDatabase(object):
             cand_id = os.path.splitext(cand_id)[0]
         try:
             if not clear:
-                chk = self.dbhandle.execute('select count(cand_id) from candidates WHERE cand_id=? and status<>1', (cand_id,)).fetchall()
+                chk = self.dbhandle.execute('select count(cand_id) from candidates WHERE cand_id=? and ' \
+                    'status<>1', (cand_id,)).fetchall()
             else:
-                chk = self.dbhandle.execute('select count(cand_id) from candidates WHERE cand_id=? and status=1', (cand_id,)).fetchall()
+                chk = self.dbhandle.execute('select count(cand_id) from candidates WHERE cand_id=? and ' \
+                    'status=1', (cand_id,)).fetchall()
             if chk[0][0] == 0:
                 return False
             return True
         except Exception as e:
             log.warning('problem checking if {} is already being processed'.format(cand_id))
             return False
+
+
 
     def markBeingProcessed(self, cand_id, clear=False):
         """ Mark or unmark a candidate as being processed.
@@ -1743,22 +1883,25 @@ class CandidateDatabase(object):
             try:
                 # Claim only an active row, and release only a claimed one, so two workers cannot both
                 #   claim it
-                cur = self.dbhandle.execute('update candidates set status=? WHERE cand_id=? and status=?', 
+                cur = self.dbhandle.execute('update candidates set status=? WHERE cand_id=? and status=?', \
                     (statuscode, cand_id, prev_status,))
                 self.dbhandle.commit()
                 if clear:
                     return self.isBeingProcessed(cand_id, clear)
                 return cur.rowcount > 0
             except sqlite3.OperationalError as e:
-                log.warning('failed to set {} status, try {}/10'.format(cand_id, retry+1))
+                log.warning('failed to set {} status, try {}/10'.format(cand_id, retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('problem marking {} as being processed'.format(cand_id))
                 log.warning(e)
                 return False
+
         # If we get to here, the retries failed
         return False
+
+
 
     def unmarkBeingProcessed(self, cand_id):
         """ Clear the 'being processed' marker of a candidate.
@@ -1771,6 +1914,8 @@ class CandidateDatabase(object):
         """
 
         return self.markBeingProcessed(cand_id, clear=True)
+
+
 
     def clearProcessingFlag(self):
         """ Clear the processing flag from the candidates by setting status=1. This is used at startup to
@@ -1786,15 +1931,19 @@ class CandidateDatabase(object):
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to reset processing flag on candidate database, retry {}/10'.format(retry+1))
+                log.warning('failed to reset processing flag on candidate database, retry {}/10'.format( \
+                    retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('failed to reset processing flag on candidate database')
                 log.warning('reason: {}'.format(e))
                 return False
+
         # If we get to here, the retries failed
-        return False  
+        return False
+
+
 
     def removeCandidate(self, cand_id):
         """ Remove a candidate by marking it logically deleted, which allows it to be reprocessed.
@@ -1812,15 +1961,18 @@ class CandidateDatabase(object):
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to set {} status, try {}/10'.format(cand_id, retry+1))
+                log.warning('failed to set {} status, try {}/10'.format(cand_id, retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
                 log.warning('problem marking {} as being processed'.format(cand_id))
                 log.warning(e)
                 return False
+
         # If we get to here, the retries failed
         return False
+
+
 
     def safeDetachDatabase(self, dbname):
         """ Detach an attached database, ignoring any errors.
@@ -1833,8 +1985,10 @@ class CandidateDatabase(object):
             self.dbhandle.execute("detach database '{}'".format(dbname))
         except Exception:
             pass
-        return 
-    
+        return
+
+
+
     def archiveCandDatabase(self, db_path, arch_prefix, archdate_jd):
         """ Archive the records older than archdate_jd to a database {arch_prefix}_candidates.db.
 
@@ -1852,22 +2006,24 @@ class CandidateDatabase(object):
         if archdate_jd is None:
             keep_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
         else:
-            keep_dt = jd2Date(archdate_jd,dt_obj=True)
+            keep_dt = jd2Date(archdate_jd, dt_obj=True)
 
         for retry in range(10):
             try:
-                if arch_prefix: 
+                if arch_prefix:
                     archdb_name = '{}_candidates.db'.format(arch_prefix)
                     archdb = CandidateDatabase(db_path, archdb_name, keep=0)
                     archdb.closeCandDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
                     self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
-                    self.dbhandle.execute('insert or replace into archdb.candidates select * from candidates where ref_dt < ?', (keep_dt.timestamp(),))
+                    self.dbhandle.execute('insert or replace into archdb.candidates select * from ' \
+                        'candidates where ref_dt < ?', (keep_dt.timestamp(),))
                     self.dbhandle.commit()
                     self.dbhandle.execute("detach database 'archdb'")
                 return self.purgeCandDatabase(archdate_jd=archdate_jd)
             except sqlite3.OperationalError as e:
-                log.warning('failed to {}, try {}/10'.format("archive" if arch_prefix else "purge", retry+1))
+                log.warning('failed to {}, try {}/10'.format("archive" if arch_prefix else "purge", retry \
+                    + 1))
                 log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('archdb')
@@ -1881,6 +2037,8 @@ class CandidateDatabase(object):
         self.dbhandle.commit()
         self.safeDetachDatabase('archdb')
         return  False
+
+
 
     def purgeCandDatabase(self, archdate_jd=None):
         """ Purge the old candidates.
@@ -1896,7 +2054,7 @@ class CandidateDatabase(object):
         if archdate_jd is None:
             keep_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
         else:
-            keep_dt = jd2Date(archdate_jd,dt_obj=True)
+            keep_dt = jd2Date(archdate_jd, dt_obj=True)
 
         log.info('purging candidates older than {}'.format(keep_dt.isoformat()))
         for retry in range(10):
@@ -1905,7 +2063,7 @@ class CandidateDatabase(object):
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to purge cand db, try {}/10'.format(retry+1))
+                log.warning('failed to purge cand db, try {}/10'.format(retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
@@ -1913,6 +2071,8 @@ class CandidateDatabase(object):
                 log.warning(e)
                 return False
         return  False
+
+
 
     def mergeCandDatabase(self, source_db_path):
         """ Merge in the records from another candidates database, for example from a remote node.
@@ -1927,13 +2087,14 @@ class CandidateDatabase(object):
 
         if not os.path.isfile(source_db_path):
             log.warning('source database missing: {}'.format(source_db_path))
-            return 
+            return
 
         for retry in range(10):
             try:
                 self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
                 try:
-                    self.dbhandle.execute('insert or replace into candidates select * from sourcedb.candidates')
+                    self.dbhandle.execute('insert or replace into candidates select * from ' \
+                        'sourcedb.candidates')
                 except Exception as e:
                     log.warning('skipping  {}'.format(source_db_path))
                     log.warning('reason: {}'.format(e))
@@ -1941,7 +2102,7 @@ class CandidateDatabase(object):
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:
-                log.warning('failed to merge records from {}, try {}/10'.format(source_db_path, retry+1))
+                log.warning('failed to merge records from {}, try {}/10'.format(source_db_path, retry + 1))
                 log.warning('reason: {}'.format(e))
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
@@ -1952,15 +2113,17 @@ class CandidateDatabase(object):
                 self.dbhandle.commit()
                 self.safeDetachDatabase('sourcedb')
                 return False
+
         # If we get this far, the retries failed
         self.dbhandle.commit()
         self.safeDetachDatabase('sourcedb')
         return  False
-    
+
 
 ##################################################################################
 # Dummy classes for use in the above, which cannot be imported from CorrelateRMS as this would create a
 #   circular reference
+
 
 
 class DummyTrajReduced(object):
@@ -1987,6 +2150,7 @@ class DummyTrajReduced(object):
             self.__dict__ = json_dict
 
 
+
 class DummyDatabaseJSON(object):
     """ Dummy class to handle the old JSON data format, as importing CorrelateRMS would create a circular
         dependency.
@@ -2007,7 +2171,7 @@ class DummyDatabaseJSON(object):
         self.failed_trajectories = {}
         if os.path.exists(self.db_file_path):
             self.__dict__ = json.load(open(self.db_file_path))
-            
+
             if hasattr(self, 'failed_trajectories'):
                 # Convert trajectories from JSON to TrajectoryReduced objects
                 traj_dict = getattr(self, "failed_trajectories")
@@ -2031,7 +2195,7 @@ class DummyDatabaseJSON(object):
 
 
 if __name__ == '__main__':
-    arg_parser = argparse.ArgumentParser(description="""Automatically compute trajectories from RMS data in the given directory.""",
+    arg_parser = argparse.ArgumentParser(description="""Automatically compute trajectories from RMS data in the given directory.""", \
         formatter_class=argparse.RawTextHelpFormatter)
 
     arg_parser.add_argument('--dir_path', type=str, default=None, help='Path to the directory containing the databases.')
@@ -2042,13 +2206,14 @@ if __name__ == '__main__':
 
     arg_parser.add_argument('--stmt', type=str, default=None, help='statement to execute eg "select * from paired_obs"')
 
-    arg_parser.add_argument('--logdir', type=str, default=None,
+    arg_parser.add_argument('--logdir', type=str, default=None, \
         help="Path to the directory where the log files will be stored. If not given, a logs folder will be created in the database folder")
-      
-    arg_parser.add_argument('-r', '--timerange', metavar='TIME_RANGE',
+
+    arg_parser.add_argument('-r', '--timerange', metavar='TIME_RANGE', \
         help="""Apply action to this date range in the format: "(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)".""", type=str)
-    
+
     cml_args = arg_parser.parse_args()
+
     # Find the log directory
     log_dir = cml_args.logdir
     if log_dir is None:
@@ -2057,8 +2222,8 @@ if __name__ == '__main__':
     log.setLevel(logging.DEBUG)
 
     # Init the log formatter
-    log_formatter = logging.Formatter(
-        fmt='%(asctime)s-%(levelname)-5s-%(module)-15s:%(lineno)-5d- %(message)s',
+    log_formatter = logging.Formatter( \
+        fmt='%(asctime)s-%(levelname)-5s-%(module)-15s:%(lineno)-5d- %(message)s', \
         datefmt='%Y/%m/%d %H:%M:%S')
 
     # Init the file handler
@@ -2073,7 +2238,7 @@ if __name__ == '__main__':
     console_handler.setFormatter(log_formatter)
     log.addHandler(console_handler)
 
-    dbname = ''
+    dbname = ""
     if cml_args.database:
         dbname = cml_args.database.lower()
 
@@ -2103,7 +2268,7 @@ if __name__ == '__main__':
         if dt_range is None:
             log.info('Date range must be provided for copy operation')
         else:
-            dt_range_jd = [datetime2JD(dt_range[0]),datetime2JD(dt_range[1])]
+            dt_range_jd = [datetime2JD(dt_range[0]), datetime2JD(dt_range[1])]
             jsondb = DummyDatabaseJSON(db_dir=cml_args.dir_path)
             obsdb = ObservationsDatabase(cml_args.dir_path)
             obsdb.copyObsJsonRecords(jsondb.paired_obs, dt_range)
@@ -2172,7 +2337,7 @@ if __name__ == '__main__':
                     jdt_end = datetime2JD(dt_range[1])
                     res = obsdb.dbhandle.execute('select count(*) from paired_obs').fetchone()
                     orig_count = res[0]
-                    res = obsdb.dbhandle.execute('delete from paired_obs where obs_dt >= ? and obs_dt <= ?', 
+                    res = obsdb.dbhandle.execute('delete from paired_obs where obs_dt >= ? and obs_dt <= ?', \
                                                   (jdt_beg, jdt_end))
                     res = obsdb.dbhandle.execute('select count(*) from paired_obs').fetchone()
                     final_count = res[0]

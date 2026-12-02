@@ -1,6 +1,6 @@
 # simple script to run the correlator
 
-# This script expects you to have alredy activated the WMPL environment - 
+# This script expects you to have alredy activated the WMPL environment -
 # we can't do it for you as we don't know whether you're using Conda or virtualenv
 
 $cwd=get-location

@@ -73,8 +73,8 @@ from wmpl.Utils.PyDomainParallelizer import parallelComputeGenerator
 # Text size of image legends
 LEGEND_TEXT_SIZE = 6
 
-# create or attach to a logger. This gets overridden in Trajectory.__init__
-# if the calling function passes a parent logger
+# Create or attach to a logger. This gets overridden in Trajectory.__init__
+#   if the calling function passes a parent logger
 log = logging.getLogger("wmpl_logger")
 
 
@@ -406,7 +406,8 @@ class ObservedPoints(object):
 
             else:
 
-                log.warning('Excluded time range {} is outside the observation times!'.format(self.excluded_time))
+                log.warning('Excluded time range {} is outside the observation times!'.format( \
+                    self.excluded_time))
 
 
         ######################################################################################################
@@ -2945,7 +2946,7 @@ def _MCTrajSolve(params):
 
     i, traj, observations = params
 
-    # note: as this is in a spawned or forked child process, no logger is available
+    # Note: as this is in a spawned or forked child process, no logger is available
     print('Run No. {}'.format(i + 1))
 
     # Clear nominal solution fields so a failed MC run is never mistaken for a valid clone of traj
@@ -6049,7 +6050,7 @@ class Trajectory(object):
         #   into the instance dictionary, because it is neither JSON-serialisable nor deep-copyable,
         #   and toJson() converts that dictionary wholesale. Storing the name rather than rebinding
         #   the module global also means one Trajectory cannot redirect the logging of every other
-        #   Trajectory in the process.
+        #   Trajectory in the process
         if parentlogger:
             self.logger_name = parentlogger.name
 
@@ -6058,7 +6059,7 @@ class Trajectory(object):
 
             # Without a parent logger, log to the console. The handler is attached only once: adding
             #   one per construction would repeat every line as many times as there are Trajectory
-            #   objects.
+            #   objects
             if not log.handlers:
                 console_handler = logging.StreamHandler(sys.stdout)
                 log_formatter = logging.Formatter()
@@ -6116,7 +6117,7 @@ class Trajectory(object):
         else:
             self.estimate_timing_vel = True
 
-        # threshold for switching from SLSQP/TNC/None to L-BFGS-B for timing optimisations.
+        # Threshold for switching from SLSQP/TNC/None to L-BFGS-B for timing optimisations
         self.l_bfgs_b_cutoff = l_bfgs_b_cutoff
 
         # Extract the fixed times from the fixed time offsets
@@ -6433,7 +6434,8 @@ class Trajectory(object):
         # Skip the observation if all points were ignored
         if ignore_list is not None:
             if np.all(ignore_list):
-                self.log.info('All points from station {} are ignored, not using this station in the solution!'.format(station_id))
+                self.log.info('All points from station {} are ignored, not using this station in the ' \
+                    'solution!'.format(station_id))
 
 
         # Init a new structure which will contain the observed data from the given site
@@ -6843,7 +6845,8 @@ class Trajectory(object):
 
         # If there are less than 4 points, don't estimate the initial velocity this way!
         if len(all_times) < 4:
-            self.log.warning('!!! Error, there are less than 4 points for velocity estimation above the given height of {:.2f} km!'.format(bottom_ht/1000))
+            self.log.warning('!!! Error, there are less than 4 points for velocity estimation above the ' \
+                'given height of {:.2f} km!'.format(bottom_ht/1000))
             self.log.info('Using automated velocity estimation with the sliding fit...')
             return None, None, None
 
@@ -6952,7 +6955,8 @@ class Trajectory(object):
             obs.jacchia_fit = np.abs(obs.jacchia_fit)
 
             if self.verbose:
-                self.log.info('Jacchia fit params for station: {}: {}'.format(obs.station_id, obs.jacchia_fit))
+                self.log.info('Jacchia fit params for station: {}: {}'.format(obs.station_id, \
+                    obs.jacchia_fit))
 
 
         # Get the time and lag points from all sites
@@ -7075,7 +7079,8 @@ class Trajectory(object):
             
 
             if self.verbose:
-                self.log.info('Initial function evaluation: {}'.format(timingResiduals(p0, observations, self.stations_time_dict, weights=weights)))
+                self.log.info('Initial function evaluation: {}'.format(timingResiduals(p0, observations, \
+                    self.stations_time_dict, weights=weights)))
 
             # Set bounds for timing to +/- given maximum time offset
             max_toffset = self.max_toffset if _max_toffset is None else _max_toffset
@@ -7222,7 +7227,8 @@ class Trajectory(object):
 
             if not timing_mini.success:
 
-                self.log.warning('Timing difference and initial velocity minimization failed with the message:')
+                self.log.warning('Timing difference and initial velocity minimization failed with the ' \
+                    'message:')
                 self.log.warning(timing_mini.message)
                 self.log.warning('Try increasing the range of time offsets!')
                 v_init_mini = v_init
@@ -7264,7 +7270,8 @@ class Trajectory(object):
                     time_diffs[i] = t_diff_copy
 
                     if self.verbose:
-                        self.log.info('STATION {} TIME OFFSET = {} s (fixed offset applied)'.format(str(obs.station_id), str(t_diff_copy)))
+                        self.log.info('STATION {} TIME OFFSET = {} s (fixed offset applied)'.format( \
+                            str(obs.station_id), str(t_diff_copy)))
 
                 # Otherwise read the estimated offset
                 else:
@@ -7275,7 +7282,8 @@ class Trajectory(object):
                     time_diffs[i] = t_diff
 
                     if self.verbose:
-                        self.log.info('STATION {} TIME OFFSET = {} s'.format(str(obs.station_id), str(t_diff)))
+                        self.log.info('STATION {} TIME OFFSET = {} s'.format(str(obs.station_id), \
+                            str(t_diff)))
 
 
                 # Skip NaN and inf time offsets
@@ -8036,9 +8044,9 @@ class Trajectory(object):
 
         # Get a list of builtin types
         if sys.version_info.major < 3:
-            import __builtin__ 
+            import __builtin__
             builtin_types = [t for t in __builtin__.__dict__.itervalues() if isinstance(t, type)]
-        else: 
+        else:
             # Python 3.x
             import builtins
             builtin_types = [getattr(builtins, d) for d in dir(builtins) if isinstance(getattr(builtins, d), type)]
@@ -8791,7 +8799,7 @@ class Trajectory(object):
 
         if HAS_GITPYTHON:
             # in the case where WMPL wasn't called from the WMPL home directory, git.Repo() will fail
-            # And in fact, might read version info from a totally different git repo. 
+            # And in fact, might read version info from a totally different git repo.
             try:
                 repo = git.Repo(search_parent_directories=True)
                 out_str += "WMPL version commit: {:s}\n".format(repo.head.object.hexsha)
@@ -11153,7 +11161,8 @@ class Trajectory(object):
         # Make sure there are at least 2 stations
         if numStationsNotIgnored(self.observations) < 2:
             
-            self.log.info('At least 2 sets of measurements from 2 stations are needed to estimate the trajectory!')
+            self.log.info('At least 2 sets of measurements from 2 stations are needed to estimate the ' \
+                'trajectory!')
 
             return None
 
@@ -11274,7 +11283,7 @@ class Trajectory(object):
             self.v_init_stddev,
             self.time_diffs, 
             self.observations 
-        ) = self.estimateTimingAndVelocity(
+        ) = self.estimateTimingAndVelocity( \
             self.observations, 
             weights,
             estimate_timing_vel=self.estimate_timing_vel
@@ -11488,7 +11497,8 @@ class Trajectory(object):
                     if self.verbose:
                         self.log.info("")
                         self.log.info("---------------------------------------------------------------------------------")
-                        self.log.info("Updating the solution after rejecting {} bad picks...".format(picks_rejected))
+                        self.log.info("Updating the solution after rejecting {} bad picks...".format( \
+                            picks_rejected))
                         self.log.info("---------------------------------------------------------------------------------")
 
                     # Reinitialize the observations without the bad picks
@@ -11502,7 +11512,8 @@ class Trajectory(object):
 
                 else:
                     if self.verbose:
-                        self.log.info("All picks are within {:.1f} sigma...".format(self.reject_n_sigma_outliers))
+                        self.log.info("All picks are within {:.1f} sigma...".format( \
+                            self.reject_n_sigma_outliers))
 
 
             else:
@@ -11608,7 +11619,7 @@ if __name__ == "__main__":
     log_formatter = logging.Formatter()
     console_handler.setFormatter(log_formatter)
     log.addHandler(console_handler)
-    log.setLevel(logging.INFO)    
+    log.setLevel(logging.INFO)
 
 
     # Init new trajectory solving

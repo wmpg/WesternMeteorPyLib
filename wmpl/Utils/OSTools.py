@@ -15,12 +15,13 @@ try:
 except:
     pass
 
+
+
 def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
+    """ Safely copy or move a file between locations using a temporary name so another solver instance
+        does not read a partially copied file.
     """
-    Safely copy or move a file between locations, using a temporary name to ensure that another instance the solver
-    doesn't read a partially-copied file.
-    
-    """
+
     os.makedirs(targ_path, exist_ok=True)
     full_src_name = os.path.join(src_path, src_name)
     if not os.path.isfile(full_src_name):

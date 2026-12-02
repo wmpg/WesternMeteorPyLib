@@ -33,7 +33,7 @@ def savePickle(obj, dir_path, file_name):
 
     # The temporary name must not contain ".pickle", because the correlator globs for "*.pickle*" to
     #   find work, and it must be unique, so that two processes writing the same file name do not
-    #   share a temporary file. It carries no extension at all.
+    #   share a temporary file. It carries no extension at all
     tmp_path = os.path.join(dir_path, "_tmp_" + uuid.uuid4().hex)
 
     with open(tmp_path, 'wb') as f:
@@ -125,7 +125,7 @@ def loadPickle(dir_path, file_name):
             p.v0z = 0.0
 
         # If the L-BFGS-B station cutoff is missing, add its default. Trajectories pickled before the
-        #   cutoff became a parameter do not carry it, and estimateTimingAndVelocity reads it.
+        #   cutoff became a parameter do not carry it, and estimateTimingAndVelocity reads it
         if not hasattr(p, 'l_bfgs_b_cutoff'):
             p.l_bfgs_b_cutoff = 5
 

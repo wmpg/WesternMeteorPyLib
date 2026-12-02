@@ -1,5 +1,5 @@
-# Configuration file for WMPL distributed processing. 
-# Rename to `wmpl_remote.cfg` and place in the data directory. 
+# Configuration file for WMPL distributed processing.
+# Rename to `wmpl_remote.cfg` and place in the data directory.
 
 [mode]
 # if mode is 'parent' then [children] lists the child processing nodes and capacity of each
@@ -9,7 +9,7 @@
 mode = child
 
 # details of the child nodes. Each line must have three values separated by commas
-# * folder that each node will use. These must map to each node's sftp user's homedir. 
+# * folder that each node will use. These must map to each node's sftp user's homedir.
 # * capacity - number of candidates or trajectories to solve. Allows loadbalancing
 # * operation mode - 0: disabled, 1: solving candidates, 2: monte-carlo phase
 # the node names can be used to differentiate children

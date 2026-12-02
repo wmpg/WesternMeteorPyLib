@@ -67,6 +67,8 @@ class _FakeTraj(object):
         self.jdt_ref = jdt_ref
         self.observations = []
 
+
+
     def infillWithObs(self, obs):
         self.observations.append(obs)
 
@@ -92,8 +94,12 @@ class _FakeObsDB(object):
     def __init__(self, dh):
         self.dh = dh
 
+
+
     def unpairObs(self, ids):
         self.dh.paired -= set(ids)
+
+
 
     def addPairedObservations(self, ids, jdts):
         self.dh.paired |= set(ids)
@@ -111,55 +117,85 @@ class _FakeDH(object):
         self.log = []
         self.unpaired_observations = [o for o in all_obs if o.id not in self.paired]
 
+
+
     def getUnpairedObservations(self):
         return self.unpaired_observations
 
+
+
     def getComputedTrajectories(self, jd_beg, jd_end, inc_processing=False):
         return list(self.trajs.values())
+
+
 
     def getTrajTimePairs(self, traj_reduced, unpaired, max_toffset):
         return [m for m in unpaired if (m.station_code not in traj_reduced.participating_stations) \
             and abs((m.mean_dt - REF_DT).total_seconds()) <= max_toffset]
 
+
+
     def getPlatepar(self, met_obs):
         return None
+
+
 
     def loadFullTraj(self, traj_reduced):
         traj = _FakeTraj(traj_reduced.jdt_ref)
         traj.observations = [_Obs(m) for m in self.all_obs if m.id in traj_reduced.obs_ids]
         return traj
 
+
+
     def dummyProcessingList(self, ids):
         return ids, None
+
+
 
     def loadUnpairedObservations(self, ids, dt_range=None, verbose=False):
         return [_MetObs(m.station_code, (m.reference_dt - REF_DT).total_seconds()) for m in self.all_obs \
             if m.id in ids]
 
+
+
     def removeCandidate(self, traj_reduced):
         return True
+
+
 
     def removeTrajectory(self, traj_reduced, remove_phase1=False):
         self.log.append(('remove', traj_reduced.traj_id))
         if traj_reduced.traj_id in self.trajs:
             del self.trajs[traj_reduced.traj_id]
 
+
+
     def checkIfObsPaired(self, obs_id, verbose=False):
         return obs_id in self.paired
+
+
 
     def findTimePairs(self, met_obs, unpaired, max_toffset, verbose=False):
         return [m for m in unpaired if (m.id not in self.paired) \
             and (m.station_code != met_obs.station_code) \
             and abs((m.mean_dt - met_obs.mean_dt).total_seconds()) <= max_toffset]
 
+
+
     def getCandidateId(self, matched):
         return 'cand_' + '_'.join(sorted(e[1].station_code for e in matched))
+
+
 
     def addTrajectory(self, traj, failed_jdt_ref=None, verbose=False):
         self.log.append(('failed', sorted(o.station_code for o in traj.observations)))
 
+
+
     def markCandAsProcessed(self, cand_id):
         pass
+
+
 
     def checkTrajIfFailed(self, traj):
         return False
@@ -206,8 +242,8 @@ def _makeCorrelator(dh, pair_table, solve_succeeds=True):
     tc.trajectoryInFOV = lambda *a: True
     tc.stationRangeCheck = lambda *a: True
     tc.checkFOVOverlap = lambda *a: True
-    tc.initObservationsObject = lambda met_obs, pp, ref_dt=None: _Obs(met_obs)
-    tc.initTrajectory = lambda jdt_ref, mc_runs, verbose=False: _FakeTraj(jdt_ref)
+    tc.initObservationsObject = lambda met_obs, pp, ref_dt = None: _Obs(met_obs)
+    tc.initTrajectory = lambda jdt_ref, mc_runs, verbose = False: _FakeTraj(jdt_ref)
     tc.quickTrajectorySolution = lambda o1, o2: pair_table.get(frozenset([o1.station_code, o2.station_code]))
 
     def _solve(traj, mc_runs, mcmode=None, matched_obs=None, orig_traj=None, verbose=False):
@@ -330,7 +366,7 @@ def testMarkTrajAsProcessedChecksTrajIdAndPreMCSupersession(tmp_path):
         pass
 
     dh = _StubDH()
-    dh.phase1_dir = str(tmp_path / 'phase1')
+    dh.phase1_dir = str(tmp_path/'phase1')
     os.makedirs(os.path.join(dh.phase1_dir, 'processed'))
     dh.trajectory_db = None
 

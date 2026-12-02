@@ -1,9 +1,6 @@
 """ Tests of the joining of a meteor broken across two FF files in an FTPdetectinfo file: the times of the
     second part are taken from the reference time of its own FF file, which is not always exactly 256 frames
     after the first one.
-
-Run with pytest:
-    python -m pytest wmpl/Formats/Tests/test_CAMSJoinBroken.py -v
 """
 
 from __future__ import print_function, division, absolute_import
@@ -48,12 +45,13 @@ def writeFTPdetectinfo(file_path):
         lines.append('-------------------------------------------------------')
         lines.append(ff_name)
         lines.append('Recalibrated with RMS')
-        lines.append('XX0001 0001 {:04d} {:07.2f} 000.0 000.0  00.0   2.3 0212.0 0035.5'.format(len(frames), FPS))
+        lines.append('XX0001 0001 {:04d} {:07.2f} 000.0 000.0  00.0   2.3 0212.0 0035.5'.format(len(frames), \
+            FPS))
 
         for frame in frames:
             ra = 120.0 + ra_step*(frame + frame_offset - frame_ref)
-            lines.append('{:09.4f} 0100.00 0100.00 {:.6f} +20.000000 100.000000 +40.000000 000000100 +03.00 '
-                '000075 05.00 000000'.format(frame, ra))
+            lines.append('{:09.4f} 0100.00 0100.00 {:.6f} +20.000000 100.000000 +40.000000 ' \
+                '000000100 +03.00 000075 05.00 000000'.format(frame, ra))
 
     with open(file_path, 'w') as f:
         f.write('\n'.join(lines) + '\n')

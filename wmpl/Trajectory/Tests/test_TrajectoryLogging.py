@@ -20,6 +20,7 @@ from wmpl.Trajectory.Trajectory import Trajectory
 TRAJ_KWARGS = dict(jdt_ref=2451545.0, output_dir="/tmp", meastype=2)
 
 
+
 @pytest.fixture(autouse=True)
 def restoreModuleLogger():
     """ Leave the module logger exactly as it was found, whatever a test does to it. """
@@ -31,6 +32,7 @@ def restoreModuleLogger():
 
     trajectory_module.log = module_logger
     module_logger.handlers = handlers
+
 
 
 def testParentLoggerIsUsedWithoutTouchingTheModule():
@@ -46,6 +48,7 @@ def testParentLoggerIsUsedWithoutTouchingTheModule():
 
     # A later trajectory without a parent logger is unaffected by the earlier one
     assert Trajectory(**TRAJ_KWARGS).log is module_logger
+
 
 
 def testHandlersDoNotAccumulateAcrossTrajectories():
@@ -64,8 +67,9 @@ def testHandlersDoNotAccumulateAcrossTrajectories():
         Trajectory(**TRAJ_KWARGS)
 
     assert len(module_logger.handlers) <= 1, \
-        "{:d} handlers after 6 trajectories; every line would be printed that many times".format(
-            len(module_logger.handlers))
+        "{:d} handlers after 6 trajectories; every line would be printed that many times".format( \
+        len(module_logger.handlers))
+
 
 
 def testParentLoggerOutputDoesNotReachTheModuleLogger():
@@ -93,6 +97,7 @@ def testParentLoggerOutputDoesNotReachTheModuleLogger():
     assert module_buffer.getvalue() == "", "the line leaked onto the module logger"
 
 
+
 def testTheLoggerIsNotStoredOnTheInstance():
     """ The logger is resolved from a name, so a trajectory stays serialisable.
 
@@ -118,6 +123,7 @@ def testTheLoggerIsNotStoredOnTheInstance():
 
     import pickle
     assert pickle.loads(pickle.dumps(traj, protocol=2)).log is traj.log
+
 
 
 def testALegacyTrajectoryWithoutALoggerNameStillLogs():
