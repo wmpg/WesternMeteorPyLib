@@ -1078,6 +1078,27 @@ def testObsUsedByActive(tmp_path):
     trajdb.closeTrajDatabase()
 
 
+def testEmptyDatabasesDoNotBlockTheJsonConversion(tmp_path):
+    """ Empty databases, e.g. created by a Monte Carlo stage started before the others, do not count as
+        converted, but databases with records do.
+    """
+
+    from wmpl.Trajectory.CorrelateRMS import RMSDataHandle
+
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    db_dir = str(tmp_path)
+    assert dh.sqliteDatabasesEmpty(db_dir)
+
+    trajdb = TrajectoryDatabase(db_dir)
+    obsdb = ObservationsDatabase(db_dir)
+    trajdb.closeTrajDatabase()
+    assert dh.sqliteDatabasesEmpty(db_dir), 'empty databases'
+
+    obsdb.addPairedObservations(['UK0001_a'], [exact_jdt_succ])
+    obsdb.closeObsDatabase()
+    assert not dh.sqliteDatabasesEmpty(db_dir)
+
+
 def testMergeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')

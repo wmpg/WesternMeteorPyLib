@@ -852,7 +852,7 @@ class TrajectoryDatabase(object):
     
     def obsUsedByActive(self, obs_ids):
         """
-        Find which of the given observations are used by an active trajectory
+        Find which of the given observations are used by an active trajectory, or one being processed
 
         Parameters:
         obs_ids     : list of observation IDs
@@ -863,7 +863,7 @@ class TrajectoryDatabase(object):
         used = set()
         for obs_id in obs_ids:
             pattern = '%"{}"%'.format(obs_id)
-            rws = self.dbhandle.execute('select count(*) from trajectories where status=1 and '
+            rws = self.dbhandle.execute('select count(*) from trajectories where status>=1 and '
                 '(obs_ids like ? or ign_obs_ids like ?)', (pattern, pattern)).fetchall()
             if rws[0][0] > 0:
                 used.add(obs_id)
@@ -1683,7 +1683,8 @@ if __name__ == '__main__':
             trajdb.closeTrajDatabase()
     else:
         if dbname.startswith('candidates'):
-            canddb = CandidateDatabase(cml_args.dir_path, dbname)
+            # Open without the retention purge, which only an explicit purge action may do
+            canddb = CandidateDatabase(cml_args.dir_path, dbname, keep=0)
             if action == 'describe':
                 res = canddb.dbhandle.execute('pragma table_info(candidates)').fetchall()
                 print('candidates\n==========')

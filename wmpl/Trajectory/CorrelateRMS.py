@@ -8,6 +8,7 @@ import os
 import re
 import argparse
 import json
+import sqlite3
 import copy
 import datetime
 import shutil
@@ -496,10 +497,9 @@ class RMSDataHandle(object):
 
         if mcmode != MCMODE_PHASE2:
 
-            # no need to load the legacy JSON file if we already have the sqlite databases
-            if not os.path.isfile(os.path.join(db_dir, 'observations.db')) and \
-               not os.path.isfile(os.path.join(db_dir, 'trajectories.db')) and \
-               os.path.isfile(database_path):
+            # no need to load the legacy JSON file if we already have the sqlite databases with records. Empty
+            #   databases do not count, e.g. the one created by a Monte Carlo stage started first
+            if self.sqliteDatabasesEmpty(db_dir) and os.path.isfile(database_path):
                 log.info("Loading old JSON database: {:s}".format(database_path))
                 self.old_db = DatabaseJSON(database_path, verbose=self.verbose)
             else:
@@ -1678,6 +1678,38 @@ class RMSDataHandle(object):
         if unpair_ids:
             log.info("    - unpairing {} of the removed trajectory".format(unpair_ids))
             self.observations_db.unpairObs(unpair_ids)
+
+    def sqliteDatabasesEmpty(self, db_dir):
+        """ Check whether the observation and trajectory databases are missing or hold no records, i.e. whether
+            the legacy JSON database still needs to be converted.
+
+        Arguments:
+            db_dir: [str] Folder of the databases.
+
+        Return:
+            [bool] True if neither database holds any records.
+        """
+
+        for db_name, tables in [('observations.db', ['paired_obs']), 
+                ('trajectories.db', ['trajectories', 'failed_trajectories'])]:
+
+            db_path = os.path.join(db_dir, db_name)
+            if not os.path.isfile(db_path):
+                continue
+
+            try:
+                con = sqlite3.connect(db_path)
+                for table_name in tables:
+                    rws = con.execute("select count(name) from sqlite_master where type='table' and name=?", 
+                        (table_name,)).fetchall()
+                    if rws[0][0] and con.execute('select count(*) from {}'.format(table_name)).fetchone()[0]:
+                        con.close()
+                        return False
+                con.close()
+            except Exception:
+                return False
+
+        return True
 
     def isRemoteChild(self):
         """ Return True if this process is a child node of distributed processing. """
