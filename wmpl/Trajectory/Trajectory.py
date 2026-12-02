@@ -11116,6 +11116,7 @@ class Trajectory(object):
         radiant_eci = best_inter.radiant_eci
 
         # Project the used points of all stations on the trajectory line
+        obs_list = []
         len_list = []
         point_list = []
         time_list = []
@@ -11129,6 +11130,7 @@ class Trajectory(object):
                 obs.meas_eci_los[used_picks], best_inter.cpa_eci, radiant_eci)
 
             # Measure the lengths in the direction of flight
+            obs_list.append(obs)
             len_list.append(np.dot(rad_cpa - best_inter.cpa_eci, -radiant_eci))
             point_list.append(rad_cpa)
             time_list.append(obs.time_data[used_picks])
@@ -11136,16 +11138,28 @@ class Trajectory(object):
         if len(len_list) < 2:
             return False
 
-        # Check that stations form one connected overlap graph using the same directional overlap check as
-        #   pairTimingPoints() (j > i with at least 4 points of j inside the length range of i)
+        # Check that stations form one connected overlap graph using the same directional overlap and
+        #   exclusion checks as pairTimingPoints() and comparedStationPairs()
         n_stat = len(len_list)
         bounds = [(float(np.min(arr)), float(np.max(arr))) for arr in len_list]
         adj = [[] for _ in range(n_stat)]
         for i in range(n_stat):
             lo_i, hi_i = bounds[i]
+            excl_range = obs_list[i].excluded_indx_range
             for j in range(i + 1, n_stat):
-                n_ji = int(np.sum((len_list[j] >= lo_i) & (len_list[j] <= hi_i)))
-                if n_ji >= 4:
+                common_len_j = len_list[j][(len_list[j] >= lo_i) & (len_list[j] <= hi_i)]
+                if len(common_len_j) < 4:
+                    continue
+
+                if excl_range:
+                    excl_min, excl_max = excl_range
+                    if (excl_min < len(len_list[i])) and (excl_max < len(len_list[i])):
+                        len_i_excl_min = len_list[i][excl_min]
+                        len_i_excl_max = len_list[i][excl_max]
+                        common_len_j = common_len_j[~((common_len_j >= len_i_excl_min) \
+                            & (common_len_j <= len_i_excl_max))]
+
+                if len(common_len_j) > 0:
                     adj[i].append(j)
                     adj[j].append(i)
 

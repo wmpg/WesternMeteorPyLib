@@ -180,3 +180,25 @@ def testDirectionalAsymmetricOverlapUsesDragFit():
     #   can compare them
     traj.observations[0], traj.observations[1] = traj.observations[1], traj.observations[0]
     assert not traj.dragFitNeeded()
+
+
+
+def testExcludedTimeOverlapUsesDragFit():
+    """ Stations whose overlapping points all fall inside station i's excluded_indx_range retain the drag
+        fit because pairTimingPoints() removes those points.
+    """
+
+    traj, _, _ = observeStraightMeteor(duration=SHORT_DURATION, drag_fit_timing='auto')
+    traj.observations[2].ignore_station = True
+
+    # Station 0 excludes its middle segment (indices 3..15) while station 1 only observes inside that zone
+    t0 = traj.observations[0].time_data
+    t1 = traj.observations[1].time_data
+    traj.observations[0].excluded_indx_range = [3, 15]
+    traj.observations[1].ignore_list = np.where((t1 < t0[4]) | (t1 > t0[14]), 1, 0)
+
+    assert traj.dragFitNeeded()
+
+    # Without the exclusion zone, station 1 has enough overlapping points for the legacy solver
+    traj.observations[0].excluded_indx_range = []
+    assert not traj.dragFitNeeded()
