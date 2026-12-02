@@ -1133,18 +1133,31 @@ class TrajectoryDatabase(object):
                     's.traj_id = t.traj_id where t.phase_1_only = 0 and s.phase_1_only = 1').fetchall()
                 superseded_ids += [rw[0] for rw in rws if rw[0] not in superseded_ids]
 
+                # A child trajectory with the reference time of a trajectory the parent removed replaces it only if
+                #   it is a newer solution with more observations (e.g. rebuilt with a new station), not a replay
+                rws = self.dbhandle.execute('select s.traj_id, s.obs_ids, t.obs_ids from sourcedb.trajectories s '
+                    'join trajectories t on s.jdt_ref = t.jdt_ref where s.traj_id <> t.traj_id and t.status = 0'
+                    ).fetchall()
+                for traj_id, child_obs_ids, parent_obs_ids in rws:
+                    child_obs = set(json.loads(child_obs_ids or '[]'))
+                    parent_obs = set(json.loads(parent_obs_ids or '[]'))
+                    if (not child_obs > parent_obs) and (traj_id not in superseded_ids):
+                        superseded_ids.append(traj_id)
+
                 superseded_test = ''
                 if superseded_ids:
                     superseded_test = ' and traj_id not in ({})'.format(','.join(['?']*len(superseded_ids)))
 
                 # The rows of the parent which are being processed or were removed are kept, so a replayed child
                 #   snapshot cannot clear a processing claim or bring back a removed trajectory
-                for table_name in ['trajectories', 'failed_trajectories']:
-                    self.dbhandle.execute('insert or replace into {0} select * from sourcedb.{0} where traj_id not in '
-                        '(select traj_id from {0} where status<>1) and jdt_ref not in '
-                        '(select jdt_ref from {0} where status<>1){1}'.format(table_name, superseded_test), 
-                        superseded_ids)
-                    self.dbhandle.commit()
+                self.dbhandle.execute('insert or replace into trajectories select * from sourcedb.trajectories where '
+                    'traj_id not in (select traj_id from trajectories where status<>1) and jdt_ref not in '
+                    '(select jdt_ref from trajectories where status=2){}'.format(superseded_test), superseded_ids)
+                self.dbhandle.commit()
+                self.dbhandle.execute('insert or replace into failed_trajectories select * from '
+                    'sourcedb.failed_trajectories where traj_id not in (select traj_id from failed_trajectories where '
+                    'status<>1) and jdt_ref not in (select jdt_ref from failed_trajectories where status<>1)')
+                self.dbhandle.commit()
 
                 # Keep the observations of the child trajectories which were accepted, so the caller can mark them
                 #   paired

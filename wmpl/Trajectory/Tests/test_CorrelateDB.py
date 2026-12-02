@@ -1099,6 +1099,43 @@ def testEmptyDatabasesDoNotBlockTheJsonConversion(tmp_path):
     assert not dh.sqliteDatabasesEmpty(db_dir)
 
 
+def testMergeAcceptsANewerReplacementOfARemovedTrajectory(tmp_path):
+    """ A child's trajectory with the reference time of a trajectory the parent removed replaces it if it has
+        more observations, but a replay of the removed one does not come back.
+    """
+
+    parent_dir = os.path.join(str(tmp_path), 'parent')
+    traj_dir = os.path.join(parent_dir, 'trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK')
+    os.makedirs(traj_dir)
+    traj_file = os.path.join(traj_dir, loaded_traj_path)
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), traj_file)
+
+    def makeReduced(traj_id, obs_ids):
+        traj_reduced = TrajectoryReduced(traj_file_path=traj_file)
+        traj_reduced.traj_id = traj_id
+        traj_reduced.obs_ids = obs_ids
+        traj_reduced.ign_obs_ids = []
+        return traj_reduced
+
+    for child_name, child_id, child_obs, expected in [('replay', 'ab2', ['a', 'b'], []), 
+            ('newer', 'abc', ['a', 'b', 'c'], [('abc',)])]:
+
+        parentdb = TrajectoryDatabase(parent_dir, 'trajectories_{}.db'.format(child_name))
+        parentdb.addTrajectory(makeReduced('ab', ['a', 'b']))
+        parentdb.removeTrajectoryById('ab')
+
+        child_dir = os.path.join(str(tmp_path), child_name)
+        os.makedirs(child_dir)
+        childdb = TrajectoryDatabase(child_dir, 'trajectories.db')
+        childdb.addTrajectory(makeReduced(child_id, child_obs))
+        childdb.closeTrajDatabase()
+
+        assert parentdb.mergeTrajDatabase(os.path.join(child_dir, 'trajectories.db'))
+        assert parentdb.dbhandle.execute('select traj_id from trajectories where status=1').fetchall() == expected
+
+        parentdb.closeTrajDatabase()
+
+
 def testMergeTrajDb():
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')

@@ -1293,6 +1293,12 @@ class RMSDataHandle(object):
                             self.removePhase1Input(remove_path)
 
 
+        # Queue again for the Monte Carlo stage the solutions without it whose input is not queued, e.g. when a
+        #   run stopped between recording a solution and queuing it. Only solutions saved more than 10 minutes ago
+        #   are checked, so one which another process is still queuing is left alone
+        if self.mc_mode & MCMODE_PHASE1:
+            self.requeueMissingPhase1Inputs(jdt_range, min_age_s=600)
+
         # Finally, scan the disk for trajectories that need to be added to the database.
         # These can arise during distributed processing or phase2 analysis if the jdt_ref changes significantly.
 
@@ -1727,6 +1733,55 @@ class RMSDataHandle(object):
                 return False
 
         return True
+
+    def requeueMissingPhase1Inputs(self, jdt_range, min_age_s=600):
+        """ Queue again for the Monte Carlo stage the active solutions without the Monte Carlo phase whose
+            phase1 input is neither queued, being processed nor claimed.
+
+        Arguments:
+            jdt_range: [list] Range of Julian dates to check.
+
+        Keyword arguments:
+            min_age_s: [float] Only solutions whose pickle was saved at least this long ago are queued (s). 600 by
+                default.
+        """
+
+        if (self.trajectory_db is None) or self.isRemoteChild():
+            return
+
+        rows = self.trajectory_db.dbhandle.execute('select traj_id, traj_file_path from trajectories where '
+            'status=1 and phase_1_only=1 and jdt_ref>=? and jdt_ref<=?', (jdt_range[0], jdt_range[1])).fetchall()
+
+        n_requeued = 0
+        for traj_id, rel_path in rows:
+
+            traj_file = os.path.join(self.output_dir, rel_path)
+            if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
+                continue
+
+            # Skip inputs which are queued, being processed, or were already processed (also when the Monte Carlo
+            #   fit failed, so it is not retried on every pass)
+            phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
+            if os.path.isfile(os.path.join(self.phase1_dir, phase1_name)) \
+                or os.path.isfile(os.path.join(self.phase1_dir, phase1_name + '_processing')) \
+                or os.path.isfile(os.path.join(self.phase1_dir, 'processed', phase1_name)) \
+                or glob.glob(os.path.join(self.phase1_dir, 'processed', phase1_name + '-*')):
+                continue
+
+            try:
+                traj = loadPickle(*os.path.split(traj_file))
+            except Exception:
+                continue
+
+            if not hasattr(traj, 'longname'):
+                traj.longname = os.path.basename(os.path.dirname(traj_file))
+
+            log.info("  queuing {} again for the Monte Carlo stage".format(traj_id))
+            self.publishPhase1Input(traj, save_phase1=True)
+            n_requeued += 1
+
+        if n_requeued:
+            log.info("  queued {:d} solutions again for the Monte Carlo stage".format(n_requeued))
 
     def isRemoteChild(self):
         """ Return True if this process is a child node of distributed processing. """
