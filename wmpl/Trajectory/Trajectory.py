@@ -5275,9 +5275,10 @@ class DragTimingFit(object):
         Return:
             [dict or None] Dictionary with keys 'jd', 'time' (s), 'lat' (rad), 'lon' (rad, -pi..pi),
                 'ht' (m MSL), 'azim' (rad, +E of N), 'elev' (rad), 'vel' (m/s inertial), 'vel_gnd' (m/s
-                ground-relative), 'mass' (kg), 'mass_lo' (kg), 'mass_hi' (kg), 'gamma_a', 'bulk_density',
-                'ablation_active' (bool) and 'darkflight_end' (dict or None with the 3 km/s propagated
-                state and 1-sigma endpoints), or None if the height or mass criteria are not met.
+                ground-relative), 'k_end' (m^2/kg), 'k_end_lo' (m^2/kg), 'k_end_hi' (m^2/kg), 'mass' (kg),
+                'mass_lo' (kg), 'mass_hi' (kg), 'gamma_a', 'bulk_density', 'ablation_active' (bool) and
+                'darkflight_end' (dict or None with the 3 km/s propagated state, ballistic coefficient and
+                1-sigma endpoints), or None if the height or mass criteria are not met.
         """
 
         # Require a constrained terminal dynamic mass above the dark-flight threshold
@@ -5308,14 +5309,15 @@ class DragTimingFit(object):
 
         lon_wrap = float((lon_end + np.pi)%(2.0*np.pi) - np.pi)
 
+        # Extract nominal terminal ballistic coefficient and its 1-sigma interval
+        k_nom = float(term_mass['k_end'])
+        log_k_std = float(term_mass['log_k_std'])
+        k_lo = float(k_nom*np.exp(-log_k_std))
+        k_hi = float(k_nom*np.exp(log_k_std))
+
         # Propagate nominal and 1-sigma masses down to propagate_to_vel using single-body ablation
         darkflight_end = None
         if (propagate_to_vel is not None) and (vel_gnd > 0.0):
-
-            k_nom = float(term_mass['k_end'])
-            log_k_std = float(term_mass['log_k_std'])
-            k_hi = float(k_nom*np.exp(log_k_std))
-            k_lo = float(k_nom*np.exp(-log_k_std))
 
             prop_nom = propagateSingleBodyAblation(lat_end, lon_wrap, ht_end, jd_end, azim_end, elev_end, \
                 vel_gnd, k_nom, v_end=propagate_to_vel, ht_min=ht_min, sigma=sigma, atm_table=atm_table)
@@ -5338,6 +5340,7 @@ class DragTimingFit(object):
                 'elev': prop_lo['elev'],
                 'vel_gnd': prop_lo['vel_gnd'],
                 'decel': prop_lo['decel'],
+                'k_end': prop_lo['k_end'],
                 'mass': mass_lo_end,
                 'stop_reason': prop_lo['stop_reason'],
             }
@@ -5351,6 +5354,7 @@ class DragTimingFit(object):
                 'elev': prop_hi['elev'],
                 'vel_gnd': prop_hi['vel_gnd'],
                 'decel': prop_hi['decel'],
+                'k_end': prop_hi['k_end'],
                 'mass': mass_hi_end,
                 'stop_reason': prop_hi['stop_reason'],
             }
@@ -5371,6 +5375,8 @@ class DragTimingFit(object):
                 'mass_hi': mass_hi_end,
                 'mass_frac': prop_nom['mass_frac'],
                 'k_end': prop_nom['k_end'],
+                'k_end_lo': float(min(prop_lo['k_end'], prop_hi['k_end'])),
+                'k_end_hi': float(max(prop_lo['k_end'], prop_hi['k_end'])),
                 'length': prop_nom['length'],
                 'sigma': float(sigma),
                 'v_target': float(propagate_to_vel),
@@ -5391,6 +5397,9 @@ class DragTimingFit(object):
             'elev': float(elev_end),
             'vel': vel_end,
             'vel_gnd': float(vel_gnd),
+            'k_end': k_nom,
+            'k_end_lo': k_lo,
+            'k_end_hi': k_hi,
             'mass': float(term_mass['mass']),
             'mass_lo': float(term_mass['mass_lo']),
             'mass_hi': float(term_mass['mass_hi']),
@@ -8634,6 +8643,8 @@ class Trajectory(object):
                     np.degrees(df_state['elev']))
                 out_str += "  Terminal speed  = {:>8.3f} km/s (ground-relative; inertial = {:.3f} km/s)\n" \
                     .format(df_state['vel_gnd']/1000.0, df_state['vel']/1000.0)
+                out_str += ("  Ballistic coeff = {:.3e} m^2/kg ({:.3e} - {:.3e} m^2/kg, 1 sigma)\n") \
+                    .format(df_state['k_end'], df_state['k_end_lo'], df_state['k_end_hi'])
                 out_str += ("  Terminal mass   = {:.3g} kg ({:.3g} - {:.3g} kg, 1 sigma; " \
                     + "Gamma*A = {:.2f}, rho_m = {:.0f} kg/m^3)\n").format(df_state['mass'], \
                     df_state['mass_lo'], df_state['mass_hi'], df_state['gamma_a'], df_state['bulk_density'])
@@ -8663,19 +8674,21 @@ class Trajectory(object):
                     out_str += ("  End speed       = {:>8.3f} km/s (ground-relative; " \
                         + "decel = {:.3f} km/s^2)\n").format(df_end['vel_gnd']/1000.0, \
                         df_end['decel']/1000.0)
+                    out_str += ("  Ballistic coeff = {:.3e} m^2/kg ({:.3e} - {:.3e} m^2/kg, 1 sigma)\n") \
+                        .format(df_end['k_end'], df_end['k_end_lo'], df_end['k_end_hi'])
                     out_str += ("  Final mass      = {:.3g} kg ({:.3g} - {:.3g} kg, 1 sigma; " \
                         + "Gamma*A = {:.2f}, rho_m = {:.0f} kg/m^3)\n").format(df_end['mass'], \
                         df_end['mass_lo'], df_end['mass_hi'], df_state['gamma_a'], df_state['bulk_density'])
                     end_lo = df_end['end_lo']
                     end_hi = df_end['end_hi']
                     out_str += ("  -1 sigma end    = Lat {:>10.6f} deg, Lon {:>11.6f} deg, " \
-                        + "Ht {:>6.2f} km (v = {:.2f} km/s, m = {:.3g} kg)\n").format( \
+                        + "Ht {:>6.2f} km (v = {:.2f} km/s, m = {:.3g} kg, K = {:.3e} m^2/kg)\n").format( \
                         np.degrees(end_lo['lat']), np.degrees(end_lo['lon']), end_lo['ht']/1000.0, \
-                        end_lo['vel_gnd']/1000.0, end_lo['mass'])
+                        end_lo['vel_gnd']/1000.0, end_lo['mass'], end_lo['k_end'])
                     out_str += ("  +1 sigma end    = Lat {:>10.6f} deg, Lon {:>11.6f} deg, " \
-                        + "Ht {:>6.2f} km (v = {:.2f} km/s, m = {:.3g} kg)\n").format( \
+                        + "Ht {:>6.2f} km (v = {:.2f} km/s, m = {:.3g} kg, K = {:.3e} m^2/kg)\n").format( \
                         np.degrees(end_hi['lat']), np.degrees(end_hi['lon']), end_hi['ht']/1000.0, \
-                        end_hi['vel_gnd']/1000.0, end_hi['mass'])
+                        end_hi['vel_gnd']/1000.0, end_hi['mass'], end_hi['k_end'])
 
             out_str += "\n"
 
