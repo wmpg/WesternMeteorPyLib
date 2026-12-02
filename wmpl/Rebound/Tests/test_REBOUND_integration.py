@@ -256,6 +256,33 @@ def testEndToEndIntegrationMatchesReference(realReb):
     assert diag["min_time_days"]["Luna"] == pytest.approx(-0.0426193811, rel=1e-6)
 
 
+def testStartSpeedIsTheSpeedOfTheOrbit(reb):
+    """ The speed at the start is the one the orbit of the trajectory is computed from. """
+
+    from wmpl.Config import config
+    from wmpl.Trajectory.Orbit import calcOrbit
+    from wmpl.Utils.Pickling import loadPickle
+
+    if not os.path.isfile(config.jpl_ephem_file):
+        pytest.skip("DE430 ephemeris not found: {}".format(config.jpl_ephem_file))
+
+    if not os.path.isfile(os.path.join(EXAMPLE_DIR, EXAMPLE_FILE)):
+        pytest.skip("Example trajectory not found")
+
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_FILE)
+    orbits = []
+    for dv_pre_atm in [0.0, 50.0]:
+        traj.orbit = calcOrbit(traj.radiant_eci_mini, traj.v_init, traj.v_avg, traj.state_vect_mini, \
+            traj.rbeg_jd, stations_fixed=False, reference_init=True, dv_pre_atm=dv_pre_atm)
+        speed = np.linalg.norm(reb.trajectoryStateVector(traj)[3:])
+
+        assert speed == pytest.approx(traj.orbit.v_inf, abs=1e-6)
+        orbits.append(traj.orbit)
+
+    # The correction raises the geocentric speed
+    assert orbits[1].v_g > orbits[0].v_g + 40.0
+
+
 ### Units ###
 
 
