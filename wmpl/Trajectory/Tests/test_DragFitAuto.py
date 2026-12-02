@@ -129,3 +129,30 @@ def testIgnoredStationIsNotUsed():
     # With only one other station left, the meteor has no gap either
     traj.observations[1].ignore_station = True
     assert not traj.dragFitNeeded()
+
+
+
+def testAdjoiningStationsWithoutOverlapUseDragFit():
+    """ Short steep meteors observed in adjoining non-overlapping segments retain the drag fit even when
+        the inter-station gap is below the significant-gap threshold.
+    """
+
+    # Two stations observing adjoining halves (0-0.38 s and 0.40-0.78 s) with only a tiny 20 ms gap
+    traj, _, _ = observeStraightMeteor(duration=SHORT_DURATION, drag_fit_timing='auto')
+    traj.observations[2].ignore_station = True
+    traj.observations[0].ignore_list = np.where(traj.observations[0].time_data > 0.38, 1, 0)
+    traj.observations[1].ignore_list = np.where(traj.observations[1].time_data < 0.40, 1, 0)
+
+    assert traj.dragFitNeeded()
+
+    traj.run()
+    assert traj.drag_fit_timing is True
+    assert getattr(traj, 'drag_timing_fit', None) is not None
+
+    # Three stations where two overlap on the first half and the third sees only the trailing half
+    traj3, _, _ = observeStraightMeteor(duration=SHORT_DURATION, drag_fit_timing='auto')
+    traj3.observations[0].ignore_list = np.where(traj3.observations[0].time_data > 0.38, 1, 0)
+    traj3.observations[1].ignore_list = np.where(traj3.observations[1].time_data > 0.38, 1, 0)
+    traj3.observations[2].ignore_list = np.where(traj3.observations[2].time_data < 0.40, 1, 0)
+
+    assert traj3.dragFitNeeded()

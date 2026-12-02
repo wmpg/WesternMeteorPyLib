@@ -11093,9 +11093,10 @@ class Trajectory(object):
 
     def dragFitNeeded(self):
         """ Decide whether the deceleration of the meteor needs the drag-coupled solver, from the
-            intersecting planes solution. The drag fit is used if the observations of all stations have an
-            unobserved gap longer than a part of the observed length, if the entry angle is shallow, or if the
-            meteor is both long and deep.
+            intersecting planes solution. The drag fit is used if the stations lack enough pairwise length
+            overlap for the legacy timing solver, if the observations of all stations have an unobserved gap
+            longer than a part of the observed length, if the entry angle is shallow, or if the meteor is
+            both long and deep.
 
         Return:
             [bool] True if the drag-coupled solver should be used.
@@ -11132,8 +11133,37 @@ class Trajectory(object):
             point_list.append(rad_cpa)
             time_list.append(obs.time_data[used_picks])
 
-        if not len_list:
+        if len(len_list) < 2:
             return False
+
+        # Check that stations form one connected overlap graph with at least 4 overlapping points per pair
+        #   so pairTimingPoints() can constrain all relative timing offsets in the legacy solver
+        n_stat = len(len_list)
+        bounds = [(float(np.min(arr)), float(np.max(arr))) for arr in len_list]
+        adj = [[] for _ in range(n_stat)]
+        for i in range(n_stat):
+            lo_i, hi_i = bounds[i]
+            for j in range(i + 1, n_stat):
+                lo_j, hi_j = bounds[j]
+                n_ji = int(np.sum((len_list[j] >= lo_i) & (len_list[j] <= hi_i)))
+                n_ij = int(np.sum((len_list[i] >= lo_j) & (len_list[i] <= hi_j)))
+                if (n_ji >= 4) or (n_ij >= 4):
+                    adj[i].append(j)
+                    adj[j].append(i)
+
+        visited = set([0])
+        stack = [0]
+        while stack:
+            cur = stack.pop()
+            for nxt in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+
+        if len(visited) < n_stat:
+            if self.verbose:
+                print("Drag fit used, stations lack sufficient pairwise overlap for legacy timing")
+            return True
 
         len_all = np.concatenate(len_list)
         point_all = np.vstack(point_list)
