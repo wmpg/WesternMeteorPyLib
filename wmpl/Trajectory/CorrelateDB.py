@@ -1216,11 +1216,14 @@ class TrajectoryDatabase(object):
                 #   reference time, another ID) whose observations include all of its own is a late result of
                 #   an older candidate, and is skipped
                 superseded_ids = []
-                rws = self.dbhandle.execute('select s.traj_id, s.obs_ids, t.obs_ids from sourcedb.trajectories s '
-                    'join trajectories t on s.jdt_ref = t.jdt_ref where s.traj_id <> t.traj_id and t.status = 1'
-                    ).fetchall()
-                for traj_id, child_obs_ids, parent_obs_ids in rws:
-                    if set(json.loads(child_obs_ids or '[]')) <= set(json.loads(parent_obs_ids or '[]')):
+                # The observations considered by each solution include the ones it rejected
+                rws = self.dbhandle.execute('select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids '
+                    'from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref '
+                    'where s.traj_id <> t.traj_id and t.status = 1').fetchall()
+                for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
+                    child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
+                    parent_obs = set(json.loads(parent_obs_ids or '[]') + json.loads(parent_ign_ids or '[]'))
+                    if child_obs <= parent_obs:
                         superseded_ids.append(traj_id)
 
                 # Also skip a child's phase1 record of a trajectory whose Monte Carlo solution the parent has
@@ -1231,12 +1234,12 @@ class TrajectoryDatabase(object):
                 # A child trajectory with the reference time of a trajectory the parent removed replaces it
                 #   only if it is a newer solution with more observations (e.g. rebuilt with a new station),
                 #   not a replay
-                rws = self.dbhandle.execute('select s.traj_id, s.obs_ids, t.obs_ids from sourcedb.trajectories s '
-                    'join trajectories t on s.jdt_ref = t.jdt_ref where s.traj_id <> t.traj_id and t.status = 0'
-                    ).fetchall()
-                for traj_id, child_obs_ids, parent_obs_ids in rws:
-                    child_obs = set(json.loads(child_obs_ids or '[]'))
-                    parent_obs = set(json.loads(parent_obs_ids or '[]'))
+                rws = self.dbhandle.execute('select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids '
+                    'from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref '
+                    'where s.traj_id <> t.traj_id and t.status = 0').fetchall()
+                for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
+                    child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
+                    parent_obs = set(json.loads(parent_obs_ids or '[]') + json.loads(parent_ign_ids or '[]'))
                     if (not child_obs > parent_obs) and (traj_id not in superseded_ids):
                         superseded_ids.append(traj_id)
 

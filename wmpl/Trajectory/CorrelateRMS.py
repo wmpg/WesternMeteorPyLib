@@ -1671,8 +1671,11 @@ class RMSDataHandle(object):
         except Exception:
             return False
 
-        uploaded_obs = set(getattr(uploaded_traj, 'obs_ids', None) or [])
-        installed_obs = set(getattr(installed_traj, 'obs_ids', None) or [])
+        # The observations considered by each solution include the ones it rejected
+        uploaded_obs = set((getattr(uploaded_traj, 'obs_ids', None) or []) 
+            + (getattr(uploaded_traj, 'ign_obs_ids', None) or []))
+        installed_obs = set((getattr(installed_traj, 'obs_ids', None) or []) 
+            + (getattr(installed_traj, 'ign_obs_ids', None) or []))
 
         # A result of an older candidate of the same meteor
         if (installed_traj.traj_id != uploaded_traj.traj_id) and (uploaded_obs <= installed_obs):
@@ -1958,15 +1961,17 @@ class RMSDataHandle(object):
         """
         pickles = glob.glob1(self.phase1_dir, "*_trajectory.pickle")
         pickles.sort()
-        # truncate the list at max_trajs if we are in auto-mode as we will pick up another batch on the next pass
-        if self.auto_mode:
-            pickles = pickles[:self.max_trajs]
         self.phase1Trajectories = []
         if len(pickles) == 0:
             return None, None
         dt_beg = datetime.datetime.strptime(pickles[0][:15], '%Y%m%d_%H%M%S').replace(tzinfo=datetime.timezone.utc)
         dt_end = datetime.datetime.strptime(pickles[-1][:15], '%Y%m%d_%H%M%S').replace(tzinfo=datetime.timezone.utc)
         for pick in pickles:
+
+            # Stop at max_trajs accepted inputs in auto mode, the rest are picked up on the next pass
+            if self.auto_mode and (len(self.phase1Trajectories) >= self.max_trajs):
+                break
+
             # Try loading a full trajectory
             try:
                 traj = loadPickle(self.phase1_dir, pick)
@@ -1997,7 +2002,14 @@ class RMSDataHandle(object):
                 # Take only the work which this process could claim, e.g. not an input whose database row is
                 #   not written yet or which another worker has claimed (a child node has no rows to claim)
                 if (not self.trajectory_db.markBeingProcessed(traj.traj_id)) and (not self.isRemoteChild()):
-                    log.info('{} could not be claimed, skipped for now'.format(traj.traj_id))
+
+                    # The input of a removed trajectory is retired, so it does not block newer work
+                    if self.trajectory_db.getTrajStatus(traj.traj_id) == 0:
+                        log.info('{} was removed, retiring its input'.format(traj.traj_id))
+                        safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), 
+                            move=True)
+                    else:
+                        log.info('{} could not be claimed, skipped for now'.format(traj.traj_id))
                     continue
 
                 self.phase1Trajectories.append(traj)
@@ -2270,8 +2282,10 @@ class RMSDataHandle(object):
                         ph1_traj = loadPickle(remote_ph1dir, fil)
                         installed_file = os.path.join(self.generateTrajOutputDirectoryPath(ph1_traj, make_dirs=False), 
                             ph1_traj.file_name + '_trajectory.pickle')
-                        if self.isSupersededUpload(ph1_traj, installed_file):
-                            log.info("{:s} is superseded, discarding the upload".format(fil))
+                        removed = (self.trajectory_db is not None) \
+                            and (self.trajectory_db.getTrajStatus(ph1_traj.traj_id) == 0)
+                        if removed or self.isSupersededUpload(ph1_traj, installed_file):
+                            log.info("{:s} is superseded or removed, discarding the upload".format(fil))
                             os.remove(os.path.join(remote_ph1dir, fil))
                             continue
                     except Exception:

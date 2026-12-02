@@ -260,7 +260,7 @@ def testMergeObsDb():
 ############################################
 # Trajectories Database Tests
 
-def reset_trajdb(trajdb):
+def resetTrajDb(trajdb):
     # delete any previously-added or modified traj just in case
     trajdb.dbhandle.execute("delete from trajectories where traj_id = '{}'".format(loaded_traj_id))
     trajdb.dbhandle.execute("delete from failed_trajectories where traj_id = '{}'".format(loaded_traj_id))
@@ -280,7 +280,7 @@ def testCreateTrajDatabase():
 
 def testGetTrajectories():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
-    reset_trajdb(trajdb)
+    resetTrajDb(trajdb)
 
     # single date, non-failed, not including logically deleted
     trajs = trajdb.getTrajectories('.',[jdt_beg, None], failed=False, inc_deleted=False, verbose=False)
@@ -329,7 +329,7 @@ def testGetTrajectories():
 def testProcessingFlags():
 
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
-    reset_trajdb(trajdb)
+    resetTrajDb(trajdb)
 
     # tests for setting, unsetting and checking the cand's processing status
     real_traj_id  = '20260719003629_16xBY'
@@ -354,7 +354,7 @@ def testProcessingFlags():
 # tests for getTrajBasics
 def testGetTrajBasics():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
-    reset_trajdb(trajdb)
+    resetTrajDb(trajdb)
     # retrieve from success table
     rows = trajdb.getTrajBasics('.', [None,None])
     assert len(rows)==47
@@ -391,7 +391,7 @@ def testGetTrajBasics():
 # tests for checkTrajIfFailed
 def testCheckTrajIfFailed():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
-    reset_trajdb(trajdb)
+    resetTrajDb(trajdb)
 
     # test for a failed traj with status = 1 (not logically deleted)
     trajs = trajdb.getTrajectories('.',[exact_jdt_fail_1, exact_jdt_fail_1], failed=True, inc_deleted=False, verbose=False)
@@ -441,7 +441,7 @@ def testCheckTrajIfFailed():
 # tests for addTrajectory
 def testAddTrajectory():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
-    reset_trajdb(trajdb)
+    resetTrajDb(trajdb)
 
     # add to successful table
     traj_reduced = TrajectoryReduced(traj_file_path=os.path.join(dbloc, loaded_traj_path))
@@ -483,7 +483,7 @@ def testAddTrajectory():
 # tests for removeTrajectoryById
 def testRemoveTrajectoryById():
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
-    reset_trajdb(trajdb)
+    resetTrajDb(trajdb)
     
     # test a real successful trajectory
     trajdb.removeTrajectoryById('{}'.format(test_traj_id))
@@ -1163,7 +1163,7 @@ def testLockedTrajDb():
     thread.start()
 
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
-    #reset_trajdb(trajdb)
+    #resetTrajDb(trajdb)
 
     # test a real successful trajectory
     trajdb.removeTrajectoryById('{}'.format(test_traj_id))
@@ -1171,5 +1171,5 @@ def testLockedTrajDb():
     dta = cur.fetchall()
     numrows = dta[0][0]
     assert numrows == 1
-    reset_trajdb(trajdb)
+    resetTrajDb(trajdb)
 
