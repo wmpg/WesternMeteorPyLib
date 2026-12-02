@@ -552,13 +552,14 @@ def testPurgeTrajDbClearsBothTables():
 
     assert counts() == (49, 49)
 
-    # A cutoff past every row in either table
-    latest = max(trajdb.dbhandle.execute(
-        'select max(jdt_ref) from {:s}'.format(t)).fetchall()[0][0]
+    # A cutoff past every row in either table purges all completed/removed trajectories and all failed
+    #   trajectories, while keeping active phase-1-only rows awaiting Monte Carlo (1 row in test_traj.db)
+    latest = max(trajdb.dbhandle.execute( \
+        'select max(jdt_ref) from {:s}'.format(t)).fetchall()[0][0] \
         for t in ['trajectories', 'failed_trajectories'])
 
     assert trajdb.purgeTrajDatabase(archdate_jd=latest + 1)
-    assert counts() == (0, 0)
+    assert counts() == (1, 0)
 
     trajdb.closeTrajDatabase()
     os.remove(os.path.join(dbloc, 'trajectories.db'))

@@ -354,7 +354,8 @@ key = ~/.ssh/wmpl
 A node whose `files/` folder does not exist, or is not readable by the correlator's account, is
 treated as having capacity 0 and is logged as skipped. As a starting point on a 4-core desktop, 500
 suits the simple stage and 200 the Monte Carlo stage, which takes roughly three hours for 200
-solutions.
+solutions. Note that a parent running with `--mcmode 5` solves candidates in memory and only queues
+`phase1/` work, so it only sends `--mcmode 2` (Monte Carlo) work to children.
 
 ## Running and managing the nodes
 
@@ -476,10 +477,12 @@ opened; at worst a few observations are processed twice.
 
 ### Duplicates and mergeable trajectories
 
-Two solutions that share **all** their observations are duplicates: the one with the fewest ignored
-observations is kept and the others are removed from the database and from disk. Two solutions that
+Two solutions that share **all** their observations are duplicates: one copy is kept and the duplicate
+is removed from the database (and from disk if it lives in a different folder). Two solutions that
 share **some** observations are mergeable, which typically happens when a camera uploads late and a
-second, better solution appears for a meteor already solved. Again the better solution is kept.
+second, better solution appears for a meteor already solved. The solution with the most observations
+(including ignored ones) is kept, the other is removed from the database and disk, and any
+observations unique to the removed solution are unpaired for the next pass.
 
 ## Inspecting the databases with CorrelateDB
 
@@ -488,16 +491,18 @@ second, better solution appears for a meteor already solved. Again the better so
 | Flag | Description |
 | :--- | :--- |
 | `--dir_path` | **Required.** Directory holding the databases. |
-| `--database` | `observations` or `trajectories`. The candidate database is not reachable from here. |
-| `--action` | `status`, `copy` or `execute`. |
+| `--database` | `observations`, `trajectories` or `candidates` (with or without `.db`). |
+| `--action` | `status`, `describe`, `copy`, `purge` or `execute`. |
 | `--stmt` | The SQL to run with `--action execute`. |
-| `-r`, `--timerange` | Time range for `--action copy`. |
+| `-r`, `--timerange` | Time range for `--action copy` and `--action purge`. |
 | `--logdir` | Where to write the log. Defaults to a `logs` folder beside the databases. |
 
 | Action | What it does |
 | :--- | :--- |
 | `status` | Prints how many rows each table holds. Needs `--database` |
-| `copy` | Backfills both databases from the legacy JSON over `--timerange`. Ignores `--database` |
+| `describe` | Prints the schema of each table in the database. Needs `--database` |
+| `copy` | Backfills `observations.db` and `trajectories.db` from the legacy JSON over `--timerange`. Ignores `--database` |
+| `purge` | Deletes records within `--timerange` from the selected database. Needs `--database` and `-r` |
 | `execute` | Runs the statement in `--stmt`. Needs `--database` |
 
 ``` bash
@@ -575,28 +580,33 @@ transaction SQLite is able to finish on its own.
 gets its own file.
 
 **Recovering from a crash.** Because of the distributed, multiphase nature of the process, it is possible
-that a crash will lose in-memory candidates andsolutions, causing a discrepancy between the database
-Sand what has been persisted to disk.
+that a crash will lose in-memory candidates and solutions, causing a discrepancy between the database
+and what has been persisted to disk.
 
-To ensure a clean restart, first identify the latest time bucket that can be trusted as complete, then
-use `CorrelateDB` to purge any observations and candidates from that point onward. For example, if the system crashed
-after this log message:
+In `--mcmode 5` + `--mcmode 2` or `--mcmode 7`, you do **not** need to purge `observations.db`:
+simply restart the correlator (startup clears stale processing flags, and observations are only marked
+paired after a solution is written). Purging `paired_obs` in those modes is unnecessary and forces a
+costly rerun of already-solved meteors.
+
+Only if a split `--mcmode 4` candidate-finder crashed and left stale entries in `candidates.db` do you
+need to purge from the last complete time bucket onward. For example, if the system crashed after this
+log message:
 
 ``` bash
 CorrelateRMS   :2602 - PROCESSING TIME BIN:
 CorrelateRMS   :2603 - 2026-11-11 19:47:58+00:00, 2026-11-12 01:47:58+00:00
 ```
 
-Then you should purge everything from a little before `2026-11-11 19:47:58` to the current date
-(in this example assumed to be midnight on `2026-11-13`).
+Then you can purge candidates (and, only if needed for a split `4+1+2` recovery, observations) from a
+little before `2026-11-11 19:47:58` to the current date (in this example assumed to be midnight on
+`2026-11-13`):
 
 ```bash
 python -m wmpl.Trajectory.CorrelateDB --dir_path rms_data --database candidates.db --action purge -r "(20261111-190000,20261113-000000)"
-python -m wmpl.Trajectory.CorrelateDB --dir_path rms_data --database observations.db --action purge -r "(20261111-190000,20261113-000000)"
 ```
 
-Then when the candidate-finder is restarted (with sufficient lookback via the -a parameter), it will rescan the purge period
-and create any lost candidates and solutions. These will be processed by the parent or child nodes in the normal way.
+Then when the candidate-finder is restarted (with sufficient lookback via the `-a` parameter), it will
+rescan the purged period and recreate any lost candidates and solutions.
 
 ---
 

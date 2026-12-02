@@ -32,7 +32,8 @@ from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER
-from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase
+from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
+    splitTrajFilePath
 
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, \
     BIN_EDGE_MARGIN
@@ -506,16 +507,19 @@ class RMSDataHandle(object):
                 self.old_db = None
 
             self.observations_db = ObservationsDatabase(db_dir)
+            if self.old_db is not None:
+                self.observations_db.setMigrationState('in_progress')
             if hasattr(self.old_db, 'paired_obs'):
-                # copy any legacy paired obs data into sqlite
+                # Copy any legacy paired obs data into sqlite
                 self.observations_db.copyObsJsonRecords(self.old_db.paired_obs, dt_range)
 
             self.trajectory_db = TrajectoryDatabase(db_dir)
             if hasattr(self.old_db, 'failed_trajectories'):
-                # copy any legacy failed traj data into sqlite, so we avoid recomputing them
+                # Copy any legacy failed traj data into sqlite, so we avoid recomputing them
                 self.trajectory_db.copyTrajJsonRecords(self.old_db.failed_trajectories, dt_range, failed=True)
 
             if self.old_db:
+                self.observations_db.setMigrationState('done')
                 del self.old_db
                 
 
@@ -1305,13 +1309,23 @@ class RMSDataHandle(object):
         log.info("  Adding found trajectories from: " + traj_dir_path)
         counter = 0
 
-        # Construct a list of all ddirectory paths to visit. The trajectory directories are sorted in 
-        # YYYY/YYYYMM/YYYYMMDD, so visit them in that order to check if they are in the datetime range
-        dir_paths = []
+        # Preload known active/processing relative paths in the scan window to avoid unpickling them again
+        known_paths = set()
+        try:
+            rws = self.trajectory_db.dbhandle.execute( \
+                'select traj_file_path from trajectories where status>=1 and jdt_ref>=? and jdt_ref<=?', \
+                (jdt_range[0] - 1.0, jdt_range[1] + 2.0)).fetchall()
+            known_paths = set(rw[0] for rw in rws if rw[0])
+        except Exception:
+            known_paths = set()
+
+        # Construct a list of all directory paths to visit. The trajectory directories are sorted in
+        #   YYYY/YYYYMM/YYYYMMDD, so visit them in that order to check if they are in the datetime range
+        dir_paths = set()
 
         start_time = datetime.datetime.now()
 
-        #iterate over the days in the range
+        # Iterate over the days in the range
         dt_diff = max((dt_end - dt_beg).days, 1) + 2
 
         for d in range(dt_diff):
@@ -1323,7 +1337,7 @@ class RMSDataHandle(object):
 
             yyyymmdd_dir_path = os.path.join(traj_dir_path, '{}'.format(yyyy), '{}'.format(yyyymm), '{}'.format(yyyymmdd))
 
-            # catch for folder not existing for some reason
+            # Catch for folder not existing for some reason
             if os.path.isdir(yyyymmdd_dir_path):
 
                 for traj_dir in sorted(os.listdir(yyyymmdd_dir_path)):
@@ -1332,29 +1346,37 @@ class RMSDataHandle(object):
                     full_traj_dir = os.path.join(yyyymmdd_dir_path, traj_dir)
                     if os.path.isdir(full_traj_dir) and (full_traj_dir not in dir_paths):
 
-                        for file_name in glob.glob(os.path.join(full_traj_dir,'*_trajectory.pickle')):
+                        for file_name in glob.glob(os.path.join(full_traj_dir, '*_trajectory.pickle')):
                             short_name = os.path.split(file_name)[1]
                             if self.trajectoryFileInDtRange(short_name, dt_range=dt_range):
 
+                                # Skip pickles already recorded at this path in the database
+                                _, rel_path = splitTrajFilePath(file_name)
+                                if (rel_path is not None) and (rel_path in known_paths):
+                                    continue
+
                                 if verbose:
                                     log.info('adding {} to database'.format(short_name))
-                                add_sts = self.trajectory_db.addTrajectory(TrajectoryReduced(file_name), force_add=False, verbose=True)
+                                add_sts = self.trajectory_db.addTrajectory(TrajectoryReduced(file_name), \
+                                    force_add=False, verbose=True)
                                 if add_sts > 0:
-                                    # trajectory added
+                                    # Trajectory added
                                     counter += 1
+                                    if rel_path is not None:
+                                        known_paths.add(rel_path)
                                 elif add_sts < 0:
-                                    # the trajectory is already in the database but with a different on-disk location
-                                    # so remove the second version. 
+                                    # The trajectory is already in the database at another path, so remove
+                                    #   the duplicate folder
                                     log.info('   - removing {} from disk as its a duplicate'.format(traj_dir))
                                     shutil.rmtree(full_traj_dir, ignore_errors=True)
                                     if os.path.isfile(full_traj_dir):
                                         log.warning('unable to remove {}'.format(full_traj_dir))
 
                                 # Print every 1000th trajectory
-                                if counter % 1000 == 0 and counter > 0:
+                                if counter%1000 == 0 and counter > 0:
                                     log.info("   Added {:6d} trajectories".format(counter))
 
-                        dir_paths.append(full_traj_dir)
+                        dir_paths.add(full_traj_dir)
 
         dur = (datetime.datetime.now() - start_time).total_seconds()
         log.info("  Added {:6d} trajectories in {:.0f} seconds".format(counter, dur))
@@ -1706,17 +1728,33 @@ class RMSDataHandle(object):
             self.observations_db.unpairObs(unpair_ids)
 
     def sqliteDatabasesEmpty(self, db_dir):
-        """ Check whether the observation and trajectory databases are missing or hold no records, i.e. whether
-            the legacy JSON database still needs to be converted.
+        """ Check whether the observation and trajectory databases are missing, hold no records, or have an
+            unfinished JSON migration, i.e. whether the legacy JSON database still needs to be converted.
 
         Arguments:
             db_dir: [str] Folder of the databases.
 
         Return:
-            [bool] True if neither database holds any records.
+            [bool] True if migration should run, False otherwise.
         """
 
-        for db_name, tables in [('observations.db', ['paired_obs']), 
+        obs_db_path = os.path.join(db_dir, 'observations.db')
+        if os.path.isfile(obs_db_path):
+            try:
+                con = sqlite3.connect(obs_db_path)
+                rws = con.execute("select count(name) from sqlite_master where type='table' and name=?", \
+                    ('migration_meta',)).fetchall()
+                if rws[0][0]:
+                    row = con.execute( \
+                        "select value from migration_meta where key='json_migrated'").fetchone()
+                    if row is not None:
+                        con.close()
+                        return row[0] != 'done'
+                con.close()
+            except Exception:
+                return False
+
+        for db_name, tables in [('observations.db', ['paired_obs']), \
                 ('trajectories.db', ['trajectories', 'failed_trajectories'])]:
 
             db_path = os.path.join(db_dir, db_name)
@@ -1726,7 +1764,7 @@ class RMSDataHandle(object):
             try:
                 con = sqlite3.connect(db_path)
                 for table_name in tables:
-                    rws = con.execute("select count(name) from sqlite_master where type='table' and name=?", 
+                    rws = con.execute("select count(name) from sqlite_master where type='table' and name=?", \
                         (table_name,)).fetchall()
                     if rws[0][0] and con.execute('select count(*) from {}'.format(table_name)).fetchone()[0]:
                         con.close()
@@ -1752,8 +1790,28 @@ class RMSDataHandle(object):
         if (self.trajectory_db is None) or self.isRemoteChild():
             return
 
-        rows = self.trajectory_db.dbhandle.execute('select traj_id, traj_file_path from trajectories where '
+        rows = self.trajectory_db.dbhandle.execute('select traj_id, traj_file_path from trajectories where ' \
             'status=1 and phase_1_only=1 and jdt_ref>=? and jdt_ref<=?', (jdt_range[0], jdt_range[1])).fetchall()
+        if not rows:
+            return
+
+        # List phase1 and phase1/processed once instead of stat/globbing per row
+        try:
+            queued_files = set(os.listdir(self.phase1_dir))
+        except OSError:
+            queued_files = set()
+
+        processed_dir = os.path.join(self.phase1_dir, 'processed')
+        processed_files = set()
+        processed_bases = set()
+        if os.path.isdir(processed_dir):
+            try:
+                for fname in os.listdir(processed_dir):
+                    processed_files.add(fname)
+                    if '.pickle-' in fname:
+                        processed_bases.add(fname.split('.pickle-', 1)[0] + '.pickle')
+            except OSError:
+                pass
 
         n_requeued = 0
         for traj_id, rel_path in rows:
@@ -1765,10 +1823,8 @@ class RMSDataHandle(object):
             # Skip inputs which are queued, being processed, or were already processed (also when the Monte Carlo
             #   fit failed, so it is not retried on every pass)
             phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
-            if os.path.isfile(os.path.join(self.phase1_dir, phase1_name)) \
-                or os.path.isfile(os.path.join(self.phase1_dir, phase1_name + '_processing')) \
-                or os.path.isfile(os.path.join(self.phase1_dir, 'processed', phase1_name)) \
-                or glob.glob(os.path.join(self.phase1_dir, 'processed', phase1_name + '-*')):
+            if (phase1_name in queued_files) or ((phase1_name + '_processing') in queued_files) \
+                or (phase1_name in processed_files) or (phase1_name in processed_bases):
                 continue
 
             try:
@@ -1781,6 +1837,7 @@ class RMSDataHandle(object):
 
             log.info("  queuing {} again for the Monte Carlo stage".format(traj_id))
             self.publishPhase1Input(traj, save_phase1=True)
+            queued_files.add(phase1_name)
             n_requeued += 1
 
         if n_requeued:
@@ -1811,9 +1868,9 @@ class RMSDataHandle(object):
         return self.trajectory_db.getTrajStatus(traj_id) in (None, 0)
 
     def updateTrajectoryAfterMC(self, traj, verbose=False):
-        """ Point the database row of a trajectory at its Monte Carlo solution, whose folder may have a new name
-            if the run shifted the reference time. If the trajectory was removed while the run was going, because
-            it was rebuilt with new observations, the Monte Carlo solution is discarded instead.
+        """ Point the database row of a trajectory at its Monte Carlo solution, whose folder may have a new
+            name if the run shifted the reference time. The update is atomic on status in (1, 2) so a
+            trajectory removed concurrently is never resurrected; otherwise the solution is discarded.
 
         Arguments:
             traj: [Trajectory object] Monte Carlo solution, already saved.
@@ -1825,23 +1882,24 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return True
 
-        # A superseded solution is discarded. Its folder is removed only if it still holds this trajectory, as a
-        #   rebuilt trajectory may use the same folder
-        if self.isSupersededTrajectory(traj.traj_id):
-            traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
-            log.info("{:s} was removed during the Monte Carlo run, discarding it".format(str(traj.traj_id)))
-            traj_file = os.path.join(traj_dir, traj.file_name + '_trajectory.pickle')
-            try:
-                if os.path.isfile(traj_file) and (loadPickle(traj_dir, os.path.basename(traj_file)).traj_id \
-                        == traj.traj_id):
-                    shutil.rmtree(traj_dir, ignore_errors=True)
-            except Exception:
-                pass
-            return False
+        # Atomically update only an active or claimed row, never resurrecting a removed trajectory
+        traj.output_dir = self.generateTrajOutputDirectoryPath(traj)
+        traj_reduced = TrajectoryReduced(None, traj_obj=traj)
+        if self.trajectory_db.updateTrajectoryAfterMC(traj_reduced, verbose=verbose):
+            return True
 
-        self.addTrajectory(traj, verbose=verbose)
-
-        return True
+        # A superseded solution is discarded. Its folder is removed only if it still holds this trajectory,
+        #   as a rebuilt trajectory may use the same folder
+        traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
+        log.info("{:s} was removed during the Monte Carlo run, discarding it".format(str(traj.traj_id)))
+        traj_file = os.path.join(traj_dir, traj.file_name + '_trajectory.pickle')
+        try:
+            if os.path.isfile(traj_file) and (loadPickle(traj_dir, os.path.basename(traj_file)).traj_id \
+                    == traj.traj_id):
+                shutil.rmtree(traj_dir, ignore_errors=True)
+        except Exception:
+            pass
+        return False
 
     def removeTrajectory(self, traj_reduced, remove_phase1=False):
         """ 
@@ -1863,18 +1921,29 @@ class RMSDataHandle(object):
             return
 
         if (self.mc_mode & MCMODE_PHASE1 or self.mc_mode & MCMODE_CANDS) and remove_phase1:
-            # remove any solution from the phase1 folder
+            # Remove any matching solution from the phase1 folder, verifying traj_id so a rebuilt
+            #   trajectory sharing the same folder name is not deleted
             if hasattr(traj_reduced, 'pre_mc_longname'):
-                phase1_traj = os.path.join(self.phase1_dir, '{}_trajectory.pickle'.format(traj_reduced.pre_mc_longname))
+                phase1_name = '{}_trajectory.pickle'.format(traj_reduced.pre_mc_longname)
             else:
                 output_dir = os.path.split(traj_reduced.traj_file_path)[0]
-                phase1_traj = os.path.join(self.phase1_dir, '{}_trajectory.pickle'.format(os.path.split(output_dir)[-1]))
+                phase1_name = '{}_trajectory.pickle'.format(os.path.split(output_dir)[-1])
+            phase1_traj = os.path.join(self.phase1_dir, phase1_name)
             if os.path.isfile(phase1_traj):
-                try:
-                    os.remove(phase1_traj)
-                    log.info('removed phase1 file {}'.format(phase1_traj))
-                except Exception: 
-                    pass
+                same_traj = True
+                if getattr(traj_reduced, 'traj_id', None) is not None:
+                    try:
+                        ph1_obj = loadPickle(self.phase1_dir, phase1_name)
+                        if getattr(ph1_obj, 'traj_id', None) != traj_reduced.traj_id:
+                            same_traj = False
+                    except Exception:
+                        same_traj = False
+                if same_traj:
+                    try:
+                        os.remove(phase1_traj)
+                        log.info('removed phase1 file {}'.format(phase1_traj))
+                    except Exception:
+                        pass
             else:
                 log.info('phase1 file {} not found'.format(phase1_traj))
 
@@ -1999,18 +2068,42 @@ class RMSDataHandle(object):
                 if not hasattr(traj, 'fixed_time_offsets'):
                     traj.fixed_time_offsets = {}
 
-                # Take only the work which this process could claim, e.g. not an input whose database row is
-                #   not written yet or which another worker has claimed (a child node has no rows to claim)
+                # Take only the work which this process could claim, e.g. not an input which another worker
+                #   has claimed (a child node has no rows to claim)
                 if (not self.trajectory_db.markBeingProcessed(traj.traj_id)) and (not self.isRemoteChild()):
 
+                    row_status = self.trajectory_db.getTrajStatus(traj.traj_id)
+
                     # The input of a removed trajectory is retired, so it does not block newer work
-                    if self.trajectory_db.getTrajStatus(traj.traj_id) == 0:
+                    if row_status == 0:
                         log.info('{} was removed, retiring its input'.format(traj.traj_id))
-                        safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), 
+                        safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), \
                             move=True)
+                        continue
+
+                    # If the database row is missing, check whether another active row took its jdt_ref
+                    #   (superseded) or the row was purged/missing (re-insert from the pickle and claim it)
+                    elif row_status is None:
+                        other_rows = self.trajectory_db.dbhandle.execute( \
+                            'select traj_id from trajectories where jdt_ref=? and status>=1', \
+                            (traj.jdt_ref,)).fetchall()
+                        if other_rows:
+                            log.info('{} was replaced at the same jdt_ref, retiring its input'.format( \
+                                traj.traj_id))
+                            safeCopyOrMove(pick, self.phase1_dir, \
+                                os.path.join(self.phase1_dir, 'processed'), move=True)
+                            continue
+                        log.info('{} missing from trajectories database, re-inserting from input'.format( \
+                            traj.traj_id))
+                        self.addTrajectory(traj)
+                        if not self.trajectory_db.markBeingProcessed(traj.traj_id):
+                            log.info('{} could not be claimed after re-insert, skipped for now'.format( \
+                                traj.traj_id))
+                            continue
+
                     else:
                         log.info('{} could not be claimed, skipped for now'.format(traj.traj_id))
-                    continue
+                        continue
 
                 self.phase1Trajectories.append(traj)
                 log.info('loaded {}'.format(traj.traj_id))
@@ -2082,25 +2175,43 @@ class RMSDataHandle(object):
             self.candidate_db.unmarkBeingProcessed(cand_id)
    
     def markTrajAsProcessed(self, traj):
+        """ Clear the being-processed flag and retire the trajectory input only if the queued pickle still
+            belongs to this trajectory.
+
+        Arguments:
+            traj: [Trajectory object] Trajectory that finished Monte Carlo processing.
         """
-        Clear the being-processed flag and move the trajectory to the processed/ folder
-        """
+
         pickle_name = '{}_trajectory.pickle'.format(traj.longname)
-        targ_dir = os.path.join(self.phase1_dir, 'processed')  
+        targ_dir = os.path.join(self.phase1_dir, 'processed')
         src_file = os.path.join(self.phase1_dir, pickle_name)
         targ_file = os.path.join(targ_dir, pickle_name)
 
-        # A successful Monte Carlo run has already saved the completed trajectory under this name, which must not
-        #   be overwritten by the input, so only remove the input then
-        if os.path.isfile(src_file) and os.path.isfile(targ_file) \
-            and (os.path.getmtime(targ_file) >= os.path.getmtime(src_file)):
-            try:
-                os.remove(src_file)
-            except Exception:
-                log.warning("unable to remove {:s}".format(src_file))
+        # Only retire the queued phase1 input if it still holds this trajectory, so a discarded Monte Carlo
+        #   run never retires a rebuilt trajectory sharing the same folder name
+        if os.path.isfile(src_file):
+            same_traj = True
+            expected_id = getattr(traj, 'traj_id', None)
+            if expected_id is not None:
+                try:
+                    src_obj = loadPickle(self.phase1_dir, pickle_name)
+                    if getattr(src_obj, 'traj_id', None) not in (None, expected_id):
+                        log.info('phase1 input {} belongs to {}, not retiring it for {}'.format( \
+                            pickle_name, getattr(src_obj, 'traj_id', None), expected_id))
+                        same_traj = False
+                except Exception:
+                    pass
 
-        else:
-            safeCopyOrMove(pickle_name, self.phase1_dir, targ_dir, move=True)
+            if same_traj:
+                # A successful Monte Carlo run has already saved the completed trajectory under this name,
+                #   which must not be overwritten by the input, so only remove the input then
+                if os.path.isfile(targ_file) and (os.path.getmtime(targ_file) >= os.path.getmtime(src_file)):
+                    try:
+                        os.remove(src_file)
+                    except Exception:
+                        log.warning("unable to remove {:s}".format(src_file))
+                else:
+                    safeCopyOrMove(pickle_name, self.phase1_dir, targ_dir, move=True)
 
         if self.trajectory_db:
             self.trajectory_db.unmarkBeingProcessed(traj.traj_id)

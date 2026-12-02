@@ -326,99 +326,113 @@ def loadFTPDetectInfo(ftpdetectinfo_file_name, stations, time_offsets=None,
     ### Concatenate observations across different FF files ###
     if join_broken_meteors:
 
-        # Go through all meteors and compare the next observation
-        merged_indices = []
+        # Go through all meteors and chain-merge consecutive FF pieces into the surviving first piece
+        merged_indices = set()
         for i in range(len(meteor_list)):
 
-            # If the next observation was merged, skip it
-            if (i + 1) in merged_indices:
+            # Skip observations that were already merged into an earlier meteor
+            if i in merged_indices:
                 continue
-
 
             # Get the current meteor observation
             met1 = meteor_list[i]
-
-
-            if i >= (len(meteor_list) - 1):
-                break
-
-
-            # Get the next meteor observation
-            met2 = meteor_list[i + 1]
-            
-            # Compare only same station observations
-            if met1.station_id != met2.station_id:
+            if met1.ff_name is None:
                 continue
 
+            n_merged = 0
+            last_ff_name = met1.ff_name
+            j = i + 1
 
-            # Extract frame number
-            met1_frame_no = int(met1.ff_name.split("_")[-1].split('.')[0])
-            met2_frame_no = int(met2.ff_name.split("_")[-1].split('.')[0])
+            while j < len(meteor_list):
 
-            # Skip if the next FF is not exactly 256 frames later
-            if met2_frame_no != (met1_frame_no + 256):
-                continue
+                if j in merged_indices:
+                    j += 1
+                    continue
 
+                # Get the next meteor observation
+                met2 = meteor_list[j]
 
-            # Check for frame continouty
-            if (met1.frames[-1] < 254) or (met2.frames[0] > 2):
-                continue
+                # Compare only same station observations
+                if (met1.station_id != met2.station_id) or (met2.ff_name is None):
+                    break
 
+                # Extract frame numbers from the last merged FF and the next FF
+                met1_frame_no = int(last_ff_name.split("_")[-1].split('.')[0])
+                met2_frame_no = int(met2.ff_name.split("_")[-1].split('.')[0])
 
-            ### Check if the next frame is close to the predicted position ###
+                # Skip other detections from the same FF and stop once past the next FF
+                if met2_frame_no < (met1_frame_no + 256):
+                    j += 1
+                    continue
 
-            # Compute angular distance between the last 2 points on the first FF
-            ang_dist = angleBetweenSphericalCoords(met1.dec_data[-2], met1.ra_data[-2], met1.dec_data[-1], \
-                met1.ra_data[-1])
+                if met2_frame_no > (met1_frame_no + 256):
+                    break
 
-            # Compute frame difference between the last frame on the 1st FF and the first frame on the 2nd FF
-            df = met2.frames[0] + (256 - met1.frames[-1])
-
-            # Skip the pair if the angular distance between the last and first frames is 2x larger than the 
-            #   frame difference times the expected separation
-            ang_dist_between = angleBetweenSphericalCoords(met1.dec_data[-1], met1.ra_data[-1], \
-                met2.dec_data[0], met2.ra_data[0])
-
-            if ang_dist_between > 2*df*ang_dist:
-                continue
-
-            ### ###
+                # Check for frame continuity at the boundary of the last merged FF
+                last_local_frame = met1.frames[-1] - 256.0*n_merged
+                if (last_local_frame < 254) or (met2.frames[0] > 2) or (len(met1.frames) < 2):
+                    j += 1
+                    continue
 
 
-            ### If all checks have passed, merge observations ###
+                ### Check if the next frame is close to the predicted position ###
 
-            # Recompute the frames
-            frames = 256.0 + met2.frames
+                # Compute angular distance between the last 2 points on the previous FF
+                ang_dist = angleBetweenSphericalCoords(met1.dec_data[-2], met1.ra_data[-2], \
+                    met1.dec_data[-1], met1.ra_data[-1])
 
-            # Recompute the time data from the reference times of both FF files, which are not always
-            #   exactly 256 frames apart
-            time_data = (met2.jdt_ref - met1.jdt_ref)*86400.0 + met2.time_data
+                # Compute frame difference between the last frame on the previous FF and the first on the next
+                df = met2.frames[0] + (256 - last_local_frame)
 
-            # Add the observations to first meteor object
-            met1.frames = np.append(met1.frames, frames)
-            met1.time_data = np.append(met1.time_data, time_data)
-            met1.x_data = np.append(met1.x_data, met2.x_data)
-            met1.y_data = np.append(met1.y_data, met2.y_data)
-            met1.azim_data = np.append(met1.azim_data, met2.azim_data)
-            met1.elev_data = np.append(met1.elev_data, met2.elev_data)
-            met1.ra_data = np.append(met1.ra_data, met2.ra_data)
-            met1.dec_data = np.append(met1.dec_data, met2.dec_data)
-            met1.mag_data = np.append(met1.mag_data, met2.mag_data)
+                # Skip the pair if the angular distance between the last and first frames is 2x larger than
+                #   the frame difference times the expected separation
+                ang_dist_between = angleBetweenSphericalCoords(met1.dec_data[-1], met1.ra_data[-1], \
+                    met2.dec_data[0], met2.ra_data[0])
 
-            # Merge the FF file name and create a list
-            if (met1.ff_name is not None) and (met2.ff_name is not None):
+                if ang_dist_between > 2*df*ang_dist:
+                    j += 1
+                    continue
+
+                ### ###
+
+
+                ### If all checks have passed, merge observations ###
+
+                n_merged += 1
+
+                # Recompute the frames relative to the first FF in the chain
+                frames = 256.0*n_merged + met2.frames
+
+                # Recompute the time data from the reference times of both FF files, which are not always
+                #   exactly 256 frames apart
+                time_data = (met2.jdt_ref - met1.jdt_ref)*86400.0 + met2.time_data
+
+                # Add the observations to the first meteor object
+                met1.frames = np.append(met1.frames, frames)
+                met1.time_data = np.append(met1.time_data, time_data)
+                met1.x_data = np.append(met1.x_data, met2.x_data)
+                met1.y_data = np.append(met1.y_data, met2.y_data)
+                met1.azim_data = np.append(met1.azim_data, met2.azim_data)
+                met1.elev_data = np.append(met1.elev_data, met2.elev_data)
+                met1.ra_data = np.append(met1.ra_data, met2.ra_data)
+                met1.dec_data = np.append(met1.dec_data, met2.dec_data)
+                met1.mag_data = np.append(met1.mag_data, met2.mag_data)
+
+                # Merge the FF file name and track the latest FF in the chain
                 met1.ff_name = met1.ff_name + ',' + met2.ff_name
+                last_ff_name = met2.ff_name
 
-            # Sort all observations by time
-            met1.finish()
+                # Sort all observations by time
+                met1.finish()
 
-            # Indicate that the next observation is to be skipped
-            merged_indices.append(i + 1)
+                # Indicate that the merged observation is to be removed from the list
+                merged_indices.add(j)
+                j += 1
 
-            ### ###
+                ### ###
 
 
-        # Removed merged meteors from the list
+        # Remove merged meteors from the list
         meteor_list = [element for i, element in enumerate(meteor_list) if i not in merged_indices]
 
 
