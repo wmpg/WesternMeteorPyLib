@@ -11136,18 +11136,16 @@ class Trajectory(object):
         if len(len_list) < 2:
             return False
 
-        # Check that stations form one connected overlap graph with at least 4 overlapping points per pair
-        #   so pairTimingPoints() can constrain all relative timing offsets in the legacy solver
+        # Check that stations form one connected overlap graph using the same directional overlap check as
+        #   pairTimingPoints() (j > i with at least 4 points of j inside the length range of i)
         n_stat = len(len_list)
         bounds = [(float(np.min(arr)), float(np.max(arr))) for arr in len_list]
         adj = [[] for _ in range(n_stat)]
         for i in range(n_stat):
             lo_i, hi_i = bounds[i]
             for j in range(i + 1, n_stat):
-                lo_j, hi_j = bounds[j]
                 n_ji = int(np.sum((len_list[j] >= lo_i) & (len_list[j] <= hi_i)))
-                n_ij = int(np.sum((len_list[i] >= lo_j) & (len_list[i] <= hi_j)))
-                if (n_ji >= 4) or (n_ij >= 4):
+                if n_ji >= 4:
                     adj[i].append(j)
                     adj[j].append(i)
 

@@ -156,3 +156,27 @@ def testAdjoiningStationsWithoutOverlapUseDragFit():
     traj3.observations[2].ignore_list = np.where(traj3.observations[2].time_data < 0.40, 1, 0)
 
     assert traj3.dragFitNeeded()
+
+
+
+def testDirectionalAsymmetricOverlapUsesDragFit():
+    """ Stations with asymmetric sampling where station j has fewer than 4 points inside station i's
+        length range retain the drag fit because pairTimingPoints(obs_i, obs_j) cannot compare them.
+    """
+
+    traj, _, _ = observeStraightMeteor(duration=SHORT_DURATION, drag_fit_timing='auto')
+    traj.observations[2].ignore_station = True
+
+    # Keep a dense short sub-interval on station 0 (0.20-0.44 s, 7 points) and sparse points on station 1
+    #   (every 4th frame across 0.00-0.76 s, only 2 points inside station 0's range)
+    t0 = traj.observations[0].time_data
+    traj.observations[0].ignore_list = np.where((t0 < 0.20) | (t0 > 0.44), 1, 0)
+    idx1 = np.arange(len(traj.observations[1].time_data))
+    traj.observations[1].ignore_list = np.where((idx1%4) != 0, 1, 0)
+
+    assert traj.dragFitNeeded()
+
+    # Swapping the two stations puts 7 points of station 1 inside station 0's range, so the legacy solver
+    #   can compare them
+    traj.observations[0], traj.observations[1] = traj.observations[1], traj.observations[0]
+    assert not traj.dragFitNeeded()
