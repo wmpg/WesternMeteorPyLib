@@ -1105,6 +1105,13 @@ class TrajectoryCorrelator(object):
 
 
 
+        # A local Monte Carlo solution of a trajectory which was removed or replaced while it ran is discarded
+        #   before any files are touched, as a rebuilt trajectory may use the same output folder
+        if successful_traj_fit and (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
+            and self.dh.isSupersededTrajectory(saved_traj_id):
+            log.info("{} was removed during the Monte Carlo run, discarding the solution".format(saved_traj_id))
+            return False
+
         # Save the trajectory if successful. 
         if successful_traj_fit:
             # restore the original traj_id so that the phase1 and phase 2 results use the same ID
@@ -1144,23 +1151,25 @@ class TrajectoryCorrelator(object):
             traj.ign_obs_ids += [obs_id for obs_id in initial_ign_obs_ids 
                 if (obs_id not in traj.ign_obs_ids) and (obs_id not in traj.obs_ids)]
 
-            log.info('Saving trajectory....')
             traj.cand_id = saved_cand_id
+
+            # A new solution is recorded in the database before its files are published, so the Monte Carlo
+            #   stage (local or remote) always finds its row
+            if mcmode != MCMODE_PHASE2:
+                log.info('Updating database....')
+                self.dh.addTrajectory(traj, verbose=verbose)
+                if matched_obs is not None: 
+                    self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
+
+            log.info('Saving trajectory....')
             self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, save_phase1=manage_phase1)
             #log.info(f'cand id is now {traj.cand_id}')
 
             # A Monte Carlo solution only updates the existing row (a child node leaves it to the parent, which
             #   updates it when the upload arrives)
-            if mcmode == MCMODE_PHASE2:
-                if not self.dh.isRemoteChild():
-                    log.info('Updating database....')
-                    self.dh.updateTrajectoryAfterMC(traj, verbose=verbose)
-
-            else:
+            if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()):
                 log.info('Updating database....')
-                self.dh.addTrajectory(traj, verbose=verbose)
-                if matched_obs is not None: 
-                    self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
+                self.dh.updateTrajectoryAfterMC(traj, verbose=verbose)
         else:
             log.info('unable to fit trajectory')
 

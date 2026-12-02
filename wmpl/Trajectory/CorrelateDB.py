@@ -376,8 +376,11 @@ class ObservationsDatabase(object):
                     # table is missing so nothing to do
                     log.info('  no records in {} to merge'.format(source_db_path))
                 else:
+                    # Observations which the parent unpaired (to rebuild their trajectory) stay unpaired, so a
+                    #   replayed child snapshot cannot pair them again
                     self.dbhandle.execute('insert or replace into paired_obs ' \
-                                          'select obs_id, obs_dt, status from sourcedb.paired_obs')
+                                          'select obs_id, obs_dt, status from sourcedb.paired_obs where obs_id not in ' \
+                                          '(select obs_id from paired_obs where status=0)')
                 self.dbhandle.commit()
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True

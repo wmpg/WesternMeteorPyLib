@@ -1671,6 +1671,23 @@ class RMSDataHandle(object):
 
         return (remote_handler is not None) and (remote_handler.mode == 'child')
 
+    def isSupersededTrajectory(self, traj_id):
+        """ Check whether a trajectory claimed for a Monte Carlo run was removed or replaced since. Its row was
+            claimed before the run, so a removed row, or a missing one (replaced by a rebuilt trajectory with the
+            same reference time), means that it was.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [bool] True if the trajectory was removed or replaced.
+        """
+
+        if self.trajectory_db is None:
+            return False
+
+        return self.trajectory_db.getTrajStatus(traj_id) in (None, 0)
+
     def updateTrajectoryAfterMC(self, traj, verbose=False):
         """ Point the database row of a trajectory at its Monte Carlo solution, whose folder may have a new name
             if the run shifted the reference time. If the trajectory was removed while the run was going, because
@@ -1686,13 +1703,18 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return True
 
-        # The row was claimed before the run, so a removed row, or a missing one (replaced by a rebuilt
-        #   trajectory with the same reference time), means the solution was superseded
-        if self.trajectory_db.getTrajStatus(traj.traj_id) in (None, 0):
+        # A superseded solution is discarded. Its folder is removed only if it still holds this trajectory, as a
+        #   rebuilt trajectory may use the same folder
+        if self.isSupersededTrajectory(traj.traj_id):
             traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
-            log.info("{:s} was removed during the Monte Carlo run, discarding {:s}".format(str(traj.traj_id), 
-                traj_dir))
-            shutil.rmtree(traj_dir, ignore_errors=True)
+            log.info("{:s} was removed during the Monte Carlo run, discarding it".format(str(traj.traj_id)))
+            traj_file = os.path.join(traj_dir, traj.file_name + '_trajectory.pickle')
+            try:
+                if os.path.isfile(traj_file) and (loadPickle(traj_dir, os.path.basename(traj_file)).traj_id \
+                        == traj.traj_id):
+                    shutil.rmtree(traj_dir, ignore_errors=True)
+            except Exception:
+                pass
             return False
 
         self.addTrajectory(traj, verbose=verbose)
