@@ -761,6 +761,9 @@ class TrajectoryCorrelator(object):
             if obs.ignore_station and (getattr(obs, 'obs_id', None) is not None)]
         initial_ign_obs_ids += [obs_id for obs_id in (getattr(traj, 'ign_obs_ids', None) or []) \
             if obs_id not in initial_ign_obs_ids]
+        saved_obs_ids = set( \
+            [obs.obs_id for obs in traj.observations if getattr(obs, 'obs_id', None) is not None] \
+            + (getattr(traj, 'obs_ids', None) or []) + initial_ign_obs_ids)
         log.info('initially ignoring {} stations...'.format(initial_ignore_count))
         successful_traj_fit = False
 
@@ -1042,7 +1045,8 @@ class TrajectoryCorrelator(object):
 
             # Skip the Monte Carlo run if the trajectory was already removed or replaced since it was loaded
             if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
-                and self.dh.isSupersededTrajectory(saved_traj_id):
+                and self.dh.isSupersededTrajectory(saved_traj_id, \
+                obs_ids=saved_obs_ids if saved_obs_ids else None):
                 log.info("{} was removed before the Monte Carlo run, skipping".format(saved_traj_id))
                 return False
 
@@ -1172,7 +1176,8 @@ class TrajectoryCorrelator(object):
         # A local Monte Carlo solution of a trajectory which was removed or replaced while it ran is discarded
         #   before any files are touched, as a rebuilt trajectory may use the same output folder
         if successful_traj_fit and (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
-            and self.dh.isSupersededTrajectory(saved_traj_id):
+            and self.dh.isSupersededTrajectory(saved_traj_id, \
+            obs_ids=saved_obs_ids if saved_obs_ids else None):
             log.info("{} was removed during the Monte Carlo run, discarding the solution".format(saved_traj_id))
             return False
 

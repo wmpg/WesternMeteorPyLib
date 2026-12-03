@@ -1274,3 +1274,121 @@ def testCodexR21LegacySameIdAugmentationAllowedWhileReplayRejected(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR22ObsoleteSameIdMCUploadRejectedAfterAugmentation(tmp_path):
+    """ Codex R22 P1: a delayed MC upload (and its receipt) for A/B must be rejected when the parent
+        already holds an augmented A/B/C solution sharing the same traj_id.
+    """
+
+    base = str(tmp_path)
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home2, 200, 2)])
+    files_dir = os.path.join(home2, 'files')
+
+    jdt = 2461003.5
+    ln = '20261203_020000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261203', ln, \
+        '20261203_020000_trajectory.pickle')
+    inst_dir = os.path.dirname(os.path.join(dh.output_dir, rel))
+    os.makedirs(inst_dir, exist_ok=True)
+    inst_file = os.path.join(inst_dir, '20261203_020000_trajectory.pickle')
+
+    # Parent already holds augmented A/B/C with same traj_id='TR_SAME', claimed by node2 for MC
+    savePickle(_fakeTraj('TR_SAME', ln, jdt_ref=jdt, obs_ids=['o1', 'o2', 'o3'], phase_1_only=True), \
+        inst_dir, '20261203_020000_trajectory.pickle')
+    _addTrajRow(dh, 'TR_SAME', jdt, status=1, phase_1_only=1, rel_path=rel, obs_ids=['o1', 'o2', 'o3'])
+    assert dh.trajectory_db.markBeingProcessed('TR_SAME', owner='node2') is True
+
+    # Delayed MC upload + receipt for obsolete A/B arrives with matching traj_id='TR_SAME'
+    stale_mc = _fakeTraj('TR_SAME', ln, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=False)
+    stale_mc_red = TrajectoryReduced(None, json_dict={
+        'traj_id': 'TR_SAME', 'jdt_ref': jdt, 'traj_file_path': rel,
+        'participating_stations': ['CA0001'], 'ignored_stations': [],
+        'radiant_eci_mini': [0.0, 0.0, 1.0], 'state_vect_mini': [0.0, 0.0, 6471000.0],
+        'phase_1_only': False, 'v_init': 30000.0, 'gravity_factor': 0.0, 'v0z': -20000.0,
+        'v_avg': 29000.0, 'rbeg_jd': jdt, 'rend_jd': jdt, 'rbeg_lat': 0.7, 'rbeg_lon': -1.4,
+        'rbeg_ele': 100000.0, 'rend_lat': 0.7, 'rend_lon': -1.4, 'rend_ele': 80000.0,
+        'obs_ids': ['o1', 'o2'], 'ign_obs_ids': [], 'cand_id': None,
+    })
+    assert dh.isSupersededUpload(stale_mc, inst_file) is True
+    assert dh.trajectory_db.isTrajectoryRejected(stale_mc) is True
+    assert dh.isSupersededTrajectory('TR_SAME', obs_ids=['o1', 'o2']) is True
+    assert dh.trajectory_db.updateTrajectoryAfterMC(stale_mc_red) is False
+
+    # Upload folder + receipt and run moveUploadedData()
+    up_dir = os.path.join(files_dir, 'trajectories', ln)
+    os.makedirs(up_dir, exist_ok=True)
+    savePickle(stale_mc, up_dir, '20261203_020000_trajectory.pickle')
+    open(os.path.join(up_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    rec_dir = os.path.join(files_dir, 'phase1', 'processed')
+    os.makedirs(rec_dir, exist_ok=True)
+    savePickle(_fakeTraj('TR_SAME', ln, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True), \
+        rec_dir, ln + '__tid_TR_SAME_trajectory.pickle')
+
+    dh.moveUploadedData(verbose=False)
+
+    # Augmented pickle, DB observation set, and live MC claim on A/B/C must all be preserved intact
+    installed = loadPickle(inst_dir, '20261203_020000_trajectory.pickle')
+    assert set(installed.obs_ids) == {'o1', 'o2', 'o3'}
+    assert installed.phase_1_only is True
+    row = dh.trajectory_db.dbhandle.execute( \
+        "select status, phase_1_only, obs_ids, claim_owner from trajectories where traj_id='TR_SAME'" \
+        ).fetchone()
+    assert row[0] == 2
+    assert row[1] == 1
+    assert set(json.loads(row[2])) == {'o1', 'o2', 'o3'}
+    assert row[3] == 'node2'
+    assert not os.path.exists(up_dir)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR22LegacyJsonMigrationWithDefaultNoneDtRange(tmp_path):
+    """ Codex R22 P2: constructing RMSDataHandle(path) with the default dt_range=None on a legacy JSON
+        installation must migrate paired observations and failed trajectories without raising TypeError.
+    """
+
+    from wmpl.Trajectory.CorrelateRMS import JSON_DB_NAME
+
+    base = str(tmp_path)
+    json_path = os.path.join(base, JSON_DB_NAME)
+
+    # Create a legacy JSON database with paired obs and one failed trajectory
+    legacy_payload = {
+        'processed_dirs': {},
+        'paired_obs': {
+            'CA0001': ['CA0001_20261201-030000.000000'],
+            'CA0002': ['CA0002_20261201-030000.000000'],
+        },
+        'trajectories': {},
+        'failed_trajectories': {
+            '2461000.625': {
+                'traj_id': 'FAIL1', 'jdt_ref': 2461000.625, 'traj_file_path': '',
+                'participating_stations': ['CA0001', 'CA0002'], 'ignored_stations': [],
+                'radiant_eci_mini': [0.0, 0.0, 1.0], 'state_vect_mini': [0.0, 0.0, 6471000.0],
+                'phase_1_only': True, 'v_init': 30000.0, 'gravity_factor': 0.0,
+                'obs_ids': ['CA0001_20261201-030000.000000', 'CA0002_20261201-030000.000000'],
+                'ign_obs_ids': [], 'cand_id': None,
+            },
+        },
+    }
+    with open(json_path, 'w') as f:
+        json.dump(legacy_payload, f)
+
+    # Default dt_range=None must migrate all records cleanly
+    dh = RMSDataHandle(base, mcmode=1)
+    assert dh.checkIfObsPaired('CA0001_20261201-030000.000000') is True
+    assert dh.checkIfObsPaired('CA0002_20261201-030000.000000') is True
+    fail_cnt = dh.trajectory_db.dbhandle.execute( \
+        'select count(*) from failed_trajectories').fetchone()[0]
+    assert fail_cnt == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

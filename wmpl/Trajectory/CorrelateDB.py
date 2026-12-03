@@ -404,23 +404,34 @@ class ObservationsDatabase(object):
 
 
 
-    def copyObsJsonRecords(self, paired_obs, dt_range):
+    def copyObsJsonRecords(self, paired_obs, dt_range=None):
         """ Copy the data from the legacy JSON database to the new database between the dates specified
             in dt_range, shifted back by 2 days so observations in the first bin overlap are included.
+            When dt_range is None, all records are copied.
 
         Arguments:
             paired_obs: [dict] JSON dictionary of the paired observations from the old database, keyed by
                 station ID.
-            dt_range: [list] Date range to operate on, as (beg, end) datetime objects.
+
+        Keyword arguments:
+            dt_range: [list] Date range to operate on, as (beg, end) datetime objects, or None to copy all
+                records. None by default.
         """
 
         # Shift dt_beg back by 2 days so observations in the dt_beg - 1 day first-bin overlap are migrated
-        dt_end = dt_range[1]
-        dt_beg = dt_range[0] - datetime.timedelta(days=2)
+        if (dt_range is None) or ((dt_range[0] is None) and (dt_range[1] is None)):
+            dt_beg = None
+            dt_end = None
+            range_desc = 'all records'
+        else:
+            dt_beg = None if dt_range[0] is None else (dt_range[0] - datetime.timedelta(days=2))
+            dt_end = dt_range[1]
+            range_desc = '{} to {}'.format(dt_beg.isoformat() if dt_beg is not None else 'start', \
+                dt_end.isoformat() if dt_end is not None else 'end')
 
         log.info('-----------------------------')
         log.info('moving recent observations to sqlite - this may take some time....')
-        log.info('observation date range {} to {}'.format(dt_beg.isoformat(), dt_end.isoformat()))
+        log.info('observation date range {}'.format(range_desc))
 
         batch = []
         batch_size = 10000
@@ -451,7 +462,7 @@ class ObservationsDatabase(object):
                     obs_date = datetime.datetime(2000, 1, 1, 0, 0, 0)
                 obs_date = obs_date.replace(tzinfo=datetime.timezone.utc)
 
-                if (obs_date >= dt_beg) and (obs_date < dt_end):
+                if ((dt_beg is None) or (obs_date >= dt_beg)) and ((dt_end is None) or (obs_date < dt_end)):
                     batch.append((obs_id, datetime2JD(obs_date), 1))
                     i += 1
                     if len(batch) >= batch_size:
@@ -925,8 +936,22 @@ class TrajectoryDatabase(object):
             'claim_owner=NULL ' \
             'where traj_id=:traj_id and status in (1, 2)'
 
+        new_obs = set(json.loads(vals['obs_ids'] or '[]') + json.loads(vals['ign_obs_ids'] or '[]'))
+
         for retry in range(10):
             try:
+                # Reject an obsolete MC result if the same traj_id was already augmented with more obs
+                cur_row = self.dbhandle.execute( \
+                    'select obs_ids, ign_obs_ids from trajectories where traj_id=? and status in (1, 2)', \
+                    (vals['traj_id'],)).fetchone()
+                if cur_row is None:
+                    self.dbhandle.rollback()
+                    return False
+                existing_obs = set(json.loads(cur_row[0] or '[]') + json.loads(cur_row[1] or '[]'))
+                if new_obs < existing_obs:
+                    self.dbhandle.rollback()
+                    return False
+
                 # Clear any logically removed (status=0) row holding the new jdt_ref before updating,
                 #   and roll back if this trajectory itself was removed concurrently
                 self.dbhandle.execute( \
@@ -1571,33 +1596,43 @@ class TrajectoryDatabase(object):
 
 
 
-    def copyTrajJsonRecords(self, trajectories, dt_range, failed=True, max_days=14, force_add=False):
+    def copyTrajJsonRecords(self, trajectories, dt_range=None, failed=True, max_days=14, force_add=False):
         """ Copy the trajectories from the old JSON database. Generally only recent records are copied,
-            since a run for a historic date will likely reanalyse all available data.
+            since a run for a historic date will likely reanalyse all available data. When dt_range is None,
+            all records are copied.
 
         Arguments:
             trajectories: [dict] JSON dictionary of the trajectories extracted from the old JSON database,
                 keyed by jdt_ref.
-            dt_range: [list] Date range to use, as (beg, end) datetime objects.
 
         Keyword arguments:
+            dt_range: [list] Date range to use, as (beg, end) datetime objects, or None to copy all records.
+                None by default.
             failed: [bool] Move the failed trajectories if True. True by default.
             max_days: [float] Copy at most this many days before the end of the range, or the whole range
                 if None. 14 by default.
             force_add: [bool] Overwrite existing database rows if True. False by default.
         """
 
-        jd_end = datetime2JD(dt_range[1])
-        jd_beg = datetime2JD(dt_range[0])
-        if max_days is not None:
-            jd_beg = max(jd_beg, jd_end - max_days)
+        if (dt_range is None) or ((dt_range[0] is None) and (dt_range[1] is None)):
+            jd_beg = None
+            jd_end = None
+            range_desc = 'all records'
+        else:
+            jd_end = datetime2JD(dt_range[1]) if dt_range[1] is not None else None
+            jd_beg = datetime2JD(dt_range[0]) if dt_range[0] is not None else None
+            if (max_days is not None) and (jd_end is not None):
+                jd_beg = max(jd_beg, jd_end - max_days) if jd_beg is not None else (jd_end - max_days)
+            beg_str = jd2Date(jd_beg, dt_obj=True).isoformat() if jd_beg is not None else 'start'
+            end_str = dt_range[1].isoformat() if dt_range[1] is not None else 'end'
+            range_desc = '{} to {}'.format(beg_str, end_str)
 
         log.info('moving recent {} trajectories to sqlite - this may take some time....'.format( \
             "" if failed is False else "failed"))
-        log.info('trajectory date range {} to {}'.format(jd2Date(jd_beg, dt_obj=True).isoformat(), \
-            dt_range[1].isoformat()))
+        log.info('trajectory date range {}'.format(range_desc))
 
-        keylist = [k for k in trajectories.keys() if float(k) >= jd_beg and float(k) <= jd_end]
+        keylist = [k for k in trajectories.keys() \
+            if ((jd_beg is None) or (float(k) >= jd_beg)) and ((jd_end is None) or (float(k) <= jd_end))]
 
         # Init the counter in case there are no trajectories to move
         i = 0
@@ -1639,9 +1674,11 @@ class TrajectoryDatabase(object):
             for row_status, row_ph1, row_obs_json, row_ign_json in rws:
                 if row_status == 0:
                     return True
-                if (row_status >= 1) and (row_ph1 == 0) and phase_1_only:
+                if row_status >= 1:
                     parent_obs = set(json.loads(row_obs_json or '[]') + json.loads(row_ign_json or '[]'))
-                    if not (child_obs > parent_obs):
+                    if child_obs < parent_obs:
+                        return True
+                    if (row_ph1 == 0) and phase_1_only and (not (child_obs > parent_obs)):
                         return True
 
         # Check other rows at the same or nearby reference time using the same superset and tombstone rules
@@ -1720,16 +1757,20 @@ class TrajectoryDatabase(object):
                     if child_obs <= parent_obs:
                         superseded_ids.append(traj_id)
 
-                # Also skip a child's phase1 replay of a trajectory whose Monte Carlo solution the parent has,
-                #   unless the child solution is a strict observation superset (e.g. legacy augmentation)
+                # Also skip a same-traj_id child row with strictly fewer observations than the parent (e.g. a
+                #   delayed result after legacy augmentation), or a phase1 replay of an MC solution
                 rws = self.dbhandle.execute( \
-                    'select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids ' \
+                    'select s.traj_id, s.phase_1_only, t.phase_1_only, s.obs_ids, s.ign_obs_ids, ' \
+                    't.obs_ids, t.ign_obs_ids ' \
                     'from sourcedb.trajectories s join trajectories t on s.traj_id = t.traj_id ' \
-                    'where t.phase_1_only = 0 and s.phase_1_only = 1').fetchall()
-                for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
+                    'where t.status >= 1').fetchall()
+                for traj_id, s_ph1, t_ph1, child_obs_ids, child_ign_ids, parent_obs_ids, \
+                    parent_ign_ids in rws:
                     child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
                     parent_obs = set(json.loads(parent_obs_ids or '[]') + json.loads(parent_ign_ids or '[]'))
-                    if (not (child_obs > parent_obs)) and (traj_id not in superseded_ids):
+                    if ((child_obs < parent_obs) \
+                        or ((t_ph1 == 0) and (s_ph1 == 1) and (not (child_obs > parent_obs)))) \
+                        and (traj_id not in superseded_ids):
                         superseded_ids.append(traj_id)
 
                 # A child trajectory with the reference time of a trajectory the parent removed replaces it

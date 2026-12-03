@@ -1816,6 +1816,11 @@ class RMSDataHandle(object):
         if (installed_traj.traj_id != uploaded_traj.traj_id) and (uploaded_obs <= installed_obs):
             return True
 
+        # An obsolete solution with strictly fewer observations than the installed one, even when traj_id
+        #   matches (e.g. a delayed MC result arriving after legacy augmentation added a station)
+        if (installed_traj.traj_id == uploaded_traj.traj_id) and (uploaded_obs < installed_obs):
+            return True
+
         # A phase1 replay of a trajectory which already has its Monte Carlo solution, unless the new
         #   solution is a strict observation superset (e.g. legacy augmentation keeping traj_id)
         if (installed_traj.traj_id == uploaded_traj.traj_id) and getattr(uploaded_traj, 'phase_1_only', \
@@ -2053,24 +2058,38 @@ class RMSDataHandle(object):
 
 
 
-    def isSupersededTrajectory(self, traj_id):
-        """ Check whether a trajectory claimed for a Monte Carlo run was removed or replaced since. Its row
-            was
-            claimed before the run, so a removed row, or a missing one (replaced by a rebuilt trajectory
-            with the
-            same reference time), means that it was.
+    def isSupersededTrajectory(self, traj_id, obs_ids=None):
+        """ Check whether a trajectory claimed for a Monte Carlo run was removed, replaced, or augmented
+            with more observations since it was loaded.
 
         Arguments:
             traj_id: [str] Trajectory ID.
 
+        Keyword arguments:
+            obs_ids: [iterable] Observation IDs of the trajectory being checked, or None to check only
+                whether the database row is removed or missing. None by default.
+
         Return:
-            [bool] True if the trajectory was removed or replaced.
+            [bool] True if the trajectory was removed, replaced, or augmented with more observations.
         """
 
         if self.trajectory_db is None:
             return False
 
-        return self.trajectory_db.getTrajStatus(traj_id) in (None, 0)
+        if self.trajectory_db.getTrajStatus(traj_id) in (None, 0):
+            return True
+
+        if obs_ids is not None:
+            cur_obs = set(obs_ids)
+            rws = self.trajectory_db.dbhandle.execute( \
+                'select obs_ids, ign_obs_ids from trajectories where traj_id=? and status in (1, 2)', \
+                (traj_id,)).fetchall()
+            for row_obs_json, row_ign_json in rws:
+                parent_obs = set(json.loads(row_obs_json or '[]') + json.loads(row_ign_json or '[]'))
+                if cur_obs < parent_obs:
+                    return True
+
+        return False
 
 
 
@@ -2429,17 +2448,22 @@ class RMSDataHandle(object):
         src_file = os.path.join(self.phase1_dir, pickle_name)
         targ_file = os.path.join(targ_dir, pickle_name)
 
-        # Only retire the queued phase1 input if it still holds this trajectory, so a discarded Monte Carlo
-        #   run never retires a rebuilt trajectory sharing the same folder name
+        traj_obs = set((getattr(traj, 'obs_ids', None) or []) + (getattr(traj, 'ign_obs_ids', None) or []))
+
+        # Only retire the queued phase1 input if it still holds this trajectory (and has not been augmented
+        #   with more observations), so a discarded MC run never retires a newer input
         if os.path.isfile(src_file):
             same_traj = True
             expected_id = getattr(traj, 'traj_id', None)
             if expected_id is not None:
                 try:
                     src_obj = loadPickle(self.phase1_dir, pickle_name)
-                    if getattr(src_obj, 'traj_id', None) not in (None, expected_id):
-                        log.info('phase1 input {} belongs to {}, not retiring it for {}'.format( \
-                            pickle_name, getattr(src_obj, 'traj_id', None), expected_id))
+                    src_id = getattr(src_obj, 'traj_id', None)
+                    src_obs = set((getattr(src_obj, 'obs_ids', None) or []) \
+                        + (getattr(src_obj, 'ign_obs_ids', None) or []))
+                    if (src_id not in (None, expected_id)) or (traj_obs and (traj_obs < src_obs)):
+                        log.info('phase1 input {} belongs to a newer solution, ' \
+                            'not retiring it for {}'.format(pickle_name, expected_id))
                         same_traj = False
                 except Exception:
                     pass
@@ -2455,7 +2479,8 @@ class RMSDataHandle(object):
                 else:
                     safeCopyOrMove(pickle_name, self.phase1_dir, targ_dir, move=True)
 
-        if self.trajectory_db:
+        if self.trajectory_db and (not self.isSupersededTrajectory(traj.traj_id, \
+            obs_ids=traj_obs if traj_obs else None)):
             self.trajectory_db.unmarkBeingProcessed(traj.traj_id)
 
 
@@ -2984,6 +3009,7 @@ class RMSDataHandle(object):
                     # Release only the exact trajectory ID of this receipt, falling back to the filename tag
                     #   if the receipt pickle cannot be loaded
                     receipt_tid = None
+                    receipt_traj = None
                     receipt_ok = True
                     try:
                         receipt_traj = loadPickle(remote_ph1dir, claim_fil)
@@ -2993,7 +3019,16 @@ class RMSDataHandle(object):
                         receipt_tid = extractPhase1TrajId(fil)
                         log.warning('unable to load phase1 receipt {}: {}'.format(fil, e))
 
-                    if self.trajectory_db and (receipt_tid is not None):
+                    # Do not release a live claim if this receipt is for an obsolete subset of an augmented
+                    #   trajectory sharing the same traj_id
+                    receipt_obs = None
+                    if receipt_traj is not None:
+                        obs_list = (getattr(receipt_traj, 'obs_ids', None) or []) \
+                            + (getattr(receipt_traj, 'ign_obs_ids', None) or [])
+                        if obs_list:
+                            receipt_obs = set(obs_list)
+                    if self.trajectory_db and (receipt_tid is not None) \
+                        and (not self.isSupersededTrajectory(receipt_tid, obs_ids=receipt_obs)):
                         self.trajectory_db.unmarkBeingProcessed(receipt_tid)
 
                     if receipt_ok:

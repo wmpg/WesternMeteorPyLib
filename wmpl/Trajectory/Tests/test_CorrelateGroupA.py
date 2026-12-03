@@ -411,7 +411,7 @@ def testMarkTrajAsProcessedChecksTrajIdAndPreMCSupersession(tmp_path):
         def isRemoteChild(self):
             return False
 
-        def isSupersededTrajectory(self, traj_id):
+        def isSupersededTrajectory(self, traj_id, obs_ids=None):
             return True
 
     class _DummyOrbit(object):
