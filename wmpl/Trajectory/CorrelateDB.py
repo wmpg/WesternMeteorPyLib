@@ -1608,25 +1608,32 @@ class TrajectoryDatabase(object):
                 if (row_status >= 1) and (row_ph1 == 0) and phase_1_only:
                     return True
 
-        # Check other rows at the same reference time using the same superset and tombstone rules as merge
+        # Check other rows at the same or nearby reference time using the same superset and tombstone rules
+        #   as merge
         if jdt_ref is not None:
             child_obs = set((getattr(traj, 'obs_ids', None) or []) \
                 + (getattr(traj, 'ign_obs_ids', None) or []))
+            jdt_tol = 10.0/86400.0
             if traj_id is not None:
                 rws = self.dbhandle.execute( \
-                    'select traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
-                    'where jdt_ref=? and traj_id<>?', (jdt_ref, traj_id)).fetchall()
+                    'select jdt_ref, traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
+                    'where jdt_ref between ? and ? and traj_id<>?', \
+                    (jdt_ref - jdt_tol, jdt_ref + jdt_tol, traj_id)).fetchall()
             else:
                 rws = self.dbhandle.execute( \
-                    'select traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
-                    'where jdt_ref=?', (jdt_ref,)).fetchall()
-            for _, other_status, other_obs_json, other_ign_json in rws:
-                if other_status == 2:
-                    return True
+                    'select jdt_ref, traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
+                    'where jdt_ref between ? and ?', \
+                    (jdt_ref - jdt_tol, jdt_ref + jdt_tol)).fetchall()
+            for other_jdt, _, other_status, other_obs_json, other_ign_json in rws:
                 parent_obs = set(json.loads(other_obs_json or '[]') + json.loads(other_ign_json or '[]'))
-                if (other_status == 1) and (child_obs <= parent_obs):
-                    return True
-                if (other_status == 0) and (not (child_obs > parent_obs)):
+                if other_jdt == jdt_ref:
+                    if other_status == 2:
+                        return True
+                    if (other_status == 1) and (child_obs <= parent_obs):
+                        return True
+                    if (other_status == 0) and (not (child_obs > parent_obs)):
+                        return True
+                elif child_obs and (other_status >= 1) and (child_obs <= parent_obs):
                     return True
 
         return False
@@ -1645,6 +1652,7 @@ class TrajectoryDatabase(object):
         """
 
         self.merged_obs = []
+        self.rejected_traj_ids = set()
 
         if not os.path.isfile(source_db_path):
             log.warning('source database missing: {}'.format(source_db_path))
@@ -1722,14 +1730,20 @@ class TrajectoryDatabase(object):
                 self.dbhandle.commit()
 
                 # Keep the observations of the child trajectories which were accepted, so the caller can
-                #   mark them paired
+                #   mark them paired, and record child trajectory IDs rejected from this snapshot
                 self.merged_obs = []
                 rws = self.dbhandle.execute( \
-                    'select t.obs_ids, t.ign_obs_ids, t.jdt_ref from trajectories t join ' \
+                    'select t.traj_id, t.obs_ids, t.ign_obs_ids, t.jdt_ref from trajectories t join ' \
                     'sourcedb.trajectories s on t.traj_id = s.traj_id where t.status = 1').fetchall()
-                for obs_ids, ign_obs_ids, jdt_ref in rws:
+                accepted_ids = set()
+                for acc_traj_id, obs_ids, ign_obs_ids, jdt_ref in rws:
+                    if acc_traj_id is not None:
+                        accepted_ids.add(acc_traj_id)
                     for obs_id in json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]'):
                         self.merged_obs.append((obs_id, jdt_ref))
+                src_ids = set(rw[0] for rw in self.dbhandle.execute( \
+                    'select traj_id from sourcedb.trajectories').fetchall() if rw[0] is not None)
+                self.rejected_traj_ids = src_ids - accepted_ids
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:

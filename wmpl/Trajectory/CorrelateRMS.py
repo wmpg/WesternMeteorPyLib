@@ -2580,7 +2580,7 @@ class RMSDataHandle(object):
 
             # Merge trajectory databases first and pair only observations belonging to accepted trajectories,
             #   removing each companion observations database once its trajectory database has merged
-            merged_any_traj_db = False
+            merged_rejected_ids = set()
             if verbose:
                 log.info("checking for uploaded traj databases in {}".format(files_dir))
             for trajdb_path in sorted(glob.glob(os.path.join(files_dir, 'trajectories*.db'))):
@@ -2593,7 +2593,7 @@ class RMSDataHandle(object):
                     continue
 
                 if self.trajectory_db.mergeTrajDatabase(claim_db):
-                    merged_any_traj_db = True
+                    merged_rejected_ids.update(getattr(self.trajectory_db, 'rejected_traj_ids', ()))
 
                     # Mark only the observations of accepted child trajectories as paired
                     merged_obs = getattr(self.trajectory_db, 'merged_obs', [])
@@ -2699,16 +2699,17 @@ class RMSDataHandle(object):
                             elif self.isSupersededUpload(uploaded_traj, os.path.join(pre_path, pre_file)):
                                 superseded = True
 
-                    # Discard any superseded, rejected, removed, or rowless upload
+                    # Discard any superseded, rejected, removed, or rowless mode-2 upload
                     if superseded or db_rejected or (uploaded_status == 0) \
-                        or ((uploaded_status is None) and ((not is_ph1) or merged_any_traj_db)):
+                        or ((uploaded_status is None) \
+                        and ((not is_ph1) or (uploaded_traj.traj_id in merged_rejected_ids))):
                         log.info("{:s} was rejected or superseded, discarding the upload".format( \
                             str(uploaded_traj.traj_id)))
                         shutil.rmtree(claim_path, ignore_errors=True)
                         continue
 
-                    # If a mode-1 folder arrived before its database upload finished, retry next pass
-                    if (uploaded_status is None) and is_ph1 and (not merged_any_traj_db):
+                    # Keep unknown non-rejected mode-1 folders pending until their database snapshot arrives
+                    if (uploaded_status is None) and is_ph1:
                         try:
                             os.rename(claim_path, src_path)
                         except OSError:
@@ -2795,7 +2796,7 @@ class RMSDataHandle(object):
                     ph1_status = self.trajectory_db.getTrajStatus(ph1_traj.traj_id)
                     db_rejected = self.trajectory_db.isTrajectoryRejected(ph1_traj)
                     if db_rejected or (ph1_status == 0) \
-                        or ((ph1_status is None) and merged_any_traj_db) \
+                        or ((ph1_status is None) and (ph1_traj.traj_id in merged_rejected_ids)) \
                         or self.isSupersededUpload(ph1_traj, installed_file):
                         log.info("{:s} is rejected, superseded, or removed, " \
                             "discarding the upload".format(fil))
@@ -2805,7 +2806,8 @@ class RMSDataHandle(object):
                             pass
                         continue
 
-                    if (ph1_status is None) and (not merged_any_traj_db):
+                    # Keep unknown non-rejected phase1 inputs pending until their database snapshot arrives
+                    if ph1_status is None:
                         try:
                             os.rename(claim_file, src_file)
                         except OSError:

@@ -780,3 +780,174 @@ def testP2_10P2_11P3_13P3_14P3_15SmallerProtocolItems(tmp_path, caplog, monkeypa
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR19LocalStaleCandidateCannotOverwriteSuperset(tmp_path):
+    """ Codex R19 P1 #1: a stale local A/B candidate solved after A/B/C must not overwrite A/B/C's pickle,
+        database row, or phase1 Monte Carlo queue entry.
+    """
+
+    from types import SimpleNamespace
+    from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, MCMODE_PHASE1
+    from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461000.5
+    longname = '20261201_000000.000_CA'
+    tdir = os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261201', longname)
+    os.makedirs(tdir, exist_ok=True)
+    pfile = os.path.join(tdir, '20261201_000000_trajectory.pickle')
+
+    # Install active A/B/C solution on disk, in DB, and in phase1 queue
+    abc = _fakeTraj('ABC', longname, jdt_ref=jdt, obs_ids=['a', 'b', 'c'], phase_1_only=True)
+    abc.traj_file_path = pfile
+    savePickle(abc, tdir, '20261201_000000_trajectory.pickle')
+    savePickle(abc, dh.phase1_dir, longname + '_trajectory.pickle')
+    rel_pfile = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_000000_trajectory.pickle')
+    _addTrajRow(dh, 'ABC', jdt, status=1, phase_1_only=1, rel_path=rel_pfile, obs_ids=['a', 'b', 'c'])
+
+    # Build a stale A/B trajectory that solves cleanly in MCMODE_PHASE1 with the same jdt_ref and output path
+    obs_a = SimpleNamespace(obs_id='a', station_id='CA0001', ignore_station=False, ignore_list=[0, 0], \
+        ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, length=[0.0, 10000.0], \
+        time_data=[0.0, 0.2], jdt_ref=jdt)
+    obs_b = SimpleNamespace(obs_id='b', station_id='CA0002', ignore_station=False, ignore_list=[0, 0], \
+        ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, length=[0.0, 10000.0], \
+        time_data=[0.0, 0.2], jdt_ref=jdt)
+
+    ab = _fakeTraj('AB', longname, jdt_ref=jdt, obs_ids=['a', 'b'], phase_1_only=True)
+    ab.cand_id = 'cand_ab'
+    ab.monte_carlo = False
+    ab.mc_runs = 10
+    ab.observations = [obs_a, obs_b]
+    ab.orbit = SimpleNamespace(v_avg=30000.0, ra_g=1.0, dec_g=0.5, v_g=28000.0, v_init=31000.0, \
+        la_sun=4.0, L_g=1.0, B_g=0.1, q=0.8, e=0.6, i=0.2, peri=1.0, node=1.0, a=2.0)
+    ab.jacchia_fit = [1.0, 1.0]
+    ab.timing_res = 0.0
+    ab.rbeg_ele = 100000.0
+    ab.rend_ele = 90000.0
+    ab.v_init = 31000.0
+    ab.v_avg = 30000.0
+    ab.radiant_eci_mini = [0.0, 0.0, 1.0]
+    ab.state_vect_mini = [0.0, 0.0, 6471000.0]
+    ab.gravity_factor = 1.0
+    ab.intersection_list = [SimpleNamespace(conv_angle=0.5)]
+    ab.run = lambda: ab
+    ab.generateFileName = lambda: None
+
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4)
+    res = tc.solveTrajectory(ab, 10, mcmode=MCMODE_PHASE1, verbose=False)
+
+    assert res is False
+    assert dh.trajectory_db.getTrajStatus('ABC') == 1
+    assert dh.trajectory_db.getTrajStatus('AB') is None
+    assert loadPickle(tdir, '20261201_000000_trajectory.pickle').traj_id == 'ABC'
+    assert loadPickle(dh.phase1_dir, longname + '_trajectory.pickle').traj_id == 'ABC'
+
+    # Nearby jdt_ref superset check: A/B at jdt+0.05s is also rejected, while A/B/C/D is allowed
+    ab_shifted = _fakeTraj('AB2', longname, jdt_ref=jdt + 0.05/86400.0, obs_ids=['a', 'b'], \
+        phase_1_only=True)
+    abcd = _fakeTraj('ABCD', longname, jdt_ref=jdt, obs_ids=['a', 'b', 'c', 'd'], phase_1_only=True)
+    assert dh.trajectory_db.isTrajectoryRejected(ab_shifted) is True
+    assert dh.trajectory_db.isTrajectoryRejected(abcd) is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR19TwoBatchUploadNotDiscardedByOlderSnapshot(tmp_path):
+    """ Codex R19 P1 #2: merging an older trajectories-*.db snapshot must not discard a newer batch's
+        pending mode-1 trajectory folder or phase1 input whose own database snapshot has not arrived yet.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    # Parent already has superset SUP so REJ in batch 1 will be rejected on merge
+    sup_long = '20261201_000000.000_CA'
+    sup = _fakeTraj('SUP', sup_long, jdt_ref=2461000.5, obs_ids=['r1', 'r2', 'r3'], phase_1_only=True)
+    sup_dir = os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261201', sup_long)
+    os.makedirs(sup_dir, exist_ok=True)
+    sup_rel = os.path.join('trajectories', '2026', '202612', '20261201', sup_long, \
+        '20261201_000000_trajectory.pickle')
+    savePickle(sup, sup_dir, '20261201_000000_trajectory.pickle')
+    _addTrajRow(dh, 'SUP', 2461000.5, status=1, phase_1_only=1, rel_path=sup_rel, \
+        obs_ids=['r1', 'r2', 'r3'])
+
+    # Batch 1 snapshot (trajectories-b1.db) contains accepted T1 and rejected REJ
+    b1_dir = os.path.join(base, 'b1_db')
+    os.makedirs(b1_dir)
+    b1_db = TrajectoryDatabase(b1_dir)
+    t1_long = '20261201_010000.000_CA'
+    t1_rel = os.path.join('trajectories', '2026', '202612', '20261201', t1_long, \
+        '20261201_010000_trajectory.pickle')
+    b1_db.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+        (2461000.54, 'T1', t1_rel, 1, json.dumps(['a1', 'a2']), '[]', 1))
+    b1_db.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+        (2461000.5, 'REJ', sup_rel, 1, json.dumps(['r1', 'r2']), '[]', 1))
+    b1_db.dbhandle.commit()
+    b1_db.closeTrajDatabase()
+    os.rename(os.path.join(b1_dir, 'trajectories.db'), \
+        os.path.join(home1, 'files', 'trajectories-b1.db'))
+
+    # Upload REJ folder + phase1 (should be discarded) AND Batch 2's T2 folder + phase1 (no DB yet!)
+    rej = _fakeTraj('REJ', sup_long, jdt_ref=2461000.5, obs_ids=['r1', 'r2'], phase_1_only=True)
+    rej_tdir = os.path.join(home1, 'files', 'trajectories', sup_long)
+    savePickle(rej, rej_tdir, '20261201_000000_trajectory.pickle')
+    open(os.path.join(rej_tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(rej, os.path.join(home1, 'files', 'phase1'), sup_long + '_trajectory.pickle')
+
+    t2_long = '20261201_020000.000_CA'
+    t2 = _fakeTraj('T2', t2_long, jdt_ref=2461000.58, obs_ids=['b1', 'b2'], phase_1_only=True)
+    t2_tdir = os.path.join(home1, 'files', 'trajectories', t2_long)
+    savePickle(t2, t2_tdir, '20261201_020000_trajectory.pickle')
+    open(os.path.join(t2_tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    t2_ph1_src = os.path.join(home1, 'files', 'phase1', t2_long + '_trajectory.pickle')
+    savePickle(t2, os.path.join(home1, 'files', 'phase1'), t2_long + '_trajectory.pickle')
+
+    # Pass 1: b1 merges -> T1 accepted, REJ discarded, T2 MUST stay pending in files/
+    dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+    assert dh.trajectory_db.getTrajStatus('REJ') is None
+    assert not os.path.isdir(rej_tdir)
+    assert not os.path.isfile(os.path.join(home1, 'files', 'phase1', sup_long + '_trajectory.pickle'))
+    assert os.path.isdir(t2_tdir)
+    assert os.path.isfile(t2_ph1_src)
+
+    # Pass 2: Batch 2's trajectories-b2.db arrives -> T2 merges and both folder + phase1 are installed
+    b2_dir = os.path.join(base, 'b2_db')
+    os.makedirs(b2_dir)
+    b2_db = TrajectoryDatabase(b2_dir)
+    t2_rel = os.path.join('trajectories', '2026', '202612', '20261201', t2_long, \
+        '20261201_020000_trajectory.pickle')
+    t2_installed = os.path.join(dh.output_dir, t2_rel)
+    b2_db.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+        (2461000.58, 'T2', t2_rel, 1, json.dumps(['b1', 'b2']), '[]', 1))
+    b2_db.dbhandle.commit()
+    b2_db.closeTrajDatabase()
+    os.rename(os.path.join(b2_dir, 'trajectories.db'), \
+        os.path.join(home1, 'files', 'trajectories-b2.db'))
+
+    dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('T2') == 1
+    assert not os.path.isdir(t2_tdir)
+    assert not os.path.isfile(t2_ph1_src)
+    assert os.path.isfile(t2_installed)
+    assert os.path.isfile(os.path.join(dh.phase1_dir, t2_long + '_trajectory.pickle'))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
