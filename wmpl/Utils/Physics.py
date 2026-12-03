@@ -14,10 +14,15 @@ except ImportError:
     from scipy.integrate import trapz as trapezoid
 
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
+from wmpl.Utils.GeoidHeightEGM96 import mslToWGS84Height, wgs84toMSLHeight
+from wmpl.Utils.TrajConversions import EARTH, G, ecef2ENU, ecef2LatLonAlt, enu2ECEF, latLonAlt2ECEF
 
 
 # Product of the drag coefficient Gamma and the shape factor A assumed for the masses of fireballs by default
 GAMMA_A = 0.78
+
+# Default single-body ablation coefficient for chondritic fireballs (s^2/m^2, i.e. 0.005 s^2/km^2)
+ABLATION_COEFF_CHONDRITE = 5e-9
 
 # Mapping of luminous efficiency model names to the integer lum_eff_type codes used by
 # wmpl.MetSim.MetSimErosionCyTools.luminousEfficiency().
@@ -1026,6 +1031,240 @@ def calcPE(mass, rho_e=None, zangle=None, v_0=None, traj=None):
         pe_group = 'IIIb'   # cometary, Draconid-like (most friable)
 
     return pe, pe_group
+
+
+
+def propagateSingleBodyAblation(lat, lon, ht, jd, azim, elev, vel_gnd, ballistic_coeff, v_end=3000.0, \
+    ht_min=10000.0, sigma=ABLATION_COEFF_CHONDRITE, dt=0.01, max_time=30.0, atm_table=None):
+    """ Propagate a single-body meteoroid fragment in 3D ECEF coordinates from an observed terminal state
+        until it slows to v_end (typically 3 km/s, where ablation stops) or reaches ht_min.
+
+        Integrates drag, classical single-body ablation (shape-change exponent mu = 2/3), central gravity,
+        Coriolis and centrifugal accelerations in the Earth-fixed frame assuming still air. Because the drag
+        and mass-loss equations are written directly in terms of the ballistic coefficient K =
+        Gamma*A/(m^(1/3)*rho_m^(2/3)) and log mass fraction ln(m/m_init), the propagated trajectory and
+        surviving mass fraction depend only on K and sigma and are independent of the assumed Gamma*A and
+        bulk density.
+
+    Arguments:
+        lat: [float] Starting geodetic latitude (rad, +N).
+        lon: [float] Starting geodetic longitude (rad, +E).
+        ht: [float] Starting height MSL (m).
+        jd: [float] Starting Julian date.
+        azim: [float] Starting apparent ground-fixed radiant azimuth (rad, +E of due N).
+        elev: [float] Starting apparent ground-fixed radiant elevation above local horizon (rad).
+        vel_gnd: [float] Starting ground-relative speed (m/s).
+        ballistic_coeff: [float] Starting ballistic coefficient K (m^2/kg).
+
+    Keyword arguments:
+        v_end: [float] Target ground-relative speed at which ablation ceases (m/s). 3000.0 by default.
+        ht_min: [float] Minimum stopping height MSL (m). 10000.0 by default.
+        sigma: [float] Classical ablation coefficient (s^2/m^2). ABLATION_COEFF_CHONDRITE (5e-9 s^2/m^2,
+            i.e. 0.005 s^2/km^2) by default.
+        dt: [float] Maximum RK4 integration time step (s). 0.01 by default.
+        max_time: [float] Maximum integration duration (s). 30.0 by default.
+        atm_table: [tuple] Optional atmosphere profile (table_ht, table_log10_rho) with heights in m MSL
+            and log10 air density in kg/m^3. None by default (MSIS model).
+
+    Return:
+        [dict] Dictionary with keys 'jd', 'dt' (s), 'lat' (rad), 'lon' (rad, -pi..pi), 'ht' (m MSL), 'azim'
+            (rad, +E of N), 'elev' (rad), 'vel_gnd' (m/s), 'decel' (m/s^2, positive magnitude),
+            'mass_frac' (m_end/m_init), 'k_end' (m^2/kg), 'length' (m), 'propagated' (bool) and
+            'stop_reason' (str: 'velocity', 'height', 'ablated', 'ascending' or 'max_time').
+    """
+
+    if (vel_gnd <= 0.0) or (ballistic_coeff <= 0.0) or (dt <= 0.0) or (max_time <= 0.0) or (sigma < 0.0):
+        raise ValueError("Invalid single-body ablation parameters")
+
+    lon_wrap = float((lon + np.pi)%(2.0*np.pi) - np.pi)
+
+    # Build the vertical log-density lookup table from an external profile or MSIS
+    if atm_table is not None:
+        ht_tab = np.asarray(atm_table[0], dtype=np.float64)
+        log_rho_tab = np.log(10.0)*np.asarray(atm_table[1], dtype=np.float64)
+        if ht_tab[0] > ht_tab[-1]:
+            ht_tab = ht_tab[::-1]
+            log_rho_tab = log_rho_tab[::-1]
+        if (ht > ht_tab[-1]) or (min(ht, ht_min) < ht_tab[0]):
+            raise ValueError("Atmosphere profile ({:.1f} to {:.1f} km) does not cover integration range " \
+                "({:.1f} to {:.1f} km)".format(ht_tab[0]/1000.0, ht_tab[-1]/1000.0, \
+                min(ht, ht_min)/1000.0, ht/1000.0))
+    else:
+        ht_lo = max(min(ht, ht_min) - 2000.0, 0.0)
+        ht_hi = max(ht, ht_min) + 2000.0
+        ht_tab = np.linspace(ht_lo, ht_hi, 64)
+        rho_tab = getAtmDensity_vect(np.full_like(ht_tab, lat), np.full_like(ht_tab, lon_wrap), ht_tab, \
+            np.full_like(ht_tab, jd))
+        log_rho_tab = np.log(np.maximum(rho_tab, 1e-30))
+
+    # Convert starting MSL height to WGS84 ellipsoid height and build initial ECEF state
+    ht_wgs84 = float(mslToWGS84Height(lat, lon_wrap, ht))
+    r_vec = np.array(latLonAlt2ECEF(lat, lon_wrap, ht_wgs84), dtype=np.float64)
+    rad_enu = np.array([np.sin(azim)*np.cos(elev), np.cos(azim)*np.cos(elev), np.sin(elev)], \
+        dtype=np.float64)
+    v_enu = -vel_gnd*rad_enu
+    v_vec = np.array(enu2ECEF(lat, lon_wrap, v_enu[0], v_enu[1], v_enu[2]), dtype=np.float64)
+    omega_vec = np.array([0.0, 0.0, EARTH_ROTATION_RATE], dtype=np.float64)
+    u_val = 0.0
+    t_cur = 0.0
+    length = 0.0
+    h_cur = float(ht)
+    v_cur = float(vel_gnd)
+    ht_ceiling = float(ht) + 5000.0
+    u_min_ablate = -30.0
+
+
+    def _ecef2MSL(r_in):
+        """ Convert an ECEF position vector to geodetic latitude, longitude and MSL height. """
+
+        lat_in, lon_in, h_wgs84_in = ecef2LatLonAlt(r_in[0], r_in[1], r_in[2])
+        h_msl_in = float(wgs84toMSLHeight(lat_in, lon_in, h_wgs84_in))
+
+        return float(lat_in), float(lon_in), h_msl_in
+
+
+    def _derivs(r_in, v_in, u_in):
+        """ Evaluate ECEF position, velocity and log-mass derivatives. """
+
+        _, _, h_in = _ecef2MSL(r_in)
+        rho_in = float(np.exp(np.interp(h_in, ht_tab, log_rho_tab)))
+        v_mag = float(np.linalg.norm(v_in))
+        k_in = ballistic_coeff*np.exp(-max(u_in, -36.0)/3.0)
+
+        a_drag = -k_in*rho_in*v_mag*v_in
+        r_mag = float(np.linalg.norm(r_in))
+        a_grav = -(G*EARTH.MASS/r_mag**3)*r_in
+        a_cor = -2.0*np.cross(omega_vec, v_in)
+        a_cent = -np.cross(omega_vec, np.cross(omega_vec, r_in))
+        a_tot = a_drag + a_grav + a_cor + a_cent
+        du_dt = -sigma*k_in*rho_in*v_mag**3
+
+        return v_in, a_tot, du_dt
+
+
+    # Return the starting state directly when already at or below the stopping thresholds
+    if (vel_gnd <= v_end) or (ht <= ht_min):
+        _, a0, _ = _derivs(r_vec, v_vec, 0.0)
+        stop_reason = 'velocity' if vel_gnd <= v_end else 'height'
+        return {
+            'jd': float(jd),
+            'dt': 0.0,
+            'lat': float(lat),
+            'lon': lon_wrap,
+            'ht': float(ht),
+            'azim': float(azim%(2.0*np.pi)),
+            'elev': float(elev),
+            'vel_gnd': float(vel_gnd),
+            'decel': float(-np.dot(a0, v_vec)/vel_gnd),
+            'mass_frac': 1.0,
+            'k_end': float(ballistic_coeff),
+            'length': 0.0,
+            'propagated': False,
+            'stop_reason': stop_reason,
+        }
+
+
+    def _rk4Step(r_in, v_in, u_in, h_step):
+        """ Advance the 3D state by one RK4 step of size h_step. """
+
+        dr1, dv1, du1 = _derivs(r_in, v_in, u_in)
+        dr2, dv2, du2 = _derivs(r_in + 0.5*h_step*dr1, v_in + 0.5*h_step*dv1, u_in + 0.5*h_step*du1)
+        dr3, dv3, du3 = _derivs(r_in + 0.5*h_step*dr2, v_in + 0.5*h_step*dv2, u_in + 0.5*h_step*du2)
+        dr4, dv4, du4 = _derivs(r_in + h_step*dr3, v_in + h_step*dv3, u_in + h_step*du3)
+
+        r_out = r_in + (h_step/6.0)*(dr1 + 2.0*dr2 + 2.0*dr3 + dr4)
+        v_out = v_in + (h_step/6.0)*(dv1 + 2.0*dv2 + 2.0*dv3 + dv4)
+        u_out = u_in + (h_step/6.0)*(du1 + 2.0*du2 + 2.0*du3 + du4)
+
+        return r_out, v_out, u_out
+
+
+    # Integrate forward with adaptive-capped RK4 steps until a stopping threshold is reached
+    stop_reason = 'max_time'
+    while t_cur < max_time:
+
+        rho_cur = float(np.exp(np.interp(h_cur, ht_tab, log_rho_tab)))
+        k_cur = ballistic_coeff*np.exp(-max(u_val, -36.0)/3.0)
+        rate_v = k_cur*rho_cur*v_cur
+        rate_u = sigma*k_cur*rho_cur*v_cur**3
+        dt_step = min(dt, max_time - t_cur, 0.05/max(rate_v, 1e-6), 0.05/max(rate_u, 1e-6))
+        dt_step = max(dt_step, 1e-5)
+
+        r_new, v_new, u_new = _rk4Step(r_vec, v_vec, u_val, dt_step)
+        v_new_mag = float(np.linalg.norm(v_new))
+        _, _, h_new = _ecef2MSL(r_new)
+
+        # Stop cleanly if the fragment ablates completely
+        if (u_new <= u_min_ablate) or (not np.isfinite(v_new_mag)) or (not np.isfinite(u_new)):
+            u_val = u_min_ablate
+            t_cur += dt_step
+            stop_reason = 'ablated'
+            break
+
+        # Refine the final step when crossing the velocity or height threshold
+        hit_v = v_new_mag <= v_end
+        hit_h = h_new <= ht_min
+        if hit_v or hit_h:
+            frac_v = (v_cur - v_end)/(v_cur - v_new_mag) if (hit_v and (v_cur > v_new_mag)) else 1.0
+            frac_h = (h_cur - ht_min)/(h_cur - h_new) if (hit_h and (h_cur > h_new)) else 1.0
+            if hit_v and ((not hit_h) or (frac_v <= frac_h)):
+                frac = float(np.clip(frac_v, 0.0, 1.0))
+                stop_reason = 'velocity'
+            else:
+                frac = float(np.clip(frac_h, 0.0, 1.0))
+                stop_reason = 'height'
+
+            dt_sub = frac*dt_step
+            if dt_sub > 0.0:
+                r_vec, v_vec, u_val = _rk4Step(r_vec, v_vec, u_val, dt_sub)
+                v_sub = float(np.linalg.norm(v_vec))
+                length += 0.5*(v_cur + v_sub)*dt_sub
+                v_cur = v_sub
+                t_cur += dt_sub
+                _, _, h_cur = _ecef2MSL(r_vec)
+            break
+
+        length += 0.5*(v_cur + v_new_mag)*dt_step
+        r_vec, v_vec, u_val = r_new, v_new, u_new
+        v_cur = v_new_mag
+        h_cur = float(h_new)
+        t_cur += dt_step
+
+        # Abort if an ascending trajectory leaves the starting atmosphere layer
+        if h_cur > ht_ceiling:
+            stop_reason = 'ascending'
+            break
+
+    # Convert final ECEF state back to geodetic MSL coordinates and local ground-fixed radiant
+    lat_f, lon_f, ht_f = _ecef2MSL(r_vec)
+    lon_f = float((lon_f + np.pi)%(2.0*np.pi) - np.pi)
+    v_f = float(np.linalg.norm(v_vec))
+    e_rad, n_rad, u_rad = ecef2ENU(lat_f, lon_f, -v_vec[0], -v_vec[1], -v_vec[2])
+    azim_f = float(np.arctan2(e_rad, n_rad)%(2.0*np.pi))
+    elev_f = float(np.arcsin(np.clip(u_rad/max(v_f, 1e-9), -1.0, 1.0)))
+
+    _, a_f, _ = _derivs(r_vec, v_vec, u_val)
+    decel_f = float(-np.dot(a_f, v_vec)/max(v_f, 1e-9))
+    mass_frac = 0.0 if stop_reason == 'ablated' else float(np.exp(u_val))
+    k_end = float(np.inf) if stop_reason == 'ablated' else float(ballistic_coeff*np.exp(-u_val/3.0))
+
+    return {
+        'jd': float(jd + t_cur/86400.0),
+        'dt': float(t_cur),
+        'lat': float(lat_f),
+        'lon': lon_f,
+        'ht': float(ht_f),
+        'azim': azim_f,
+        'elev': elev_f,
+        'vel_gnd': v_f,
+        'decel': decel_f,
+        'mass_frac': mass_frac,
+        'k_end': k_end,
+        'length': float(length),
+        'propagated': True,
+        'stop_reason': stop_reason,
+    }
+
 
 
 if __name__ == "__main__":
