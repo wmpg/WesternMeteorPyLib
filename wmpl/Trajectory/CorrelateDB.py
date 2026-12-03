@@ -99,19 +99,24 @@ class ObservationsDatabase(object):
         db_full_name = os.path.join(db_path, '{}'.format(db_name))
         if verbose:
             log.info('opening database {}'.format(db_full_name))
-        con = sqlite3.connect(db_full_name)
+        con = sqlite3.connect(db_full_name, timeout=30.0)
         self.dbhandle = con
-        con.execute('pragma journal_mode=wal')
-        if purge_records:
-            con.execute('drop table if exists paired_obs')
-            con.execute('drop table if exists migration_meta')
-        res = con.execute("SELECT name FROM sqlite_master WHERE name='paired_obs'")
-        if res.fetchone() is None:
-            if verbose:
-                log.info('create table paired_obs')
-            con.execute('CREATE TABLE paired_obs(obs_id VARCHAR(36) UNIQUE, obs_dt REAL, status INTEGER)')
-        con.execute('CREATE TABLE IF NOT EXISTS migration_meta(key VARCHAR UNIQUE, value VARCHAR)')
-        self._commitObsDatabase()
+        for retry in range(10):
+            try:
+                con.execute('pragma journal_mode=wal')
+                if purge_records:
+                    con.execute('drop table if exists paired_obs')
+                    con.execute('drop table if exists migration_meta')
+                con.execute('CREATE TABLE IF NOT EXISTS paired_obs(' \
+                    'obs_id VARCHAR(36) UNIQUE, obs_dt REAL, status INTEGER)')
+                con.execute('CREATE TABLE IF NOT EXISTS migration_meta(key VARCHAR UNIQUE, value VARCHAR)')
+                self._commitObsDatabase()
+                break
+            except sqlite3.OperationalError as e:
+                if (('locked' in str(e).lower()) or ('busy' in str(e).lower())) and (retry < 9):
+                    sleep(0.2*(retry + 1))
+                else:
+                    raise
 
 
 
@@ -553,71 +558,69 @@ class TrajectoryDatabase(object):
         self.db_name = db_name
         db_full_name = os.path.join(db_path, '{}'.format(db_name))
         log.info('opening database {}'.format(db_full_name))
-        con = sqlite3.connect(db_full_name)
-
-        # Use write-ahead logging to allow a writer and multiple concurrent readers
-        con.execute('pragma journal_mode=wal')
-        if purge_records:
-            con.execute('drop table if exists trajectories')
-            con.execute('drop table if exists failed_trajectories')
-            con.execute('drop table if exists rejected_obs')
-            con.commit()
-        res = con.execute("SELECT name FROM sqlite_master WHERE name='trajectories'")
-        if res.fetchone() is None:
-            if verbose:
-                log.info('create table trajectories')
-            con.execute("""CREATE TABLE trajectories(
-                        jdt_ref REAL UNIQUE,
-                        traj_id VARCHAR UNIQUE,
-                        traj_file_path VARCHAR,
-                        participating_stations VARCHAR,
-                        ignored_stations VARCHAR,
-                        radiant_eci_mini VARCHAR,
-                        state_vect_mini VARCHAR,
-                        phase_1_only INTEGER,
-                        v_init REAL,
-                        gravity_factor REAL,
-                        v0z REAL,
-                        v_avg REAL,
-                        rbeg_jd REAL,
-                        rend_jd REAL,
-                        rbeg_lat REAL,
-                        rbeg_lon REAL,
-                        rbeg_ele REAL,
-                        rend_lat REAL,
-                        rend_lon REAL,
-                        rend_ele REAL,
-                        obs_ids VARCHAR,
-                        ign_obs_ids VARCHAR,
-                        status INTEGER,
-                        cand_id VARCHAR,
-                        claim_owner VARCHAR) """)
-
-        res = con.execute("SELECT name FROM sqlite_master WHERE name='failed_trajectories'")
-        if res.fetchone() is None:
-            # NOTE: traj_id is not set as unique as some fails will have traj_id None
-            if verbose:
-                log.info('create table failed_trajectories')
-            con.execute("""CREATE TABLE failed_trajectories(
-                        jdt_ref REAL UNIQUE,
-                        traj_id VARCHAR,
-                        traj_file_path VARCHAR,
-                        participating_stations VARCHAR,
-                        ignored_stations VARCHAR,
-                        radiant_eci_mini VARCHAR,
-                        state_vect_mini VARCHAR,
-                        phase_1_only INTEGER,
-                        v_init REAL,
-                        gravity_factor REAL,
-                        obs_ids VARCHAR,
-                        ign_obs_ids VARCHAR,
-                        status INTEGER,
-                        cand_id VARCHAR) """)
-
-        con.execute('CREATE TABLE IF NOT EXISTS rejected_obs(' \
-            'traj_id VARCHAR, obs_id VARCHAR, UNIQUE(traj_id, obs_id))')
-        con.commit()
+        con = sqlite3.connect(db_full_name, timeout=30.0)
         self.dbhandle = con
+
+        # Use write-ahead logging and idempotent DDL so concurrent stages can initialize the DB safely
+        for retry in range(10):
+            try:
+                con.execute('pragma journal_mode=wal')
+                if purge_records:
+                    con.execute('drop table if exists trajectories')
+                    con.execute('drop table if exists failed_trajectories')
+                    con.execute('drop table if exists rejected_obs')
+                    con.commit()
+                con.execute("""CREATE TABLE IF NOT EXISTS trajectories(
+                            jdt_ref REAL UNIQUE,
+                            traj_id VARCHAR UNIQUE,
+                            traj_file_path VARCHAR,
+                            participating_stations VARCHAR,
+                            ignored_stations VARCHAR,
+                            radiant_eci_mini VARCHAR,
+                            state_vect_mini VARCHAR,
+                            phase_1_only INTEGER,
+                            v_init REAL,
+                            gravity_factor REAL,
+                            v0z REAL,
+                            v_avg REAL,
+                            rbeg_jd REAL,
+                            rend_jd REAL,
+                            rbeg_lat REAL,
+                            rbeg_lon REAL,
+                            rbeg_ele REAL,
+                            rend_lat REAL,
+                            rend_lon REAL,
+                            rend_ele REAL,
+                            obs_ids VARCHAR,
+                            ign_obs_ids VARCHAR,
+                            status INTEGER,
+                            cand_id VARCHAR,
+                            claim_owner VARCHAR) """)
+                # NOTE: traj_id is not set as unique as some fails will have traj_id None
+                con.execute("""CREATE TABLE IF NOT EXISTS failed_trajectories(
+                            jdt_ref REAL UNIQUE,
+                            traj_id VARCHAR,
+                            traj_file_path VARCHAR,
+                            participating_stations VARCHAR,
+                            ignored_stations VARCHAR,
+                            radiant_eci_mini VARCHAR,
+                            state_vect_mini VARCHAR,
+                            phase_1_only INTEGER,
+                            v_init REAL,
+                            gravity_factor REAL,
+                            obs_ids VARCHAR,
+                            ign_obs_ids VARCHAR,
+                            status INTEGER,
+                            cand_id VARCHAR) """)
+                con.execute('CREATE TABLE IF NOT EXISTS rejected_obs(' \
+                    'traj_id VARCHAR, obs_id VARCHAR, UNIQUE(traj_id, obs_id))')
+                con.commit()
+                break
+            except sqlite3.OperationalError as e:
+                if (('locked' in str(e).lower()) or ('busy' in str(e).lower())) and (retry < 9):
+                    sleep(0.2*(retry + 1))
+                else:
+                    raise
 
         # Update the table structure as needed, as it may change between versions
         self.checkAndAddNewCols()
@@ -632,14 +635,26 @@ class TrajectoryDatabase(object):
             'trajectories': [('cand_id', 'VARCHAR'), ('claim_owner', 'VARCHAR')], \
             'failed_trajectories': [('cand_id', 'VARCHAR')]}
 
-        for table_name, cols_to_add in table_cols.items():
-            existing_cols = set(rw[1] for rw in self.dbhandle.execute( \
-                'pragma table_info({})'.format(table_name)).fetchall())
-            for col_name, col_type in cols_to_add:
-                if col_name not in existing_cols:
-                    self.dbhandle.execute('alter table {} add {} {}'.format(table_name, col_name, col_type))
-        self.dbhandle.commit()
-        return
+        for retry in range(10):
+            try:
+                for table_name, cols_to_add in table_cols.items():
+                    existing_cols = set(rw[1] for rw in self.dbhandle.execute( \
+                        'pragma table_info({})'.format(table_name)).fetchall())
+                    for col_name, col_type in cols_to_add:
+                        if col_name not in existing_cols:
+                            try:
+                                self.dbhandle.execute('alter table {} add {} {}'.format( \
+                                    table_name, col_name, col_type))
+                            except sqlite3.OperationalError as e:
+                                if 'duplicate column name' not in str(e).lower():
+                                    raise
+                self.dbhandle.commit()
+                return
+            except sqlite3.OperationalError as e:
+                if (('locked' in str(e).lower()) or ('busy' in str(e).lower())) and (retry < 9):
+                    sleep(0.2*(retry + 1))
+                else:
+                    raise
 
 
 
@@ -1712,6 +1727,59 @@ class TrajectoryDatabase(object):
 
 
 
+    def isBlockedByLiveClaim(self, traj, orig_traj_id=None):
+        """ Check whether saving a trajectory is temporarily blocked by a live processing claim on an older
+            solution (e.g. Monte Carlo running on A/B while A/B/C is ready), rather than permanently
+            superseded.
+
+        Arguments:
+            traj: [Trajectory object] Candidate replacement trajectory to check.
+
+        Keyword arguments:
+            orig_traj_id: [str] Trajectory ID of the trajectory being rebuilt, if known. None by default.
+
+        Return:
+            [bool] True if a live non-importing status=2 claim with strictly fewer/different observations
+                blocks saving right now and the rebuild should be deferred.
+        """
+
+        traj_id = getattr(traj, 'traj_id', None)
+        jdt_ref = getattr(traj, 'jdt_ref', None)
+        child_obs = set((getattr(traj, 'obs_ids', None) or []) \
+            + (getattr(traj, 'ign_obs_ids', None) or []))
+
+        if orig_traj_id is not None:
+            rws = self.dbhandle.execute( \
+                'select status, claim_owner, obs_ids, ign_obs_ids from trajectories where traj_id=?', \
+                (orig_traj_id,)).fetchall()
+            for row_status, row_owner, row_obs_json, row_ign_json in rws:
+                if (row_status == 2) and (row_owner != 'importing'):
+                    parent_obs = set(json.loads(row_obs_json or '[]') + json.loads(row_ign_json or '[]'))
+                    if not (child_obs and (child_obs <= parent_obs)):
+                        return True
+
+        if jdt_ref is not None:
+            if traj_id is not None:
+                rws = self.dbhandle.execute( \
+                    "select status, claim_owner, obs_ids, ign_obs_ids from trajectories " \
+                    "where jdt_ref=? and traj_id<>? and status=2 and " \
+                    "(claim_owner is NULL or claim_owner<>'importing')", \
+                    (jdt_ref, traj_id)).fetchall()
+            else:
+                rws = self.dbhandle.execute( \
+                    "select status, claim_owner, obs_ids, ign_obs_ids from trajectories " \
+                    "where jdt_ref=? and status=2 and " \
+                    "(claim_owner is NULL or claim_owner<>'importing')", \
+                    (jdt_ref,)).fetchall()
+            for _, _, other_obs_json, other_ign_json in rws:
+                parent_obs = set(json.loads(other_obs_json or '[]') + json.loads(other_ign_json or '[]'))
+                if not (child_obs and (child_obs <= parent_obs)):
+                    return True
+
+        return False
+
+
+
     def mergeTrajDatabase(self, source_db_path, pending_import=False):
         """ Merge in the records from another database, for example from a remote node. The observations
             of the accepted child trajectories are kept in self.merged_obs.
@@ -1911,16 +1979,21 @@ class CandidateDatabase(object):
         db_full_name = os.path.join(db_path, '{}'.format(db_name))
         if verbose:
             log.info('opening database {}'.format(db_full_name))
-        con = sqlite3.connect(db_full_name)
-        con.execute('pragma journal_mode=wal')
-        res = con.execute("SELECT name FROM sqlite_master WHERE name='candidates'")
-        if res.fetchone() is None:
-            if verbose:
-                log.info('create table candidates')
-            con.execute('CREATE TABLE candidates(cand_id VARCHAR UNIQUE, ref_dt REAL, obs_ids VARCHAR, ' \
-                'status INTEGER, claim_owner VARCHAR)')
-        con.commit()
+        con = sqlite3.connect(db_full_name, timeout=30.0)
         self.dbhandle = con
+        for retry in range(10):
+            try:
+                con.execute('pragma journal_mode=wal')
+                con.execute('CREATE TABLE IF NOT EXISTS candidates(' \
+                    'cand_id VARCHAR UNIQUE, ref_dt REAL, obs_ids VARCHAR, ' \
+                    'status INTEGER, claim_owner VARCHAR)')
+                con.commit()
+                break
+            except sqlite3.OperationalError as e:
+                if (('locked' in str(e).lower()) or ('busy' in str(e).lower())) and (retry < 9):
+                    sleep(0.2*(retry + 1))
+                else:
+                    raise
         self.checkAndAddNewCols()
         if keep > 0:
             keep_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=keep)
@@ -1932,11 +2005,23 @@ class CandidateDatabase(object):
     def checkAndAddNewCols(self):
         """ Add any new columns missing from the candidates table. """
 
-        existing_cols = set(rw[1] for rw in self.dbhandle.execute('pragma table_info(candidates)').fetchall())
-        if 'claim_owner' not in existing_cols:
-            self.dbhandle.execute('alter table candidates add claim_owner VARCHAR')
-            self.dbhandle.commit()
-        return
+        for retry in range(10):
+            try:
+                existing_cols = set(rw[1] for rw in self.dbhandle.execute( \
+                    'pragma table_info(candidates)').fetchall())
+                if 'claim_owner' not in existing_cols:
+                    try:
+                        self.dbhandle.execute('alter table candidates add claim_owner VARCHAR')
+                    except sqlite3.OperationalError as e:
+                        if 'duplicate column name' not in str(e).lower():
+                            raise
+                    self.dbhandle.commit()
+                return
+            except sqlite3.OperationalError as e:
+                if (('locked' in str(e).lower()) or ('busy' in str(e).lower())) and (retry < 9):
+                    sleep(0.2*(retry + 1))
+                else:
+                    raise
 
 
 

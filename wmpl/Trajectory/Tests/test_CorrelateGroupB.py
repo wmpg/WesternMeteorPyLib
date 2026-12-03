@@ -1392,3 +1392,117 @@ def testCodexR22LegacyJsonMigrationWithDefaultNoneDtRange(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR23ClaimBlockedRebuildDeferredWithoutRetiringOrBlacklisting(tmp_path):
+    """ Codex R23 P1: a local split-stage rebuild A/B -> A/B/C blocked by a live MC claim on A/B must
+        be deferred without retiring its candidate or permanently recording C in rejected_obs.
+    """
+
+    from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, MCMODE_PHASE1
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    jdt = 2461004.5
+    ln_ab = '20261203_040000.000_CA'
+    rel_ab = os.path.join('trajectories', '2026', '202612', '20261203', ln_ab, \
+        '20261203_040000_trajectory.pickle')
+    _addTrajRow(dh, 'TR_AB', jdt, status=1, phase_1_only=1, rel_path=rel_ab, obs_ids=['o1', 'o2'])
+    assert dh.trajectory_db.markBeingProcessed('TR_AB') is True
+
+    # Candidate C_ABC queued for split-stage mode 1 rebuild of TR_AB
+    cand_id = '20261203_040000_CA_deadbeef'
+    cand_pickle = cand_id + '.pickle'
+    open(os.path.join(dh.candidate_dir, cand_pickle), 'w').close()
+    dh.candidate_db.checkAndAddCand(cand_id, jdt, ['o1', 'o2', 'o3'])
+    assert dh.candidate_db.markBeingProcessed(cand_id) is True
+
+    # Part A: isBlockedByLiveClaim distinguishes richer A/B/C (defer) from stale A/B (reject)
+    traj_abc = _fakeTraj('TR_ABC', '20261203_040000.000_CA_US', jdt_ref=jdt, \
+        obs_ids=['o1', 'o2', 'o3'], phase_1_only=True)
+    traj_abc.observations = [ \
+        types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, ignore_list=[0, 0], \
+            ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, length=[0.0, 10000.0], \
+            time_data=[0.0, 0.2], jdt_ref=jdt) \
+        for st, oid in (('CA0001', 'o1'), ('CA0002', 'o2'), ('US0001', 'o3'))]
+    traj_abc.orbit = types.SimpleNamespace(v_avg=30000.0, ra_g=1.0, dec_g=0.5, v_g=28000.0, \
+        v_init=31000.0, la_sun=4.0, L_g=1.0, B_g=0.1, q=0.8, e=0.6, i=0.2, peri=1.0, node=1.0, a=2.0)
+    traj_abc.jacchia_fit = [1.0, 1.0]
+    traj_abc.timing_res = 0.0
+    traj_abc.rbeg_ele = 100000.0
+    traj_abc.rend_ele = 90000.0
+    traj_abc.v_init = 31000.0
+    traj_abc.v_avg = 30000.0
+    traj_abc.radiant_eci_mini = [0.0, 0.0, 1.0]
+    traj_abc.state_vect_mini = [0.0, 0.0, 6471000.0]
+    traj_abc.gravity_factor = 1.0
+    traj_abc.intersection_list = [types.SimpleNamespace(conv_angle=0.5)]
+    traj_abc.run = lambda: traj_abc
+    traj_abc.generateFileName = lambda: None
+    traj_abc.cand_id = cand_id
+    traj_ab_stale = _fakeTraj('TR_AB2', ln_ab, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
+
+    assert dh.trajectory_db.isBlockedByLiveClaim(traj_abc, orig_traj_id='TR_AB') is True
+    assert dh.trajectory_db.isBlockedByLiveClaim(traj_ab_stale, orig_traj_id='TR_AB') is False
+
+    # Part B: solveTrajectory mid-solve race defers without removing TR_AB, retiring candidate, or
+    #   blacklisting o3
+    orig_tr = TrajectoryReduced(None, json_dict={
+        'traj_id': 'TR_AB', 'jdt_ref': jdt, 'traj_file_path': rel_ab, 'cand_id': None,
+        'obs_ids': ['o1', 'o2'], 'ign_obs_ids': [],
+    })
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    tc.last_solve_deferred = False
+    ok = tc.solveTrajectory(traj_abc, 10, mcmode=MCMODE_PHASE1, orig_traj=orig_tr, verbose=False)
+    assert ok is False
+    assert tc.last_solve_deferred is True
+    assert dh.trajectory_db.getTrajStatus('TR_AB') == 2
+
+    # Unmarking candidate claim leaves candidate pickle in candidates/ and o3 un-blacklisted
+    dh.candidate_db.unmarkBeingProcessed(cand_id)
+    assert os.path.isfile(os.path.join(dh.candidate_dir, cand_pickle))
+    assert dh.candidate_db.isBeingProcessed(cand_id) is False
+    assert dh.trajectory_db.getRejectedObs('TR_AB') == set()
+
+    # Once MC releases TR_AB, A/B/C is no longer claim-blocked
+    dh.trajectory_db.unmarkBeingProcessed('TR_AB')
+    assert dh.trajectory_db.isBlockedByLiveClaim(traj_abc, orig_traj_id='TR_AB') is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR23ConcurrentFirstUseSchemaInitialization(tmp_path):
+    """ Codex R23 P2: multiple concurrent stages opening fresh SQLite databases simultaneously must
+        all initialize cleanly without raising OperationalError.
+    """
+
+    import threading
+
+    base = str(tmp_path)
+    n_threads = 6
+    barrier = threading.Barrier(n_threads)
+    errors = []
+
+    def _openAll():
+        try:
+            barrier.wait()
+            tdb = TrajectoryDatabase(base)
+            odb = ObservationsDatabase(base)
+            cdb = CandidateDatabase(base, keep=0)
+            tdb.closeTrajDatabase()
+            odb.closeObsDatabase()
+            cdb.closeCandDatabase()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=_openAll) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []

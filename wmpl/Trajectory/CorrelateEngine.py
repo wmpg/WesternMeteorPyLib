@@ -57,6 +57,20 @@ def normalizeObservationTimes(met_obs):
 
 
 def getMcModeStr(mcmode, strtype=0):
+    """ Convert a correlator stage bitmask into a human-readable label or log-file suffix.
+
+    Arguments:
+        mcmode: [int] Correlator stage bitmask (0, 1, 2, 3, 4, 5, or 7).
+
+    Keyword arguments:
+        strtype: [int] Output format selector: 0 returns an uppercase stage label (or 'MIXED' for
+            unrecognised bitmasks); any non-zero value returns the lowercase log-file suffix string
+            (or False if unrecognised). 0 by default.
+
+    Return:
+        [str or bool] Stage label when strtype == 0, or log suffix / False when strtype != 0.
+    """
+
     modestrs = {4: 'cands', 1: 'simple', 2: 'mcphase', 5: 'candsimple', 3: 'simplemc', 7: 'full', 0: 'full'}
     fullmodestrs = {4: 'CANDIDATE STAGE', 1: 'SIMPLE STAGE', 2: 'MONTE CARLO STAGE', 7: 'FULL', 0: 'FULL'}
     if strtype == 0:
@@ -69,6 +83,7 @@ def getMcModeStr(mcmode, strtype=0):
             return modestrs[mcmode]
         else:
             return False
+
 
 
 def pickBestStations(obslist, max_stns):
@@ -751,6 +766,7 @@ class TrajectoryCorrelator(object):
 
         # Reference Julian date (the one in the traj object may change later, after timing offset estimation,
         #   so we keep this one as a "hard" reference)
+        self.last_solve_deferred = False
         jdt_ref = traj.jdt_ref
         saved_traj_id = traj.traj_id
         saved_cand_id = traj.cand_id
@@ -1209,9 +1225,19 @@ class TrajectoryCorrelator(object):
 
             traj.cand_id = saved_cand_id
 
-            # Reject stale local non-MC results before overwriting an existing superset or claimed solution
+            # Defer or reject stale local non-MC results before overwriting an existing superset or claimed
+            #   solution
             if (mcmode != MCMODE_PHASE2) and (not getattr(self.dh, 'isRemoteChild', lambda: False)()):
                 traj_db = getattr(self.dh, 'trajectory_db', None)
+                orig_tid = getattr(orig_traj, 'traj_id', None) if orig_traj is not None else None
+                claim_blocked = (traj_db is not None) and hasattr(traj_db, 'isBlockedByLiveClaim') \
+                    and traj_db.isBlockedByLiveClaim(traj, orig_traj_id=orig_tid)
+                if claim_blocked:
+                    log.info("{} is blocked by a live processing claim, deferring".format( \
+                        getattr(traj, 'traj_id', '')))
+                    self.last_solve_deferred = True
+                    return False
+
                 db_rejected = (traj_db is not None) and hasattr(traj_db, 'isTrajectoryRejected') \
                     and traj_db.isTrajectoryRejected(traj)
                 superseded = False
@@ -2249,8 +2275,18 @@ class TrajectoryCorrelator(object):
                         if (traj_db is not None) \
                             and (traj_db.getTrajStatus(old_tr.traj_id) in (None, 0)):
                             matched_rebuild['replaced'] = True
+                        elif (traj_db is not None) and hasattr(traj_db, 'isBeingProcessed') \
+                            and traj_db.isBeingProcessed(old_tr.traj_id):
+                            log.info("Deferring rebuild of {} because it is currently claimed".format( \
+                                old_tr.traj_id))
+                            matched_rebuild['deferred'] = True
+                            cand_db = getattr(self.dh, 'candidate_db', None)
+                            if (cand_db is not None) and (cand_id is not None):
+                                cand_db.unmarkBeingProcessed(cand_id)
+                            continue
                         else:
                             orig_traj = old_tr
+                    self.last_solve_deferred = False
                     result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, \
                         matched_obs=matched_observations, orig_traj=orig_traj, verbose=verbose)
                     if result and (matched_rebuild is not None):
@@ -2258,10 +2294,17 @@ class TrajectoryCorrelator(object):
                         if (orig_traj is not None) and (orig_traj.cand_id is not None) \
                             and (orig_traj.cand_id != cand_id):
                             self.dh.removeCandidate(orig_traj)
-                    if cand_pickle_name is not None:
-                        self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+                    if (not result) and getattr(self, 'last_solve_deferred', False):
+                        if matched_rebuild is not None:
+                            matched_rebuild['deferred'] = True
+                        cand_db = getattr(self.dh, 'candidate_db', None)
+                        if (cand_db is not None) and (cand_id is not None):
+                            cand_db.unmarkBeingProcessed(cand_id)
                     else:
-                        self.dh.markCandAsProcessed(cand_id)
+                        if cand_pickle_name is not None:
+                            self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+                        else:
+                            self.dh.markCandAsProcessed(cand_id)
                     traj_solved_count += int(result)
 
                     # Periodically refresh the remote heartbeat during long mode-1 child batches
@@ -2310,7 +2353,7 @@ class TrajectoryCorrelator(object):
                         self.dh.uploadChildProgress(mcmode=mcmode, verbose=verbose)
 
             # Restore paired status and record rejected observations for any step 1b rebuild that did not
-            #   produce a replacement trajectory
+            #   produce a replacement trajectory (skipping blacklisting when deferred by a live claim)
             if not getattr(self.dh, 'isRemoteChild', lambda: False)():
                 traj_db = getattr(self.dh, 'trajectory_db', None)
                 for rb in pending_rebuilds:
@@ -2319,8 +2362,13 @@ class TrajectoryCorrelator(object):
                         if (traj_db is not None) \
                             and (traj_db.getTrajStatus(old_tr.traj_id) in (None, 0)):
                             continue
-                        self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
-                            [old_tr.jdt_ref]*len(rb['unpair_ids']))
+                        if rb['unpair_ids']:
+                            self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
+                                [old_tr.jdt_ref]*len(rb['unpair_ids']))
+                        if rb.get('deferred') or ((traj_db is not None) \
+                            and hasattr(traj_db, 'isBeingProcessed') \
+                            and traj_db.isBeingProcessed(old_tr.traj_id)):
+                            continue
                         rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
                             if not self.dh.checkIfObsPaired(obs_id, verbose=verbose)]
                         self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
