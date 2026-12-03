@@ -1628,39 +1628,43 @@ class TrajectoryDatabase(object):
         traj_id = getattr(traj, 'traj_id', None)
         jdt_ref = getattr(traj, 'jdt_ref', None)
         phase_1_only = bool(getattr(traj, 'phase_1_only', False))
+        child_obs = set((getattr(traj, 'obs_ids', None) or []) \
+            + (getattr(traj, 'ign_obs_ids', None) or []))
 
         # Check matching traj_id in the parent database
         if traj_id is not None:
             rws = self.dbhandle.execute( \
-                'select status, phase_1_only from trajectories where traj_id=?', (traj_id,)).fetchall()
-            for row_status, row_ph1 in rws:
+                'select status, phase_1_only, obs_ids, ign_obs_ids from trajectories where traj_id=?', \
+                (traj_id,)).fetchall()
+            for row_status, row_ph1, row_obs_json, row_ign_json in rws:
                 if row_status == 0:
                     return True
                 if (row_status >= 1) and (row_ph1 == 0) and phase_1_only:
-                    return True
+                    parent_obs = set(json.loads(row_obs_json or '[]') + json.loads(row_ign_json or '[]'))
+                    if not (child_obs > parent_obs):
+                        return True
 
         # Check other rows at the same or nearby reference time using the same superset and tombstone rules
         #   as merge
         if jdt_ref is not None:
-            child_obs = set((getattr(traj, 'obs_ids', None) or []) \
-                + (getattr(traj, 'ign_obs_ids', None) or []))
             jdt_tol = 10.0/86400.0
             if traj_id is not None:
                 rws = self.dbhandle.execute( \
-                    'select jdt_ref, traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
+                    'select jdt_ref, traj_id, status, claim_owner, obs_ids, ign_obs_ids from trajectories ' \
                     'where jdt_ref between ? and ? and traj_id<>?', \
                     (jdt_ref - jdt_tol, jdt_ref + jdt_tol, traj_id)).fetchall()
             else:
                 rws = self.dbhandle.execute( \
-                    'select jdt_ref, traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
+                    'select jdt_ref, traj_id, status, claim_owner, obs_ids, ign_obs_ids from trajectories ' \
                     'where jdt_ref between ? and ?', \
                     (jdt_ref - jdt_tol, jdt_ref + jdt_tol)).fetchall()
-            for other_jdt, _, other_status, other_obs_json, other_ign_json in rws:
+            for other_jdt, _, other_status, other_owner, other_obs_json, other_ign_json in rws:
                 parent_obs = set(json.loads(other_obs_json or '[]') + json.loads(other_ign_json or '[]'))
+                is_pending_import = (other_status == 2) and (other_owner == 'importing')
                 if other_jdt == jdt_ref:
-                    if other_status == 2:
+                    if (other_status == 2) and (not is_pending_import):
                         return True
-                    if (other_status == 1) and (child_obs <= parent_obs):
+                    if ((other_status == 1) or is_pending_import) and (child_obs <= parent_obs):
                         return True
                     if (other_status == 0) and (not (child_obs > parent_obs)):
                         return True
@@ -1706,20 +1710,27 @@ class TrajectoryDatabase(object):
 
                 # The observations considered by each solution include the ones it rejected
                 rws = self.dbhandle.execute( \
-                    'select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids ' \
-                    'from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref ' \
-                    'where s.traj_id <> t.traj_id and t.status = 1').fetchall()
+                    "select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids " \
+                    "from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref " \
+                    "where s.traj_id <> t.traj_id and " \
+                    "(t.status = 1 or (t.status = 2 and t.claim_owner = 'importing'))").fetchall()
                 for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
                     child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
                     parent_obs = set(json.loads(parent_obs_ids or '[]') + json.loads(parent_ign_ids or '[]'))
                     if child_obs <= parent_obs:
                         superseded_ids.append(traj_id)
 
-                # Also skip a child's phase1 record of a trajectory whose Monte Carlo solution the parent has
+                # Also skip a child's phase1 replay of a trajectory whose Monte Carlo solution the parent has,
+                #   unless the child solution is a strict observation superset (e.g. legacy augmentation)
                 rws = self.dbhandle.execute( \
-                    'select s.traj_id from sourcedb.trajectories s join trajectories t on ' \
-                    's.traj_id = t.traj_id where t.phase_1_only = 0 and s.phase_1_only = 1').fetchall()
-                superseded_ids += [rw[0] for rw in rws if rw[0] not in superseded_ids]
+                    'select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids ' \
+                    'from sourcedb.trajectories s join trajectories t on s.traj_id = t.traj_id ' \
+                    'where t.phase_1_only = 0 and s.phase_1_only = 1').fetchall()
+                for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
+                    child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
+                    parent_obs = set(json.loads(parent_obs_ids or '[]') + json.loads(parent_ign_ids or '[]'))
+                    if (not (child_obs > parent_obs)) and (traj_id not in superseded_ids):
+                        superseded_ids.append(traj_id)
 
                 # A child trajectory with the reference time of a trajectory the parent removed replaces it
                 #   only if it is a newer solution with more observations (e.g. rebuilt with a new station),
@@ -1751,8 +1762,13 @@ class TrajectoryDatabase(object):
                     'pragma sourcedb.table_info(failed_trajectories)').fetchall())
                 fail_common = ','.join([c for c in fail_main_cols if c in fail_src_cols])
 
-                # The rows of the parent which are being processed or were removed are kept, so a replayed
-                #   child snapshot cannot clear a processing claim or bring back a removed trajectory
+                # The rows of the parent which are being processed by a live worker or were removed are kept,
+                #   while pending remote imports (claim_owner='importing') can still be superseded by newer
+                #   snapshots
+                live_claim_where = ( \
+                    "traj_id not in (select traj_id from trajectories where status<>1 and not " \
+                    "(status=2 and claim_owner='importing')) and jdt_ref not in (select jdt_ref from " \
+                    "trajectories where status=2 and (claim_owner is NULL or claim_owner<>'importing'))")
                 if pending_import and ('claim_owner' in traj_main_cols):
                     common_list = [c for c in traj_main_cols if c in traj_src_cols]
                     insert_cols = list(common_list)
@@ -1772,15 +1788,14 @@ class TrajectoryDatabase(object):
                             select_exprs.append(col)
                     self.dbhandle.execute( \
                         'insert or replace into trajectories ({}) select {} from sourcedb.trajectories ' \
-                        'where traj_id not in (select traj_id from trajectories where status<>1) and ' \
-                        'jdt_ref not in (select jdt_ref from trajectories where status=2){}'.format( \
-                        ','.join(insert_cols), ','.join(select_exprs), superseded_test), superseded_ids)
+                        'where {}{}'.format( \
+                        ','.join(insert_cols), ','.join(select_exprs), live_claim_where, superseded_test), \
+                        superseded_ids)
                 else:
                     self.dbhandle.execute( \
                         'insert or replace into trajectories ({}) select {} from sourcedb.trajectories ' \
-                        'where traj_id not in (select traj_id from trajectories where status<>1) and ' \
-                        'jdt_ref not in (select jdt_ref from trajectories where status=2){}'.format( \
-                        traj_common, traj_common, superseded_test), superseded_ids)
+                        'where {}{}'.format( \
+                        traj_common, traj_common, live_claim_where, superseded_test), superseded_ids)
                 self.dbhandle.commit()
                 self.dbhandle.execute('insert or replace into failed_trajectories ({}) select {} from ' \
                     'sourcedb.failed_trajectories where traj_id not in (select traj_id from ' \

@@ -1816,10 +1816,11 @@ class RMSDataHandle(object):
         if (installed_traj.traj_id != uploaded_traj.traj_id) and (uploaded_obs <= installed_obs):
             return True
 
-        # A phase1 solution of a trajectory which already has its Monte Carlo solution
+        # A phase1 replay of a trajectory which already has its Monte Carlo solution, unless the new
+        #   solution is a strict observation superset (e.g. legacy augmentation keeping traj_id)
         if (installed_traj.traj_id == uploaded_traj.traj_id) and getattr(uploaded_traj, 'phase_1_only', \
-            False) \
-            and (not getattr(installed_traj, 'phase_1_only', False)):
+            False) and (not getattr(installed_traj, 'phase_1_only', False)) \
+            and (not (uploaded_obs > installed_obs)):
             return True
 
         return False
@@ -2547,6 +2548,20 @@ class RMSDataHandle(object):
 
 
 
+    def _makeImportClaimName(self, base_name):
+        """ Build an atomic import-claim filename embedding the owner PID and claim timestamp.
+
+        Arguments:
+            base_name: [str] Original file or folder name (or full path) being claimed.
+
+        Return:
+            [str] Claimed name with .importing_<pid>_<epoch>_<rand> suffix.
+        """
+
+        return '{}.importing_{}_{}_{}'.format(base_name, os.getpid(), int(time.time()), uuid.uuid4().hex[:8])
+
+
+
     def _recoverStaleImports(self, parent_dir, max_age_s=3600):
         """ Restore any stale .importing_* entries left behind by a crashed parent importer.
 
@@ -2554,12 +2569,13 @@ class RMSDataHandle(object):
             parent_dir: [str] Directory to scan for stale import claims.
 
         Keyword arguments:
-            max_age_s: [float] Age threshold in seconds. 3600 by default.
+            max_age_s: [float] Age threshold in seconds measured from claim time. 3600 by default.
         """
 
         if not os.path.isdir(parent_dir):
             return
         cutoff = time.time() - max_age_s
+        my_pid = os.getpid()
         try:
             entries = os.listdir(parent_dir)
         except OSError:
@@ -2567,10 +2583,32 @@ class RMSDataHandle(object):
         for entry in entries:
             if '.importing_' not in entry:
                 continue
+            orig_name, claim_suffix = entry.split('.importing_', 1)
+            parts = claim_suffix.split('_')
+            claim_pid = None
+            claim_ts = None
+            if len(parts) >= 3:
+                try:
+                    claim_pid = int(parts[0])
+                    claim_ts = float(parts[1])
+                except ValueError:
+                    claim_pid = None
+                    claim_ts = None
+            elif len(parts) >= 2:
+                try:
+                    claim_pid = int(parts[0])
+                except ValueError:
+                    claim_pid = None
+
+            # Never reclaim entries owned by this process
+            if claim_pid == my_pid:
+                continue
+
             full_path = os.path.join(parent_dir, entry)
             try:
-                if os.stat(full_path).st_mtime < cutoff:
-                    orig_name = entry.split('.importing_', 1)[0]
+                if claim_ts is None:
+                    claim_ts = os.stat(full_path).st_mtime
+                if claim_ts < cutoff:
                     orig_path = os.path.join(parent_dir, orig_name)
                     if not os.path.exists(orig_path):
                         os.rename(full_path, orig_path)
@@ -2639,7 +2677,7 @@ class RMSDataHandle(object):
             for trajdb_path in sorted(glob.glob(os.path.join(files_dir, 'trajectories*.db'))):
                 if '.importing_' in os.path.basename(trajdb_path):
                     continue
-                claim_db = '{}.importing_{}_{}'.format(trajdb_path, os.getpid(), uuid.uuid4().hex[:8])
+                claim_db = self._makeImportClaimName(trajdb_path)
                 try:
                     os.rename(trajdb_path, claim_db)
                 except OSError:
@@ -2700,7 +2738,7 @@ class RMSDataHandle(object):
                         continue
 
                     # Atomically claim the completed upload folder so concurrent parent processes never race
-                    claim_path = '{}.importing_{}_{}'.format(src_path, os.getpid(), uuid.uuid4().hex[:8])
+                    claim_path = self._makeImportClaimName(src_path)
                     try:
                         os.rename(src_path, claim_path)
                     except OSError:
@@ -2834,7 +2872,7 @@ class RMSDataHandle(object):
                     ph1_entries = []
                 for fil in ph1_entries:
                     src_file = os.path.join(remote_ph1dir, fil)
-                    claim_fil = '{}.importing_{}_{}'.format(fil, os.getpid(), uuid.uuid4().hex[:8])
+                    claim_fil = self._makeImportClaimName(fil)
                     claim_file = os.path.join(remote_ph1dir, claim_fil)
                     try:
                         os.rename(src_file, claim_file)
@@ -2902,7 +2940,7 @@ class RMSDataHandle(object):
                     cand_entries = []
                 for fil in cand_entries:
                     src_file = os.path.join(remote_canddir, fil)
-                    claim_fil = '{}.importing_{}_{}'.format(fil, os.getpid(), uuid.uuid4().hex[:8])
+                    claim_fil = self._makeImportClaimName(fil)
                     claim_file = os.path.join(remote_canddir, claim_fil)
                     try:
                         os.rename(src_file, claim_file)
@@ -2936,7 +2974,7 @@ class RMSDataHandle(object):
                     proc_entries = []
                 for fil in proc_entries:
                     src_file = os.path.join(remote_ph1dir, fil)
-                    claim_fil = '{}.importing_{}_{}'.format(fil, os.getpid(), uuid.uuid4().hex[:8])
+                    claim_fil = self._makeImportClaimName(fil)
                     claim_file = os.path.join(remote_ph1dir, claim_fil)
                     try:
                         os.rename(src_file, claim_file)

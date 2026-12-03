@@ -17,6 +17,7 @@ server, or spread across several servers. This page covers all three arrangement
 - [Command line reference](#command-line-reference)
 - [Continuous processing on one server](#continuous-processing-on-one-server)
 - [Distributed processing](#distributed-processing)
+- [How syncing and uploads work](#how-syncing-and-uploads-work)
 - [Setting up a child node](#setting-up-a-child-node)
 - [The remote configuration file](#the-remote-configuration-file)
 - [Running and managing the nodes](#running-and-managing-the-nodes)
@@ -165,7 +166,8 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `-m`, `--minerr` | Error in arcsec below which a station is never rejected. Default: `30`. |
 | `-M`, `--maxerr` | Error in arcsec above which a station is rejected. Default: `180`. |
 | `-v`, `--maxveldiff` | Maximum velocity difference between two stations, in percent. Default: `25`. |
-| `-p`, `--velpart` | Fraction from the start of the meteor used for the initial velocity fit. Default: `0.4`; raise to `0.5` for noisy data. |
+| `-p`, `--velpart` | Fraction from the start of the meteor used for the initial velocity fit. Default: `0.4`; raise to `0.5` for noisy data. Has no effect on meteors solved with the drag-coupled solver (`--dragfit`). |
+| `--dragfit` | Control the drag-coupled timing solver (`auto`, `on`, `off`). Default: `auto` (enables drag-coupled timing on trajectories with non-overlapping stations, unobserved gaps, shallow entry angles `< 10 deg`, or long deep fireballs). |
 | `-x`, `--maxstations` | Use only the best N stations in a solution. Default: `15`. |
 | `-d`, `--disablemc` | Disable Monte Carlo. |
 | `-u`, `--uncerttime` | Cull solutions with a worse time fit than the line-of-sight solution. Considerably slower. |
@@ -237,6 +239,69 @@ child   --pushes-->  /home/node1/files/{phase1,trajectories}/ and its own *.db  
 A child runs exactly one stage, either `--mcmode 1` or `--mcmode 2`, chosen per node in the
 configuration file. `paramiko` provides the SFTP client and is already a requirement of the library.
 
+## How syncing and uploads work
+
+Parent and child nodes never share live SQLite databases over the network and never require external
+`rsync` jobs. All transfers are driven by the correlator itself using atomic staging and strict
+ordering so that crashes, slow links, or concurrent parent processes cannot corrupt state:
+
+### 1. Downloading work (`candidates/` and `phase1/`)
+
+- When a child pulls a batch over SFTP, each pickle is downloaded to a temporary `.part` file and
+  renamed locally only after the transfer finishes.
+- On the parent, the child moves each downloaded input into `files/candidates/inprogress/` (mode 1)
+  or `files/phase1/inprogress/` (mode 2), so neither the same child nor a parent top-up treats it as
+  undownloaded work.
+- While solving a batch, the child periodically updates `files/heartbeat` on the parent so long Monte
+  Carlo batches are not mistaken for stalled work.
+
+### 2. Uploading results (strict upload order)
+
+After solving, the child uploads its outputs back to its `files/` directory in a strict order:
+
+1. **Trajectory folders and `phase1/` pickles first.** Each trajectory folder is uploaded and closed
+   with an `.upload_complete` marker file once every file inside it has landed; individual pickles
+   are written as `.filepart` and atomically renamed. Mode 2 children upload each finished trajectory
+   folder and its receipt per item as soon as it completes.
+2. **Database snapshots second.** Mode 1 children copy and upload their `trajectories-<node>.db` (and
+   companion `observations-<node>.db`) only after the trajectory folders and `phase1/` pickles they
+   reference are already in place.
+3. **Processed receipts last.** Only after the outputs and databases are safely on the parent does the
+   child move the consumed input into `candidates/processed/` or `phase1/processed/` as a completion
+   receipt.
+
+### 3. How the parent imports uploads safely
+
+On every pass, the parent runs `moveUploadedData()` over every configured node (and over disabled or
+removed nodes that still have a `files/` directory to drain):
+
+- **Atomic import claims:** Before reading any uploaded `.db`, completed trajectory folder (must have
+  `.upload_complete`), `phase1/` pickle, or receipt, the parent renames it to
+  `<name>.importing_<pid>_<epoch>_<rand>`. Concurrent parent instances never race on the same upload,
+  and if a parent crashes mid-import, stale `.importing_*` entries older than 1 hour (measured from
+  the embedded claim timestamp, not file modification time) are automatically restored.
+- **Staged pending DB rows:** When a child's `trajectories-*.db` is merged, newly imported rows are
+  inserted with `status=2, claim_owner='importing'` and are only activated to `status=1` once their
+  matching trajectory folder or `phase1/` pickle is installed on disk. If a folder arrives before its
+  DB snapshot, it is left pending until the snapshot arrives. Older pending rows are automatically
+  replaced if a newer snapshot brings a strict observation superset at the same reference time.
+- **Quarantine for corrupt uploads:** Unloadable or corrupt pickles and folders without a trajectory
+  pickle are moved to `files/rejected/` instead of blocking the queue.
+
+### 4. How to pause, drain, or sync a node properly
+
+- **Do not manually `rsync` or `scp` live `*.db` files** into `--dbdir`, and do not manually copy
+  incomplete trajectory folders into `trajectories/`. Always let the child's SFTP sync and the parent's
+  importer perform merges and installs.
+- **To pause or stop a child cleanly:** create `~node1/files/stop` on the parent (or set its capacity
+  to `0` in `wmpl_remote.cfg`). Let the child finish its current batch and upload its results and
+  receipts, then let the parent complete one pass to import all uploads and pull back any remaining
+  queued work.
+- **To decommission a child:** set its capacity to `0` or remove its line from `[children]` in
+  `wmpl_remote.cfg`, wait for the child to stop, and leave `~node1/files/` in place for at least one
+  parent pass so the parent drains any final uploads, receipts, and queued items before you remove the
+  account.
+
 ## Setting up a child node
 
 This is a one-time setup, and most of it happens on the parent. The commands are for Linux; a child
@@ -258,7 +323,8 @@ Give every child its own account, so nodes cannot see each other's work:
 ``` bash
 sudo groupadd wmpl
 sudo useradd -m -g wmpl -s /bin/bash node1
-sudo mkdir -p ~node1/files/candidates/processed ~node1/files/phase1/processed ~node1/files/trajectories
+sudo mkdir -p ~node1/files/candidates/inprogress ~node1/files/candidates/processed \
+    ~node1/files/phase1/inprogress ~node1/files/phase1/processed ~node1/files/trajectories
 sudo chown -R node1:wmpl ~node1/files
 sudo chmod -R 775 ~node1/files
 ```
@@ -406,14 +472,14 @@ per item.
 
 ### After a child crashes
 
-Work the child had already downloaded sits in its `processed/` folders. Move the suspect batch back
-so it is picked up again:
+Work the child had downloaded but not finished sits in `inprogress/` on the parent (either
+`~node1/files/candidates/inprogress/` or `~node1/files/phase1/inprogress/`). The parent automatically
+reclaims it once both the file and `heartbeat` are older than six hours. If you do not want to wait six
+hours after confirming the child is dead, move the files back out of `inprogress/` (or out of `processed/`
+if a batch needs to be re-run) into the parent folder so they are picked up on the next pass:
 
 ``` bash
-ls -1 ~node1/files/candidates/processed | head -100 | while read f
-do
-    mv ~node1/files/candidates/processed/$f ~node1/files/candidates/
-done
+mv ~node1/files/candidates/inprogress/*.pickle ~node1/files/candidates/
 ```
 
 To find out which node had a given trajectory, search the parent's log:
@@ -447,9 +513,21 @@ even when the data directory is on one. Every row carries a status:
 | :--- | :--- |
 | `1` | Live |
 | `0` | Deleted. The row is kept until it is purged or archived |
-| `2` | Being processed right now |
+| `2` | Being processed right now (or staged pending file install) |
 
-Rows stuck at `2` after a crash are reset to `1` at the next startup, so the work is retried.
+In `trajectories.db`, rows with `status = 2` also record a `claim_owner` so local and remote work do not
+interfere with each other:
+
+| `claim_owner` | Meaning |
+| :--- | :--- |
+| `local` | Claimed by a local correlator process on the parent (reset to `1` on parent startup after a crash) |
+| `<node_name>` | Dispatched to a remote Monte Carlo child node (kept intact across parent restarts; released when the child's receipt arrives or automatically recovered if the input disappears from every remote node) |
+| `importing` | Staged from a child's `trajectories-*.db` snapshot and waiting for the parent to install its trajectory folder or `phase1/` pickle before activating to `1` |
+
+Because startup recovery only resets `claim_owner = 'local'` claims, restarting a parent process does not
+clobber trajectories actively running on remote children. If a remote child loses a dispatched `phase1`
+file without sending a receipt, the parent detects that the input is no longer queued or in progress on
+any child node and automatically resets its claim and requeues the `phase1` input on the next pass.
 
 ### Migrating from the JSON database
 

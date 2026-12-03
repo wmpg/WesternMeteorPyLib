@@ -1108,3 +1108,169 @@ def testCodexR20RebuiltBinOwnershipIgnoresUnrelatedDetectionsInReloadWindow(monk
     # Unrelated detection at -20s must not hold back C; A/B/C rebuild must succeed in this bin
     assert ('solved', ['CA0001', 'CA0002', 'CA0003']) in dh.log
     assert 'TR_EDGE' not in dh.trajs
+
+
+
+def testCodexR21RicherSnapshotSupersedesPendingImport(tmp_path):
+    """ Codex R21 P1 #1: a richer snapshot (A/B/C) at the same jdt_ref must supersede an earlier
+        pending-import row (A/B, status=2, claim_owner='importing') instead of being dropped.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+    files_dir = os.path.join(home1, 'files')
+
+    jdt = 2461001.5
+    ln_ab = '20261202_000000.000_CA'
+    ln_abc = '20261202_000000.000_CA_US'
+    rel_ab = os.path.join('trajectories', '2026', '202612', '20261202', ln_ab, \
+        '20261202_000000_trajectory.pickle')
+    rel_abc = os.path.join('trajectories', '2026', '202612', '20261202', ln_abc, \
+        '20261202_000000_trajectory.pickle')
+
+    # Snapshot 1 merges A/B as pending_import (status=2, claim_owner='importing')
+    cdb1 = TrajectoryDatabase(files_dir, db_name='trajectories-1.db')
+    cdb1.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
+        'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
+        (jdt, 'TR_AB', rel_ab, json.dumps(['o1', 'o2']), json.dumps([]), 1, 1))
+    cdb1.dbhandle.commit()
+    cdb1.closeTrajDatabase()
+
+    # Snapshot 2 merges A/B/C at the same jdt_ref
+    cdb2 = TrajectoryDatabase(files_dir, db_name='trajectories-2.db')
+    cdb2.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
+        'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
+        (jdt, 'TR_ABC', rel_abc, json.dumps(['o1', 'o2', 'o3']), json.dumps([]), 1, 1))
+    cdb2.dbhandle.commit()
+    cdb2.closeTrajDatabase()
+
+    # Upload both completed folders so moveUploadedData processes snapshots and folders together
+    for ln, tid, obs in ((ln_ab, 'TR_AB', ['o1', 'o2']), (ln_abc, 'TR_ABC', ['o1', 'o2', 'o3'])):
+        tdir = os.path.join(files_dir, 'trajectories', ln)
+        os.makedirs(tdir, exist_ok=True)
+        savePickle(_fakeTraj(tid, ln, jdt_ref=jdt, obs_ids=obs, phase_1_only=True), tdir, \
+            '20261202_000000_trajectory.pickle')
+        open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    dh.moveUploadedData(verbose=False)
+
+    # A/B/C must replace pending A/B at the same jdt_ref, install, and activate (status=1); A/B is discarded
+    assert dh.trajectory_db.getTrajStatus('TR_ABC') == 1
+    assert dh.trajectory_db.getTrajStatus('TR_AB') is None
+    assert os.path.isfile(os.path.join(dh.output_dir, rel_abc))
+    assert not os.path.isfile(os.path.join(dh.output_dir, rel_ab))
+    assert not os.path.exists(os.path.join(files_dir, 'trajectories', ln_ab))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR21StaleImportRecoveryUsesClaimTimestampNotPayloadMtime(tmp_path):
+    """ Codex R21 P1 #2: _recoverStaleImports must judge staleness from the embedded claim timestamp
+        rather than the payload mtime, and must never reclaim entries owned by the current PID.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+    scan_dir = os.path.join(base, 'scan_claims')
+    os.makedirs(scan_dir, exist_ok=True)
+
+    now = int(time.time())
+    old_ts = now - 7200
+    other_pid = os.getpid() + 100000
+
+    # 1. Old upload (mtime 2h ago) freshly claimed by another PID -> must NOT be stolen
+    fresh_claim = os.path.join(scan_dir, 'old_upload.db.importing_{}_{}_aaaaaaaa'.format(other_pid, now))
+    open(fresh_claim, 'w').close()
+    os.utime(fresh_claim, (old_ts, old_ts))
+
+    # 2. Expired claim (claim timestamp 2h ago) with fresh mtime -> MUST be recovered
+    stale_claim = os.path.join(scan_dir, 'stale_upload.db.importing_{}_{}_bbbbbbbb'.format(other_pid, old_ts))
+    open(stale_claim, 'w').close()
+    os.utime(stale_claim, (now, now))
+
+    # 3. Expired claim owned by our own PID -> must NOT be recovered by self
+    own_claim = os.path.join(scan_dir, 'own_upload.db.importing_{}_{}_cccccccc'.format(os.getpid(), old_ts))
+    open(own_claim, 'w').close()
+
+    dh._recoverStaleImports(scan_dir, max_age_s=3600)
+
+    assert os.path.exists(fresh_claim)
+    assert not os.path.exists(os.path.join(scan_dir, 'old_upload.db'))
+    assert not os.path.exists(stale_claim)
+    assert os.path.exists(os.path.join(scan_dir, 'stale_upload.db'))
+    assert os.path.exists(own_claim)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR21LegacySameIdAugmentationAllowedWhileReplayRejected(tmp_path):
+    """ Codex R21 P2: same-traj_id phase_1_only=1 over a completed phase_1_only=0 solution is rejected
+        as a replay when observations are not a strict superset, but accepted when it is a strict
+        observation superset (legacy augmentation keeping traj_id).
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461002.5
+    ln = '20261203_010000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261203', ln, \
+        '20261203_010000_trajectory.pickle')
+    inst_dir = os.path.dirname(os.path.join(dh.output_dir, rel))
+    os.makedirs(inst_dir, exist_ok=True)
+    inst_file = os.path.join(inst_dir, '20261203_010000_trajectory.pickle')
+    savePickle(_fakeTraj('TR_AUG', ln, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=False), \
+        inst_dir, '20261203_010000_trajectory.pickle')
+    _addTrajRow(dh, 'TR_AUG', jdt, status=1, phase_1_only=0, rel_path=rel, obs_ids=['o1', 'o2'])
+
+    # Case A: same observations (phase-1 replay) -> rejected everywhere
+    replay_traj = _fakeTraj('TR_AUG', ln, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
+    assert dh.trajectory_db.isTrajectoryRejected(replay_traj) is True
+    assert dh.isSupersededUpload(replay_traj, inst_file) is True
+
+    replay_db = os.path.join(base, 'replay.db')
+    rdb = TrajectoryDatabase(base, db_name='replay.db')
+    rdb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
+        'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
+        (jdt, 'TR_AUG', rel, json.dumps(['o1', 'o2']), json.dumps([]), 1, 1))
+    rdb.dbhandle.commit()
+    rdb.closeTrajDatabase()
+    assert dh.trajectory_db.mergeTrajDatabase(replay_db) is True
+    row = dh.trajectory_db.dbhandle.execute( \
+        "select phase_1_only from trajectories where traj_id='TR_AUG'").fetchone()
+    assert row[0] == 0
+
+    # Case B: strict observation superset (legacy augmentation) -> accepted everywhere
+    aug_traj = _fakeTraj('TR_AUG', ln, jdt_ref=jdt, obs_ids=['o1', 'o2', 'o3'], phase_1_only=True)
+    assert dh.trajectory_db.isTrajectoryRejected(aug_traj) is False
+    assert dh.isSupersededUpload(aug_traj, inst_file) is False
+
+    aug_db = os.path.join(base, 'aug.db')
+    adb = TrajectoryDatabase(base, db_name='aug.db')
+    adb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
+        'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
+        (jdt, 'TR_AUG', rel, json.dumps(['o1', 'o2', 'o3']), json.dumps([]), 1, 1))
+    adb.dbhandle.commit()
+    adb.closeTrajDatabase()
+    assert dh.trajectory_db.mergeTrajDatabase(aug_db) is True
+    row = dh.trajectory_db.dbhandle.execute( \
+        "select phase_1_only, obs_ids from trajectories where traj_id='TR_AUG'").fetchone()
+    assert row[0] == 1
+    assert set(json.loads(row[1])) == {'o1', 'o2', 'o3'}
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
