@@ -1743,8 +1743,14 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     arg_parser.add_argument('-d', '--disablemc', 
         help='Disable Monte Carlo.', action="store_true")
 
-    arg_parser.add_argument('--dragfit', choices=['auto', 'on', 'off'], default='auto',
-        help="Use the drag-coupled trajectory solver. 'auto' (default) uses it only for meteors with an unobserved gap, an entry angle below 10 deg, or a duration longer than 2 s with an end height below 50 km, and the legacy solver for all others. 'on' uses it for all meteors, 'off' for none.")
+    arg_parser.add_argument('--dragfit', choices=['on', 'auto', 'off'], default='on',
+        help="Use the drag-coupled trajectory solver. 'on' (default) uses it for all meteors (applying --drag-initial-velocity-method on faint meteors and full_drag_fit on meteors with gaps, entry angle <= 10 deg, or long deep tracks). 'auto' uses the drag solver only on those gated meteors and the legacy solver for all others. 'off' uses the legacy solver for all meteors.")
+
+    arg_parser.add_argument('--drag-initial-velocity-method',
+        choices=['full_drag_fit', 'constant_early_velocity', 'early_decel_from_late_drag',
+            'early_decel_from_photometric_mass'],
+        default='early_decel_from_late_drag',
+        help="Early-track deceleration method for the drag-coupled solver on faint meteors. 'early_decel_from_late_drag' (default, no photometry) fits with zero drag over the first 40 percent and reconstructs v_beg from the late-track drag (recommended for GMN). 'early_decel_from_photometric_mass' estimates early deceleration from photometric mass (recommended for calibrated photometry such as EMCCD/CAMO; falls back to late drag if magnitudes are missing). 'constant_early_velocity' fits zero drag over the first 40 percent with no back-correction. 'full_drag_fit' fits monotonic drag from the first point.")
 
     arg_parser.add_argument('-u', '--uncerttime', 
         help="Compute uncertainties by culling solutions with worse value of the time fit than the LoS solution. This may increase the computation time considerably.", 
@@ -1874,6 +1880,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     trajectory_constraints.geometric_uncert = not cml_args.uncerttime
     trajectory_constraints.max_stations = max_stations
     trajectory_constraints.drag_fit_timing = {'auto': 'auto', 'on': True, 'off': False}[cml_args.dragfit]
+    trajectory_constraints.drag_initial_velocity_method = cml_args.drag_initial_velocity_method
 
     if cml_args.minerr is not None:
         trajectory_constraints.min_arcsec_err = cml_args.minerr
