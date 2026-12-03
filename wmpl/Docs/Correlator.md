@@ -92,13 +92,13 @@ those an RMS `FTPdetectinfo` file together with the recalibrated plate solutions
 
 ``` bash
 rms_data/
-├── UK002F/
-│   └── UK002F_20260712_210544_527636/
-│       ├── FTPdetectinfo_UK002F_20260712_210544_527636.txt
+├── XX0001/
+│   └── XX0001_20260712_210544_527636/
+│       ├── FTPdetectinfo_XX0001_20260712_210544_527636.txt
 │       └── platepars_all_recalibrated.json
-├── UK008F/
-│   └── UK008F_20260712_211431_942892/
-│       ├── FTPdetectinfo_UK008F_20260712_211431_942892.txt
+├── XX0002/
+│   └── XX0002_20260712_211431_942892/
+│       ├── FTPdetectinfo_XX0002_20260712_211431_942892.txt
 │       └── platepars_all_recalibrated.json
 └── wmpl_remote.cfg          (only for distributed processing)
 ```
@@ -106,8 +106,9 @@ rms_data/
 A night folder is skipped unless both files are present. The correlator walks the tree on every
 pass, so stations and nights can be added while it is running.
 
-`wmpl_remote.cfg` is read from `--dbdir` (the data directory unless you move it) at the start of
-**every** pass, so changing node capacities does not need a restart.
+`wmpl_remote.cfg` is read at the start of **every** pass — from `--remotecfg` if given, otherwise
+from the data directory (`dir_path`), falling back to `--dbdir` if `--dbdir` differs — so changing
+node capacities does not need a restart.
 
 ## What it writes
 
@@ -180,9 +181,10 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `--cpucores` | Cores to use. `-1` means all but one. Default: `-1`. |
 | `--mcmode` | Stage bitmask. See [Operation modes](#operation-modes). Default: `0`, meaning everything. |
 | `--maxtrajs` | Most candidates or solutions to load per pass in a single-stage run. Default: unlimited. |
-| `--dbdir` | Where the databases and `wmpl_remote.cfg` live. Default: the data directory. Must be on a local disk, see [The databases](#the-databases). |
+| `--dbdir` | Where the databases live. Default: the data directory. Must be on a local disk, see [The databases](#the-databases). |
 | `--outdir` | Where trajectories and intermediate files go. Default: the data directory. |
 | `--logdir` | Where logs go. Default: the output directory. |
+| `--remotecfg` | Path to `wmpl_remote.cfg` (or a directory containing it) for distributed processing. Default: looks in the data directory first, then `--dbdir`. |
 | `--archivemonths` | Months of history to keep before archiving. Default: `0`, which purges instead. |
 | `--addlogsuffix` | Append the stage name to the log file name. |
 | `--verbose` | Verbose logging. |
@@ -380,9 +382,11 @@ ssh -i ~/.ssh/wmpl node1@parent
 
 ## The remote configuration file
 
-Copy `wmpl_remote.cfg.sample` from the repository root to `wmpl_remote.cfg` in the directory given
-by `--dbdir`. **Every node needs its own copy**, and it is re-read on every pass, so capacities can
-be changed while the system runs.
+Copy `wmpl/Trajectory/wmpl_remote.cfg.sample` to `wmpl_remote.cfg` in the data source directory
+(`dir_path`), or place it anywhere else and pass `--remotecfg /path/to/wmpl_remote.cfg` (for backwards
+compatibility, `--dbdir/wmpl_remote.cfg` is also checked if not found in `dir_path`). **Every node
+needs its own copy**, and it is re-read on every pass, so capacities can be changed while the system
+runs.
 
 | Section | Key | Meaning |
 | :--- | :--- | :--- |
@@ -634,7 +638,7 @@ python -m wmpl.Trajectory.CorrelateRMS rms_data --mcmode 2 -a 3 --autofreq 30 --
 ## Troubleshooting
 
 **`unrecognized arguments: --remotehost`.** The flag was removed. Configure the nodes in
-`wmpl_remote.cfg` in the `--dbdir` directory instead.
+`wmpl_remote.cfg` in the data directory (or pass `--remotecfg`) instead.
 
 **`Permission denied (publickey)` when a child connects.** The child's public key is not in
 `~/.ssh/authorized_keys` of its account on the parent, or that file's permissions are too open. It

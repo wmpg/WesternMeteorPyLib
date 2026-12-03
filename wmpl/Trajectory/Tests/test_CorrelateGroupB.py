@@ -1506,3 +1506,35 @@ def testCodexR23ConcurrentFirstUseSchemaInitialization(tmp_path):
         t.join()
 
     assert errors == []
+
+
+
+def testResolveRemoteCfgPathAndOverride(tmp_path):
+    """ Verify wmpl_remote.cfg lookup order: explicit --remotecfg (file or dir), data dir, then db_dir. """
+
+    from wmpl.Trajectory.CorrelateRMS import resolveRemoteCfgPath
+
+    data_dir = os.path.join(str(tmp_path), 'data')
+    db_dir = os.path.join(str(tmp_path), 'db')
+    custom_dir = os.path.join(str(tmp_path), 'custom')
+    os.makedirs(data_dir)
+    os.makedirs(db_dir)
+    os.makedirs(custom_dir)
+
+    db_cfg = os.path.join(db_dir, 'wmpl_remote.cfg')
+    data_cfg = os.path.join(data_dir, 'wmpl_remote.cfg')
+    custom_file = os.path.join(custom_dir, 'my_remote.cfg')
+    custom_dir_cfg = os.path.join(custom_dir, 'wmpl_remote.cfg')
+
+    # Fallback to db_dir when data_dir has no config
+    open(db_cfg, 'w').close()
+    assert resolveRemoteCfgPath(data_dir, db_dir=db_dir) == db_cfg
+
+    # Data source directory takes precedence over db_dir
+    open(data_cfg, 'w').close()
+    assert resolveRemoteCfgPath(data_dir, db_dir=db_dir) == data_cfg
+
+    # Explicit --remotecfg file or directory overrides both
+    open(custom_file, 'w').close()
+    assert resolveRemoteCfgPath(data_dir, db_dir=db_dir, remote_cfg=custom_file) == custom_file
+    assert resolveRemoteCfgPath(data_dir, db_dir=db_dir, remote_cfg=custom_dir) == custom_dir_cfg

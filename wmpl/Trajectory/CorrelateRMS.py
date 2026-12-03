@@ -387,9 +387,45 @@ class PlateparDummy:
 
 
 
+def resolveRemoteCfgPath(dir_path, db_dir=None, remote_cfg=None):
+    """ Resolve the path to wmpl_remote.cfg from an explicit path, the data source directory, or db_dir.
+
+    Arguments:
+        dir_path: [str] Root data source directory passed to the correlator.
+
+    Keyword arguments:
+        db_dir: [str] Database directory checked as a backwards-compatible fallback if wmpl_remote.cfg is
+            not present in dir_path. None by default.
+        remote_cfg: [str] Explicit file or directory path passed via --remotecfg, or None to use the
+            default lookup order. None by default.
+
+    Return:
+        [str] Resolved path to the remote configuration file.
+    """
+
+    if remote_cfg:
+        if os.path.isdir(remote_cfg):
+            return os.path.join(remote_cfg, 'wmpl_remote.cfg')
+        return remote_cfg
+
+    if dir_path:
+        data_cfg = os.path.join(dir_path, 'wmpl_remote.cfg')
+        if os.path.isfile(data_cfg):
+            return data_cfg
+
+    if db_dir:
+        db_cfg = os.path.join(db_dir, 'wmpl_remote.cfg')
+        if os.path.isfile(db_cfg):
+            return db_cfg
+
+    return os.path.join(dir_path or db_dir or '.', 'wmpl_remote.cfg')
+
+
+
 class RMSDataHandle(object):
     def __init__(self, dir_path, dt_range=None, db_dir=None, output_dir=None, mcmode=MCMODE_ALL, \
-            max_trajs=1000, verbose=False, archivemonths=0, auto=False, max_toffset=10, clear_flags=False):
+            max_trajs=1000, verbose=False, archivemonths=0, auto=False, max_toffset=10, clear_flags=False, \
+            remote_cfg_path=None):
         """ Handles data interfacing between the trajectory correlator and RMS data files on disk. 
     
         Arguments:
@@ -416,6 +452,7 @@ class RMSDataHandle(object):
 
         self.auto_mode = auto
         self.clear_flags = clear_flags
+        self.remote_cfg_path = remote_cfg_path
         self.last_dispatch_node = None
 
         # Max diff between observations - used when loading observations to make sure we don't miss any
@@ -593,7 +630,8 @@ class RMSDataHandle(object):
 
 
     def checkRemoteDataMode(self):
-        remote_cfg = os.path.join(self.db_dir, 'wmpl_remote.cfg')
+        remote_cfg = resolveRemoteCfgPath(getattr(self, 'dir_path', None), \
+            db_dir=getattr(self, 'db_dir', None), remote_cfg=getattr(self, 'remote_cfg_path', None))
         if os.path.isfile(remote_cfg):
             self.remote_data_handler = RemoteDataHandler(remote_cfg)
             if not self.remote_data_handler.initialised:
@@ -607,7 +645,8 @@ class RMSDataHandle(object):
 
     def initialiseRemoteDataHandling(self):
         # Initialise remote data handling, if the config file is present
-        remote_cfg = os.path.join(self.db_dir, 'wmpl_remote.cfg')
+        remote_cfg = resolveRemoteCfgPath(getattr(self, 'dir_path', None), \
+            db_dir=getattr(self, 'db_dir', None), remote_cfg=getattr(self, 'remote_cfg_path', None))
         if os.path.isfile(remote_cfg):
             log.info('remote data management requested, initialising')
             self.remote_data_handler = RemoteDataHandler(remote_cfg)
@@ -3634,6 +3673,10 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     arg_parser.add_argument("--logdir", type=str, default=None, \
         help="Path to the directory where the log files will be stored. If not given, the logs will be stored in the output directory.")
 
+    arg_parser.add_argument("--remotecfg", type=str, default=None, \
+        help="Path to wmpl_remote.cfg (or a directory containing it) for distributed processing. " \
+            "If not given, looks in the data directory first and then in --dbdir.")
+
     arg_parser.add_argument('-x', '--maxstations', type=int, default=15, \
         help="Use best N stations in the solution (default is use 15 stations).")
 
@@ -3695,7 +3738,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         log.info('======================================')
         log.info('CTRL-C pressed, exiting gracefully....')
         log.info('======================================')
-        remote_cfg = os.path.join(db_dir, 'wmpl_remote.cfg')
+        remote_cfg = resolveRemoteCfgPath(cml_args.dir_path, db_dir=db_dir, \
+            remote_cfg=cml_args.remotecfg)
         if os.path.isfile(remote_cfg):
             rdh = RemoteDataHandler(remote_cfg)
             if rdh and rdh.mode == 'child':
@@ -3888,8 +3932,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         dh = RMSDataHandle( \
             cml_args.dir_path, dt_range=event_time_range, db_dir=cml_args.dbdir, output_dir=cml_args.outdir, \
             mcmode=mcmode, max_trajs=max_trajs, verbose=verbose, archivemonths=archivemonths, \
-                auto=cml_args.auto, \
-            max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time))
+            auto=cml_args.auto, max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time), \
+            remote_cfg_path=cml_args.remotecfg)
 
         # On the first pass, the status flags on candidates and trajectories are cleared when the data
         #   handle is

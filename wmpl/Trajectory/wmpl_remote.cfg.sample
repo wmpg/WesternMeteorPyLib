@@ -1,5 +1,5 @@
 # Configuration file for WMPL distributed processing.
-# Rename to `wmpl_remote.cfg` and place in the data directory.
+# Copy to `wmpl_remote.cfg` in the data source directory (or anywhere else and pass `--remotecfg`).
 
 [mode]
 # if mode is 'parent' then [children] lists the child processing nodes and capacity of each
