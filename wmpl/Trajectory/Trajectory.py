@@ -3739,6 +3739,33 @@ DRAG_TRAJ_MAX_ITER = 4
 #   on short faint meteors (ramps still allow K to grow above K_0 during fragmentation)
 DRAG_TRAJ_MAX_K0 = 10.0
 
+# Valid methods for handling early-track deceleration in the drag-coupled initial velocity fit
+DRAG_INITIAL_VELOCITY_METHODS = (
+    'full_drag_fit',
+    'constant_early_velocity',
+    'early_decel_from_late_drag',
+    'early_decel_from_photometric_mass',
+)
+
+# Default fraction of track length with zero drag in the faint-meteor early-velocity methods
+DRAG_EARLY_ZERO_FRAC = 0.4
+
+# Fractional track position where late-track K is sampled for early_decel_from_late_drag
+DRAG_LATE_K_REF_FRAC = 0.8
+
+# Ratio K_early / K(0.8) from MetSim erosion profiles for early_decel_from_late_drag
+DRAG_LATE_K_RATIO = 0.55
+
+# Upper cap on K_early estimated from late-track drag (m^2/kg)
+DRAG_LATE_K_MAX = 1.3
+
+# Empirical single-body coefficient Gamma*A/rho_m^(2/3) for photometric-mass K scaling (m^2*kg^(-2/3))
+DRAG_PHOTOMETRIC_K_COEFF = 0.022
+
+# Physical bounds on single-body K_body derived from photometric mass (m^2/kg)
+DRAG_PHOTOMETRIC_K_MIN = 0.03
+DRAG_PHOTOMETRIC_K_MAX = 2.0
+
 # Evaluation limits for exploratory cold starts and final or warm-started least-squares refinements
 DRAG_TRAJ_EXPLORE_MAX_NFEV = 80
 DRAG_TRAJ_REFINE_MAX_NFEV = 250
@@ -4019,7 +4046,7 @@ class DragTimingFit(object):
     def __init__(self, station_times, station_lens, station_weights, free_mask, state_vect, radiant_eci, \
         jd, gravity_factor=1.0, max_toffset=5.0, n_knots=None, penalty=1.0, gap_penalty_factor=1.0, \
         drop_grid_func=None, air_rotation=True, params_init=None, res_scale_init=None, \
-        max_k0=DRAG_TRAJ_MAX_K0):
+        max_k0=DRAG_TRAJ_MAX_K0, zero_drag_frac=0.0):
         """ Fit the drag model and free station time offsets to projected lengths and times.
 
         Arguments:
@@ -4048,6 +4075,8 @@ class DragTimingFit(object):
                 default.
             max_k0: [float] Upper bound on the initial ballistic coefficient K_0 (m^2/kg), or None to use
                 DRAG_VEL_LOG_K_BOUNDS[1]. DRAG_TRAJ_MAX_K0 by default.
+            zero_drag_frac: [float] Fraction of track length from the beginning over which atmospheric drag
+                is set to zero (K = 0) to decouple initial velocity from high-altitude noise. 0.0 by default.
         """
 
         ### Configure geometry and parameter bounds ###
@@ -4124,6 +4153,17 @@ class DragTimingFit(object):
         # Sample air density, heights and central gravity along the straight or dropped path
         drop_grid = drop_grid_func(self.len_grid) if drop_grid_func is not None else None
         self.rho, self.g_along, self.ht_grid = self._sampleAtmAndGravity(drop_grid=drop_grid)
+
+        # Optionally zero atmospheric drag over the initial track prefix to stabilize faint-meteor v_init
+        self.zero_drag_frac = float(np.clip(zero_drag_frac, 0.0, 0.8))
+        if self.zero_drag_frac > 0.0:
+            frac = (self.len_grid - self.len_first)/span
+            mask = np.where(frac <= self.zero_drag_frac, 0.0, 1.0)
+            if np.count_nonzero(mask > 0.0) < 3:
+                mask[-3:] = 1.0
+            self.rho_fit = self.rho*mask
+        else:
+            self.rho_fit = self.rho
 
         # Detect observed windows, station coverage and unobserved gaps
         self.windows, self.gaps = findObservedWindows(used_lens)
@@ -4301,7 +4341,8 @@ class DragTimingFit(object):
         """
 
         # Compute base drag coefficient 2*K(L)*rho(L) on the grid
-        drag_base = 2.0*np.exp(drag_params[2] + self.ramps.dot(drag_params[3:]))*self.rho
+        rho_eff = getattr(self, 'rho_fit', self.rho)
+        drag_base = 2.0*np.exp(drag_params[2] + self.ramps.dot(drag_params[3:]))*rho_eff
         drag_scale = np.ones_like(drag_base)
         vel_prev = None
 
@@ -4493,7 +4534,8 @@ class DragTimingFit(object):
         if (len(log_k_scan) == 0) or (log_k_scan[-1] < self.max_log_k0 - 1e-6):
             log_k_scan = np.append(log_k_scan, self.max_log_k0)
 
-        drag = 2.0*np.exp(log_k_scan)[None, :]*self.rho[:, None]
+        rho_eff = getattr(self, 'rho_fit', self.rho)
+        drag = 2.0*np.exp(log_k_scan)[None, :]*rho_eff[:, None]
         phi = cumulativeTrapz(drag, self.dlen)
         f_grid = cumulativeTrapz(np.exp(np.clip(0.5*phi, None, DRAG_VEL_PHI_MAX)), self.dlen)
 
@@ -5089,6 +5131,10 @@ class DragTimingFit(object):
             'reason': None,
         }
 
+        if getattr(self, 'zero_drag_frac', 0.0) > 0.0:
+            result['reason'] = "zero-early-drag prefix enabled"
+            return result
+
         # Verify trajectory geometry is available and below the upper atmosphere boundary
         state_vect = getattr(self, 'state_vect', None)
         radiant_eci = getattr(self, 'radiant_eci', None)
@@ -5443,6 +5489,64 @@ class DragTimingFit(object):
         v_air = np.maximum(self.vel_grid - getattr(self, 'v_rotation', 0.0), 0.0)
 
         return self.rho*v_air**2
+
+
+
+    def ballisticCoeffAtFrac(self, frac):
+        """ Evaluate the fitted ballistic coefficient K(L) at a fractional distance along the track.
+
+        Arguments:
+            frac: [float] Fractional track position in [0, 1].
+
+        Return:
+            k_val: [float] Ballistic coefficient K at frac (m^2/kg).
+        """
+
+        span = max(self.len_last - self.len_first, 1.0)
+        frac_grid = (self.len_grid - self.len_first)/span
+        return float(np.exp(np.interp(float(np.clip(frac, 0.0, 1.0)), frac_grid, self.log_k_grid)))
+
+
+
+    def backCorrectEarlyDecel(self, k_early):
+        """ Reconstruct the initial velocity at the start of the track after a zero-early-drag fit by
+            accounting for single-body deceleration over [0, zero_drag_frac].
+
+        Arguments:
+            k_early: [float] Single-body ballistic coefficient over the initial prefix (m^2/kg).
+
+        Return:
+            (v_beg, dv_early):
+                - v_beg: [float] Reconstructed velocity at the beginning of the trajectory (m/s).
+                - dv_early: [float] Non-negative early deceleration correction added to vel_grid[0] (m/s).
+        """
+
+        v_zero = float(self.vel_grid[0])
+        if (self.zero_drag_frac <= 0.0) or (k_early is None) or (not np.isfinite(k_early)) \
+            or (k_early <= 0.0):
+            return v_zero, 0.0
+
+        span = max(self.len_last - self.len_first, 1.0)
+        frac = (self.len_grid - self.len_first)/span
+        idx_end = max(int(np.searchsorted(frac, self.zero_drag_frac)), 2)
+        idx_end = min(idx_end, len(self.len_grid) - 1)
+
+        len_sub = self.len_grid[:idx_end + 1] - self.len_grid[0]
+        rho_sub = self.rho[:idx_end + 1]
+        dlen_sub = np.diff(len_sub)
+        int_rho = cumulativeTrapz(rho_sub, dlen_sub)
+
+        # Compute the OLS linear-fit velocity bias of a single-body decelerating profile over the prefix
+        v_prof = v_zero*np.exp(-np.clip(float(k_early)*int_rho, 0.0, 2.0))
+        t_sub = cumulativeTrapz(1.0/np.maximum(v_prof, 100.0), dlen_sub)
+        t_c = t_sub - np.mean(t_sub)
+        denom = float(np.dot(t_c, t_c))
+        if denom <= 1e-12:
+            return v_zero, 0.0
+
+        v_lin = float(np.dot(t_c, len_sub - np.mean(len_sub))/denom)
+        dv_early = max(v_zero - v_lin, 0.0)
+        return float(v_zero + dv_early), float(dv_early)
 
 
 
@@ -6055,7 +6159,8 @@ class Trajectory(object):
         save_kml=False, kml_measured=False, air_rotation=True, drag_fit_timing=True, \
         pre_atm_correction=True, drag_max_iter=DRAG_TRAJ_MAX_ITER, drag_dt_tol=DRAG_TRAJ_DT_TOL, \
         drag_penalty=1.0, drag_gap_penalty=1.0, drag_n_knots=None, drag_max_k0=DRAG_TRAJ_MAX_K0, \
-        los_fit='huber', l_bfgs_b_cutoff=5, parentlogger=None):
+        drag_initial_velocity_method='early_decel_from_late_drag', los_fit='huber', l_bfgs_b_cutoff=5, \
+        parentlogger=None):
         """ Init the Ceplecha trajectory solver.
 
         Arguments:
@@ -6148,6 +6253,25 @@ class Trajectory(object):
             drag_n_knots: [int] Target number of observed ln K segments in DragTimingFit. None by default.
             drag_max_k0: [float] Upper bound on initial ballistic coefficient K_0 (m^2/kg), or None.
                 DRAG_TRAJ_MAX_K0 by default.
+            drag_initial_velocity_method: [str] How the drag-coupled solver handles deceleration in the early
+                part of the meteor when estimating initial velocity. 'early_decel_from_late_drag' by default.
+                Allowed values:
+                - 'full_drag_fit': Fit full monotonic atmospheric drag K(L) from the very first observed
+                  point. Best for fireballs, deeply penetrating meteors, shallow entry angles (<= 10 deg), and
+                  trajectories with unobserved gaps. Automatically used whenever dragFitNeeded() triggers.
+                - 'constant_early_velocity': Fit with zero drag (K = 0) over the first 40% of the track and
+                  free monotonic drag afterward, with no early-deceleration correction. Simplest option,
+                  equivalent to a constant-speed initial segment inside the coupled drag solver.
+                - 'early_decel_from_late_drag': Fit with zero drag over the first 40% for stability (prevents
+                  noise from inflating K_0), then reconstruct the speed at the beginning using the early
+                  deceleration estimated from the meteor's own late-track drag (K at 80% length, capped).
+                  Does not use photometry. Recommended default for faint meteors without trusted photometry
+                  (e.g. GMN).
+                - 'early_decel_from_photometric_mass': Same stable zero-early-drag fit over the first 40%,
+                  then reconstruct the speed at the beginning using the single-body ballistic coefficient
+                  derived from the meteoroid's photometric mass (falls back to 'early_decel_from_late_drag'
+                  if magnitudes are unavailable). Recommended for faint meteors with well-calibrated
+                  photometry (e.g. EMCCD, CAMO).
             los_fit: [str] Cost function of the line-of-sight fit. 'huber' (default) seeds the line with a
                 smooth-L1 pass on signed across-track angles and refits with a Huber loss scaled to
                 LOS_HUBER_K times the MAD residual standard deviation, returning the formal M-estimator
@@ -6304,9 +6428,17 @@ class Trajectory(object):
         # Take the drag against the rotating air into account in the gravity drop
         self.air_rotation = air_rotation
 
+        if drag_initial_velocity_method not in DRAG_INITIAL_VELOCITY_METHODS:
+            raise ValueError("Unknown drag_initial_velocity_method={!r}; expected one of {}".format( \
+                drag_initial_velocity_method, DRAG_INITIAL_VELOCITY_METHODS))
+
         # Drag-coupled timing and pre-atmospheric air-column correction settings
         self.drag_fit_auto = (drag_fit_timing == 'auto')
         self.drag_fit_timing = True if self.drag_fit_auto else bool(drag_fit_timing)
+        self.drag_initial_velocity_method = drag_initial_velocity_method
+        self.drag_initial_velocity_method_used = None
+        self.drag_k_early = None
+        self.drag_dv_early = 0.0
         self.pre_atm_correction = pre_atm_correction
         self.drag_max_iter = drag_max_iter
         self.drag_dt_tol = drag_dt_tol
@@ -8603,6 +8735,19 @@ class Trajectory(object):
                 max_k0_str)
             out_str += "  Points          = {:d} ({:d} segments of K)\n".format(drag_fit.n_data, \
                 drag_fit.n_knots)
+            vinit_method = getattr(self, 'drag_initial_velocity_method_used', None) or 'full_drag_fit'
+            if getattr(drag_fit, 'zero_drag_frac', 0.0) > 0.0:
+                k_early = getattr(self, 'drag_k_early', None)
+                dv_early = float(getattr(self, 'drag_dv_early', 0.0))
+                if k_early is not None:
+                    out_str += ("  Early v_init    = {:s} (zero_drag={:.0f}%, K_early={:.2f} m^2/kg, " \
+                        + "dV={:+.1f} m/s)\n").format(vinit_method, 100.0*drag_fit.zero_drag_frac, \
+                        k_early, dv_early)
+                else:
+                    out_str += "  Early v_init    = {:s} (zero_drag={:.0f}%, no back-correction)\n".format( \
+                        vinit_method, 100.0*drag_fit.zero_drag_frac)
+            else:
+                out_str += "  Early v_init    = {:s}\n".format(vinit_method)
             out_str += "  Along-track RMS = {:.1f} m (scale = {:.1f} m, tau_int = {:.1f})\n".format( \
                 drag_fit.res_rms_m, drag_fit.res_scale_m, getattr(drag_fit, 'res_tau_int', 1.0))
             out_str += "  Timing RMS      = {:.2f} ms\n".format(1000.0*drag_fit.res_rms_s)
@@ -10677,7 +10822,7 @@ class Trajectory(object):
 
     def estimateDragTiming(self, weights, drop_grid_func=None, penalty=1.0, gap_penalty_factor=1.0, \
         n_knots=None, check_clock_outliers=True, params_init=None, res_scale_init=None, \
-        max_k0=DRAG_TRAJ_MAX_K0):
+        max_k0=DRAG_TRAJ_MAX_K0, zero_drag_frac=0.0):
         """ Estimate station timing offsets and initial velocity jointly using the physical drag fit.
 
         Unlike estimateTimingAndVelocity, this does not require pairwise overlap between stations and handles
@@ -10698,6 +10843,8 @@ class Trajectory(object):
             res_scale_init: [float] Optional residual scale (m) paired with params_init. None by default.
             max_k0: [float] Upper bound on the initial ballistic coefficient K_0 (m^2/kg), or None.
                 DRAG_TRAJ_MAX_K0 by default.
+            zero_drag_frac: [float] Fraction of track length over which drag is set to zero during fitting.
+                0.0 by default.
 
         Return:
             (success, drag_fit, time_diffs, v_init, v_init_stddev, velocity_fit):
@@ -10760,7 +10907,7 @@ class Trajectory(object):
                 max_toffset=self.max_toffset, n_knots=n_knots, penalty=penalty, \
                 gap_penalty_factor=gap_penalty_factor, drop_grid_func=drop_grid_func, \
                 air_rotation=getattr(self, 'air_rotation', True), params_init=params_init, \
-                res_scale_init=res_scale_init, max_k0=max_k0)
+                res_scale_init=res_scale_init, max_k0=max_k0, zero_drag_frac=zero_drag_frac)
 
         except ValueError as err:
             if self.verbose:
@@ -10784,7 +10931,8 @@ class Trajectory(object):
                         self.radiant_eci_mini, self.jdt_ref, gravity_factor=self.gravity_factor, \
                         max_toffset=2.0*self.max_toffset, n_knots=n_knots, penalty=penalty, \
                         gap_penalty_factor=gap_penalty_factor, drop_grid_func=drop_grid_func, \
-                        air_rotation=getattr(self, 'air_rotation', True), max_k0=max_k0)
+                        air_rotation=getattr(self, 'air_rotation', True), max_k0=max_k0, \
+                        zero_drag_frac=zero_drag_frac)
                     exceeds = np.any(np.abs(wide_fit.time_offsets[free_mask]) > 1.1*self.max_toffset)
                 except ValueError:
                     exceeds = False
@@ -10818,7 +10966,8 @@ class Trajectory(object):
                                 gravity_factor=self.gravity_factor, max_toffset=self.max_toffset, \
                                 n_knots=n_knots, penalty=penalty, gap_penalty_factor=gap_penalty_factor, \
                                 drop_grid_func=drop_grid_func, \
-                                air_rotation=getattr(self, 'air_rotation', True), max_k0=max_k0)
+                                air_rotation=getattr(self, 'air_rotation', True), max_k0=max_k0, \
+                                zero_drag_frac=zero_drag_frac)
                         except ValueError:
                             continue
 
@@ -10840,7 +10989,7 @@ class Trajectory(object):
                                 "{:.2f} s".format(str(off_obs.station_id), self.max_toffset))
                         return self.estimateDragTiming(weights, drop_grid_func=drop_grid_func, \
                             penalty=penalty, gap_penalty_factor=gap_penalty_factor, n_knots=n_knots, \
-                            check_clock_outliers=True, max_k0=max_k0)
+                            check_clock_outliers=True, max_k0=max_k0, zero_drag_frac=zero_drag_frac)
 
 
         ### Apply estimated timing offsets and compute initial velocity and lags ###
@@ -10880,6 +11029,111 @@ class Trajectory(object):
 
 
 
+    def _estimateEarlyPhotometricK(self, v_ref):
+        """ Estimate the single-body initial ballistic coefficient K_body from the trajectory's absolute
+            magnitudes using a cube-root photometric-mass scaling.
+
+        Arguments:
+            v_ref: [float] Reference meteor speed for the photometric mass integral (m/s).
+
+        Return:
+            k_body: [float] Estimated single-body ballistic coefficient (m^2/kg), or None if no valid
+                magnitudes are available.
+        """
+
+        from wmpl.Utils.Physics import calcMass
+
+        masses = []
+        for obs in self.observations:
+            if obs.ignore_station:
+                continue
+
+            mags = getattr(obs, 'absolute_magnitudes', None)
+            if (mags is None) or (len(mags) < 3):
+                continue
+
+            t_arr = np.asarray(obs.time_data, dtype=np.float64)
+            m_arr = np.asarray(mags, dtype=np.float64)
+            valid = np.isfinite(t_arr) & np.isfinite(m_arr) & (m_arr > -20.0) & (m_arr < 15.0)
+            if np.count_nonzero(valid) < 3:
+                continue
+
+            t_v = t_arr[valid]
+            m_v = m_arr[valid]
+            order = np.argsort(t_v)
+            t_v = t_v[order]
+            m_v = m_v[order]
+            dur = float(t_v[-1] - t_v[0])
+            if dur <= 0.01:
+                continue
+
+            try:
+                m_phot = float(calcMass(t_v, m_v, float(v_ref), tau=0.007, P_0m=840.0))
+                if np.isfinite(m_phot) and (m_phot > 0.0):
+                    masses.append((dur, m_phot))
+            except Exception:
+                continue
+
+        if not masses:
+            return None
+
+        # Use the median across stations covering at least half of the longest observed light-curve duration
+        max_dur = max(dur for dur, _ in masses)
+        good = [mp for dur, mp in masses if dur >= 0.5*max_dur]
+        m_est = float(np.median(good)) if good else float(np.median([mp for _, mp in masses]))
+        return float(np.clip(DRAG_PHOTOMETRIC_K_COEFF/(m_est**(1.0/3.0)), \
+            DRAG_PHOTOMETRIC_K_MIN, DRAG_PHOTOMETRIC_K_MAX))
+
+
+
+    def _applyEarlyDecelCorrection(self, drag_fit):
+        """ Apply the analytical early-track deceleration back-correction after a zero-early-drag fit when
+            using 'early_decel_from_late_drag' or 'early_decel_from_photometric_mass'.
+
+        Arguments:
+            drag_fit: [DragTimingFit object] Converged drag-timing fit from the coupled solver.
+        """
+
+        method = getattr(self, 'drag_initial_velocity_method_used', 'full_drag_fit')
+        self.drag_k_early = None
+        self.drag_dv_early = 0.0
+
+        if method not in ('early_decel_from_late_drag', 'early_decel_from_photometric_mass'):
+            return
+
+        if getattr(drag_fit, 'zero_drag_frac', 0.0) <= 0.0:
+            return
+
+        # Determine the single-body early ballistic coefficient according to the selected method
+        k_early = None
+        if method == 'early_decel_from_photometric_mass':
+            k_early = self._estimateEarlyPhotometricK(float(drag_fit.vel_grid[0]))
+
+        # Use the capped late-track drag estimate as primary for early_decel_from_late_drag or as fallback
+        if k_early is None:
+            k_late = drag_fit.ballisticCoeffAtFrac(DRAG_LATE_K_REF_FRAC)
+            k_early = float(np.clip(DRAG_LATE_K_RATIO*k_late, 0.0, DRAG_LATE_K_MAX))
+
+        v_beg, dv_early = drag_fit.backCorrectEarlyDecel(k_early)
+        self.drag_k_early = float(k_early)
+        self.drag_dv_early = float(dv_early)
+        drag_fit.k_early_used = float(k_early)
+        drag_fit.dv_early_corr = float(dv_early)
+        drag_fit.v_init_raw = float(drag_fit.vel_grid[0])
+
+        # Update initial velocity, tangent lag line, and per-station lags consistently
+        if dv_early > 0.0:
+            self.v_init = v_beg
+            intercept = float(drag_fit.len_grid[0] - v_beg*drag_fit.time_grid[0])
+            self.velocity_fit = [v_beg, intercept]
+            for obs in self.observations:
+                obs.v_init = v_beg
+                obs.lag_line = list(self.velocity_fit)
+            self.calcLag(self.observations, velocity_fit=self.velocity_fit)
+            self.jacchia_fit = self.fitJacchiaLag(self.observations)
+
+
+
     def _runDragCoupledCore(self, _rerun_bad_picks=False, _mc_run=False, _orig_obs=None):
         """ Run the coupled line-of-sight and physical drag-timing solver up through residual calculation
             and optional bad-pick rejection.
@@ -10902,6 +11156,18 @@ class Trajectory(object):
         gap_penalty_factor = getattr(self, 'drag_gap_penalty', 1.0)
         n_knots = getattr(self, 'drag_n_knots', None)
         max_k0 = getattr(self, 'drag_max_k0', DRAG_TRAJ_MAX_K0)
+
+        # Resolve the early-deceleration method once on the nominal pass (MC runs keep the nominal choice).
+        #   Meteors with gaps, shallow entry angles (<= 10 deg), or long deep tracks always use full_drag_fit.
+        if (not _mc_run) and (not _rerun_bad_picks):
+            req_method = getattr(self, 'drag_initial_velocity_method', 'full_drag_fit')
+            if (req_method == 'full_drag_fit') or self.dragFitNeeded():
+                self.drag_initial_velocity_method_used = 'full_drag_fit'
+            else:
+                self.drag_initial_velocity_method_used = req_method
+
+        method_used = getattr(self, 'drag_initial_velocity_method_used', 'full_drag_fit')
+        zero_drag_frac = 0.0 if (method_used == 'full_drag_fit') else DRAG_EARLY_ZERO_FRAC
 
         # Capture warm-start drag parameters and residual scale from the nominal solution during MC runs
         warm_params = None
@@ -10999,7 +11265,8 @@ class Trajectory(object):
             success, drag_fit, dt_step, v_init, v_init_std, vel_fit = self.estimateDragTiming(weights, \
                 drop_grid_func=drop_func, penalty=penalty, gap_penalty_factor=gap_penalty_factor, \
                 n_knots=n_knots, check_clock_outliers=((it == 0) and (not _mc_run)), \
-                params_init=warm_params, res_scale_init=warm_scale, max_k0=max_k0)
+                params_init=warm_params, res_scale_init=warm_scale, max_k0=max_k0, \
+                zero_drag_frac=zero_drag_frac)
 
             self.timing_minimization_successful = success
             if not success:
@@ -11084,6 +11351,10 @@ class Trajectory(object):
         self.calcECIEqAltAz(self.state_vect_mini, self.radiant_eci_mini, self.observations)
         self.calcAllResiduals(self.state_vect_mini, self.radiant_eci_mini, self.observations)
         self.calcAbsMagnitudes()
+
+        # Apply analytical early-track deceleration reconstruction when using a zero-early-drag method
+        if self.v_init_ht is None:
+            self._applyEarlyDecelCorrection(drag_fit)
 
         # Reject angular outlier picks and re-solve once when pick filtering is enabled
         if self.filter_picks and (not _rerun_bad_picks) and (not _mc_run):

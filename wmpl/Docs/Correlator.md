@@ -167,7 +167,8 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `-M`, `--maxerr` | Error in arcsec above which a station is rejected. Default: `180`. |
 | `-v`, `--maxveldiff` | Maximum velocity difference between two stations, in percent. Default: `25`. |
 | `-p`, `--velpart` | Fraction from the start of the meteor used for the initial velocity fit. Default: `0.4`; raise to `0.5` for noisy data. Has no effect on meteors solved with the drag-coupled solver (`--dragfit`). |
-| `--dragfit` | Control the drag-coupled timing solver (`auto`, `on`, `off`). Default: `auto` (enables drag-coupled timing on trajectories with non-overlapping stations, unobserved gaps, shallow entry angles `< 10 deg`, or long deep fireballs). |
+| `--dragfit` | Control the drag-coupled timing solver (`on`, `auto`, `off`). Default: `on` (uses the drag-coupled solver on all meteors, applying `--drag-initial-velocity-method` on faint meteors and `full_drag_fit` on meteors with gaps, entry angle `< 10 deg`, or long deep tracks). `auto` uses it only on those gated meteors; `off` uses the legacy solver everywhere. |
+| `--drag-initial-velocity-method` | Early-track deceleration method for faint meteors when `--dragfit on` (`early_decel_from_late_drag`, `early_decel_from_photometric_mass`, `constant_early_velocity`, `full_drag_fit`). Default: `early_decel_from_late_drag` (photometry-free, for GMN); use `early_decel_from_photometric_mass` for calibrated photometry such as EMCCD/CAMO. See [Trajectory.md](Trajectory.md#drag-coupled-timing-and-initial-velocity-estimation). |
 | `-x`, `--maxstations` | Use only the best N stations in a solution. Default: `15`. |
 | `-d`, `--disablemc` | Disable Monte Carlo. |
 | `-u`, `--uncerttime` | Cull solutions with a worse time fit than the line-of-sight solution. Considerably slower. |

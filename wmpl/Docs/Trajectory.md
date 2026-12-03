@@ -12,6 +12,7 @@ one and what is inside it.
 - [Time scale](#time-scale)
 - [Loading a pickle in Python](#loading-a-pickle-in-python)
 - [How the line is fitted to the lines of sight](#how-the-line-is-fitted-to-the-lines-of-sight)
+- [Drag-coupled timing and initial velocity estimation](#drag-coupled-timing-and-initial-velocity-estimation)
 - [How the solver takes gravity into account](#how-the-solver-takes-gravity-into-account)
 
 ---
@@ -127,6 +128,94 @@ Nelder-Mead (`angleSumMeasurements2Line()`, `nelderMeadLine()`), preceded by smo
 (`LOS_SMOOTHING` = 10, 1, 0.1, 0.01 arcsec) to avoid stopping at L1 kinks.
 
 ![How far the radiants of 344 fireballs were from the best line, before and after the smoothing](figures/Trajectory_los_smoothing.png)
+
+
+
+## Drag-coupled timing and initial velocity estimation
+
+By default (`drag_fit_timing=True`), the solver couples the 3D line-of-sight fit with a physical drag-timing
+model (`DragTimingFit`) that solves `dv/dt = -K(L)*rho(h)*v_air^2 + g_along` with a non-decreasing ballistic
+coefficient `K(L)` jointly with free station clock offsets. Unlike the legacy pairwise-overlap timing solver
+(`drag_fit_timing=False`), this handles non-overlapping stations and unobserved gaps smoothly and runs more
+than 2x faster in bulk correlation.
+
+### Choosing `drag_initial_velocity_method`
+
+On short, faint meteors observed at high altitudes where air density is tiny, fitting a completely free initial
+ballistic coefficient `K_0` from the very first frame makes `v_init` and `K_0` strongly collinear: astrometric
+and timing noise can inflate `K_0`, biasing `v_init` high and creating spurious hyperbolic orbits. Conversely,
+forcing zero drag over the first 40 % removes the noise blow-up but underestimates `v_init` by the true early
+deceleration (~70-100 m/s).
+
+The `drag_initial_velocity_method` parameter on `Trajectory` (and `--drag-initial-velocity-method` on
+`wmpl.Trajectory.CorrelateRMS`) lets you choose how the drag-coupled solver handles deceleration in the first
+40 % of the trajectory:
+
+| Method | What it does | When to use |
+| :--- | :--- | :--- |
+| `early_decel_from_late_drag` *(default)* | Fits with zero drag (`K = 0`) over the first 40 % of track length for stability, then analytically reconstructs `v_beg` over that prefix using `K_early = clip(0.55 * K(0.80), 0, 1.3) m^2/kg` measured from the meteor's own second half. **Does not use photometry.** | **Default for faint meteors when photometry is uncalibrated, saturated, or unavailable (e.g. GMN).** |
+| `early_decel_from_photometric_mass` | Same stable zero-early-drag fit over the first 40 %, then reconstructs `v_beg` using the single-body ballistic coefficient `K_body = clip(0.022 / m_phot^(1/3), 0.03, 2.0) m^2/kg` from the meteor's absolute magnitudes. Automatically falls back to `early_decel_from_late_drag` if magnitudes are missing. | **Opt-in for faint meteors from instruments with reliable, well-calibrated photometry (e.g. EMCCD, CAMO).** |
+| `constant_early_velocity` | Fits with zero drag (`K = 0`) over the first 40 % and free monotonic drag afterward, with **no** early-deceleration back-correction. | When you want the simplest assumption-free initial speed (the drag-coupled equivalent of the legacy 40 % linear fit). |
+| `full_drag_fit` | Fits full monotonic atmospheric drag `K(L)` starting from the very first observed point. | Fireballs, deeply penetrating meteors, shallow/low-entry-angle meteors (<= 10 deg), and trajectories with unobserved gaps. |
+
+### Automatic upgrade to `full_drag_fit`
+
+Whenever a meteor has significant observable deceleration right from the start or needs full drag propagation
+across a gap, `dragFitNeeded()` automatically upgrades the fit to `full_drag_fit` (even when one of the
+faint-meteor methods is configured):
+
+- stations lack enough pairwise length overlap to form a single connected graph;
+- an unobserved gap spans more than 10 % of the observed track length with at least 3 points on each side;
+- the entry angle is shallow (`< 10 deg`); or
+- the meteor is both long (`> 2 s`) and penetrates deeply (`< 50 km` end height).
+
+The method actually used for a solved trajectory is stored on `traj.drag_initial_velocity_method_used` (along
+with `traj.drag_k_early` and `traj.drag_dv_early`) and printed as `Early v_init` in the Drag fit section of
+the text report. Monte Carlo runs preserve the nominal method choice and propagate the early-deceleration
+reconstruction on every MC trial.
+
+### Usage examples
+
+```python
+# Faint meteor without trusted photometry (default, e.g. GMN)
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='early_decel_from_late_drag')
+
+# Faint meteor with well-calibrated photometry (e.g. EMCCD / CAMO)
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='early_decel_from_photometric_mass')
+
+# Force full unconstrained drag from the first observed point
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='full_drag_fit')
+```
+
+In bulk RMS correlation (`wmpl.Trajectory.CorrelateRMS`):
+
+```bash
+# Default GMN mode: fast drag-coupled solver on all meteors, photometry-free early decel on faint meteors,
+#   and automatic full_drag_fit on gaps, shallow (<= 10 deg), and long deep meteors
+python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data
+
+# Calibrated-photometry archive (e.g. EMCCD)
+python -m wmpl.Trajectory.CorrelateRMS /path/to/data --drag-initial-velocity-method early_decel_from_photometric_mass
+
+# Legacy pairwise timing on faint meteors, drag fit only on gated events (PR #269 behavior)
+python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --dragfit auto
+```
+
+### Validation summary
+
+- **Synthetic MetSim erosion faint meteors (`N = 333`, 15-72 km/s, coupled LoS + 20 MC runs):**
+  `early_decel_from_late_drag` achieves `-33 +/- 199 m/s` vs true `v_beg` (2.4 % `> 1 km/s` outliers,
+  2.4x faster than legacy's `-54 +/- 304 m/s` and 8.4 % `> 1 km/s` outliers) with calibrated MC uncertainties
+  (`MAD(z) = 1.02` vs `5.24` for legacy). `early_decel_from_photometric_mass` further tightens this to
+  `-27 +/- 191 m/s` (`MAD(z) = 1.01`).
+- **Dedicated low-entry-angle faint MetSim test (`N = 80`, 5-20 deg, 15-60 km/s):** confirms the 10 deg
+  upgrade gate to `full_drag_fit`, with 0 % `> 500 m/s` errors across all 80 cases.
+- **Real GMN data (2026-11-28, `N = 2,777` quality-filtered meteors, coupled LoS + MC):** 100 % solved,
+  >2.5x faster than legacy, hyperbolic fraction `6.23 %` (vs `6.09 %` gated legacy and `9.69 %` unmodified
+  `full_drag_fit`), and tighter shower `V_g` dispersion on 8 of 11 showers (`mean MAD ratio = 0.944`).
 
 
 
