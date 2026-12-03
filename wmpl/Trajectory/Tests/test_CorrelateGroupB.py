@@ -901,7 +901,12 @@ def testCodexR19TwoBatchUploadNotDiscardedByOlderSnapshot(tmp_path):
     os.rename(os.path.join(b1_dir, 'trajectories.db'), \
         os.path.join(home1, 'files', 'trajectories-b1.db'))
 
-    # Upload REJ folder + phase1 (should be discarded) AND Batch 2's T2 folder + phase1 (no DB yet!)
+    # Upload T1 folder + REJ folder/phase1 AND Batch 2's T2 folder + phase1 (no DB yet!)
+    t1 = _fakeTraj('T1', t1_long, jdt_ref=2461000.54, obs_ids=['a1', 'a2'], phase_1_only=True)
+    t1_tdir = os.path.join(home1, 'files', 'trajectories', t1_long)
+    savePickle(t1, t1_tdir, '20261201_010000_trajectory.pickle')
+    open(os.path.join(t1_tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
     rej = _fakeTraj('REJ', sup_long, jdt_ref=2461000.5, obs_ids=['r1', 'r2'], phase_1_only=True)
     rej_tdir = os.path.join(home1, 'files', 'trajectories', sup_long)
     savePickle(rej, rej_tdir, '20261201_000000_trajectory.pickle')
@@ -951,3 +956,155 @@ def testCodexR19TwoBatchUploadNotDiscardedByOlderSnapshot(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR20ConcurrentUpdateTrajDbDoesNotTombstonePendingImport(tmp_path):
+    """ Codex R20 P1 #1: remotely merged rows remain pending (status=2, claim_owner='importing') until
+        their uploaded files are installed, so an interleaved updateTrajectoryDatabase() cannot tombstone
+        them and cause moveUploadedData() to discard the completed uploads.
+    """
+
+    import datetime
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461010.5
+    longname = '20261201_030000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_030000_trajectory.pickle')
+
+    # Stage child DB snapshot with pending_import=True before files are installed
+    cdb_dir = os.path.join(base, 'cdb_r20')
+    os.makedirs(cdb_dir)
+    cdb = TrajectoryDatabase(cdb_dir)
+    cdb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+        (jdt, 'IMP1', rel, 1, json.dumps(['i1', 'i2']), '[]', 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+
+    assert dh.trajectory_db.mergeTrajDatabase(os.path.join(cdb_dir, 'trajectories.db'), \
+        pending_import=True) is True
+    assert dh.trajectory_db.getTrajStatus('IMP1') == 2
+
+    # Interleave updateTrajectoryDatabase() in the window before uploaded files are installed
+    dt_beg = datetime.datetime(2026, 11, 20, 0, 0, 0)
+    dt_end = datetime.datetime(2026, 12, 31, 0, 0, 0)
+    dh.dt_range = (dt_beg, dt_end)
+    dh.updateTrajectoryDatabase(dt_range=(dt_beg, dt_end))
+    assert dh.trajectory_db.getTrajStatus('IMP1') == 2
+
+    # Now upload folder + phase1 and run moveUploadedData(): both install and row activates to status=1
+    imp = _fakeTraj('IMP1', longname, jdt_ref=jdt, obs_ids=['i1', 'i2'], phase_1_only=True)
+    tdir = os.path.join(home1, 'files', 'trajectories', longname)
+    savePickle(imp, tdir, '20261201_030000_trajectory.pickle')
+    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(imp, os.path.join(home1, 'files', 'phase1'), longname + '_trajectory.pickle')
+
+    dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('IMP1') == 1
+    assert os.path.isfile(os.path.join(dh.output_dir, rel))
+    assert os.path.isfile(os.path.join(dh.phase1_dir, longname + '_trajectory.pickle'))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR20FailedRemotePublishReleasesClaimAndRequeueRecoversOrphan(tmp_path, monkeypatch):
+    """ Codex R20 P1 #2: if savePickle raises during remote phase1 publication, the remote claim is
+        released; and an interrupted remote status=2 claim with no queued input is recovered by
+        requeueMissingPhase1Inputs().
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms_mod
+
+    base = str(tmp_path)
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home2, 200, 2)])
+    # Pin localhost capacity to 0 so saveCandOrTraj deterministically targets node2
+    dh.remote_data_handler.nodes[-1].capacity = 0
+
+    jdt = 2461000.5
+    longname = '20261201_040000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_040000_trajectory.pickle')
+    tdir = os.path.dirname(os.path.join(dh.output_dir, rel))
+    os.makedirs(tdir, exist_ok=True)
+    tr = _fakeTraj('REM1', longname, jdt_ref=jdt, obs_ids=['x1', 'x2'], phase_1_only=True)
+    savePickle(tr, tdir, '20261201_040000_trajectory.pickle')
+    _addTrajRow(dh, 'REM1', jdt, status=1, phase_1_only=1, rel_path=rel, obs_ids=['x1', 'x2'])
+
+    # Part A: savePickle raises ENOSPC -> saveCandOrTraj returns False and rolls back the remote claim
+    orig_save = crms_mod.savePickle
+
+    def failSave(*args, **kwargs):
+        raise OSError('No space left on device')
+
+    monkeypatch.setattr(crms_mod, 'savePickle', failSave)
+    ok = dh.saveCandOrTraj(tr, longname + '_trajectory.pickle', savetype='phase1', verbose=False)
+    assert ok is False
+    assert dh.trajectory_db.getTrajStatus('REM1') == 1
+    monkeypatch.setattr(crms_mod, 'savePickle', orig_save)
+
+    # Part B: orphaned remote claim (status=2, claim_owner='node2', no file in node2/files/phase1/*)
+    assert dh.trajectory_db.markBeingProcessed('REM1', owner='node2') is True
+    assert dh.trajectory_db.getTrajStatus('REM1') == 2
+    dh.requeueMissingPhase1Inputs((jdt - 0.1, jdt + 0.1), min_age_s=0)
+
+    # Claim was released and re-published cleanly to node2
+    queued_node2 = os.listdir(os.path.join(home2, 'files', 'phase1'))
+    assert any('REM1' in f for f in queued_node2)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCodexR20RebuiltBinOwnershipIgnoresUnrelatedDetectionsInReloadWindow(monkeypatch):
+    """ Codex R20 P2: an unrelated unpaired detection from an original station just before the bin edge
+        must not lower rebuilt_beg and block rebuilding a trajectory that starts inside the bin.
+    """
+
+    import datetime
+    from wmpl.Trajectory.CorrelateEngine import MCMODE_SIMPLE
+    from wmpl.Trajectory.Tests.test_CorrelateGroupA import REF_DT, _MetObs, _TrajReduced, _FakeDH, _PI, \
+        _makeCorrelator
+    import wmpl.Trajectory.CorrelateEngine as ce_mod
+
+    # Bin starts at REF_DT; trajectory A/B starts at +1s; unrelated CA0001 detection sits at -20s; C at +1.5s
+    a = _MetObs('CA0001', 1.0)
+    b = _MetObs('CA0002', 1.2)
+    c = _MetObs('CA0003', 1.5)
+    unrelated_before = _MetObs('CA0001', -20.0)
+    old_tr = _TrajReduced('TR_EDGE', [a, b])
+
+    pair_table = {
+        frozenset(['CA0001', 'CA0002']): _PI(30.0, 20.0, 12.0),
+        frozenset(['CA0001', 'CA0003']): _PI(30.0, 20.0, 12.0),
+        frozenset(['CA0002', 'CA0003']): _PI(30.0, 20.0, 12.0),
+    }
+
+    dh = _FakeDH([a, b, c, unrelated_before], {old_tr.traj_id: old_tr}, [a.id, b.id])
+    # Mirror real loadUnpairedObservations returning the unrelated detection in the +/-1 min window too
+    orig_load = dh.loadUnpairedObservations
+    dh.loadUnpairedObservations = lambda plist, dt_range=None, verbose=False: orig_load(plist, \
+        dt_range=dt_range, verbose=verbose) + [unrelated_before]
+    dh.unpaired_observations = [c]
+
+    monkeypatch.setattr(ce_mod, 'PlaneIntersection', lambda o1, o2: _PI(30.0, 20.0, 12.0))
+    tc = _makeCorrelator(dh, pair_table)
+
+    own_beg = REF_DT
+    own_end = REF_DT + datetime.timedelta(hours=1)
+    tc.run(event_time_range=[own_beg, own_end], bin_time_range=[own_beg, own_end], mcmode=MCMODE_SIMPLE)
+
+    # Unrelated detection at -20s must not hold back C; A/B/C rebuild must succeed in this bin
+    assert ('solved', ['CA0001', 'CA0002', 'CA0003']) in dh.log
+    assert 'TR_EDGE' not in dh.trajs

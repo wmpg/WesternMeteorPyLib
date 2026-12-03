@@ -67,6 +67,8 @@ with ZipFile(os.path.join(dbloc, 'test_dbs.zip'), 'r') as zip_ref:
 
 
 def testCandDb():
+    """ Test adding, querying, and removing candidates in CandidateDatabase. """
+
     cdb = CandidateDatabase(dbloc, 'test_cands.db', keep=0)
     cand_id = '1784513127.942391_UK'
     ref_dt = 1784513127.942391
@@ -121,6 +123,8 @@ def testCandDb():
 
 
 def testArchAndPurgeCandDb():
+    """ Test archiving and purging candidates in CandidateDatabase. """
+
     shutil.copyfile(os.path.join(dbloc, 'test_cands.db'), os.path.join(dbloc, 'candidates.db'))
     cdb = CandidateDatabase(dbloc, 'candidates.db', keep=0)
     rws = cdb.dbhandle.execute('select ref_dt from candidates order by ref_dt asc').fetchall()
@@ -148,6 +152,8 @@ def testArchAndPurgeCandDb():
 
 
 def testMergeCandDb():
+    """ Test merging a source candidate database into the main CandidateDatabase. """
+
     shutil.copyfile(os.path.join(dbloc, 'test_cands.db'), os.path.join(dbloc, 'candidates.db'))
     cdb = CandidateDatabase(dbloc, 'candidates.db', keep=0)
     assert cdb.mergeCandDatabase(os.path.join(dbloc, 'test_mc.db'))
@@ -185,6 +191,8 @@ def testCandDbKeepPurgesOnOpen():
 
 
 def testPairinAndUnpairingObs():
+    """ Test pairing and unpairing observations in ObservationsDatabase. """
+
     odb = ObservationsDatabase(dbloc, 'test_obs.db')
 
     # Test checking for a nonexistent and real already-paired observation
@@ -234,6 +242,8 @@ def testPairinAndUnpairingObs():
 
 
 def testCreateObsDatabase():
+    """ Test creating a new ObservationsDatabase schema on disk. """
+
     odb = ObservationsDatabase(dbloc, 'dummy.db')
     assert os.path.isfile(os.path.join(dbloc, 'dummy.db'))
     odb.closeObsDatabase()
@@ -243,6 +253,7 @@ def testCreateObsDatabase():
 
 
 def testArchAndPurgeObsDb():
+    """ Test archiving and purging observations in ObservationsDatabase. """
 
     # Test archiving half the data
     shutil.copyfile(os.path.join(dbloc, 'test_obs.db'), os.path.join(dbloc, 'observations.db'))
@@ -272,6 +283,8 @@ def testArchAndPurgeObsDb():
 
 
 def testMergeObsDb():
+    """ Test merging a source observations database into the main ObservationsDatabase. """
+
     shutil.copyfile(os.path.join(dbloc, 'test_obs.db'), os.path.join(dbloc, 'observations.db'))
     cdb = ObservationsDatabase(dbloc, 'observations.db')
     assert cdb.mergeObsDatabase(os.path.join(dbloc, 'test_mo.db'))
@@ -286,6 +299,12 @@ def testMergeObsDb():
 
 
 def resetTrajDb(trajdb):
+    """ Reset test trajectory rows added or modified during TrajectoryDatabase tests.
+
+    Arguments:
+        trajdb: [TrajectoryDatabase object] Trajectory database handle to reset.
+    """
+
     # Delete any previously-added or modified traj just in case
     trajdb.dbhandle.execute("delete from trajectories where traj_id = '{}'".format(loaded_traj_id))
     trajdb.dbhandle.execute("delete from failed_trajectories where traj_id = '{}'".format(loaded_traj_id))
@@ -300,6 +319,8 @@ def resetTrajDb(trajdb):
 
 
 def testCreateTrajDatabase():
+    """ Test creating a new TrajectoryDatabase schema on disk. """
+
     odb = TrajectoryDatabase(dbloc, 'dummy.db')
     assert os.path.isfile(os.path.join(dbloc, 'dummy.db'))
     odb.closeTrajDatabase()
@@ -309,6 +330,8 @@ def testCreateTrajDatabase():
 
 
 def testGetTrajectories():
+    """ Test querying trajectories by date range and status from TrajectoryDatabase. """
+
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
     resetTrajDb(trajdb)
 
@@ -360,6 +383,7 @@ def testGetTrajectories():
 
 
 def testProcessingFlags():
+    """ Test setting and clearing processing flags in TrajectoryDatabase. """
 
     trajdb = TrajectoryDatabase(dbloc, 'test_traj.db')
     resetTrajDb(trajdb)
@@ -569,6 +593,8 @@ def testRemoveTrajectoryById():
 
 
 def testArchAndPurgeTrajDb():
+    """ Test archiving and purging trajectories in TrajectoryDatabase. """
+
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')
     rws = cdb.dbhandle.execute('select jdt_ref from trajectories order by jdt_ref asc').fetchall()
@@ -1231,6 +1257,8 @@ def testMergeAcceptsANewerReplacementOfARemovedTrajectory(tmp_path):
 
 
 def testMergeTrajDb():
+    """ Test merging a source trajectory database into the main TrajectoryDatabase. """
+
     shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), os.path.join(dbloc, 'trajectories.db'))
     cdb = TrajectoryDatabase(dbloc, 'trajectories.db')
     assert cdb.mergeTrajDatabase(os.path.join(dbloc, 'test_mt.db'))
@@ -1245,6 +1273,12 @@ def testMergeTrajDb():
 
 
 def worker(db_file):
+    """ Hold an exclusive SQLite lock on a trajectory database briefly to test lock retries.
+
+    Arguments:
+        db_file: [str] Path to the SQLite database file to lock.
+    """
+
     with sqlite3.connect(db_file) as conn:
         conn.execute("BEGIN EXCLUSIVE")
         time.sleep(2)  # Simulate long operation
@@ -1256,6 +1290,8 @@ def worker(db_file):
 
 
 def testLockedTrajDb():
+    """ Test that TrajectoryDatabase retries cleanly while another connection holds a lock. """
+
     # Launch a thread that locks the database for two seconds
     thread = threading.Thread(target=worker, args=(os.path.join(dbloc, 'test_traj.db'),))
     thread.start()

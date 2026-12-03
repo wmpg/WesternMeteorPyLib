@@ -1727,9 +1727,11 @@ class TrajectoryCorrelator(object):
                                         for obs in new_unpaired:
                                             normalizeObservationTimes(obs)
 
-                                        # Re-check bin ownership after reloading so the earliest reloaded
-                                        #   observation is included in the start time
-                                        rebuilt_beg = min(obs.reference_dt for obs in new_unpaired \
+                                        # Re-check bin ownership using only the original trajectory's reloaded
+                                        #   observations and the proposed additions
+                                        orig_id_set = set(unpair_ids)
+                                        reloaded_orig = [obs for obs in new_unpaired if obs.id in orig_id_set]
+                                        rebuilt_beg = min(obs.reference_dt for obs in reloaded_orig \
                                             + [met_obs for _, met_obs in candidate_observations])
                                         if not (own_beg <= rebuilt_beg < own_end):
                                             log.info("Trajectory {:s} begins outside this run after " \
@@ -1741,7 +1743,7 @@ class TrajectoryCorrelator(object):
                                                 met_obs.processed = True
                                             continue
 
-                                        unpaired_observations.extend(new_unpaired)
+                                        unpaired_observations.extend(reloaded_orig)
 
                                         # Defer removing the existing trajectory and candidate until a
                                         #   replacement is formed and solved, so a failure never loses it

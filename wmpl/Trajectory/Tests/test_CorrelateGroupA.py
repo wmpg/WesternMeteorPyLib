@@ -26,12 +26,16 @@ REF_DT = datetime.datetime(2026, 11, 28, 21, 32, 15, tzinfo=datetime.timezone.ut
 
 
 class _Point(object):
+    """ Lightweight observation point stub with a single timestamp. """
+
     def __init__(self, t):
         self.time_rel = t
 
 
 
 class _MetObs(object):
+    """ Lightweight meteor observation stub for step 1b rebuild tests. """
+
     def __init__(self, station_code, dt_off):
         self.station_code = station_code
         self.reference_dt = REF_DT + datetime.timedelta(seconds=dt_off)
@@ -44,6 +48,8 @@ class _MetObs(object):
 
 
 class _Obs(object):
+    """ Lightweight Trajectory observation wrapper for step 1b rebuild tests. """
+
     def __init__(self, met_obs):
         self.station_code = met_obs.station_code
         self.id = met_obs.id
@@ -56,6 +62,8 @@ class _Obs(object):
 
 
 class _PI(object):
+    """ Lightweight plane-intersection stub for step 1b rebuild tests. """
+
     def __init__(self, conv_deg, ra, dec):
         self.conv_angle = np.radians(conv_deg)
         self.radiant_eq = (np.radians(ra), np.radians(dec))
@@ -63,6 +71,8 @@ class _PI(object):
 
 
 class _FakeTraj(object):
+    """ Lightweight Trajectory stub used by step 1b rebuild tests. """
+
     def __init__(self, jdt_ref):
         self.jdt_ref = jdt_ref
         self.observations = []
@@ -75,6 +85,8 @@ class _FakeTraj(object):
 
 
 class _TrajReduced(object):
+    """ Lightweight TrajectoryReduced stub for step 1b rebuild tests. """
+
     def __init__(self, traj_id, obs_list):
         self.traj_id = traj_id
         self.jdt_ref = min(datetime2JD(o.reference_dt) for o in obs_list)
@@ -91,6 +103,8 @@ class _TrajReduced(object):
 
 
 class _FakeObsDB(object):
+    """ Minimal in-memory ObservationsDatabase stub for step 1b rebuild tests. """
+
     def __init__(self, dh):
         self.dh = dh
 
@@ -107,6 +121,8 @@ class _FakeObsDB(object):
 
 
 class _FakeDH(object):
+    """ Minimal in-memory RMSDataHandle stub for step 1b rebuild tests. """
+
     def __init__(self, all_obs, trajs, paired):
         self.all_obs = all_obs
         self.trajs = trajs
@@ -203,6 +219,8 @@ class _FakeDH(object):
 
 
 class _Phase1TrajStub(object):
+    """ Minimal phase1 trajectory stub for markTrajAsProcessed tests. """
+
     def __init__(self, traj_id, longname):
         self.traj_id = traj_id
         self.longname = longname

@@ -1374,6 +1374,37 @@ class TrajectoryDatabase(object):
 
 
 
+    def activateImportedTrajectory(self, traj_id):
+        """ Activate a pending remotely imported trajectory row (status=2, claim_owner='importing') once its
+            uploaded files have been installed on disk.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [bool] True if a pending row was activated, False otherwise.
+        """
+
+        if not traj_id:
+            return False
+
+        for retry in range(10):
+            try:
+                cur = self.dbhandle.execute( \
+                    "update trajectories set status=1, claim_owner=NULL where traj_id=? and status=2 " \
+                    "and claim_owner='importing'", (traj_id,))
+                self.dbhandle.commit()
+                return cur.rowcount > 0
+            except sqlite3.OperationalError:
+                sleep(1)
+            except Exception as e:
+                log.warning('failed to activate imported trajectory {}: {}'.format(traj_id, e))
+                return False
+
+        return False
+
+
+
     def clearProcessingFlag(self, owner='local'):
         """ Clear the processing flag from claimed trajectories by setting status=1. By default only claims
             owned by the local process (or legacy claims with NULL owner) are cleared, leaving remote child
@@ -1640,18 +1671,24 @@ class TrajectoryDatabase(object):
 
 
 
-    def mergeTrajDatabase(self, source_db_path):
+    def mergeTrajDatabase(self, source_db_path, pending_import=False):
         """ Merge in the records from another database, for example from a remote node. The observations
             of the accepted child trajectories are kept in self.merged_obs.
 
         Arguments:
             source_db_path: [str] Full name of the source database from which to merge in the records.
 
+        Keyword arguments:
+            pending_import: [bool] If True, insert accepted active child rows as status=2 with
+                claim_owner='importing' so concurrent missing-file cleanup cannot tombstone them before their
+                uploaded files are installed. False by default.
+
         Return:
             [bool] True if the records were merged, False otherwise.
         """
 
         self.merged_obs = []
+        self.merged_traj_paths = []
         self.rejected_traj_ids = set()
 
         if not os.path.isfile(source_db_path):
@@ -1716,11 +1753,34 @@ class TrajectoryDatabase(object):
 
                 # The rows of the parent which are being processed or were removed are kept, so a replayed
                 #   child snapshot cannot clear a processing claim or bring back a removed trajectory
-                self.dbhandle.execute( \
-                    'insert or replace into trajectories ({}) select {} from sourcedb.trajectories where ' \
-                    'traj_id not in (select traj_id from trajectories where status<>1) and jdt_ref not in ' \
-                    '(select jdt_ref from trajectories where status=2){}'.format( \
-                    traj_common, traj_common, superseded_test), superseded_ids)
+                if pending_import and ('claim_owner' in traj_main_cols):
+                    common_list = [c for c in traj_main_cols if c in traj_src_cols]
+                    insert_cols = list(common_list)
+                    if 'claim_owner' not in insert_cols:
+                        insert_cols.append('claim_owner')
+                    select_exprs = []
+                    for col in insert_cols:
+                        if col == 'status':
+                            select_exprs.append('case when status=1 then 2 else status end')
+                        elif col == 'claim_owner':
+                            if 'claim_owner' in traj_src_cols:
+                                select_exprs.append( \
+                                    "case when status=1 then 'importing' else claim_owner end")
+                            else:
+                                select_exprs.append("case when status=1 then 'importing' else NULL end")
+                        else:
+                            select_exprs.append(col)
+                    self.dbhandle.execute( \
+                        'insert or replace into trajectories ({}) select {} from sourcedb.trajectories ' \
+                        'where traj_id not in (select traj_id from trajectories where status<>1) and ' \
+                        'jdt_ref not in (select jdt_ref from trajectories where status=2){}'.format( \
+                        ','.join(insert_cols), ','.join(select_exprs), superseded_test), superseded_ids)
+                else:
+                    self.dbhandle.execute( \
+                        'insert or replace into trajectories ({}) select {} from sourcedb.trajectories ' \
+                        'where traj_id not in (select traj_id from trajectories where status<>1) and ' \
+                        'jdt_ref not in (select jdt_ref from trajectories where status=2){}'.format( \
+                        traj_common, traj_common, superseded_test), superseded_ids)
                 self.dbhandle.commit()
                 self.dbhandle.execute('insert or replace into failed_trajectories ({}) select {} from ' \
                     'sourcedb.failed_trajectories where traj_id not in (select traj_id from ' \
@@ -1732,13 +1792,18 @@ class TrajectoryDatabase(object):
                 # Keep the observations of the child trajectories which were accepted, so the caller can
                 #   mark them paired, and record child trajectory IDs rejected from this snapshot
                 self.merged_obs = []
+                self.merged_traj_paths = []
+                accept_cond = "(t.status = 1 or (t.status = 2 and t.claim_owner = 'importing'))" \
+                    if pending_import else 't.status = 1'
                 rws = self.dbhandle.execute( \
-                    'select t.traj_id, t.obs_ids, t.ign_obs_ids, t.jdt_ref from trajectories t join ' \
-                    'sourcedb.trajectories s on t.traj_id = s.traj_id where t.status = 1').fetchall()
+                    'select t.traj_id, t.traj_file_path, t.obs_ids, t.ign_obs_ids, t.jdt_ref from ' \
+                    'trajectories t join sourcedb.trajectories s on t.traj_id = s.traj_id ' \
+                    'where {}'.format(accept_cond)).fetchall()
                 accepted_ids = set()
-                for acc_traj_id, obs_ids, ign_obs_ids, jdt_ref in rws:
+                for acc_traj_id, acc_rel_path, obs_ids, ign_obs_ids, jdt_ref in rws:
                     if acc_traj_id is not None:
                         accepted_ids.add(acc_traj_id)
+                        self.merged_traj_paths.append((acc_traj_id, acc_rel_path))
                     for obs_id in json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]'):
                         self.merged_obs.append((obs_id, jdt_ref))
                 src_ids = set(rw[0] for rw in self.dbhandle.execute( \

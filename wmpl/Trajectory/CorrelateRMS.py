@@ -1911,11 +1911,6 @@ class RMSDataHandle(object):
         if (self.trajectory_db is None) or self.isRemoteChild():
             return
 
-        rows = self.trajectory_db.dbhandle.execute('select traj_id, traj_file_path from trajectories where ' \
-            'status=1 and phase_1_only=1 and jdt_ref>=? and jdt_ref<=?', (jdt_range[0], jdt_range[1])).fetchall()
-        if not rows:
-            return
-
         # List phase1 and phase1/processed once, indexing receipts by trajectory ID so an older trajectory's
         #   receipt with the same folder name never blocks a rebuilt trajectory
         try:
@@ -1944,6 +1939,64 @@ class RMSDataHandle(object):
                         legacy_processed_by_base.setdefault(base_name, []).append(fname)
             except OSError:
                 pass
+
+        # Recover orphaned remote claims (status=2, remote claim_owner) whose queued input is missing from
+        #   all remote phase1, inprogress, and processed directories (e.g. interrupted publication)
+        remote_rows = self.trajectory_db.dbhandle.execute( \
+            "select traj_id, traj_file_path, claim_owner from trajectories where status=2 and " \
+            "phase_1_only=1 and claim_owner is not NULL and claim_owner not in ('', 'local', 'importing') " \
+            "and jdt_ref>=? and jdt_ref<=?", (jdt_range[0], jdt_range[1])).fetchall()
+        if remote_rows:
+            remote_node_map = {}
+            if self.remote_data_handler and self.remote_data_handler.initialised:
+                for rnode in list(getattr(self.remote_data_handler, 'nodes', [])) \
+                    + list(getattr(self.remote_data_handler, 'drain_nodes', [])):
+                    if rnode.nodename != 'localhost':
+                        remote_node_map[rnode.nodename] = rnode.dirpath
+
+            node_cache = {}
+            for traj_id, rel_path, owner in remote_rows:
+                traj_file = os.path.join(self.output_dir, rel_path)
+                if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
+                    continue
+
+                phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
+                if (traj_id in queued_traj_ids) or (traj_id in processed_traj_ids) \
+                    or (phase1_name in queued_files) or ((phase1_name + '_processing') in queued_files):
+                    continue
+
+                # Scan the claiming node's phase1, inprogress, and processed directories once per node
+                if owner not in node_cache:
+                    seen_ids = set()
+                    seen_names = set()
+                    node_dir = remote_node_map.get(owner)
+                    if node_dir is not None:
+                        for sub in ['phase1', os.path.join('phase1', 'inprogress'), \
+                            os.path.join('phase1', 'processed')]:
+                            sdir = os.path.join(node_dir, 'files', sub)
+                            if not os.path.isdir(sdir):
+                                continue
+                            try:
+                                for fname in os.listdir(sdir):
+                                    seen_names.add(fname)
+                                    tid = extractPhase1TrajId(fname)
+                                    if tid is not None:
+                                        seen_ids.add(tid)
+                            except OSError:
+                                pass
+                    node_cache[owner] = (seen_ids, seen_names)
+
+                seen_ids, seen_names = node_cache[owner]
+                if (traj_id not in seen_ids) and (phase1_name not in seen_names):
+                    log.warning("  releasing orphaned remote claim on {} (owner {}) with no queued input". \
+                        format(traj_id, owner))
+                    self.trajectory_db.unmarkBeingProcessed(traj_id)
+
+        rows = self.trajectory_db.dbhandle.execute( \
+            'select traj_id, traj_file_path from trajectories where status=1 and phase_1_only=1 ' \
+            'and jdt_ref>=? and jdt_ref<=?', (jdt_range[0], jdt_range[1])).fetchall()
+        if not rows:
+            return
 
         n_requeued = 0
         for traj_id, rel_path in rows:
@@ -2592,8 +2645,18 @@ class RMSDataHandle(object):
                 except OSError:
                     continue
 
-                if self.trajectory_db.mergeTrajDatabase(claim_db):
+                if self.trajectory_db.mergeTrajDatabase(claim_db, pending_import=True):
                     merged_rejected_ids.update(getattr(self.trajectory_db, 'rejected_traj_ids', ()))
+
+                    # Activate any merged rows whose files are already present on disk
+                    for acc_tid, acc_rel in getattr(self.trajectory_db, 'merged_traj_paths', ()):
+                        if not acc_rel:
+                            continue
+                        acc_file = os.path.join(self.output_dir, acc_rel)
+                        acc_ph1 = os.path.join(self.phase1_dir, \
+                            '{}_trajectory.pickle'.format(os.path.basename(os.path.dirname(acc_file))))
+                        if os.path.isfile(acc_file) or os.path.isfile(acc_ph1):
+                            self.trajectory_db.activateImportedTrajectory(acc_tid)
 
                     # Mark only the observations of accepted child trajectories as paired
                     merged_obs = getattr(self.trajectory_db, 'merged_obs', [])
@@ -2738,10 +2801,13 @@ class RMSDataHandle(object):
                             pass
                         continue
 
-                    # Point the database at the new folder of a Monte Carlo solution
+                    # Point the database at the new folder of a Monte Carlo solution, or activate a pending
+                    #   remotely imported phase1 row now that its files are installed on disk
                     if not is_ph1:
                         uploaded_traj.traj_file_path = os.path.join(targ_path, pickle_names[0])
                         self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
+                    else:
+                        self.trajectory_db.activateImportedTrajectory(uploaded_traj.traj_id)
 
                     # Remove the folder of the solution before the Monte Carlo run, now that it is replaced
                     if pre_owned and (os.path.normpath(pre_path) != os.path.normpath(targ_path)) \
@@ -2814,8 +2880,9 @@ class RMSDataHandle(object):
                             pass
                         continue
 
-                    safeCopyOrMove(claim_fil, remote_ph1dir, self.phase1_dir, targ_name=fil, move=True)
-                    moved_ph1 += 1
+                    if safeCopyOrMove(claim_fil, remote_ph1dir, self.phase1_dir, targ_name=fil, move=True):
+                        self.trajectory_db.activateImportedTrajectory(ph1_traj.traj_id)
+                        moved_ph1 += 1
 
                 if moved_ph1 > 0:
                     log.info('moved {} new phase 1 solutions from {}'.format(moved_ph1, node.nodename))
@@ -3382,7 +3449,15 @@ class RMSDataHandle(object):
         if chosen_node is not None:
             log.info('saving {} to {}'.format(out_file_name, save_dir))
 
-        savePickle(traj, save_dir, out_file_name)
+        try:
+            savePickle(traj, save_dir, out_file_name)
+        except Exception as e:
+            log.warning('unable to save {}: {}'.format(os.path.join(save_dir, out_file_name), e))
+            if claimed:
+                self.trajectory_db.unmarkBeingProcessed(traj.traj_id)
+            self.last_dispatch_node = None
+            return False
+
         if not os.path.isfile(os.path.join(save_dir, out_file_name)):
             log.warning('unable to save {}'.format(os.path.join(save_dir, out_file_name)))
             if claimed:
