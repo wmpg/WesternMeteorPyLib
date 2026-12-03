@@ -42,12 +42,17 @@ Run any of them with `--help` for the full list of options. The ones that matter
 | `--disableairrot` | Keep the air at rest when computing the drop across the path (see [The drop](#the-drop)). |
 | `--losfit` | Line-of-sight cost function: `huber` (default, signed angles with soft-L1 seed + Huber loss), `least_squares`, or `angles` (legacy Nelder-Mead sum of absolute angles). |
 | `-l`, `--plotallspatial` | Save the full set of diagnostic plots. |
+| `-w`, `--walk` | Search the given folder recursively and solve every event found in it, instead of one event. Available in `ECSV`, `RMSJSON` and `Fripon`, not in `CAMS` or `Met`. `ECSV` skips folders whose name contains `REJECT`. |
 
 To see the solver working on a synthetic example without any data of your own:
 
 ```
 python -m wmpl.Trajectory.Trajectory
 ```
+
+To run this over a whole archive instead of one event at a time, pairing observations across stations
+automatically, continuously, and optionally across several servers, see
+[the correlator manual](Correlator.md).
 
 ## The trajectory pickle
 

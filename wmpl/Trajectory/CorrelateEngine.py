@@ -8,7 +8,7 @@ import json
 import multiprocessing
 import logging
 import os
-
+import time
 import numpy as np
 
 from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajectory, moveStateVector
@@ -19,9 +19,71 @@ from wmpl.Utils.ShowerAssociation import associateShowerTraj
 from wmpl.Utils.TrajConversions import geo2Cartesian, cartesian2Geo, raDec2AltAz, altAz2RADec, \
     raDec2ECI, datetime2JD, jd2Date, equatorialCoordJ2000ToDate_vect
 
+MCMODE_NONE = 0
+MCMODE_PHASE1 = 1
+MCMODE_PHASE2 = 2
+MCMODE_CANDS = 4
+MCMODE_SIMPLE = MCMODE_CANDS + MCMODE_PHASE1
+MCMODE_BOTH = MCMODE_PHASE1 + MCMODE_PHASE2
+MCMODE_ALL = MCMODE_CANDS + MCMODE_PHASE1 + MCMODE_PHASE2
+
+# Observations from this far beyond the edges of a time bin are loaded with it, so a meteor whose stations
+#   have FF
+#   files starting on both sides of the edge is paired. Candidates are kept by the bin in which they begin (s)
+BIN_EDGE_MARGIN = 60.0
+
 
 # Grab the logger from the main thread
-log = logging.getLogger("traj_correlator")
+log = logging.getLogger("wmpl_logger")
+
+
+
+def normalizeObservationTimes(met_obs):
+    """ Move the reference time of an observation to its first point, so the relative time of the first point
+        is 0 s. Applying it again changes nothing.
+
+    Arguments:
+        met_obs: [MeteorObsRMS object] Observation, changed in place.
+    """
+
+    # Correct the reference time
+    t_zero = met_obs.data[0].time_rel
+    met_obs.reference_dt = met_obs.reference_dt + datetime.timedelta(seconds=t_zero)
+
+    # Normalize all observation times so that the first time is t = 0 s
+    for i in range(len(met_obs.data)):
+        met_obs.data[i].time_rel -= t_zero
+
+
+
+def getMcModeStr(mcmode, strtype=0):
+    """ Convert a correlator stage bitmask into a human-readable label or log-file suffix.
+
+    Arguments:
+        mcmode: [int] Correlator stage bitmask (0, 1, 2, 3, 4, 5, or 7).
+
+    Keyword arguments:
+        strtype: [int] Output format selector: 0 returns an uppercase stage label (or 'MIXED' for
+            unrecognised bitmasks); any non-zero value returns the lowercase log-file suffix string
+            (or False if unrecognised). 0 by default.
+
+    Return:
+        [str or bool] Stage label when strtype == 0, or log suffix / False when strtype != 0.
+    """
+
+    modestrs = {4: 'cands', 1: 'simple', 2: 'mcphase', 5: 'candsimple', 3: 'simplemc', 7: 'full', 0: 'full'}
+    fullmodestrs = {4: 'CANDIDATE STAGE', 1: 'SIMPLE STAGE', 2: 'MONTE CARLO STAGE', 7: 'FULL', 0: 'FULL'}
+    if strtype == 0:
+        if mcmode in fullmodestrs.keys():
+            return fullmodestrs[mcmode]
+        else:
+            return 'MIXED'
+    else:
+        if mcmode in modestrs.keys():
+            return modestrs[mcmode]
+        else:
+            return False
+
 
 
 def pickBestStations(obslist, max_stns):
@@ -256,12 +318,56 @@ class TrajectoryCorrelator(object):
 
         # Indicate that the R.A./Dec. were computed at the time of each point
         self.radec_per_point = radec_per_point
+        self.candidatemode = None
+
+        # In-memory cache of observations that failed to extend an existing trajectory in step 1b
+        self.rejected_rebuild_obs = {}
+
+
+
+    def _getRejectedRebuildObs(self, traj_id):
+        """ Return observations previously recorded as unable to extend the given trajectory.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [set] Rejected observation IDs.
+        """
+
+        if traj_id is None:
+            return set()
+
+        rejected = set(self.rejected_rebuild_obs.get(traj_id, set()))
+        traj_db = getattr(self.dh, 'trajectory_db', None)
+        if (traj_db is not None) and hasattr(traj_db, 'getRejectedObs'):
+            rejected |= traj_db.getRejectedObs(traj_id)
+        return rejected
+
+
+
+    def _addRejectedRebuildObs(self, traj_id, obs_ids):
+        """ Record observations that failed to extend a trajectory so step 1b skips them on future passes.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+            obs_ids: [iterable] Observation IDs to record.
+        """
+
+        if (traj_id is None) or (not obs_ids):
+            return
+
+        obs_set = set(obs_ids)
+        self.rejected_rebuild_obs.setdefault(traj_id, set()).update(obs_set)
+        traj_db = getattr(self.dh, 'trajectory_db', None)
+        if (traj_db is not None) and hasattr(traj_db, 'addRejectedObs'):
+            traj_db.addRejectedObs(traj_id, obs_set)
 
     def trajectoryRangeCheck(self, traj_reduced, platepar):
         """ Check that the trajectory is within the range limits. 
         
         Arguments:
-            traj_reduced: [TrajectoryReducted object]
+            traj_reduced: [TrajectoryReduced object]
             platepar: [Platepar object]
 
         Return:
@@ -294,7 +400,7 @@ class TrajectoryCorrelator(object):
         """ Check that the trajectory is within the FOV of the camera. 
         
         Arguments:
-            traj_reduced: [TrajectoryReducted object]
+            traj_reduced: [TrajectoryReduced object]
             platepar: [Platepar object]
 
         Return:
@@ -441,7 +547,9 @@ class TrajectoryCorrelator(object):
 
 
     def initObservationsObject(self, met, pp, ref_dt=None):
-        """ Init the observations object which will be fed into the trajectory solver. """
+        """
+        Init the observations object which will be fed into the trajectory solver.
+        """
 
         # If the reference datetime is given, apply a time offset
         if ref_dt is not None:
@@ -491,17 +599,23 @@ class TrajectoryCorrelator(object):
 
 
         # Init the observation object
-        obs = ObservedPoints(datetime2JD(ref_dt), ra_data, dec_data, time_data, np.radians(pp.lat), 
-            np.radians(pp.lon), pp.elev, meastype=1, station_id=pp.station_code, magnitudes=mag_data, 
+        obs = ObservedPoints(datetime2JD(ref_dt), ra_data, dec_data, time_data, np.radians(pp.lat), \
+            np.radians(pp.lon), pp.elev, meastype=1, station_id=pp.station_code, magnitudes=mag_data, \
             ignore_list=ignore_list, fov_beg=met.fov_beg, fov_end=met.fov_end, comment=comment, \
             radec_jd=radec_jd)
+
+        # We seem to have two variables for observation id - need to tidy up this!
+        obs.id = met.id if hasattr(met, 'id') else None
+        obs.obs_id = obs.id
 
         return obs
 
 
 
     def projectPointToTrajectory(self, indx, obs, plane_intersection):
-        """ Compute lat, lon and height of given point on the meteor trajectory. """
+        """
+        Compute lat, lon and height of given point on the meteor trajectory.
+        """
 
         meas_vector = obs.meas_eci[indx]
         jd = obs.JD_data[indx]
@@ -518,7 +632,9 @@ class TrajectoryCorrelator(object):
 
 
     def quickTrajectorySolution(self, obs1, obs2):
-        """ Perform an intersecting planes solution and check if it satisfies specified sanity checks. """
+        """
+        Perform an intersecting planes solution and check if it satisfies specified sanity checks.
+        """
 
         # Do the plane intersection solution
         plane_intersection = PlaneIntersection(obs1, obs2)
@@ -560,8 +676,8 @@ class TrajectoryCorrelator(object):
                 or (ht2_end < self.traj_constraints.min_end_ht):
 
             log.info("Meteor heights outside allowed range!")
-            log.info("H1_beg: {:.2f}, H1_end: {:.2f}".format(ht1_beg, ht1_end))
-            log.info("H2_beg: {:.2f}, H2_end: {:.2f}".format(ht2_beg, ht2_end))
+            log.info("   H1_beg: {:.2f}, H1_end: {:.2f}".format(ht1_beg, ht1_end))
+            log.info("   H2_beg: {:.2f}, H2_end: {:.2f}".format(ht2_beg, ht2_end))
 
             return None
 
@@ -615,20 +731,21 @@ class TrajectoryCorrelator(object):
             traj: [Trajectory]
         """
 
-        traj = Trajectory(jdt_ref, 
-            max_toffset=self.traj_constraints.max_toffset, meastype=1, 
-            v_init_part=self.v_init_part, monte_carlo=self.traj_constraints.run_mc, 
+        traj = Trajectory(jdt_ref, \
+            max_toffset=self.traj_constraints.max_toffset, meastype=1, \
+            v_init_part=self.v_init_part, monte_carlo=self.traj_constraints.run_mc, \
             mc_runs=mc_runs, mc_runs_max=2*mc_runs,
             show_plots=False, verbose=verbose, save_results=False, 
             reject_n_sigma_outliers=2, mc_cores=self.traj_constraints.mc_cores, 
-            geometric_uncert=self.traj_constraints.geometric_uncert, enable_OSM_plot=self.enableOSM, 
-            drag_fit_timing=self.traj_constraints.drag_fit_timing,
+            geometric_uncert=self.traj_constraints.geometric_uncert, enable_OSM_plot=self.enableOSM, \
+            l_bfgs_b_cutoff=7, parentlogger=log, drag_fit_timing=self.traj_constraints.drag_fit_timing, \
             drag_initial_velocity_method=self.traj_constraints.drag_initial_velocity_method)
 
         return traj
 
 
-    def solveTrajectory(self, traj, mc_runs, mcmode=0, matched_obs=None, orig_traj=None):
+
+    def solveTrajectory(self, traj, mc_runs, mcmode=MCMODE_ALL, matched_obs=None, orig_traj=None, verbose=False):
         """ Given an initialized Trajectory object with observation, run the solver and automatically
             reject bad observations.
 
@@ -649,30 +766,43 @@ class TrajectoryCorrelator(object):
 
         # Reference Julian date (the one in the traj object may change later, after timing offset estimation,
         #   so we keep this one as a "hard" reference)
+        self.last_solve_deferred = False
         jdt_ref = traj.jdt_ref
         saved_traj_id = traj.traj_id
+        saved_cand_id = traj.cand_id
         log.info("")
-        log.info(f"Solving the trajectory at {jd2Date(jdt_ref, dt_obj=True, tzinfo=datetime.timezone.utc).strftime('%Y-%m-%dZ%H:%M:%S.%f')}...")
+        log.info("Solving the trajectory at {}...".format(jd2Date(jdt_ref, dt_obj=True, \
+            tzinfo=datetime.timezone.utc).strftime('%Y-%m-%dZ%H:%M:%S.%f')))
 
-        # make a note of how many observations are already marked ignored.
+        # Make a note of how many observations are already marked ignored
         initial_ignore_count = len([obs for obs in traj.observations if obs.ignore_station])
-        log.info(f'initially ignoring {initial_ignore_count} stations...')
 
-        # run the first phase of the solver if mcmode is 0 or 1 
-        if mcmode < 2: 
+        # Keep the IDs of the observations rejected before, which the Monte Carlo phase does not carry over
+        initial_ign_obs_ids = [obs.obs_id for obs in traj.observations \
+            if obs.ignore_station and (getattr(obs, 'obs_id', None) is not None)]
+        initial_ign_obs_ids += [obs_id for obs_id in (getattr(traj, 'ign_obs_ids', None) or []) \
+            if obs_id not in initial_ign_obs_ids]
+        saved_obs_ids = set( \
+            [obs.obs_id for obs in traj.observations if getattr(obs, 'obs_id', None) is not None] \
+            + (getattr(traj, 'obs_ids', None) or []) + initial_ign_obs_ids)
+        log.info('initially ignoring {} stations...'.format(initial_ignore_count))
+        successful_traj_fit = False
+
+        # Run the first phase of the solver if mcmode is MCMODE_PHASE1
+        if mcmode & MCMODE_PHASE1:
             # Disable Monte Carlo runs until an initial stable set of observations is found
             traj.monte_carlo = False
 
             # Run the solver
             try:
                 traj_status = traj.run()
-
             # If solving has failed, stop solving the trajectory
             except ValueError as e:
                 log.info("Error during trajectory estimation!")
                 print(e)
-                return False
 
+                # TODO do we need to add the trajectory to the failed traj database here?
+                return False
 
             # Reject bad observations until a stable set is found, but only if there are more than 2    
             #   stations. Only one station will be rejected at one point in time
@@ -697,15 +827,16 @@ class TrajectoryCorrelator(object):
 
                     # Check if the current trajectory has smaller median residuals than the best
                     #    trajectory and store it as the best trajectory
-                    elif np.median([obstmp.ang_res_std for obstmp in traj_status.observations 
-                        if not obstmp.ignore_station]) < np.median([obstmp.ang_res_std for obstmp 
+                    elif np.median([obstmp.ang_res_std for obstmp in traj_status.observations \
+                        if not obstmp.ignore_station]) < np.median([obstmp.ang_res_std for obstmp \
                             in traj_best.observations if not obstmp.ignore_station]):
 
                         traj_best = copy.deepcopy(traj_status)
 
 
                 # Skip this part if there are less than 3 stations
-                if len(traj.observations) < 3:
+                active_obs = [obstmp for obstmp in traj.observations if not obstmp.ignore_station]
+                if len(active_obs) < 3:
                     break
 
 
@@ -727,14 +858,15 @@ class TrajectoryCorrelator(object):
                 # a) Reject all observations which have angular residuals <bad_station_obs_ang_limit>
                 #   times larger than the median of all other observations
                 # b) Reject all observations with higher residuals than the fixed limit
-                # c) Keep all observations with error inside the minimum error limit, even though they
+                #   c) Keep all observations with error inside the minimum error limit, even though they
                 #   might have been rejected in a previous iteration
                 # d) Only reject a maximum of 50% of non-ignored stations
                 
                 max_rejections_possible = int(np.ceil(0.5*len(traj_status.observations))) + initial_ignore_count
-                log.info(f'max stations allowed to be rejected is {max_rejections_possible}')
+                log.info('max stations allowed to be rejected is {}'.format(max_rejections_possible))
                 for i, obs in enumerate(traj_status.observations):
-
+                    if obs.ignore_station:
+                        continue
                     # Compute the median angular uncertainty of all other non-ignored stations
                     ang_res_list = [obstmp.ang_res_std for j, obstmp in 
                         enumerate(traj_status.observations) if (i != j) and not obstmp.ignore_station]
@@ -745,10 +877,6 @@ class TrajectoryCorrelator(object):
 
                     ang_res_median = np.median(ang_res_list)
 
-                    # ### DEBUG PRINT
-                    # print(obs.station_id, 'ang res:', np.degrees(obs.ang_res_std)*3600, \
-                    #     np.degrees(ang_res_median)*3600)
-                    
                     # Check if the current observations is larger than the minimum limit, and
                     # outside the median limit or larger than the maximum limit
                     if (obs.ang_res_std > np.radians(self.traj_constraints.min_arcsec_err/3600)) \
@@ -786,7 +914,7 @@ class TrajectoryCorrelator(object):
                     # Stop if too many observations were rejected
                     remaining_stations = len(traj_status.observations) - len(ignore_candidates)
                     if len(ignore_candidates) > max_rejections_possible or remaining_stations < 2:
-                        log.info(f"Too many observations ejected! Only {remaining_stations} left")
+                        log.info("Too many observations ejected! Only {} left".format(remaining_stations))
                         skip_trajectory = True
                         break
 
@@ -822,19 +950,28 @@ class TrajectoryCorrelator(object):
 
 
                     # Init a new trajectory object (make sure to use the new reference Julian date)
-                    traj = self.initTrajectory(traj_status.jdt_ref, mc_runs, verbose=False)
+                    traj = self.initTrajectory(traj_status.jdt_ref, mc_runs, verbose=verbose)
 
                     # Disable Monte Carlo runs until an initial stable set of observations is found
                     traj.monte_carlo = False
 
-                    # Reinitialize the observations, rejecting the ignored stations
+                    # Reinitialize the observations. Note we *include* the ignored obs as they're internally
+                    #   marked ignored
+                    #   and so will be skipped, but to avoid confusion in the logs we only print the names
+                    #   of the non-ignored ones
                     for obs in traj_status.observations:
+                        traj.infillWithObs(obs)
                         if not obs.ignore_station:
-                            log.info(f'Adding {obs.station_id}')
-                            traj.infillWithObs(obs)
+                            log.info('Adding {}'.format(obs.obs_id))
 
                     log.info("")
-                    log.info(f'Rerunning the trajectory solution with {len(traj.observations)} stations...')
+                    active_stns = len([obs for obs in traj.observations if not obs.ignore_station])
+                    if active_stns < 2:
+                        log.info("Only {} stations left - trajectory estimation failed!".format(active_stns))
+                        skip_trajectory = True
+                        break
+
+                    log.info('Rerunning the trajectory solution with {} stations...'.format(active_stns))
                     # Re-run the trajectory solution
                     try:
                         traj_status = traj.run()
@@ -843,7 +980,8 @@ class TrajectoryCorrelator(object):
                     except ValueError as e:
                         log.info("Error during trajectory estimation!")
                         print(e)
-                        return False
+                        skip_trajectory = True
+                        break
 
 
                     # If the trajectory estimation failed, skip this trajectory
@@ -862,33 +1000,39 @@ class TrajectoryCorrelator(object):
 
             # Skip the trajectory if no good solution was found
             if skip_trajectory:
-
                 # Add the trajectory to the list of failed trajectories
-                self.dh.addTrajectory(traj, failed_jdt_ref=jdt_ref)
-                log.info("Trajectory skipped and added to fails!")
+                ref_dt = jd2Date(min([met_obs.jdt_ref for met_obs in traj.observations]), dt_obj=True)
+                log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
+                traj.obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is False]
+                traj.ign_obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is True]
+                traj.cand_id = saved_cand_id
+                self.dh.addTrajectory(traj, failed_jdt_ref=jdt_ref, verbose=verbose)
                 return False
 
-                # # If the trajectory solutions was not done at any point, skip the trajectory completely
-                # if traj_best is None:
-                #     return False
+            # Restore the obs ids
+            traj_status.obs_ids = [obs.obs_id for obs in traj_status.observations \
+                if obs.ignore_station is False]
+            traj_status.ign_obs_ids = [obs.obs_id for obs in traj_status.observations \
+                if obs.ignore_station is True]
 
-                # # Otherwise, use the best trajectory solution until the solving failed
-                # else:
-                #     log.info("Using previously estimated best trajectory...")
-                #     traj_status = traj_best
+            # If there are only two active stations, make sure to reject solutions which have stations with
+            #   residuals higher than the maximum limit (the ignored observations are kept for bookkeeping)
+            active_observations = [obstmp for obstmp in traj_status.observations if not obstmp.ignore_station]
+            if len(active_observations) == 2:
+                if np.any([(obstmp.ang_res_std > np.radians(self.traj_constraints.max_arcsec_err/3600)) \
+                        for obstmp in active_observations]):
 
+                    ref_dt = jd2Date(min([met_obs.jdt_ref for met_obs in traj.observations]), dt_obj=True)
+                    traj_status.obs_ids = [obs.obs_id for obs in traj_status.observations \
+                        if obs.ignore_station is False]
+                    traj_status.ign_obs_ids = [obs.obs_id for obs in traj_status.observations \
+                        if obs.ignore_station is True]
+                    log.info("2 station only solution, one station has an error above the maximum limit, " \
+                        "skipping!")
 
-            # If there are only two stations, make sure to reject solutions which have stations with 
-            #   residuals higher than the maximum limit
-            if len(traj_status.observations) == 2:
-                if np.any([(obstmp.ang_res_std > np.radians(self.traj_constraints.max_arcsec_err/3600)) 
-                        for obstmp in traj_status.observations]):
-
-                    log.info("2 station only solution, one station has an error above the maximum limit, skipping!")
-
-                    # Add the trajectory to the list of failed trajectories
-                    self.dh.addTrajectory(traj_status, failed_jdt_ref=jdt_ref)
-
+                    log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
+                    traj.cand_id = saved_cand_id
+                    self.dh.addTrajectory(traj_status, failed_jdt_ref=jdt_ref, verbose=verbose)
                     return False
 
 
@@ -896,7 +1040,7 @@ class TrajectoryCorrelator(object):
             traj = traj_status
 
         # if we're only doing the simple solution, then print the results
-        if mcmode == 1:
+        if mcmode == MCMODE_PHASE1:
             # Only proceed if the orbit could be computed
             if traj.orbit.ra_g is not None:
                 # Update trajectory file name
@@ -912,18 +1056,23 @@ class TrajectoryCorrelator(object):
                 else:
                     shower_code = shower_obj.IAU_code
                 log.info("Shower: {:s}".format(shower_code))
+
+        if mcmode & MCMODE_PHASE1:
             successful_traj_fit = True
             log.info('finished initial solution')
 
-        ##### end of simple soln phase 
-        ##### now run the Monte-carlo phase, if the mcmode is 0 (do both) or 2 (mc-only)
-        if mcmode == 0 or mcmode == 2: 
-            if mcmode == 2:
-                traj_status = traj
+        ### Run the Monte Carlo phase if mcmode includes MCMODE_PHASE2 ###
+        if mcmode & MCMODE_PHASE2:
 
-            # save the traj in case we need to clean it up
-            save_traj = traj
-                
+            # Skip the Monte Carlo run if the trajectory was already removed or replaced since it was loaded
+            if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
+                and self.dh.isSupersededTrajectory(saved_traj_id, \
+                obs_ids=saved_obs_ids if saved_obs_ids else None):
+                log.info("{} was removed before the Monte Carlo run, skipping".format(saved_traj_id))
+                return False
+
+            traj_status = traj
+
             # Only proceed if the orbit could be computed
             if traj.orbit.ra_g is not None:
 
@@ -932,7 +1081,7 @@ class TrajectoryCorrelator(object):
                 log.info("Stable set of observations found, computing uncertainties using Monte Carlo...")
 
                 # Init a new trajectory object (make sure to use the new reference Julian date)
-                traj = self.initTrajectory(traj_status.jdt_ref, mc_runs, verbose=False)
+                traj = self.initTrajectory(traj_status.jdt_ref, mc_runs, verbose=verbose)
 
                 # Enable Monte Carlo
                 traj.monte_carlo = True
@@ -945,7 +1094,7 @@ class TrajectoryCorrelator(object):
                 # Don't do this in mc-only mode since phase1 has already selected the stations and we could 
                 # create duplicate orbits if we now exclude some stations from the solution
                 # TODO should we do this here *at all* ? 
-                if len(non_ignored_observations) > self.traj_constraints.max_stations and mcmode != 2:
+                if len(non_ignored_observations) > self.traj_constraints.max_stations and mcmode != MCMODE_PHASE2:
 
                     # Sort the observations by residuals (smallest first)
                     # TODO: implement better sorting algorithm
@@ -978,7 +1127,6 @@ class TrajectoryCorrelator(object):
                 except ValueError as e:
                     log.info("Error during trajectory estimation!")
                     print(e)
-                    self.dh.cleanupPhase2TempPickle(save_traj)
                     return False
 
 
@@ -986,10 +1134,13 @@ class TrajectoryCorrelator(object):
                 if traj_status is None:
 
                     # Add the trajectory to the list of failed trajectories
-                    if mcmode != 2:
-                        self.dh.addTrajectory(traj, failed_jdt_ref=jdt_ref)
-                    log.info('Trajectory failed to solve')
-                    self.dh.cleanupPhase2TempPickle(save_traj)
+                    if mcmode != MCMODE_PHASE2:
+                        traj.obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is False]
+                        traj.ign_obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is True]
+                        traj.cand_id = saved_cand_id
+                        self.dh.addTrajectory(traj, failed_jdt_ref=jdt_ref, verbose=verbose)
+                    ref_dt = jd2Date(min([met_obs.jdt_ref for met_obs in traj.observations]), dt_obj=True)
+                    log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
                     return False
 
 
@@ -1002,7 +1153,6 @@ class TrajectoryCorrelator(object):
                     log.info("Average velocity outside range: {:.1f} < {:.1f} < {:.1f} km/s, skipping...".format(self.traj_constraints.v_avg_min, 
                         traj.orbit.v_avg/1000, self.traj_constraints.v_avg_max))
 
-                    self.dh.cleanupPhase2TempPickle(save_traj)
                     return False
 
 
@@ -1010,14 +1160,12 @@ class TrajectoryCorrelator(object):
                 for obs in traj.observations:
                     if (obs.rbeg_ele is None) and (not obs.ignore_station):
                         log.info("Heights from observations failed to be estimated!")
-                        self.dh.cleanupPhase2TempPickle(save_traj)
                         return False
 
 
                 # Check that the orbit could be computed
                 if traj.orbit.ra_g is None:
                     log.info("The orbit could not be computed!")
-                    self.dh.cleanupPhase2TempPickle(save_traj)
                     return False
 
                 # Set the trajectory fit as successful
@@ -1042,38 +1190,106 @@ class TrajectoryCorrelator(object):
 
             else:
                 log.info("The orbit could not be computed!")
-                self.dh.cleanupPhase2TempPickle(save_traj)
                 return False
 
 
 
-        # Save the trajectory if successful. 
+        # A local Monte Carlo solution of a trajectory which was removed or replaced while it ran is discarded
+        #   before any files are touched, as a rebuilt trajectory may use the same output folder
+        if successful_traj_fit and (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
+            and self.dh.isSupersededTrajectory(saved_traj_id, \
+            obs_ids=saved_obs_ids if saved_obs_ids else None):
+            log.info("{} was removed during the Monte Carlo run, discarding the solution".format(saved_traj_id))
+            return False
+
+        # Save the trajectory if successful
         if successful_traj_fit:
-            # restore the original traj_id so that the phase1 and phase 2 results use the same ID
-            if mcmode == 2:
+            # Restore the original traj_id so that the phase1 and phase 2 results use the same ID
+            if mcmode == MCMODE_PHASE2:
                 traj.traj_id = saved_traj_id
                 traj.phase_1_only = False
+                if (orig_traj is not None) and hasattr(orig_traj, 'phase1_input_name'):
+                    traj.phase1_input_name = orig_traj.phase1_input_name
 
-            if mcmode == 1:
+            # Solutions without the Monte Carlo phase (modes 1 and 5) are phase 1 only
+            if (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2):
                 traj.phase_1_only = True
 
+            # Store the observation IDs before supersession checks and saving in every mode
+            traj.obs_ids = [obs.obs_id for obs in traj.observations \
+                if (obs.ignore_station is False) and (getattr(obs, 'obs_id', None) is not None)]
+            traj.ign_obs_ids = [obs.obs_id for obs in traj.observations \
+                if (obs.ignore_station is True) and (getattr(obs, 'obs_id', None) is not None)]
+            traj.ign_obs_ids += [obs_id for obs_id in initial_ign_obs_ids \
+                if (obs_id not in traj.ign_obs_ids) and (obs_id not in traj.obs_ids)]
+
+            traj.cand_id = saved_cand_id
+
+            # Defer or reject stale local non-MC results before overwriting an existing superset or claimed
+            #   solution
+            if (mcmode != MCMODE_PHASE2) and (not getattr(self.dh, 'isRemoteChild', lambda: False)()):
+                traj_db = getattr(self.dh, 'trajectory_db', None)
+                orig_tid = getattr(orig_traj, 'traj_id', None) if orig_traj is not None else None
+                claim_blocked = (traj_db is not None) and hasattr(traj_db, 'isBlockedByLiveClaim') \
+                    and traj_db.isBlockedByLiveClaim(traj, orig_traj_id=orig_tid)
+                if claim_blocked:
+                    log.info("{} is blocked by a live processing claim, deferring".format( \
+                        getattr(traj, 'traj_id', '')))
+                    self.last_solve_deferred = True
+                    return False
+
+                db_rejected = (traj_db is not None) and hasattr(traj_db, 'isTrajectoryRejected') \
+                    and traj_db.isTrajectoryRejected(traj)
+                superseded = False
+                if (not db_rejected) and hasattr(self.dh, 'generateTrajOutputDirectoryPath') \
+                    and hasattr(self.dh, 'isSupersededUpload'):
+                    try:
+                        target_pickle = os.path.join( \
+                            self.dh.generateTrajOutputDirectoryPath(traj, make_dirs=False), \
+                            traj.file_name + '_trajectory.pickle')
+                        superseded = self.dh.isSupersededUpload(traj, target_pickle)
+                    except Exception:
+                        superseded = False
+                if db_rejected or superseded:
+                    log.info("{} was superseded by an existing solution, discarding".format( \
+                        getattr(traj, 'traj_id', '')))
+                    return False
+
             if orig_traj:
-                log.info(f"Removing the previous solution {os.path.dirname(orig_traj.traj_file_path)} ...")
-                self.dh.removeTrajectory(orig_traj)
-                traj.pre_mc_longname = os.path.split(self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1] 
+                log.info("Removing the previous solution {} ...".format( \
+                    os.path.dirname(orig_traj.traj_file_path)))
+                remove_old_phase1 = (mcmode != MCMODE_PHASE2)
+                orig_traj.pre_mc_longname = os.path.split( \
+                    self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+                self.dh.removeTrajectory(orig_traj, remove_phase1=remove_old_phase1)
 
+                traj.pre_mc_longname = os.path.split( \
+                    self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+
+            # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage, whereas a
+            #   solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a phase1 input
+            manage_phase1 = bool((mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2))
+
+            # A new solution is saved, then recorded in the database, and only then queued for the Monte Carlo
+            #   stage, so the clean-up never sees a row without its files and the Monte Carlo stage (local or
+            #   remote) always finds the row
             log.info('Saving trajectory....')
+            self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, save_phase1=manage_phase1, \
+                publish_phase1=(mcmode == MCMODE_PHASE2))
 
-            self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots)
-            if mcmode != 2:
-                # we do not need to update the database for phase2 
+            if mcmode != MCMODE_PHASE2:
                 log.info('Updating database....')
-                self.dh.addTrajectory(traj)
+                self.dh.addTrajectory(traj, verbose=verbose)
+                if matched_obs is not None:
+                    self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
+                self.dh.publishPhase1Input(traj, save_phase1=manage_phase1, verbose=verbose)
 
-            # Mark observations as paired in a trajectory if fit successful
-            if mcmode != 2 and matched_obs is not None: 
-                for _, met_obs_temp, _ in matched_obs:
-                    self.dh.markObservationAsPaired(met_obs_temp)
+            # A Monte Carlo solution only updates the existing row (a child node leaves it to the parent,
+            #   which
+            #   updates it when the upload arrives)
+            if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()):
+                log.info('Updating database....')
+                self.dh.updateTrajectoryAfterMC(traj, verbose=verbose)
         else:
             log.info('unable to fit trajectory')
 
@@ -1081,8 +1297,143 @@ class TrajectoryCorrelator(object):
 
 
 
-    def run(self, event_time_range=None, bin_time_range=None, mcmode=0):
-        """ Run meteor correlation using available data. 
+    def mergeBrokenCandidates(self, candidate_trajectories):
+        """ Merge candidate trajectories which share observations. Candidates are merged in groups, so a
+            candidate which shares observations with any member joins the whole group. Two candidates
+            which share two or more observations are always merged, and those which share only one
+            observation are merged only if their mean intersecting planes radiants are close.
+
+        Arguments:
+            candidate_trajectories: [list] Candidates, each a list of [obs, met_obs, plane_intersection]
+                entries.
+
+        Return:
+            (merged_candidate_trajectories, total_obs_used):
+                - merged_candidate_trajectories: [list] Merged candidates, each observation only once.
+                - total_obs_used: [int] Number of observations in all merged candidates.
+        """
+
+        log.info("")
+        log.info("---------------------------")
+        log.info("3) MERGING BROKEN OBSERVATIONS")
+        log.info("---------------------------")
+        log.info("Initially {:d} candidates".format(len(candidate_trajectories)))
+
+        n_cand = len(candidate_trajectories)
+
+        # Take the time of the reference observation of each candidate, which is the last entry
+        cand_dts = [traj_cand[-1][1].mean_dt for traj_cand in candidate_trajectories]
+        cand_ids = [set(entry[1].id for entry in traj_cand) for traj_cand in candidate_trajectories]
+
+        # Compute the mean intersecting planes radiant of each candidate
+        cand_radiants = []
+        for traj_cand in candidate_trajectories:
+            plane_radiants = [entry[2].radiant_eq for entry in traj_cand]
+            cand_radiants.append((meanAngle([ra for ra, _ in plane_radiants]), \
+                np.mean([dec for _, dec in plane_radiants])))
+
+        # Group the candidates with a union-find structure
+        parents = list(range(n_cand))
+
+        def findRoot(k):
+            while parents[k] != k:
+                parents[k] = parents[parents[k]]
+                k = parents[k]
+            return k
+
+        # Visit the candidates in time order so the search can stop beyond the time window
+        time_order = sorted(range(n_cand), key=lambda k: cand_dts[k])
+        for pos, i in enumerate(time_order):
+            for j in time_order[(pos + 1):]:
+
+                # Stop the search beyond the time window
+                if (cand_dts[j] - cand_dts[i]).total_seconds() > self.traj_constraints.max_toffset:
+                    break
+
+                # Only candidates which share observations can be merged
+                n_shared = len(cand_ids[i] & cand_ids[j])
+                if n_shared == 0:
+                    continue
+
+                # With only one shared observation, also require the radiants to be close
+                if n_shared == 1:
+
+                    ra_i, dec_i = cand_radiants[i]
+                    ra_j, dec_j = cand_radiants[j]
+                    rad_dist = np.degrees(angleBetweenSphericalCoords(dec_i, ra_i, dec_j, ra_j))
+                    if rad_dist > self.traj_constraints.max_merge_radiant_angle:
+                        continue
+
+                # Join the groups of both candidates
+                root_i, root_j = findRoot(i), findRoot(j)
+                if root_i != root_j:
+                    parents[max(root_i, root_j)] = min(root_i, root_j)
+
+        # Collect the groups, keeping the order of the candidates
+        groups = {}
+        for k in range(n_cand):
+            groups.setdefault(findRoot(k), []).append(k)
+
+        group_candidates = []
+        for root in sorted(groups.keys()):
+
+            members = groups[root]
+
+            # Add every observation only once, as the first candidate which used it saw it
+            merged_candidate = []
+            added_ids = set()
+            for k in members:
+                for entry in candidate_trajectories[k]:
+                    if entry[1].id not in added_ids:
+                        merged_candidate.append(entry)
+                        added_ids.add(entry[1].id)
+
+            if len(members) > 1:
+                log.info("")
+                log.info("------")
+                log.info("Merged {:d} candidates at {:s}".format(len(members), str(cand_dts[members[0]])))
+                log.info("Stations: {:s}".format(", ".join(sorted(entry[1].station_code \
+                    for entry in merged_candidate))))
+
+            group_candidates.append(merged_candidate)
+
+        # An observation shared by groups which were not merged (one shared observation, distant radiants) is
+        #   kept only in the group with the most observations, so it does not end up in two trajectories
+        obs_groups = {}
+        for g, merged_candidate in enumerate(group_candidates):
+            for entry in merged_candidate:
+                obs_groups.setdefault(entry[1].id, []).append(g)
+
+        for obs_id, group_list in obs_groups.items():
+            if len(group_list) < 2:
+                continue
+
+            # Prefer the group with more observations, breaking ties by largest convergence angle
+            keep_group = max(group_list, key=lambda g: (len(group_candidates[g]), \
+                max(getattr(entry[2], 'conv_angle', 0.0) for entry in group_candidates[g]), -g))
+            for g in group_list:
+                if g != keep_group:
+                    group_candidates[g] = [entry for entry in group_candidates[g] if entry[1].id != obs_id]
+                    log.info("Observation {:s} kept only in one candidate".format(str(obs_id)))
+
+        # Keep only the candidates which still have observations from at least two stations
+        merged_candidate_trajectories = []
+        total_obs_used = 0
+        for merged_candidate in group_candidates:
+            if len(set(entry[1].station_code for entry in merged_candidate)) < 2:
+                continue
+
+            merged_candidate_trajectories.append(merged_candidate)
+            total_obs_used += len(merged_candidate)
+
+        log.info("After merging, there are {:d} candidates".format(len(merged_candidate_trajectories)))
+
+        return merged_candidate_trajectories, total_obs_used
+
+
+
+    def run(self, event_time_range=None, bin_time_range=None, mcmode=MCMODE_ALL, verbose=False):
+        """ Run meteor correlation using available data.
 
         Keyword arguments:
             event_time_range: [list] A list of two datetime objects. These are times between which
@@ -1090,52 +1441,48 @@ class TrajectoryCorrelator(object):
             mcmode: [int] flag to indicate whether or not to run monte-carlos
         """
 
-        # a bit of logging to let readers know what we're doing
-        if mcmode == 2: 
-            mcmodestr = ' - MONTE CARLO STAGE'
-        elif mcmode == 1:
-            mcmodestr = ' - SIMPLE STAGE'
-        else:
-            mcmodestr = ' '
+        # A bit of logging to let readers know what we're doing
+        mcmodestr = getMcModeStr(mcmode, strtype=1)
 
-        if mcmode != 2:
-            # Get unpaired observations, filter out observations with too little points and sort them by time
-            unpaired_observations_all = self.dh.getUnpairedObservations()
-            unpaired_observations_all = [mettmp for mettmp in unpaired_observations_all 
-                if len(mettmp.data) >= self.traj_constraints.min_meas_pts]
-            unpaired_observations_all = sorted(unpaired_observations_all, key=lambda x: x.reference_dt)
+        if mcmode != MCMODE_PHASE2:
+            if mcmode & MCMODE_CANDS:
+                # Get unpaired observations, filter out observations with too few points and sort them by time
+                unpaired_observations_all = self.dh.getUnpairedObservations()
+                unpaired_observations_all = [mettmp for mettmp in unpaired_observations_all \
+                    if len(mettmp.data) >= self.traj_constraints.min_meas_pts]
+                unpaired_observations_all = sorted(unpaired_observations_all, key=lambda x: x.reference_dt)
 
-            # Remove all observations done prior to 2000, to weed out those with bad time
-            unpaired_observations_all = [met_obs for met_obs in unpaired_observations_all 
-                if met_obs.reference_dt > datetime.datetime(2000, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)]
+                # Remove all observations done prior to 2000, to weed out those with bad time
+                unpaired_observations_all = [met_obs for met_obs in unpaired_observations_all \
+                    if met_obs.reference_dt > datetime.datetime(2000, 1, 1, 0, 0, 0, \
+                        tzinfo=datetime.timezone.utc)]
 
-            # Normalize all reference times and time data so that the reference time is at t = 0 s
-            for met_obs in unpaired_observations_all:
+                # Normalize all reference times and time data so that the reference time is at t = 0 s
+                for met_obs in unpaired_observations_all:
+                    normalizeObservationTimes(met_obs)
+            else:
+                event_time_range = self.dh.dt_range
 
-                # Correct the reference time
-                t_zero = met_obs.data[0].time_rel
-                met_obs.reference_dt = met_obs.reference_dt + datetime.timedelta(seconds=t_zero)
-
-                # Normalize all observation times so that the first time is t = 0 s
-                for i in range(len(met_obs.data)):
-                    met_obs.data[i].time_rel -= t_zero
-
-
-            
             # If the time range was given, only use the events in that time range
             if event_time_range:
                 dt_beg, dt_end = event_time_range
                 dt_bin_list = [event_time_range]
 
             # Otherwise, generate bins of datetimes for faster processing
-            # Data will be divided into time bins, so the pairing function doesn't have to go pair many
+            #   Data will be divided into time bins, so the pairing function doesn't have to go pair many
             #   observations at once and keep all pairs in memory
             else:
-                dt_beg = unpaired_observations_all[0].reference_dt
-                dt_end = unpaired_observations_all[-1].reference_dt
+                if mcmode & MCMODE_CANDS:
+                    dt_beg = unpaired_observations_all[0].reference_dt
+                    dt_end = unpaired_observations_all[-1].reference_dt
+                    bin_days = 0.25
+                else:
+                    dt_beg, dt_end = self.dh.dt_range
+                    bin_days = 1
+
                 dt_bin_list = generateDatetimeBins(
                     dt_beg, dt_end, 
-                    bin_days=1, utc_hour_break=12, tzinfo=datetime.timezone.utc, reverse=False
+                    bin_days=bin_days, utc_hour_break=12, tzinfo=datetime.timezone.utc, reverse=False \
                 )
                 
         else:
@@ -1153,433 +1500,603 @@ class TrajectoryCorrelator(object):
         log.info("---------------------------------")
         log.info("")
 
+        log.info('mcmode is {}'.format(mcmodestr))
 
         # Go though all time bins and split the list of observations
         for bin_beg, bin_end in dt_bin_list:
             # Counter for the total number of solved trajectories in this bin
             traj_solved_count = 0
+            pending_rebuilds = []
+            cand_orig_rebuilds = {}
 
             # if we're in MC mode 0 or 1 we have to find the candidate trajectories
-            if mcmode < 2:
-                log.info("")
-                log.info("-----------------------------------")
-                log.info("  PAIRING TRAJECTORIES IN TIME BIN:")
-                log.info("    BIN BEG: {:s} UTC".format(str(bin_beg)))
-                log.info("    BIN END: {:s} UTC".format(str(bin_end)))
-                log.info("-----------------------------------")
-                log.info("")
-
-
-                # Select observations in the given time bin
-                unpaired_observations = [met_obs for met_obs in unpaired_observations_all 
-                    if (met_obs.reference_dt >= bin_beg) and (met_obs.reference_dt <= bin_end)]
-
-                log.info(f'Analysing {len(unpaired_observations)} observations...')
-
-                ### CHECK FOR PAIRING WITH PREVIOUSLY ESTIMATED TRAJECTORIES ###
-
-                log.info("")
-                log.info("--------------------------------------------------------------------------")
-                log.info("    1) CHECKING IF PREVIOUSLY ESTIMATED TRAJECTORIES HAVE NEW OBSERVATIONS")
-                log.info("--------------------------------------------------------------------------")
-                log.info("")
-
-                # Get a list of all already computed trajectories within the given time bin
-                #   Reduced trajectory objects are returned
-                
-                if bin_time_range:
-                    # restrict checks to the bin range supplied to run() plus a day to allow for data upload times
-                    log.info(f'Getting computed trajectories for bin {str(bin_time_range[0])} to {str(bin_time_range[1])}')
-                    computed_traj_list = self.dh.getComputedTrajectories(datetime2JD(bin_time_range[0]), datetime2JD(bin_time_range[1])+1)
-                else:
-                    # use the current bin. 
-                    log.info(f'Getting computed trajectories for {str(bin_beg)} to {str(bin_end)}')
-                    computed_traj_list = self.dh.getComputedTrajectories(datetime2JD(bin_beg), datetime2JD(bin_end))
-
-                # Find all unpaired observations that match already existing trajectories
-                for traj_reduced in computed_traj_list:
-
-                    # If the trajectory already has more than the maximum number of stations, skip it
-                    if len(traj_reduced.participating_stations) >= self.traj_constraints.max_stations:
-
-                        log.info(
-                            "Trajectory {:s} has already reached the maximum number of stations, "
-                            "skipping...".format(
-                                str(jd2Date(traj_reduced.jdt_ref, dt_obj=True, tzinfo=datetime.timezone.utc))))
-
-                        # TODO DECIDE WHETHER WE ACTUALLY WANT TO DO THIS
-                        # the problem is that we could end up with unpaired observations that form a new trajectory instead of
-                        # being added to an existing one
-                        continue
-                
-                    # Get all unprocessed observations which are close in time to the reference trajectory
-                    traj_time_pairs = self.dh.getTrajTimePairs(traj_reduced, unpaired_observations, 
-                        self.traj_constraints.max_toffset)
-
-                    # Skip trajectory if there are no new observations
-                    if not traj_time_pairs:
-                        continue
-
-
+            if mcmode != MCMODE_PHASE2:
+                # We are in candidatemode mode 0 or 1 and want to find candidates
+                if mcmode & MCMODE_CANDS:
                     log.info("")
-                    log.info("Checking trajectory at {:s} in countries: {:s}".format( 
-                        str(jd2Date(traj_reduced.jdt_ref, dt_obj=True, tzinfo=datetime.timezone.utc)), 
-                        ", ".join(list(set([stat_id[:2] for stat_id in traj_reduced.participating_stations])))))
-                    log.info("--------")
+                    log.info("-----------------------------------")
+                    log.info("0)  PAIRING TRAJECTORIES IN TIME BIN:")
+                    log.info("    BIN BEG: {:s} UTC".format(str(bin_beg)))
+                    log.info("    BIN END: {:s} UTC".format(str(bin_end)))
+                    log.info("-----------------------------------")
+                    log.info("")
 
 
-                    # Filter out bad matches and only keep the good ones
-                    candidate_observations = []
-                    traj_full = None
-                    skip_traj_check = False
-                    for met_obs in traj_time_pairs:
+                    # Select observations in the given time bin, with a margin on both sides
+                    bin_margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN)
+                    unpaired_observations = [met_obs for met_obs in unpaired_observations_all \
+                        if (met_obs.reference_dt >= bin_beg - bin_margin) \
+                        and (met_obs.reference_dt <= bin_end + bin_margin)]
 
-                        log.info("Candidate observation: {:s}".format(met_obs.station_code))
+                    # This run keeps the candidates which begin in its part of the bin. The observations
+                    #   from the
+                    #   margins only complete them, the candidates beginning outside are kept by another run
+                    own_beg, own_end = bin_beg, bin_end
+                    if bin_time_range:
+                        own_beg = max(own_beg, bin_time_range[0])
+                        own_end = min(own_end, bin_time_range[1])
 
-                        platepar = self.dh.getPlatepar(met_obs)
+                    total_unpaired = len(unpaired_observations)
+                    log.info('Analysing {} observations in this bucket...'.format(total_unpaired))
+                    num_obs_paired = 0
 
-                        # Check that the trajectory beginning and end are within the distance limit
-                        if not self.trajectoryRangeCheck(traj_reduced, platepar):
-                            continue
+                    # List of all candidate trajectories and pending trajectory rebuilds
+                    candidate_trajectories = []
+                    pending_rebuilds = []
+                    cand_orig_rebuilds = {}
 
-
-                        # Check that the trajectory is within the field of view
-                        if not self.trajectoryInFOV(traj_reduced, platepar):
-                            continue
-
-
-                        # Load the full trajectory object
-                        if traj_full is None:
-                            traj_full = self.dh.loadFullTraj(traj_reduced)
-
-                            # If the full trajectory couldn't be loaded, skip checking this trajectory
-                            if traj_full is None:
-                                
-                                skip_traj_check = True
-                                break
-
-
-                        ### Do a rough trajectory solution and perform a quick quality control ###
-
-                        # Init observation object using the new meteor observation
-                        obs_new = self.initObservationsObject(met_obs, platepar, 
-                            ref_dt=jd2Date(traj_reduced.jdt_ref, dt_obj=True, tzinfo=datetime.timezone.utc))
-
-
-                        # Get an observation from the trajectory object with the maximum convergence angle to
-                        #   the reference observations
-                        obs_traj_best = None
-                        qc_max = 0.0
-                        for obs_tmp in traj_full.observations:
-                            
-                            # Compute the plane intersection between the new and one of trajectory observations
-                            pi = PlaneIntersection(obs_new, obs_tmp)
-
-                            # Take the observation with the maximum convergence angle
-                            if (obs_traj_best is None) or (pi.conv_angle > qc_max):
-                                qc_max = pi.conv_angle
-                                obs_traj_best = obs_tmp
-
-
-                        # Do a quick trajectory solution and perform sanity checks
-                        plane_intersection = self.quickTrajectorySolution(obs_traj_best, obs_new)
-                        if plane_intersection is None:
-                            continue
-
-                        ### ###
-
-                        candidate_observations.append([obs_new, met_obs])
-
-
-                    # Skip the candidate trajectory if it couldn't be loaded from disk
-                    if skip_traj_check:
-                        continue
-
-
-                    # If there are any good new observations, add them to the trajectory and re-run the solution
-                    if candidate_observations:
-
-                        log.info("Recomputing trajectory with new observations from stations:")
-
-                        # Add new observations to the trajectory object
-                        for obs_new, _ in candidate_observations:
-                            log.info(obs_new.station_id)
-                            traj_full.infillWithObs(obs_new)
-
-
-                        # Re-run the trajectory fit
-                        # pass in orig_traj here so that it can be deleted from disk if the new solution succeeds
-                        successful_traj_fit = self.solveTrajectory(traj_full, traj_full.mc_runs, mcmode=mcmode, orig_traj=traj_reduced)
-                        
-                        # If the new trajectory solution succeeded, remove the now-paired observations
-                        if successful_traj_fit:
-
-                            log.info("Remove paired observations from the processing list...")
-                            for _, met_obs_temp in candidate_observations:
-                                self.dh.markObservationAsPaired(met_obs_temp)
-                                unpaired_observations.remove(met_obs_temp)
-
-                        else:
-                            log.info("New trajectory solution failed, keeping the old trajectory...")
-
-                ### ###
-
-
-                log.info("")
-                log.info("-------------------------------------------------")
-                log.info("    2) PAIRING OBSERVATIONS INTO NEW TRAJECTORIES")
-                log.info("-------------------------------------------------")
-                log.info("")
-
-                # List of all candidate trajectories
-                candidate_trajectories = []
-
-                # Go through all unpaired and unprocessed meteor observations
-                for met_obs in unpaired_observations:
-
-                    # Skip observations that were processed in the meantime
-                    if met_obs.processed:
-                        continue
-
-                    # Get station platepar
-                    reference_platepar = self.dh.getPlatepar(met_obs)
-                    obs1 = self.initObservationsObject(met_obs, reference_platepar)
-
-
-                    # Keep a list of observations which matched the reference observation
-                    matched_observations = []
-
-                    # Find all meteors from other stations that are close in time to this meteor
-                    plane_intersection_good = None
-                    time_pairs = self.dh.findTimePairs(met_obs, unpaired_observations, 
-                        self.traj_constraints.max_toffset)
-                    for met_pair_candidate in time_pairs:
+                    ### CHECK FOR PAIRING WITH PREVIOUSLY CREATED CANDIDATES OR ESTIMATED TRAJECTORIES ###
+                    if total_unpaired > 0:
 
                         log.info("")
-                        log.info("Processing pair:")
-                        log.info("{:s} and {:s}".format(met_obs.station_code, met_pair_candidate.station_code))
-                        log.info("{:s} and {:s}".format(str(met_obs.reference_dt), str(met_pair_candidate.reference_dt)))
-                        log.info("-----------------------")
+                        log.info("--------------------------------------------------------------------------")
+                        log.info("    1b) CHECKING IF PREVIOUSLY ESTIMATED TRAJECTORIES HAVE NEW " \
+                            "OBSERVATIONS")
+                        log.info("--------------------------------------------------------------------------")
+                        log.info("")
 
-                        ### Check if the stations are close enough and have roughly overlapping fields of view ###
+                        # Get a list of all already computed trajectories within the given time bin
+                        #   Reduced trajectory objects are returned
 
-                        # Get candidate station platepar
-                        candidate_platepar = self.dh.getPlatepar(met_pair_candidate)
-
-                        # Check if the stations are within range
-                        if not self.stationRangeCheck(reference_platepar, candidate_platepar):
-                            continue
-
-                        # Check the FOV overlap
-                        if not self.checkFOVOverlap(reference_platepar, candidate_platepar):
-                            log.info("Station FOV does not overlap: {:s} and {:s}".format(met_obs.station_code, 
-                                met_pair_candidate.station_code))
-                            continue
-
-                        ### ###
-
-
-
-                        ### Do a rough trajectory solution and perform a quick quality control ###
-
-                        # Init observations
-                        obs2 = self.initObservationsObject(met_pair_candidate, candidate_platepar, 
-                            ref_dt=met_obs.reference_dt)
-
-                        # Do a quick trajectory solution and perform sanity checks
-                        plane_intersection = self.quickTrajectorySolution(obs1, obs2)
-                        if plane_intersection is None:
-                            continue
-
+                        if bin_time_range:
+                            # Restrict checks to the bin range supplied to run() plus a day to allow for
+                            #   data upload times
+                            log.info('Getting computed trajectories for bin {} to {}'.format( \
+                                str(bin_time_range[0]), str(bin_time_range[1])))
+                            computed_traj_list = self.dh.getComputedTrajectories( \
+                                datetime2JD(bin_time_range[0]), datetime2JD(bin_time_range[1]) + 1, \
+                                inc_processing=True)
                         else:
-                            plane_intersection_good = plane_intersection
+                            # Use the current bin
+                            log.info('Getting computed trajectories for {} to {}'.format(str(bin_beg), \
+                                str(bin_end)))
+                            computed_traj_list = self.dh.getComputedTrajectories( \
+                                datetime2JD(bin_beg), datetime2JD(bin_end), inc_processing=True)
 
-                        ### ###
+                        # Find all unpaired observations that match already existing trajectories
+                        for traj_reduced in computed_traj_list:
+                            # Save the candidate ID
+                            cand_id = None
+                            if hasattr(traj_reduced, 'cand_id'):
+                                cand_id = traj_reduced.cand_id
 
-                        matched_observations.append([obs2, met_pair_candidate, plane_intersection])
+                            # If the trajectory already has more than the maximum number of stations, skip it
+                            if len(traj_reduced.participating_stations) >= self.traj_constraints.max_stations:
+
+                                log.info( \
+                                    "Trajectory {:s} has already reached the maximum number of stations, " \
+                                    "skipping...".format(str(jd2Date(traj_reduced.jdt_ref, dt_obj=True, \
+                                        tzinfo=datetime.timezone.utc))))
+
+                                # NOTE: skipping trajectories at max_stations may let extra observations
+                                #   form a separate trajectory
+                                continue
+
+                            # Get all unprocessed observations which are close in time to the reference
+                            #   trajectory
+                            traj_time_pairs = self.dh.getTrajTimePairs(traj_reduced, unpaired_observations, \
+                                self.traj_constraints.max_toffset)
+
+                            # Skip trajectory if there are no new observations
+                            if not traj_time_pairs:
+                                continue
+
+                            # Skip trajectory if all nearby unpaired observations already failed to extend it
+                            rejected_ids = self._getRejectedRebuildObs(getattr(traj_reduced, 'traj_id', None))
+                            if rejected_ids \
+                                and all(met_obs.id in rejected_ids for met_obs in traj_time_pairs):
+                                continue
 
 
-
-                    # If there are no matched observations, skip it
-                    if len(matched_observations) == 0:
-
-                        if len(time_pairs) > 0:
                             log.info("")
-                            log.info(" --- NO MATCH ---")
+                            log.info("Checking trajectory at {:s} in countries: {:s}".format( \
+                                str(jd2Date(traj_reduced.jdt_ref, dt_obj=True, \
+                                    tzinfo=datetime.timezone.utc)), \
+                                ", ".join(list(set([stat_id[:2] for stat_id in traj_reduced.participating_stations])))))
+                            log.info("--------")
 
-                        continue
+                            # Filter out bad matches and only keep the good ones
+                            candidate_observations = []
+                            traj_full = None
+                            skip_traj_check = False
+                            for met_obs in traj_time_pairs:
 
-                    # Skip if there are not good plane intersections
-                    if plane_intersection_good is None:
-                        continue
+                                log.info("Candidate observation: {:s}".format(met_obs.station_code))
 
-                    # Add the first observation to matched observations
-                    matched_observations.append([obs1, met_obs, plane_intersection_good])
+                                platepar = self.dh.getPlatepar(met_obs)
 
-
-                    # Mark observations as processed
-                    for _, met_obs_temp, _ in matched_observations:
-                        met_obs_temp.processed = True
-                        self.dh.markObservationAsProcessed(met_obs_temp)
-
-
-                    # Store candidate trajectories
-                    log.info("")
-                    log.info(" --- ADDING CANDIDATE ---")
-                    candidate_trajectories.append(matched_observations)
-
-
-
-                ### Merge all candidate trajectories which share the same observations ###
-                log.info("")
-                log.info("---------------------------")
-                log.info("MERGING BROKEN OBSERVATIONS")
-                log.info("---------------------------")
-                merged_candidate_trajectories = []
-                merged_indices = []
-                for i, traj_cand_ref in enumerate(candidate_trajectories):
-
-                    # Skip candidate trajectories that have already been merged
-                    if i in merged_indices:
-                        continue
-
-                    
-                    # Stop the search if the end has been reached
-                    if (i + 1) == len(candidate_trajectories):
-                        merged_candidate_trajectories.append(traj_cand_ref)
-                        break
-
-
-                    # Get the mean time of the reference observation
-                    ref_mean_dt = traj_cand_ref[0][1].mean_dt
-
-                    obs_list_ref = [entry[1] for entry in traj_cand_ref]
-                    merged_candidate = []
-
-                    # Compute the mean radiant of the reference solution
-                    plane_radiants_ref = [entry[2].radiant_eq for entry in traj_cand_ref]
-                    ra_mean_ref = meanAngle([ra for ra, _ in plane_radiants_ref])
-                    dec_mean_ref = np.mean([dec for _, dec in plane_radiants_ref])
-
-
-                    # Check for pairs
-                    found_first_pair = False
-                    for j, traj_cand_test in enumerate(candidate_trajectories[(i + 1):]):
-
-                        # Skip same observations
-                        if traj_cand_ref[0] == traj_cand_test[0]:
-                            continue
-
-
-                        # Get the mean time of the test observation
-                        test_mean_dt = traj_cand_test[0][1].mean_dt
-
-                        # Make sure the observations that are being compared are within the time window
-                        time_diff = (test_mean_dt - ref_mean_dt).total_seconds()
-                        if abs(time_diff) > self.traj_constraints.max_toffset:
-                            continue
-
-
-                        # Break the search if the time went beyond the search. This can be done as observations 
-                        #   are ordered in time
-                        if time_diff > self.traj_constraints.max_toffset:
-                            break
-
-
-
-                        # Create a list of observations
-                        obs_list_test = [entry[1] for entry in traj_cand_test]
-
-                        # Check if there any any common observations between candidate trajectories and merge them
-                        #   if that is the case
-                        found_match = False
-                        for obs1 in obs_list_ref:
-                            if obs1 in obs_list_test:
-                                found_match = True
-                                break
-
-
-                        # Compute the mean radiant of the reference solution
-                        plane_radiants_test = [entry[2].radiant_eq for entry in traj_cand_test]
-                        ra_mean_test = meanAngle([ra for ra, _ in plane_radiants_test])
-                        dec_mean_test = np.mean([dec for _, dec in plane_radiants_test])
-
-                        # Skip the mergning attempt if the estimated radiants are too far off
-                        if np.degrees(angleBetweenSphericalCoords(dec_mean_ref, ra_mean_ref, dec_mean_test, ra_mean_test)) > self.traj_constraints.max_merge_radiant_angle:
-
-                            continue
-
-
-                        # Add the candidate trajectory to the common list if a match has been found
-                        if found_match:
-
-                            ref_stations = [obs.station_code for obs in obs_list_ref]
-
-                            # Add observations that weren't present in the reference candidate
-                            for entry in traj_cand_test:
-
-                                # Make sure the added observation is not from a station that's already added
-                                if entry[1].station_code in ref_stations:
+                                # Check that the trajectory beginning and end are within the distance limit
+                                if not self.trajectoryRangeCheck(traj_reduced, platepar):
                                     continue
 
-                                if entry[1] not in obs_list_ref:
 
-                                    # Print the reference and the merged radiants
-                                    if not found_first_pair:
-                                        log.info("")
-                                        log.info("------")
-                                        log.info("Reference time: {:s}".format(str(ref_mean_dt)))
-                                        log.info("Reference stations: {:s}".format(", ".join(sorted(ref_stations))))
-                                        log.info("Reference radiant: RA = {:.2f}, Dec = {:.2f}".format(np.degrees(ra_mean_ref), np.degrees(dec_mean_ref)))
-                                        log.info("")
-                                        found_first_pair = True
-
-                                    log.info("Merging: {:s} {:s}".format(str(entry[1].mean_dt), str(entry[1].station_code)))
-                                    traj_cand_ref.append(entry)
-
-                                    log.info("Merged radiant:    RA = {:.2f}, Dec = {:.2f}".format(np.degrees(ra_mean_test), np.degrees(dec_mean_test)))
-
-                                    
+                                # Check that the trajectory is within the field of view
+                                if not self.trajectoryInFOV(traj_reduced, platepar):
+                                    continue
 
 
-                            # Mark that the current index has been processed
-                            merged_indices.append(i + j + 1)
+                                # Load the full trajectory object
+                                if traj_full is None:
+                                    traj_full = self.dh.loadFullTraj(traj_reduced)
+
+                                    # If the full trajectory couldn't be loaded, skip checking this trajectory
+                                    if traj_full is None:
+
+                                        skip_traj_check = True
+                                        break
 
 
-                    # Add the reference candidate observations to the list
-                    merged_candidate += traj_cand_ref
+                                ### Do a rough trajectory solution and perform a quick quality control ###
+
+                                # Init observation object using the new meteor observation
+                                obs_new = self.initObservationsObject(met_obs, platepar, \
+                                    ref_dt=jd2Date(traj_reduced.jdt_ref, dt_obj=True, \
+                                        tzinfo=datetime.timezone.utc))
+                                obs_new.station_code = met_obs.station_code
+                                obs_new.mean_dt = met_obs.mean_dt
+
+                                # Get an observation from the trajectory object with the maximum convergence
+                                #   angle to
+                                #   the reference observations
+                                obs_traj_best = None
+                                qc_max = 0.0
+                                for obs_tmp in traj_full.observations:
+
+                                    # Compute the plane intersection between the new and one of trajectory
+                                    #   observations
+                                    pi = PlaneIntersection(obs_new, obs_tmp)
+
+                                    # Take the observation with the maximum convergence angle
+                                    if (obs_traj_best is None) or (pi.conv_angle > qc_max):
+                                        qc_max = pi.conv_angle
+                                        obs_traj_best = obs_tmp
 
 
-                    # Add the merged observation to the final list
-                    merged_candidate_trajectories.append(merged_candidate)
+                                # Do a quick trajectory solution and perform sanity checks
+                                plane_intersection = self.quickTrajectorySolution(obs_traj_best, obs_new)
+                                if plane_intersection is None:
+                                    continue
+
+                                ### ###
+
+                                candidate_observations.append([obs_new, met_obs])
+
+
+                            # Skip the candidate trajectory if it couldn't be loaded from disk
+                            if skip_traj_check:
+                                continue
+
+                            # Skip if every passing candidate observation was already rejected for this
+                            #   trajectory and no new observation joined the set
+                            if candidate_observations and rejected_ids \
+                                and all(met_obs.id in rejected_ids for _, met_obs in candidate_observations):
+                                continue
+
+                            # A trajectory whose rebuilt candidate would begin outside the part of the bin
+                            #   this run
+                            #   keeps is left to the run which keeps it, so it is not removed without a
+                            #   replacement
+                            if candidate_observations:
+                                rebuilt_beg = min([jd2Date(traj_reduced.jdt_ref, dt_obj=True, \
+                                    tzinfo=datetime.timezone.utc)] + [met_obs.reference_dt \
+                                    for _, met_obs in candidate_observations])
+                                if not (own_beg <= rebuilt_beg < own_end):
+                                    log.info("Trajectory {:s} begins outside this run, leaving it".format( \
+                                        str(traj_reduced.traj_id)))
+                                    for _, met_obs in candidate_observations:
+                                        met_obs.held_back = True
+                                        met_obs.processed = True
+                                    continue
+
+                            # A trajectory which is being processed by a Monte Carlo run cannot be rebuilt
+                            #   now. Hold
+                            #   back its new observations so they do not form a second trajectory of the same
+                            #   meteor, and add them on a later pass, when the run is done
+                            if candidate_observations and getattr(traj_reduced, 'being_processed', False):
+                                log.info("Trajectory {:s} is being processed, holding back:".format( \
+                                    str(traj_reduced.traj_id)))
+                                for obs_new, met_obs in candidate_observations:
+                                    log.info("  {:s}".format(str(obs_new.obs_id)))
+                                    met_obs.held_back = True
+                                    met_obs.processed = True
+                                continue
+
+                            # Rebuild solutions that carry observation IDs from their raw inputs so all
+                            #   observations are paired equally, or augment legacy solutions below
+                            if candidate_observations and hasattr(traj_reduced, 'obs_ids') \
+                                and hasattr(traj_reduced, 'ign_obs_ids') \
+                                and hasattr(traj_reduced, 'cand_id') and traj_reduced.cand_id is not None:
+
+                                unpair_ids = traj_reduced.obs_ids + traj_reduced.ign_obs_ids
+
+                                # Some older trajectories may have simple numeric Obs IDs - we can't use these
+                                unusable = [x for x in unpair_ids if isinstance(x, int) or len(x) < 4]
+                                if len(unusable) == 0 and len(unpair_ids) > 0:
+                                    log.info('Potential new obs:')
+                                    for obs_new, _ in candidate_observations:
+                                        log.info('  {}'.format(obs_new.obs_id))
+
+                                    log.info('  unpairing {}'.format(unpair_ids))
+                                    self.dh.observations_db.unpairObs(unpair_ids)
+                                    tmp_processing_list, \
+                                        tmp_dt_range = self.dh.dummyProcessingList(unpair_ids)
+                                    new_unpaired = self.dh.loadUnpairedObservations(tmp_processing_list, \
+                                        dt_range=tmp_dt_range, verbose=False)
+
+                                    # Rebuild only if all observations used by the solution could be
+                                    #   reloaded (the
+                                    #   raw inputs may be gone). Otherwise pair them again and extend the
+                                    #   solution
+                                    #   instead, below
+                                    reloaded_ids = set(obs.id for obs in new_unpaired)
+                                    if not set(traj_reduced.obs_ids) <= reloaded_ids:
+                                        log.info('  the observations of {} could not be reloaded, ' \
+                                            'extending it instead'.format(traj_reduced.traj_id))
+                                        self.dh.observations_db.addPairedObservations(unpair_ids, \
+                                            [traj_reduced.jdt_ref]*len(unpair_ids))
+
+                                    else:
+
+                                        # Normalize the reloaded observations as the others, so the
+                                        #   candidate is
+                                        #   kept by the bin of its first detection
+                                        for obs in new_unpaired:
+                                            normalizeObservationTimes(obs)
+
+                                        # Re-check bin ownership using only the original trajectory's reloaded
+                                        #   observations and the proposed additions
+                                        orig_id_set = set(unpair_ids)
+                                        reloaded_orig = [obs for obs in new_unpaired if obs.id in orig_id_set]
+                                        rebuilt_beg = min(obs.reference_dt for obs in reloaded_orig \
+                                            + [met_obs for _, met_obs in candidate_observations])
+                                        if not (own_beg <= rebuilt_beg < own_end):
+                                            log.info("Trajectory {:s} begins outside this run after " \
+                                                "reload, leaving it".format(str(traj_reduced.traj_id)))
+                                            self.dh.observations_db.addPairedObservations(unpair_ids, \
+                                                [traj_reduced.jdt_ref]*len(unpair_ids))
+                                            for _, met_obs in candidate_observations:
+                                                met_obs.held_back = True
+                                                met_obs.processed = True
+                                            continue
+
+                                        unpaired_observations.extend(reloaded_orig)
+
+                                        # Defer removing the existing trajectory and candidate until a
+                                        #   replacement is formed and solved, so a failure never loses it
+                                        new_obs_ids = set(met_obs.id for _, met_obs in candidate_observations)
+                                        pending_rebuilds.append({ \
+                                            'traj_reduced': traj_reduced, \
+                                            'unpair_ids': list(unpair_ids), \
+                                            'old_active_ids': set(traj_reduced.obs_ids), \
+                                            'old_all_ids': set(unpair_ids), \
+                                            'new_obs_ids': new_obs_ids, \
+                                            'replaced': False})
+                                        continue
+
+                            # Okay, if we get to here, we have a legacy style trajectory without usable obs
+                            #   ids
+                            #   so we have to check if we can augment the old solution
+
+                            # Add any good new observations to the legacy trajectory and re-run the solution
+                            if candidate_observations:
+
+                                log.info("Recomputing trajectory with new observations:")
+
+                                # Add new observations to the trajectory object
+                                for obs_new, _ in candidate_observations:
+                                    log.info('  {}'.format(obs_new.obs_id))
+                                    traj_full.infillWithObs(obs_new)
+
+
+                                # Re-run the trajectory fit passing orig_traj and matched_obs
+                                traj_full.cand_id = cand_id
+                                traj_reduced.cand_id = cand_id
+                                augment_mcmode = MCMODE_PHASE1 | (self.dh.mc_mode & MCMODE_PHASE2)
+                                successful_traj_fit = self.solveTrajectory(traj_full, traj_full.mc_runs, \
+                                    mcmode=augment_mcmode, matched_obs=candidate_observations, \
+                                    orig_traj=traj_reduced, verbose=verbose)
+
+                                # If the new trajectory solution succeeded, remove the now-paired
+                                #   observations from the in memory list
+                                if successful_traj_fit:
+
+                                    log.info("Remove paired observations from the processing list...")
+                                    for _, met_obs_temp in candidate_observations:
+                                        unpaired_observations.remove(met_obs_temp)
+
+                                else:
+                                    log.info("New trajectory solution failed, keeping the old trajectory...")
+
+                        ### ###
+
+                        # Keep unpaired observations sorted by reference time after reloading rebuilds
+                        if pending_rebuilds:
+                            unpaired_observations = sorted(unpaired_observations, \
+                                key=lambda x: x.reference_dt)
+
+                        log.info("")
+                        log.info("-------------------------------------------------")
+                        log.info("    2) PAIRING OBSERVATIONS INTO NEW TRAJECTORIES")
+                        log.info("-------------------------------------------------")
+                        log.info("")
+
+
+                        # Go through all unpaired and unprocessed meteor observations
+                        for met_obs in unpaired_observations:
+
+                            # Skip observations that were processed in the meantime
+                            if met_obs.processed:
+                                continue
+
+                            if self.dh.checkIfObsPaired(met_obs.id, verbose=verbose):
+                                continue
+
+                            # Get station platepar
+                            reference_platepar = self.dh.getPlatepar(met_obs)
+                            obs1 = self.initObservationsObject(met_obs, reference_platepar)
+
+
+                            # Keep a list of observations which matched the reference observation
+                            matched_observations = []
+
+                            # Find all meteors from other stations that are close in time to this meteor
+                            plane_intersection_good = None
+                            time_pairs = self.dh.findTimePairs(met_obs, unpaired_observations, \
+                                self.traj_constraints.max_toffset)
+                            for met_pair_candidate in time_pairs:
+
+                                log.info("")
+                                log.info("Processing pair:")
+                                log.info("{:s} and {:s}".format(met_obs.station_code, \
+                                    met_pair_candidate.station_code))
+                                log.info("{:s} and {:s}".format(str(met_obs.reference_dt), \
+                                    str(met_pair_candidate.reference_dt)))
+                                log.info("-----------------------")
+
+                                ### Check station range and overlapping fields of view ###
+
+                                # Get candidate station platepar
+                                candidate_platepar = self.dh.getPlatepar(met_pair_candidate)
+
+                                # Check if the stations are within range
+                                if not self.stationRangeCheck(reference_platepar, candidate_platepar):
+                                    continue
+
+                                # Check the FOV overlap
+                                if not self.checkFOVOverlap(reference_platepar, candidate_platepar):
+                                    log.info("Station FOV does not overlap: {:s} and {:s}".format(met_obs.station_code, \
+                                        met_pair_candidate.station_code))
+                                    continue
+
+                                ### ###
 
 
 
-                candidate_trajectories = merged_candidate_trajectories
+                                ### Do a rough trajectory solution and perform a quick quality control ###
 
+                                # Init observations
+                                obs2 = self.initObservationsObject(met_pair_candidate, candidate_platepar, \
+                                    ref_dt=met_obs.reference_dt)
+
+                                # Do a quick trajectory solution and perform sanity checks
+                                plane_intersection = self.quickTrajectorySolution(obs1, obs2)
+                                if plane_intersection is None:
+                                    continue
+
+                                else:
+                                    plane_intersection_good = plane_intersection
+
+                                ### ###
+
+                                matched_observations.append([obs2, met_pair_candidate, plane_intersection])
+
+
+
+                            # If there are no matched observations, skip it
+                            if len(matched_observations) == 0:
+
+                                if len(time_pairs) > 0:
+                                    log.info("")
+                                    log.info(" --- NO MATCH ---")
+
+                                continue
+
+                            # Skip if there are not good plane intersections
+                            if plane_intersection_good is None:
+                                continue
+
+                            # Add the first observation to matched observations
+                            matched_observations.append([obs1, met_obs, plane_intersection_good])
+
+
+                            # Mark observations as processed
+                            for _, met_obs_temp, _ in matched_observations:
+                                met_obs_temp.processed = True
+
+                            # Store candidate trajectory group
+                            #   Note that this will include candidate groups that already failed on previous
+                            #   runs.
+                            #   We will exclude these later - we can't do it just yet as if new data has
+                            #   arrived, then
+                            #   in the next step, the group might be merged with another group creating a
+                            #   solvable set
+                            log.info("")
+                            ref_dt = min([met_obs.reference_dt for _, met_obs, _ in matched_observations])
+                            log.info(" --- ADDING CANDIDATE at {} ---".format(ref_dt.isoformat()))
+                            candidate_trajectories.append(matched_observations)
+
+                        # Check for mergeable candidate combinations
+                        merged_candidate_trajectories, \
+                            num_obs_paired = self.mergeBrokenCandidates(candidate_trajectories)
+                        candidate_trajectories = merged_candidate_trajectories
+
+                        # Keep only the candidates which begin in this part of the bin
+                        candidate_trajectories = [traj_cand for traj_cand in candidate_trajectories \
+                            if own_beg <= min(entry[1].reference_dt for entry in traj_cand) < own_end]
+
+                        # Reconcile merged candidates against deferred step 1b rebuilds
+                        if pending_rebuilds:
+                            filtered_candidates = []
+                            for traj_cand in candidate_trajectories:
+                                cand_obs_ids = set(entry[1].id for entry in traj_cand)
+                                matched_rb = None
+                                drop_cand = False
+
+                                for rb in pending_rebuilds:
+                                    # Drop a candidate that adds no new observations beyond the existing
+                                    #   trajectory so it is not needlessly re-solved
+                                    if cand_obs_ids <= rb['old_all_ids']:
+                                        drop_cand = True
+                                        break
+
+                                    # A candidate containing all old active observations plus at least one new
+                                    #   observation replaces the existing trajectory once solved
+                                    if (rb['old_active_ids'] <= cand_obs_ids) \
+                                        and bool(cand_obs_ids - rb['old_all_ids']):
+                                        matched_rb = rb
+                                        break
+
+                                if drop_cand:
+                                    continue
+
+                                # In candidate-only mode keep the existing trajectory until the simple
+                                #   stage actually fits the replacement, dropping only candidates that
+                                #   fail min_qc
+                                if (mcmode == MCMODE_CANDS) and (matched_rb is not None):
+                                    qc_max = np.degrees(max(entry[2].conv_angle for entry in traj_cand))
+                                    if qc_max < self.traj_constraints.min_qc:
+                                        continue
+                                    matched_rb['queued'] = True
+
+                                new_idx = len(filtered_candidates)
+                                filtered_candidates.append(traj_cand)
+                                if matched_rb is not None:
+                                    cand_orig_rebuilds[new_idx] = matched_rb
+
+                            candidate_trajectories = filtered_candidates
+
+                            # In candidate-only mode the existing trajectory stays active until the
+                            #   simple stage replaces it, so restore paired status now and record
+                            #   rejected observations for rebuilds that formed no valid candidate
+                            if mcmode == MCMODE_CANDS:
+                                kept_cand_obs = set(entry[1].id for traj_cand in candidate_trajectories \
+                                    for entry in traj_cand)
+                                for rb in pending_rebuilds:
+                                    old_tr = rb['traj_reduced']
+                                    self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
+                                        [old_tr.jdt_ref]*len(rb['unpair_ids']))
+                                    if not rb.get('queued', False):
+                                        rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
+                                            if obs_id not in kept_cand_obs]
+                                        self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
+
+                        num_obs_paired = sum(len(traj_cand) for traj_cand in candidate_trajectories)
+
+                    log.info("-----------------------")
+                    log.info('There are {} remaining unpaired observations in this bucket.'.format( \
+                        total_unpaired - num_obs_paired))
+                    log.info("-----------------------")
+
+                    # In candidate mode we want to save the candidates to disk
+                    if mcmode == MCMODE_CANDS:
+                        log.info("-----------------------")
+                        if bin_time_range:
+                            log.info('5) SAVING {} CANDIDATES for {} to {}'.format( \
+                                len(candidate_trajectories), str(bin_time_range[0]), str(bin_time_range[1])))
+                        else:
+                            log.info('5) SAVING {} CANDIDATES for {} to {}'.format( \
+                                len(candidate_trajectories), str(bin_beg), str(bin_end)))
+                        log.info("-----------------------")
+
+                        # Save candidates, carrying any deferred step 1b rebuild metadata to step 7
+                        try:
+                            self.dh.saveCandidates(candidate_trajectories, verbose=verbose, \
+                                cand_rebuilds=cand_orig_rebuilds)
+                        except TypeError:
+                            self.dh.saveCandidates(candidate_trajectories, verbose=verbose)
+
+                        return len(candidate_trajectories)
+
+                    else:
+                        log.info("-----------------------")
+                        log.info('5) PROCESSING {} CANDIDATES'.format(len(candidate_trajectories)))
+                        log.info("-----------------------")
+
+                # End of 'if mcmode & MCMODE_CANDS'
                 ### ###
+                else:
+                    # Candidatemode is LOAD so load any available candidates for processing
+                    traj_solved_count = 0
+                    log.info("-----------------------")
+                    log.info('6) LOADING CANDIDATES')
+                    log.info("-----------------------")
+                    candidate_trajectories = self.dh.loadCandidates(verbose=verbose)
+                    loaded_rebuilds = getattr(self.dh, 'loaded_cand_rebuilds', {})
+                    for idx_rb, rb_data in loaded_rebuilds.items():
+                        rb_entry = dict(rb_data)
+                        rb_entry['replaced'] = False
+                        cand_orig_rebuilds[idx_rb] = rb_entry
+                        pending_rebuilds.append(rb_entry)
+
+                # End of 'self.candidatemode == CANDMODE_LOAD'
+            # End of 'if mcmode != MCMODE_PHASE2'
             else:
+                # Mcmode == MCMODE_PHASE2 so we need to load the phase1 solutions
                 log.info("-----------------------")
-                log.info('LOADING PHASE1 SOLUTIONS')
+                log.info('6) LOADING PHASE1 SOLUTIONS')
                 log.info("-----------------------")
                 candidate_trajectories = self.dh.phase1Trajectories
-            # end of "if mcmode < 2"
+
+            # End of "if mcmode == MCMODE_PHASE2"
+
+            # Avoid reprocessing candidates that were already processed
+            num_traj = len(candidate_trajectories)
 
             log.info("")
             log.info("-----------------------")
-            log.info(f'SOLVING {len(candidate_trajectories)} TRAJECTORIES {mcmodestr}')
+            log.info('7) SOLVING {} TRAJECTORIES {}'.format(num_traj, mcmodestr))
             log.info("-----------------------")
             log.info("")
 
             # Go through all candidate trajectories and compute the complete trajectory solution
-            for matched_observations in candidate_trajectories:
+            loaded_cand_files = getattr(self.dh, 'loaded_cand_files', {})
+            last_heartbeat = time.time()
+            for cand_idx, matched_observations in enumerate(candidate_trajectories):
+
+                matched_rebuild = cand_orig_rebuilds.get(cand_idx)
+                cand_pickle_name = loaded_cand_files.get(cand_idx) if not (mcmode & MCMODE_CANDS) else None
 
                 log.info("")
                 log.info("-----------------------")
-
+                if hasattr(matched_observations, 'cand_id'):
+                    cand_id = matched_observations.cand_id
+                else:
+                    cand_id = self.dh.getCandidateId(matched_observations) if mcmode & MCMODE_PHASE1 else ""
+                log.info('processing {} {} {}/{}'.format("candidate" if mcmode & MCMODE_PHASE1 else \
+                    "trajectory", cand_id, cand_idx + 1, num_traj))
 
                 # if mcmode is not 2, prepare to calculate the intersecting planes solutions
-                if mcmode != 2:
+                if mcmode != MCMODE_PHASE2:
                     # Find unique station counts
                     station_counts = np.unique([entry[1].station_code for entry in matched_observations], 
                         return_counts=True)
@@ -1616,7 +2133,8 @@ class TrajectoryCorrelator(object):
 
                                     # Remove shorter duplicate entries
                                     if entry != longest_entry:
-                                        log.info("Rejecting duplicate observation from: {:s}".format(str(met_obs.station_code)))
+                                        log.info("Rejecting duplicate observation from: {:s}".format( \
+                                            str(met_obs.station_code)))
                                         matched_observations.remove(entry)
 
                     ###
@@ -1625,7 +2143,7 @@ class TrajectoryCorrelator(object):
                     # Sort observations by station code
                     matched_observations = sorted(matched_observations, key=lambda x: str(x[1].station_code))
 
-                    # TODO: work out better algorithm here
+                    # NOTE: select up to max_stations best observations and mark the rest ignored
                     if len(matched_observations) > self.traj_constraints.max_stations:
                         log.info('Selecting best {} stations'.format(self.traj_constraints.max_stations))
 
@@ -1636,19 +2154,41 @@ class TrajectoryCorrelator(object):
 
                     # Print info about observations which are being solved
                     log.info("")
-                    log.info("Observations:")
-                    for entry in matched_observations:
-                        obs, met_obs, _ = entry
-                        log.info(f'{met_obs.station_code} - {met_obs.mean_dt} - {obs.ignore_station}')
+                    log.info("Observations and ignore flag:")
+                    for obs, _, _ in matched_observations:
+                        log.info('   {} - {}'.format(obs.obs_id, obs.ignore_station))
 
 
 
                     # Check if the maximum convergence angle is large enough
                     qc_max = np.degrees(max([entry[2].conv_angle for entry in matched_observations]))
                     if qc_max < self.traj_constraints.min_qc:
-                        log.info("Max convergence angle too small: {:.1f} < {:.1f} deg".format(qc_max, 
+                        log.info("Max convergence angle too small: {:.1f} < {:.1f} deg".format(qc_max, \
                             self.traj_constraints.min_qc))
 
+                        # Create a traj object to add to the failed database so we don't try to recompute
+                        #   this one again
+                        ref_dt = min([met_obs.reference_dt for _, met_obs, _ in matched_observations])
+                        jdt_ref = datetime2JD(ref_dt)
+
+                        failed_traj = self.initTrajectory(jdt_ref, 0, verbose=verbose)
+                        for obs_temp, met_obs, _ in matched_observations:
+                            failed_traj.infillWithObs(obs_temp)
+
+                        failed_traj.obs_ids = [obs_temp.obs_id for obs_temp, _, _ in matched_observations]
+
+                        t0 = min([obs.time_data[0] for obs in failed_traj.observations \
+                            if (not obs.ignore_station) or (not np.all(obs.ignore_list))])
+                        if t0 != 0.0:
+                            failed_traj.jdt_ref = failed_traj.jdt_ref + t0/86400.0
+
+                        failed_traj.cand_id = cand_id
+                        log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
+                        self.dh.addTrajectory(failed_traj, failed_traj.jdt_ref, verbose=verbose)
+                        if cand_pickle_name is not None:
+                            self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+                        else:
+                            self.dh.markCandAsProcessed(cand_id)
                         continue
 
 
@@ -1670,25 +2210,33 @@ class TrajectoryCorrelator(object):
 
                     # If the number of MC runs is not a multiple of CPU cores, increase it until it is
                     #   This will increase the number of MC runs while keeping the processing time the same
-                    mc_runs = int(np.ceil(mc_runs/self.traj_constraints.mc_cores)*self.traj_constraints.mc_cores)
+                    mc_runs = int(np.ceil( \
+                        mc_runs/self.traj_constraints.mc_cores)*self.traj_constraints.mc_cores)
 
                     ### ###
 
 
                     # Init the solver (use the earliest date as the reference)
-                    ref_dt = min([met_obs.reference_dt for _, met_obs, _ in matched_observations])
-                    jdt_ref = datetime2JD(ref_dt)
-                    traj = self.initTrajectory(jdt_ref, mc_runs, verbose=False)
+                    jdt_ref = min([obs_temp.jdt_ref for obs_temp, _, _ in matched_observations])
+
+                    traj = self.initTrajectory(jdt_ref, mc_runs, verbose=verbose)
 
 
                     # Feed the observations into the trajectory solver
                     for obs_temp, met_obs, _ in matched_observations:
 
                         # Normalize the observations to the reference Julian date
-                        jdt_ref_curr = datetime2JD(met_obs.reference_dt)
+                        jdt_ref_curr = obs_temp.jdt_ref
                         obs_temp.time_data += (jdt_ref_curr - jdt_ref)*86400
 
+                        # Reset jdt_ref for each observation after normalizing times
+                        obs_temp.jdt_ref = jdt_ref
+                        obs_temp.obs_id = obs_temp.id
                         traj.infillWithObs(obs_temp)
+
+                    traj.obs_ids = [obs.obs_id for obs, _, \
+                        _ in matched_observations if obs.ignore_station is False]
+                    traj.ign_obs_ids = [obs.obs_id for obs, _, _ in matched_observations if obs.ignore_station is True]
 
                     ### Recompute the reference JD and all times so that the first time starts at 0 ###
 
@@ -1698,11 +2246,9 @@ class TrajectoryCorrelator(object):
 
                     # If the first time is not 0, normalize times so that the earliest time is 0
                     if t0 != 0.0:
-
                         # Offset all times by t0
                         for i in range(len(traj.observations)):
                             traj.observations[i].time_data -= t0
-
 
                         # Recompute the reference JD to corresponds with t0
                         traj.jdt_ref = traj.jdt_ref + t0/86400.0
@@ -1712,20 +2258,69 @@ class TrajectoryCorrelator(object):
                     #   new observations are added
                     if self.dh.checkTrajIfFailed(traj):
                         log.info("The same trajectory already failed to be computed in previous runs!")
+                        if cand_pickle_name is not None:
+                            self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+                        else:
+                            self.dh.markCandAsProcessed(cand_id)
                         continue
 
-                    # pass in matched_observations here so that solveTrajectory can mark them paired if they're used
-                    result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, matched_obs=matched_observations)
+                    # Pass in matched_observations so they are marked paired if used, and orig_traj for a
+                    #   deferred step 1b rebuild so the old trajectory is removed only on success
+                    traj.cand_id = cand_id
+                    is_remote_child = getattr(self.dh, 'isRemoteChild', lambda: False)()
+                    traj_db = getattr(self.dh, 'trajectory_db', None)
+                    orig_traj = None
+                    if (matched_rebuild is not None) and (not is_remote_child):
+                        old_tr = matched_rebuild['traj_reduced']
+                        if (traj_db is not None) \
+                            and (traj_db.getTrajStatus(old_tr.traj_id) in (None, 0)):
+                            matched_rebuild['replaced'] = True
+                        elif (traj_db is not None) and hasattr(traj_db, 'isBeingProcessed') \
+                            and traj_db.isBeingProcessed(old_tr.traj_id):
+                            log.info("Deferring rebuild of {} because it is currently claimed".format( \
+                                old_tr.traj_id))
+                            matched_rebuild['deferred'] = True
+                            cand_db = getattr(self.dh, 'candidate_db', None)
+                            if (cand_db is not None) and (cand_id is not None):
+                                cand_db.unmarkBeingProcessed(cand_id)
+                            continue
+                        else:
+                            orig_traj = old_tr
+                    self.last_solve_deferred = False
+                    result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, \
+                        matched_obs=matched_observations, orig_traj=orig_traj, verbose=verbose)
+                    if result and (matched_rebuild is not None):
+                        matched_rebuild['replaced'] = True
+                        if (orig_traj is not None) and (orig_traj.cand_id is not None) \
+                            and (orig_traj.cand_id != cand_id):
+                            self.dh.removeCandidate(orig_traj)
+                    if (not result) and getattr(self, 'last_solve_deferred', False):
+                        if matched_rebuild is not None:
+                            matched_rebuild['deferred'] = True
+                        cand_db = getattr(self.dh, 'candidate_db', None)
+                        if (cand_db is not None) and (cand_id is not None):
+                            cand_db.unmarkBeingProcessed(cand_id)
+                    else:
+                        if cand_pickle_name is not None:
+                            self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+                        else:
+                            self.dh.markCandAsProcessed(cand_id)
                     traj_solved_count += int(result)
 
-                    # end of if mcmode != 2
+                    # Periodically refresh the remote heartbeat during long mode-1 child batches
+                    if is_remote_child and ((time.time() - last_heartbeat) >= 300):
+                        if hasattr(self.dh, 'touchRemoteHeartbeat'):
+                            self.dh.touchRemoteHeartbeat()
+                        last_heartbeat = time.time()
+
+                    # End of if mcmode != MCMODE_PHASE2
                 else:
-                    # mcmode is 2 and so we have a list of trajectories that were solved in phase 1
+                    # Mcmode is MCMODE_PHASE2 and so we have a list of trajectories that were solved in phase 1
                     # to prepare for monte-carlo solutions
 
                     traj = matched_observations
                     log.info("")
-                    log.info(f"Solving the trajectory {traj.traj_id}...")
+                    log.info("Solving the trajectory {}...".format(traj.traj_id))
 
                     # Decide the number of MC runs to use depending on the convergence angle
                     if np.degrees(max([entry.conv_angle for entry in matched_observations.intersection_list])) < self.traj_constraints.low_qc_threshold:
@@ -1744,18 +2339,48 @@ class TrajectoryCorrelator(object):
                     #   This will increase the number of MC runs while keeping the processing time the same
                     mc_runs = int(np.ceil(mc_runs/self.traj_constraints.mc_cores)*self.traj_constraints.mc_cores)
 
-                    # pass in matched_observations here so that solveTrajectory can mark them paired if they're used
-                    result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, matched_obs=matched_observations, orig_traj=traj)
+                    # Pass in matched_observations here so that we can mark them unpaired if the solver fails
+                    traj.cand_id = cand_id
+                    result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, \
+                        matched_obs=matched_observations, orig_traj=traj, verbose=verbose)
                     traj_solved_count += int(result)
+                    self.dh.markTrajAsProcessed(traj)
+
+                    # On a Monte Carlo child, upload each finished trajectory and its receipt immediately so
+                    #   completed work is confirmed per item and the heartbeat stays fresh
+                    if getattr(self.dh, 'isRemoteChild', lambda: False)() \
+                        and hasattr(self.dh, 'uploadChildProgress'):
+                        self.dh.uploadChildProgress(mcmode=mcmode, verbose=verbose)
+
+            # Restore paired status and record rejected observations for any step 1b rebuild that did not
+            #   produce a replacement trajectory (skipping blacklisting when deferred by a live claim)
+            if not getattr(self.dh, 'isRemoteChild', lambda: False)():
+                traj_db = getattr(self.dh, 'trajectory_db', None)
+                for rb in pending_rebuilds:
+                    if not rb['replaced']:
+                        old_tr = rb['traj_reduced']
+                        if (traj_db is not None) \
+                            and (traj_db.getTrajStatus(old_tr.traj_id) in (None, 0)):
+                            continue
+                        if rb['unpair_ids']:
+                            self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
+                                [old_tr.jdt_ref]*len(rb['unpair_ids']))
+                        if rb.get('deferred') or ((traj_db is not None) \
+                            and hasattr(traj_db, 'isBeingProcessed') \
+                            and traj_db.isBeingProcessed(old_tr.traj_id)):
+                            continue
+                        rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
+                            if not self.dh.checkIfObsPaired(obs_id, verbose=verbose)]
+                        self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
 
             # end of "for matched_observations in candidate_trajectories"
             outcomes = [traj_solved_count]
 
-            # Finish the correlation run (update the database with new values)
-            self.dh.saveDatabase()
-            log.info(f'SOLVED {sum(outcomes)} TRAJECTORIES')
+            log.info('SOLVED {} TRAJECTORIES'.format(sum(outcomes)))
 
             log.info("")
             log.info("-----------------")
             log.info("SOLVING RUN DONE!")
             log.info("-----------------")
+
+            return sum(outcomes)
