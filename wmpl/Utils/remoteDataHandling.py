@@ -24,16 +24,19 @@
 
 from __future__ import print_function, division, absolute_import
 
-import glob
+import json
 import logging
 import os
-import platform
+import re
 import shutil
+import tempfile
 import time
 import uuid
 from configparser import ConfigParser
 
 import paramiko
+
+from wmpl.Utils.Pickling import loadPickle
 
 
 log = logging.getLogger("wmpl_logger")
@@ -43,6 +46,140 @@ UPLOAD_COMPLETE_MARKER = 'upload_complete'
 
 # Name of the file in the database folder which marks that the last database upload failed
 DB_UPLOAD_PENDING_MARKER = 'db_upload_pending'
+
+# Name of the remote file updated by a child while active so live batches are not reclaimed early
+HEARTBEAT_FILE = 'heartbeat'
+
+# Sidecar file tracking configured child homes so removed nodes are still drained
+KNOWN_NODES_FILE = 'known_remote_nodes.json'
+
+# Delimiters used in unique remote dispatch file names
+PHASE1_TID_TAG = '__tid_'
+CAND_DISP_TAG = '__disp_'
+
+# Default cap for unlimited (-1) remote child queues
+MAX_REMOTE_CHILD_CAPACITY = 1000
+
+
+
+def makeDispatchedPhase1Name(file_name, traj_id):
+    """ Embed the trajectory ID into a phase1 pickle name for unique remote dispatch.
+
+    Arguments:
+        file_name: [str] Base phase1 pickle file name.
+        traj_id: [str] Trajectory identifier.
+
+    Return:
+        [str] Dispatched file name containing the trajectory ID.
+    """
+
+    if (not traj_id) or (PHASE1_TID_TAG in file_name):
+        return file_name
+
+    safe_tid = re.sub(r'[^A-Za-z0-9_.-]', '_', str(traj_id))
+    suffix = '_trajectory.pickle'
+    if file_name.endswith(suffix):
+        return '{}{}{}{}'.format(file_name[:-len(suffix)], PHASE1_TID_TAG, safe_tid, suffix)
+    if file_name.endswith('.pickle'):
+        return '{}{}{}.pickle'.format(file_name[:-7], PHASE1_TID_TAG, safe_tid)
+    return '{}{}{}'.format(file_name, PHASE1_TID_TAG, safe_tid)
+
+
+
+def extractPhase1TrajId(file_name):
+    """ Extract an embedded trajectory ID from a dispatched phase1 pickle or receipt file name.
+
+    Arguments:
+        file_name: [str] File name or path.
+
+    Return:
+        [str] Extracted trajectory ID, or None if not present.
+    """
+
+    base = os.path.basename(file_name)
+    if '.pickle-' in base:
+        base = base.split('.pickle-', 1)[0] + '.pickle'
+    if PHASE1_TID_TAG not in base:
+        return None
+
+    after = base.split(PHASE1_TID_TAG, 1)[1]
+    suffix = '_trajectory.pickle'
+    if after.endswith(suffix):
+        return after[:-len(suffix)] or None
+    if after.endswith('.pickle'):
+        return after[:-7] or None
+    return after or None
+
+
+
+def stripDispatchedPhase1Name(file_name):
+    """ Strip any embedded trajectory ID tag from a dispatched phase1 pickle file name.
+
+    Arguments:
+        file_name: [str] Dispatched or plain phase1 file name.
+
+    Return:
+        [str] Base phase1 file name without the trajectory ID tag.
+    """
+
+    base = os.path.basename(file_name)
+    if '.pickle-' in base:
+        base = base.split('.pickle-', 1)[0] + '.pickle'
+    if PHASE1_TID_TAG not in base:
+        return base
+
+    prefix, after = base.split(PHASE1_TID_TAG, 1)
+    suffix = '_trajectory.pickle'
+    if after.endswith(suffix):
+        return prefix + suffix
+    if after.endswith('.pickle'):
+        return prefix + '.pickle'
+    return prefix
+
+
+
+def makeDispatchedCandName(file_name, token=None):
+    """ Append a unique dispatch token to a candidate pickle name before sending it to a child.
+
+    Arguments:
+        file_name: [str] Base candidate pickle file name.
+
+    Keyword arguments:
+        token: [str] Explicit dispatch token. Random 8-char hex string by default.
+
+    Return:
+        [str] Dispatched candidate pickle file name.
+    """
+
+    base = stripDispatchToken(os.path.basename(file_name))
+    if token is None:
+        token = uuid.uuid4().hex[:8]
+    if base.endswith('.pickle'):
+        return '{}{}{}.pickle'.format(base[:-7], CAND_DISP_TAG, token)
+    return '{}{}{}'.format(base, CAND_DISP_TAG, token)
+
+
+
+def stripDispatchToken(file_name):
+    """ Strip any remote dispatch token and receipt node suffix from a candidate file name.
+
+    Arguments:
+        file_name: [str] Candidate pickle file name, receipt name, or candidate ID.
+
+    Return:
+        [str] Base candidate pickle file name or candidate ID without dispatch tags.
+    """
+
+    base = os.path.basename(file_name)
+    if '.pickle-' in base:
+        base = base.split('.pickle-', 1)[0] + '.pickle'
+    if CAND_DISP_TAG not in base:
+        return base
+
+    prefix, after = base.split(CAND_DISP_TAG, 1)
+    if after.endswith('.pickle'):
+        return prefix + '.pickle'
+    return prefix
 
 
 
@@ -65,6 +202,37 @@ def getKey(fname):
         except Exception:
             pass
     return key
+
+
+
+def _nodeHasPendingFiles(dirpath):
+    """ Check whether a remote node directory still contains queued work, uploads, or receipts.
+
+    Arguments:
+        dirpath: [str] Node home directory on the parent.
+
+    Return:
+        [bool] True if any pending files remain under files/.
+    """
+
+    files_dir = os.path.join(dirpath, 'files')
+    if not os.path.isdir(files_dir):
+        return False
+
+    # Check uploaded databases
+    for fname in os.listdir(files_dir):
+        if fname.endswith('.db'):
+            return True
+
+    # Check candidate, phase1, and trajectory queues
+    for rel_sub in ['candidates', os.path.join('candidates', 'inprogress'), \
+            os.path.join('candidates', 'processed'), 'phase1', os.path.join('phase1', 'inprogress'), \
+            os.path.join('phase1', 'processed'), 'trajectories']:
+        sub_dir = os.path.join(files_dir, rel_sub)
+        if os.path.isdir(sub_dir) and os.listdir(sub_dir):
+            return True
+
+    return False
 
 
 
@@ -106,57 +274,127 @@ class RemoteDataHandler(object):
         """
 
         self.initialised = False
-        if not os.path.isfile(cfg_file):
-            log.warning('unable to find {}, not enabling remote processing'.format(cfg_file))
-            return
-
-        self.nodenames = None
-        self.nodes = None
+        self.mode = 'none'
+        self.nodenames = []
+        self.nodes = []
+        self.drain_nodes = []
         self.capacity = None
 
         self.host = None
         self.user = None
         self.key = None
+        self.port = 22
 
         self.ssh_client = None
         self.sftp_client = None
+
+        if not os.path.isfile(cfg_file):
+            log.warning('unable to find {}, not enabling remote processing'.format(cfg_file))
+            return
 
         cfg = ConfigParser()
         cfg.read(cfg_file)
         if not cfg.has_option('mode', 'mode'):
             log.warning('remote cfg: [mode] section/key missing, not enabling remote processing')
-            self.mode = 'none'
             return
-        self.mode = cfg['mode']['mode'].lower()
-        self.mode = 'parent' if self.mode == 'master' else self.mode
-        if self.mode not in ['master', 'child', 'parent']:
+        parsed_mode = cfg['mode']['mode'].strip().lower()
+        parsed_mode = 'parent' if parsed_mode == 'master' else parsed_mode
+        if parsed_mode not in ['child', 'parent']:
             log.warning('remote cfg: mode must be parent or child, not enabling remote processing')
             return
-        if self.mode == 'master' or self.mode == 'parent':
+
+        if parsed_mode == 'parent':
             if 'children' not in cfg.sections():
                 log.warning('remote cfg: children section missing, not enabling remote processing')
                 return
 
-            # Create a list of available nodes, disabling any that are malformed in the config file
-            self.nodenames = [k for k in cfg['children'].keys()]
-            self.nodes = [k.split(',') for k in cfg['children'].values()]
-            self.nodes = [RemoteNode(nn, x[0], x[1], x[2]) for nn, x in zip(self.nodenames, \
-                self.nodes) if len(x) == 3]
-            for i in range(0, len(self.nodes)):
-                # Make sure the node's files are accessible
-                sts = False
-                try:
-                    sts = os.path.isdir(os.path.join(self.nodes[i].dirpath, 'files'))
-                except Exception:
-                    # The node is inaccessible, consider it unusable
-                    self.nodes[i].capacity = 0
-                if not sts:
-                    self.nodes[i].capacity = 0
+            # Parse every configured child, keeping disabled or malformed entries in drain_nodes if accessible
+            configured_nodes = []
+            seen_names = set()
+            for nn, raw_val in cfg['children'].items():
+                parts = [p.strip() for p in raw_val.split(',')]
+                if not parts or not parts[0]:
+                    log.warning('remote cfg: malformed child entry for {}'.format(nn))
+                    continue
+                dirpath = parts[0]
+                if len(parts) == 3:
+                    try:
+                        cap = int(parts[1])
+                        node_mode = int(parts[2])
+                    except ValueError:
+                        log.warning('remote cfg: non-integer capacity/mode for {}, draining only'.format(nn))
+                        cap = 0
+                        node_mode = 0
+                else:
+                    log.warning('remote cfg: malformed child entry for {}, draining only'.format(nn))
+                    cap = 0
+                    node_mode = 0
 
-            self.nodes.append(RemoteNode('localhost', None, -1, -1))
-            self.nodes = [n for n in self.nodes if n.capacity != 0 and n.mode != 0]
+                # Check that the node's files folder is accessible
+                files_ok = False
+                try:
+                    files_ok = os.path.isdir(os.path.join(dirpath, 'files'))
+                except Exception:
+                    files_ok = False
+
+                if not files_ok:
+                    cap = 0
+
+                node = RemoteNode(nn, dirpath, cap, node_mode)
+                configured_nodes.append((node, files_ok))
+                seen_names.add(nn)
+
+            # Merge with previously known remote nodes so removed entries are still drained until empty
+            known_path = os.path.join(os.path.dirname(os.path.abspath(cfg_file)), KNOWN_NODES_FILE)
+            known_map = {}
+            if os.path.isfile(known_path):
+                try:
+                    with open(known_path, 'r') as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        known_map = loaded
+                except Exception:
+                    known_map = {}
+
+            active_nodes = []
+            drain_nodes = []
+            updated_known = {}
+            for node, files_ok in configured_nodes:
+                if files_ok:
+                    updated_known[node.nodename] = {'dirpath': node.dirpath, 'mode': node.mode}
+                if (node.capacity != 0) and (node.mode != 0) and files_ok:
+                    active_nodes.append(node)
+                elif files_ok:
+                    node.capacity = 0
+                    drain_nodes.append(node)
+
+            # Retain removed nodes in drain_nodes while they still have pending files to drain
+            for nn, info in known_map.items():
+                if nn in seen_names or not isinstance(info, dict):
+                    continue
+                dirpath = info.get('dirpath')
+                node_mode = int(info.get('mode', 0))
+                if dirpath and _nodeHasPendingFiles(dirpath):
+                    drain_nodes.append(RemoteNode(nn, dirpath, 0, node_mode))
+                    updated_known[nn] = {'dirpath': dirpath, 'mode': node_mode}
+
+            try:
+                tmp_known = '{}.{}.tmp'.format(known_path, os.getpid())
+                with open(tmp_known, 'w') as f:
+                    json.dump(updated_known, f)
+                os.replace(tmp_known, known_path)
+            except Exception:
+                pass
+
+            active_nodes.append(RemoteNode('localhost', None, -1, -1))
+            self.nodenames = [n.nodename for n in active_nodes if n.nodename != 'localhost']
+            self.nodes = active_nodes
+            self.drain_nodes = drain_nodes
+            self.mode = 'parent'
             activenodes = [n.nodename for n in self.nodes]
             log.info(' using nodes {}'.format(activenodes))
+            if self.drain_nodes:
+                log.info(' draining nodes {}'.format([n.nodename for n in self.drain_nodes]))
         else:
             # Child mode
             if 'sftp' not in cfg.sections() or 'key' not in cfg['sftp'] or 'host' not in cfg['sftp'] \
@@ -171,9 +409,21 @@ class RemoteDataHandler(object):
                 self.port = 22
             else:
                 self.port = int(cfg['sftp']['port'])
+            self.mode = 'child'
 
         self.initialised = True
         return
+
+
+
+    def getAllRemoteNodes(self):
+        """ Return all remote child nodes that should be drained or merged, including disabled nodes.
+
+        Return:
+            [list] RemoteNode instances excluding localhost.
+        """
+
+        return [n for n in self.nodes if n.nodename != 'localhost'] + list(self.drain_nodes)
 
 
 
@@ -203,13 +453,7 @@ class RemoteDataHandler(object):
         if verbose:
             log.info('created paramiko ssh client....')
         self.ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        pkey = None
-        for pkey_class in (paramiko.RSAKey, paramiko.ECDSAKey, paramiko.Ed25519Key):
-            try:
-                pkey = pkey_class.from_private_key_file(self.key)
-                break
-            except Exception as e:
-                pass
+        pkey = getKey(self.key)
         if pkey is None:
             log.warning('ssh keyfile {} type unknown, cannot be used'.format(self.key))
             return False
@@ -238,15 +482,76 @@ class RemoteDataHandler(object):
         """ Close the SFTP and the SSH connections. """
 
         if self.sftp_client:
-            self.sftp_client.close()
+            try:
+                self.sftp_client.close()
+            except Exception:
+                pass
             self.sftp_client = None
         if self.ssh_client:
-            self.ssh_client.close()
+            try:
+                self.ssh_client.close()
+            except Exception:
+                pass
             self.ssh_client = None
         return
 
     ########################################################
     # Functions used by the client nodes
+
+
+
+    def _ensureRemoteDirs(self):
+        """ Create standard remote child directories on the parent if they do not exist yet. """
+
+        for pth in ['files', 'files/candidates', 'files/candidates/inprogress', \
+                'files/candidates/processed', 'files/phase1', 'files/phase1/inprogress', \
+                'files/phase1/processed', 'files/trajectories']:
+            try:
+                self.sftp_client.mkdir(pth)
+                self.sftp_client.chmod(pth, 0o777)
+            except Exception:
+                pass
+
+
+
+    def _touchHeartbeatOpen(self):
+        """ Write a fresh remote heartbeat file on the currently open SFTP session. """
+
+        if not self.sftp_client:
+            return False
+
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix='wmpl_hb_')
+            with os.fdopen(fd, 'w') as f:
+                f.write('{:.0f}\n'.format(time.time()))
+            return self.putWithRetry(tmp_path, 'files/{}'.format(HEARTBEAT_FILE))
+        except Exception:
+            return False
+        finally:
+            if tmp_path and os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+
+
+    def touchHeartbeat(self, verbose=False):
+        """ Refresh the remote heartbeat file so the parent knows this child is still working.
+
+        Keyword arguments:
+            verbose: [bool] Log connection steps. False by default.
+
+        Return:
+            [bool] True if the heartbeat was updated, False otherwise.
+        """
+
+        if not self.initialised or not self.getSFTPConnection(verbose=verbose):
+            return False
+        ok = self._touchHeartbeatOpen()
+        self.closeSFTPConnection()
+        return ok
 
 
 
@@ -268,6 +573,10 @@ class RemoteDataHandler(object):
         errmsg = ""
         for i in range(10):
             try:
+                if (self.sftp_client is None) and (not self.getSFTPConnection()):
+                    time.sleep(1)
+                    continue
+
                 # Put the file under the temporary name and then rename it, retrying if this fails
                 self.sftp_client.put(local_name, temp_rem_name)
 
@@ -284,6 +593,9 @@ class RemoteDataHandler(object):
                     errmsg = e
             except Exception as e:
                 errmsg = e
+
+                # Reconnect on transfer errors in case the SSH/SFTP channel dropped
+                self.closeSFTPConnection()
             time.sleep(1)
         log.warning('upload of {} failed after 10 retries, will be re-attempted on the next loop'.format( \
             local_name))
@@ -293,9 +605,8 @@ class RemoteDataHandler(object):
 
 
     def getWithRetry(self, rem_name, local_name):
-        """ Retrieve a file from the parent node, retrying up to ten times. The remote file is not removed,
-            that is done when the solution data are uploaded, so a crashed child can be restarted without
-            loss of data.
+        """ Retrieve a file from the parent node via a temporary .part file, reconnecting between retries
+            so a dropped connection never leaves a truncated or empty local file.
 
         Arguments:
             rem_name: [str] Name of the remote file to retrieve.
@@ -305,13 +616,25 @@ class RemoteDataHandler(object):
             [bool] True if the download succeeded, False otherwise.
         """
 
+        temp_local_name = '{}.part'.format(local_name)
         errmsg = ""
         for i in range(10):
             try:
-                self.sftp_client.get(rem_name, local_name)
+                if (self.sftp_client is None) and (not self.getSFTPConnection()):
+                    time.sleep(1)
+                    continue
+
+                self.sftp_client.get(rem_name, temp_local_name)
+                os.replace(temp_local_name, local_name)
                 return True
             except Exception as e:
                 errmsg = e
+                if os.path.isfile(temp_local_name):
+                    try:
+                        os.remove(temp_local_name)
+                    except OSError:
+                        pass
+                self.closeSFTPConnection()
             time.sleep(1)
         log.warning('download of {} failed after 10 retries'.format(rem_name))
         log.warning('reason: {}'.format(errmsg))
@@ -330,35 +653,71 @@ class RemoteDataHandler(object):
             verbose: [bool] Log each downloaded file. False by default.
 
         Return:
-            [bool] False if there is no connection or no data available, True otherwise.
+            [bool] False if there is no connection, stop flag is set, or no data available, True otherwise.
         """
 
         if not self.initialised or not self.getSFTPConnection(verbose=verbose):
             return False
 
-        for pth in ['files', 'files/candidates', 'files/phase1', 'files/trajectories', \
-            'files/candidates/processed', 'files/phase1/processed']:
+        self._ensureRemoteDirs()
+
+        # Respect a stop file placed on the parent while the child is running
+        try:
+            if 'stop' in self.sftp_client.listdir('files'):
+                log.info('stop file present on parent, skipping remote download')
+                self.closeSFTPConnection()
+                return False
+        except Exception:
+            pass
+
+        local_dir = os.path.join(output_dir, datatype)
+        local_processed_dir = os.path.join(local_dir, 'processed')
+        os.makedirs(local_processed_dir, exist_ok=True)
+
+        # Preserve any pending receipts from a previous failed upload instead of overwriting them
+        receipt_file = os.path.join(output_dir, 'processed_{}.txt'.format(datatype))
+        receipt_list = []
+        receipt_set = set()
+        if os.path.isfile(receipt_file):
             try:
-                self.sftp_client.mkdir(pth)
-                self.sftp_client.chmod(pth, 0o777)
+                with open(receipt_file, 'r') as f:
+                    for line in f:
+                        name = line.strip()
+                        if name and (name not in receipt_set):
+                            receipt_list.append(name)
+                            receipt_set.add(name)
             except Exception:
                 pass
 
+        already_processed = set(os.listdir(local_processed_dir))
+        already_local = set(f for f in os.listdir(local_dir) if f.endswith('.pickle'))
+
+        num_received = 0
         try:
-            download_list = []
             rem_dir = 'files/{}'.format(datatype)
+            rem_inprog = 'files/{}/inprogress'.format(datatype)
             files = self.sftp_client.listdir(rem_dir)
-            files = [f for f in files if '.pickle' in f]
+            files = [f for f in files if f.endswith('.pickle')]
             if len(files) == 0:
                 log.info('no data available at this time')
                 self.closeSFTPConnection()
-                return False
+                return bool(already_local)
 
-            local_dir = os.path.join(output_dir, datatype)
-            if not os.path.isdir(local_dir):
-                os.makedirs(local_dir, exist_ok=True)
-            num_received = 0
             for trajfile in files:
+                # Skip files already solved locally and waiting for receipt upload
+                if trajfile in already_processed:
+                    if trajfile not in receipt_set:
+                        receipt_list.append(trajfile)
+                        receipt_set.add(trajfile)
+                    continue
+
+                # Skip files already downloaded locally on an earlier pass
+                if trajfile in already_local:
+                    if trajfile not in receipt_set:
+                        receipt_list.append(trajfile)
+                        receipt_set.add(trajfile)
+                    continue
+
                 fullname = '{}/{}'.format(rem_dir, trajfile)
                 localname = os.path.join(local_dir, trajfile)
                 if verbose:
@@ -366,21 +725,33 @@ class RemoteDataHandler(object):
 
                 if self.getWithRetry(fullname, localname):
                     num_received += 1
-                    download_list.append(trajfile)
+                    if trajfile not in receipt_set:
+                        receipt_list.append(trajfile)
+                        receipt_set.add(trajfile)
+
+                    # Move the downloaded input into remote inprogress/ so the parent distinguishes active work
+                    if self.sftp_client is not None:
+                        try:
+                            self.sftp_client.rename(fullname, '{}/{}'.format(rem_inprog, trajfile))
+                        except Exception:
+                            pass
+
+            if receipt_list:
+                with open(receipt_file, 'w') as f:
+                    f.write('\n'.join(receipt_list) + '\n')
 
             if num_received > 0:
-                open(os.path.join(output_dir, 'processed_{}.txt'.format(datatype)), \
-                    'w').write('\n'.join(download_list))
+                self._touchHeartbeatOpen()
         except Exception as e:
             log.warning('Problem with download')
             log.info(e)
 
         self.closeSFTPConnection()
-        return True
+        return (num_received > 0) or bool(already_local)
 
 
 
-    def pendingUpload(self, source_dir, db_dir=None):
+    def pendingUpload(self, source_dir, db_dir=None, check_phase1=True):
         """ Check whether there is any output waiting to be uploaded to the parent node, i.e. processed
             candidates or phase1 inputs, phase1 solutions, trajectories, or databases whose last upload
             failed.
@@ -391,6 +762,8 @@ class RemoteDataHandler(object):
         Keyword arguments:
             db_dir: [str] Folder containing the databases, generally dh.db_dir. source_dir is used if None,
                 None by default.
+            check_phase1: [bool] Check source_dir/phase1 for phase1 outputs (mode-1 child only). True by
+                default.
 
         Return:
             [bool] True if there is output waiting to be uploaded, False otherwise.
@@ -406,9 +779,10 @@ class RemoteDataHandler(object):
             if os.path.isfile(os.path.join(source_dir, 'processed_{:s}.txt'.format(datatype))):
                 return True
 
-        phase1_dir = os.path.join(source_dir, 'phase1')
-        if os.path.isdir(phase1_dir) and any('.pickle' in fil for fil in os.listdir(phase1_dir)):
-            return True
+        if check_phase1:
+            phase1_dir = os.path.join(source_dir, 'phase1')
+            if os.path.isdir(phase1_dir) and any(fil.endswith('.pickle') for fil in os.listdir(phase1_dir)):
+                return True
 
         traj_dir = os.path.join(source_dir, 'trajectories')
         if os.path.isdir(traj_dir):
@@ -420,11 +794,45 @@ class RemoteDataHandler(object):
 
 
 
+    def _receiptBlockedByFailedTraj(self, local_full_name, local_name, failed_traj_dirs):
+        """ Check whether a phase1 receipt corresponds to a trajectory whose upload failed.
+
+        Arguments:
+            local_full_name: [str] Path to the processed phase1 pickle on the child.
+            local_name: [str] File name of the processed phase1 pickle.
+            failed_traj_dirs: [set] Basenames of trajectory folders whose upload failed.
+
+        Return:
+            [bool] True if the receipt must be held back until the trajectory uploads.
+        """
+
+        if not failed_traj_dirs:
+            return False
+
+        base = stripDispatchedPhase1Name(local_name)
+        if base.endswith('_trajectory.pickle'):
+            longname = base[:-len('_trajectory.pickle')]
+            if longname in failed_traj_dirs:
+                return True
+
+        try:
+            proc_traj = loadPickle(*os.path.split(local_full_name))
+            for attr in ('longname', 'pre_mc_longname'):
+                val = getattr(proc_traj, attr, None)
+                if val and (val in failed_traj_dirs):
+                    return True
+        except Exception:
+            # If the pickle cannot be inspected while trajectory uploads failed, hold the receipt back
+            return True
+
+        return False
+
+
+
     def uploadToRemote(self, source_dir, db_dir=None, db_names=('observations', 'trajectories'), \
-        verbose=False):
-        """ Upload the trajectory pickles and reports to the parent node for integration into the solved
-            dataset, together with the processed candidates and phase1 inputs, the phase1 solutions and the
-            databases.
+        verbose=False, upload_phase1=None):
+        """ Upload results, databases, and then receipts to the parent node. Uploading outputs before
+            receipts ensures a failed results upload never releases claims or loses solved work.
 
         Arguments:
             source_dir: [str] Root folder containing the data, generally dh.output_dir.
@@ -435,6 +843,8 @@ class RemoteDataHandler(object):
             db_names: [tuple] Names of the databases to upload. The observations database is not used in
                 the Monte Carlo phase. ('observations', 'trajectories') by default.
             verbose: [bool] Log each uploaded file. False by default.
+            upload_phase1: [bool] Upload source_dir/phase1 outputs (mode-1 children only). Defaults to
+                bool(db_names) when None so mode-2 children never upload their phase1 inputs back.
 
         Return:
             [bool] True if everything was uploaded, False otherwise, and None if there is no connection.
@@ -443,100 +853,50 @@ class RemoteDataHandler(object):
         if db_dir is None:
             db_dir = source_dir
 
+        if upload_phase1 is None:
+            upload_phase1 = bool(db_names)
+
         if not self.initialised or not self.getSFTPConnection(verbose=verbose):
             return
 
         # Overall success flag, which any failed upload sets to False
         success_flag = True
+        phase1_ok = True
+        traj_ok = True
+        db_success_flag = True
+        failed_traj_dirs = set()
 
-        for pth in ['files', 'files/candidates', 'files/phase1', 'files/trajectories', \
-            'files/candidates/processed', 'files/phase1/processed']:
-            try:
-                self.sftp_client.mkdir(pth)
-                self.sftp_client.chmod(pth, 0o777)
-            except Exception:
-                pass
+        self._ensureRemoteDirs()
 
-        # Push the processed data to the remote 'processed' folder, and remove them from the local and
-        #   remote source folders
-        for datatype in ['candidates', 'phase1']:
-            data_dir = os.path.join(source_dir, datatype)
-            if os.path.isdir(data_dir):
+        # 1) Upload phase1 outputs generated by a mode-1 child, never a mode-2 child's downloaded inputs
+        if upload_phase1:
+            phase1_dir = os.path.join(source_dir, 'phase1')
+            if os.path.isdir(phase1_dir):
                 i = 0
-                if not os.path.isfile(os.path.join(source_dir, 'processed_{}.txt'.format(datatype))):
-                    continue
-                fils = open(os.path.join(source_dir, 'processed_{}.txt'.format(datatype)), 'r').readlines()
-                failed_names = []
-                for local_name in fils:
-                    local_name = local_name.strip()
-                    if not local_name:
+                fils = os.listdir(phase1_dir)
+                for fil in [f for f in fils if f.endswith('.pickle')]:
+                    local_ph1_name = os.path.join(phase1_dir, fil)
+                    if os.path.isdir(local_ph1_name):
                         continue
-                    local_full_name = os.path.join(data_dir, 'processed', local_name)
-                    rem_name = 'files/{}/processed/{}'.format(datatype, local_name)
+                    rem_ph1_name = 'files/phase1/{}'.format(fil)
+                    if verbose:
+                        log.info('uploading {} to {}'.format(local_ph1_name, rem_ph1_name))
 
-                    # Keep the receipts which did not upload, to retry them on the next pass, and skip the
-                    #   receipts whose processed file is gone as they were already acknowledged
-                    if not os.path.isfile(local_full_name):
-                        continue
-                    if not self.putWithRetry(local_full_name, rem_name):
-                        failed_names.append(local_name)
+                    # If the upload is successful, we can delete the local file
+                    if self.putWithRetry(local_ph1_name, rem_ph1_name):
+                        os.remove(local_ph1_name)
+                        i += 1
+                    else:
+                        phase1_ok = False
                         success_flag = False
-                        continue
 
-                    try:
-                        self.sftp_client.remove('files/{}/{}'.format(datatype, local_name))
-                    except Exception:
-                        log.warning('unable to remove {} from server, it will be processed again on the ' \
-                            'next pass'.format(local_name))
-                    if os.path.isfile(local_full_name):
-                        try:
-                            os.remove(local_full_name)
-                        except Exception:
-                            log.warning('unable to remove local {}, it will be processed again on the next ' \
-                                'pass'.format(local_name))
-                    i += 1
                 if i > 0:
-                    log.info('uploaded {} processed {}'.format(i, datatype))
+                    log.info('uploaded {} phase1 solutions'.format(i))
+                if not phase1_ok:
+                    log.info('some files didnt upload, will retry on next loop')
 
-                # Rewrite the receipt list with the failed uploads only
-                receipt_file = os.path.join(source_dir, 'processed_{:s}.txt'.format(datatype))
-                if failed_names:
-                    with open(receipt_file, 'w') as f:
-                        f.write('\n'.join(failed_names) + '\n')
-                    log.info("{:d} processed {:s} did not upload, will retry on next loop".format( \
-                        len(failed_names), datatype))
-                else:
-                    os.remove(receipt_file)
-
-        # Upload the data generated by the local phase1 processing from the phase1 dir, and then remove
-        #   the local copies
-        phase1_dir = os.path.join(source_dir, 'phase1')
-        if os.path.isdir(phase1_dir):
-            i = 0
-            fils = os.listdir(phase1_dir)
-            for fil in [f for f in fils if '.pickle' in f]:
-                local_ph1_name = os.path.join(phase1_dir, fil)
-                if os.path.isdir(local_ph1_name):
-                    continue
-                rem_ph1_name = 'files/phase1/{}'.format(fil)
-                if verbose:
-                    log.info('uploading {} to {}'.format(local_name, rem_ph1_name))
-
-                # If the upload is successful, we can delete the local file
-                if self.putWithRetry(local_ph1_name, rem_ph1_name):
-                    os.remove(local_ph1_name)
-                    i += 1
-                else:
-                    success_flag = False
-
-            if i > 0:
-                log.info('uploaded {} phase1 solutions'.format(i))
-            if not success_flag:
-                log.info('some files didnt upload, will retry on next loop')
-
-        # Upload any data in the 'trajectories' folder, flattening it to make it simpler to handle
+        # 2) Upload any solved trajectory folders, flattening the path and placing the marker last
         i = 0
-
         traj_dir = os.path.join(source_dir, 'trajectories')
         if os.path.isdir(traj_dir):
             for (dirpath, dirnames, filenames) in os.walk(traj_dir):
@@ -544,8 +904,10 @@ class RemoteDataHandler(object):
 
                     # Flag to indicate whether this specific trajectory upload succeeded
                     traj_success_flag = True
-
-                    rem_path = 'files/trajectories/{}'.format(os.path.basename(dirpath))
+                    traj_basename = os.path.basename(dirpath)
+                    rem_path = 'files/trajectories/{}'.format(traj_basename)
+                    if self.sftp_client is None:
+                        self.getSFTPConnection(verbose=verbose)
                     try:
                         self.sftp_client.mkdir(rem_path)
                         self.sftp_client.chmod(rem_path, 0o777)
@@ -580,27 +942,24 @@ class RemoteDataHandler(object):
                             UPLOAD_COMPLETE_MARKER)):
                             traj_success_flag = False
 
-                    # Remove the local files if this trajectory uploaded, otherwise set the overall status
-                    #   to False
+                    # Remove the local files if this trajectory uploaded, otherwise hold its receipt back
                     if traj_success_flag:
                         shutil.rmtree(dirpath, ignore_errors=True)
                     else:
                         log.info('some files didnt upload, will retry on next loop')
-                        success_flag = traj_success_flag
-
+                        failed_traj_dirs.add(traj_basename)
+                        traj_ok = False
+                        success_flag = False
 
             if i > 0:
                 log.info('uploaded {} trajectories'.format(i))
 
-            # If everything uploaded, remove the entire 'trajectories' folder
-            if success_flag:
+            # If all trajectories uploaded, remove the empty 'trajectories' folder tree
+            if traj_ok:
                 shutil.rmtree(traj_dir, ignore_errors=True)
 
-        # Upload the databases with a random name for uniqueness on the server side, marking the status
-        #   False if any upload fails
+        # 3) Upload the databases with a random name for uniqueness on the server side
         uuid_str = str(uuid.uuid4())
-
-        db_success_flag = True
         for fname in db_names:
             local_name = os.path.join(db_dir, '{}.db'.format(fname))
 
@@ -631,8 +990,91 @@ class RemoteDataHandler(object):
                 log.info('uploaded databases')
         else:
             log.warning('unable to upload at least one of the databases, will retry in next loop')
-            success_flag = db_success_flag
+            success_flag = False
 
+        # 4) Upload receipts last, and only for items whose outputs and databases uploaded cleanly
+        for datatype in ['candidates', 'phase1']:
+            data_dir = os.path.join(source_dir, datatype)
+            receipt_file = os.path.join(source_dir, 'processed_{:s}.txt'.format(datatype))
+            if not (os.path.isdir(data_dir) and os.path.isfile(receipt_file)):
+                continue
+
+            with open(receipt_file, 'r') as f:
+                fils = [ln.strip() for ln in f if ln.strip()]
+
+            # Deduplicate while preserving order
+            seen = set()
+            unique_fils = []
+            for name in fils:
+                if name not in seen:
+                    seen.add(name)
+                    unique_fils.append(name)
+
+            # Hold back candidate receipts if any phase1 output, trajectory, or database upload failed
+            if (datatype == 'candidates') and (not (phase1_ok and traj_ok and db_success_flag)):
+                log.info('holding back candidate receipts until outputs and databases upload cleanly')
+                success_flag = False
+                continue
+
+            i = 0
+            remaining_names = []
+            for local_name in unique_fils:
+                local_full_name = os.path.join(data_dir, 'processed', local_name)
+                local_pending_name = os.path.join(data_dir, local_name)
+                rem_name = 'files/{}/processed/{}'.format(datatype, local_name)
+
+                # Keep receipts for inputs still waiting to be processed locally
+                if not os.path.isfile(local_full_name):
+                    if os.path.isfile(local_pending_name):
+                        remaining_names.append(local_name)
+                    continue
+
+                # Hold back phase1 receipts whose solved trajectory folder failed to upload
+                if (datatype == 'phase1') and self._receiptBlockedByFailedTraj(local_full_name, \
+                    local_name, failed_traj_dirs):
+                    remaining_names.append(local_name)
+                    success_flag = False
+                    continue
+
+                if not self.putWithRetry(local_full_name, rem_name):
+                    remaining_names.append(local_name)
+                    success_flag = False
+                    continue
+
+                # Remove the remote input from inprogress/ or the top-level queue folder
+                removed_remote = False
+                for rem_src in ('files/{}/inprogress/{}'.format(datatype, local_name), \
+                        'files/{}/{}'.format(datatype, local_name)):
+                    try:
+                        if self.sftp_client is not None:
+                            self.sftp_client.remove(rem_src)
+                            removed_remote = True
+                    except Exception:
+                        pass
+                if not removed_remote:
+                    log.debug('remote input {} already removed on server'.format(local_name))
+
+                if os.path.isfile(local_full_name):
+                    try:
+                        os.remove(local_full_name)
+                    except Exception:
+                        log.warning('unable to remove local {}, it will be processed again on the next ' \
+                            'pass'.format(local_name))
+                i += 1
+
+            if i > 0:
+                log.info('uploaded {} processed {}'.format(i, datatype))
+
+            # Rewrite the receipt list with only pending or failed items
+            if remaining_names:
+                with open(receipt_file, 'w') as f:
+                    f.write('\n'.join(remaining_names) + '\n')
+                log.info("{:d} processed {:s} remaining for next upload".format(len(remaining_names), \
+                    datatype))
+            else:
+                os.remove(receipt_file)
+
+        self._touchHeartbeatOpen()
         self.closeSFTPConnection()
 
         return success_flag
@@ -649,12 +1091,20 @@ class RemoteDataHandler(object):
 
         if not self.initialised or not self.getSFTPConnection():
             return
+        tmp_path = None
         try:
-            readyfile = os.path.join(os.getenv('TMP', default='/tmp'), 'stop')
-            open(readyfile, 'w').write('stop')
-            self.sftp_client.put(readyfile, 'files/stop')
+            fd, tmp_path = tempfile.mkstemp(prefix='wmpl_stop_')
+            with os.fdopen(fd, 'w') as f:
+                f.write('stop')
+            self.sftp_client.put(tmp_path, 'files/stop')
         except Exception:
             log.warning('unable to set stop flag, parent will continue to assign data')
+        finally:
+            if tmp_path and os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
         time.sleep(2)
         self.closeSFTPConnection()
         log.info('set stop flag')

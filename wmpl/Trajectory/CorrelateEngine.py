@@ -8,6 +8,7 @@ import json
 import multiprocessing
 import logging
 import os
+import time
 import numpy as np
 
 from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajectory, moveStateVector
@@ -1181,6 +1182,8 @@ class TrajectoryCorrelator(object):
             if mcmode == MCMODE_PHASE2:
                 traj.traj_id = saved_traj_id
                 traj.phase_1_only = False
+                if (orig_traj is not None) and hasattr(orig_traj, 'phase1_input_name'):
+                    traj.phase1_input_name = orig_traj.phase1_input_name
 
             # Solutions without the Monte Carlo phase (modes 1 and 5) are phase 1 only
             if (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2):
@@ -1918,36 +1921,33 @@ class TrajectoryCorrelator(object):
                                 if drop_cand:
                                     continue
 
-                                # In candidate-only mode there is no step 7, so only replace the existing
-                                #   trajectory if the superset candidate passes the min_qc check
+                                # In candidate-only mode keep the existing trajectory until the simple
+                                #   stage actually fits the replacement, dropping only candidates that
+                                #   fail min_qc
                                 if (mcmode == MCMODE_CANDS) and (matched_rb is not None):
                                     qc_max = np.degrees(max(entry[2].conv_angle for entry in traj_cand))
                                     if qc_max < self.traj_constraints.min_qc:
                                         continue
-                                    old_tr = matched_rb['traj_reduced']
-                                    log.info('  removing previous candidate for {}'.format(old_tr.traj_id))
-                                    if not self.dh.removeCandidate(old_tr):
-                                        log.warning('unable to remove candidate')
-                                    log.info('  removing previous solution {}'.format(old_tr.traj_id))
-                                    self.dh.removeTrajectory(old_tr, remove_phase1=True)
-                                    matched_rb['replaced'] = True
+                                    matched_rb['queued'] = True
 
                                 new_idx = len(filtered_candidates)
                                 filtered_candidates.append(traj_cand)
-                                if (mcmode != MCMODE_CANDS) and (matched_rb is not None):
+                                if matched_rb is not None:
                                     cand_orig_rebuilds[new_idx] = matched_rb
 
                             candidate_trajectories = filtered_candidates
 
-                            # In candidate-only mode, restore paired status for any unreplaced rebuild now
+                            # In candidate-only mode the existing trajectory stays active until the
+                            #   simple stage replaces it, so restore paired status now and record
+                            #   rejected observations for rebuilds that formed no valid candidate
                             if mcmode == MCMODE_CANDS:
                                 kept_cand_obs = set(entry[1].id for traj_cand in candidate_trajectories \
                                     for entry in traj_cand)
                                 for rb in pending_rebuilds:
-                                    if not rb['replaced']:
-                                        old_tr = rb['traj_reduced']
-                                        self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
-                                            [old_tr.jdt_ref]*len(rb['unpair_ids']))
+                                    old_tr = rb['traj_reduced']
+                                    self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
+                                        [old_tr.jdt_ref]*len(rb['unpair_ids']))
+                                    if not rb.get('queued', False):
                                         rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
                                             if obs_id not in kept_cand_obs]
                                         self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
@@ -1970,9 +1970,12 @@ class TrajectoryCorrelator(object):
                                 len(candidate_trajectories), str(bin_beg), str(bin_end)))
                         log.info("-----------------------")
 
-                        # Save candidates. This will check and skip over already-processed
-                        #   combinations
-                        self.dh.saveCandidates(candidate_trajectories, verbose=verbose)
+                        # Save candidates, carrying any deferred step 1b rebuild metadata to step 7
+                        try:
+                            self.dh.saveCandidates(candidate_trajectories, verbose=verbose, \
+                                cand_rebuilds=cand_orig_rebuilds)
+                        except TypeError:
+                            self.dh.saveCandidates(candidate_trajectories, verbose=verbose)
 
                         return len(candidate_trajectories)
 
@@ -1990,6 +1993,12 @@ class TrajectoryCorrelator(object):
                     log.info('6) LOADING CANDIDATES')
                     log.info("-----------------------")
                     candidate_trajectories = self.dh.loadCandidates(verbose=verbose)
+                    loaded_rebuilds = getattr(self.dh, 'loaded_cand_rebuilds', {})
+                    for idx_rb, rb_data in loaded_rebuilds.items():
+                        rb_entry = dict(rb_data)
+                        rb_entry['replaced'] = False
+                        cand_orig_rebuilds[idx_rb] = rb_entry
+                        pending_rebuilds.append(rb_entry)
 
                 # End of 'self.candidatemode == CANDMODE_LOAD'
             # End of 'if mcmode != MCMODE_PHASE2'
@@ -2012,9 +2021,12 @@ class TrajectoryCorrelator(object):
             log.info("")
 
             # Go through all candidate trajectories and compute the complete trajectory solution
+            loaded_cand_files = getattr(self.dh, 'loaded_cand_files', {})
+            last_heartbeat = time.time()
             for cand_idx, matched_observations in enumerate(candidate_trajectories):
 
                 matched_rebuild = cand_orig_rebuilds.get(cand_idx)
+                cand_pickle_name = loaded_cand_files.get(cand_idx) if not (mcmode & MCMODE_CANDS) else None
 
                 log.info("")
                 log.info("-----------------------")
@@ -2115,7 +2127,10 @@ class TrajectoryCorrelator(object):
                         failed_traj.cand_id = cand_id
                         log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
                         self.dh.addTrajectory(failed_traj, failed_traj.jdt_ref, verbose=verbose)
-                        self.dh.markCandAsProcessed(cand_id)
+                        if cand_pickle_name is not None:
+                            self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+                        else:
+                            self.dh.markCandAsProcessed(cand_id)
                         continue
 
 
@@ -2185,21 +2200,43 @@ class TrajectoryCorrelator(object):
                     #   new observations are added
                     if self.dh.checkTrajIfFailed(traj):
                         log.info("The same trajectory already failed to be computed in previous runs!")
-                        self.dh.markCandAsProcessed(cand_id)
+                        if cand_pickle_name is not None:
+                            self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+                        else:
+                            self.dh.markCandAsProcessed(cand_id)
                         continue
 
                     # Pass in matched_observations so they are marked paired if used, and orig_traj for a
                     #   deferred step 1b rebuild so the old trajectory is removed only on success
                     traj.cand_id = cand_id
-                    orig_traj = matched_rebuild['traj_reduced'] if matched_rebuild is not None else None
+                    is_remote_child = getattr(self.dh, 'isRemoteChild', lambda: False)()
+                    traj_db = getattr(self.dh, 'trajectory_db', None)
+                    orig_traj = None
+                    if (matched_rebuild is not None) and (not is_remote_child):
+                        old_tr = matched_rebuild['traj_reduced']
+                        if (traj_db is not None) \
+                            and (traj_db.getTrajStatus(old_tr.traj_id) in (None, 0)):
+                            matched_rebuild['replaced'] = True
+                        else:
+                            orig_traj = old_tr
                     result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, \
                         matched_obs=matched_observations, orig_traj=orig_traj, verbose=verbose)
                     if result and (matched_rebuild is not None):
                         matched_rebuild['replaced'] = True
-                        if (orig_traj.cand_id is not None) and (orig_traj.cand_id != cand_id):
+                        if (orig_traj is not None) and (orig_traj.cand_id is not None) \
+                            and (orig_traj.cand_id != cand_id):
                             self.dh.removeCandidate(orig_traj)
-                    self.dh.markCandAsProcessed(cand_id)
+                    if cand_pickle_name is not None:
+                        self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+                    else:
+                        self.dh.markCandAsProcessed(cand_id)
                     traj_solved_count += int(result)
+
+                    # Periodically refresh the remote heartbeat during long mode-1 child batches
+                    if is_remote_child and ((time.time() - last_heartbeat) >= 300):
+                        if hasattr(self.dh, 'touchRemoteHeartbeat'):
+                            self.dh.touchRemoteHeartbeat()
+                        last_heartbeat = time.time()
 
                     # End of if mcmode != MCMODE_PHASE2
                 else:
@@ -2234,16 +2271,27 @@ class TrajectoryCorrelator(object):
                     traj_solved_count += int(result)
                     self.dh.markTrajAsProcessed(traj)
 
+                    # On a Monte Carlo child, upload each finished trajectory and its receipt immediately so
+                    #   completed work is confirmed per item and the heartbeat stays fresh
+                    if getattr(self.dh, 'isRemoteChild', lambda: False)() \
+                        and hasattr(self.dh, 'uploadChildProgress'):
+                        self.dh.uploadChildProgress(mcmode=mcmode, verbose=verbose)
+
             # Restore paired status and record rejected observations for any step 1b rebuild that did not
             #   produce a replacement trajectory
-            for rb in pending_rebuilds:
-                if not rb['replaced']:
-                    old_tr = rb['traj_reduced']
-                    self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
-                        [old_tr.jdt_ref]*len(rb['unpair_ids']))
-                    rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
-                        if not self.dh.checkIfObsPaired(obs_id, verbose=verbose)]
-                    self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
+            if not getattr(self.dh, 'isRemoteChild', lambda: False)():
+                traj_db = getattr(self.dh, 'trajectory_db', None)
+                for rb in pending_rebuilds:
+                    if not rb['replaced']:
+                        old_tr = rb['traj_reduced']
+                        if (traj_db is not None) \
+                            and (traj_db.getTrajStatus(old_tr.traj_id) in (None, 0)):
+                            continue
+                        self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
+                            [old_tr.jdt_ref]*len(rb['unpair_ids']))
+                        rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
+                            if not self.dh.checkIfObsPaired(obs_id, verbose=verbose)]
+                        self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
 
             # end of "for matched_observations in candidate_trajectories"
             outcomes = [traj_solved_count]

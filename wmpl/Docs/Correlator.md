@@ -269,10 +269,14 @@ The resulting layout is what the parent and child agree on:
 /home/node1/
 └── files/
     ├── candidates/        work assigned to this node
+    │   ├── inprogress/    candidates currently downloaded by the child
     │   └── processed/     candidates it has consumed
     ├── phase1/            simple solutions, in either direction
+    │   ├── inprogress/    phase 1 work currently downloaded by the child
     │   └── processed/     phase 1 work it has consumed
     ├── trajectories/      finished trajectories waiting to be collected
+    ├── rejected/          unloadable or corrupt uploads quarantined by the parent
+    ├── heartbeat          updated by the child while actively solving
     └── stop               present means "assign no more work"
 ```
 
@@ -352,10 +356,13 @@ key = ~/.ssh/wmpl
 ```
 
 A node whose `files/` folder does not exist, or is not readable by the correlator's account, is
-treated as having capacity 0 and is logged as skipped. As a starting point on a 4-core desktop, 500
+treated as having capacity 0 and is logged as skipped. Setting a node's capacity to 0 (or removing its
+line from `[children]`) stops new assignments while the parent still drains and merges any remaining
+queued work, uploads and receipts from that node. As a starting point on a 4-core desktop, 500
 suits the simple stage and 200 the Monte Carlo stage, which takes roughly three hours for 200
 solutions. Note that a parent running with `--mcmode 5` solves candidates in memory and only queues
-`phase1/` work, so it only sends `--mcmode 2` (Monte Carlo) work to children.
+`phase1/` work, so only `--mcmode 2` (Monte Carlo) children receive work in a `5 + 2` setup; mode 1
+children require a `--mcmode 4` candidate parent.
 
 ## Running and managing the nodes
 
@@ -376,20 +383,26 @@ never clears.
 ### The stop file
 
 A file called `stop` in the node's `files/` folder means "assign no more work". The child creates it
-when interrupted with Ctrl-C and on a clean exit, and you can create it by hand at any time. When
-the parent sees it, it pulls back everything still waiting in that node's folders.
+when interrupted with Ctrl-C and on a clean exit, and you can create it by hand at any time. A
+running child in `--auto` mode does not delete a hand-created `stop` file (only child startup clears
+it), and skips downloading new work while it is present. When the parent sees `stop`, it pulls back
+remaining work assigned to that node for that node's stage.
 
 ### How work is assigned
 
-The parent tops a node up only when its target folder is empty, so work is handed out in batches
-rather than trickling. At most half of the pending pool moves at once, an unlimited capacity is
-still capped at 1000 items, and anything already marked as being processed is skipped. If no node
-can take the work, it stays on the parent and is solved there.
+The parent tops a node up only when both its target folder and `inprogress/` folder are empty, so
+work is handed out in batches rather than trickling. At most half of the pending pool moves at once,
+an unlimited capacity is capped at 1000 items (both on direct dispatch and on redistribution), and
+anything already marked as being processed is skipped. If no node can take the work, it stays on the
+parent and is solved there.
 
 ### Reclaiming stale work
 
-Anything left in a node's `candidates/` or `phase1/` folder with a modification time more than six
-hours old is assumed abandoned and is moved back to the parent.
+Anything left undownloaded in a node's queue for more than six hours is moved back to the parent.
+Work that a child has moved into `inprogress/` is only reclaimed once both the file and the child's
+`heartbeat` file are older than six hours, so long Monte Carlo batches on a healthy child are not
+reclaimed while running. Monte Carlo children also upload each finished trajectory and its receipt
+per item.
 
 ### After a child crashes
 

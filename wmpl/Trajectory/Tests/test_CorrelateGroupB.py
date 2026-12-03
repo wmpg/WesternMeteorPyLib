@@ -1,0 +1,782 @@
+""" Regression tests for PR #61 Group B distributed protocol fixes and Codex review findings. """
+
+from __future__ import print_function, division, absolute_import
+
+import datetime
+import json
+import logging
+import os
+import time
+import types
+
+import numpy as np
+
+import wmpl.Utils.remoteDataHandling as rdh_mod
+from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, ObservationsDatabase, CandidateDatabase
+from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, \
+    MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
+from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced
+from wmpl.Utils.Pickling import savePickle, loadPickle
+from wmpl.Utils.TrajConversions import datetime2JD
+from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
+    makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
+    makeDispatchedCandName, stripDispatchToken
+
+
+class FakeSFTP(object):
+    """ Local filesystem stand-in for paramiko.SFTPClient rooted at a node home directory. """
+
+    def __init__(self, root, fail_get_after=None, fail_put_substr=None, fail_all_gets=False):
+        self.root = root
+        self.fail_get_after = fail_get_after
+        self.fail_put_substr = fail_put_substr
+        self.fail_all_gets = fail_all_gets
+        self.n_get = 0
+        self.put_log = []
+
+
+    def _p(self, p):
+        return os.path.join(self.root, p)
+
+
+    def mkdir(self, p):
+        os.mkdir(self._p(p))
+
+
+    def chmod(self, p, m):
+        pass
+
+
+    def listdir(self, p):
+        return os.listdir(self._p(p))
+
+
+    def get(self, rem, local):
+        # Mirror paramiko: open/truncate local target first, then transfer
+        with open(local, 'wb') as fl:
+            self.n_get += 1
+            if self.fail_all_gets \
+                or ((self.fail_get_after is not None) and (self.n_get > self.fail_get_after)):
+                raise EOFError("connection dropped")
+            with open(self._p(rem), 'rb') as fr:
+                fl.write(fr.read())
+
+
+    def put(self, local, rem):
+        self.put_log.append(rem)
+        if self.fail_put_substr and (self.fail_put_substr in rem):
+            raise IOError("simulated upload failure on {}".format(rem))
+        os.makedirs(os.path.dirname(self._p(rem)), exist_ok=True)
+        with open(local, 'rb') as fr, open(self._p(rem), 'wb') as fw:
+            fw.write(fr.read())
+
+
+    def remove(self, p):
+        os.remove(self._p(p))
+
+
+    def rename(self, a, b):
+        os.makedirs(os.path.dirname(self._p(b)), exist_ok=True)
+        os.rename(self._p(a), self._p(b))
+
+
+    def close(self):
+        pass
+
+
+
+def _makeNodeHome(base, name):
+    """ Create a fake child home directory structure on the parent. """
+
+    home = os.path.join(base, name)
+    for sub in ['candidates/processed', 'candidates/inprogress', 'phase1/processed', 'phase1/inprogress', \
+            'trajectories']:
+        os.makedirs(os.path.join(home, 'files', sub), exist_ok=True)
+    return home
+
+
+
+def _makeParent(base, nodes, mcmode=MCMODE_CANDS | MCMODE_PHASE1):
+    """ Build an RMSDataHandle in parent mode with real SQLite databases. """
+
+    db_dir = os.path.join(base, 'parent_db')
+    out_dir = os.path.join(base, 'parent_out')
+    os.makedirs(db_dir, exist_ok=True)
+    cfg = os.path.join(db_dir, 'wmpl_remote.cfg')
+    with open(cfg, 'w') as f:
+        f.write('[mode]\nmode = parent\n[children]\n')
+        for name, home, cap, mode in nodes:
+            f.write('{} = {},{},{}\n'.format(name, home, cap, mode))
+
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.mc_mode = mcmode
+    dh.db_dir = db_dir
+    dh.output_dir = out_dir
+    dh.candidate_dir = os.path.join(out_dir, 'candidates')
+    dh.phase1_dir = os.path.join(out_dir, 'phase1')
+    os.makedirs(os.path.join(dh.candidate_dir, 'processed'), exist_ok=True)
+    os.makedirs(os.path.join(dh.phase1_dir, 'processed'), exist_ok=True)
+    dh.trajectory_db = TrajectoryDatabase(db_dir)
+    dh.observations_db = ObservationsDatabase(db_dir)
+    dh.candidate_db = CandidateDatabase(db_dir, keep=0)
+    dh.remote_data_handler = RemoteDataHandler(cfg)
+    dh.verbose = False
+    dh.auto_mode = True
+    dh.max_trajs = 1000
+    dh.clear_flags = False
+    dh.last_dispatch_node = None
+    dh.dt_range = None
+    return dh
+
+
+
+def _makeChild(base, name, home, fail_get_after=None, fail_put_substr=None, fail_all_gets=False):
+    """ Build a RemoteDataHandler in child mode backed by FakeSFTP. """
+
+    cdir = os.path.join(base, 'child_' + name)
+    os.makedirs(cdir, exist_ok=True)
+    key = os.path.join(cdir, 'key')
+    open(key, 'w').close()
+    cfg = os.path.join(cdir, 'wmpl_remote.cfg')
+    with open(cfg, 'w') as f:
+        f.write('[mode]\nmode = child\n[sftp]\nhost = parent\nuser = {}\nkey = {}\n'.format(name, key))
+
+    rh = RemoteDataHandler(cfg)
+    rh.fake_fail_get_after = fail_get_after
+    rh.fake_fail_put_substr = fail_put_substr
+    rh.fake_fail_all_gets = fail_all_gets
+    rh.all_put_logs = []
+
+    def conn(self, verbose=False):
+        if self.sftp_client is None:
+            client = FakeSFTP(home, fail_get_after=self.fake_fail_get_after, \
+                fail_put_substr=self.fake_fail_put_substr, fail_all_gets=self.fake_fail_all_gets)
+            self.all_put_logs.append(client.put_log)
+            self.sftp_client = client
+        return True
+
+    rh.getSFTPConnection = types.MethodType(conn, rh)
+    out = os.path.join(cdir, 'out')
+    for sub in ['candidates/processed', 'phase1/processed']:
+        os.makedirs(os.path.join(out, sub), exist_ok=True)
+    return rh, out
+
+
+
+def _addTrajRow(dh, traj_id, jdt_ref, status=1, phase_1_only=1, rel_path="", obs_ids=None, \
+        ign_obs_ids=None, claim_owner=None):
+    """ Insert a trajectory row directly into the parent SQLite database. """
+
+    dh.trajectory_db.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status, claim_owner) values (?,?,?,?,?,?,?,?)', \
+        (jdt_ref, traj_id, rel_path, phase_1_only, json.dumps(obs_ids or ['a', 'b']), \
+        json.dumps(ign_obs_ids or []), status, claim_owner))
+    dh.trajectory_db.dbhandle.commit()
+
+
+
+def _fakeTraj(traj_id, longname, jdt_ref=2461000.5, obs_ids=None, phase_1_only=True):
+    """ Build a lightweight pickleable trajectory-like object for protocol tests. """
+
+    t = types.SimpleNamespace()
+    t.traj_id = traj_id
+    t.longname = longname
+    t.pre_mc_longname = longname
+    t.jdt_ref = jdt_ref
+    t.file_name = longname[:15]
+    t.phase_1_only = phase_1_only
+    t.obs_ids = list(obs_ids) if obs_ids is not None else ['a', 'b']
+    t.ign_obs_ids = []
+    t.observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=False)]
+    return t
+
+
+
+def testCandidateIdDistinguishesSameFrameMeteors(tmp_path):
+    """ Codex P2: distinct meteors starting on the same frame in the same country get distinct cand_ids. """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+    jdt = datetime2JD(datetime.datetime(2026, 12, 1, 0, 0, 0, tzinfo=datetime.timezone.utc))
+
+    def _cand(obs_pairs):
+        entries = []
+        for st, oid in obs_pairs:
+            obs = types.SimpleNamespace(jdt_ref=jdt, id=oid, obs_id=oid)
+            met = types.SimpleNamespace(station_code=st, id=oid)
+            inter = types.SimpleNamespace(conv_angle=np.radians(25.0))
+            entries.append((obs, met, inter))
+        return entries
+
+    cand1 = _cand([('CA0001', 'CA0001_20261201-000000.000000_0001'), \
+        ('CA0002', 'CA0002_20261201-000000.000000_0002')])
+    cand2 = _cand([('CA0003', 'CA0003_20261201-000000.000000_0003'), \
+        ('CA0004', 'CA0004_20261201-000000.000000_0004')])
+
+    cid1 = dh.getCandidateId(cand1)
+    cid2 = dh.getCandidateId(cand2)
+    assert cid1 != cid2
+
+    # Candidate ID must be invariant to pairing order even when obs.jdt_ref reflects the second station
+    dt_a = datetime.datetime(2026, 12, 1, 0, 0, 0, 100000, tzinfo=datetime.timezone.utc)
+    dt_b = datetime.datetime(2026, 12, 1, 0, 0, 0, 200000, tzinfo=datetime.timezone.utc)
+    c_ab = [ \
+        (types.SimpleNamespace(jdt_ref=datetime2JD(dt_b), id='CA0001_a'), \
+            types.SimpleNamespace(station_code='CA0001', id='CA0001_a', reference_dt=dt_a), None), \
+        (types.SimpleNamespace(jdt_ref=datetime2JD(dt_b), id='CA0002_b'), \
+            types.SimpleNamespace(station_code='CA0002', id='CA0002_b', reference_dt=dt_b), None)]
+    c_ba = [ \
+        (types.SimpleNamespace(jdt_ref=datetime2JD(dt_a), id='CA0002_b'), \
+            types.SimpleNamespace(station_code='CA0002', id='CA0002_b', reference_dt=dt_b), None), \
+        (types.SimpleNamespace(jdt_ref=datetime2JD(dt_a), id='CA0001_a'), \
+            types.SimpleNamespace(station_code='CA0001', id='CA0001_a', reference_dt=dt_a), None)]
+    assert dh.getCandidateId(c_ab) == dh.getCandidateId(c_ba)
+
+    dh.saveCandidates([cand1, cand2])
+    saved = sorted(f for f in os.listdir(dh.candidate_dir) if f.endswith('.pickle'))
+    assert len(saved) == 2
+    assert '{}.pickle'.format(cid1) in saved
+    assert '{}.pickle'.format(cid2) in saved
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testOverlapCleanupProtectsClaimedTrajObservations(tmp_path):
+    """ Codex P2: overlap removal checks status=2 claimed trajectories so shared obs are not unpaired. """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+    jdt = datetime2JD(datetime.datetime(2026, 12, 1, 0, 0, 0, tzinfo=datetime.timezone.utc))
+
+    # A/B (status=1), A/C/D (status=1), and B/E (status=2, MC-claimed)
+    obs_a = 'CA0001_20261201-000000.000000_0001'
+    obs_b = 'CA0002_20261201-000000.000000_0002'
+    obs_c = 'CA0003_20261201-000000.000000_0003'
+    obs_d = 'CA0004_20261201-000000.000000_0004'
+    obs_e = 'CA0005_20261201-000000.000000_0005'
+
+    for idx, (tid, jdt_i, st, obs_list) in enumerate([ \
+            ('AB', jdt, 1, [obs_a, obs_b]), \
+            ('ACD', jdt + 1e-6, 1, [obs_a, obs_c, obs_d]), \
+            ('BE', jdt + 2e-6, 2, [obs_b, obs_e])]):
+        longname = '20261201_000000.00{:d}_CA'.format(idx + 1)
+        rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+            '20261201_000000_trajectory.pickle')
+        savePickle(_fakeTraj(tid, longname, jdt_i, obs_ids=obs_list, phase_1_only=False), \
+            os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
+        _addTrajRow(dh, tid, jdt_i, status=st, phase_1_only=0, rel_path=rel, obs_ids=obs_list)
+
+    dh.observations_db.addPairedObservations([obs_a, obs_b, obs_c, obs_d, obs_e], [jdt]*5)
+    dt0 = datetime.datetime(2026, 11, 30, tzinfo=datetime.timezone.utc)
+    dt1 = datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc)
+    dh.updateTrajectoryDatabase(dt_range=(dt0, dt1))
+
+    # A/B is removed, A/C/D stays active, B/E stays claimed, and obs_b stays paired
+    assert dh.trajectory_db.getTrajStatus('AB') == 0
+    assert dh.trajectory_db.getTrajStatus('ACD') == 1
+    assert dh.trajectory_db.getTrajStatus('BE') == 2
+    assert dh.observations_db.checkObsPaired(obs_b) is True
+    assert dh.observations_db.checkObsPaired(obs_a) is True
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testSplitStageRebuildRetainsOldSolutionOnFailureAndReplacesOnSuccess(tmp_path):
+    """ Codex P1: mcmode=4 preserves old trajectory across handoff; mcmode=1 deletes it only on success. """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_CANDS)
+    dt0 = datetime.datetime(2026, 12, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    jdt = datetime2JD(dt0)
+
+    longname = '20261201_000000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_000000_trajectory.pickle')
+    old_obs = ['CA0001_20261201-000000.000000_0001', 'CA0002_20261201-000000.000000_0002']
+    new_obs = 'CA0003_20261201-000000.000000_0003'
+    savePickle(_fakeTraj('OLD1', longname, jdt, obs_ids=old_obs, phase_1_only=True), \
+        os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
+    _addTrajRow(dh, 'OLD1', jdt, status=1, phase_1_only=1, rel_path=rel, obs_ids=old_obs)
+    dh.observations_db.addPairedObservations(old_obs, [jdt, jdt])
+
+    # Build a synthetic rebuild candidate handoff as mcmode=4 does
+    old_tr = TrajectoryReduced(None, json_dict={ \
+        'jdt_ref': jdt, 'traj_id': 'OLD1', 'traj_file_path': os.path.join(dh.output_dir, rel), \
+        'participating_stations': ['CA0001', 'CA0002'], 'ignored_stations': [], \
+        'radiant_eci_mini': [0, 0, 1], 'state_vect_mini': [0, 0, 6470000], \
+        'phase_1_only': 1, 'v_init': 20000, 'gravity_factor': 0.0, 'v0z': 0, 'v_avg': 20000, \
+        'rbeg_jd': jdt, 'rend_jd': jdt, 'rbeg_lat': 0, 'rbeg_lon': 0, 'rbeg_ele': 100000, \
+        'rend_lat': 0, 'rend_lon': 0, 'rend_ele': 80000, 'obs_ids': old_obs, \
+        'ign_obs_ids': [], 'cand_id': 'old_cand'})
+
+    def _entry(st, oid):
+        obs = types.SimpleNamespace(jdt_ref=jdt, id=oid, obs_id=oid, time_data=np.array([0.0, 0.1]), \
+            ignore_station=False, ignore_list=np.array([False, False]))
+        met = types.SimpleNamespace(station_code=st, id=oid, data=[1, 2, 3], reference_dt=dt0)
+        inter = types.SimpleNamespace(conv_angle=np.radians(30.0))
+        return (obs, met, inter)
+
+    cand = [_entry('CA0001', old_obs[0]), _entry('CA0002', old_obs[1]), _entry('CA0003', new_obs)]
+    rb = {'traj_reduced': old_tr, 'unpair_ids': old_obs, 'new_obs_ids': [new_obs]}
+    dh.saveCandidates([cand], cand_rebuilds={0: rb})
+
+    # mcmode=4 kept OLD1 active and wrote rebuild metadata into the candidate pickle
+    assert dh.trajectory_db.getTrajStatus('OLD1') == 1
+    dh.mc_mode = MCMODE_PHASE1
+    dh.dt_range = [dt0 - datetime.timedelta(hours=1), dt0 + datetime.timedelta(hours=1)]
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4)
+    def _initTraj(jdt_r, mc_r, verbose=False):
+        obs_list = []
+        return types.SimpleNamespace(observations=obs_list, jdt_ref=jdt_r, \
+            infillWithObs=obs_list.append, cand_id=None, obs_ids=[], ign_obs_ids=[])
+
+    tc.initTrajectory = _initTraj
+    dh.checkTrajIfFailed = lambda t: False
+
+    # Case 1: replacement fit fails in mcmode=1 -> OLD1 remains intact and new_obs is recorded rejected
+    tc.solveTrajectory = lambda *a, **kw: False
+    tc.run(event_time_range=[dt0, dt0 + datetime.timedelta(hours=1)], mcmode=MCMODE_PHASE1, \
+        bin_time_range=[dt0, dt0 + datetime.timedelta(hours=1)])
+    assert dh.trajectory_db.getTrajStatus('OLD1') == 1
+    assert os.path.isfile(os.path.join(dh.output_dir, rel))
+    assert new_obs in dh.trajectory_db.getRejectedObs('OLD1')
+
+    # Case 2: replacement fit succeeds in mcmode=1 -> OLD1 is removed cleanly
+    cid = dh.getCandidateId(cand)
+    dh.candidate_db.removeCandidate(cid)
+    dh.saveCandidates([cand], cand_rebuilds={0: rb})
+
+    def _succeed(traj, mc_runs, mcmode=0, matched_obs=None, orig_traj=None, verbose=False):
+        assert orig_traj is not None and orig_traj.traj_id == 'OLD1'
+        dh.removeTrajectory(orig_traj, remove_phase1=True)
+        return True
+
+    tc.solveTrajectory = _succeed
+    tc.run(event_time_range=[dt0, dt0 + datetime.timedelta(hours=1)], mcmode=MCMODE_PHASE1, \
+        bin_time_range=[dt0, dt0 + datetime.timedelta(hours=1)])
+    assert dh.trajectory_db.getTrajStatus('OLD1') == 0
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testP1_1PartialDownloadAndMode2NoPhase1Upload(tmp_path, monkeypatch):
+    """ P1-1: dropped downloads leave no empty files and reconnect; mode-2 child never uploads phase1/. """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+
+    names = ['20261201_0{}0000.000_CA_trajectory.pickle'.format(i) for i in range(3)]
+    for i, name in enumerate(names):
+        tid = 'T{}'.format(i)
+        _addTrajRow(dh, tid, 2461000.5 + i)
+        dh.saveCandOrTraj(_fakeTraj(tid, name[:-len('_trajectory.pickle')]), name, 'phase1')
+
+    # Permanent download failure must leave zero 0-byte or .part files locally
+    rh_fail, cout_fail = _makeChild(base, 'node2_fail', home, fail_all_gets=True)
+    rh_fail.collectRemoteData('phase1', cout_fail)
+    assert os.listdir(os.path.join(cout_fail, 'phase1')) == ['processed']
+
+    # Transient drop after 1 file reconnects cleanly and downloads all 3 intact files
+    rh, cout = _makeChild(base, 'node2', home, fail_get_after=1)
+    assert rh.collectRemoteData('phase1', cout) is True
+    local_files = sorted(f for f in os.listdir(os.path.join(cout, 'phase1')) if f.endswith('.pickle'))
+    assert len(local_files) == 3
+    for f in local_files:
+        assert os.path.getsize(os.path.join(cout, 'phase1', f)) > 0
+
+    # Mode-2 child uploadToRemote with db_names=() must NOT upload phase1/ inputs back to parent
+    rh.fake_fail_get_after = None
+    rh.uploadToRemote(cout, db_names=())
+    assert [f for f in os.listdir(os.path.join(home, 'files', 'phase1')) if f.endswith('.pickle')] == []
+
+    # Stop flag recalls intact files from inprogress/ and releases all claims
+    open(os.path.join(home, 'files', 'stop'), 'w').close()
+    dh.checkAndRedistribCands()
+    assert [dh.trajectory_db.getTrajStatus('T{}'.format(i)) for i in range(3)] == [1, 1, 1]
+    recalled = sorted(f for f in os.listdir(dh.phase1_dir) if f.endswith('.pickle'))
+    assert len(recalled) == 3
+    for f in recalled:
+        assert loadPickle(dh.phase1_dir, f).traj_id in ('T0', 'T1', 'T2')
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testP1_2PoisonPicklesQuarantinedWithoutCrash(tmp_path):
+    """ P1-2: corrupt trajectory, mode-1 phase1, receipt, and local phase1 pickles never crash parent. """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node1', home1, 200, 1), ('node2', home2, 200, 2)])
+    bad_bytes = b'\x80\x02cwmpl.NoSuchModule\nNoSuchClass\nq\x00)\x81q\x01.'
+
+    # 1) Corrupt trajectory upload marked complete
+    tdir = os.path.join(home2, 'files', 'trajectories', '20261201_000000.000_CA')
+    os.makedirs(tdir)
+    with open(os.path.join(tdir, '20261201_000000_trajectory.pickle'), 'wb') as f:
+        f.write(bad_bytes)
+    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    # 2) Corrupt phase1 upload from mode-1 node
+    with open(os.path.join(home1, 'files', 'phase1', '20261201_010000.000_CA_trajectory.pickle'), 'wb') as f:
+        f.write(bad_bytes)
+
+    # 3) Corrupt receipt on mode-2 node with embedded traj_id -> claim must still be released
+    _addTrajRow(dh, 'BADREC', 2461000.5, status=2, claim_owner='node2')
+    rec_name = makeDispatchedPhase1Name('20261201_020000.000_CA_trajectory.pickle', 'BADREC')
+    with open(os.path.join(home2, 'files', 'phase1', 'processed', rec_name), 'wb') as f:
+        f.write(bad_bytes)
+
+    # 4) Corrupt local phase1 file during idle redistribution
+    with open(os.path.join(dh.phase1_dir, '20261201_030000.000_CA_trajectory.pickle'), 'wb') as f:
+        f.write(bad_bytes)
+    savePickle(_fakeTraj('GOOD1', '20261201_040000.000_CA', 2461000.6), dh.phase1_dir, \
+        '20261201_040000.000_CA_trajectory.pickle')
+    _addTrajRow(dh, 'GOOD1', 2461000.6, status=1)
+
+    dh.moveUploadedData()
+    assert not os.path.isdir(tdir)
+    assert os.path.isdir(os.path.join(home2, 'files', 'rejected', 'trajectories', '20261201_000000.000_CA'))
+    assert not os.path.isfile(os.path.join(dh.phase1_dir, '20261201_010000.000_CA_trajectory.pickle'))
+    assert dh.trajectory_db.getTrajStatus('BADREC') == 1
+
+    # Redistribution must quarantine the bad local pickle and still proceed without raising
+    dh.checkAndRedistribCands()
+    assert not os.path.isfile(os.path.join(dh.phase1_dir, '20261201_030000.000_CA_trajectory.pickle'))
+    assert os.path.isfile(os.path.join(dh.phase1_dir, 'rejected', '20261201_030000.000_CA_trajectory.pickle'))
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testP1_3StaleReceiptDoesNotDeleteNewerVersionOrBlockRequeue(tmp_path, monkeypatch):
+    """ P1-3: unique dispatched phase1 names isolate A's stale receipt from rebuilt B under same longname. """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    name = '20261201_000000.000_CA_trajectory.pickle'
+    longname = name[:-len('_trajectory.pickle')]
+    node_q = os.path.join(home, 'files', 'phase1')
+    node_inprog = os.path.join(node_q, 'inprogress')
+
+    # Dispatch A to node2 and let child download A (moves to inprogress/)
+    _addTrajRow(dh, 'A', 2461000.5)
+    dh.saveCandOrTraj(_fakeTraj('A', longname), name, 'phase1')
+    disp_a = makeDispatchedPhase1Name(name, 'A')
+    assert os.path.isfile(os.path.join(node_q, disp_a))
+
+    rh, cout = _makeChild(base, 'node2', home)
+    rh.collectRemoteData('phase1', cout)
+    assert os.path.isfile(os.path.join(node_inprog, disp_a))
+
+    # Reclaim A after timeout (both heartbeat and inprogress file stale)
+    old = time.time() - 7*3600
+    os.utime(os.path.join(node_inprog, disp_a), (old, old))
+    os.utime(os.path.join(home, 'files', HEARTBEAT_FILE), (old, old))
+    dh.checkAndRedistribCands()
+    assert dh.trajectory_db.getTrajStatus('A') == 1
+
+    # Rebuild: remove A, dispatch B with same longname -> gets distinct disp_b name
+    os.remove(os.path.join(dh.phase1_dir, name))
+    dh.trajectory_db.dbhandle.execute("update trajectories set status=0, jdt_ref=jdt_ref-1 where traj_id='A'")
+    _addTrajRow(dh, 'B', 2461000.5)
+    dh.saveCandOrTraj(_fakeTraj('B', longname), name, 'phase1')
+    disp_b = makeDispatchedPhase1Name(name, 'B')
+    assert os.path.isfile(os.path.join(node_q, disp_b))
+    assert dh.trajectory_db.getTrajStatus('B') == 2
+
+    # Child finishes A and uploads A's receipt -> must NOT delete B's input or release B's claim!
+    inp_a = loadPickle(os.path.join(cout, 'phase1'), disp_a)
+    os.remove(os.path.join(cout, 'phase1', disp_a))
+    savePickle(inp_a, os.path.join(cout, 'phase1', 'processed'), disp_a)
+    rh.uploadToRemote(cout, db_names=())
+    assert os.path.isfile(os.path.join(node_q, disp_b))
+
+    dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('B') == 2
+
+    # Even if B's file is lost and claim cleared, A's receipt must NOT block requeueMissingPhase1Inputs for B
+    os.remove(os.path.join(node_q, disp_b))
+    dh.trajectory_db.clearProcessingFlag(owner=None)
+    out_dir = os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261201', longname)
+    savePickle(_fakeTraj('B', longname), out_dir, '20261201_000000_trajectory.pickle')
+    os.utime(os.path.join(out_dir, '20261201_000000_trajectory.pickle'), (old, old))
+    dh.trajectory_db.dbhandle.execute("update trajectories set traj_file_path=? where traj_id='B'", \
+        (os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_000000_trajectory.pickle'),))
+    dh.trajectory_db.dbhandle.commit()
+    dh.requeueMissingPhase1Inputs([2461000.0, 2461001.0])
+    assert os.path.isfile(os.path.join(node_q, disp_b)) or os.path.isfile(os.path.join(dh.phase1_dir, name))
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testP1_4DisabledAndRemovedNodesAreStillDrained(tmp_path):
+    """ P1-4: setting capacity=0 or removing a child from cfg drains its work, claims, and uploads. """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    name = '20261201_000000.000_CA_trajectory.pickle'
+    _addTrajRow(dh, 'A', 2461000.5)
+    dh.saveCandOrTraj(_fakeTraj('A', name[:-18]), name, 'phase1')
+    assert dh.trajectory_db.getTrajStatus('A') == 2
+
+    # Disable node2 via capacity=0
+    cfg = os.path.join(dh.db_dir, 'wmpl_remote.cfg')
+    with open(cfg, 'w') as f:
+        f.write('[mode]\nmode = parent\n[children]\nnode2 = {},0,2\n'.format(home))
+    dh.remote_data_handler = RemoteDataHandler(cfg)
+    assert [n.nodename for n in dh.remote_data_handler.nodes] == ['localhost']
+    assert [n.nodename for n in dh.remote_data_handler.drain_nodes] == ['node2']
+
+    dh.moveUploadedData()
+    dh.checkAndRedistribCands()
+    assert dh.trajectory_db.getTrajStatus('A') == 1
+    assert os.path.isfile(os.path.join(dh.phase1_dir, name))
+
+    # Also test completely removing node2 from [children] while it still holds a file
+    _addTrajRow(dh, 'B', 2461000.6, status=2, claim_owner='node2')
+    disp_b = makeDispatchedPhase1Name('20261201_010000.000_CA_trajectory.pickle', 'B')
+    savePickle(_fakeTraj('B', '20261201_010000.000_CA', 2461000.6), os.path.join(home, 'files', 'phase1'), \
+        disp_b)
+    with open(cfg, 'w') as f:
+        f.write('[mode]\nmode = parent\n[children]\n')
+    dh.remote_data_handler = RemoteDataHandler(cfg)
+    assert [n.nodename for n in dh.remote_data_handler.drain_nodes] == ['node2']
+    dh.checkAndRedistribCands()
+    assert dh.trajectory_db.getTrajStatus('B') == 1
+    assert os.path.isfile(os.path.join(dh.phase1_dir, '20261201_010000.000_CA_trajectory.pickle'))
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testP2_5P2_6P2_7P2_8ReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
+    """ P2-5/6/7/8: failed receipts preserved, child claims survive local restart, heartbeat guards
+        inprogress, and failed outputs hold back receipts.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    name_a = '20261201_000000.000_CA_trajectory.pickle'
+    long_a = name_a[:-18]
+    _addTrajRow(dh, 'A', 2461000.5)
+    dh.saveCandOrTraj(_fakeTraj('A', long_a), name_a, 'phase1')
+    disp_a = makeDispatchedPhase1Name(name_a, 'A')
+
+    # Local mode-2 restart clears local claims only, NOT node2's claim (P2-6)
+    _addTrajRow(dh, 'LOC', 2461000.4, status=2, claim_owner='local')
+    dh.trajectory_db.clearProcessingFlag()
+    assert dh.trajectory_db.getTrajStatus('LOC') == 1
+    assert dh.trajectory_db.getTrajStatus('A') == 2
+
+    # Child downloads A, solves A, fails trajectory upload -> receipt MUST be held back (P2-8)
+    rh, cout = _makeChild(base, 'node2', home, fail_put_substr='files/trajectories/')
+    rh.collectRemoteData('phase1', cout)
+    os.rename(os.path.join(cout, 'phase1', disp_a), os.path.join(cout, 'phase1', 'processed', disp_a))
+    traj_out = os.path.join(cout, 'trajectories', '2026', '202612', '20261201', long_a)
+    savePickle(_fakeTraj('A', long_a, phase_1_only=False), traj_out, '20261201_000000_trajectory.pickle')
+    assert rh.uploadToRemote(cout, db_names=()) is False
+    assert os.listdir(os.path.join(home, 'files', 'phase1', 'processed')) == []
+
+    # Fresh heartbeat protects inprogress/ file even if file mtime is old (P2-7)
+    old = time.time() - 7*3600
+    os.utime(os.path.join(home, 'files', 'phase1', 'inprogress', disp_a), (old, old))
+    dh.checkAndRedistribCands(wait_time=6)
+    assert os.path.isfile(os.path.join(home, 'files', 'phase1', 'inprogress', disp_a))
+
+    # Now fail only receipt upload, then receive C -> A must NOT be re-downloaded or dropped (P2-5)
+    rh.fake_fail_put_substr = '/processed/'
+    assert rh.uploadToRemote(cout, db_names=()) is False
+    assert os.path.isfile(os.path.join(home, 'files', 'trajectories', long_a, UPLOAD_COMPLETE_MARKER))
+    assert os.path.isfile(os.path.join(cout, 'phase1', 'processed', disp_a))
+
+    _addTrajRow(dh, 'C', 2461000.7)
+    dh.saveCandOrTraj(_fakeTraj('C', '20261201_010000.000_CA', 2461000.7), \
+        '20261201_010000.000_CA_trajectory.pickle', 'phase1')
+    rh.collectRemoteData('phase1', cout)
+    receipts = open(os.path.join(cout, 'processed_phase1.txt')).read().split()
+    assert disp_a in receipts
+    assert makeDispatchedPhase1Name('20261201_010000.000_CA_trajectory.pickle', 'C') in receipts
+    assert disp_a not in os.listdir(os.path.join(cout, 'phase1'))
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testP2_9AndCodex18RejectedUploadsAndConcurrentClaim(tmp_path):
+    """ P2-9 + Codex R18 P1s: rejected child rows never install folders/phase1/obs, and concurrent parent
+        importers claim completed uploads atomically without FileNotFoundError.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home, 200, 1)])
+    longname = '20261201_000000.000_CA'
+    J = 2461000.5
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_000000_trajectory.pickle')
+
+    # Case 1 (repro_E): parent P is status=2 at J; child uploads C at J with obs a, b, c
+    _addTrajRow(dh, 'P', J, status=2, rel_path=rel, obs_ids=['a', 'b'], claim_owner='local')
+    savePickle(_fakeTraj('P', longname, J, obs_ids=['a', 'b']), \
+        os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
+
+    c = _fakeTraj('C', longname, J, obs_ids=['a', 'b', 'c'])
+    cdb_dir = os.path.join(base, 'cdb')
+    os.makedirs(cdb_dir)
+    cdb = TrajectoryDatabase(cdb_dir)
+    cdb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', (J, 'C', rel, 1, json.dumps(['a', 'b', 'c']), \
+        '[]', 1))
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdb_dir, 'trajectories.db'), os.path.join(home, 'files', 'trajectories-x.db'))
+    odb = ObservationsDatabase(cdb_dir)
+    odb.addPairedObservations(['a', 'b', 'c'], [J]*3)
+    odb.closeObsDatabase()
+    os.rename(os.path.join(cdb_dir, 'observations.db'), os.path.join(home, 'files', 'observations-x.db'))
+    tdir = os.path.join(home, 'files', 'trajectories', longname)
+    savePickle(c, tdir, '20261201_000000_trajectory.pickle')
+    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(c, os.path.join(home, 'files', 'phase1'), longname + '_trajectory.pickle')
+
+    dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('C') is None
+    assert dh.trajectory_db.getTrajStatus('P') == 2
+    assert loadPickle(os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel)).traj_id == 'P'
+    assert [f for f in os.listdir(dh.phase1_dir) if f.endswith('.pickle')] == []
+    assert dh.observations_db.checkObsPaired('c') is False
+
+    # Case 2 (Codex R18 P1 #1): removed A/B/C tombstone blocks delayed A/B folder AND phase1 file upload
+    J2 = 2461001.5
+    long2 = '20261202_000000.000_CA'
+    _addTrajRow(dh, 'TOMB', J2, status=0, phase_1_only=1, obs_ids=['x', 'y', 'z'])
+    ab = _fakeTraj('AB_LATE', long2, J2, obs_ids=['x', 'y'], phase_1_only=True)
+    tdir2 = os.path.join(home, 'files', 'trajectories', long2)
+    savePickle(ab, tdir2, '20261202_000000_trajectory.pickle')
+    open(os.path.join(tdir2, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(ab, os.path.join(home, 'files', 'phase1'), long2 + '_trajectory.pickle')
+
+    dh.moveUploadedData()
+    assert not os.path.isdir(tdir2)
+    assert not os.path.isdir(os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261202', long2))
+    assert [f for f in os.listdir(dh.phase1_dir) if f.endswith('.pickle')] == []
+
+    # Case 3 (Codex R18 P1 #2): two importers seeing the same completed folder do not raise FileNotFoundError
+    J3 = 2461002.5
+    long3 = '20261203_000000.000_CA'
+    _addTrajRow(dh, 'CONC', J3, status=1, phase_1_only=1, obs_ids=['m', 'n'])
+    tdir3 = os.path.join(home, 'files', 'trajectories', long3)
+    savePickle(_fakeTraj('CONC', long3, J3, obs_ids=['m', 'n'], phase_1_only=True), tdir3, \
+        '20261203_000000_trajectory.pickle')
+    open(os.path.join(tdir3, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    # Simulate another importer renaming/consuming tdir3 right after listdir
+    orig_rename = os.rename
+    raced = {'done': False}
+
+    def racingRename(src, dst):
+        if (not raced['done']) and (src == tdir3):
+            raced['done'] = True
+            orig_rename(src, src + '.importing_other_1234')
+        return orig_rename(src, dst)
+
+    os.rename = racingRename
+    try:
+        assert dh.moveUploadedData() is True
+    finally:
+        os.rename = orig_rename
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testP2_10P2_11P3_13P3_14P3_15SmallerProtocolItems(tmp_path, caplog, monkeypatch):
+    """ P2-10, P2-11, P3-13, P3-14, P3-15: verbose upload, bad cfg guard, stop file hold, clean DB merge
+        logging, and stage-gated recall.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+
+    # P2-11: missing [children] or invalid mode leaves initialised=False and mode='none'
+    bad_cfg = os.path.join(base, 'bad.cfg')
+    with open(bad_cfg, 'w') as f:
+        f.write('[mode]\nmode = parent\n')
+    bad_rh = RemoteDataHandler(bad_cfg)
+    assert bad_rh.initialised is False
+    assert bad_rh.mode == 'none'
+    assert bad_rh.nodes == []
+
+    dh_bad = RMSDataHandle.__new__(RMSDataHandle)
+    dh_bad.db_dir = base
+    os.rename(bad_cfg, os.path.join(base, 'wmpl_remote.cfg'))
+    dh_bad.initialiseRemoteDataHandling()
+    assert dh_bad.remote_data_handler is None
+
+    # P2-10: verbose mode-1 uploadToRemote must not raise UnboundLocalError
+    rh, cout = _makeChild(base, 'node1', home1)
+    savePickle(_fakeTraj('V1', '20261201_000000.000_CA'), os.path.join(cout, 'phase1'), \
+        '20261201_000000.000_CA_trajectory.pickle')
+    assert rh.uploadToRemote(cout, db_names=(), verbose=True, upload_phase1=True) is True
+    assert os.path.isfile(os.path.join(home1, 'files', 'phase1', '20261201_000000.000_CA_trajectory.pickle'))
+
+    # P3-13: hand-made stop file holds a running child and is not deleted when clear_flags=False
+    open(os.path.join(home1, 'files', 'stop'), 'w').close()
+    savePickle([('dummy',)], os.path.join(home1, 'files', 'candidates'), 'cand_hold.pickle')
+    assert rh.collectRemoteData('candidates', cout) is False
+    assert os.path.isfile(os.path.join(home1, 'files', 'stop'))
+
+    # P3-15: stop recall on mode-1 node must NOT touch files/phase1 outputs
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+    dh.checkAndRedistribCands()
+    assert os.path.isfile(os.path.join(home1, 'files', 'phase1', '20261201_000000.000_CA_trajectory.pickle'))
+    assert os.path.isfile(os.path.join(dh.candidate_dir, 'cand_hold.pickle'))
+
+    # P3-14: successful DB merge without -wal/-shm logs no 'unable to fully merge' warning
+    cdb_dir = os.path.join(base, 'cdb_clean')
+    os.makedirs(cdb_dir)
+    cdb = TrajectoryDatabase(cdb_dir)
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdb_dir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-z.db'))
+    with caplog.at_level(logging.WARNING, logger='wmpl_logger'):
+        dh.moveUploadedData()
+    assert 'unable to fully merge' not in caplog.text
+
+    # Naming helper round-trips
+    d_ph1 = makeDispatchedPhase1Name('20261201_000000.000_CA_trajectory.pickle', '20261201000000_ab12c')
+    assert extractPhase1TrajId(d_ph1) == '20261201000000_ab12c'
+    assert extractPhase1TrajId(d_ph1 + '-node2') == '20261201000000_ab12c'
+    assert stripDispatchedPhase1Name(d_ph1) == '20261201_000000.000_CA_trajectory.pickle'
+    d_cand = makeDispatchedCandName('20261201_000000_000000_CA_12345678_c.pickle', token='deadbeef')
+    assert stripDispatchToken(d_cand) == '20261201_000000_000000_CA_12345678_c.pickle'
+    assert stripDispatchToken(d_cand + '-node1') == '20261201_000000_000000_CA_12345678_c.pickle'
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

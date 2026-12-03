@@ -579,7 +579,8 @@ class TrajectoryDatabase(object):
                         obs_ids VARCHAR,
                         ign_obs_ids VARCHAR,
                         status INTEGER,
-                        cand_id VARCHAR) """)
+                        cand_id VARCHAR,
+                        claim_owner VARCHAR) """)
 
         res = con.execute("SELECT name FROM sqlite_master WHERE name='failed_trajectories'")
         if res.fetchone() is None:
@@ -616,9 +617,11 @@ class TrajectoryDatabase(object):
     def checkAndAddNewCols(self):
         """ Add any new columns missing from the trajectories and failed_trajectories tables. """
 
-        cols_to_add = [('cand_id', 'VARCHAR')]
+        table_cols = { \
+            'trajectories': [('cand_id', 'VARCHAR'), ('claim_owner', 'VARCHAR')], \
+            'failed_trajectories': [('cand_id', 'VARCHAR')]}
 
-        for table_name in ['trajectories', 'failed_trajectories']:
+        for table_name, cols_to_add in table_cols.items():
             existing_cols = set(rw[1] for rw in self.dbhandle.execute( \
                 'pragma table_info({})'.format(table_name)).fetchall())
             for col_name, col_type in cols_to_add:
@@ -776,6 +779,7 @@ class TrajectoryDatabase(object):
 
         # Records from the legacy JSON database do not have the newer fields
         vals['cand_id'] = getattr(traj_reduced, 'cand_id', None)
+        vals['claim_owner'] = None
         for key in ['jdt_ref', 'phase_1_only', 'gravity_factor', 'v0z', 'v_avg', 'rbeg_jd', 'rend_jd', \
                 'rbeg_lat', 'rbeg_lon', 'rbeg_ele', 'rend_lat', 'rend_lon', 'rend_ele']:
             vals.setdefault(key, None)
@@ -850,18 +854,25 @@ class TrajectoryDatabase(object):
         for retry in range(10):
             try:
                 if failed:
-                    self.dbhandle.execute('insert or replace into failed_trajectories values(' \
+                    self.dbhandle.execute('insert or replace into failed_trajectories (' \
+                        'jdt_ref,traj_id,traj_file_path,participating_stations,ignored_stations,' \
+                        'radiant_eci_mini,state_vect_mini,phase_1_only,v_init,gravity_factor,' \
+                        'obs_ids,ign_obs_ids,status,cand_id) values(' \
                         ':jdt_ref,:traj_id,:traj_file_path,:participating_stations,:ignored_stations,' \
                         ':radiant_eci_mini,:state_vect_mini,:phase_1_only,:v_init,:gravity_factor,' \
                         ':obs_ids,:ign_obs_ids,:status,:cand_id)', \
                         vals)
                 else:
-                    self.dbhandle.execute('insert or replace into trajectories values(' \
+                    self.dbhandle.execute('insert or replace into trajectories (' \
+                        'jdt_ref,traj_id,traj_file_path,participating_stations,ignored_stations,' \
+                        'radiant_eci_mini,state_vect_mini,phase_1_only,v_init,gravity_factor,' \
+                        'v0z,v_avg,rbeg_jd,rend_jd,rbeg_lat,rbeg_lon,rbeg_ele,' \
+                        'rend_lat,rend_lon,rend_ele,obs_ids,ign_obs_ids,status,cand_id,claim_owner) values(' \
                         ':jdt_ref,:traj_id,:traj_file_path,:participating_stations,:ignored_stations,' \
                         ':radiant_eci_mini,:state_vect_mini,:phase_1_only,:v_init,:gravity_factor,' \
                         ':v0z,:v_avg,:rbeg_jd,:rend_jd,:rbeg_lat,:rbeg_lon,:rbeg_ele,' \
                         ':rend_lat,:rend_lon,:rend_ele,' \
-                        ':obs_ids,:ign_obs_ids,:status,:cand_id)', \
+                        ':obs_ids,:ign_obs_ids,:status,:cand_id,:claim_owner)', \
                         vals)
                 self.dbhandle.commit()
                 return 1
@@ -910,7 +921,8 @@ class TrajectoryDatabase(object):
             'v0z=:v0z, v_avg=:v_avg, rbeg_jd=:rbeg_jd, rend_jd=:rend_jd, ' \
             'rbeg_lat=:rbeg_lat, rbeg_lon=:rbeg_lon, rbeg_ele=:rbeg_ele, ' \
             'rend_lat=:rend_lat, rend_lon=:rend_lon, rend_ele=:rend_ele, ' \
-            'obs_ids=:obs_ids, ign_obs_ids=:ign_obs_ids, status=:status, cand_id=:cand_id ' \
+            'obs_ids=:obs_ids, ign_obs_ids=:ign_obs_ids, status=:status, cand_id=:cand_id, ' \
+            'claim_owner=NULL ' \
             'where traj_id=:traj_id and status in (1, 2)'
 
         for retry in range(10):
@@ -1305,7 +1317,7 @@ class TrajectoryDatabase(object):
 
 
 
-    def markBeingProcessed(self, traj_id, clear=False):
+    def markBeingProcessed(self, traj_id, clear=False, owner='local'):
         """ Mark or unmark a trajectory as being processed.
 
         Arguments:
@@ -1313,6 +1325,8 @@ class TrajectoryDatabase(object):
 
         Keyword arguments:
             clear: [bool] Clear the 'being processed' marker instead of setting it. False by default.
+            owner: [str] Claim owner ('local' or remote node name) when setting the claim. 'local' by
+                default.
 
         Return:
             [bool] True if the trajectory is found and was then marked being processed, False if there
@@ -1325,8 +1339,10 @@ class TrajectoryDatabase(object):
                 #   brought back and two workers cannot both claim the same row
                 statuscode = 1 if clear else 2
                 prev_status = 2 if clear else 1
-                cur = self.dbhandle.execute('update trajectories set status=? WHERE traj_id=? and status=?', \
-                    (statuscode, traj_id, prev_status,))
+                claim_val = None if clear else owner
+                cur = self.dbhandle.execute( \
+                    'update trajectories set status=?, claim_owner=? WHERE traj_id=? and status=?', \
+                    (statuscode, claim_val, traj_id, prev_status,))
                 self.dbhandle.commit()
                 if clear:
                     return self.isBeingProcessed(traj_id, clear)
@@ -1358,9 +1374,13 @@ class TrajectoryDatabase(object):
 
 
 
-    def clearProcessingFlag(self):
-        """ Clear the processing flag from the trajectories by setting status=1. This is used at startup
-            to ensure any trajectories left behind by a crash are picked up.
+    def clearProcessingFlag(self, owner='local'):
+        """ Clear the processing flag from claimed trajectories by setting status=1. By default only claims
+            owned by the local process (or legacy claims with NULL owner) are cleared, leaving remote child
+            claims intact.
+
+        Keyword arguments:
+            owner: [str] Claim owner to clear, or None to clear all claims. 'local' by default.
 
         Return:
             [bool] True if the flag was cleared, False otherwise.
@@ -1368,7 +1388,12 @@ class TrajectoryDatabase(object):
 
         for retry in range(10):
             try:
-                self.dbhandle.execute('update trajectories set status=1 WHERE status=2')
+                if owner is None:
+                    self.dbhandle.execute('update trajectories set status=1, claim_owner=NULL WHERE status=2')
+                else:
+                    self.dbhandle.execute( \
+                        'update trajectories set status=1, claim_owner=NULL ' \
+                        'WHERE status=2 and (claim_owner is NULL or claim_owner=?)', (owner,))
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
@@ -1435,8 +1460,14 @@ class TrajectoryDatabase(object):
                     for table_name, where_clause in [ \
                             ('trajectories', traj_where), \
                             ('failed_trajectories', 'jdt_ref<?')]:
-                        cur.execute('insert or replace into archdb.{} select * from {} where {}'.format( \
-                            table_name, table_name, where_clause), (archdate_jd,))
+                        main_cols = [rw[1] for rw in self.dbhandle.execute( \
+                            'pragma table_info({})'.format(table_name)).fetchall()]
+                        arch_cols = set(rw[1] for rw in self.dbhandle.execute( \
+                            'pragma archdb.table_info({})'.format(table_name)).fetchall())
+                        common_cols = ','.join([c for c in main_cols if c in arch_cols])
+                        cur.execute( \
+                            'insert or replace into archdb.{} ({}) select {} from {} where {}'.format( \
+                            table_name, common_cols, common_cols, table_name, where_clause), (archdate_jd,))
                     self.dbhandle.commit()
                     self.dbhandle.execute("detach database 'archdb'")
                 return self.purgeTrajDatabase(archdate_jd=archdate_jd)
@@ -1552,6 +1583,56 @@ class TrajectoryDatabase(object):
 
 
 
+    def isTrajectoryRejected(self, traj):
+        """ Check whether an uploaded trajectory would be rejected by mergeTrajDatabase() due to a removed
+            tombstone, a claimed parent row at the same reference time, or an active superset solution.
+
+        Arguments:
+            traj: [Trajectory object] Uploaded trajectory to check.
+
+        Return:
+            [bool] True if the trajectory must be rejected and discarded, False otherwise.
+        """
+
+        traj_id = getattr(traj, 'traj_id', None)
+        jdt_ref = getattr(traj, 'jdt_ref', None)
+        phase_1_only = bool(getattr(traj, 'phase_1_only', False))
+
+        # Check matching traj_id in the parent database
+        if traj_id is not None:
+            rws = self.dbhandle.execute( \
+                'select status, phase_1_only from trajectories where traj_id=?', (traj_id,)).fetchall()
+            for row_status, row_ph1 in rws:
+                if row_status == 0:
+                    return True
+                if (row_status >= 1) and (row_ph1 == 0) and phase_1_only:
+                    return True
+
+        # Check other rows at the same reference time using the same superset and tombstone rules as merge
+        if jdt_ref is not None:
+            child_obs = set((getattr(traj, 'obs_ids', None) or []) \
+                + (getattr(traj, 'ign_obs_ids', None) or []))
+            if traj_id is not None:
+                rws = self.dbhandle.execute( \
+                    'select traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
+                    'where jdt_ref=? and traj_id<>?', (jdt_ref, traj_id)).fetchall()
+            else:
+                rws = self.dbhandle.execute( \
+                    'select traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
+                    'where jdt_ref=?', (jdt_ref,)).fetchall()
+            for _, other_status, other_obs_json, other_ign_json in rws:
+                if other_status == 2:
+                    return True
+                parent_obs = set(json.loads(other_obs_json or '[]') + json.loads(other_ign_json or '[]'))
+                if (other_status == 1) and (child_obs <= parent_obs):
+                    return True
+                if (other_status == 0) and (not (child_obs > parent_obs)):
+                    return True
+
+        return False
+
+
+
     def mergeTrajDatabase(self, source_db_path):
         """ Merge in the records from another database, for example from a remote node. The observations
             of the accepted child trajectories are kept in self.merged_obs.
@@ -1612,18 +1693,32 @@ class TrajectoryDatabase(object):
                 if superseded_ids:
                     superseded_test = ' and traj_id not in ({})'.format(','.join(['?']*len(superseded_ids)))
 
+                # Use the columns common to both databases so schema additions remain backwards compatible
+                traj_main_cols = [rw[1] for rw in self.dbhandle.execute( \
+                    'pragma table_info(trajectories)').fetchall()]
+                traj_src_cols = set(rw[1] for rw in self.dbhandle.execute( \
+                    'pragma sourcedb.table_info(trajectories)').fetchall())
+                traj_common = ','.join([c for c in traj_main_cols if c in traj_src_cols])
+
+                fail_main_cols = [rw[1] for rw in self.dbhandle.execute( \
+                    'pragma table_info(failed_trajectories)').fetchall()]
+                fail_src_cols = set(rw[1] for rw in self.dbhandle.execute( \
+                    'pragma sourcedb.table_info(failed_trajectories)').fetchall())
+                fail_common = ','.join([c for c in fail_main_cols if c in fail_src_cols])
+
                 # The rows of the parent which are being processed or were removed are kept, so a replayed
                 #   child snapshot cannot clear a processing claim or bring back a removed trajectory
                 self.dbhandle.execute( \
-                    'insert or replace into trajectories select * from sourcedb.trajectories where ' \
+                    'insert or replace into trajectories ({}) select {} from sourcedb.trajectories where ' \
                     'traj_id not in (select traj_id from trajectories where status<>1) and jdt_ref not in ' \
-                    '(select jdt_ref from trajectories where status=2){}'.format(superseded_test), \
-                    superseded_ids)
+                    '(select jdt_ref from trajectories where status=2){}'.format( \
+                    traj_common, traj_common, superseded_test), superseded_ids)
                 self.dbhandle.commit()
-                self.dbhandle.execute('insert or replace into failed_trajectories select * from ' \
+                self.dbhandle.execute('insert or replace into failed_trajectories ({}) select {} from ' \
                     'sourcedb.failed_trajectories where traj_id not in (select traj_id from ' \
                     'failed_trajectories where status<>1) and jdt_ref not in ' \
-                    '(select jdt_ref from failed_trajectories where status<>1)')
+                    '(select jdt_ref from failed_trajectories where status<>1)'.format( \
+                    fail_common, fail_common))
                 self.dbhandle.commit()
 
                 # Keep the observations of the child trajectories which were accepted, so the caller can
@@ -1688,13 +1783,25 @@ class CandidateDatabase(object):
             if verbose:
                 log.info('create table candidates')
             con.execute('CREATE TABLE candidates(cand_id VARCHAR UNIQUE, ref_dt REAL, obs_ids VARCHAR, ' \
-                'status INTEGER)')
+                'status INTEGER, claim_owner VARCHAR)')
         con.commit()
         self.dbhandle = con
+        self.checkAndAddNewCols()
         if keep > 0:
             keep_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=keep)
             keep_jd = datetime2JD(keep_dt)
             self.purgeCandDatabase(archdate_jd=keep_jd)
+
+
+
+    def checkAndAddNewCols(self):
+        """ Add any new columns missing from the candidates table. """
+
+        existing_cols = set(rw[1] for rw in self.dbhandle.execute('pragma table_info(candidates)').fetchall())
+        if 'claim_owner' not in existing_cols:
+            self.dbhandle.execute('alter table candidates add claim_owner VARCHAR')
+            self.dbhandle.commit()
+        return
 
 
 
@@ -1765,8 +1872,9 @@ class CandidateDatabase(object):
                 rws = self.dbhandle.execute('SELECT status FROM candidates WHERE cand_id=?', (cand_id, \
                     )).fetchall()
                 if len(rws) == 0:
-                    self.dbhandle.execute('insert into candidates values (?,?,?,1)', (cand_id, ref_dt, \
-                        obs_ids_str,))
+                    self.dbhandle.execute( \
+                        'insert into candidates (cand_id, ref_dt, obs_ids, status, claim_owner) ' \
+                        'values (?,?,?,1,NULL)', (cand_id, ref_dt, obs_ids_str,))
                     self.dbhandle.commit()
                     if verbose:
                         log.info('{} was added to the database'.format(cand_id))
@@ -1777,8 +1885,8 @@ class CandidateDatabase(object):
                 elif (rws[0][0] == 0) or ((rws[0][0] == 1) and (set(self.getCandidateObs(cand_id)) \
                     != set(obs_ids))):
                     self.dbhandle.execute( \
-                        'update candidates set ref_dt=?, obs_ids=?, status=1 WHERE cand_id=?', \
-                        (ref_dt, obs_ids_str, cand_id,))
+                        'update candidates set ref_dt=?, obs_ids=?, status=1, claim_owner=NULL ' \
+                        'WHERE cand_id=?', (ref_dt, obs_ids_str, cand_id,))
                     self.dbhandle.commit()
                     if verbose:
                         log.info('{} was requeued in the database'.format(cand_id))
@@ -1860,7 +1968,7 @@ class CandidateDatabase(object):
 
 
 
-    def markBeingProcessed(self, cand_id, clear=False):
+    def markBeingProcessed(self, cand_id, clear=False, owner='local'):
         """ Mark or unmark a candidate as being processed.
 
         Arguments:
@@ -1868,6 +1976,8 @@ class CandidateDatabase(object):
 
         Keyword arguments:
             clear: [bool] Clear the 'being processed' marker instead of setting it. False by default.
+            owner: [str] Claim owner ('local' or remote node name) when setting the claim. 'local' by
+                default.
 
         Return:
             [bool] True if the candidate is found and was then marked being processed, False if there
@@ -1879,12 +1989,14 @@ class CandidateDatabase(object):
             cand_id = os.path.splitext(cand_id)[0]
         statuscode = 1 if clear else 2
         prev_status = 2 if clear else 1
+        claim_val = None if clear else owner
         for retry in range(10):
             try:
                 # Claim only an active row, and release only a claimed one, so two workers cannot both
                 #   claim it
-                cur = self.dbhandle.execute('update candidates set status=? WHERE cand_id=? and status=?', \
-                    (statuscode, cand_id, prev_status,))
+                cur = self.dbhandle.execute( \
+                    'update candidates set status=?, claim_owner=? WHERE cand_id=? and status=?', \
+                    (statuscode, claim_val, cand_id, prev_status,))
                 self.dbhandle.commit()
                 if clear:
                     return self.isBeingProcessed(cand_id, clear)
@@ -1917,9 +2029,13 @@ class CandidateDatabase(object):
 
 
 
-    def clearProcessingFlag(self):
-        """ Clear the processing flag from the candidates by setting status=1. This is used at startup to
-            ensure any candidates left behind by a crash are picked up.
+    def clearProcessingFlag(self, owner='local'):
+        """ Clear the processing flag from claimed candidates by setting status=1. By default only claims
+            owned by the local process (or legacy claims with NULL owner) are cleared, leaving remote child
+            claims intact.
+
+        Keyword arguments:
+            owner: [str] Claim owner to clear, or None to clear all claims. 'local' by default.
 
         Return:
             [bool] True if the flag was cleared, False otherwise.
@@ -1927,7 +2043,12 @@ class CandidateDatabase(object):
 
         for retry in range(10):
             try:
-                self.dbhandle.execute('update candidates set status=1 WHERE status=2')
+                if owner is None:
+                    self.dbhandle.execute('update candidates set status=1, claim_owner=NULL WHERE status=2')
+                else:
+                    self.dbhandle.execute( \
+                        'update candidates set status=1, claim_owner=NULL ' \
+                        'WHERE status=2 and (claim_owner is NULL or claim_owner=?)', (owner,))
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
@@ -2006,7 +2127,7 @@ class CandidateDatabase(object):
         if archdate_jd is None:
             keep_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
         else:
-            keep_dt = jd2Date(archdate_jd, dt_obj=True)
+            keep_dt = jd2Date(archdate_jd, dt_obj=True, tzinfo=datetime.timezone.utc)
 
         for retry in range(10):
             try:
@@ -2016,8 +2137,15 @@ class CandidateDatabase(object):
                     archdb.closeCandDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
                     self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
-                    self.dbhandle.execute('insert or replace into archdb.candidates select * from ' \
-                        'candidates where ref_dt < ?', (keep_dt.timestamp(),))
+                    main_cols = [rw[1] for rw in self.dbhandle.execute( \
+                        'pragma table_info(candidates)').fetchall()]
+                    arch_cols = set(rw[1] for rw in self.dbhandle.execute( \
+                        'pragma archdb.table_info(candidates)').fetchall())
+                    common_cols = ','.join([c for c in main_cols if c in arch_cols])
+                    self.dbhandle.execute( \
+                        'insert or replace into archdb.candidates ({}) select {} from ' \
+                        'candidates where ref_dt < ?'.format(common_cols, common_cols), \
+                        (keep_dt.timestamp(),))
                     self.dbhandle.commit()
                     self.dbhandle.execute("detach database 'archdb'")
                 return self.purgeCandDatabase(archdate_jd=archdate_jd)
@@ -2054,7 +2182,7 @@ class CandidateDatabase(object):
         if archdate_jd is None:
             keep_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
         else:
-            keep_dt = jd2Date(archdate_jd, dt_obj=True)
+            keep_dt = jd2Date(archdate_jd, dt_obj=True, tzinfo=datetime.timezone.utc)
 
         log.info('purging candidates older than {}'.format(keep_dt.isoformat()))
         for retry in range(10):
@@ -2093,8 +2221,14 @@ class CandidateDatabase(object):
             try:
                 self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
                 try:
-                    self.dbhandle.execute('insert or replace into candidates select * from ' \
-                        'sourcedb.candidates')
+                    main_cols = [rw[1] for rw in self.dbhandle.execute( \
+                        'pragma table_info(candidates)').fetchall()]
+                    src_cols = set(rw[1] for rw in self.dbhandle.execute( \
+                        'pragma sourcedb.table_info(candidates)').fetchall())
+                    common_cols = ','.join([c for c in main_cols if c in src_cols])
+                    self.dbhandle.execute( \
+                        'insert or replace into candidates ({}) select {} from ' \
+                        'sourcedb.candidates'.format(common_cols, common_cols))
                 except Exception as e:
                     log.warning('skipping  {}'.format(source_db_path))
                     log.warning('reason: {}'.format(e))

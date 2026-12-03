@@ -7,6 +7,7 @@ from __future__ import print_function, division, absolute_import
 import os
 import re
 import argparse
+import hashlib
 import json
 import sqlite3
 import copy
@@ -18,6 +19,7 @@ import multiprocessing
 import logging
 import logging.handlers
 import glob
+import uuid
 import pandas as pd
 from dateutil.relativedelta import relativedelta
 import numpy as np
@@ -34,7 +36,9 @@ from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
-from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER
+from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
+    MAX_REMOTE_CHILD_CAPACITY, makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
+    makeDispatchedCandName, stripDispatchToken
 
 ### CONSTANTS ###
 
@@ -411,6 +415,8 @@ class RMSDataHandle(object):
         self.mc_mode = mcmode
 
         self.auto_mode = auto
+        self.clear_flags = clear_flags
+        self.last_dispatch_node = None
 
         # Max diff between observations - used when loading observations to make sure we don't miss any
         #   towards the end of the time bucket
@@ -448,7 +454,7 @@ class RMSDataHandle(object):
             0).replace(tzinfo=datetime.timezone.utc):
             daysback = 21
         else:
-            daysback = (datetime.datetime.now().replace(tzinfo=datetime.timezone.utc) - dt_range[0]).days + 1
+            daysback = (datetime.datetime.now(datetime.timezone.utc) - dt_range[0]).days + 1
 
         # Candidate directory, if running in create or load cands modes
         self.candidate_dir = os.path.join(self.output_dir, 'candidates')
@@ -590,6 +596,9 @@ class RMSDataHandle(object):
         remote_cfg = os.path.join(self.db_dir, 'wmpl_remote.cfg')
         if os.path.isfile(remote_cfg):
             self.remote_data_handler = RemoteDataHandler(remote_cfg)
+            if not self.remote_data_handler.initialised:
+                self.remote_data_handler = None
+                return 'none'
             return self.remote_data_handler.mode
         else:
             return 'none'
@@ -602,8 +611,13 @@ class RMSDataHandle(object):
         if os.path.isfile(remote_cfg):
             log.info('remote data management requested, initialising')
             self.remote_data_handler = RemoteDataHandler(remote_cfg)
+            if not self.remote_data_handler.initialised:
+                self.remote_data_handler = None
+                return
             if self.remote_data_handler.mode == 'child':
-                self.remote_data_handler.clearStopFlag()
+                # Clear the stop flag only on startup, so an operator-created stop file holds a running child
+                if getattr(self, 'clear_flags', False):
+                    self.remote_data_handler.clearStopFlag()
                 status = self.getRemoteData(verbose=False)
             else:
                 status = self.moveUploadedData(verbose=False)
@@ -1307,10 +1321,6 @@ class RMSDataHandle(object):
                         row.obs_ids_next), axis=1)
                     common_obs = traj_df[traj_df.overlapids]
 
-                    # Observations of every trajectory, to unpair only those which no surviving trajectory
-                    #   uses
-                    obs_by_traj = {rw_tmp.traj_id: set(rw_tmp.obs_ids + rw_tmp.ign_obs_ids) \
-                        for _, rw_tmp in traj_df.iterrows()}
                     removed_ids = set()
 
                     for idx, rw in common_obs.iterrows():
@@ -1336,11 +1346,8 @@ class RMSDataHandle(object):
                         self.trajectory_db.removeTrajectoryById(remove_id)
                         removed_ids.add(remove_id)
 
-                        # Unpair only the observations which no surviving trajectory uses
-                        used_obs = set()
-                        for traj_id_tmp, obs_tmp in obs_by_traj.items():
-                            if traj_id_tmp not in removed_ids:
-                                used_obs |= obs_tmp
+                        # Unpair only observations not used by any remaining active or claimed trajectory
+                        used_obs = self.trajectory_db.obsUsedByActive(removed_obs)
                         unpair_ids = [obs_id for obs_id in removed_obs if obs_id not in used_obs]
 
                         if len(unpair_ids) > 0:
@@ -1704,12 +1711,12 @@ class RMSDataHandle(object):
             # The MC phase may alter the trajectory details and if later on
             #   we're including additional observations we need to use the most recent version of the
             #   trajectory
-            savePickle(traj, os.path.join(self.phase1_dir, 'processed'), '{}_trajectory.pickle'.format( \
-                traj.pre_mc_longname))
-            if not os.path.isfile(os.path.join(self.phase1_dir, 'processed', '{}_trajectory.pickle'.format( \
-                traj.pre_mc_longname))):
+            proc_name = getattr(traj, 'phase1_input_name', None) \
+                or '{}_trajectory.pickle'.format(traj.pre_mc_longname)
+            savePickle(traj, os.path.join(self.phase1_dir, 'processed'), proc_name)
+            if not os.path.isfile(os.path.join(self.phase1_dir, 'processed', proc_name)):
                 log.warning('unable to save {}'.format(os.path.join(self.phase1_dir, "processed", \
-                    "{}_trajectory.pickle".format(traj.pre_mc_longname))))
+                    proc_name)))
             else:
                 log.info('saved {} to {}'.format(traj.traj_id, os.path.join(self.phase1_dir, "processed")))
 
@@ -1909,21 +1916,32 @@ class RMSDataHandle(object):
         if not rows:
             return
 
-        # List phase1 and phase1/processed once instead of stat/globbing per row
+        # List phase1 and phase1/processed once, indexing receipts by trajectory ID so an older trajectory's
+        #   receipt with the same folder name never blocks a rebuilt trajectory
         try:
             queued_files = set(os.listdir(self.phase1_dir))
         except OSError:
             queued_files = set()
 
+        queued_traj_ids = set()
+        for fname in queued_files:
+            tid = extractPhase1TrajId(fname)
+            if tid is not None:
+                queued_traj_ids.add(tid)
+
         processed_dir = os.path.join(self.phase1_dir, 'processed')
-        processed_files = set()
-        processed_bases = set()
+        processed_traj_ids = set()
+        legacy_processed_by_base = {}
         if os.path.isdir(processed_dir):
             try:
                 for fname in os.listdir(processed_dir):
-                    processed_files.add(fname)
-                    if '.pickle-' in fname:
-                        processed_bases.add(fname.split('.pickle-', 1)[0] + '.pickle')
+                    tid = extractPhase1TrajId(fname)
+                    if tid is not None:
+                        processed_traj_ids.add(tid)
+                    else:
+                        base_name = fname.split('.pickle-', 1)[0] + '.pickle' if '.pickle-' in fname \
+                            else fname
+                        legacy_processed_by_base.setdefault(base_name, []).append(fname)
             except OSError:
                 pass
 
@@ -1934,12 +1952,23 @@ class RMSDataHandle(object):
             if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
                 continue
 
-            # Skip inputs which are queued, being processed, or were already processed (also when the Monte
-            #   Carlo
-            #   fit failed, so it is not retried on every pass)
+            # Skip inputs that are already queued or processed for this specific trajectory ID
             phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
-            if (phase1_name in queued_files) or ((phase1_name + '_processing') in queued_files) \
-                or (phase1_name in processed_files) or (phase1_name in processed_bases):
+            if (traj_id in queued_traj_ids) or (traj_id in processed_traj_ids) \
+                or (phase1_name in queued_files) or ((phase1_name + '_processing') in queued_files):
+                continue
+
+            # For legacy receipts without an embedded traj_id, inspect only matching base names
+            already_processed = False
+            for proc_fname in legacy_processed_by_base.get(phase1_name, []):
+                try:
+                    proc_obj = loadPickle(processed_dir, proc_fname)
+                    if getattr(proc_obj, 'traj_id', None) == traj_id:
+                        already_processed = True
+                        break
+                except Exception:
+                    pass
+            if already_processed:
                 continue
 
             try:
@@ -1953,6 +1982,7 @@ class RMSDataHandle(object):
             log.info("  queuing {} again for the Monte Carlo stage".format(traj_id))
             self.publishPhase1Input(traj, save_phase1=True)
             queued_files.add(phase1_name)
+            queued_traj_ids.add(traj_id)
             n_requeued += 1
 
         if n_requeued:
@@ -2235,6 +2265,9 @@ class RMSDataHandle(object):
                         log.info('{} could not be claimed, skipped for now'.format(traj.traj_id))
                         continue
 
+                # Remember the exact queued input name so remote receipts match the dispatched file name
+                traj.phase1_input_name = pick
+
                 self.phase1Trajectories.append(traj)
                 log.info('loaded {}'.format(traj.traj_id))
             except Exception as e:
@@ -2249,6 +2282,8 @@ class RMSDataHandle(object):
         """ Load queued candidate groups from the candidates folder for phase 1 solving. """
 
         candidate_trajectories = []
+        self.loaded_cand_rebuilds = {}
+        self.loaded_cand_files = {}
 
         # Get a list of candidates, sort them to ensure we process
         #   the oldest data first
@@ -2263,27 +2298,43 @@ class RMSDataHandle(object):
 
             if '.pickle' not in fil:
                 continue
-            if self.candidate_db and self.candidate_db.isBeingProcessed(fil):
+            cand_key = stripDispatchToken(fil)
+            if self.candidate_db and self.candidate_db.isBeingProcessed(cand_key):
                 continue
             try:
                 loadedpickle = loadPickle(self.candidate_dir, fil)
-                if isinstance(loadedpickle, list):
-                    # Check the date of the event here to make sure its inside the window
-                    pickle_dt = jd2Date(loadedpickle[0][0].jdt_ref, \
-                        dt_obj=True).replace(tzinfo=datetime.timezone.utc)
-                    if self.dt_range and (pickle_dt < self.dt_range[0] or pickle_dt > self.dt_range[1]):
-                        log.info('skipping {} as outside date range'.format(fil))
-                        continue
-
-                    # Take only the candidates which this process could claim, e.g. not one whose database
-                    #   row is not written yet (a child node has no rows to claim)
-                    if self.candidate_db and (not self.candidate_db.markBeingProcessed(fil)) \
-                        and (not self.isRemoteChild()):
-                        log.info('{} could not be claimed, skipped for now'.format(fil))
-                        continue
-                    candidate_trajectories.append(loadedpickle)
+                rebuild_info = None
+                if isinstance(loadedpickle, dict) and isinstance(loadedpickle.get('observations'), list):
+                    obs_list = loadedpickle['observations']
+                    rebuild_info = loadedpickle.get('rebuild')
+                elif isinstance(loadedpickle, list):
+                    obs_list = loadedpickle
                 else:
                     log.info('malformed candidate {}'.format(fil))
+                    continue
+
+                if len(obs_list) == 0:
+                    log.info('empty candidate {}'.format(fil))
+                    continue
+
+                # Check the date of the event here to make sure its inside the window
+                pickle_dt = jd2Date(obs_list[0][0].jdt_ref, \
+                    dt_obj=True).replace(tzinfo=datetime.timezone.utc)
+                if self.dt_range and (pickle_dt < self.dt_range[0] or pickle_dt > self.dt_range[1]):
+                    log.info('skipping {} as outside date range'.format(fil))
+                    continue
+
+                # Take only the candidates which this process could claim, e.g. not one whose database
+                #   row is not written yet (a child node has no rows to claim)
+                if self.candidate_db and (not self.candidate_db.markBeingProcessed(cand_key)) \
+                    and (not self.isRemoteChild()):
+                    log.info('{} could not be claimed, skipped for now'.format(fil))
+                    continue
+                cand_idx = len(candidate_trajectories)
+                candidate_trajectories.append(obs_list)
+                self.loaded_cand_files[cand_idx] = fil
+                if rebuild_info is not None:
+                    self.loaded_cand_rebuilds[cand_idx] = rebuild_info
 
             except Exception as e:
                 log.info('Candidate {} unable to be loaded, possibly not a candidate file'.format(fil))
@@ -2296,10 +2347,11 @@ class RMSDataHandle(object):
 
 
 
-    def markCandAsProcessed(self, cand_id, verbose=False):
+    def markCandAsProcessed(self, cand_id, verbose=False, pickle_name=None):
         """ Clear the being-processed flag and move the candidate pickle to the processed folder. """
 
-        pickle_name = '{}.pickle'.format(cand_id)
+        if pickle_name is None:
+            pickle_name = '{}.pickle'.format(cand_id)
         targ_dir = os.path.join(self.candidate_dir, 'processed')
         if verbose:
             log.info('moving {} from {} to {}'.format(pickle_name, self.candidate_dir, targ_dir))
@@ -2317,7 +2369,8 @@ class RMSDataHandle(object):
             traj: [Trajectory object] Trajectory that finished Monte Carlo processing.
         """
 
-        pickle_name = '{}_trajectory.pickle'.format(traj.longname)
+        pickle_name = getattr(traj, 'phase1_input_name', None) \
+            or '{}_trajectory.pickle'.format(traj.longname)
         targ_dir = os.path.join(self.phase1_dir, 'processed')
         src_file = os.path.join(self.phase1_dir, pickle_name)
         targ_file = os.path.join(targ_dir, pickle_name)
@@ -2372,382 +2425,761 @@ class RMSDataHandle(object):
 
         self.candidate_db.removeCandidate(traj_reduced.cand_id)
 
-        cand_file = '{}_trajectory.pickle'.format(traj_reduced.cand_id)
-        safeCopyOrMove(cand_file, self.candidate_dir, os.path.join(self.candidate_dir, 'processed'), \
-            move=True)
+        for cand_file in ['{}.pickle'.format(traj_reduced.cand_id), \
+                '{}_trajectory.pickle'.format(traj_reduced.cand_id)]:
+            if os.path.isfile(os.path.join(self.candidate_dir, cand_file)):
+                safeCopyOrMove(cand_file, self.candidate_dir, os.path.join(self.candidate_dir, 'processed'), \
+                    move=True)
         return True
+
+
+
+    def _removeDbWithSidecars(self, db_path):
+        """ Remove a merged SQLite database file and any optional WAL/SHM sidecar files.
+
+        Arguments:
+            db_path: [str] Path to the SQLite database file.
+        """
+
+        try:
+            if os.path.isfile(db_path):
+                os.remove(db_path)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            log.warning('unable to remove merged remote database {}, will try again later'.format(db_path))
+
+        for suffix in ('-wal', '-shm'):
+            sidecar = '{}{}'.format(db_path, suffix)
+            if os.path.isfile(sidecar):
+                try:
+                    os.remove(sidecar)
+                except FileNotFoundError:
+                    pass
+                except Exception:
+                    log.warning('unable to remove sidecar file {}'.format(sidecar))
+
+
+
+    def _quarantineBadUpload(self, src_path, quarantine_dir, name=None):
+        """ Move an unloadable or corrupt upload file or folder into a rejected quarantine folder so it does
+            not crash or block subsequent passes.
+
+        Arguments:
+            src_path: [str] File or directory to quarantine.
+            quarantine_dir: [str] Destination quarantine directory.
+
+        Keyword arguments:
+            name: [str] Preferred destination name. Basename of src_path by default.
+        """
+
+        if not os.path.exists(src_path):
+            return
+        os.makedirs(quarantine_dir, exist_ok=True)
+        base_name = name if name else os.path.basename(src_path)
+        targ = os.path.join(quarantine_dir, base_name)
+        if os.path.exists(targ):
+            targ = os.path.join(quarantine_dir, '{}_{}'.format(base_name, uuid.uuid4().hex[:8]))
+        try:
+            shutil.move(src_path, targ)
+            log.warning('quarantined unloadable upload to {}'.format(targ))
+        except Exception:
+            if os.path.isdir(src_path):
+                shutil.rmtree(src_path, ignore_errors=True)
+            else:
+                try:
+                    os.remove(src_path)
+                except Exception:
+                    pass
+
+
+
+    def _recoverStaleImports(self, parent_dir, max_age_s=3600):
+        """ Restore any stale .importing_* entries left behind by a crashed parent importer.
+
+        Arguments:
+            parent_dir: [str] Directory to scan for stale import claims.
+
+        Keyword arguments:
+            max_age_s: [float] Age threshold in seconds. 3600 by default.
+        """
+
+        if not os.path.isdir(parent_dir):
+            return
+        cutoff = time.time() - max_age_s
+        try:
+            entries = os.listdir(parent_dir)
+        except OSError:
+            return
+        for entry in entries:
+            if '.importing_' not in entry:
+                continue
+            full_path = os.path.join(parent_dir, entry)
+            try:
+                if os.stat(full_path).st_mtime < cutoff:
+                    orig_name = entry.split('.importing_', 1)[0]
+                    orig_path = os.path.join(parent_dir, orig_name)
+                    if not os.path.exists(orig_path):
+                        os.rename(full_path, orig_path)
+            except OSError:
+                pass
+
+
+
+    def _isCandDispatchedAnywhere(self, base_cand_name):
+        """ Check whether any dispatch of the given candidate is still queued or in progress on any remote
+            child node.
+
+        Arguments:
+            base_cand_name: [str] Base candidate pickle file name (without dispatch token).
+
+        Return:
+            [bool] True if a matching dispatched candidate exists on any remote node.
+        """
+
+        if (not self.remote_data_handler) or (not self.remote_data_handler.initialised):
+            return False
+        base_clean = stripDispatchToken(base_cand_name)
+        for node in self.remote_data_handler.getAllRemoteNodes():
+            for sub in (os.path.join('files', 'candidates'), \
+                    os.path.join('files', 'candidates', 'inprogress')):
+                qdir = os.path.join(node.dirpath, sub)
+                if not os.path.isdir(qdir):
+                    continue
+                try:
+                    for fname in os.listdir(qdir):
+                        if fname.endswith('.pickle') and (stripDispatchToken(fname) == base_clean):
+                            return True
+                except OSError:
+                    pass
+        return False
 
 
 
     def moveUploadedData(self, verbose=False):
         """ Move uploaded child results into the parent output tree and merge uploaded SQLite databases. """
 
+        if (not self.remote_data_handler) or (not self.remote_data_handler.initialised) \
+            or (self.remote_data_handler.mode != 'parent'):
+            return False
+
+        if self.observations_db is None or self.trajectory_db is None:
+            return False
+
         log.info('merging in any remotely processed data')
-        for node in self.remote_data_handler.nodes:
-            if node.nodename == 'localhost' or self.observations_db is None or self.trajectory_db is None:
-                log.info('skipping node {}'.format(node.nodename))
-                continue
+        for node in self.remote_data_handler.getAllRemoteNodes():
+            files_dir = os.path.join(node.dirpath, 'files')
 
             # If the remote node upload path doesn't exist skip it
-            if not os.path.isdir(os.path.join(node.dirpath, 'files')):
+            if not os.path.isdir(files_dir):
                 log.info('skipping node {} as no files folder'.format(node.nodename))
                 continue
 
-            # Merge the databases
+            rejected_root = os.path.join(files_dir, 'rejected')
+            self._recoverStaleImports(files_dir)
+
+            # Merge trajectory databases first and pair only observations belonging to accepted trajectories,
+            #   removing each companion observations database once its trajectory database has merged
+            merged_any_traj_db = False
             if verbose:
-                log.info("checking for uploaded obs databases in {}".format(os.path.join(node.dirpath, \
-                    'files')))
-            for obsdb_path in glob.glob(os.path.join(node.dirpath, 'files', 'observations*.db')):
-                if self.observations_db.mergeObsDatabase(obsdb_path):
-                    try:
-                        os.remove(obsdb_path)
-                        os.remove('{}-wal'.format(obsdb_path))
-                        os.remove('{}-shm'.format(obsdb_path))
-                    except Exception:
-                        log.warning('unable to fully merge the remote obs database {}, ' \
-                            'will try again later'.format(obsdb_path))
-                        pass
+                log.info("checking for uploaded traj databases in {}".format(files_dir))
+            for trajdb_path in sorted(glob.glob(os.path.join(files_dir, 'trajectories*.db'))):
+                if '.importing_' in os.path.basename(trajdb_path):
+                    continue
+                claim_db = '{}.importing_{}_{}'.format(trajdb_path, os.getpid(), uuid.uuid4().hex[:8])
+                try:
+                    os.rename(trajdb_path, claim_db)
+                except OSError:
+                    continue
 
+                if self.trajectory_db.mergeTrajDatabase(claim_db):
+                    merged_any_traj_db = True
 
-            if verbose:
-                log.info("checking for uploaded traj databases in {}".format(os.path.join(node.dirpath, \
-                    'files')))
-            for trajdb_path in glob.glob(os.path.join(node.dirpath, 'files', 'trajectories*.db')):
-                if self.trajectory_db.mergeTrajDatabase(trajdb_path):
-
-                    # Mark the observations of the accepted child trajectories paired, also those which this
-                    #   node
-                    #   unpaired to rebuild their trajectory
+                    # Mark only the observations of accepted child trajectories as paired
                     merged_obs = getattr(self.trajectory_db, 'merged_obs', [])
                     if merged_obs and (self.observations_db is not None):
                         self.observations_db.addPairedObservations([obs_id for obs_id, _ in merged_obs], \
                             [jdt_ref for _, jdt_ref in merged_obs])
+                    self._removeDbWithSidecars(claim_db)
+
+                    # Remove the companion observations database uploaded alongside this trajectory database
+                    traj_base = os.path.basename(trajdb_path)
+                    if traj_base.startswith('trajectories'):
+                        obs_companion = os.path.join(files_dir, \
+                            'observations' + traj_base[len('trajectories'):])
+                        self._removeDbWithSidecars(obs_companion)
+                else:
                     try:
-                        os.remove(trajdb_path)
-                        os.remove('{}-wal'.format(trajdb_path))
-                        os.remove('{}-shm'.format(trajdb_path))
-                    except Exception:
-                        log.warning('unable to fully merge the remote traj database {}, will try again ' \
-                            'later'.format(trajdb_path))
+                        os.rename(claim_db, trajdb_path)
+                    except OSError:
                         pass
 
-            i = 0
-            remote_trajdir = os.path.join(node.dirpath, 'files', 'trajectories')
+            # Import completed trajectory folders, atomically claiming each folder before reading it
+            moved_trajs = 0
+            remote_trajdir = os.path.join(files_dir, 'trajectories')
             if os.path.isdir(remote_trajdir):
+                self._recoverStaleImports(remote_trajdir)
                 if verbose:
                     log.info('checking for uploaded trajectories in {}'.format(remote_trajdir))
-                for i, traj in enumerate(os.listdir(remote_trajdir)):
-                    if os.path.isdir(os.path.join(remote_trajdir, traj)):
-                        targ_path = os.path.join(self.output_dir, 'trajectories', traj[:4], traj[:6], \
-                            traj[:8], traj)
-                        src_path = os.path.join(remote_trajdir, traj)
-
-                        # Skip trajectories which the child is still uploading
-                        if not os.path.isfile(os.path.join(src_path, UPLOAD_COMPLETE_MARKER)):
-                            continue
-
-                        # Discard the solution of a trajectory which was removed while the child was solving
-                        #   it,
-                        #   because it was rebuilt with new observations
-                        pickle_names = [x for x in os.listdir(src_path) if x.endswith('_trajectory.pickle')]
-                        uploaded_traj = loadPickle(src_path, pickle_names[0]) if pickle_names else None
-                        uploaded_status = None
-                        if (uploaded_traj is not None) and (self.trajectory_db is not None):
-                            uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id)
-
-                        # A late result of an older candidate does not replace the installed solution of the
-                        #   same
-                        #   meteor, which has all of its observations
-                        superseded = (uploaded_traj is not None) and bool(pickle_names) \
-                            and self.isSupersededUpload(uploaded_traj, os.path.join(targ_path, \
-                                pickle_names[0]))
-
-                        # The folder of the solution before the Monte Carlo run, if the run renamed it. It is
-                        #   removed after the installation only if it still holds this trajectory, and the
-                        #   upload is
-                        #   discarded if it now holds a newer solution of the same meteor
-                        pre_path = None
-                        pre_owned = False
-                        if (uploaded_traj is not None) and hasattr(uploaded_traj, 'pre_mc_longname') \
-                            and (uploaded_traj.pre_mc_longname != getattr(uploaded_traj, 'longname', None)):
-                            pretraj = uploaded_traj.pre_mc_longname
-                            pre_path = os.path.join(self.output_dir, 'trajectories', pretraj[:4], \
-                                pretraj[:6], pretraj[:8], pretraj)
-                            pre_files = []
-                            if os.path.isdir(pre_path):
-                                pre_files = [x for x in os.listdir(pre_path) if x.endswith( \
-                                    '_trajectory.pickle')]
-                            for pre_file in pre_files:
-                                try:
-                                    pre_traj = loadPickle(pre_path, pre_file)
-                                except Exception:
-                                    continue
-                                if pre_traj.traj_id == uploaded_traj.traj_id:
-                                    pre_owned = True
-                                elif self.isSupersededUpload(uploaded_traj, os.path.join(pre_path, pre_file)):
-                                    superseded = True
-
-                        if (uploaded_traj is not None) and (superseded or ((self.trajectory_db is not None) \
-                            and ((uploaded_status == 0) or ((uploaded_status is None) \
-                                and (not getattr(uploaded_traj, 'phase_1_only', False)))))):
-                            log.info("{:s} was removed during the Monte Carlo run, discarding " \
-                                "the upload".format(str(uploaded_traj.traj_id)))
-                            shutil.rmtree(src_path, ignore_errors=True)
-                            continue
-
-                        copy_ok = True
-                        for src_name in os.listdir(src_path):
-                            full_src_name = os.path.join(src_path, src_name)
-                            if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
-                                continue
-                            if not os.path.isfile(full_src_name):
-                                log.warning('{} missing'.format(src_name))
-                            else:
-                                if src_name.endswith('.pickle'):
-                                    log.info('moving {} to {}'.format(src_name, targ_path))
-                                if not safeCopyOrMove(src_name, src_path, targ_path):
-                                    copy_ok = False
-
-                        # Keep the upload to retry on the next pass if any file could not be copied
-                        if not copy_ok:
-                            log.warning("unable to copy all files of {:s}, will try later".format(src_path))
-                            continue
-
-                        # Point the database at the new folder of a Monte Carlo solution
-                        if (uploaded_traj is not None) and (not getattr(uploaded_traj, 'phase_1_only', \
-                            False)):
-                            uploaded_traj.traj_file_path = os.path.join(targ_path, pickle_names[0])
-                            self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
-
-                        # Remove the folder of the solution before the Monte Carlo run, now that it is
-                        #   replaced
-                        if pre_owned and (os.path.normpath(pre_path) != os.path.normpath(targ_path)) \
-                            and os.path.isdir(pre_path):
-                            log.info("removing {:s}".format(pre_path))
-                            shutil.rmtree(pre_path, ignore_errors=True)
-
-                        try:
-                            shutil.rmtree(src_path, ignore_errors=False)
-                        except Exception:
-                            log.warning('unable to remove {}, will try later'.format(src_name))
-            if i > 0:
-                log.info('moved {} trajectories'.format(i + 1))
-
-            # If the node was in mode 1 then move any uploaded phase1 solutions
-            remote_ph1dir = os.path.join(node.dirpath, 'files', 'phase1')
-            if os.path.isdir(remote_ph1dir) and node.mode == MCMODE_PHASE1:
-                log.info('checking for uploaded phase1 in {}'.format(remote_ph1dir))
-                os.makedirs(self.phase1_dir, exist_ok=True)
-                i = 0
-                for i, fil in enumerate([x for x in os.listdir(remote_ph1dir) if x.endswith('.pickle')]):
-                    if 'filepart' in fil:
+                try:
+                    traj_entries = os.listdir(remote_trajdir)
+                except OSError:
+                    traj_entries = []
+                for traj in traj_entries:
+                    if '.importing_' in traj:
+                        continue
+                    src_path = os.path.join(remote_trajdir, traj)
+                    if not os.path.isdir(src_path):
                         continue
 
-                    # Discard a phase1 input which is older than the installed solution of the same meteor,
-                    #   so it
-                    #   does not replace newer queued work
+                    # Skip trajectories which the child is still uploading
+                    if not os.path.isfile(os.path.join(src_path, UPLOAD_COMPLETE_MARKER)):
+                        continue
+
+                    # Atomically claim the completed upload folder so concurrent parent processes never race
+                    claim_path = '{}.importing_{}_{}'.format(src_path, os.getpid(), uuid.uuid4().hex[:8])
                     try:
-                        ph1_traj = loadPickle(remote_ph1dir, fil)
+                        os.rename(src_path, claim_path)
+                    except OSError:
+                        continue
+
+                    targ_path = os.path.join(self.output_dir, 'trajectories', traj[:4], traj[:6], \
+                        traj[:8], traj)
+
+                    # Load the trajectory pickle, quarantining any corrupt or incompatible upload
+                    try:
+                        pickle_names = [x for x in os.listdir(claim_path) if x.endswith('_trajectory.pickle')]
+                    except OSError:
+                        continue
+
+                    if not pickle_names:
+                        log.warning('uploaded trajectory folder {} has no trajectory pickle, ' \
+                            'quarantining'.format(traj))
+                        self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'trajectories'), \
+                            name=traj)
+                        continue
+
+                    try:
+                        uploaded_traj = loadPickle(claim_path, pickle_names[0])
+                        if not hasattr(uploaded_traj, 'traj_id'):
+                            raise ValueError('uploaded object lacks traj_id')
+                    except Exception as e:
+                        log.warning('unable to load uploaded trajectory pickle in {}: {}'.format(traj, e))
+                        self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'trajectories'), \
+                            name=traj)
+                        continue
+
+                    uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id)
+                    db_rejected = self.trajectory_db.isTrajectoryRejected(uploaded_traj)
+                    is_ph1 = bool(getattr(uploaded_traj, 'phase_1_only', False))
+
+                    # A late result of an older candidate does not replace the installed solution of the
+                    #   same meteor, which has all of its observations
+                    superseded = self.isSupersededUpload(uploaded_traj, \
+                        os.path.join(targ_path, pickle_names[0]))
+
+                    # The folder of the solution before the Monte Carlo run, if the run renamed it
+                    pre_path = None
+                    pre_owned = False
+                    if hasattr(uploaded_traj, 'pre_mc_longname') \
+                        and (uploaded_traj.pre_mc_longname != getattr(uploaded_traj, 'longname', None)):
+                        pretraj = uploaded_traj.pre_mc_longname
+                        pre_path = os.path.join(self.output_dir, 'trajectories', pretraj[:4], \
+                            pretraj[:6], pretraj[:8], pretraj)
+                        pre_files = []
+                        if os.path.isdir(pre_path):
+                            pre_files = [x for x in os.listdir(pre_path) if x.endswith('_trajectory.pickle')]
+                        for pre_file in pre_files:
+                            try:
+                                pre_traj = loadPickle(pre_path, pre_file)
+                            except Exception:
+                                continue
+                            if pre_traj.traj_id == uploaded_traj.traj_id:
+                                pre_owned = True
+                            elif self.isSupersededUpload(uploaded_traj, os.path.join(pre_path, pre_file)):
+                                superseded = True
+
+                    # Discard any superseded, rejected, removed, or rowless upload
+                    if superseded or db_rejected or (uploaded_status == 0) \
+                        or ((uploaded_status is None) and ((not is_ph1) or merged_any_traj_db)):
+                        log.info("{:s} was rejected or superseded, discarding the upload".format( \
+                            str(uploaded_traj.traj_id)))
+                        shutil.rmtree(claim_path, ignore_errors=True)
+                        continue
+
+                    # If a mode-1 folder arrived before its database upload finished, retry next pass
+                    if (uploaded_status is None) and is_ph1 and (not merged_any_traj_db):
+                        try:
+                            os.rename(claim_path, src_path)
+                        except OSError:
+                            pass
+                        continue
+
+                    copy_ok = True
+                    for src_name in os.listdir(claim_path):
+                        full_src_name = os.path.join(claim_path, src_name)
+                        if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
+                            continue
+                        if not os.path.isfile(full_src_name):
+                            log.warning('{} missing'.format(src_name))
+                        else:
+                            if src_name.endswith('.pickle'):
+                                log.info('moving {} to {}'.format(src_name, targ_path))
+                            if not safeCopyOrMove(src_name, claim_path, targ_path):
+                                copy_ok = False
+
+                    # Keep the upload to retry on the next pass if any file could not be copied
+                    if not copy_ok:
+                        log.warning("unable to copy all files of {:s}, will try later".format(traj))
+                        try:
+                            os.rename(claim_path, src_path)
+                        except OSError:
+                            pass
+                        continue
+
+                    # Point the database at the new folder of a Monte Carlo solution
+                    if not is_ph1:
+                        uploaded_traj.traj_file_path = os.path.join(targ_path, pickle_names[0])
+                        self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
+
+                    # Remove the folder of the solution before the Monte Carlo run, now that it is replaced
+                    if pre_owned and (os.path.normpath(pre_path) != os.path.normpath(targ_path)) \
+                        and os.path.isdir(pre_path):
+                        log.info("removing {:s}".format(pre_path))
+                        shutil.rmtree(pre_path, ignore_errors=True)
+
+                    shutil.rmtree(claim_path, ignore_errors=True)
+                    moved_trajs += 1
+            if moved_trajs > 0:
+                log.info('moved {} trajectories'.format(moved_trajs))
+
+            # If the node was in mode 1 then move any uploaded phase1 solutions
+            remote_ph1dir = os.path.join(files_dir, 'phase1')
+            if os.path.isdir(remote_ph1dir) and node.mode == MCMODE_PHASE1:
+                self._recoverStaleImports(remote_ph1dir)
+                log.info('checking for uploaded phase1 in {}'.format(remote_ph1dir))
+                os.makedirs(self.phase1_dir, exist_ok=True)
+                moved_ph1 = 0
+                try:
+                    ph1_entries = [x for x in os.listdir(remote_ph1dir) \
+                        if x.endswith('.pickle') and ('.importing_' not in x) and ('filepart' not in x)]
+                except OSError:
+                    ph1_entries = []
+                for fil in ph1_entries:
+                    src_file = os.path.join(remote_ph1dir, fil)
+                    claim_fil = '{}.importing_{}_{}'.format(fil, os.getpid(), uuid.uuid4().hex[:8])
+                    claim_file = os.path.join(remote_ph1dir, claim_fil)
+                    try:
+                        os.rename(src_file, claim_file)
+                    except OSError:
+                        continue
+
+                    # Load and validate before queueing, quarantining any corrupt file
+                    try:
+                        ph1_traj = loadPickle(remote_ph1dir, claim_fil)
+                        if not hasattr(ph1_traj, 'traj_id'):
+                            raise ValueError('phase1 object lacks traj_id')
+                    except Exception as e:
+                        log.warning('unable to load uploaded phase1 {}: {}, quarantining'.format(fil, e))
+                        self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'phase1'), name=fil)
+                        continue
+
+                    installed_file = None
+                    try:
                         installed_file = os.path.join( \
                             self.generateTrajOutputDirectoryPath(ph1_traj, make_dirs=False), \
                             ph1_traj.file_name + '_trajectory.pickle')
-                        removed = (self.trajectory_db is not None) \
-                            and (self.trajectory_db.getTrajStatus(ph1_traj.traj_id) == 0)
-                        if removed or self.isSupersededUpload(ph1_traj, installed_file):
-                            log.info("{:s} is superseded or removed, discarding the upload".format(fil))
-                            os.remove(os.path.join(remote_ph1dir, fil))
-                            continue
                     except Exception:
-                        pass
+                        installed_file = None
 
-                    safeCopyOrMove(fil, remote_ph1dir, self.phase1_dir, move=True)
-
-                if i > 0:
-                    log.info('moved {} new phase 1 solutions from {}'.format(i + 1, node.nodename))
-
-            # If the node was in mode 1 then move any uploaded processed candidates
-            remote_canddir = os.path.join(node.dirpath, 'files', 'candidates', 'processed')
-            if os.path.isdir(remote_canddir) and node.mode == MCMODE_PHASE1:
-                log.info('checking for processed candidates in {}'.format(remote_canddir))
-                i = 0
-                targ_dir = os.path.join(self.candidate_dir, 'processed')
-                for i, fil in enumerate([x for x in os.listdir(remote_canddir) if x.endswith('.pickle')]):
-                    if 'filepart' in fil:
+                    ph1_status = self.trajectory_db.getTrajStatus(ph1_traj.traj_id)
+                    db_rejected = self.trajectory_db.isTrajectoryRejected(ph1_traj)
+                    if db_rejected or (ph1_status == 0) \
+                        or ((ph1_status is None) and merged_any_traj_db) \
+                        or self.isSupersededUpload(ph1_traj, installed_file):
+                        log.info("{:s} is rejected, superseded, or removed, " \
+                            "discarding the upload".format(fil))
+                        try:
+                            os.remove(claim_file)
+                        except OSError:
+                            pass
                         continue
 
-                    # The child consumed the candidate, solved or not, so release the claim
-                    if self.candidate_db:
-                        self.candidate_db.unmarkBeingProcessed(fil)
+                    if (ph1_status is None) and (not merged_any_traj_db):
+                        try:
+                            os.rename(claim_file, src_file)
+                        except OSError:
+                            pass
+                        continue
 
-                    safeCopyOrMove(fil, remote_canddir, targ_dir, targ_name='{}-{}'.format(fil, \
+                    safeCopyOrMove(claim_fil, remote_ph1dir, self.phase1_dir, targ_name=fil, move=True)
+                    moved_ph1 += 1
+
+                if moved_ph1 > 0:
+                    log.info('moved {} new phase 1 solutions from {}'.format(moved_ph1, node.nodename))
+
+            # If the node was in mode 1 (or unknown drain mode) move any uploaded processed candidate receipts
+            remote_canddir = os.path.join(files_dir, 'candidates', 'processed')
+            if os.path.isdir(remote_canddir) and node.mode in (MCMODE_PHASE1, 0):
+                self._recoverStaleImports(remote_canddir)
+                log.info('checking for processed candidates in {}'.format(remote_canddir))
+                moved_cands = 0
+                targ_dir = os.path.join(self.candidate_dir, 'processed')
+                os.makedirs(targ_dir, exist_ok=True)
+                try:
+                    cand_entries = [x for x in os.listdir(remote_canddir) \
+                        if x.endswith('.pickle') and ('.importing_' not in x) and ('filepart' not in x)]
+                except OSError:
+                    cand_entries = []
+                for fil in cand_entries:
+                    src_file = os.path.join(remote_canddir, fil)
+                    claim_fil = '{}.importing_{}_{}'.format(fil, os.getpid(), uuid.uuid4().hex[:8])
+                    claim_file = os.path.join(remote_canddir, claim_fil)
+                    try:
+                        os.rename(src_file, claim_file)
+                    except OSError:
+                        continue
+
+                    # Release the candidate claim only if no newer dispatch of the same candidate is active
+                    base_cand = stripDispatchToken(fil)
+                    if self.candidate_db and (not self._isCandDispatchedAnywhere(base_cand)):
+                        self.candidate_db.unmarkBeingProcessed(base_cand)
+
+                    safeCopyOrMove(claim_fil, remote_canddir, targ_dir, targ_name='{}-{}'.format(fil, \
                         node.nodename), move=True)
+                    moved_cands += 1
 
-                if i > 0:
-                    log.info('moved {} processed candidates from {}'.format(i + 1, node.nodename))
+                if moved_cands > 0:
+                    log.info('moved {} processed candidates from {}'.format(moved_cands, node.nodename))
 
-            # If the node was in mode 2 then move any processed phase1 solutions
-            remote_ph1dir = os.path.join(node.dirpath, 'files', 'phase1', 'processed')
-            if os.path.isdir(remote_ph1dir) and node.mode == MCMODE_PHASE2:
+            # If the node was in mode 2 (or unknown drain mode) move any processed phase1 receipts
+            remote_ph1dir = os.path.join(files_dir, 'phase1', 'processed')
+            if os.path.isdir(remote_ph1dir) and node.mode in (MCMODE_PHASE2, 0):
+                self._recoverStaleImports(remote_ph1dir)
                 log.info('checking for processed phase1 in {}'.format(remote_ph1dir))
                 targ_dir = os.path.join(self.phase1_dir, 'processed')
                 os.makedirs(targ_dir, exist_ok=True)
-                i = 0
-                for i, fil in enumerate([x for x in os.listdir(remote_ph1dir) if x.endswith('.pickle')]):
-                    if 'filepart' in fil:
+                moved_ph1_proc = 0
+                try:
+                    proc_entries = [x for x in os.listdir(remote_ph1dir) \
+                        if x.endswith('.pickle') and ('.importing_' not in x) and ('filepart' not in x)]
+                except OSError:
+                    proc_entries = []
+                for fil in proc_entries:
+                    src_file = os.path.join(remote_ph1dir, fil)
+                    claim_fil = '{}.importing_{}_{}'.format(fil, os.getpid(), uuid.uuid4().hex[:8])
+                    claim_file = os.path.join(remote_ph1dir, claim_fil)
+                    try:
+                        os.rename(src_file, claim_file)
+                    except OSError:
                         continue
 
-                    # The child consumed the input, solved or not, so release the claim. A solved one has
-                    #   already
-                    #   updated the row when its solution arrived
-                    if self.trajectory_db:
-                        try:
-                            receipt_traj = loadPickle(remote_ph1dir, fil)
-                            self.trajectory_db.unmarkBeingProcessed(receipt_traj.traj_id)
-                        except Exception:
-                            pass
+                    # Release only the exact trajectory ID of this receipt, falling back to the filename tag
+                    #   if the receipt pickle cannot be loaded
+                    receipt_tid = None
+                    receipt_ok = True
+                    try:
+                        receipt_traj = loadPickle(remote_ph1dir, claim_fil)
+                        receipt_tid = getattr(receipt_traj, 'traj_id', None)
+                    except Exception as e:
+                        receipt_ok = False
+                        receipt_tid = extractPhase1TrajId(fil)
+                        log.warning('unable to load phase1 receipt {}: {}'.format(fil, e))
 
-                    safeCopyOrMove(fil, remote_ph1dir, targ_dir, targ_name='{}-{}'.format(fil, \
-                        node.nodename), move=True)
+                    if self.trajectory_db and (receipt_tid is not None):
+                        self.trajectory_db.unmarkBeingProcessed(receipt_tid)
 
-                if i > 0:
-                    log.info('moved {} processed phase 1 solutions from {}'.format(i + 1, node.nodename))
+                    if receipt_ok:
+                        safeCopyOrMove(claim_fil, remote_ph1dir, targ_dir, targ_name='{}-{}'.format(fil, \
+                            node.nodename), move=True)
+                        moved_ph1_proc += 1
+                    else:
+                        self._quarantineBadUpload(claim_file, os.path.join(rejected_root, \
+                            'phase1_processed'), name=fil)
+
+                if moved_ph1_proc > 0:
+                    log.info('moved {} processed phase 1 solutions from {}'.format(moved_ph1_proc, \
+                        node.nodename))
 
         return True
 
 
 
-    def returnPhase1Input(self, src_path, src_name):
+    def returnPhase1Input(self, src_path, src_name, only_if_claimed=False):
         """ Take a phase1 input back from a child node to the local phase1 folder, and release the claim taken
-            when it was given to the child.
+            when it was given to the child. Unloadable files are quarantined and claims are still released via
+            any trajectory ID embedded in the file name.
 
         Arguments:
             src_path: [str] Folder of the input in the node's folder.
             src_name: [str] File name of the input.
+
+        Keyword arguments:
+            only_if_claimed: [bool] Return the file only if its trajectory is currently claimed (status=2),
+                used when draining a node of unknown mode so mode-1 outputs are not touched. False by default.
         """
 
-        if self.trajectory_db:
-            try:
-                tmp_traj = loadPickle(src_path, src_name)
-                self.trajectory_db.unmarkBeingProcessed(tmp_traj.traj_id)
-            except Exception:
-                pass
+        full_src = os.path.join(src_path, src_name)
+        if not os.path.isfile(full_src):
+            return
 
-        safeCopyOrMove(src_name, src_path, self.phase1_dir, move=True)
+        traj_id = None
+        load_ok = True
+        try:
+            tmp_traj = loadPickle(src_path, src_name)
+            traj_id = getattr(tmp_traj, 'traj_id', None)
+        except Exception as e:
+            load_ok = False
+            traj_id = extractPhase1TrajId(src_name)
+            log.warning('unloadable phase1 input {}: {}'.format(full_src, e))
+
+        if only_if_claimed and self.trajectory_db:
+            if (traj_id is None) or (self.trajectory_db.getTrajStatus(traj_id) != 2):
+                return
+
+        if self.trajectory_db and (traj_id is not None):
+            self.trajectory_db.unmarkBeingProcessed(traj_id)
+
+        if not load_ok:
+            self._quarantineBadUpload(full_src, os.path.join(self.phase1_dir, 'rejected'), name=src_name)
+            return
+
+        # Discard an input whose trajectory was already removed while assigned to the child
+        if self.trajectory_db and (traj_id is not None) \
+            and (self.trajectory_db.getTrajStatus(traj_id) == 0):
+            try:
+                os.remove(full_src)
+            except OSError:
+                pass
+            return
+
+        # Restore the local base name unless another trajectory already occupies that name
+        targ_name = stripDispatchedPhase1Name(src_name)
+        existing_targ = os.path.join(self.phase1_dir, targ_name)
+        if os.path.isfile(existing_targ) and (targ_name != src_name):
+            try:
+                ex_obj = loadPickle(self.phase1_dir, targ_name)
+                if getattr(ex_obj, 'traj_id', None) not in (None, traj_id):
+                    targ_name = src_name
+            except Exception:
+                targ_name = src_name
+
+        safeCopyOrMove(src_name, src_path, self.phase1_dir, targ_name=targ_name, move=True)
+
+
+
+    def _returnCandInput(self, src_path, src_name):
+        """ Return a candidate input from a child node back to the local candidates directory and release its
+            claim if no other dispatch of the same candidate remains active.
+
+        Arguments:
+            src_path: [str] Folder of the candidate in the node's folder.
+            src_name: [str] File name of the candidate.
+        """
+
+        base_name = stripDispatchToken(src_name)
+        safeCopyOrMove(src_name, src_path, self.candidate_dir, targ_name=base_name, move=True)
+        if self.candidate_db and (not self._isCandDispatchedAnywhere(base_name)):
+            self.candidate_db.unmarkBeingProcessed(base_name)
 
 
 
     def checkAndRedistribCands(self, wait_time=6, verbose=False):
-        """ Reclaim stale or stopped child work and top up idle child nodes.
+        """ Reclaim stale, disabled, or stopped child work and top up idle child nodes.
 
         Keyword arguments:
             wait_time: [float] Hours to wait before pending child work is considered stale. 6 by default.
             verbose: [bool] Log redistribution actions. False by default.
         """
 
-        for node in self.remote_data_handler.nodes:
-            if node.nodename == 'localhost' or self.observations_db is None or self.trajectory_db is None:
-                continue
+        if (not self.remote_data_handler) or (not self.remote_data_handler.initialised) \
+            or (self.remote_data_handler.mode != 'parent'):
+            return
+
+        if self.observations_db is None or self.trajectory_db is None:
+            return
+
+        for node in self.remote_data_handler.getAllRemoteNodes():
+            files_dir = os.path.join(node.dirpath, 'files')
 
             # If the remote node upload path doesn't exist skip it
-            if not os.path.isdir(os.path.join(node.dirpath, 'files')):
+            if not os.path.isdir(files_dir):
                 continue
 
-            # If the stop file has appeared, then move any pending candidates or phase1 files
+            stop_present = os.path.isfile(os.path.join(files_dir, 'stop'))
+            drain_only = (node.capacity == 0)
 
-            if os.path.isfile(os.path.join(node.dirpath, 'files', 'stop')):
-                files_to_move = glob.glob(os.path.join(node.dirpath, 'files', 'candidates', '*.pickle'))
-                if len(files_to_move) > 0:
-                    log.info('{} stopfile has appeared, moving candidates'.format(node.nodename))
-                    for full_name in files_to_move:
-                        src_path, src_name = os.path.split(full_name)
-                        if self.candidate_db:
-                            self.candidate_db.unmarkBeingProcessed(src_name)
-                        safeCopyOrMove(src_name, src_path, self.candidate_dir, move=True)
+            # Reclaim pending inputs when stop is set or the node is disabled (drain-only), respecting the
+            #   node's stage so a mode-1 node's uploaded phase1 outputs are never treated as phase1 inputs
+            if stop_present or drain_only:
+                reason = 'stopfile has appeared' if stop_present else 'node is disabled'
+                if node.mode in (MCMODE_PHASE1, 0):
+                    cand_dirs = [os.path.join(files_dir, 'candidates')]
+                    if stop_present:
+                        cand_dirs.append(os.path.join(files_dir, 'candidates', 'inprogress'))
+                    for cdir in cand_dirs:
+                        files_to_move = glob.glob(os.path.join(cdir, '*.pickle'))
+                        if files_to_move:
+                            log.info('{} {}, moving candidates'.format(node.nodename, reason))
+                            for full_name in files_to_move:
+                                src_path, src_name = os.path.split(full_name)
+                                self._returnCandInput(src_path, src_name)
 
-                files_to_move = glob.glob(os.path.join(node.dirpath, 'files', 'phase1', '*.pickle'))
-                if len(files_to_move) > 0:
-                    log.info('{} stopfile has appeared, moving phase1 files'.format(node.nodename))
-                    for full_name in files_to_move:
-                        src_path, src_name = os.path.split(full_name)
-                        self.returnPhase1Input(src_path, src_name)
+                if node.mode in (MCMODE_PHASE2, 0):
+                    ph1_dirs = [os.path.join(files_dir, 'phase1')]
+                    if stop_present:
+                        ph1_dirs.append(os.path.join(files_dir, 'phase1', 'inprogress'))
+                    for pdir in ph1_dirs:
+                        files_to_move = glob.glob(os.path.join(pdir, '*.pickle'))
+                        if files_to_move:
+                            log.info('{} {}, moving phase1 files'.format(node.nodename, reason))
+                            for full_name in files_to_move:
+                                src_path, src_name = os.path.split(full_name)
+                                self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0))
             else:
-                # If the stop file isn't present and the nodes are idle, give them something to do
-                targ_dir = os.path.join(node.dirpath, 'files', 'candidates')
-                if len(glob.glob(os.path.join(targ_dir, '*.pickle'))) == 0 and node.mode == MCMODE_PHASE1 \
-                    and node.capacity != 0:
-                    # The node is waiting for data
+                # If the stop file isn't present and the node is idle (both queue and inprogress empty),
+                #   top it up from the local pool
+                targ_dir = os.path.join(files_dir, 'candidates')
+                inprog_dir = os.path.join(targ_dir, 'inprogress')
+                cand_busy = len(glob.glob(os.path.join(targ_dir, '*.pickle'))) \
+                    + len(glob.glob(os.path.join(inprog_dir, '*.pickle')))
+                if cand_busy == 0 and node.mode == MCMODE_PHASE1 and node.capacity != 0:
                     log.info('{} idle, giving it extra candidates'.format(node.nodename))
 
-                    # Limit child capacity to 1000 if its set to -1, and don't reallocate more than half all
-                    #   data
-                    max_capacity = node.capacity if node.capacity >= 0 else 1000
+                    # Limit child capacity to MAX_REMOTE_CHILD_CAPACITY if unlimited, and move at most half
+                    max_capacity = node.capacity if node.capacity >= 0 else MAX_REMOTE_CHILD_CAPACITY
                     max_to_move = int(len(glob.glob(os.path.join(self.candidate_dir, '*.pickle')))/2)
                     max_capacity = min(max_capacity, max_to_move)
+                    os.makedirs(targ_dir, exist_ok=True)
                     i = 0
-                    for full_name in glob.glob(os.path.join(self.candidate_dir, '*.pickle')):
-                        # Only redistribute a candidate which this process could claim, so the local simple
-                        #   stage cannot take it at the same time. The claim is released if the move fails
-                        if self.candidate_db and (not self.candidate_db.markBeingProcessed(full_name)):
-                            continue
-                        log.info('moving {} to {}'.format(full_name, node.nodename))
-
-                        src_path, src_name = os.path.split(full_name)
-                        if not safeCopyOrMove(src_name, src_path, targ_dir, move=True):
-                            if self.candidate_db:
-                                self.candidate_db.unmarkBeingProcessed(full_name)
-                            continue
-                        i += 1
+                    for full_name in sorted(glob.glob(os.path.join(self.candidate_dir, '*.pickle'))):
                         if i >= max_capacity:
                             break
+                        src_path, src_name = os.path.split(full_name)
+                        base_cand = stripDispatchToken(src_name)
+                        if self.candidate_db and (not self.candidate_db.markBeingProcessed(base_cand, \
+                            owner=node.nodename)):
+                            continue
+                        disp_name = makeDispatchedCandName(base_cand)
+                        log.info('moving {} to {} as {}'.format(full_name, node.nodename, disp_name))
+                        if not safeCopyOrMove(src_name, src_path, targ_dir, targ_name=disp_name, move=True):
+                            if self.candidate_db:
+                                self.candidate_db.unmarkBeingProcessed(base_cand)
+                            continue
+                        i += 1
 
-                targ_dir = os.path.join(node.dirpath, 'files', 'phase1')
-                if len(glob.glob(os.path.join(targ_dir, '*.pickle'))) == 0 and node.mode == MCMODE_PHASE2 \
-                    and node.capacity != 0:
-                    # The node is waiting for data
+                targ_dir = os.path.join(files_dir, 'phase1')
+                inprog_dir = os.path.join(targ_dir, 'inprogress')
+                ph1_busy = len(glob.glob(os.path.join(targ_dir, '*.pickle'))) \
+                    + len(glob.glob(os.path.join(inprog_dir, '*.pickle')))
+                if ph1_busy == 0 and node.mode == MCMODE_PHASE2 and node.capacity != 0:
                     log.info('{} idle, giving it extra phase1 data'.format(node.nodename))
 
-                    # Limit child capacity to 1000 if its set to -1, and don't reallocate more than half all
-                    #   data
-                    max_capacity = node.capacity if node.capacity >= 0 else 1000
+                    # Limit child capacity to MAX_REMOTE_CHILD_CAPACITY if unlimited, and move at most half
+                    max_capacity = node.capacity if node.capacity >= 0 else MAX_REMOTE_CHILD_CAPACITY
                     max_to_move = int(len(glob.glob(os.path.join(self.phase1_dir, '*.pickle')))/2)
                     max_capacity = min(max_capacity, max_to_move)
+                    os.makedirs(targ_dir, exist_ok=True)
                     i = 0
-                    for full_name in glob.glob(os.path.join(self.phase1_dir, '*.pickle')):
-                        # Only redistribute a trajectory which this process could claim, so the local Monte
-                        #   Carlo
-                        #   stage cannot take it at the same time. The claim is released if the move fails
-                        tmp_traj = None
-                        if self.trajectory_db:
-                            tmp_traj = loadPickle(*os.path.split(full_name))
-                            if not self.trajectory_db.markBeingProcessed(tmp_traj.traj_id):
-                                continue
-                        log.info('moving {} to {}'.format(full_name, node.nodename))
+                    for full_name in sorted(glob.glob(os.path.join(self.phase1_dir, '*.pickle'))):
+                        if i >= max_capacity:
+                            break
                         src_path, src_name = os.path.split(full_name)
-                        if not safeCopyOrMove(src_name, src_path, targ_dir, move=True):
-                            if tmp_traj is not None:
+                        try:
+                            tmp_traj = loadPickle(src_path, src_name)
+                            if not hasattr(tmp_traj, 'traj_id'):
+                                raise ValueError('phase1 object lacks traj_id')
+                        except Exception as e:
+                            log.warning('unloadable local phase1 {}: {}, quarantining'.format(src_name, e))
+                            tid = extractPhase1TrajId(src_name)
+                            if self.trajectory_db and (tid is not None):
+                                self.trajectory_db.unmarkBeingProcessed(tid)
+                            self._quarantineBadUpload(full_name, os.path.join(self.phase1_dir, 'rejected'), \
+                                name=src_name)
+                            continue
+
+                        if self.trajectory_db and (not self.trajectory_db.markBeingProcessed( \
+                            tmp_traj.traj_id, owner=node.nodename)):
+                            continue
+                        disp_name = makeDispatchedPhase1Name(src_name, tmp_traj.traj_id)
+                        log.info('moving {} to {} as {}'.format(full_name, node.nodename, disp_name))
+                        if not safeCopyOrMove(src_name, src_path, targ_dir, targ_name=disp_name, move=True):
+                            if self.trajectory_db:
                                 self.trajectory_db.unmarkBeingProcessed(tmp_traj.traj_id)
                             continue
                         i += 1
-                        if i >= max_capacity:
-                            break
 
-            # If the files have been in the node folder for more than wait_time hours, move them
-            #
+            # Reclaim stale work, honoring the child heartbeat for files actively in inprogress/
             refdt = time.time() - wait_time*3600
-            log.info('moving any stale data assigned to {}'.format(node.nodename))
-            for full_name in glob.glob(os.path.join(node.dirpath, 'files', 'candidates', '*.pickle')):
-                if os.stat(full_name).st_mtime < refdt:
-                    src_path, src_name = os.path.split(full_name)
-                    if self.candidate_db:
-                        self.candidate_db.unmarkBeingProcessed(src_name)
-                    safeCopyOrMove(src_name, src_path, self.candidate_dir, move=True)
+            hb_path = os.path.join(files_dir, HEARTBEAT_FILE)
+            hb_fresh = False
+            try:
+                if os.path.isfile(hb_path):
+                    hb_fresh = os.stat(hb_path).st_mtime >= refdt
+            except OSError:
+                hb_fresh = False
 
-            for full_name in glob.glob(os.path.join(node.dirpath, 'files', 'phase1', '*.pickle')):
-                if os.stat(full_name).st_mtime < refdt:
-                    src_path, src_name = os.path.split(full_name)
-                    self.returnPhase1Input(src_path, src_name)
+            log.info('moving any stale data assigned to {}'.format(node.nodename))
+            if node.mode in (MCMODE_PHASE1, 0):
+                for full_name in glob.glob(os.path.join(files_dir, 'candidates', '*.pickle')):
+                    try:
+                        if os.stat(full_name).st_mtime < refdt:
+                            src_path, src_name = os.path.split(full_name)
+                            self._returnCandInput(src_path, src_name)
+                    except OSError:
+                        pass
+                if not hb_fresh:
+                    for full_name in glob.glob(os.path.join(files_dir, 'candidates', 'inprogress', \
+                            '*.pickle')):
+                        try:
+                            if os.stat(full_name).st_mtime < refdt:
+                                src_path, src_name = os.path.split(full_name)
+                                self._returnCandInput(src_path, src_name)
+                        except OSError:
+                            pass
+
+            if node.mode in (MCMODE_PHASE2, 0):
+                for full_name in glob.glob(os.path.join(files_dir, 'phase1', '*.pickle')):
+                    try:
+                        if os.stat(full_name).st_mtime < refdt:
+                            src_path, src_name = os.path.split(full_name)
+                            self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0))
+                    except OSError:
+                        pass
+                if not hb_fresh:
+                    for full_name in glob.glob(os.path.join(files_dir, 'phase1', 'inprogress', '*.pickle')):
+                        try:
+                            if os.stat(full_name).st_mtime < refdt:
+                                src_path, src_name = os.path.split(full_name)
+                                self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0))
+                        except OSError:
+                            pass
 
         return
+
+
+
+    def touchRemoteHeartbeat(self):
+        """ Refresh the remote heartbeat file on the parent node when running as a child. """
+
+        if self.isRemoteChild():
+            self.remote_data_handler.touchHeartbeat()
+
+
+
+    def uploadChildProgress(self, mcmode=MCMODE_PHASE2, verbose=False):
+        """ Upload completed child results and receipts immediately after a Monte Carlo item finishes.
+
+        Keyword arguments:
+            mcmode: [int] Current processing mode. MCMODE_PHASE2 by default.
+            verbose: [bool] Verbose logging. False by default.
+        """
+
+        if not self.isRemoteChild():
+            return
+        if mcmode == MCMODE_PHASE2:
+            self.remote_data_handler.uploadToRemote(self.output_dir, db_dir=self.db_dir, db_names=(), \
+                verbose=verbose, upload_phase1=False)
 
 
 
@@ -2757,7 +3189,7 @@ class RMSDataHandle(object):
         download data from the master for local processing.
         """
 
-        if not self.remote_data_handler:
+        if not self.remote_data_handler or not self.remote_data_handler.initialised:
             log.info('remote data handler not initialised')
             return False
 
@@ -2774,40 +3206,56 @@ class RMSDataHandle(object):
 
 
     def getCandidateId(self, matched_observations, verbose=False):
+        """ Create a deterministic candidate ID from the earliest detection time, country codes, and
+            observation IDs.
+
+        Arguments:
+            matched_observations: [list] Matched observation tuples for the candidate.
+
+        Keyword arguments:
+            verbose: [bool] Not used. False by default.
+
+        Return:
+            cand_id: [str] Candidate identifier.
         """
-        given a set of observations, create a candidate ID
 
-        Parameters:
-        matched_observations: list of observations
-
-        Returns: [string] candidate id
-        """
-
-        ref_dt = jd2Date(min([obs.jdt_ref for obs, _, _ in matched_observations]), dt_obj=True, \
-            tzinfo=datetime.timezone.utc)
+        # Prefer the earliest observation reference_dt so the candidate ID does not depend on pairing order
+        met_dts = [met_obs.reference_dt for _, met_obs, _ in matched_observations \
+            if getattr(met_obs, 'reference_dt', None) is not None]
+        if met_dts:
+            ref_dt = min(met_dts)
+            if ref_dt.tzinfo is None:
+                ref_dt = ref_dt.replace(tzinfo=datetime.timezone.utc)
+        else:
+            ref_dt = jd2Date(min([obs.jdt_ref for obs, _, _ in matched_observations]), dt_obj=True, \
+                tzinfo=datetime.timezone.utc)
         ctry_list = list(set([met_obs.station_code[:2] for _, met_obs, _ in matched_observations]))
         ctry_list.sort()
         ctries = '_'.join(ctry_list)
-        cand_id = "{}_{}_c".format(ref_dt.strftime('%Y%m%d_%H%M%S_%f'), ctries)
+        obs_ids = sorted(str(met_obs.id) for _, met_obs, _ in matched_observations)
+        obs_hash = hashlib.md5(','.join(obs_ids).encode('utf-8')).hexdigest()[:8]
+        cand_id = "{}_{}_{}_c".format(ref_dt.strftime('%Y%m%d_%H%M%S_%f'), ctries, obs_hash)
         return cand_id
 
 
 
-    def saveCandidates(self, candidate_trajectories, verbose=False):
-        """
-        Save candidates to file by constructing a name, checking if we already processed it and then
-        calling saveCandsorTraj if needed. The function checkAndAddCand adds to candidates.db so that we can
-        avoid reprocessing the same candidate on a future pass.
+    def saveCandidates(self, candidate_trajectories, verbose=False, cand_rebuilds=None):
+        """ Save candidates to disk, skipping combinations already recorded in the candidate database.
 
-        Parameters:
-        candidate_trajectories  :   list of candidates
+        Arguments:
+            candidate_trajectories: [list] List of candidate observation groups.
 
+        Keyword arguments:
+            verbose: [bool] Log candidate details. False by default.
+            cand_rebuilds: [dict] Optional mapping from candidate index to deferred step 1b rebuild
+                metadata. None by default.
         """
 
         num_saved = 0
-        for matched_observations in candidate_trajectories:
+        for cand_idx, matched_observations in enumerate(candidate_trajectories):
             cand_id = self.getCandidateId(matched_observations)
-            ref_dt = jd2Date(min([obs.jdt_ref for obs, _, _ in matched_observations]), dt_obj=True, tzinfo=datetime.timezone.utc)
+            ref_dt = jd2Date(min([obs.jdt_ref for obs, _, _ in matched_observations]), dt_obj=True, \
+                tzinfo=datetime.timezone.utc)
             obs_ids = [met_obs.id for _, met_obs, _ in matched_observations]
 
             # Check if the candidate was already found and added to the database. The pickle is written before
@@ -2816,10 +3264,21 @@ class RMSDataHandle(object):
                 picklename = '{}.pickle'.format(cand_id)
 
                 if verbose:
-                    log.info('Candidate {} contains {} observations'.format(picklename, len(matched_observations)))
+                    log.info('Candidate {} contains {} observations'.format(picklename, \
+                        len(matched_observations)))
 
-                if self.saveCandOrTraj(matched_observations, picklename, 'candidates', verbose=True):
+                payload = matched_observations
+                if cand_rebuilds and (cand_idx in cand_rebuilds):
+                    rb = cand_rebuilds[cand_idx]
+                    payload = {'observations': matched_observations, 'rebuild': { \
+                        'traj_reduced': rb['traj_reduced'], \
+                        'unpair_ids': list(rb['unpair_ids']), \
+                        'new_obs_ids': list(rb['new_obs_ids'])}}
+
+                if self.saveCandOrTraj(payload, picklename, 'candidates', verbose=True):
                     self.candidate_db.checkAndAddCand(cand_id, ref_dt.timestamp(), obs_ids, verbose=False)
+                    if getattr(self, 'last_dispatch_node', None):
+                        self.candidate_db.markBeingProcessed(cand_id, owner=self.last_dispatch_node)
                     num_saved += 1
         log.info('skipped {} as marked already-processed'.format(len(candidate_trajectories) - num_saved))
 
@@ -2837,7 +3296,7 @@ class RMSDataHandle(object):
             file_name: [str] File name to write.
 
         Keyword arguments:
-            savetype: [str] Object kind being saved, 'phase1' or 'candidate'. 'phase1' by default.
+            savetype: [str] Object kind being saved, 'phase1' or 'candidates'. 'phase1' by default.
             verbose: [bool] Log save details. True by default.
         """
 
@@ -2848,7 +3307,10 @@ class RMSDataHandle(object):
             save_dir = self.candidate_dir
             required_mode = MCMODE_PHASE1
 
-        if self.remote_data_handler and self.remote_data_handler.mode == 'parent':
+        chosen_node = None
+        self.last_dispatch_node = None
+        if self.remote_data_handler and self.remote_data_handler.initialised \
+            and self.remote_data_handler.mode == 'parent':
 
             # Try the buckets in a random order, and save the pickle in the first one which is not full.
             #   Fallback/default is to use the local dir
@@ -2865,21 +3327,16 @@ class RMSDataHandle(object):
                     continue
 
                 # If the child isn't the right mode, or the stop-flag exists, skip it
-                try:
-                    stop_sts = os.path.isfile(os.path.join(bucket.dirpath, 'files', 'stop'))
-                except Exception:
-                    # Node is inaccessible, consider it unusable
-                    continue
-
-                if (bucket.mode != required_mode and bucket.mode != -1) or stop_sts:
-                    continue
-
-                # Set a temporary save-dir name so we can check capacity
                 if bucket.nodename != 'localhost':
-                    tmp_save_dir = os.path.join(bucket.dirpath, 'files', savetype)
+                    try:
+                        stop_sts = os.path.isfile(os.path.join(bucket.dirpath, 'files', 'stop'))
+                    except Exception:
+                        continue
+                    if stop_sts:
+                        continue
 
-                    # Limit children to 5000 if set to -1 ie unlimited
-                    bucket_capacity = bucket.capacity if bucket.capacity >= 0 else 5000
+                    tmp_save_dir = os.path.join(bucket.dirpath, 'files', savetype)
+                    bucket_capacity = bucket.capacity if bucket.capacity >= 0 else MAX_REMOTE_CHILD_CAPACITY
                 else:
                     # Saving to localhost
                     tmp_save_dir = save_dir
@@ -2887,38 +3344,48 @@ class RMSDataHandle(object):
 
                 os.makedirs(tmp_save_dir, exist_ok=True)
 
-                # Do not send a new version of work which a child still holds, as its acknowledgement of the
-                #   old version would remove the new one
-                if (bucket.nodename != 'localhost') and os.path.isfile(os.path.join(tmp_save_dir, file_name)):
-                    continue
-
+                # Count both queued and in-progress files against the node capacity
                 current_workload = len(glob.glob(os.path.join(tmp_save_dir, '*.pickle')))
+                if bucket.nodename != 'localhost':
+                    inprog_dir = os.path.join(tmp_save_dir, 'inprogress')
+                    if os.path.isdir(inprog_dir):
+                        current_workload += len(glob.glob(os.path.join(inprog_dir, '*.pickle')))
+
                 if bucket_capacity < 0 or current_workload < bucket_capacity:
-
-                    if tmp_save_dir != save_dir:
-                        # Log it if we are saving to a child node, so we can track what got farmed out
-                        log.info('saving {} to {}'.format(file_name, tmp_save_dir))
-
-                    # Set the save dir if the bucket is usable
+                    if bucket.nodename != 'localhost':
+                        chosen_node = bucket
                     save_dir = tmp_save_dir
                     break
 
-        # Phase1 work sent to a child is claimed first, as in the redistribution, and kept locally if the
-        #   claim
-        #   fails
+        # Assign a unique dispatched file name and record ownership when sending to a remote child
+        out_file_name = file_name
         claimed = False
-        if (savetype == 'phase1') and (save_dir != self.phase1_dir) and self.trajectory_db \
-            and hasattr(traj, 'traj_id'):
-            if self.trajectory_db.markBeingProcessed(traj.traj_id):
-                claimed = True
+        if chosen_node is not None:
+            if savetype == 'phase1':
+                if self.trajectory_db and hasattr(traj, 'traj_id'):
+                    if self.trajectory_db.markBeingProcessed(traj.traj_id, owner=chosen_node.nodename):
+                        claimed = True
+                        out_file_name = makeDispatchedPhase1Name(file_name, traj.traj_id)
+                        self.last_dispatch_node = chosen_node.nodename
+                    else:
+                        save_dir = self.phase1_dir
+                        chosen_node = None
+                else:
+                    out_file_name = makeDispatchedPhase1Name(file_name, getattr(traj, 'traj_id', None))
+                    self.last_dispatch_node = chosen_node.nodename
             else:
-                save_dir = self.phase1_dir
+                out_file_name = makeDispatchedCandName(file_name)
+                self.last_dispatch_node = chosen_node.nodename
 
-        savePickle(traj, save_dir, file_name)
-        if not os.path.isfile(os.path.join(save_dir, file_name)):
-            log.warning('unable to save {}'.format(os.path.join(save_dir, file_name)))
+        if chosen_node is not None:
+            log.info('saving {} to {}'.format(out_file_name, save_dir))
+
+        savePickle(traj, save_dir, out_file_name)
+        if not os.path.isfile(os.path.join(save_dir, out_file_name)):
+            log.warning('unable to save {}'.format(os.path.join(save_dir, out_file_name)))
             if claimed:
                 self.trajectory_db.unmarkBeingProcessed(traj.traj_id)
+            self.last_dispatch_node = None
             return False
         return True
 
@@ -3375,8 +3842,11 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
                     # Upload when work was solved, consumed (also when all fits failed), or left from a failed
                     #   upload before
-                    if dh.remote_data_handler and dh.remote_data_handler.mode == 'child' \
-                        and ((num_done > 0) or dh.remote_data_handler.pendingUpload(dh.output_dir, db_dir=dh.db_dir)):
+                    upload_phase1 = bool(mcmode & MCMODE_PHASE1)
+                    if dh.remote_data_handler and dh.remote_data_handler.initialised \
+                        and dh.remote_data_handler.mode == 'child' \
+                        and ((num_done > 0) or dh.remote_data_handler.pendingUpload(dh.output_dir, \
+                            db_dir=dh.db_dir, check_phase1=upload_phase1)):
                         log.info('uploading to remote node')
 
                         # Close the databases and upload the data to the parent node
@@ -3388,9 +3858,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
                         # The Monte Carlo stage does not write the databases (the parent updates them when the
                         #   solutions arrive), so a Monte Carlo child uploads none
-                        db_names = () if mcmode == MCMODE_PHASE2 else ('observations', 'trajectories')
-                        if dh.remote_data_handler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, db_names=db_names, \
-                                verbose=verbose):
+                        db_names = () if mcmode == MCMODE_PHASE2 else ('trajectories', 'observations')
+                        if dh.remote_data_handler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, \
+                                db_names=db_names, verbose=verbose, upload_phase1=upload_phase1):
                             purge_records = True
 
                         # If we successfully uploaded data, truncate the tables here so they are clean for the next run
@@ -3399,7 +3869,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                             dh.trajectory_db = TrajectoryDatabase(dh.db_dir, purge_records=purge_records)
                             dh.observations_db = ObservationsDatabase(dh.db_dir, purge_records=purge_records)
 
-                    if dh.remote_data_handler and dh.remote_data_handler.mode == 'parent':
+                    if dh.remote_data_handler and dh.remote_data_handler.initialised \
+                        and dh.remote_data_handler.mode == 'parent':
                         # Move any uploaded data and then check and rebalance any pending cands or phase1s
                         dh.moveUploadedData(verbose=verbose)
                         dh.checkAndRedistribCands(wait_time=6, verbose=verbose)
@@ -3440,12 +3911,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             if dh.trajectory_db:
                 dh.closeTrajectoryDatabase()
             # Otherwise wait to run AUTO_RUN_FREQUENCY hours after the beginning
-            wait_time = (datetime.timedelta(hours=AUTO_RUN_FREQUENCY) 
+            wait_time = (datetime.timedelta(hours=AUTO_RUN_FREQUENCY) \
                 - (datetime.datetime.now(datetime.timezone.utc) - t1)).total_seconds()
-
-            # Remove the remote data stop flag to indicate we're open for business
-            if dh.remote_data_handler and dh.remote_data_handler.mode == 'child':
-                dh.remote_data_handler.clearStopFlag()
 
             # Run immediately if the wait time has elapsed
             if wait_time < 0:
