@@ -15,8 +15,8 @@ from wmpl.Utils.Earth import calcEarthRectangularCoordJPL
 from wmpl.Utils.OrbitConstants import GAUSS_K
 from wmpl.Utils.ShowerAssociation import associateShower
 from wmpl.Utils.SolarLongitude import jd2SolLonJPL
-from wmpl.Utils.TrajConversions import J2000_JD, J2000_OBLIQUITY, AU, SUN_MU, SUN_MASS, G, SIDEREAL_YEAR, \
-    jd2LST, jd2Date, jd2DynamicalTimeJD, eci2RaDec, altAz2RADec, raDec2AltAz, raDec2Ecliptic, cartesian2Geo,\
+from wmpl.Utils.TrajConversions import J2000_OBLIQUITY, AU, SUN_MU, SUN_MASS, G, SIDEREAL_YEAR, \
+    jd2LST, jd2Date, jd2DynamicalTimeJD, eci2RaDec, altAz2RADec, raDec2AltAz, raDec2ECI, cartesian2Geo,\
     eclipticToRectangularVelocityVect, correctedEclipticCoord, datetime2JD, \
     geo2Cartesian, equatorialCoordDateToJ2000, equatorialCoordJ2000ToDate, eciDateToJ2000
 from wmpl.Utils.Math import vectNorm, vectMag, rotateVector
@@ -415,7 +415,7 @@ def calcOrbitalElements(jd_ref, ra_g, dec_g, v_g, eci_ref):
     jd_dyn = jd2DynamicalTimeJD(jd_ref)
 
     # Calculate the ecliptic latitude and longitude of the geocentric radiant (J2000 epoch)
-    L_g, B_g = raDec2Ecliptic(J2000_JD.days, ra_g, dec_g)
+    L_g, B_g = eci2RaDec(rotateVector(raDec2ECI(ra_g, dec_g), np.array([1.0, 0.0, 0.0]), -J2000_OBLIQUITY))
 
 
     # Load the JPL ephemerids data
