@@ -981,6 +981,15 @@ class FragmentationContainer(object):
 
             self.fragmentation_entries.append(frag_entry)
 
+        # An entry with a parent is applied to the fragments of the F or EF entry of that name
+        names = [frag_entry.name for frag_entry in self.fragmentation_entries \
+            if frag_entry.frag_type in ("F", "EF")]
+        for frag_entry in self.fragmentation_entries:
+            if (frag_entry.parent is not None) and (frag_entry.parent not in names):
+                print("WARNING! No F or EF entry has the name {:s}, the parent of this entry, which is not "\
+                    "applied:".format(frag_entry.parent))
+                print(frag_entry.toString())
+
 
         # Set the fragmentation entries to constants
         self.gui.const.fragmentation_entries = self.fragmentation_entries

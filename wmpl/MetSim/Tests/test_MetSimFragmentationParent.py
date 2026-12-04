@@ -6,7 +6,8 @@ The tests check that:
     - the mass of an entry with a parent is a percentage of the mass of each of these fragments,
     - the main fragment does not take the entries with a parent,
     - the drag coefficient of an F, EF, D or M entry is given to the fragments it makes or changes,
-    - the name and the parent are kept in the fragmentation file and in the saved constants,
+    - the name and the parent are kept in the fragmentation file, in the runs of the GUI and in the saved
+      constants, and a parent without its entry is reported,
     - the loop over the fragments gives the same results as the reference with these entries.
 
 Run with pytest:
@@ -22,7 +23,8 @@ import types
 import numpy as np
 
 import wmpl.MetSim.MetSimErosion as MetSimErosion
-from wmpl.MetSim.GUI import FragmentationContainer, FragmentationEntry, loadConstants, saveConstants
+from wmpl.MetSim.GUI import FragmentationContainer, FragmentationEntry, SimulationResults, loadConstants, \
+    saveConstants
 from wmpl.MetSim.Tests.test_MetSimLoopReference import assertSameAsReference, baseConstants, tableConstants
 
 
@@ -231,6 +233,42 @@ def testNameAndParentInTheFragmentationFile():
     assert container.fragmentation_entries[0].height == 60000.0
     assert container.fragmentation_entries[0].name is None
     assert container.fragmentation_entries[0].parent is None
+
+
+
+def testNameAndParentInTheRunsOfTheGUI(tmp_path, capsys):
+    """ Check that a run of the GUI (load the file, sort it by height, run, write the outputs, load it again)
+        keeps the names, the parents and the order of the entries at the same height, and that an entry whose
+        parent no F or EF entry has as its name is reported.
+    """
+
+    gui = types.SimpleNamespace(const=fragmentingConstants([]), simulation_results=None)
+    container = FragmentationContainer(gui, str(tmp_path/'fragmentation.txt'))
+    container.fragmentation_entries = [
+        FragmentationEntry("EF", 45000.0, 1, 80.0, None, None, 0.3e-6, 1e-4, 1e-2, None, parent="G"),
+        FragmentationEntry("D", 45000.0, None, 100.0, None, None, None, 1e-5, 1e-5, None, parent="G"),
+        FragmentationEntry("F", 60000.0, 2, 20.0, None, None, None, None, None, None, name="G")]
+    container.writeFragmentationFile()
+
+    # As in GUI.runSimulationGUI
+    container.loadFragmentationFile()
+    container.sortByHeight()
+    container.resetAll()
+    frag_main, results_list, wake_results = MetSimErosion.runSimulation(gui.const)
+    gui.simulation_results = SimulationResults(gui.const, frag_main, results_list, wake_results)
+    container.writeFragmentationFile()
+
+    assert all([frag_entry.done for frag_entry in gui.const.fragmentation_entries])
+
+    container.loadFragmentationFile()
+    assert [(entry.frag_type, entry.name, entry.parent) for entry in container.fragmentation_entries] \
+        == [("F", "G", None), ("EF", None, "G"), ("D", None, "G")]
+
+    # A parent without its entry
+    capsys.readouterr()
+    container.loadFromString("    D,      45.000,       ,  100.000,               ,      ,              , " \
+        + "1.00e-05,  1.00e-05,  2.00,       ,      H # \n")
+    assert "No F or EF entry has the name H" in capsys.readouterr().out
 
 
 
