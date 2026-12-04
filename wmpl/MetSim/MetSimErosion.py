@@ -1072,23 +1072,58 @@ def disruptFragment(const, frag):
 
 
 
-def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_press):
-    """ Apply the fragmentation entries whose height the main fragment has passed.
+def fragmentedEntryIds(const):
+    """ Find the fragmentation entries whose fragments are fragmented again by other entries.
 
     Arguments:
         const: [Constants object] Simulation constants.
-        frag: [Fragment object] Main fragment.
+
+    Return:
+        [set] IDs of the entries whose name is the parent of another entry.
+    """
+
+    # Names of the fragments which the entries are applied to
+    parent_names = set([getattr(frag_entry, 'parent', None) for frag_entry in const.fragmentation_entries])
+
+    return set([frag_entry.id for frag_entry in const.fragmentation_entries \
+        if (getattr(frag_entry, 'name', None) is not None) and (frag_entry.name in parent_names)])
+
+
+
+def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_press):
+    """ Apply the fragmentation entries whose height the fragment has passed. The entries without a parent are
+        applied to the main fragment, and the entries with a parent to the fragments made by the entry of that
+        name.
+
+    Arguments:
+        const: [Constants object] Simulation constants.
+        frag: [Fragment object] Main fragment, or a fragment made by an entry with a name.
         fragments: [list] Fragments at the beginning of the time step.
         frag_children_all: [list] Fragments made in this time step, to which the fragments made by the entries
             are added.
-        dyn_press: [float] Dynamic pressure on the main fragment in this time step (Pa).
+        dyn_press: [float] Dynamic pressure on the fragment in this time step (Pa).
 
     Return:
         None
     """
 
-    # Get a list of complex fragmentations that are still to do
-    frags_to_do = [frag_entry for frag_entry in const.fragmentation_entries if not frag_entry.done]
+    # Get a list of complex fragmentations of the main fragment that are still to do
+    if frag.main:
+        frags_to_do = [frag_entry for frag_entry in const.fragmentation_entries if (not frag_entry.done) \
+            and (getattr(frag_entry, 'parent', None) is None)]
+
+    else:
+
+        # Find the name of the entry which made the fragment
+        frag_name = None
+        for frag_entry in const.fragmentation_entries:
+            if frag_entry.id == frag.complex_id:
+                frag_name = frag_entry.name
+
+        # Get a list of the entries of this fragment which were not applied to it yet
+        entries_done = getattr(frag, 'entries_done', ())
+        frags_to_do = [frag_entry for frag_entry in const.fragmentation_entries if (frag_name is not None) \
+            and (getattr(frag_entry, 'parent', None) == frag_name) and (frag_entry.id not in entries_done)]
 
     if len(frags_to_do):
 
@@ -1128,6 +1163,11 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
 
                     if frag_entry.sigma is not None:
                         frag.sigma = frag_entry.sigma
+
+                    # Update the drag coefficient
+                    if frag_entry.gamma is not None:
+                        frag.gamma = frag_entry.gamma
+                        frag.updateShapeDensityCoeff()
 
                     # Keep the erosion coefficient of the entry, which the height no longer changes
                     if frag_entry.erosion_coeff is not None:
@@ -1175,6 +1215,11 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                         if frag_entry.sigma is not None:
                             frag_new.sigma = frag_entry.sigma
 
+                        # Assign possible new drag coeff to this fragment
+                        if frag_entry.gamma is not None:
+                            frag_new.gamma = frag_entry.gamma
+                            frag_new.updateShapeDensityCoeff()
+
                         # If the fragment is eroding, set erosion parameters
                         if frag_entry.frag_type == "EF":
                             frag_new.erosion_enabled = True
@@ -1215,6 +1260,10 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                     # Assign the complex fragmentation ID
                     frag_new.complex_id = frag_entry.id
 
+                    # Assign possible new drag coeff to the dust grains
+                    if frag_entry.gamma is not None:
+                        frag_new.gamma = frag_entry.gamma
+
                     # Generate dust grains
                     grain_children, const = generateFragments(const, frag_new, dust_mass, \
                         frag_entry.mass_index, frag_entry.grain_mass_min, frag_entry.grain_mass_max, \
@@ -1224,14 +1273,21 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                     frag_children_all += grain_children
                     const.n_active += len(grain_children)
 
+                # Set physical conditions at the moment of fragmentation, of the first fragment the entry is
+                #   applied to
+                if not frag_entry.done:
+                    frag_entry.time = const.total_time
+                    frag_entry.dyn_pressure = dyn_press
+                    frag_entry.velocity = frag.v
+                    frag_entry.parent_mass = parent_initial_mass
+
                 # Set the fragmentation as finished
                 frag_entry.done = True
 
-                # Set physical conditions at the moment of fragmentation
-                frag_entry.time = const.total_time
-                frag_entry.dyn_pressure = dyn_press
-                frag_entry.velocity = frag.v
-                frag_entry.parent_mass = parent_initial_mass
+                # Keep the entries which were applied to a fragment other than the main one
+                if not frag.main:
+                    entries_done += (frag_entry.id,)
+                    frag.entries_done = entries_done
 
 
 
