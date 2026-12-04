@@ -3271,6 +3271,11 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
     # make indexing per-fragment-type (M0, M1, F0, ...)
     type_counts = defaultdict(int)
 
+    # Number of the blocks in the file, kept as the fixed value order_<suffix>: the entries are applied in
+    #   this order, which matters for the entries performed on the same time step (e.g. the dust of the rest
+    #   of a fragment after an eroding fragment, at the same height)
+    block_count = 0
+
     def finalize_fragment_block():
         nonlocal current_type, current_index, current_defined_vars, extraprior_fixed
         if current_type is None:
@@ -3336,6 +3341,8 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
                 current_type = line[2:].strip()
                 current_index = type_counts[current_type]
                 type_counts[current_type] += 1
+                extraprior_fixed[f"order_{current_type}{current_index}"] = block_count
+                block_count += 1
                 continue
 
             # Split the line into its parts, without the spaces around them
@@ -6179,6 +6186,15 @@ def addFragToConst(const_nominal, var_frag_dic):
             # round it to the nearest integer
             number = int(round(number))
 
+        # Drag coefficient of the fragments made or changed by an M, F, EF or D entry, only if given
+        entry_gamma = frag_params.get("gamma", None)
+        if (entry_gamma is not None) and isinstance(entry_gamma, float) and np.isnan(entry_gamma):
+            entry_gamma = None
+
+        # Name of the fragments made by an F or EF entry, and the name of the fragments an entry is applied to
+        name = frag_params.get("name", None)
+        parent = frag_params.get("parent", None)
+
         # Now depending on frag_type, we validate required variables
         if frag_type == "M":
             # REQUIRED: height
@@ -6189,11 +6205,13 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             number=None,
                                             mass_percent=None,
                                             sigma=sigma,
-                                            gamma=None,
+                                            gamma=entry_gamma,
                                             erosion_coeff=erosion_coeff,
                                             grain_mass_min=grain_mass_min,
                                             grain_mass_max=grain_mass_max,
-                                            mass_index=mass_index)
+                                            mass_index=mass_index,
+                                            parent=parent)
+            frag_entry.order = frag_params.get("order", None)
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "A":
@@ -6209,6 +6227,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             grain_mass_min=None,
                                             grain_mass_max=None,
                                             mass_index=None)
+            frag_entry.order = frag_params.get("order", None)
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "F":
@@ -6219,11 +6238,14 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             number=number,
                                             mass_percent=mass_percent,
                                             sigma=sigma,
-                                            gamma=None,
+                                            gamma=entry_gamma,
                                             erosion_coeff=None,
                                             grain_mass_min=None,
                                             grain_mass_max=None,
-                                            mass_index=None)
+                                            mass_index=None,
+                                            name=name,
+                                            parent=parent)
+            frag_entry.order = frag_params.get("order", None)
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "EF":
@@ -6234,11 +6256,14 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             number=number,
                                             mass_percent=mass_percent,
                                             sigma=sigma,
-                                            gamma=None,
+                                            gamma=entry_gamma,
                                             erosion_coeff=erosion_coeff,
                                             grain_mass_min=grain_mass_min,
                                             grain_mass_max=grain_mass_max,
-                                            mass_index=mass_index)
+                                            mass_index=mass_index,
+                                            name=name,
+                                            parent=parent)
+            frag_entry.order = frag_params.get("order", None)
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "D":
@@ -6249,15 +6274,31 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             number=None,
                                             mass_percent=mass_percent,
                                             sigma=None,
-                                            gamma=None,
+                                            gamma=entry_gamma,
                                             erosion_coeff=None,
                                             grain_mass_min=grain_mass_min,
                                             grain_mass_max=grain_mass_max,
-                                            mass_index=mass_index)
+                                            mass_index=mass_index,
+                                            parent=parent)
+            frag_entry.order = frag_params.get("order", None)
             frag_entry_list.append(frag_entry)
 
         else:
             raise ValueError(f"Unknown fragmentation type: {frag_type}")
+
+    # Apply the entries in the order of the file, when it is known
+    if all([frag_entry.order is not None for frag_entry in frag_entry_list]):
+        frag_entry_list = sorted(frag_entry_list, key=lambda frag_entry: frag_entry.order)
+
+    for frag_entry in frag_entry_list:
+        del frag_entry.order
+
+    # An entry with a parent is applied to the fragments of the F or EF entry of that name
+    names = [frag_entry.name for frag_entry in frag_entry_list if frag_entry.frag_type in ("F", "EF")]
+    for frag_entry in frag_entry_list:
+        if (frag_entry.parent is not None) and (frag_entry.parent not in names):
+            raise ValueError(f"No F or EF entry has the name {frag_entry.parent}, the parent of a "
+                f"{frag_entry.frag_type} entry")
 
     # Finalize into const_nominal
     const_nominal.fragmentation_on = True
