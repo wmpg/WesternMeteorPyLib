@@ -124,6 +124,10 @@ class Constants(object):
         # Shape factor (1.21 is sphere)
         self.shape_factor = 1.21
 
+        # Shape change coefficient, the exponent of the mass in the cross-section of the main fragment and the
+        #   fragments, from 0 (the cross-section kept) to 2/3 (the shape kept), the grains keep 2/3
+        self.shape_change_coeff = 2/3.0
+
         # Main fragment ablation coefficient (s^2/km^2)
         self.sigma = 0.023/1e6
 
@@ -642,6 +646,7 @@ def spawnGrains(const, frag_parent, m_grain, n_grains, keep_eroding=False, disru
     # Assign the grain mass
     frag_child.m = m_grain
     frag_child.m_init = m_grain
+    frag_child.m_shape = m_grain
 
     frag_child.active = True
     frag_child.main = False
@@ -1170,6 +1175,7 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
 
                         # Assign the mass to the new fragment
                         frag_new.m = new_frag_mass
+                        frag_new.m_shape = new_frag_mass
 
                         # Assign possible new ablation coeff to this fragment
                         if frag_entry.sigma is not None:
@@ -1223,6 +1229,10 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                     # Add fragments to the list
                     frag_children_all += grain_children
                     const.n_active += len(grain_children)
+
+                # The main fragment takes the shape of the shape factor again if the entry took mass from it
+                if frag.m < parent_initial_mass:
+                    frag.m_shape = frag.m
 
                 # Set the fragmentation as finished
                 frag_entry.done = True
