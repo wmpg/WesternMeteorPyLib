@@ -48,6 +48,54 @@ def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
         return False
 
 
+def lockFile(lock_path):
+    """ Take an exclusive lock on a file without waiting, so that only one process at a time runs a section
+        of code. The lock is released when the returned file is closed or the process ends.
+
+    Arguments:
+        lock_path: [str] Path to the lock file, which is created if it does not exist.
+
+    Return:
+        (locked, lock_file):
+            - locked: [bool] False if another process holds the lock, True otherwise (also if file locking is
+                not available on the system).
+            - lock_file: [file] Open lock file to pass to unlockFile(), or None.
+    """
+
+    try:
+        import fcntl
+    except ImportError:
+        return True, None
+
+    lock_file = open(lock_path, 'a')
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_file.close()
+        return False, None
+
+    return True, lock_file
+
+
+
+def unlockFile(lock_file):
+    """ Release a lock taken with lockFile().
+
+    Arguments:
+        lock_file: [file] Open lock file returned by lockFile(), or None.
+    """
+
+    if lock_file is None:
+        return
+
+    try:
+        import fcntl
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_file.close()
+
+
+
 def mkdirP(path):
     """ Makes a directory and handles all errors.
     """

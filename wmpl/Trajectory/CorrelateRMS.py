@@ -33,7 +33,7 @@ from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryCons
     MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
-from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove
+from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -2712,14 +2712,8 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return
 
-        # Keep the rows if another importer has already queued the phase1 input of the trajectory
-        phase1_name = folder_name + '_trajectory.pickle'
-        for name in [phase1_name, phase1_name + '_processing']:
-            if os.path.isfile(os.path.join(self.phase1_dir, name)):
-                return
-
         # Keep the rows while another payload of the same trajectory waits to be imported
-        pending_names = [folder_name, phase1_name]
+        pending_names = [folder_name, folder_name + '_trajectory.pickle']
         for pending_dir in [os.path.join(files_dir, 'trajectories'), os.path.join(files_dir, 'phase1')]:
             try:
                 entries = os.listdir(pending_dir)
@@ -2732,7 +2726,7 @@ class RMSDataHandle(object):
 
         for traj_id, traj_file_path, obs_ids in self.trajectory_db.getImportingTrajectories(folder_name):
 
-            # Keep a row whose solution is already installed
+            # Keep a row whose solution is already installed or queued
             if self._installedPayloadMatches(traj_id, traj_file_path, obs_ids):
                 continue
 
@@ -2907,6 +2901,30 @@ class RMSDataHandle(object):
 
         if self.observations_db is None or self.trajectory_db is None:
             return False
+
+        # Import in one process at a time, as concurrent importers could install different solutions of the
+        #   same meteor into the same folder
+        locked, lock_file = lockFile(os.path.join(self.db_dir, '.import.lock'))
+        if not locked:
+            log.info('another process is importing the uploaded data, skipping')
+            return True
+
+        try:
+            return self._importUploadedData(verbose=verbose)
+        finally:
+            unlockFile(lock_file)
+
+
+
+    def _importUploadedData(self, verbose=False):
+        """ Merge the uploaded databases and install the uploaded files of all nodes.
+
+        Keyword arguments:
+            verbose: [bool] Log more details. False by default.
+
+        Return:
+            [bool] True when the import pass is done.
+        """
 
         log.info('merging in any remotely processed data')
         for node in self.remote_data_handler.getAllRemoteNodes():

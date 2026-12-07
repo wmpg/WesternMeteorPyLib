@@ -1,0 +1,49 @@
+""" Tests of the OS and file system functions. """
+
+from __future__ import print_function, division, absolute_import
+
+import os
+
+from wmpl.Utils.OSTools import lockFile, unlockFile, safeCopyOrMove
+
+
+
+def testLockFileIsExclusive(tmp_path):
+    """ A lock taken with lockFile cannot be taken again until it is released. """
+
+    lock_path = os.path.join(str(tmp_path), '.test.lock')
+
+    locked, lock_file = lockFile(lock_path)
+    assert locked
+
+    # A second open of the lock file does not get the lock
+    locked_again, other_file = lockFile(lock_path)
+    assert not locked_again
+    assert other_file is None
+
+    # The lock can be taken again once released
+    unlockFile(lock_file)
+    locked_again, other_file = lockFile(lock_path)
+    assert locked_again
+    unlockFile(other_file)
+
+
+
+def testSafeCopyLeavesNoPartialFile(tmp_path, monkeypatch):
+    """ A failed copy leaves neither the target nor a temporary file in the target folder. """
+
+    src_dir = os.path.join(str(tmp_path), 'src')
+    targ_dir = os.path.join(str(tmp_path), 'targ')
+    os.makedirs(src_dir)
+    with open(os.path.join(src_dir, 'a.pickle'), 'wb') as f:
+        f.write(b'data')
+
+    # Fail after the temporary copy is written
+    def _failReplace(src, dst):
+        raise OSError('no space left on device')
+
+    monkeypatch.setattr(os, 'replace', _failReplace)
+
+    assert not safeCopyOrMove('a.pickle', src_dir, targ_dir, move=True)
+    assert os.listdir(targ_dir) == []
+    assert os.path.isfile(os.path.join(src_dir, 'a.pickle'))

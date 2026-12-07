@@ -1855,8 +1855,9 @@ def testQuarantinedUploadRetiresPendingRow(tmp_path):
 
 
 def testReplacementInOldFolderIsNotActivatedByTheOldFile(tmp_path):
-    """ A child replacement A/B/C which reuses the folder of the installed solution A/B is not activated by
-        the old file when both of its uploads are unreadable, so it is retired and C is free to pair again.
+    """ A child replacement A/B/C which reuses the folder of the installed solution A/B is not activated or
+        kept by the old file and the old queued phase1 input when both of its uploads are unreadable, so it
+        is retired and C is free to pair again.
     """
 
     base = str(tmp_path)
@@ -1869,9 +1870,10 @@ def testReplacementInOldFolderIsNotActivatedByTheOldFile(tmp_path):
     obs_ab = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
     obs_abc = obs_ab + ['CA0003_20261211-005740.800000_0001']
 
-    # The older solution A/B is installed in the folder
+    # The older solution A/B is installed in the folder and its phase1 input is queued
     savePickle(_fakeTraj('T_AB', ln, jdt_ref=jdt, obs_ids=obs_ab), \
         os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
+    savePickle(_fakeTraj('T_AB', ln, jdt_ref=jdt, obs_ids=obs_ab), dh.phase1_dir, ln + '_trajectory.pickle')
 
     # Child snapshot with the replacement A/B/C in the same folder
     cdir = os.path.join(base, 'c')
@@ -1898,6 +1900,39 @@ def testReplacementInOldFolderIsNotActivatedByTheOldFile(tmp_path):
 
     assert dh.trajectory_db.getTrajStatus('T_ABC') == 0
     assert not dh.observations_db.checkObsPaired(obs_abc[2])
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testUploadsAreImportedByOneProcessAtATime(tmp_path):
+    """ An import pass is skipped while another process holds the import lock, and the uploads are imported
+        by the next pass once the lock is released.
+    """
+
+    from wmpl.Utils.OSTools import lockFile, unlockFile
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    _addTrajRow(dh, 'T1', 2461385.5400555558, status=2, rel_path=rel, claim_owner='importing')
+    savePickle(_fakeTraj('T1', ln), dh.phase1_dir, ln + '_trajectory.pickle')
+
+    # Another process holds the lock
+    locked, lock_file = lockFile(os.path.join(dh.db_dir, '.import.lock'))
+    assert locked
+    assert dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('T1') == 2
+
+    # The next pass imports once the lock is released
+    unlockFile(lock_file)
+    assert dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
