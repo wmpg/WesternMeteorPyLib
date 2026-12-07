@@ -101,8 +101,7 @@ def _trueEndVelocity(traj, meteor):
 
 def testLaggingTailDoesNotBlowUpK(tmp_path):
     """ Check that the lagging picks at the end of the ascending grazer do not blow K up, and that the
-        report notes the limit. Before the fix K grew by a factor of 960 and the end velocity was 7.2 km/s
-        too low.
+        report notes the limit.
     """
 
     traj, meteor = _solveGrazer(tail_lag=TAIL_LAG)

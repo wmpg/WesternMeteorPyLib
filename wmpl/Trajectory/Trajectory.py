@@ -4230,7 +4230,12 @@ class DragTimingFit(object):
         self.mc_vel_hi = None
         self.mc_k_lo = None
         self.mc_k_hi = None
+        self.mc_k_lo95 = None
+        self.mc_k_hi95 = None
         self.mc_dlog_k_std = None
+
+        # K of the nominal fit without noise on the length grid, set on the best Monte Carlo run
+        self.nominal_k_grid = None
         self.mc_time_diffs_std = None
 
         # Compute systematic timing and velocity bounds across unobserved gaps
@@ -5840,6 +5845,13 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
             drag_fit.mc_vel_std = np.std(vel_samples, axis=0)
             drag_fit.mc_vel_lo, drag_fit.mc_vel_hi = np.percentile(vel_samples, [15.865, 84.135], axis=0)
             drag_fit.mc_k_lo, drag_fit.mc_k_hi = np.percentile(k_samples, [15.865, 84.135], axis=0)
+            drag_fit.mc_k_lo95, drag_fit.mc_k_hi95 = np.percentile(k_samples, [2.5, 97.5], axis=0)
+
+            # Keep K of the nominal fit, which the report gives, as the best run is chosen by the geometry and
+            #   not by K, so its K may lie at the edge of the Monte Carlo runs
+            nominal_fit = getattr(traj, 'drag_timing_fit', None)
+            if nominal_fit is not None:
+                drag_fit.nominal_k_grid = nominal_fit.ballisticCoeffAtLength(drag_fit.len_grid)
             drag_fit.mc_dlog_k_std = float(np.std(np.log(k_samples[:, -1]/k_samples[:, 0])))
 
             td_list = [t.time_diffs_final for t in mc_traj_list \
@@ -8716,8 +8728,13 @@ class Trajectory(object):
         ######################################################################################################
         if drag_fit is not None:
 
-            k_beg = float(np.exp(drag_fit.log_k_grid[0]))
-            k_end = float(np.exp(drag_fit.log_k_grid[-1]))
+            # Take K of the nominal fit without noise if the Monte Carlo runs kept it
+            k_grid = getattr(drag_fit, 'nominal_k_grid', None)
+            if k_grid is None:
+                k_grid = np.exp(drag_fit.log_k_grid)
+
+            k_beg = float(k_grid[0])
+            k_end = float(k_grid[-1])
             k_ratio = k_end/max(k_beg, 1e-30)
             max_k0 = getattr(drag_fit, 'max_k0', None)
             max_k0_str = "{:.1f} m^2/kg".format(max_k0) if max_k0 is not None else "none"
@@ -8753,8 +8770,12 @@ class Trajectory(object):
                 drag_fit.res_rms_m, drag_fit.res_scale_m, getattr(drag_fit, 'res_tau_int', 1.0))
             out_str += "  Timing RMS      = {:.2f} ms\n".format(1000.0*drag_fit.res_rms_s)
 
-            # Format Monte Carlo 1-sigma bounds on K at the beginning and end when available
-            if (drag_fit.mc_k_lo is not None) and (drag_fit.mc_k_hi is not None):
+            # Format the Monte Carlo 95% range of K at the beginning and the end, or the 1-sigma range of fits
+            #   pickled without it
+            if getattr(drag_fit, 'mc_k_lo95', None) is not None:
+                k_beg_mc = " (MC 95% {:.2e} - {:.2e})".format(drag_fit.mc_k_lo95[0], drag_fit.mc_k_hi95[0])
+                k_end_mc = " (MC 95% {:.2e} - {:.2e})".format(drag_fit.mc_k_lo95[-1], drag_fit.mc_k_hi95[-1])
+            elif (drag_fit.mc_k_lo is not None) and (drag_fit.mc_k_hi is not None):
                 k_beg_mc = " (MC 1 sigma {:.2e} - {:.2e})".format(drag_fit.mc_k_lo[0], drag_fit.mc_k_hi[0])
                 k_end_mc = " (MC 1 sigma {:.2e} - {:.2e})".format(drag_fit.mc_k_lo[-1], drag_fit.mc_k_hi[-1])
             else:
@@ -9104,6 +9125,8 @@ class Trajectory(object):
         if drag_fit is not None:
             out_str += "- The drag fit solves dv/dt = -K*rho*v_air^2 + g_along with non-decreasing K(L) " \
                 + "jointly with station timing offsets.\n"
+            out_str += "- K at the beginning and the end is that of the nominal fit without noise, with the " \
+                + "95% range of the Monte Carlo runs.\n"
             out_str += "- Where the air thins along the path (ascending Earth-grazers), K may grow only as " \
                 + "much as keeps the drag deceleration from growing. Segments at this limit are listed as " \
                 + "the K growth limit, and K and the speed there are set by the limit, not by the " \
@@ -11323,8 +11346,8 @@ class Trajectory(object):
                 dv_step = float(np.max(np.abs(drag_fit.vel_grid \
                     - prev_pass_fit.velocityAtLength(drag_fit.len_grid))))
 
-            # Stop once the required passes have run and the clock shifts and the speeds have converged, as the
-            #   gravity drop of a pass takes the speeds of the previous one
+            # Stop once the required passes have run and the clock shifts and the speeds have converged, as
+            #   the gravity drop of a pass takes the speeds of the previous one
             min_passes = 2 if (self.gravity_correction or self.estimate_timing_vel) else 1
             if (it + 1 >= min_passes) and (np.max(np.abs(dt_step)) < dt_tol) and (dv_step < DRAG_TRAJ_DV_TOL):
                 break
