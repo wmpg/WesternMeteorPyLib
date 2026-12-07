@@ -37,6 +37,14 @@ def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
             os.remove(full_src_name)
         return True
     except Exception:
+
+        # Remove a partial copy
+        if os.path.isfile(tmp_name):
+            try:
+                os.remove(tmp_name)
+            except OSError:
+                pass
+
         return False
 
 

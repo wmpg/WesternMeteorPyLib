@@ -1494,12 +1494,13 @@ class TrajectoryDatabase(object):
 
 
 
-    def getImportingTrajectories(self, folder_name):
+    def getImportingTrajectories(self, folder_name=None):
         """ Get the pending remotely imported trajectory rows (status=2, claim_owner='importing') whose
             files go into the given trajectory folder.
 
-        Arguments:
-            folder_name: [str] Name of the trajectory folder.
+        Keyword arguments:
+            folder_name: [str] Name of the trajectory folder. All pending imported rows are returned if None.
+                None by default.
 
         Return:
             [list] A list of (traj_id, traj_file_path, obs_ids) tuples, where obs_ids holds both the used and
@@ -1515,8 +1516,8 @@ class TrajectoryDatabase(object):
 
         imp_list = []
         for traj_id, traj_file_path, obs_json, ign_json in rws:
-            if (not traj_file_path) \
-                or (os.path.basename(os.path.dirname(traj_file_path)) != folder_name):
+            if (not traj_file_path) or ((folder_name is not None) \
+                and (os.path.basename(os.path.dirname(traj_file_path)) != folder_name)):
                 continue
 
             obs_ids = []

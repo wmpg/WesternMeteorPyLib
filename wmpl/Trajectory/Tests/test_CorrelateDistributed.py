@@ -1844,9 +1844,87 @@ def testQuarantinedUploadRetiresPendingRow(tmp_path):
     assert os.listdir(dh.phase1_dir) != ['processed']
     assert all(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs2)
 
-    # T3 is not retired, as its queued phase1 input will be solved
-    assert dh.trajectory_db.getTrajStatus('T3') != 0
+    # T3 is activated, as its phase1 input is queued
+    assert dh.trajectory_db.getTrajStatus('T3') == 1
     assert all(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs3)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testPhase1UploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
+    """ An uploaded phase1 input which cannot be copied into the queue is kept under its upload name and is
+        imported on the next pass.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    obs = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+
+    # Child database snapshot and the phase1 input of the solution
+    cdir = os.path.join(base, 'c')
+    os.makedirs(cdir)
+    cdb = TrajectoryDatabase(cdir)
+    cdb.dbhandle.execute('insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, ' \
+        'obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt, 'T1', rel, 1, json.dumps(obs), '[]', 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
+    node_ph1_dir = os.path.join(home1, 'files', 'phase1')
+    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs), node_ph1_dir, ln + '_trajectory.pickle')
+
+    # The copy into the queue fails on the first pass
+    copy_ok = crms.safeCopyOrMove
+    monkeypatch.setattr(crms, 'safeCopyOrMove', lambda *args, **kwargs: False)
+    dh.moveUploadedData()
+
+    assert os.path.isfile(os.path.join(node_ph1_dir, ln + '_trajectory.pickle'))
+    assert dh.trajectory_db.getTrajStatus('T1') == 2
+
+    # The upload is imported once the copy works again
+    monkeypatch.setattr(crms, 'safeCopyOrMove', copy_ok)
+    dh.moveUploadedData()
+
+    assert os.path.isfile(os.path.join(dh.phase1_dir, ln + '_trajectory.pickle'))
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testInstalledImportIsActivated(tmp_path):
+    """ A pending imported row whose phase1 input was queued by an importer which stopped before activating
+        it is activated by the next import pass.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    _addTrajRow(dh, 'T1', 2461385.5400555558, status=2, rel_path=rel, claim_owner='importing')
+    _addTrajRow(dh, 'T2', 2461385.5410555558, status=2, rel_path=rel.replace(ln, ln + '_2'), \
+        claim_owner='importing')
+
+    # Only the phase1 input of T1 is queued
+    savePickle(_fakeTraj('T1', ln), dh.phase1_dir, ln + '_trajectory.pickle')
+
+    dh.moveUploadedData()
+
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+    assert dh.trajectory_db.getTrajStatus('T2') == 2
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

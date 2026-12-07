@@ -28,7 +28,7 @@ import secrets
 
 from wmpl.Formats.CAMS import loadFTPDetectInfo
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
-    splitTrajFilePath
+    splitTrajFilePath, trajPayloadExists
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr, \
     MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
@@ -2742,6 +2742,21 @@ class RMSDataHandle(object):
 
 
 
+    def _activateInstalledImports(self):
+        """ Activate the pending imported rows whose trajectory file or phase1 input is already installed,
+            e.g. by another importer which stopped before it activated them.
+        """
+
+        if self.trajectory_db is None:
+            return
+
+        for traj_id, traj_file_path, _ in self.trajectory_db.getImportingTrajectories():
+            if trajPayloadExists(self.output_dir, traj_file_path):
+                if self.trajectory_db.activateImportedTrajectory(traj_id):
+                    log.info("{:s} is installed, activating it".format(str(traj_id)))
+
+
+
     def _makeImportClaimName(self, base_name):
         """ Build an atomic import-claim filename embedding the owner PID and claim timestamp.
 
@@ -3138,6 +3153,14 @@ class RMSDataHandle(object):
                         self.trajectory_db.activateImportedTrajectory(ph1_traj.traj_id)
                         moved_ph1 += 1
 
+                    # Keep the upload to retry on the next pass if it could not be copied
+                    else:
+                        log.warning("unable to copy {:s}, will try later".format(fil))
+                        try:
+                            os.rename(claim_file, src_file)
+                        except OSError:
+                            pass
+
                 if moved_ph1 > 0:
                     log.info('moved {} new phase 1 solutions from {}'.format(moved_ph1, node.nodename))
 
@@ -3233,6 +3256,9 @@ class RMSDataHandle(object):
                 if moved_ph1_proc > 0:
                     log.info('moved {} processed phase 1 solutions from {}'.format(moved_ph1_proc, \
                         node.nodename))
+
+        # Activate the pending imported rows whose payload was installed by an importer which then stopped
+        self._activateInstalledImports()
 
         return True
 
@@ -3888,7 +3914,15 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     # Signal handler created inline here as it needs access to db_dir
     def signalHandler(sig, frame):
-        signal.signal(sig, signal.SIG_IGN) # ignore additional signals
+        """ Stop the correlator cleanly on CTRL-C or a termination signal.
+
+        Arguments:
+            sig: [int] Signal number.
+            frame: [frame] Current stack frame.
+        """
+
+        # Ignore additional signals
+        signal.signal(sig, signal.SIG_IGN)
         log.info('======================================')
         log.info('CTRL-C pressed, exiting gracefully....')
         log.info('======================================')
