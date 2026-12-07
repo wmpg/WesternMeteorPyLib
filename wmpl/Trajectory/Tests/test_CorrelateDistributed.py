@@ -1,4 +1,6 @@
-""" Regression tests for PR #61 Group B distributed protocol fixes and Codex review findings. """
+""" Tests of the distributed correlator: remote data transfer, upload imports, claims and redistribution
+    between nodes.
+"""
 
 from __future__ import print_function, division, absolute_import
 
@@ -194,7 +196,7 @@ def _fakeTraj(traj_id, longname, jdt_ref=2461000.5, obs_ids=None, phase_1_only=T
 
 
 def testCandidateIdDistinguishesSameFrameMeteors(tmp_path):
-    """ Codex P2: distinct meteors starting on the same frame in the same country get distinct cand_ids. """
+    """ Distinct meteors starting on the same frame in the same country get distinct cand_ids. """
 
     base = str(tmp_path)
     dh = _makeParent(base, [])
@@ -245,7 +247,7 @@ def testCandidateIdDistinguishesSameFrameMeteors(tmp_path):
 
 
 def testOverlapCleanupProtectsClaimedTrajObservations(tmp_path):
-    """ Codex P2: overlap removal checks status=2 claimed trajectories so shared obs are not unpaired. """
+    """ Overlap removal checks status=2 claimed trajectories so shared obs are not unpaired. """
 
     base = str(tmp_path)
     dh = _makeParent(base, [])
@@ -287,7 +289,7 @@ def testOverlapCleanupProtectsClaimedTrajObservations(tmp_path):
 
 
 def testSplitStageRebuildRetainsOldSolutionOnFailureAndReplacesOnSuccess(tmp_path):
-    """ Codex P1: mcmode=4 preserves old trajectory across handoff; mcmode=1 deletes it only on success. """
+    """ With mcmode=4 the old trajectory is preserved across handoff, mcmode=1 deletes it only on success. """
 
     base = str(tmp_path)
     dh = _makeParent(base, [], mcmode=MCMODE_CANDS)
@@ -366,8 +368,8 @@ def testSplitStageRebuildRetainsOldSolutionOnFailureAndReplacesOnSuccess(tmp_pat
 
 
 
-def testP1_1PartialDownloadAndMode2NoPhase1Upload(tmp_path, monkeypatch):
-    """ P1-1: dropped downloads leave no empty files and reconnect; mode-2 child never uploads phase1/. """
+def testPartialDownloadAndMode2NoPhase1Upload(tmp_path, monkeypatch):
+    """ Dropped downloads leave no empty files and reconnect; mode-2 child never uploads phase1/. """
 
     monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
     base = str(tmp_path)
@@ -412,8 +414,8 @@ def testP1_1PartialDownloadAndMode2NoPhase1Upload(tmp_path, monkeypatch):
 
 
 
-def testP1_2PoisonPicklesQuarantinedWithoutCrash(tmp_path):
-    """ P1-2: corrupt trajectory, mode-1 phase1, receipt, and local phase1 pickles never crash parent. """
+def testCorruptPicklesQuarantinedWithoutCrash(tmp_path):
+    """ Corrupt trajectory, mode-1 phase1, receipt, and local phase1 pickles never crash parent. """
 
     base = str(tmp_path)
     home1 = _makeNodeHome(base, 'node1')
@@ -461,8 +463,8 @@ def testP1_2PoisonPicklesQuarantinedWithoutCrash(tmp_path):
 
 
 
-def testP1_3StaleReceiptDoesNotDeleteNewerVersionOrBlockRequeue(tmp_path, monkeypatch):
-    """ P1-3: unique dispatched phase1 names isolate A's stale receipt from rebuilt B under same longname. """
+def testStaleReceiptDoesNotDeleteNewerVersionOrBlockRequeue(tmp_path, monkeypatch):
+    """ Unique dispatched phase1 names isolate A's stale receipt from rebuilt B under same longname. """
 
     monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
     base = str(tmp_path)
@@ -527,8 +529,8 @@ def testP1_3StaleReceiptDoesNotDeleteNewerVersionOrBlockRequeue(tmp_path, monkey
 
 
 
-def testP1_4DisabledAndRemovedNodesAreStillDrained(tmp_path):
-    """ P1-4: setting capacity=0 or removing a child from cfg drains its work, claims, and uploads. """
+def testDisabledAndRemovedNodesAreStillDrained(tmp_path):
+    """ Setting capacity=0 or removing a child from cfg drains its work, claims, and uploads. """
 
     base = str(tmp_path)
     home = _makeNodeHome(base, 'node2')
@@ -569,8 +571,8 @@ def testP1_4DisabledAndRemovedNodesAreStillDrained(tmp_path):
 
 
 
-def testP2_5P2_6P2_7P2_8ReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
-    """ P2-5/6/7/8: failed receipts preserved, child claims survive local restart, heartbeat guards
+def testReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
+    """ Failed receipts preserved, child claims survive local restart, heartbeat guards
         inprogress, and failed outputs hold back receipts.
     """
 
@@ -584,13 +586,13 @@ def testP2_5P2_6P2_7P2_8ReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypa
     dh.saveCandOrTraj(_fakeTraj('A', long_a), name_a, 'phase1')
     disp_a = makeDispatchedPhase1Name(name_a, 'A')
 
-    # Local mode-2 restart clears local claims only, NOT node2's claim (P2-6)
+    # Local mode-2 restart clears local claims only, NOT node2's claim
     _addTrajRow(dh, 'LOC', 2461000.4, status=2, claim_owner='local')
     dh.trajectory_db.clearProcessingFlag()
     assert dh.trajectory_db.getTrajStatus('LOC') == 1
     assert dh.trajectory_db.getTrajStatus('A') == 2
 
-    # Child downloads A, solves A, fails trajectory upload -> receipt MUST be held back (P2-8)
+    # Child downloads A, solves A, fails trajectory upload -> receipt MUST be held back
     rh, cout = _makeChild(base, 'node2', home, fail_put_substr='files/trajectories/')
     rh.collectRemoteData('phase1', cout)
     os.rename(os.path.join(cout, 'phase1', disp_a), os.path.join(cout, 'phase1', 'processed', disp_a))
@@ -599,13 +601,13 @@ def testP2_5P2_6P2_7P2_8ReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypa
     assert rh.uploadToRemote(cout, db_names=()) is False
     assert os.listdir(os.path.join(home, 'files', 'phase1', 'processed')) == []
 
-    # Fresh heartbeat protects inprogress/ file even if file mtime is old (P2-7)
+    # Fresh heartbeat protects inprogress/ file even if file mtime is old
     old = time.time() - 7*3600
     os.utime(os.path.join(home, 'files', 'phase1', 'inprogress', disp_a), (old, old))
     dh.checkAndRedistribCands(wait_time=6)
     assert os.path.isfile(os.path.join(home, 'files', 'phase1', 'inprogress', disp_a))
 
-    # Now fail only receipt upload, then receive C -> A must NOT be re-downloaded or dropped (P2-5)
+    # Now fail only receipt upload, then receive C -> A must NOT be re-downloaded or dropped
     rh.fake_fail_put_substr = '/processed/'
     assert rh.uploadToRemote(cout, db_names=()) is False
     assert os.path.isfile(os.path.join(home, 'files', 'trajectories', long_a, UPLOAD_COMPLETE_MARKER))
@@ -625,8 +627,8 @@ def testP2_5P2_6P2_7P2_8ReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypa
 
 
 
-def testP2_9AndCodex18RejectedUploadsAndConcurrentClaim(tmp_path):
-    """ P2-9 + Codex R18 P1s: rejected child rows never install folders/phase1/obs, and concurrent parent
+def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
+    """ Rejected child rows never install folders/phase1/obs, and concurrent parent
         importers claim completed uploads atomically without FileNotFoundError.
     """
 
@@ -638,7 +640,7 @@ def testP2_9AndCodex18RejectedUploadsAndConcurrentClaim(tmp_path):
     rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
         '20261201_000000_trajectory.pickle')
 
-    # Case 1 (repro_E): parent P is status=2 at J; child uploads C at J with obs a, b, c
+    # Parent P is status=2 at J; child uploads C at J with obs a, b, c
     _addTrajRow(dh, 'P', J, status=2, rel_path=rel, obs_ids=['a', 'b'], claim_owner='local')
     savePickle(_fakeTraj('P', longname, J, obs_ids=['a', 'b']), \
         os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
@@ -669,7 +671,7 @@ def testP2_9AndCodex18RejectedUploadsAndConcurrentClaim(tmp_path):
     assert [f for f in os.listdir(dh.phase1_dir) if f.endswith('.pickle')] == []
     assert dh.observations_db.checkObsPaired('c') is False
 
-    # Case 2 (Codex R18 P1 #1): removed A/B/C tombstone blocks delayed A/B folder AND phase1 file upload
+    # Removed A/B/C tombstone blocks delayed A/B folder AND phase1 file upload
     J2 = 2461001.5
     long2 = '20261202_000000.000_CA'
     _addTrajRow(dh, 'TOMB', J2, status=0, phase_1_only=1, obs_ids=['x', 'y', 'z'])
@@ -684,7 +686,7 @@ def testP2_9AndCodex18RejectedUploadsAndConcurrentClaim(tmp_path):
     assert not os.path.isdir(os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261202', long2))
     assert [f for f in os.listdir(dh.phase1_dir) if f.endswith('.pickle')] == []
 
-    # Case 3 (Codex R18 P1 #2): two importers seeing the same completed folder do not raise FileNotFoundError
+    # Two importers seeing the same completed folder do not raise FileNotFoundError
     J3 = 2461002.5
     long3 = '20261203_000000.000_CA'
     _addTrajRow(dh, 'CONC', J3, status=1, phase_1_only=1, obs_ids=['m', 'n'])
@@ -715,16 +717,14 @@ def testP2_9AndCodex18RejectedUploadsAndConcurrentClaim(tmp_path):
 
 
 
-def testP2_10P2_11P3_13P3_14P3_15SmallerProtocolItems(tmp_path, caplog, monkeypatch):
-    """ P2-10, P2-11, P3-13, P3-14, P3-15: verbose upload, bad cfg guard, stop file hold, clean DB merge
-        logging, and stage-gated recall.
-    """
+def testVerboseUploadBadConfigStopFileAndRecall(tmp_path, caplog, monkeypatch):
+    """ Verbose upload, bad cfg guard, stop file hold, clean DB merge logging, and stage-gated recall. """
 
     monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
     base = str(tmp_path)
     home1 = _makeNodeHome(base, 'node1')
 
-    # P2-11: missing [children] or invalid mode leaves initialised=False and mode='none'
+    # Missing [children] or invalid mode leaves initialised=False and mode='none'
     bad_cfg = os.path.join(base, 'bad.cfg')
     with open(bad_cfg, 'w') as f:
         f.write('[mode]\nmode = parent\n')
@@ -739,26 +739,26 @@ def testP2_10P2_11P3_13P3_14P3_15SmallerProtocolItems(tmp_path, caplog, monkeypa
     dh_bad.initialiseRemoteDataHandling()
     assert dh_bad.remote_data_handler is None
 
-    # P2-10: verbose mode-1 uploadToRemote must not raise UnboundLocalError
+    # Verbose mode-1 uploadToRemote must not raise UnboundLocalError
     rh, cout = _makeChild(base, 'node1', home1)
     savePickle(_fakeTraj('V1', '20261201_000000.000_CA'), os.path.join(cout, 'phase1'), \
         '20261201_000000.000_CA_trajectory.pickle')
     assert rh.uploadToRemote(cout, db_names=(), verbose=True, upload_phase1=True) is True
     assert os.path.isfile(os.path.join(home1, 'files', 'phase1', '20261201_000000.000_CA_trajectory.pickle'))
 
-    # P3-13: hand-made stop file holds a running child and is not deleted when clear_flags=False
+    # Hand-made stop file holds a running child and is not deleted when clear_flags=False
     open(os.path.join(home1, 'files', 'stop'), 'w').close()
     savePickle([('dummy',)], os.path.join(home1, 'files', 'candidates'), 'cand_hold.pickle')
     assert rh.collectRemoteData('candidates', cout) is False
     assert os.path.isfile(os.path.join(home1, 'files', 'stop'))
 
-    # P3-15: stop recall on mode-1 node must NOT touch files/phase1 outputs
+    # Stop recall on mode-1 node must NOT touch files/phase1 outputs
     dh = _makeParent(base, [('node1', home1, 200, 1)])
     dh.checkAndRedistribCands()
     assert os.path.isfile(os.path.join(home1, 'files', 'phase1', '20261201_000000.000_CA_trajectory.pickle'))
     assert os.path.isfile(os.path.join(dh.candidate_dir, 'cand_hold.pickle'))
 
-    # P3-14: successful DB merge without -wal/-shm logs no 'unable to fully merge' warning
+    # Successful DB merge without -wal/-shm logs no 'unable to fully merge' warning
     cdb_dir = os.path.join(base, 'cdb_clean')
     os.makedirs(cdb_dir)
     cdb = TrajectoryDatabase(cdb_dir)
@@ -783,8 +783,8 @@ def testP2_10P2_11P3_13P3_14P3_15SmallerProtocolItems(tmp_path, caplog, monkeypa
 
 
 
-def testCodexR19LocalStaleCandidateCannotOverwriteSuperset(tmp_path):
-    """ Codex R19 P1 #1: a stale local A/B candidate solved after A/B/C must not overwrite A/B/C's pickle,
+def testLocalStaleCandidateCannotOverwriteSuperset(tmp_path):
+    """ A stale local A/B candidate solved after A/B/C must not overwrite A/B/C's pickle,
         database row, or phase1 Monte Carlo queue entry.
     """
 
@@ -861,8 +861,8 @@ def testCodexR19LocalStaleCandidateCannotOverwriteSuperset(tmp_path):
 
 
 
-def testCodexR19TwoBatchUploadNotDiscardedByOlderSnapshot(tmp_path):
-    """ Codex R19 P1 #2: merging an older trajectories-*.db snapshot must not discard a newer batch's
+def testTwoBatchUploadNotDiscardedByOlderSnapshot(tmp_path):
+    """ Merging an older trajectories-*.db snapshot must not discard a newer batch's
         pending mode-1 trajectory folder or phase1 input whose own database snapshot has not arrived yet.
     """
 
@@ -959,8 +959,8 @@ def testCodexR19TwoBatchUploadNotDiscardedByOlderSnapshot(tmp_path):
 
 
 
-def testCodexR20ConcurrentUpdateTrajDbDoesNotTombstonePendingImport(tmp_path):
-    """ Codex R20 P1 #1: remotely merged rows remain pending (status=2, claim_owner='importing') until
+def testConcurrentUpdateTrajDbDoesNotTombstonePendingImport(tmp_path):
+    """ Remotely merged rows remain pending (status=2, claim_owner='importing') until
         their uploaded files are installed, so an interleaved updateTrajectoryDatabase() cannot tombstone
         them and cause moveUploadedData() to discard the completed uploads.
     """
@@ -1016,8 +1016,8 @@ def testCodexR20ConcurrentUpdateTrajDbDoesNotTombstonePendingImport(tmp_path):
 
 
 
-def testCodexR20FailedRemotePublishReleasesClaimAndRequeueRecoversOrphan(tmp_path, monkeypatch):
-    """ Codex R20 P1 #2: if savePickle raises during remote phase1 publication, the remote claim is
+def testFailedRemotePublishReleasesClaimAndRequeueRecoversOrphan(tmp_path, monkeypatch):
+    """ If savePickle raises during remote phase1 publication, the remote claim is
         released; and an interrupted remote status=2 claim with no queued input is recovered by
         requeueMissingPhase1Inputs().
     """
@@ -1067,15 +1067,15 @@ def testCodexR20FailedRemotePublishReleasesClaimAndRequeueRecoversOrphan(tmp_pat
 
 
 
-def testCodexR20RebuiltBinOwnershipIgnoresUnrelatedDetectionsInReloadWindow(monkeypatch):
-    """ Codex R20 P2: an unrelated unpaired detection from an original station just before the bin edge
+def testRebuiltBinOwnershipIgnoresUnrelatedDetectionsInReloadWindow(monkeypatch):
+    """ An unrelated unpaired detection from an original station just before the bin edge
         must not lower rebuilt_beg and block rebuilding a trajectory that starts inside the bin.
     """
 
     import datetime
     from wmpl.Trajectory.CorrelateEngine import MCMODE_SIMPLE
-    from wmpl.Trajectory.Tests.test_CorrelateGroupA import REF_DT, _MetObs, _TrajReduced, _FakeDH, _PI, \
-        _makeCorrelator
+    from wmpl.Trajectory.Tests.test_CorrelateLocalPipeline import REF_DT, _MetObs, _TrajReduced, _FakeDH, \
+        _PI, _makeCorrelator
     import wmpl.Trajectory.CorrelateEngine as ce_mod
 
     # Bin starts at REF_DT; trajectory A/B starts at +1s; unrelated CA0001 detection sits at -20s; C at +1.5s
@@ -1111,8 +1111,8 @@ def testCodexR20RebuiltBinOwnershipIgnoresUnrelatedDetectionsInReloadWindow(monk
 
 
 
-def testCodexR21RicherSnapshotSupersedesPendingImport(tmp_path):
-    """ Codex R21 P1 #1: a richer snapshot (A/B/C) at the same jdt_ref must supersede an earlier
+def testRicherSnapshotSupersedesPendingImport(tmp_path):
+    """ A richer snapshot (A/B/C) at the same jdt_ref must supersede an earlier
         pending-import row (A/B, status=2, claim_owner='importing') instead of being dropped.
     """
 
@@ -1170,8 +1170,8 @@ def testCodexR21RicherSnapshotSupersedesPendingImport(tmp_path):
 
 
 
-def testCodexR21StaleImportRecoveryUsesClaimTimestampNotPayloadMtime(tmp_path):
-    """ Codex R21 P1 #2: _recoverStaleImports must judge staleness from the embedded claim timestamp
+def testStaleImportRecoveryUsesClaimTimestampNotPayloadMtime(tmp_path):
+    """ The _recoverStaleImports function must judge staleness from the embedded claim timestamp
         rather than the payload mtime, and must never reclaim entries owned by the current PID.
     """
 
@@ -1213,8 +1213,8 @@ def testCodexR21StaleImportRecoveryUsesClaimTimestampNotPayloadMtime(tmp_path):
 
 
 
-def testCodexR21LegacySameIdAugmentationAllowedWhileReplayRejected(tmp_path):
-    """ Codex R21 P2: same-traj_id phase_1_only=1 over a completed phase_1_only=0 solution is rejected
+def testLegacySameIdAugmentationAllowedWhileReplayRejected(tmp_path):
+    """ Same-traj_id phase_1_only=1 over a completed phase_1_only=0 solution is rejected
         as a replay when observations are not a strict superset, but accepted when it is a strict
         observation superset (legacy augmentation keeping traj_id).
     """
@@ -1277,8 +1277,8 @@ def testCodexR21LegacySameIdAugmentationAllowedWhileReplayRejected(tmp_path):
 
 
 
-def testCodexR22ObsoleteSameIdMCUploadRejectedAfterAugmentation(tmp_path):
-    """ Codex R22 P1: a delayed MC upload (and its receipt) for A/B must be rejected when the parent
+def testObsoleteSameIdMCUploadRejectedAfterAugmentation(tmp_path):
+    """ A delayed MC upload (and its receipt) for A/B must be rejected when the parent
         already holds an augmented A/B/C solution sharing the same traj_id.
     """
 
@@ -1349,8 +1349,8 @@ def testCodexR22ObsoleteSameIdMCUploadRejectedAfterAugmentation(tmp_path):
 
 
 
-def testCodexR22LegacyJsonMigrationWithDefaultNoneDtRange(tmp_path):
-    """ Codex R22 P2: constructing RMSDataHandle(path) with the default dt_range=None on a legacy JSON
+def testLegacyJsonMigrationWithDefaultNoneDtRange(tmp_path):
+    """ Constructing RMSDataHandle(path) with the default dt_range=None on a legacy JSON
         installation must migrate paired observations and failed trajectories without raising TypeError.
     """
 
@@ -1395,8 +1395,8 @@ def testCodexR22LegacyJsonMigrationWithDefaultNoneDtRange(tmp_path):
 
 
 
-def testCodexR23ClaimBlockedRebuildDeferredWithoutRetiringOrBlacklisting(tmp_path):
-    """ Codex R23 P1: a local split-stage rebuild A/B -> A/B/C blocked by a live MC claim on A/B must
+def testClaimBlockedRebuildDeferredWithoutRetiringOrBlacklisting(tmp_path):
+    """ A local split-stage rebuild A/B -> A/B/C blocked by a live MC claim on A/B must
         be deferred without retiring its candidate or permanently recording C in rejected_obs.
     """
 
@@ -1475,8 +1475,8 @@ def testCodexR23ClaimBlockedRebuildDeferredWithoutRetiringOrBlacklisting(tmp_pat
 
 
 
-def testCodexR23ConcurrentFirstUseSchemaInitialization(tmp_path):
-    """ Codex R23 P2: multiple concurrent stages opening fresh SQLite databases simultaneously must
+def testConcurrentFirstUseSchemaInitialization(tmp_path):
+    """ Multiple concurrent stages opening fresh SQLite databases simultaneously must
         all initialize cleanly without raising OperationalError.
     """
 
@@ -1538,3 +1538,72 @@ def testResolveRemoteCfgPathAndOverride(tmp_path):
     open(custom_file, 'w').close()
     assert resolveRemoteCfgPath(data_dir, db_dir=db_dir, remote_cfg=custom_file) == custom_file
     assert resolveRemoteCfgPath(data_dir, db_dir=db_dir, remote_cfg=custom_dir) == custom_dir_cfg
+
+
+
+def testChildRemovedRowsDoNotRemoveParentRows(tmp_path):
+    """ Rows a child marked removed after a partial upload do not remove or block the parent's rows. """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461004.5
+    rel = os.path.join('trajectories', '2026', '202612', '20261204', '20261204_000000.000_CA', \
+        '20261204_000000_trajectory.pickle')
+
+    def _childDb(name, traj_id, status, jdt_ref=jdt, obs_ids=('o1', 'o2')):
+        cdb = TrajectoryDatabase(base, db_name=name)
+        cdb.dbhandle.execute( \
+            'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
+            'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
+            (jdt_ref, traj_id, rel, json.dumps(list(obs_ids)), json.dumps([]), 1, status))
+        cdb.dbhandle.commit()
+        cdb.closeTrajDatabase()
+        return os.path.join(base, name)
+
+    # A removed row from a later snapshot leaves the imported active row in place
+    _addTrajRow(dh, 'TR_KEEP', jdt, status=1, rel_path=rel, obs_ids=['o1', 'o2'])
+    assert dh.trajectory_db.mergeTrajDatabase(_childDb('removed1.db', 'TR_KEEP', 0)) is True
+    assert dh.trajectory_db.getTrajStatus('TR_KEEP') == 1
+    assert 'TR_KEEP' not in dh.trajectory_db.rejected_traj_ids
+
+    # A removed row merged before the active snapshot of the same trajectory does not block it
+    jdt_late = jdt + 0.1
+    obs_late = ('o3', 'o4')
+    assert dh.trajectory_db.mergeTrajDatabase(_childDb('removed2.db', 'TR_LATE', 0, jdt_ref=jdt_late, \
+        obs_ids=obs_late)) is True
+    row = dh.trajectory_db.dbhandle.execute( \
+        "select status from trajectories where traj_id='TR_LATE'").fetchone()
+    assert row is None
+    assert dh.trajectory_db.mergeTrajDatabase(_childDb('active2.db', 'TR_LATE', 1, jdt_ref=jdt_late, \
+        obs_ids=obs_late)) is True
+    assert dh.trajectory_db.getTrajStatus('TR_LATE') == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testIdleChildReceivesLastQueuedItem(tmp_path):
+    """ An idle Monte Carlo child receives the input when only one is queued on the parent. """
+
+    base = str(tmp_path)
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home2, 200, 2)])
+
+    name = '20261205_000000.000_CA_trajectory.pickle'
+    _addTrajRow(dh, 'TR_LAST', 2461005.5)
+    savePickle(_fakeTraj('TR_LAST', name[:-len('_trajectory.pickle')]), dh.phase1_dir, name)
+
+    dh.checkAndRedistribCands()
+
+    node_q = os.path.join(home2, 'files', 'phase1')
+    assert os.path.isfile(os.path.join(node_q, makeDispatchedPhase1Name(name, 'TR_LAST')))
+    assert not os.path.isfile(os.path.join(dh.phase1_dir, name))
+    assert dh.trajectory_db.getTrajStatus('TR_LAST') == 2
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

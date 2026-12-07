@@ -1221,7 +1221,11 @@ class RMSDataHandle(object):
 
         jdt_range = [datetime2JD(dt_beg), datetime2JD(dt_end)]
 
-        traj_list = self.trajectory_db.getTrajBasics(self.output_dir, jdt_range)
+        # A child node deletes its results once they are uploaded, so it does not remove their rows here
+        if self.isRemoteChild():
+            traj_list = []
+        else:
+            traj_list = self.trajectory_db.getTrajBasics(self.output_dir, jdt_range)
         i = 0
         for traj in traj_list:
             # Check phase1-path as well in case the traj upload from remote nodes is still pending
@@ -3227,9 +3231,10 @@ class RMSDataHandle(object):
                 if cand_busy == 0 and node.mode == MCMODE_PHASE1 and node.capacity != 0:
                     log.info('{} idle, giving it extra candidates'.format(node.nodename))
 
-                    # Limit child capacity to MAX_REMOTE_CHILD_CAPACITY if unlimited, and move at most half
+                    # Limit child capacity to MAX_REMOTE_CHILD_CAPACITY if unlimited, and move at most half,
+                    #   rounded up so the last queued item also reaches an idle node
                     max_capacity = node.capacity if node.capacity >= 0 else MAX_REMOTE_CHILD_CAPACITY
-                    max_to_move = int(len(glob.glob(os.path.join(self.candidate_dir, '*.pickle')))/2)
+                    max_to_move = (len(glob.glob(os.path.join(self.candidate_dir, '*.pickle'))) + 1)//2
                     max_capacity = min(max_capacity, max_to_move)
                     os.makedirs(targ_dir, exist_ok=True)
                     i = 0
@@ -3256,9 +3261,10 @@ class RMSDataHandle(object):
                 if ph1_busy == 0 and node.mode == MCMODE_PHASE2 and node.capacity != 0:
                     log.info('{} idle, giving it extra phase1 data'.format(node.nodename))
 
-                    # Limit child capacity to MAX_REMOTE_CHILD_CAPACITY if unlimited, and move at most half
+                    # Limit child capacity to MAX_REMOTE_CHILD_CAPACITY if unlimited, and move at most half,
+                    #   rounded up so the last queued item also reaches an idle node
                     max_capacity = node.capacity if node.capacity >= 0 else MAX_REMOTE_CHILD_CAPACITY
-                    max_to_move = int(len(glob.glob(os.path.join(self.phase1_dir, '*.pickle')))/2)
+                    max_to_move = (len(glob.glob(os.path.join(self.phase1_dir, '*.pickle'))) + 1)//2
                     max_capacity = min(max_capacity, max_to_move)
                     os.makedirs(targ_dir, exist_ok=True)
                     i = 0

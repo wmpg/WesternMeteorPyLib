@@ -1871,10 +1871,13 @@ class TrajectoryDatabase(object):
                     'pragma sourcedb.table_info(failed_trajectories)').fetchall())
                 fail_common = ','.join([c for c in fail_main_cols if c in fail_src_cols])
 
+                # Skip the rows a child marked removed, which describe its local files and not the parent's
+                source_where = "ifnull(status, 1)<>0 and "
+
                 # The rows of the parent which are being processed by a live worker or were removed are kept,
                 #   while pending remote imports (claim_owner='importing') can still be superseded by newer
                 #   snapshots
-                live_claim_where = ( \
+                live_claim_where = source_where + ( \
                     "traj_id not in (select traj_id from trajectories where status<>1 and not " \
                     "(status=2 and claim_owner='importing')) and jdt_ref not in (select jdt_ref from " \
                     "trajectories where status=2 and (claim_owner is NULL or claim_owner<>'importing'))")
@@ -1931,7 +1934,8 @@ class TrajectoryDatabase(object):
                     for obs_id in json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]'):
                         self.merged_obs.append((obs_id, jdt_ref))
                 src_ids = set(rw[0] for rw in self.dbhandle.execute( \
-                    'select traj_id from sourcedb.trajectories').fetchall() if rw[0] is not None)
+                    'select traj_id from sourcedb.trajectories where ifnull(status, 1)<>0').fetchall() \
+                    if rw[0] is not None)
                 self.rejected_traj_ids = src_ids - accepted_ids
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True

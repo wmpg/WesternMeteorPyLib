@@ -1,4 +1,6 @@
-""" Regression tests for PR #61 Group A correlator and database fixes (A1-A11). """
+""" Tests of the local correlator pipeline: trajectory rebuilds, Monte Carlo supersession, database claims
+    and migration, and joining broken meteors.
+"""
 
 from __future__ import print_function, division, absolute_import
 
@@ -297,7 +299,7 @@ def _runPass(dh, tc):
 
 def testStep1bDeferredRebuildKeepsGoodTrajectoryAndReplacesOnSuccess(monkeypatch):
     """ Step 1b keeps an existing trajectory when a rebuild fails or adds nothing, and replaces it when a
-        valid superset solution succeeds (A1 and A2).
+        valid superset solution succeeds.
     """
 
     monkeypatch.setattr(CE, 'PlaneIntersection', lambda o1, o2: _PI(10.0, 0.0, 0.0))
@@ -377,7 +379,7 @@ def testStep1bDeferredRebuildKeepsGoodTrajectoryAndReplacesOnSuccess(monkeypatch
 
 def testMarkTrajAsProcessedChecksTrajIdAndPreMCSupersession(tmp_path):
     """ markTrajAsProcessed leaves a rebuilt trajectory's phase1 input intact when sharing a folder name,
-        and solveTrajectory skips Monte Carlo before running if superseded (A3).
+        and solveTrajectory skips Monte Carlo before running if superseded.
     """
 
     class _StubDH(object):
@@ -430,17 +432,17 @@ def testMarkTrajAsProcessedChecksTrajIdAndPreMCSupersession(tmp_path):
 
 
 
-def testTrajectoryDatabaseGroupAFixes(tmp_path):
+def testTrajectoryDatabaseClaimsPurgeAndScan(tmp_path):
     """ Verify purge protection, claim preservation on scan, isBeingProcessed status check,
         checkTrajIfFailed set comparison, legacy fallback traj_id, atomic MC update, rejected_obs,
-        obsUsedByActive, and exception binding (A4-A7, A9, A11).
+        obsUsedByActive, and exception binding.
     """
 
     root = str(tmp_path)
     now_jd = datetime2JD(datetime.datetime.now(datetime.timezone.utc))
     db = TrajectoryDatabase(root)
 
-    # A4: purge never deletes claimed (status=2) or active phase-1-only rows
+    # Purge never deletes claimed (status=2) or active phase-1-only rows
     old_jd = now_jd - 25.0
     db.addTrajectory(_makeTraj(root, old_jd, 'CLAIMED', 'a', ['US0001_20261101-000000.000000']))
     db.addTrajectory(_makeTraj(root, old_jd + 0.1, 'QUEUED', 'b', ['US0001_20261101-022400.000000']))
@@ -453,7 +455,7 @@ def testTrajectoryDatabaseGroupAFixes(tmp_path):
     assert db.getTrajStatus('DONE') is None
     assert db.markBeingProcessed('QUEUED') is True
 
-    # A7: disk scan (force_add=False) must not clear an active status=2 claim
+    # Disk scan (force_add=False) must not clear an active status=2 claim
     db.addTrajectory(_makeTraj(root, now_jd - 1.0, 'MC_ROW', 'old_f', ['US0001_20261128-000000.000000']))
     assert db.markBeingProcessed('MC_ROW') is True
     os.remove(os.path.join(root, 'trajectories', '2026', '202611', '20261101', 'old_f', \
@@ -463,13 +465,13 @@ def testTrajectoryDatabaseGroupAFixes(tmp_path):
     assert db.addTrajectory(moved_tr, force_add=False) == 0
     assert db.getTrajStatus('MC_ROW') == 2
 
-    # A6: removed row (status=0) is not reported as being processed
+    # Removed row (status=0) is not reported as being processed
     db.addTrajectory(_makeTraj(root, now_jd - 2.0, 'REMOVED', 'rem_f', ['US0001_20261127-000000.000000']))
     db.removeTrajectoryById('REMOVED')
     assert db.isBeingProcessed('REMOVED') is False
     assert db.getTrajStatus('REMOVED') == 0
 
-    # A11c: atomic updateTrajectoryAfterMC never resurrects a removed row, and succeeds when a removed
+    # Atomic updateTrajectoryAfterMC never resurrects a removed row, and succeeds when a removed
     #   (status=0) row holds the shifted MC jdt_ref
     rem_tr = _makeTraj(root, now_jd - 2.0, 'REMOVED', 'rem_f', ['US0001_20261127-000000.000000'], \
         phase_1_only=0)
@@ -480,7 +482,7 @@ def testTrajectoryDatabaseGroupAFixes(tmp_path):
     assert db.updateTrajectoryAfterMC(moved_tr) is True
     assert db.getTrajStatus('MC_ROW') == 1
 
-    # A11d: two legacy rows without traj_id get distinct deterministic IDs and do not overwrite each other
+    # Two legacy rows without traj_id get distinct deterministic IDs and do not overwrite each other
     t1 = _makeTraj(root, now_jd - 3.0, None, 'leg1', [])
     t2 = _makeTraj(root, now_jd - 3.5, None, 'leg2', [])
     assert db.addTrajectory(t1, force_add=False) == 1
@@ -492,10 +494,10 @@ def testTrajectoryDatabaseGroupAFixes(tmp_path):
     assert n_none == 0
     assert n_leg == 2
 
-    # A11b: non-SQLite exception in markBeingProcessed does not raise UnboundLocalError
+    # Non-SQLite exception in markBeingProcessed does not raise UnboundLocalError
     assert db.markBeingProcessed(['not', 'a', 'string']) is False
 
-    # A5: checkTrajIfFailed compares station sets regardless of order
+    # The checkTrajIfFailed function compares station sets regardless of order
     stations = ['HR002E', 'HR002K', 'HR002W', 'HR001Q']
     for idx, (s1, s2, s3) in enumerate(itertools.permutations(stations, 3)):
         jd = 2461000.5 + idx*0.001
@@ -509,13 +511,13 @@ def testTrajectoryDatabaseGroupAFixes(tmp_path):
         tr_chk.ignored_stations = []
         assert db.checkTrajIfFailed(tr_chk) is True
 
-    # A2 persistence: rejected_obs table stores and cleans up on trajectory removal
+    # The rejected_obs table stores and cleans up on trajectory removal
     db.addRejectedObs('MC_ROW', ['NZ005J_20261128-000001.000000'])
     assert 'NZ005J_20261128-000001.000000' in db.getRejectedObs('MC_ROW')
     db.removeTrajectoryById('MC_ROW')
     assert db.getRejectedObs('MC_ROW') == set()
 
-    # A11e: obsUsedByActive returns active observations in the time window
+    # The obsUsedByActive function returns active observations in the time window
     obs_id_act = 'US0001_20261129-120000.000000'
     act_jd = datetime2JD(datetime.datetime(2026, 11, 29, 12, 0, 0, tzinfo=datetime.timezone.utc))
     db.addTrajectory(_makeTraj(root, act_jd, 'ACT_WIN', 'win_f', [obs_id_act]))
@@ -527,7 +529,7 @@ def testTrajectoryDatabaseGroupAFixes(tmp_path):
 
 def testObservationsMigrationAndCorrelateDBCLI(tmp_path):
     """ Verify 2-day migration shift, batch insert, migration_meta resume, and CorrelateDB CLI guards
-        and trajectory purge (A8, A11f, A11g).
+        and trajectory purge.
     """
 
     root = str(tmp_path)
@@ -572,7 +574,7 @@ def testObservationsMigrationAndCorrelateDBCLI(tmp_path):
 
 
 def testJoinBrokenMeteorsThreeFFFiles(tmp_path):
-    """ Joining a meteor broken across three consecutive FF files retains all points (A10). """
+    """ Joining a meteor broken across three consecutive FF files retains all points. """
 
     ftp_path = os.path.join(str(tmp_path), 'FTPdetectinfo_XX0001_test.txt')
     lines = [ \
