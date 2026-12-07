@@ -3732,6 +3732,9 @@ DRAG_TRAJ_AIR_TOL = 1e-6
 # Default convergence tolerance on incremental station time offsets between coupled passes (s)
 DRAG_TRAJ_DT_TOL = 5e-3
 
+# Convergence tolerance on the largest change of the model speeds between coupled passes (m/s)
+DRAG_TRAJ_DV_TOL = 1.0
+
 # Default maximum number of coupled LoS and drag-timing iterations
 DRAG_TRAJ_MAX_ITER = 4
 
@@ -3798,6 +3801,10 @@ DRAG_TRAJ_DARKFLIGHT_SIGMA = ABLATION_COEFF_CHONDRITE
 
 # Minimum dynamic pressure (Pa) required to report a dynamical K-change episode
 DRAG_TRAJ_CHANGE_MIN_DYN_PRES = 2000.0
+
+# Smallest upper bound of a ramp of ln K where the air thins along the path, which keeps the bounds of the fit
+#   apart
+DRAG_TRAJ_THIN_AIR_RAMP_MIN = 1e-3
 
 
 
@@ -4178,6 +4185,9 @@ class DragTimingFit(object):
             0.0, 1.0)
         self.pen_weights = np.where(self.is_gap_ramp, gap_penalty_factor, 1.0)
 
+        # Limit the growth of ln K where the air thins along the path
+        self.ramp_max = self._thinAirRampLimits()
+
 
         ### Fit the drag model and evaluate final diagnostics ###
 
@@ -4227,7 +4237,12 @@ class DragTimingFit(object):
         self.mc_vel_hi = None
         self.mc_k_lo = None
         self.mc_k_hi = None
+        self.mc_k_lo95 = None
+        self.mc_k_hi95 = None
         self.mc_dlog_k_std = None
+
+        # K of the nominal fit without noise on the length grid, set on the best Monte Carlo run
+        self.nominal_k_grid = None
         self.mc_time_diffs_std = None
 
         # Compute systematic timing and velocity bounds across unobserved gaps
@@ -4280,6 +4295,53 @@ class DragTimingFit(object):
             /np.linalg.norm(eci_grid, axis=1)**3
 
         return rho, g_along, ht_grid
+
+
+
+    def _thinAirRampLimits(self):
+        """ Compute the upper bounds of the ramps of ln K. Past the densest air on the path, as on the
+            ascending part of an Earth-grazer, the air thins along the path. The drag deceleration K*rho*v^2
+            of an ablating body does not grow there, as ablation grows ln K by only sigma*v*dv/3 and the
+            falling dynamic pressure starts no new fragmentation. The growth of ln K across such a ramp is
+            limited to the fall of ln rho across it, which keeps faint picks at the end from blowing K up.
+
+        Return:
+            [ndarray] Upper bound of the increment of ln K of each ramp.
+        """
+
+        ramp_max = np.full(self.n_knots, DRAG_VEL_RAMP_MAX)
+
+        # Find the densest air on the path
+        log_rho = np.log(np.maximum(self.rho, 1e-300))
+        len_densest = float(self.len_grid[np.argmax(log_rho)])
+
+        # Take the fall of ln rho across the ramps which begin after the densest air
+        log_rho_beg = np.interp(self.ramp_beg, self.len_grid, log_rho)
+        log_rho_end = np.interp(self.ramp_beg + self.ramp_len, self.len_grid, log_rho)
+        thin_air = (self.ramp_beg >= len_densest) & (log_rho_end < log_rho_beg)
+
+        ramp_max[thin_air] = np.maximum(log_rho_beg[thin_air] - log_rho_end[thin_air], \
+            DRAG_TRAJ_THIN_AIR_RAMP_MIN)
+
+        return ramp_max
+
+
+
+    def thinAirLimitedRamps(self):
+        """ Find the ramps of ln K whose growth is held at the limit of the thinning air, where the
+            measurements ask for at least as strong a deceleration as the thinning air allows.
+
+        Return:
+            [ndarray] Boolean mask, True for the ramps at the limit.
+        """
+
+        # Fits pickled before the limit was added have no limits
+        ramp_max = getattr(self, 'ramp_max', None)
+        if ramp_max is None:
+            return np.zeros(self.n_knots, dtype=bool)
+
+        # Take the ramps within 1% of their limit, where the fit stops on the bound
+        return (ramp_max < DRAG_VEL_RAMP_MAX) & (self.drag_params[3:] >= 0.99*ramp_max - 1e-4)
 
 
 
@@ -4656,8 +4718,8 @@ class DragTimingFit(object):
         n_total = 3 + n_knots + self.n_free
         lower = np.r_[-np.inf, DRAG_VEL_V_BOUNDS[0], DRAG_VEL_LOG_K_BOUNDS[0], np.zeros(n_knots), \
             np.full(self.n_free, -self.max_toffset)]
-        upper = np.r_[np.inf, DRAG_VEL_V_BOUNDS[1], self.max_log_k0, \
-            np.full(n_knots, DRAG_VEL_RAMP_MAX), np.full(self.n_free, self.max_toffset)]
+        upper = np.r_[np.inf, DRAG_VEL_V_BOUNDS[1], self.max_log_k0, self.ramp_max, \
+            np.full(self.n_free, self.max_toffset)]
 
         # Use the fast warm-start path on Pass 2+ and Monte Carlo runs
         if (params_init is not None) and (len(params_init) == n_total):
@@ -5790,6 +5852,13 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
             drag_fit.mc_vel_std = np.std(vel_samples, axis=0)
             drag_fit.mc_vel_lo, drag_fit.mc_vel_hi = np.percentile(vel_samples, [15.865, 84.135], axis=0)
             drag_fit.mc_k_lo, drag_fit.mc_k_hi = np.percentile(k_samples, [15.865, 84.135], axis=0)
+            drag_fit.mc_k_lo95, drag_fit.mc_k_hi95 = np.percentile(k_samples, [2.5, 97.5], axis=0)
+
+            # Keep K of the nominal fit, which the report gives, as the best run is chosen by the geometry and
+            #   not by K, so its K may lie at the edge of the Monte Carlo runs
+            nominal_fit = getattr(traj, 'drag_timing_fit', None)
+            if nominal_fit is not None:
+                drag_fit.nominal_k_grid = nominal_fit.ballisticCoeffAtLength(drag_fit.len_grid)
             drag_fit.mc_dlog_k_std = float(np.std(np.log(k_samples[:, -1]/k_samples[:, 0])))
 
             td_list = [t.time_diffs_final for t in mc_traj_list \
@@ -8715,8 +8784,13 @@ class Trajectory(object):
         ######################################################################################################
         if drag_fit is not None:
 
-            k_beg = float(np.exp(drag_fit.log_k_grid[0]))
-            k_end = float(np.exp(drag_fit.log_k_grid[-1]))
+            # Take K of the nominal fit without noise if the Monte Carlo runs kept it
+            k_grid = getattr(drag_fit, 'nominal_k_grid', None)
+            if k_grid is None:
+                k_grid = np.exp(drag_fit.log_k_grid)
+
+            k_beg = float(k_grid[0])
+            k_end = float(k_grid[-1])
             k_ratio = k_end/max(k_beg, 1e-30)
             max_k0 = getattr(drag_fit, 'max_k0', None)
             max_k0_str = "{:.1f} m^2/kg".format(max_k0) if max_k0 is not None else "none"
@@ -8752,8 +8826,12 @@ class Trajectory(object):
                 drag_fit.res_rms_m, drag_fit.res_scale_m, getattr(drag_fit, 'res_tau_int', 1.0))
             out_str += "  Timing RMS      = {:.2f} ms\n".format(1000.0*drag_fit.res_rms_s)
 
-            # Format Monte Carlo 1-sigma bounds on K at the beginning and end when available
-            if (drag_fit.mc_k_lo is not None) and (drag_fit.mc_k_hi is not None):
+            # Format the Monte Carlo 95% range of K at the beginning and the end, or the 1-sigma range of fits
+            #   pickled without it
+            if getattr(drag_fit, 'mc_k_lo95', None) is not None:
+                k_beg_mc = " (MC 95% {:.2e} - {:.2e})".format(drag_fit.mc_k_lo95[0], drag_fit.mc_k_hi95[0])
+                k_end_mc = " (MC 95% {:.2e} - {:.2e})".format(drag_fit.mc_k_lo95[-1], drag_fit.mc_k_hi95[-1])
+            elif (drag_fit.mc_k_lo is not None) and (drag_fit.mc_k_hi is not None):
                 k_beg_mc = " (MC 1 sigma {:.2e} - {:.2e})".format(drag_fit.mc_k_lo[0], drag_fit.mc_k_hi[0])
                 k_end_mc = " (MC 1 sigma {:.2e} - {:.2e})".format(drag_fit.mc_k_lo[-1], drag_fit.mc_k_hi[-1])
             else:
@@ -8765,6 +8843,14 @@ class Trajectory(object):
             out_str += "  End             = {:6.2f} km, {:6.3f} km/s, K = {:.2e} m^2/kg{:s}\n".format( \
                 drag_fit.ht_grid[-1]/1000.0, drag_fit.vel_grid[-1]/1000.0, k_end, k_end_mc)
             out_str += "  K end/beg       = {:.2f}\n".format(k_ratio)
+
+            # Note where the growth of K was held at the limit of the thinning air
+            limited = drag_fit.thinAirLimitedRamps()
+            if np.any(limited):
+                out_str += ("  K growth limit  = reached on {:d} segments ({:.0f} km) where the air thins, " \
+                    + "the deceleration there is held constant\n").format(int(np.sum(limited)), \
+                    np.sum(drag_fit.ramp_len[limited])/1000.0)
+
             out_str += "  Peak dyn. pres. = {:s} at {:.2f} km (v_air = {:.2f} km/s)\n".format( \
                 _formatPressure(peak_p['dyn_pres']), peak_p['ht']/1000.0, peak_p['vel_air']/1000.0)
 
@@ -9095,6 +9181,12 @@ class Trajectory(object):
         if drag_fit is not None:
             out_str += "- The drag fit solves dv/dt = -K*rho*v_air^2 + g_along with non-decreasing K(L) " \
                 + "jointly with station timing offsets.\n"
+            out_str += "- K at the beginning and the end is that of the nominal fit without noise, with the " \
+                + "95% range of the Monte Carlo runs.\n"
+            out_str += "- Where the air thins along the path (ascending Earth-grazers), K may grow only as " \
+                + "much as keeps the drag deceleration from growing. Segments at this limit are listed as " \
+                + "the K growth limit, and K and the speed there are set by the limit, not by the " \
+                + "measurements.\n"
             out_str += "- Terminal dynamic mass uses wmpl.Utils.Physics.ballisticCoeffMass and is reported " \
                 + "only when the meteor decelerates deeply and K is well constrained.\n"
 
@@ -11210,10 +11302,14 @@ class Trajectory(object):
 
         ### Iterate coupled line-of-sight and drag-timing passes ###
 
-        # Cap MC runs to 2 passes (straight and gravity) since clocks are already aligned
+        # Cap MC runs to 2 passes since clocks are already aligned
         n_passes = 2 if _mc_run else max_iter
         drag_fit = None
         dt_step = np.zeros(len(self.observations), dtype=np.float64)
+
+        # Drop MC runs by gravity from their first pass with the speeds of the nominal solution, so that a run
+        #   without noise reproduces the nominal fit instead of refitting the clocks on the straight line
+        mc_gravity = _mc_run and (prev_drag is not None) and (self.gravity_vel is not None)
 
         for it in range(n_passes):
 
@@ -11221,9 +11317,9 @@ class Trajectory(object):
             if (it > 0) and (np.max(np.abs(dt_step)) > 0.0):
                 self._reinitObservations(weights=weights, incident_angles=self.incident_angles)
 
-            use_gravity = (it > 0) and self.gravity_correction
+            use_gravity = ((it > 0) or mc_gravity) and self.gravity_correction
 
-            # Update gravity drop reference point and vertical entry speed on Pass 2+
+            # Update gravity drop reference point and vertical entry speed when the drop is applied
             if use_gravity and (self.gravity_vel is not None):
                 eci0, self.gravity_r0 = gravityDropReference(self.observations, self.state_vect_mini, \
                     self.radiant_eci_mini, v_init=self.v_init)
@@ -11252,16 +11348,18 @@ class Trajectory(object):
 
             # Build gravity drop evaluator along the length grid when gravity is active
             drop_func = None
-            if use_gravity and (self.gravity_vel is not None) and (drag_fit is not None):
+            drop_fit = drag_fit if (drag_fit is not None) else (prev_drag if mc_gravity else None)
+            if use_gravity and (self.gravity_vel is not None) and (drop_fit is not None):
                 t0_drop = dropTimeOrigin(self.observations)
                 eci0_drop = gravityDropOrigin(self.observations, self.state_vect_mini, \
                     self.radiant_eci_mini, self.gravity_vel, t0_drop)
-                prev_fit = drag_fit
+                prev_fit = drop_fit
                 drop_func = lambda lg, pf=prev_fit, e0=eci0_drop, t0=t0_drop: gravityDropVectors(e0, \
                     self.radiant_eci_mini, pf.timeAtLength(lg) - t0, self.gravity_vel, t0, \
                     self.gravity_factor, air_rotation=getattr(self, 'air_rotation', True))
 
             # Fit the physical drag model and free station timing offsets jointly
+            prev_pass_fit = drag_fit
             success, drag_fit, dt_step, v_init, v_init_std, vel_fit = self.estimateDragTiming(weights, \
                 drop_grid_func=drop_func, penalty=penalty, gap_penalty_factor=gap_penalty_factor, \
                 n_knots=n_knots, check_clock_outliers=((it == 0) and (not _mc_run)), \
@@ -11301,9 +11399,16 @@ class Trajectory(object):
             if numStationsNotIgnored(self.observations) < 2:
                 return False
 
-            # Stop once the required passes have run and incremental clock shifts have converged
+            # Compute the largest change of the model speeds since the previous pass, if there was one
+            dv_step = 0.0
+            if prev_pass_fit is not None:
+                dv_step = float(np.max(np.abs(drag_fit.vel_grid \
+                    - prev_pass_fit.velocityAtLength(drag_fit.len_grid))))
+
+            # Stop once the required passes have run and the clock shifts and the speeds have converged, as
+            #   the gravity drop of a pass takes the speeds of the previous one
             min_passes = 2 if (self.gravity_correction or self.estimate_timing_vel) else 1
-            if (it + 1 >= min_passes) and (np.max(np.abs(dt_step)) < dt_tol):
+            if (it + 1 >= min_passes) and (np.max(np.abs(dt_step)) < dt_tol) and (dv_step < DRAG_TRAJ_DV_TOL):
                 break
 
 
