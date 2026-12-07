@@ -3792,6 +3792,10 @@ DRAG_TRAJ_DARKFLIGHT_SIGMA = ABLATION_COEFF_CHONDRITE
 # Minimum dynamic pressure (Pa) required to report a dynamical K-change episode
 DRAG_TRAJ_CHANGE_MIN_DYN_PRES = 2000.0
 
+# Smallest upper bound of a ramp of ln K where the air thins along the path, which keeps the bounds of the fit
+#   apart
+DRAG_TRAJ_THIN_AIR_RAMP_MIN = 1e-3
+
 
 
 def _formatPressure(dyn_pres_pa):
@@ -4171,6 +4175,9 @@ class DragTimingFit(object):
             0.0, 1.0)
         self.pen_weights = np.where(self.is_gap_ramp, gap_penalty_factor, 1.0)
 
+        # Limit the growth of ln K where the air thins along the path
+        self.ramp_max = self._thinAirRampLimits()
+
 
         ### Fit the drag model and evaluate final diagnostics ###
 
@@ -4273,6 +4280,53 @@ class DragTimingFit(object):
             /np.linalg.norm(eci_grid, axis=1)**3
 
         return rho, g_along, ht_grid
+
+
+
+    def _thinAirRampLimits(self):
+        """ Compute the upper bounds of the ramps of ln K. Past the densest air on the path, as on the
+            ascending part of an Earth-grazer, the air thins along the path. The drag deceleration K*rho*v^2
+            of an ablating body does not grow there, as ablation grows ln K by only sigma*v*dv/3 and the
+            falling dynamic pressure starts no new fragmentation. The growth of ln K across such a ramp is
+            limited to the fall of ln rho across it, which keeps faint picks at the end from blowing K up.
+
+        Return:
+            [ndarray] Upper bound of the increment of ln K of each ramp.
+        """
+
+        ramp_max = np.full(self.n_knots, DRAG_VEL_RAMP_MAX)
+
+        # Find the densest air on the path
+        log_rho = np.log(np.maximum(self.rho, 1e-300))
+        len_densest = float(self.len_grid[np.argmax(log_rho)])
+
+        # Take the fall of ln rho across the ramps which begin after the densest air
+        log_rho_beg = np.interp(self.ramp_beg, self.len_grid, log_rho)
+        log_rho_end = np.interp(self.ramp_beg + self.ramp_len, self.len_grid, log_rho)
+        thin_air = (self.ramp_beg >= len_densest) & (log_rho_end < log_rho_beg)
+
+        ramp_max[thin_air] = np.maximum(log_rho_beg[thin_air] - log_rho_end[thin_air], \
+            DRAG_TRAJ_THIN_AIR_RAMP_MIN)
+
+        return ramp_max
+
+
+
+    def thinAirLimitedRamps(self):
+        """ Find the ramps of ln K whose growth is held at the limit of the thinning air, where the
+            measurements ask for at least as strong a deceleration as the thinning air allows.
+
+        Return:
+            [ndarray] Boolean mask, True for the ramps at the limit.
+        """
+
+        # Fits pickled before the limit was added have no limits
+        ramp_max = getattr(self, 'ramp_max', None)
+        if ramp_max is None:
+            return np.zeros(self.n_knots, dtype=bool)
+
+        # Take the ramps within 1% of their limit, where the fit stops on the bound
+        return (ramp_max < DRAG_VEL_RAMP_MAX) & (self.drag_params[3:] >= 0.99*ramp_max - 1e-4)
 
 
 
@@ -4649,8 +4703,8 @@ class DragTimingFit(object):
         n_total = 3 + n_knots + self.n_free
         lower = np.r_[-np.inf, DRAG_VEL_V_BOUNDS[0], DRAG_VEL_LOG_K_BOUNDS[0], np.zeros(n_knots), \
             np.full(self.n_free, -self.max_toffset)]
-        upper = np.r_[np.inf, DRAG_VEL_V_BOUNDS[1], self.max_log_k0, \
-            np.full(n_knots, DRAG_VEL_RAMP_MAX), np.full(self.n_free, self.max_toffset)]
+        upper = np.r_[np.inf, DRAG_VEL_V_BOUNDS[1], self.max_log_k0, self.ramp_max, \
+            np.full(self.n_free, self.max_toffset)]
 
         # Use the fast warm-start path on Pass 2+ and Monte Carlo runs
         if (params_init is not None) and (len(params_init) == n_total):
@@ -8709,6 +8763,14 @@ class Trajectory(object):
             out_str += "  End             = {:6.2f} km, {:6.3f} km/s, K = {:.2e} m^2/kg{:s}\n".format( \
                 drag_fit.ht_grid[-1]/1000.0, drag_fit.vel_grid[-1]/1000.0, k_end, k_end_mc)
             out_str += "  K end/beg       = {:.2f}\n".format(k_ratio)
+
+            # Note where the growth of K was held at the limit of the thinning air
+            limited = drag_fit.thinAirLimitedRamps()
+            if np.any(limited):
+                out_str += ("  K growth limit  = reached on {:d} segments ({:.0f} km) where the air thins, " \
+                    + "the deceleration there is held constant\n").format(int(np.sum(limited)), \
+                    np.sum(drag_fit.ramp_len[limited])/1000.0)
+
             out_str += "  Peak dyn. pres. = {:s} at {:.2f} km (v_air = {:.2f} km/s)\n".format( \
                 _formatPressure(peak_p['dyn_pres']), peak_p['ht']/1000.0, peak_p['vel_air']/1000.0)
 
@@ -9039,6 +9101,10 @@ class Trajectory(object):
         if drag_fit is not None:
             out_str += "- The drag fit solves dv/dt = -K*rho*v_air^2 + g_along with non-decreasing K(L) " \
                 + "jointly with station timing offsets.\n"
+            out_str += "- Where the air thins along the path (ascending Earth-grazers), K may grow only as " \
+                + "much as keeps the drag deceleration from growing. Segments at this limit are listed as " \
+                + "the K growth limit, and K and the speed there are set by the limit, not by the " \
+                + "measurements.\n"
             out_str += "- Terminal dynamic mass uses wmpl.Utils.Physics.ballisticCoeffMass and is reported " \
                 + "only when the meteor decelerates deeply and K is well constrained.\n"
 
