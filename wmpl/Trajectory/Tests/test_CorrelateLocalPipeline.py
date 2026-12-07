@@ -452,6 +452,48 @@ def testStep1bDeferredLegacyAugmentationHoldsBackNewObservations(monkeypatch):
 
 
 
+def testStep1bMissingStationDataKeepsTrajectoryPaired(monkeypatch):
+    """ An existing trajectory whose raw station data were removed is extended with a new observation
+        instead of being rebuilt, and its observations stay paired.
+    """
+
+    monkeypatch.setattr(CE, 'PlaneIntersection', lambda o1, o2: _PI(10.0, 0.0, 0.0))
+
+    a = _MetObs('HR000A', 0.10)
+    b = _MetObs('HR000B', 0.20)
+    d = _MetObs('HR000D', 0.30)
+    pi = _PI(20.0, 20.0, 12.0)
+    pair_table = {frozenset(p): pi for p in [('HR000A', 'HR000B'), ('HR000A', 'HR000D'), \
+        ('HR000B', 'HR000D')]}
+
+    traj_ab = _TrajReduced('T_HR000A_HR000B', [a, b])
+    dh = _FakeDH([a, b, d], {traj_ab.traj_id: traj_ab}, [a.id, b.id])
+    tc = _makeCorrelator(dh, pair_table)
+
+    # The station folders of the trajectory are gone
+    def _missing(ids):
+        raise FileNotFoundError('station folder removed')
+
+    dh.dummyProcessingList = _missing
+
+    # The full trajectory of the extension needs the number of Monte Carlo runs
+    orig_load = dh.loadFullTraj
+
+    def _load(traj_reduced):
+        traj = orig_load(traj_reduced)
+        traj.mc_runs = 10
+        return traj
+
+    dh.loadFullTraj = _load
+
+    _runPass(dh, tc)
+
+    # The trajectory is extended instead of rebuilt, and keeps its observations
+    assert list(dh.trajs.keys()) == ['T_HR000A_HR000B_HR000D']
+    assert (a.id in dh.paired) and (b.id in dh.paired)
+
+
+
 def testMarkTrajAsProcessedChecksTrajIdAndPreMCSupersession(tmp_path):
     """ markTrajAsProcessed leaves a rebuilt trajectory's phase1 input intact when sharing a folder name,
         and solveTrajectory skips Monte Carlo before running if superseded.

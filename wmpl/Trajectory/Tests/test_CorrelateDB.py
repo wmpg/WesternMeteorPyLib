@@ -820,6 +820,46 @@ def testAddTrajectoryOnlyFlagsARealDuplicate(tmp_path):
 
 
 
+def testDiskScanKeepsSupersetAtSameReferenceTime(tmp_path):
+    """ A disk scan which finds an older subset solution of a meteor next to its superset at the same
+        reference time does not replace the superset row, and never replaces a trajectory being processed.
+    """
+
+    day_dir = os.path.join(str(tmp_path), 'trajectories', '2026', '202607', '20260712')
+    copies = {}
+    for name in ['20260712_222508.099_UK', '20260712_222508.099_UK_IE']:
+        os.makedirs(os.path.join(day_dir, name))
+        copies[name] = os.path.join(day_dir, name, loaded_traj_path)
+        shutil.copyfile(os.path.join(dbloc, loaded_traj_path), copies[name])
+
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db')
+
+    # Subset A/B and superset A/B/C of the same meteor, solved at the same reference time
+    sub = TrajectoryReduced(traj_file_path=copies['20260712_222508.099_UK'])
+    sup = TrajectoryReduced(traj_file_path=copies['20260712_222508.099_UK_IE'])
+    sub.traj_id, sup.traj_id = 'T_AB', 'T_ABC'
+    sub.obs_ids, sup.obs_ids = ['A', 'B'], ['A', 'B', 'C']
+    sub.ign_obs_ids, sup.ign_obs_ids = [], []
+    assert sub.jdt_ref == sup.jdt_ref
+
+    assert trajdb.addTrajectory(sup) == 1
+
+    # The subset folder is an older solution, so it is flagged for deletion and the superset is kept
+    assert trajdb.addTrajectory(sub, force_add=False) == -1
+    assert trajdb.getTrajStatus('T_ABC') == 1
+    assert trajdb.getTrajStatus('T_AB') is None
+
+    # A different solution at the same time does not replace a trajectory being processed
+    other = TrajectoryReduced(traj_file_path=copies['20260712_222508.099_UK'])
+    other.traj_id, other.obs_ids, other.ign_obs_ids = 'T_AD', ['A', 'D'], []
+    trajdb.markBeingProcessed('T_ABC')
+    assert trajdb.addTrajectory(other, force_add=False) == 0
+    assert trajdb.getTrajStatus('T_ABC') == 2
+
+    trajdb.closeTrajDatabase()
+
+
+
 @pytest.mark.parametrize("mc_mode", [1, 7])
 def testUpdateTrajectoryDatabaseKeepsTrajectoriesWithARelativePath(tmp_path, monkeypatch, mc_mode):
     """ A relative data path must not make live trajectories look deleted.

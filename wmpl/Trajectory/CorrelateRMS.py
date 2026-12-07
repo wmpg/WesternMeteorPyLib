@@ -865,6 +865,15 @@ class RMSDataHandle(object):
     def dummyProcessingList(self, obs_id_list):
         """ Create a list of folders constrained by the supplied observations so raw observations can be
             reloaded when extending an existing trajectory.
+
+        Arguments:
+            obs_id_list: [list] Observation IDs.
+
+        Return:
+            (processing_list, dt_range):
+                - processing_list: [list] Station name, relative and full night folder path and night time of
+                    each folder which may hold the observations.
+                - dt_range: [list] Time range of the observations, extended by one minute on each side.
         """
 
         processing_list = []
@@ -877,6 +886,12 @@ class RMSDataHandle(object):
 
         for station_name in station_list:
             station_path = os.path.join(self.dir_path, station_name)
+
+            # A station whose data were removed has no inputs to reload
+            if not os.path.isdir(station_path):
+                log.info("Station directory {:s} not found, its observations cannot be reloaded".format( \
+                    station_path))
+                continue
 
             # Go through all directories in stations
             for night_name in os.listdir(station_path):
@@ -1606,13 +1621,14 @@ class RMSDataHandle(object):
 
 
     def addPairedObs(self, matched_obs, jdt_ref, verbose=False):
-        """
-        mark a list of observations as paired
+        """ Mark a list of observations as paired.
 
-        parameters:
-        matched_obs : a tuple containing the observations.
-        jdt_ref     : the julian date of the Trajectory they are paired with.
+        Arguments:
+            matched_obs: [list] Tuples which hold the observations in their second element.
+            jdt_ref: [float] Reference Julian date of the trajectory they are paired with.
 
+        Keyword arguments:
+            verbose: [bool] Print details. False by default.
         """
 
         if len(matched_obs[0]) == 3:
@@ -1936,8 +1952,7 @@ class RMSDataHandle(object):
 
     def releaseUnusedObservations(self, obs_ids):
         """ Unpair the observations of a removed trajectory which no active trajectory uses, so they are
-            paired
-            again, e.g. when the trajectory was recorded but its files were never published.
+            paired again, e.g. when the trajectory was recorded but its files were never published.
 
         Arguments:
             obs_ids: [list] Observation IDs of the removed trajectory.
@@ -2685,6 +2700,42 @@ class RMSDataHandle(object):
 
 
 
+    def _retireQuarantinedImport(self, files_dir, folder_name):
+        """ Retire the pending imported rows of a trajectory whose last uploaded payload was quarantined, and
+            free their observations.
+
+        Arguments:
+            files_dir: [str] Upload folder of the node.
+            folder_name: [str] Name of the trajectory folder.
+        """
+
+        if self.trajectory_db is None:
+            return
+
+        # Keep the rows while another payload of the same trajectory waits to be imported
+        pending_names = [folder_name, folder_name + '_trajectory.pickle']
+        for pending_dir in [os.path.join(files_dir, 'trajectories'), os.path.join(files_dir, 'phase1')]:
+            try:
+                entries = os.listdir(pending_dir)
+            except OSError:
+                continue
+
+            for entry in entries:
+                if any((entry == name) or entry.startswith(name + '.importing_') for name in pending_names):
+                    return
+
+        for traj_id, traj_file_path, obs_ids in self.trajectory_db.getImportingTrajectories(folder_name):
+
+            # Keep a row whose solution is already installed
+            if os.path.isfile(os.path.join(self.output_dir, traj_file_path)):
+                continue
+
+            if self.trajectory_db.retireImportedTrajectory(traj_id):
+                log.info("{:s} has no usable upload left, retiring it".format(str(traj_id)))
+                self.releaseUnusedObservations(obs_ids)
+
+
+
     def _makeImportClaimName(self, base_name):
         """ Build an atomic import-claim filename embedding the owner PID and claim timestamp.
 
@@ -2903,6 +2954,7 @@ class RMSDataHandle(object):
                             'quarantining'.format(traj))
                         self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'trajectories'), \
                             name=traj)
+                        self._retireQuarantinedImport(files_dir, traj)
                         continue
 
                     try:
@@ -2913,6 +2965,7 @@ class RMSDataHandle(object):
                         log.warning('unable to load uploaded trajectory pickle in {}: {}'.format(traj, e))
                         self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'trajectories'), \
                             name=traj)
+                        self._retireQuarantinedImport(files_dir, traj)
                         continue
 
                     uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id)
@@ -3037,6 +3090,8 @@ class RMSDataHandle(object):
                     except Exception as e:
                         log.warning('unable to load uploaded phase1 {}: {}, quarantining'.format(fil, e))
                         self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'phase1'), name=fil)
+                        if fil.endswith('_trajectory.pickle'):
+                            self._retireQuarantinedImport(files_dir, fil[:-len('_trajectory.pickle')])
                         continue
 
                     installed_file = None

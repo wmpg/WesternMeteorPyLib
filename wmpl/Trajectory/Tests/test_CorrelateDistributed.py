@@ -1769,3 +1769,65 @@ def testDiscardedLateSubsetUploadRetiresPendingRow(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testQuarantinedUploadRetiresPendingRow(tmp_path):
+    """ A child upload whose trajectory and phase1 pickles both cannot be loaded does not leave its pending
+        row holding the observations, while a row with a usable payload left is kept.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt1, jdt2 = 2461385.5400555558, 2461385.5410555558
+    ln1, ln2 = '20261211_005740.800_CA', '20261211_005907.200_CA'
+    rel1 = os.path.join('trajectories', '2026', '202612', '20261211', ln1, \
+        '20261211_005740_trajectory.pickle')
+    rel2 = os.path.join('trajectories', '2026', '202612', '20261211', ln2, \
+        '20261211_005907_trajectory.pickle')
+    obs1 = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+    obs2 = ['CA0001_20261211-005907.200000_0001', 'CA0002_20261211-005907.200000_0001']
+
+    # Child database snapshot with both solutions
+    cdir = os.path.join(base, 'c')
+    os.makedirs(cdir)
+    cdb = TrajectoryDatabase(cdir)
+    for jdt, tid, rel, obs in [(jdt1, 'T1', rel1, obs1), (jdt2, 'T2', rel2, obs2)]:
+        cdb.dbhandle.execute( \
+            'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+            'ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt, tid, rel, 1, json.dumps(obs), '[]', 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
+
+    # Both payloads of T1 are unreadable, T2 has an unreadable folder but a usable phase1 input
+    for ln, rel in [(ln1, rel1), (ln2, rel2)]:
+        tdir = os.path.join(home1, 'files', 'trajectories', ln)
+        os.makedirs(tdir)
+        with open(os.path.join(tdir, os.path.basename(rel)), 'wb') as f:
+            f.write(b'not a pickle')
+        open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    with open(os.path.join(home1, 'files', 'phase1', ln1 + '_trajectory.pickle'), 'wb') as f:
+        f.write(b'not a pickle')
+    savePickle(_fakeTraj('T2', ln2, jdt_ref=jdt2, obs_ids=obs2), os.path.join(home1, 'files', 'phase1'), \
+        ln2 + '_trajectory.pickle')
+
+    # The observations of both solutions were paired by the child
+    dh.observations_db.addPairedObservations(obs1 + obs2, [jdt1]*2 + [jdt2]*2)
+
+    dh.moveUploadedData()
+
+    # T1 is retired and its observations are free to pair again
+    assert dh.trajectory_db.getTrajStatus('T1') == 0
+    assert not any(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs1)
+
+    # T2 is kept, as its Monte Carlo input was queued
+    assert dh.trajectory_db.getTrajStatus('T2') == 1
+    assert os.listdir(dh.phase1_dir) != ['processed']
+    assert all(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs2)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

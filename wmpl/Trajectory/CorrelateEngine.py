@@ -1738,16 +1738,20 @@ class TrajectoryCorrelator(object):
 
                                     log.info('  unpairing {}'.format(unpair_ids))
                                     self.dh.observations_db.unpairObs(unpair_ids)
-                                    tmp_processing_list, \
-                                        tmp_dt_range = self.dh.dummyProcessingList(unpair_ids)
-                                    new_unpaired = self.dh.loadUnpairedObservations(tmp_processing_list, \
-                                        dt_range=tmp_dt_range, verbose=False)
+
+                                    # A failed reload leaves no observations, so they are paired again below
+                                    try:
+                                        tmp_processing_list, \
+                                            tmp_dt_range = self.dh.dummyProcessingList(unpair_ids)
+                                        new_unpaired = self.dh.loadUnpairedObservations(tmp_processing_list, \
+                                            dt_range=tmp_dt_range, verbose=False)
+                                    except Exception as e:
+                                        log.warning('  unable to reload the observations of {}: {}'.format( \
+                                            traj_reduced.traj_id, e))
+                                        new_unpaired = []
 
                                     # Rebuild only if all observations used by the solution could be
-                                    #   reloaded (the
-                                    #   raw inputs may be gone). Otherwise pair them again and extend the
-                                    #   solution
-                                    #   instead, below
+                                    #   reloaded, otherwise pair them again and extend the solution below
                                     reloaded_ids = set(obs.id for obs in new_unpaired)
                                     if not set(traj_reduced.obs_ids) <= reloaded_ids:
                                         log.info('  the observations of {} could not be reloaded, ' \
@@ -1758,8 +1762,7 @@ class TrajectoryCorrelator(object):
                                     else:
 
                                         # Normalize the reloaded observations as the others, so the
-                                        #   candidate is
-                                        #   kept by the bin of its first detection
+                                        #   candidate is kept by the bin of its first detection
                                         for obs in new_unpaired:
                                             normalizeObservationTimes(obs)
 

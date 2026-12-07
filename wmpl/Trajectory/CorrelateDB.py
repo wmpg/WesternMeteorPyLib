@@ -876,6 +876,28 @@ class TrajectoryDatabase(object):
                     if os.path.isfile(os.path.join(root_path, db_tr_path)):
                         return -1
 
+        # A disk scan does not replace another trajectory at the same reference time which is being
+        #   processed, or which holds all observations of the one on disk and whose files exist, as the folder
+        #   on disk is then an older solution of the same meteor
+        if (not force_add) and (vals['jdt_ref'] is not None):
+            rws = self.dbhandle.execute( \
+                'select traj_id, traj_file_path, status, obs_ids, ign_obs_ids from {} where status>=1 ' \
+                'and jdt_ref=? and traj_id<>?'.format(tblname), \
+                (vals['jdt_ref'], str(check_traj_id))).fetchall()
+            if rws:
+                root_path, new_tr_path = splitTrajFilePath(traj_reduced.traj_file_path)
+                if root_path is None:
+                    root_path, new_tr_path = "", traj_reduced.traj_file_path.replace('\\', '/')
+                disk_obs = set((getattr(traj_reduced, 'obs_ids', None) or []) \
+                    + (getattr(traj_reduced, 'ign_obs_ids', None) or []))
+                for other_id, other_path, other_status, other_obs_json, other_ign_json in rws:
+                    if other_status == 2:
+                        return 0
+                    other_obs = set(json.loads(other_obs_json or '[]') + json.loads(other_ign_json or '[]'))
+                    if disk_obs and (disk_obs <= other_obs) and (other_path != new_tr_path) \
+                        and os.path.isfile(os.path.join(root_path, other_path)):
+                        return -1
+
         if verbose:
             log.info("    adding {} to {}".format(vals['traj_id'], tblname))
 
@@ -1444,6 +1466,44 @@ class TrajectoryDatabase(object):
                 return False
 
         return False
+
+
+
+    def getImportingTrajectories(self, folder_name):
+        """ Get the pending remotely imported trajectory rows (status=2, claim_owner='importing') whose
+            files go into the given trajectory folder.
+
+        Arguments:
+            folder_name: [str] Name of the trajectory folder.
+
+        Return:
+            [list] A list of (traj_id, traj_file_path, obs_ids) tuples, where obs_ids holds both the used and
+                the ignored observation IDs.
+        """
+
+        try:
+            rws = self.dbhandle.execute("select traj_id, traj_file_path, obs_ids, ign_obs_ids from " \
+                "trajectories where status=2 and claim_owner='importing'").fetchall()
+        except Exception as e:
+            log.warning('failed to read the imported trajectories: {}'.format(e))
+            return []
+
+        imp_list = []
+        for traj_id, traj_file_path, obs_json, ign_json in rws:
+            if (not traj_file_path) \
+                or (os.path.basename(os.path.dirname(traj_file_path)) != folder_name):
+                continue
+
+            obs_ids = []
+            for obs_str in [obs_json, ign_json]:
+                try:
+                    obs_ids += json.loads(obs_str) if obs_str else []
+                except ValueError:
+                    pass
+
+            imp_list.append((traj_id, traj_file_path, obs_ids))
+
+        return imp_list
 
 
 
