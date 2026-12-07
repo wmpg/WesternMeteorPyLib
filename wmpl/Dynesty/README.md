@@ -186,7 +186,7 @@ noise_lum, 5, n_lum0, invgamma      # Luminosity noise [J/s] (Inverse Gamma)
     P_0m, 840, fix
     fps, 20, fix
     ```
-* **Shape change coefficient:** `shape_change_coeff` is the exponent mu of the mass in the cross-section of the main fragment and the fragments, from 0 (the cross-section kept) to MetSim's 2/3 (the shape kept). The grains keep 2/3, and a fragment has the shape of the shape factor when it is born and again when a fragmentation entry takes mass from it. Fix it (`shape_change_coeff, 0, fix`) or sample it (`shape_change_coeff, 0, 2/3`, or `nan, nan` for the same range). Without the line, or with `shape_change_coeff, nan, fix`, it is 2/3.
+* **Shape change coefficient:** `shape_change_coeff` is the exponent mu of the mass in the cross-section of the main fragment and the fragments, from 0 (the cross-section kept) to MetSim's 2/3 (the shape kept). The name in the prior file is `shape_change_coeff`, as `mu` is MetSim's mean atomic mass. The grains keep 2/3, and a fragment has the shape of the shape factor when it is born and again when a fragmentation entry takes mass from it. Fix it (`shape_change_coeff, 0, fix`) or sample it (`shape_change_coeff, 0, 2/3`, or `nan, nan` for the same range). Without the line, or with `shape_change_coeff, nan, fix`, it is 2/3.
 
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).

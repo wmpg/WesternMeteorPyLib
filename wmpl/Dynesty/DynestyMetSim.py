@@ -3001,7 +3001,8 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         "erosion_rho_change": (100, 4000),
         "erosion_sigma_change": (0.001/1e6, 0.05/1e6),
         "erosion_coeff_change": (1/1e12, 2/1e6),  # log transformation applied later
-        "shape_change_coeff": (0.0, 2/3.0),  # from the cross-section kept to the shape kept
+        # From the cross-section kept to the shape kept
+        "shape_change_coeff": (0.0, 2/3.0),
         "noise_lag": (10, object_meteor.noise_lag), # more of a peak around the real value
         "noise_lum": (5, object_meteor.noise_lum) # look for more values at higher uncertainty can be because of the noise
     }
