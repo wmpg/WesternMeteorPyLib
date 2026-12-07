@@ -737,8 +737,9 @@ def testReceiptIsSavedBeforeTheRemoteInputIsMoved(tmp_path, monkeypatch):
 
 
 def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
-    """ Rejected child rows never install folders/phase1/obs, and concurrent parent
-        importers claim completed uploads atomically without FileNotFoundError.
+    """ Rejected child rows never install folders/phase1/obs, a child extension held back by a live claim
+        on the older solution is imported once the claim ends, and concurrent parent importers claim
+        completed uploads atomically without FileNotFoundError.
     """
 
     base = str(tmp_path)
@@ -780,6 +781,15 @@ def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
     assert [f for f in os.listdir(dh.phase1_dir) if f.endswith('.pickle')] == []
     assert dh.observations_db.checkObsPaired('c') is False
 
+    # The upload of C waits while P is claimed, and is imported once the claim ends
+    assert os.path.isdir(tdir)
+    dh.trajectory_db.unmarkBeingProcessed('P')
+    dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('C') == 1
+    assert loadPickle(os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel)).traj_id == 'C'
+    assert (longname + '_trajectory.pickle') in os.listdir(dh.phase1_dir)
+    assert dh.observations_db.checkObsPaired('c') is True
+
     # Removed A/B/C tombstone blocks delayed A/B folder AND phase1 file upload
     J2 = 2461001.5
     long2 = '20261202_000000.000_CA'
@@ -793,7 +803,7 @@ def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
     dh.moveUploadedData()
     assert not os.path.isdir(tdir2)
     assert not os.path.isdir(os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261202', long2))
-    assert [f for f in os.listdir(dh.phase1_dir) if f.endswith('.pickle')] == []
+    assert (long2 + '_trajectory.pickle') not in os.listdir(dh.phase1_dir)
 
     # Two importers seeing the same completed folder do not raise FileNotFoundError
     J3 = 2461002.5
@@ -1252,6 +1262,32 @@ def testReturnedInputIsBackBeforeTheClaimIsReleased(tmp_path, monkeypatch):
     dh._redistribCands = _redistrib
     dh.checkAndRedistribCands()
     assert lock_free == [False]
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testUndispatchedCandidateClaimIsReleased(tmp_path):
+    """ A candidate claimed for a node by a dispatch which stopped before it moved the candidate is
+        released, so it can be processed again.
+    """
+
+    base = str(tmp_path)
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home2, 200, 2)])
+
+    # The candidate is still in the local queue but claimed for node2, which never received it
+    savePickle(_fakeTraj('CAND1', '20261201_040000.000_CA'), dh.candidate_dir, 'CAND1.pickle')
+    dh.candidate_db.checkAndAddCand('CAND1', datetime.datetime(2026, 12, 1, 4, 0, 0), ['p1', 'p2'])
+    assert dh.candidate_db.markBeingProcessed('CAND1', owner='node2')
+    assert dh.candidate_db.isBeingProcessed('CAND1')
+
+    dh.checkAndRedistribCands()
+
+    assert not dh.candidate_db.isBeingProcessed('CAND1')
+    assert os.path.isfile(os.path.join(dh.candidate_dir, 'CAND1.pickle'))
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

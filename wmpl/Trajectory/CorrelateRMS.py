@@ -2887,6 +2887,46 @@ class RMSDataHandle(object):
 
 
 
+    def _recoverUndispatchedCands(self):
+        """ Release the remote claims of the candidates in the local queue which are on no child node. """
+
+        if self.candidate_db is None:
+            return
+
+        for full_name in glob.glob(os.path.join(self.candidate_dir, '*.pickle')):
+            base_cand = stripDispatchToken(os.path.basename(full_name))
+            owner = self.candidate_db.getClaimOwner(base_cand)
+            if (owner is None) or (owner == 'local'):
+                continue
+
+            if not self._isCandDispatchedAnywhere(base_cand):
+                log.warning("releasing the claim of {} on {} which never received it".format(base_cand, \
+                    owner))
+                self.candidate_db.unmarkBeingProcessed(base_cand)
+
+
+
+    def _keepSnapshotRows(self, snapshot_path, traj_ids):
+        """ Remove all rows but the given trajectories from an uploaded database snapshot.
+
+        Arguments:
+            snapshot_path: [str] Path to the snapshot.
+            traj_ids: [set] IDs of the trajectories to keep.
+        """
+
+        try:
+            con = sqlite3.connect(snapshot_path, timeout=30.0)
+            id_list = list(traj_ids)
+            con.execute('delete from trajectories where traj_id not in ({})'.format( \
+                ','.join(['?']*len(id_list))), id_list)
+            con.execute('delete from failed_trajectories')
+            con.commit()
+            con.close()
+        except Exception as e:
+            log.warning('unable to reduce the snapshot {}: {}'.format(snapshot_path, e))
+
+
+
     def _isCandDispatchedAnywhere(self, base_cand_name):
         """ Check whether any dispatch of the given candidate is still queued or in progress on any remote
             child node.
@@ -3025,7 +3065,20 @@ class RMSDataHandle(object):
                     if merged_obs and (self.observations_db is not None):
                         self.observations_db.addPairedObservations([obs_id for obs_id, _ in merged_obs], \
                             [jdt_ref for _, jdt_ref in merged_obs])
-                    self._removeDbWithSidecars(claim_db)
+
+                    # Keep only the rows held back by a live claim in the snapshot, to merge them once the
+                    #   claim ends
+                    deferred_ids = getattr(self.trajectory_db, 'deferred_traj_ids', set())
+                    if deferred_ids:
+                        log.info("keeping {:d} trajectories of {:s} until the claims on older solutions " \
+                            "end".format(len(deferred_ids), os.path.basename(trajdb_path)))
+                        self._keepSnapshotRows(claim_db, deferred_ids)
+                        try:
+                            os.rename(claim_db, trajdb_path)
+                        except OSError:
+                            pass
+                    else:
+                        self._removeDbWithSidecars(claim_db)
 
                     # Remove the companion observations database uploaded alongside this trajectory database
                     traj_base = os.path.basename(trajdb_path)
@@ -3097,6 +3150,18 @@ class RMSDataHandle(object):
                         continue
 
                     uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id)
+
+                    # Keep an upload held back only by a live claim on an older solution of the same meteor,
+                    #   to import it once the claim ends
+                    if (uploaded_status != 0) and self.trajectory_db.isBlockedByLiveClaim(uploaded_traj):
+                        log.info("{:s} waits for the claim on an older solution to end".format( \
+                            str(uploaded_traj.traj_id)))
+                        try:
+                            os.rename(claim_path, src_path)
+                        except OSError:
+                            pass
+                        continue
+
                     db_rejected = self.trajectory_db.isTrajectoryRejected(uploaded_traj)
                     is_ph1 = bool(getattr(uploaded_traj, 'phase_1_only', False))
 
@@ -3231,6 +3296,15 @@ class RMSDataHandle(object):
                         installed_file = None
 
                     ph1_status = self.trajectory_db.getTrajStatus(ph1_traj.traj_id)
+
+                    # Keep an input held back only by a live claim on an older solution of the same meteor
+                    if (ph1_status != 0) and self.trajectory_db.isBlockedByLiveClaim(ph1_traj):
+                        try:
+                            os.rename(claim_file, src_file)
+                        except OSError:
+                            pass
+                        continue
+
                     db_rejected = self.trajectory_db.isTrajectoryRejected(ph1_traj)
                     if db_rejected or (ph1_status == 0) \
                         or ((ph1_status is None) and (ph1_traj.traj_id in merged_rejected_ids)) \
@@ -3485,6 +3559,10 @@ class RMSDataHandle(object):
             wait_time: [float] Hours to wait before pending child work is considered stale. 6 by default.
             verbose: [bool] Log redistribution actions. False by default.
         """
+
+        # Release the remote claims of candidates which are still in the local queue and on no node, as left
+        #   by a dispatch which stopped before it moved the candidate
+        self._recoverUndispatchedCands()
 
         for node in self.remote_data_handler.getAllRemoteNodes():
             files_dir = os.path.join(node.dirpath, 'files')

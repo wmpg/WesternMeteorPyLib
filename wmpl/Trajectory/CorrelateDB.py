@@ -1924,6 +1924,7 @@ class TrajectoryDatabase(object):
         self.merged_obs = []
         self.merged_traj_paths = []
         self.rejected_traj_ids = set()
+        self.deferred_traj_ids = set()
 
         if not os.path.isfile(source_db_path):
             log.warning('source database missing: {}'.format(source_db_path))
@@ -2063,7 +2064,25 @@ class TrajectoryDatabase(object):
                         self.merged_obs.append((obs_id, jdt_ref))
                 src_ids = set(rw[0] for rw in self.dbhandle.execute( \
                     'select traj_id from sourcedb.trajectories').fetchall() if rw[0] is not None)
-                self.rejected_traj_ids = src_ids - accepted_ids
+
+                # A child trajectory held back only by a live processing claim on another solution at the same
+                #   reference time which lacks some of its observations (e.g. Monte Carlo running on A/B when
+                #   A/B/C arrives) is deferred, not rejected, so it can be merged once the claim ends
+                self.deferred_traj_ids = set()
+                rws = self.dbhandle.execute( \
+                    "select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids " \
+                    "from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref " \
+                    "where s.traj_id <> t.traj_id and ifnull(s.status, 1) <> 0 and t.status = 2 and " \
+                    "(t.claim_owner is NULL or t.claim_owner <> 'importing')").fetchall()
+                for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
+                    if (traj_id in accepted_ids) or (traj_id in superseded_ids):
+                        continue
+                    child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
+                    parent_obs = set(json.loads(parent_obs_ids or '[]') + json.loads(parent_ign_ids or '[]'))
+                    if child_obs and (not (child_obs <= parent_obs)):
+                        self.deferred_traj_ids.add(traj_id)
+
+                self.rejected_traj_ids = src_ids - accepted_ids - self.deferred_traj_ids
                 self.dbhandle.commit()
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
@@ -2364,6 +2383,34 @@ class CandidateDatabase(object):
 
         # If we get to here, the retries failed
         return False
+
+
+
+    def getClaimOwner(self, cand_id):
+        """ Get the owner of the processing claim on a candidate.
+
+        Arguments:
+            cand_id: [str] Either a pickle name or the candidate ID.
+
+        Return:
+            [str] Owner of the claim ('local' or the name of a remote node), or None if the candidate is not
+                claimed.
+        """
+
+        if cand_id.endswith('.pickle'):
+            cand_id = os.path.splitext(os.path.split(cand_id)[1])[0]
+
+        try:
+            rws = self.dbhandle.execute('select claim_owner from candidates where cand_id=? and status=2', \
+                (cand_id,)).fetchall()
+        except Exception as e:
+            log.warning('problem reading the claim on {}: {}'.format(cand_id, e))
+            return None
+
+        if not rws:
+            return None
+
+        return rws[0][0] or 'local'
 
 
 
