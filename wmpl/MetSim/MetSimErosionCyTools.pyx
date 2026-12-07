@@ -505,8 +505,10 @@ class Fragment(FragmentCy):
                 fragment pickled by Cython before __reduce__() was added.
         """
 
-        # Set every attribute by its name
+        # Set every attribute by its name, and the shape of the shape factor at the present mass if the
+        #   fragment was pickled by an older version of wmpl without m_shape
         if isinstance(state, dict):
+            self.m_shape = state.get('m', 0)
             for name, value in state.items():
                 setattr(self, name, value)
 

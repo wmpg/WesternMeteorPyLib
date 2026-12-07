@@ -24,7 +24,7 @@ from wmpl.MetSim.Tests.test_MetSimGravityDrop import bodyConstants, compareWithM
 
 def testShapeChangeFollowsTheEquationsOfMotion():
     """ Check a 1 g meteor at 30 km/s which keeps its cross-section or changes it halfway, and which ends
-        km higher than with the shape kept.
+        at least 3 km higher than with the shape kept.
     """
 
     end_heights = []
@@ -110,10 +110,30 @@ def testFragmentationEntriesGiveTheShapeAgain():
 
 
 
+def testOldPicklesHaveTheShapeAtTheirMass():
+    """ Check that a fragment pickled without m_shape has the shape of the shape factor at its present
+        mass, as an older version of wmpl kept the shape.
+    """
+
+    # State of a fragment which lost half of its mass, without m_shape
+    frag, _ = initFragment(MetSimErosion)
+    frag.m = frag.m/2
+    state = frag.toDict()
+    del state['m_shape']
+
+    # Load the fragment from the state
+    frag_loaded = MetSimErosion.Fragment()
+    frag_loaded.__setstate__(state)
+
+    assert frag_loaded.m_shape == frag.m
+
+
+
 if __name__ == "__main__":
 
     testShapeChangeFollowsTheEquationsOfMotion()
     testGrainsKeepTheShape()
     testFragmentationEntriesGiveTheShapeAgain()
+    testOldPicklesHaveTheShapeAtTheirMass()
 
     print('All tests passed.')
