@@ -3,6 +3,8 @@
 from __future__ import print_function, division, absolute_import
 
 import os
+import threading
+import time
 
 from wmpl.Utils.OSTools import lockFile, unlockFile, safeCopyOrMove
 
@@ -25,6 +27,27 @@ def testLockFileIsExclusive(tmp_path):
     unlockFile(lock_file)
     locked_again, other_file = lockFile(lock_path)
     assert locked_again
+    unlockFile(other_file)
+
+
+
+def testLockFileWaitsForTheLock(tmp_path):
+    """ A lock taken with waiting is given as soon as the other holder releases it. """
+
+    lock_path = os.path.join(str(tmp_path), '.test.lock')
+    locked, lock_file = lockFile(lock_path)
+    assert locked
+
+    # Release the lock after a short time from another thread
+    timer = threading.Timer(0.3, unlockFile, args=[lock_file])
+    timer.start()
+
+    t_start = time.time()
+    locked_again, other_file = lockFile(lock_path, wait=True)
+    timer.join()
+
+    assert locked_again
+    assert time.time() - t_start >= 0.2
     unlockFile(other_file)
 
 

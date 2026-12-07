@@ -2904,7 +2904,7 @@ class RMSDataHandle(object):
 
         # Import in one process at a time, as concurrent importers could install different solutions of the
         #   same meteor into the same folder
-        locked, lock_file = lockFile(os.path.join(self.db_dir, '.import.lock'))
+        locked, lock_file = self.lockPublication(wait=False)
         if not locked:
             log.info('another process is importing the uploaded data, skipping')
             return True
@@ -2912,7 +2912,34 @@ class RMSDataHandle(object):
         try:
             return self._importUploadedData(verbose=verbose)
         finally:
-            unlockFile(lock_file)
+            self.unlockPublication(lock_file)
+
+
+
+    def lockPublication(self, wait=True):
+        """ Take the lock which lets one process at a time import uploaded solutions or publish local ones.
+
+        Keyword arguments:
+            wait: [bool] Wait until the lock is free if True, otherwise return at once. True by default.
+
+        Return:
+            (locked, lock_file):
+                - locked: [bool] False if another process holds the lock, True otherwise.
+                - lock_file: [file] Open lock file to pass to unlockPublication(), or None.
+        """
+
+        return lockFile(os.path.join(self.db_dir, '.import.lock'), wait=wait)
+
+
+
+    def unlockPublication(self, lock_file):
+        """ Release the lock taken with lockPublication().
+
+        Arguments:
+            lock_file: [file] Open lock file returned by lockPublication(), or None.
+        """
+
+        unlockFile(lock_file)
 
 
 

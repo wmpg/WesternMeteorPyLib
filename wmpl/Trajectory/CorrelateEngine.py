@@ -1194,104 +1194,116 @@ class TrajectoryCorrelator(object):
 
 
 
-        # A local Monte Carlo solution of a trajectory which was removed or replaced while it ran is discarded
-        #   before any files are touched, as a rebuilt trajectory may use the same output folder
-        if successful_traj_fit and (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
-            and self.dh.isSupersededTrajectory(saved_traj_id, \
-            obs_ids=saved_obs_ids if saved_obs_ids else None):
-            log.info("{} was removed during the Monte Carlo run, discarding the solution".format(saved_traj_id))
-            return False
+        # Check and publish the solution in one process at a time, so a concurrent import cannot install
+        #   another solution of the same meteor between the checks and the saving
+        lock_file = None
+        if successful_traj_fit and hasattr(self.dh, 'lockPublication') \
+            and (not getattr(self.dh, 'isRemoteChild', lambda: False)()):
+            _, lock_file = self.dh.lockPublication()
 
-        # Save the trajectory if successful
-        if successful_traj_fit:
-            # Restore the original traj_id so that the phase1 and phase 2 results use the same ID
-            if mcmode == MCMODE_PHASE2:
-                traj.traj_id = saved_traj_id
-                traj.phase_1_only = False
-                if (orig_traj is not None) and hasattr(orig_traj, 'phase1_input_name'):
-                    traj.phase1_input_name = orig_traj.phase1_input_name
+        try:
+            # A local Monte Carlo solution of a trajectory which was removed or replaced while it ran is
+            #   discarded before any files are touched, as a rebuilt trajectory may use the same output folder
+            if successful_traj_fit and (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
+                and self.dh.isSupersededTrajectory(saved_traj_id, \
+                obs_ids=saved_obs_ids if saved_obs_ids else None):
+                log.info("{} was removed during the Monte Carlo run, discarding the solution".format( \
+                    saved_traj_id))
+                return False
 
-            # Solutions without the Monte Carlo phase (modes 1 and 5) are phase 1 only
-            if (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2):
-                traj.phase_1_only = True
+            # Save the trajectory if successful
+            if successful_traj_fit:
+                # Restore the original traj_id so that the phase1 and phase 2 results use the same ID
+                if mcmode == MCMODE_PHASE2:
+                    traj.traj_id = saved_traj_id
+                    traj.phase_1_only = False
+                    if (orig_traj is not None) and hasattr(orig_traj, 'phase1_input_name'):
+                        traj.phase1_input_name = orig_traj.phase1_input_name
 
-            # Store the observation IDs before supersession checks and saving in every mode
-            traj.obs_ids = [obs.obs_id for obs in traj.observations \
-                if (obs.ignore_station is False) and (getattr(obs, 'obs_id', None) is not None)]
-            traj.ign_obs_ids = [obs.obs_id for obs in traj.observations \
-                if (obs.ignore_station is True) and (getattr(obs, 'obs_id', None) is not None)]
-            traj.ign_obs_ids += [obs_id for obs_id in initial_ign_obs_ids \
-                if (obs_id not in traj.ign_obs_ids) and (obs_id not in traj.obs_ids)]
+                # Solutions without the Monte Carlo phase (modes 1 and 5) are phase 1 only
+                if (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2):
+                    traj.phase_1_only = True
 
-            traj.cand_id = saved_cand_id
+                # Store the observation IDs before supersession checks and saving in every mode
+                traj.obs_ids = [obs.obs_id for obs in traj.observations \
+                    if (obs.ignore_station is False) and (getattr(obs, 'obs_id', None) is not None)]
+                traj.ign_obs_ids = [obs.obs_id for obs in traj.observations \
+                    if (obs.ignore_station is True) and (getattr(obs, 'obs_id', None) is not None)]
+                traj.ign_obs_ids += [obs_id for obs_id in initial_ign_obs_ids \
+                    if (obs_id not in traj.ign_obs_ids) and (obs_id not in traj.obs_ids)]
 
-            # Defer or reject stale local non-MC results before overwriting an existing superset or claimed
-            #   solution
-            if (mcmode != MCMODE_PHASE2) and (not getattr(self.dh, 'isRemoteChild', lambda: False)()):
-                traj_db = getattr(self.dh, 'trajectory_db', None)
-                orig_tid = getattr(orig_traj, 'traj_id', None) if orig_traj is not None else None
-                claim_blocked = (traj_db is not None) and hasattr(traj_db, 'isBlockedByLiveClaim') \
-                    and traj_db.isBlockedByLiveClaim(traj, orig_traj_id=orig_tid)
-                if claim_blocked:
-                    log.info("{} is blocked by a live processing claim, deferring".format( \
-                        getattr(traj, 'traj_id', '')))
-                    self.last_solve_deferred = True
-                    return False
+                traj.cand_id = saved_cand_id
 
-                db_rejected = (traj_db is not None) and hasattr(traj_db, 'isTrajectoryRejected') \
-                    and traj_db.isTrajectoryRejected(traj)
-                superseded = False
-                if (not db_rejected) and hasattr(self.dh, 'generateTrajOutputDirectoryPath') \
-                    and hasattr(self.dh, 'isSupersededUpload'):
-                    try:
-                        target_pickle = os.path.join( \
-                            self.dh.generateTrajOutputDirectoryPath(traj, make_dirs=False), \
-                            traj.file_name + '_trajectory.pickle')
-                        superseded = self.dh.isSupersededUpload(traj, target_pickle)
-                    except Exception:
-                        superseded = False
-                if db_rejected or superseded:
-                    log.info("{} was superseded by an existing solution, discarding".format( \
-                        getattr(traj, 'traj_id', '')))
-                    return False
+                # Defer or reject stale local non-MC results before overwriting an existing superset or
+                #   claimed solution
+                if (mcmode != MCMODE_PHASE2) and (not getattr(self.dh, 'isRemoteChild', lambda: False)()):
+                    traj_db = getattr(self.dh, 'trajectory_db', None)
+                    orig_tid = getattr(orig_traj, 'traj_id', None) if orig_traj is not None else None
+                    claim_blocked = (traj_db is not None) and hasattr(traj_db, 'isBlockedByLiveClaim') \
+                        and traj_db.isBlockedByLiveClaim(traj, orig_traj_id=orig_tid)
+                    if claim_blocked:
+                        log.info("{} is blocked by a live processing claim, deferring".format( \
+                            getattr(traj, 'traj_id', '')))
+                        self.last_solve_deferred = True
+                        return False
 
-            if orig_traj:
-                log.info("Removing the previous solution {} ...".format( \
-                    os.path.dirname(orig_traj.traj_file_path)))
-                remove_old_phase1 = (mcmode != MCMODE_PHASE2)
-                orig_traj.pre_mc_longname = os.path.split( \
-                    self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
-                self.dh.removeTrajectory(orig_traj, remove_phase1=remove_old_phase1)
+                    db_rejected = (traj_db is not None) and hasattr(traj_db, 'isTrajectoryRejected') \
+                        and traj_db.isTrajectoryRejected(traj)
+                    superseded = False
+                    if (not db_rejected) and hasattr(self.dh, 'generateTrajOutputDirectoryPath') \
+                        and hasattr(self.dh, 'isSupersededUpload'):
+                        try:
+                            target_pickle = os.path.join( \
+                                self.dh.generateTrajOutputDirectoryPath(traj, make_dirs=False), \
+                                traj.file_name + '_trajectory.pickle')
+                            superseded = self.dh.isSupersededUpload(traj, target_pickle)
+                        except Exception:
+                            superseded = False
+                    if db_rejected or superseded:
+                        log.info("{} was superseded by an existing solution, discarding".format( \
+                            getattr(traj, 'traj_id', '')))
+                        return False
 
-                traj.pre_mc_longname = os.path.split( \
-                    self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+                if orig_traj:
+                    log.info("Removing the previous solution {} ...".format( \
+                        os.path.dirname(orig_traj.traj_file_path)))
+                    remove_old_phase1 = (mcmode != MCMODE_PHASE2)
+                    orig_traj.pre_mc_longname = os.path.split( \
+                        self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+                    self.dh.removeTrajectory(orig_traj, remove_phase1=remove_old_phase1)
 
-            # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage, whereas a
-            #   solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a phase1 input
-            manage_phase1 = bool((mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2))
+                    traj.pre_mc_longname = os.path.split( \
+                        self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
 
-            # A new solution is saved, then recorded in the database, and only then queued for the Monte Carlo
-            #   stage, so the clean-up never sees a row without its files and the Monte Carlo stage (local or
-            #   remote) always finds the row
-            log.info('Saving trajectory....')
-            self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, save_phase1=manage_phase1, \
-                publish_phase1=(mcmode == MCMODE_PHASE2))
+                # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage, whereas
+                #   a solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a phase1 input
+                manage_phase1 = bool((mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2))
 
-            if mcmode != MCMODE_PHASE2:
-                log.info('Updating database....')
-                self.dh.addTrajectory(traj, verbose=verbose)
-                if matched_obs is not None:
-                    self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
-                self.dh.publishPhase1Input(traj, save_phase1=manage_phase1, verbose=verbose)
+                # A new solution is saved, then recorded in the database, and only then queued for the Monte
+                #   Carlo stage, so the clean-up never sees a row without its files and the Monte Carlo stage
+                #   (local or remote) always finds the row
+                log.info('Saving trajectory....')
+                self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, \
+                    save_phase1=manage_phase1, publish_phase1=(mcmode == MCMODE_PHASE2))
 
-            # A Monte Carlo solution only updates the existing row (a child node leaves it to the parent,
-            #   which
-            #   updates it when the upload arrives)
-            if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()):
-                log.info('Updating database....')
-                self.dh.updateTrajectoryAfterMC(traj, verbose=verbose)
-        else:
-            log.info('unable to fit trajectory')
+                if mcmode != MCMODE_PHASE2:
+                    log.info('Updating database....')
+                    self.dh.addTrajectory(traj, verbose=verbose)
+                    if matched_obs is not None:
+                        self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
+                    self.dh.publishPhase1Input(traj, save_phase1=manage_phase1, verbose=verbose)
+
+                # A Monte Carlo solution only updates the existing row (a child node leaves it to the parent,
+                #   which updates it when the upload arrives)
+                if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()):
+                    log.info('Updating database....')
+                    self.dh.updateTrajectoryAfterMC(traj, verbose=verbose)
+            else:
+                log.info('unable to fit trajectory')
+
+        finally:
+            if lock_file is not None:
+                self.dh.unlockPublication(lock_file)
 
         return successful_traj_fit
 

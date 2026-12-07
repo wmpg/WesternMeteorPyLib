@@ -729,6 +729,10 @@ class RemoteDataHandler(object):
                         receipt_list.append(trajfile)
                         receipt_set.add(trajfile)
 
+                    # Save the receipt before the input is moved, so a restart still acknowledges it
+                    with open(receipt_file, 'a') as f:
+                        f.write(trajfile + '\n')
+
                     # Move the downloaded input into remote inprogress/ so the parent distinguishes active work
                     if self.sftp_client is not None:
                         try:

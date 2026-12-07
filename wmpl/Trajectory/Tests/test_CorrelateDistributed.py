@@ -699,6 +699,43 @@ def testReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
 
 
 
+def testReceiptIsSavedBeforeTheRemoteInputIsMoved(tmp_path, monkeypatch):
+    """ A child which stops after moving a downloaded input into the remote inprogress/ folder has already
+        saved its receipt, so the input is acknowledged after a restart.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    name_a = '20261201_000000.000_CA_trajectory.pickle'
+    _addTrajRow(dh, 'A', 2461000.5)
+    dh.saveCandOrTraj(_fakeTraj('A', name_a[:-18]), name_a, 'phase1')
+    disp_a = makeDispatchedPhase1Name(name_a, 'A')
+
+    # The child stops right after the remote input is moved
+    rename = FakeSFTP.rename
+
+    def _renameAndStop(self, a, b):
+        rename(self, a, b)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(FakeSFTP, 'rename', _renameAndStop)
+    rh, cout = _makeChild(base, 'node2', home)
+    try:
+        rh.collectRemoteData('phase1', cout)
+    except KeyboardInterrupt:
+        pass
+
+    assert os.path.isfile(os.path.join(home, 'files', 'phase1', 'inprogress', disp_a))
+    assert disp_a in open(os.path.join(cout, 'processed_phase1.txt')).read().split()
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
     """ Rejected child rows never install folders/phase1/obs, and concurrent parent
         importers claim completed uploads atomically without FileNotFoundError.
@@ -857,7 +894,8 @@ def testVerboseUploadBadConfigStopFileAndRecall(tmp_path, caplog, monkeypatch):
 
 def testLocalStaleCandidateCannotOverwriteSuperset(tmp_path):
     """ A stale local A/B candidate solved after A/B/C must not overwrite A/B/C's pickle,
-        database row, or phase1 Monte Carlo queue entry.
+        database row, or phase1 Monte Carlo queue entry, and is checked while holding the lock which keeps
+        an import of another process from installing a solution in between.
     """
 
     from types import SimpleNamespace
@@ -911,10 +949,25 @@ def testLocalStaleCandidateCannotOverwriteSuperset(tmp_path):
     ab.run = lambda: ab
     ab.generateFileName = lambda: None
 
+    # Record whether another process could take the import lock during the checks
+    from wmpl.Utils.OSTools import lockFile, unlockFile
+    lock_free = []
+    is_rejected = dh.trajectory_db.isTrajectoryRejected
+
+    def _isRejected(traj):
+        locked, lock_file = lockFile(os.path.join(dh.db_dir, '.import.lock'))
+        lock_free.append(locked)
+        unlockFile(lock_file)
+        return is_rejected(traj)
+
+    dh.trajectory_db.isTrajectoryRejected = _isRejected
+
     tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4)
     res = tc.solveTrajectory(ab, 10, mcmode=MCMODE_PHASE1, verbose=False)
+    dh.trajectory_db.isTrajectoryRejected = is_rejected
 
     assert res is False
+    assert lock_free and (not any(lock_free))
     assert dh.trajectory_db.getTrajStatus('ABC') == 1
     assert dh.trajectory_db.getTrajStatus('AB') is None
     assert loadPickle(tdir, '20261201_000000_trajectory.pickle').traj_id == 'ABC'

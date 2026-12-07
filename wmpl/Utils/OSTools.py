@@ -48,12 +48,15 @@ def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
         return False
 
 
-def lockFile(lock_path):
-    """ Take an exclusive lock on a file without waiting, so that only one process at a time runs a section
-        of code. The lock is released when the returned file is closed or the process ends.
+def lockFile(lock_path, wait=False):
+    """ Take an exclusive lock on a file, so that only one process at a time runs a section of code. The lock
+        is released when the returned file is closed or the process ends.
 
     Arguments:
         lock_path: [str] Path to the lock file, which is created if it does not exist.
+
+    Keyword arguments:
+        wait: [bool] Wait until the lock is free if True, otherwise return at once. False by default.
 
     Return:
         (locked, lock_file):
@@ -69,7 +72,7 @@ def lockFile(lock_path):
 
     lock_file = open(lock_path, 'a')
     try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB))
     except OSError:
         lock_file.close()
         return False, None
