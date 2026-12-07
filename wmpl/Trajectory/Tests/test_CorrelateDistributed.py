@@ -1144,7 +1144,7 @@ def testConcurrentUpdateTrajDbDoesNotTombstonePendingImport(tmp_path):
 def testFailedRemotePublishReleasesClaimAndRequeueRecoversOrphan(tmp_path, monkeypatch):
     """ If savePickle raises during remote phase1 publication, the remote claim is
         released; and an interrupted remote status=2 claim with no queued input is recovered by
-        requeueMissingPhase1Inputs().
+        requeueMissingPhase1Inputs(), also when the dispatch stopped before the input left the local queue.
     """
 
     import wmpl.Trajectory.CorrelateRMS as crms_mod
@@ -1185,6 +1185,73 @@ def testFailedRemotePublishReleasesClaimAndRequeueRecoversOrphan(tmp_path, monke
     # Claim was released and re-published cleanly to node2
     queued_node2 = os.listdir(os.path.join(home2, 'files', 'phase1'))
     assert any('REM1' in f for f in queued_node2)
+
+    # Part C: the dispatch claimed REM2 for node2 and stopped before it moved the input from the local queue
+    longname2 = '20261201_050000.000_CA'
+    rel2 = rel.replace(longname, longname2).replace('20261201_040000_', '20261201_050000_')
+    tr2 = _fakeTraj('REM2', longname2, jdt_ref=jdt + 0.01, obs_ids=['y1', 'y2'], phase_1_only=True)
+    savePickle(tr2, os.path.dirname(os.path.join(dh.output_dir, rel2)), os.path.basename(rel2))
+    _addTrajRow(dh, 'REM2', jdt + 0.01, status=1, phase_1_only=1, rel_path=rel2, obs_ids=['y1', 'y2'])
+    savePickle(tr2, dh.phase1_dir, longname2 + '_trajectory.pickle')
+    assert dh.trajectory_db.markBeingProcessed('REM2', owner='node2') is True
+    dh.requeueMissingPhase1Inputs((jdt - 0.1, jdt + 0.1), min_age_s=0)
+
+    # The claim is released and the local input is kept for the next dispatch
+    assert dh.trajectory_db.getTrajStatus('REM2') == 1
+    assert os.path.isfile(os.path.join(dh.phase1_dir, longname2 + '_trajectory.pickle'))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testReturnedInputIsBackBeforeTheClaimIsReleased(tmp_path, monkeypatch):
+    """ A Monte Carlo input taken back from a child is in the local queue before its claim is released, so
+        the trajectory never looks active without its input, and the work is moved while holding the import
+        lock.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms_mod
+    from wmpl.Utils.OSTools import lockFile, unlockFile
+
+    base = str(tmp_path)
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home2, 200, 2)])
+
+    jdt = 2461000.5
+    longname = '20261201_040000.000_CA'
+    _addTrajRow(dh, 'REM1', jdt, status=2, claim_owner='node2')
+    src_path = os.path.join(home2, 'files', 'phase1', 'inprogress')
+    src_name = makeDispatchedPhase1Name(longname + '_trajectory.pickle', 'REM1')
+    savePickle(_fakeTraj('REM1', longname, jdt_ref=jdt), src_path, src_name)
+
+    # Record the status of the row while the input is copied back
+    copy_status = []
+    copy_ok = crms_mod.safeCopyOrMove
+
+    def _copy(*args, **kwargs):
+        copy_status.append(dh.trajectory_db.getTrajStatus('REM1'))
+        return copy_ok(*args, **kwargs)
+
+    monkeypatch.setattr(crms_mod, 'safeCopyOrMove', _copy)
+    dh.returnPhase1Input(src_path, src_name)
+
+    assert copy_status == [2]
+    assert dh.trajectory_db.getTrajStatus('REM1') == 1
+    assert os.path.isfile(os.path.join(dh.phase1_dir, longname + '_trajectory.pickle'))
+
+    # Record whether another process could take the import lock while the work of the nodes is moved
+    lock_free = []
+
+    def _redistrib(wait_time=6, verbose=False):
+        locked, lock_file = lockFile(os.path.join(dh.db_dir, '.import.lock'))
+        lock_free.append(locked)
+        unlockFile(lock_file)
+
+    dh._redistribCands = _redistrib
+    dh.checkAndRedistribCands()
+    assert lock_free == [False]
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

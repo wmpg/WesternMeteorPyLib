@@ -2080,8 +2080,9 @@ class RMSDataHandle(object):
             except OSError:
                 pass
 
-        # Recover orphaned remote claims (status=2, remote claim_owner) whose queued input is missing from
-        #   all remote phase1, inprogress, and processed directories (e.g. interrupted publication)
+        # Recover orphaned remote claims (status=2, remote claim_owner) whose input is missing from all
+        #   remote phase1, inprogress, and processed directories (e.g. an interrupted publication, or a
+        #   dispatch interrupted before its input was sent, which leaves the input in the local queue)
         remote_rows = self.trajectory_db.dbhandle.execute( \
             "select traj_id, traj_file_path, claim_owner from trajectories where status=2 and " \
             "phase_1_only=1 and claim_owner is not NULL and claim_owner not in ('', 'local', 'importing') " \
@@ -2101,8 +2102,7 @@ class RMSDataHandle(object):
                     continue
 
                 phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
-                if (traj_id in queued_traj_ids) or (traj_id in processed_traj_ids) \
-                    or (phase1_name in queued_files) or ((phase1_name + '_processing') in queued_files):
+                if (traj_id in processed_traj_ids) or ((phase1_name + '_processing') in queued_files):
                     continue
 
                 # Scan the claiming node's phase1, inprogress, and processed directories once per node
@@ -3403,11 +3403,10 @@ class RMSDataHandle(object):
             if (traj_id is None) or (self.trajectory_db.getTrajStatus(traj_id) != 2):
                 return
 
-        if self.trajectory_db and (traj_id is not None):
-            self.trajectory_db.unmarkBeingProcessed(traj_id)
-
         if not load_ok:
             self._quarantineBadUpload(full_src, os.path.join(self.phase1_dir, 'rejected'), name=src_name)
+            if self.trajectory_db and (traj_id is not None):
+                self.trajectory_db.unmarkBeingProcessed(traj_id)
             return
 
         # Discard an input whose trajectory was already removed while assigned to the child
@@ -3430,7 +3429,11 @@ class RMSDataHandle(object):
             except Exception:
                 targ_name = src_name
 
-        safeCopyOrMove(src_name, src_path, self.phase1_dir, targ_name=targ_name, move=True)
+        # Release the claim only once the input is back in the local queue, so the trajectory never looks
+        #   active without its input
+        if safeCopyOrMove(src_name, src_path, self.phase1_dir, targ_name=targ_name, move=True) \
+            and self.trajectory_db and (traj_id is not None):
+            self.trajectory_db.unmarkBeingProcessed(traj_id)
 
 
 
@@ -3464,6 +3467,24 @@ class RMSDataHandle(object):
 
         if self.observations_db is None or self.trajectory_db is None:
             return
+
+        # Claim, send and take back work in one process at a time with the imports, the publication of
+        #   solutions and the disk scan, so none of them sees a claim without its input in place
+        _, lock_file = self.lockPublication()
+        try:
+            self._redistribCands(wait_time=wait_time, verbose=verbose)
+        finally:
+            self.unlockPublication(lock_file)
+
+
+
+    def _redistribCands(self, wait_time=6, verbose=False):
+        """ Reclaim and top up the work of the child nodes, see checkAndRedistribCands().
+
+        Keyword arguments:
+            wait_time: [float] Hours to wait before pending child work is considered stale. 6 by default.
+            verbose: [bool] Log redistribution actions. False by default.
+        """
 
         for node in self.remote_data_handler.getAllRemoteNodes():
             files_dir = os.path.join(node.dirpath, 'files')
