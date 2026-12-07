@@ -1854,6 +1854,57 @@ def testQuarantinedUploadRetiresPendingRow(tmp_path):
 
 
 
+def testReplacementInOldFolderIsNotActivatedByTheOldFile(tmp_path):
+    """ A child replacement A/B/C which reuses the folder of the installed solution A/B is not activated by
+        the old file when both of its uploads are unreadable, so it is retired and C is free to pair again.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    obs_ab = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+    obs_abc = obs_ab + ['CA0003_20261211-005740.800000_0001']
+
+    # The older solution A/B is installed in the folder
+    savePickle(_fakeTraj('T_AB', ln, jdt_ref=jdt, obs_ids=obs_ab), \
+        os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
+
+    # Child snapshot with the replacement A/B/C in the same folder
+    cdir = os.path.join(base, 'c')
+    os.makedirs(cdir)
+    cdb = TrajectoryDatabase(cdir)
+    cdb.dbhandle.execute('insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, ' \
+        'obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+        (jdt, 'T_ABC', rel, 1, json.dumps(obs_abc), '[]', 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
+
+    # Both uploads of A/B/C are unreadable
+    tdir = os.path.join(home1, 'files', 'trajectories', ln)
+    os.makedirs(tdir)
+    with open(os.path.join(tdir, os.path.basename(rel)), 'wb') as f:
+        f.write(b'not a pickle')
+    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    with open(os.path.join(home1, 'files', 'phase1', ln + '_trajectory.pickle'), 'wb') as f:
+        f.write(b'not a pickle')
+    dh.observations_db.addPairedObservations(obs_abc, [jdt]*3)
+
+    dh.moveUploadedData()
+
+    assert dh.trajectory_db.getTrajStatus('T_ABC') == 0
+    assert not dh.observations_db.checkObsPaired(obs_abc[2])
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testPhase1UploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
     """ An uploaded phase1 input which cannot be copied into the queue is kept under its upload name and is
         imported on the next pass.
@@ -1905,7 +1956,7 @@ def testPhase1UploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
 
 def testInstalledImportIsActivated(tmp_path):
     """ A pending imported row whose phase1 input was queued by an importer which stopped before activating
-        it is activated by the next import pass.
+        it is activated by the next import pass, while a row whose folder holds another solution is not.
     """
 
     base = str(tmp_path)
@@ -1918,13 +1969,19 @@ def testInstalledImportIsActivated(tmp_path):
     _addTrajRow(dh, 'T2', 2461385.5410555558, status=2, rel_path=rel.replace(ln, ln + '_2'), \
         claim_owner='importing')
 
-    # Only the phase1 input of T1 is queued
+    _addTrajRow(dh, 'T3', 2461385.5420555558, status=2, rel_path=rel.replace(ln, ln + '_3'), \
+        claim_owner='importing')
+
+    # The phase1 input of T1 is queued, and the folder of T3 holds an older solution of another trajectory
     savePickle(_fakeTraj('T1', ln), dh.phase1_dir, ln + '_trajectory.pickle')
+    savePickle(_fakeTraj('T0', ln + '_3'), os.path.join(dh.output_dir, os.path.dirname(rel.replace(ln, \
+        ln + '_3'))), os.path.basename(rel))
 
     dh.moveUploadedData()
 
     assert dh.trajectory_db.getTrajStatus('T1') == 1
     assert dh.trajectory_db.getTrajStatus('T2') == 2
+    assert dh.trajectory_db.getTrajStatus('T3') == 2
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

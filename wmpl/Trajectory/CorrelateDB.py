@@ -1927,6 +1927,10 @@ class TrajectoryDatabase(object):
             try:
                 self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
 
+                # Check and insert in one write transaction, so a concurrent merge cannot commit a newer
+                #   solution between the checks and the insertion
+                self.dbhandle.execute('begin immediate')
+
                 # A child trajectory which would replace an active parent trajectory of the same meteor (same
                 #   reference time, another ID) whose observations include all of its own is a late result of
                 #   an older candidate, and is skipped
@@ -2027,13 +2031,11 @@ class TrajectoryDatabase(object):
                         'insert or replace into trajectories ({}) select {} from sourcedb.trajectories ' \
                         'where {}{}'.format( \
                         traj_common, traj_common, live_claim_where, superseded_test), superseded_ids)
-                self.dbhandle.commit()
                 self.dbhandle.execute('insert or replace into failed_trajectories ({}) select {} from ' \
                     'sourcedb.failed_trajectories where traj_id not in (select traj_id from ' \
                     'failed_trajectories where status<>1) and jdt_ref not in ' \
                     '(select jdt_ref from failed_trajectories where status<>1)'.format( \
                     fail_common, fail_common))
-                self.dbhandle.commit()
 
                 # Keep the observations of the child trajectories which were accepted, so the caller can
                 #   mark them paired, and record child trajectory IDs rejected from this snapshot
@@ -2047,26 +2049,28 @@ class TrajectoryDatabase(object):
                     'where {}'.format(accept_cond)).fetchall()
                 accepted_ids = set()
                 for acc_traj_id, acc_rel_path, obs_ids, ign_obs_ids, jdt_ref in rws:
+                    acc_obs = json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]')
                     if acc_traj_id is not None:
                         accepted_ids.add(acc_traj_id)
-                        self.merged_traj_paths.append((acc_traj_id, acc_rel_path))
-                    for obs_id in json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]'):
+                        self.merged_traj_paths.append((acc_traj_id, acc_rel_path, acc_obs))
+                    for obs_id in acc_obs:
                         self.merged_obs.append((obs_id, jdt_ref))
                 src_ids = set(rw[0] for rw in self.dbhandle.execute( \
                     'select traj_id from sourcedb.trajectories').fetchall() if rw[0] is not None)
                 self.rejected_traj_ids = src_ids - accepted_ids
+                self.dbhandle.commit()
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True
             except sqlite3.OperationalError as e:
                 log.warning('failed to merge {}, try {}/10'.format(source_db_path, retry + 1))
                 log.warning('reason: {}'.format(e))
-                self.dbhandle.commit()
+                self.dbhandle.rollback()
                 self.safeDetachDatabase('sourcedb')
                 sleep(1)
             except Exception as e:
                 log.warning('failed to merge {}'.format(source_db_path))
                 log.warning(e)
-                self.dbhandle.commit()
+                self.dbhandle.rollback()
                 self.safeDetachDatabase('sourcedb')
                 return False
 

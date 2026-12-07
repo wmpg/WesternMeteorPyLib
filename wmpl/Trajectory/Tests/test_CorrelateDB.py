@@ -1164,6 +1164,51 @@ def testMergeKeepsParentProcessingAndRemovedRows(tmp_path):
 
 
 
+def testMergeChecksSupersetAtomically(tmp_path):
+    """ A merge of a subset solution waits for a concurrent merge which commits the superset at the same
+        reference time, and then does not replace it.
+    """
+
+    parent_dir = os.path.join(str(tmp_path), 'parent')
+    child_dir = os.path.join(str(tmp_path), 'child')
+    os.makedirs(parent_dir)
+    os.makedirs(child_dir)
+    jdt_ref = 2461385.5400555558
+    rel_path = 'trajectories/2026/202612/20261211/20261211_005740.800_CA/20261211_005740_trajectory.pickle'
+    insert_sql = 'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status, claim_owner) values (?,?,?,?,?,?,?,?)'
+
+    # Child snapshot with the subset A/B
+    childdb = TrajectoryDatabase(child_dir, 'trajectories.db')
+    childdb.dbhandle.execute(insert_sql, (jdt_ref, 'T_AB', rel_path, 1, json.dumps(['A', 'B']), '[]', 1, \
+        None))
+    childdb.dbhandle.commit()
+    childdb.closeTrajDatabase()
+
+    parentdb = TrajectoryDatabase(parent_dir, 'trajectories.db')
+
+    # Another importer holds the write lock while it inserts the superset A/B/C, and commits it later
+    other = sqlite3.connect(os.path.join(parent_dir, 'trajectories.db'), timeout=30.0, \
+        check_same_thread=False)
+    other.execute('begin immediate')
+    other.execute(insert_sql, (jdt_ref, 'T_ABC', rel_path, 1, json.dumps(['A', 'B', 'C']), '[]', 2, \
+        'importing'))
+    timer = threading.Timer(0.5, other.commit)
+    timer.start()
+
+    assert parentdb.mergeTrajDatabase(os.path.join(child_dir, 'trajectories.db'), pending_import=True)
+    timer.join()
+    other.close()
+
+    # The superset is kept and the subset is rejected
+    rows = parentdb.dbhandle.execute('select traj_id from trajectories').fetchall()
+    assert rows == [('T_ABC',)]
+    assert parentdb.rejected_traj_ids == {'T_AB'}
+
+    parentdb.closeTrajDatabase()
+
+
+
 def testClaimNeedsAnActiveRow(tmp_path):
     """ A trajectory can be claimed for processing only once and only while active, so a removed trajectory is
         not brought back and an input without a row is not taken.

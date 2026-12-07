@@ -28,7 +28,7 @@ import secrets
 
 from wmpl.Formats.CAMS import loadFTPDetectInfo
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
-    splitTrajFilePath, trajPayloadExists
+    splitTrajFilePath
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr, \
     MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
@@ -2733,12 +2733,54 @@ class RMSDataHandle(object):
         for traj_id, traj_file_path, obs_ids in self.trajectory_db.getImportingTrajectories(folder_name):
 
             # Keep a row whose solution is already installed
-            if os.path.isfile(os.path.join(self.output_dir, traj_file_path)):
+            if self._installedPayloadMatches(traj_id, traj_file_path, obs_ids):
                 continue
 
             if self.trajectory_db.retireImportedTrajectory(traj_id):
                 log.info("{:s} has no usable upload left, retiring it".format(str(traj_id)))
                 self.releaseUnusedObservations(obs_ids)
+
+
+
+    def _installedPayloadMatches(self, traj_id, traj_file_path, obs_ids):
+        """ Check if the installed trajectory file or the queued phase1 input in the folder of a trajectory
+            is that trajectory, and not an older solution of the same meteor saved in the same folder.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+            traj_file_path: [str] Path to the trajectory pickle relative to the output directory.
+            obs_ids: [list] IDs of the used and ignored observations of the trajectory.
+
+        Return:
+            [bool] True if an installed file holds the trajectory with the same observations.
+        """
+
+        traj_file = os.path.join(self.output_dir, traj_file_path)
+        phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
+        file_list = [traj_file] + [os.path.join(self.phase1_dir, name) for name in [phase1_name, \
+            phase1_name + '_processing']]
+
+        for file_path in file_list:
+            if not os.path.isfile(file_path):
+                continue
+
+            try:
+                traj = loadPickle(*os.path.split(file_path))
+            except Exception:
+                continue
+
+            if getattr(traj, 'traj_id', None) != traj_id:
+                continue
+
+            # Compare the observations if the file lists them
+            file_obs = getattr(traj, 'obs_ids', None)
+            if (file_obs is not None) and obs_ids \
+                and (set(list(file_obs) + list(getattr(traj, 'ign_obs_ids', None) or [])) != set(obs_ids)):
+                continue
+
+            return True
+
+        return False
 
 
 
@@ -2750,8 +2792,8 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return
 
-        for traj_id, traj_file_path, _ in self.trajectory_db.getImportingTrajectories():
-            if trajPayloadExists(self.output_dir, traj_file_path):
+        for traj_id, traj_file_path, obs_ids in self.trajectory_db.getImportingTrajectories():
+            if self._installedPayloadMatches(traj_id, traj_file_path, obs_ids):
                 if self.trajectory_db.activateImportedTrajectory(traj_id):
                     log.info("{:s} is installed, activating it".format(str(traj_id)))
 
@@ -2904,13 +2946,8 @@ class RMSDataHandle(object):
                     merged_rejected_ids.update(getattr(self.trajectory_db, 'rejected_traj_ids', ()))
 
                     # Activate any merged rows whose files are already present on disk
-                    for acc_tid, acc_rel in getattr(self.trajectory_db, 'merged_traj_paths', ()):
-                        if not acc_rel:
-                            continue
-                        acc_file = os.path.join(self.output_dir, acc_rel)
-                        acc_ph1 = os.path.join(self.phase1_dir, \
-                            '{}_trajectory.pickle'.format(os.path.basename(os.path.dirname(acc_file))))
-                        if os.path.isfile(acc_file) or os.path.isfile(acc_ph1):
+                    for acc_tid, acc_rel, acc_obs in getattr(self.trajectory_db, 'merged_traj_paths', ()):
+                        if acc_rel and self._installedPayloadMatches(acc_tid, acc_rel, acc_obs):
                             self.trajectory_db.activateImportedTrajectory(acc_tid)
 
                     # Mark only the observations of accepted child trajectories as paired
