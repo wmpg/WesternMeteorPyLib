@@ -2023,6 +2023,43 @@ def testDiskScanHoldsTheImportLock(tmp_path):
 
 
 
+def testDiskScanDoesNotRetireAClaimedRow(tmp_path):
+    """ A row without files on disk which the Monte Carlo dispatch claims while the disk scan runs is not
+        retired by the scan, and its observations stay paired.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    obs = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+    _addTrajRow(dh, 'T1', jdt, status=1, rel_path=rel, obs_ids=obs)
+    dh.observations_db.addPairedObservations(obs, [jdt]*2)
+
+    # The dispatch claims the row and moves its input to a node after the scan read it
+    get_basics = dh.trajectory_db.getTrajBasics
+
+    def _getAndClaim(*args, **kwargs):
+        rows = get_basics(*args, **kwargs)
+        dh.trajectory_db.markBeingProcessed('T1')
+        return rows
+
+    dh.trajectory_db.getTrajBasics = _getAndClaim
+    dh.updateTrajectoryDatabase(dt_range=(datetime.datetime(2026, 12, 10, tzinfo=datetime.timezone.utc), \
+        datetime.datetime(2026, 12, 12, tzinfo=datetime.timezone.utc)))
+
+    assert dh.trajectory_db.getTrajStatus('T1') == 2
+    assert all(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testPhase1UploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
     """ An uploaded phase1 input which cannot be copied into the queue is kept under its upload name and is
         imported on the next pass.

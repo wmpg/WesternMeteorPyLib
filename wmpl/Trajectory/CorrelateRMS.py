@@ -1307,6 +1307,12 @@ class RMSDataHandle(object):
                 #   one (data/data/trajectories/...), so every trajectory looks missing and is deleted
                 traj_path = traj['traj_file_path']
                 if not os.path.isfile(traj_path) and not os.path.isfile(ph1_path):
+
+                    # Retire the row only if it is still active, as the Monte Carlo dispatch may have claimed
+                    #   it and moved its input away since it was read
+                    if not self.trajectory_db.removeTrajectoryById(traj['traj_id'], only_active=True):
+                        continue
+
                     log.info('    removing nonexistent traj {} {} from database'.format( \
                         jd2Date(traj["jdt_ref"], dt_obj=True).strftime("%Y%m%d_%H%M%S.%f"), \
                         traj["traj_file_path"]))

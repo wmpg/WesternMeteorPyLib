@@ -1098,7 +1098,7 @@ class TrajectoryDatabase(object):
 
 
 
-    def removeTrajectoryById(self, traj_id, failed=False, verbose=False):
+    def removeTrajectoryById(self, traj_id, failed=False, only_active=False, verbose=False):
         """ Mark a trajectory removed, matching on the traj_id. If an entry exists, its status is updated
             to 0.
 
@@ -1107,6 +1107,8 @@ class TrajectoryDatabase(object):
 
         Keyword arguments:
             failed: [bool] Remove the trajectory from the fails list if True. False by default.
+            only_active: [bool] Remove the trajectory only if it is active (status=1), and not if it was
+                claimed for processing, returning False then. False by default.
             verbose: [bool] Log the removal. False by default.
 
         Return:
@@ -1123,7 +1125,11 @@ class TrajectoryDatabase(object):
         table_name = 'failed_trajectories' if failed else 'trajectories'
         for retry in range(10):
             try:
-                self.dbhandle.execute("update {} set status=0 where traj_id=?".format(table_name), (traj_id,))
+                cur = self.dbhandle.execute("update {} set status=0 where traj_id=?{}".format(table_name, \
+                    " and status=1" if only_active else ""), (traj_id,))
+                if only_active and (cur.rowcount == 0):
+                    self.dbhandle.commit()
+                    return False
                 if not failed:
                     self.dbhandle.execute('delete from rejected_obs where traj_id=?', (traj_id,))
                 self.dbhandle.commit()
