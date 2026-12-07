@@ -48,6 +48,22 @@ def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
         return False
 
 
+def writeTextAtomic(file_path, text):
+    """ Write a text file through a temporary file which then replaces it, so an interruption never leaves
+        the file truncated.
+
+    Arguments:
+        file_path: [str] Path to the file.
+        text: [str] Text to write.
+    """
+
+    tmp_path = file_path + '.tmp'
+    with open(tmp_path, 'w') as f:
+        f.write(text)
+    os.replace(tmp_path, file_path)
+
+
+
 def lockFile(lock_path, wait=False):
     """ Take an exclusive lock on a file, so that only one process at a time runs a section of code. The lock
         is released when the returned file is closed or the process ends.

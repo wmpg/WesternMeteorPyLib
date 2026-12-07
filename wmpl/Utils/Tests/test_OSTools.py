@@ -6,7 +6,7 @@ import os
 import threading
 import time
 
-from wmpl.Utils.OSTools import lockFile, unlockFile, safeCopyOrMove
+from wmpl.Utils.OSTools import lockFile, unlockFile, safeCopyOrMove, writeTextAtomic
 
 
 
@@ -70,3 +70,24 @@ def testSafeCopyLeavesNoPartialFile(tmp_path, monkeypatch):
     assert not safeCopyOrMove('a.pickle', src_dir, targ_dir, move=True)
     assert os.listdir(targ_dir) == []
     assert os.path.isfile(os.path.join(src_dir, 'a.pickle'))
+
+
+
+def testWriteTextAtomicKeepsTheOldFileOnFailure(tmp_path, monkeypatch):
+    """ An interrupted atomic write leaves the old content of the file in place. """
+
+    file_path = os.path.join(str(tmp_path), 'receipts.txt')
+    writeTextAtomic(file_path, 'a\nb\n')
+    assert open(file_path).read() == 'a\nb\n'
+
+    # Fail at the replacement of the file
+    def _failReplace(src, dst):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, 'replace', _failReplace)
+    try:
+        writeTextAtomic(file_path, 'c\n')
+    except KeyboardInterrupt:
+        pass
+
+    assert open(file_path).read() == 'a\nb\n'

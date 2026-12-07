@@ -928,6 +928,7 @@ def testUpdateTrajectoryDatabaseKeepsTrajectoriesWithARelativePath(tmp_path, mon
     # Only the attributes updateTrajectoryDatabase reads
     dh = RMSDataHandle.__new__(RMSDataHandle)
     dh.output_dir = 'data'
+    dh.db_dir = 'data'
     dh.phase1_dir = os.path.join('data', 'phase1')
     dh.trajectory_db = trajdb
     dh.observations_db = None

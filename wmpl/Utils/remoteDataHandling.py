@@ -37,6 +37,7 @@ from configparser import ConfigParser
 import paramiko
 
 from wmpl.Utils.Pickling import loadPickle
+from wmpl.Utils.OSTools import writeTextAtomic
 
 
 log = logging.getLogger("wmpl_logger")
@@ -740,9 +741,9 @@ class RemoteDataHandler(object):
                         except Exception:
                             pass
 
+            # Replace the receipt file atomically, so an interruption never leaves it truncated
             if receipt_list:
-                with open(receipt_file, 'w') as f:
-                    f.write('\n'.join(receipt_list) + '\n')
+                writeTextAtomic(receipt_file, '\n'.join(receipt_list) + '\n')
 
             if num_received > 0:
                 self._touchHeartbeatOpen()
@@ -1078,8 +1079,7 @@ class RemoteDataHandler(object):
 
             # Rewrite the receipt list with only pending or failed items
             if remaining_names:
-                with open(receipt_file, 'w') as f:
-                    f.write('\n'.join(remaining_names) + '\n')
+                writeTextAtomic(receipt_file, '\n'.join(remaining_names) + '\n')
                 log.info("{:d} processed {:s} remaining for next upload".format(len(remaining_names), \
                     datatype))
             else:

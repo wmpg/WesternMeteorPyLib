@@ -1993,6 +1993,36 @@ def testUploadsAreImportedByOneProcessAtATime(tmp_path):
 
 
 
+def testDiskScanHoldsTheImportLock(tmp_path):
+    """ The database is matched to the disk while holding the lock which keeps an import of another process
+        from installing a solution in between.
+    """
+
+    from wmpl.Utils.OSTools import lockFile, unlockFile
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    # Record whether another process could take the import lock during the scan
+    lock_free = []
+
+    def _scan(dt_range=None, verbose=False):
+        locked, lock_file = lockFile(os.path.join(dh.db_dir, '.import.lock'))
+        lock_free.append(locked)
+        unlockFile(lock_file)
+
+    dh._updateTrajectoryDatabase = _scan
+    dh.updateTrajectoryDatabase(dt_range=(datetime.datetime(2026, 12, 1), datetime.datetime(2026, 12, 2)))
+
+    assert lock_free == [False]
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testPhase1UploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
     """ An uploaded phase1 input which cannot be copied into the queue is kept under its upload name and is
         imported on the next pass.

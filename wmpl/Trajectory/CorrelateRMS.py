@@ -1255,6 +1255,25 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return
 
+        # Match the database to the disk in one process at a time with the imports and the publication of
+        #   solutions, so another solution of the same meteor cannot be installed between the checks and the
+        #   changes
+        _, lock_file = self.lockPublication()
+        try:
+            self._updateTrajectoryDatabase(dt_range=dt_range, verbose=verbose)
+        finally:
+            self.unlockPublication(lock_file)
+
+
+
+    def _updateTrajectoryDatabase(self, dt_range=None, verbose=False):
+        """ Match the trajectory database to the disk, see updateTrajectoryDatabase().
+
+        Keyword arguments:
+            dt_range: [list] Range of (beg, end) datetime objects to check. None by default.
+            verbose: [bool] Log added trajectories. False by default.
+        """
+
         if dt_range is None:
             dt_beg, dt_end = self.dt_range
         else:
