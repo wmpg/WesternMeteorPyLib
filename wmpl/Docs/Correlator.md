@@ -215,9 +215,12 @@ The GMN server runs two processes at the same time, one finding and solving cand
 the uncertainties:
 
 ``` bash
-python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 5 --cpucores 4 --autofreq 60
-python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 2 --cpucores 8 --autofreq 60
+python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 5 --cpucores 4 --autofreq 60 --addlogsuffix
+python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 2 --cpucores 8 --autofreq 60 --maxtrajs 200 --addlogsuffix
 ```
+
+`--maxtrajs 200` keeps the Monte Carlo process from claiming more trajectories at the start of a pass
+than it finishes in about an hour, so new observations of those meteors are not held back for long.
 
 While the Monte Carlo process works on a trajectory, the other process does not rebuild it. New
 observations of that meteor are held back and added on a later pass, once the Monte Carlo solution
@@ -536,10 +539,15 @@ any child node and automatically resets its claim and requeues the `phase1` inpu
 
 ### Migrating from the JSON database
 
-The conversion is automatic and happens once. On startup, if **neither** `observations.db` **nor**
-`trajectories.db` exists in `--dbdir`, the legacy `processed_trajectories.json` **in `--dbdir`** is read
-and its recent records are copied across. When moving the databases to a new `--dbdir`, copy or link
-the JSON file there first, and make sure no old `*.db` files are in it, or the conversion is skipped.
+The conversion is automatic and happens once. On startup of a stage other than the Monte Carlo one, if
+`observations.db` in `--dbdir` is missing, holds no observations, or records an unfinished conversion,
+the legacy `processed_trajectories.json` **in `--dbdir`** is read and its recent records are copied
+across. The conversion is marked in progress before the JSON file is read and done at the end, so an
+interrupted conversion runs again on the next start. If the JSON file (and its `.bak` copy) cannot be
+read, the correlator stops with an error instead of solving the whole window again. When moving the
+databases to a new `--dbdir`, copy or link the JSON file there first, and make sure no old `*.db` files
+are in it, or the conversion is skipped. Start the `--mcmode 5` job first and the `--mcmode 2` job once
+the log reports the conversion done.
 
 Only the lookback window is copied, which is five days under a plain `-a`, and only the paired
 observations and the failed trajectories. The successful trajectories of that window are added to
@@ -665,9 +673,10 @@ else falls through to the full pipeline and logs its stage as `MIXED`.
 window, so earlier observations look unpaired. Backfill with `CorrelateDB --action copy` over the
 period first.
 
-**The JSON database was not migrated.** Migration only runs when neither `observations.db` nor
-`trajectories.db` exists. Once either is present the JSON file is ignored; use
-`CorrelateDB --action copy` to bring records across afterwards.
+**The JSON database was not migrated.** Migration only runs while `observations.db` holds no
+observations and no finished conversion. Once it does, the JSON file is ignored; use
+`CorrelateDB --action copy` to bring records across afterwards. Stop the correlator first, or copy into
+a separate `--dbdir`: the copy marks the observations of the period paired.
 
 **`*.db-wal` files are left after a crash.** Leave them alone and restart. Deleting them discards a
 transaction SQLite is able to finish on its own.

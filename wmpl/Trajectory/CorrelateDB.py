@@ -446,7 +446,7 @@ class ObservationsDatabase(object):
             for retry in range(10):
                 try:
                     self.dbhandle.executemany( \
-                        'insert or replace into paired_obs values (?, ?, ?)', rows)
+                        'insert or ignore into paired_obs values (?, ?, ?)', rows)
                     self.dbhandle.commit()
                     return True
                 except sqlite3.OperationalError as e:
@@ -471,13 +471,15 @@ class ObservationsDatabase(object):
                     batch.append((obs_id, datetime2JD(obs_date), 1))
                     i += 1
                     if len(batch) >= batch_size:
-                        _flushBatch(batch)
+                        if not _flushBatch(batch):
+                            raise sqlite3.OperationalError("unable to copy the legacy observations")
                         batch = []
                     if (i%100000) == 0:
                         log.info('moved {} observations'.format(i))
 
         if batch:
-            _flushBatch(batch)
+            if not _flushBatch(batch):
+                raise sqlite3.OperationalError("unable to copy the legacy observations")
         self._commitObsDatabase()
         log.info('done - moved {} observations'.format(i))
         log.info('-----------------------------')
@@ -1253,7 +1255,7 @@ class TrajectoryDatabase(object):
         for rw in rows:
             trajs.append({'jdt_ref': rw[0], 'traj_id': rw[1], \
                 'traj_file_path': os.path.join(output_dir, rw[2]), \
-                'obs_ids': json.loads(rw[3]), 'ign_obs_ids': json.loads(rw[4])})
+                'obs_ids': json.loads(rw[3] or '[]'), 'ign_obs_ids': json.loads(rw[4] or '[]')})
         return trajs
 
 

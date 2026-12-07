@@ -288,6 +288,78 @@ def testOverlapCleanupProtectsClaimedTrajObservations(tmp_path):
 
 
 
+def testOverlapCleanupFindsTrajectoriesWithOthersBetweenThem(tmp_path):
+    """ Two trajectories sharing observations are found also when another trajectory lies between them in
+        time.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+    jdt = datetime2JD(datetime.datetime(2026, 12, 1, 0, 0, 0, tzinfo=datetime.timezone.utc))
+
+    obs_a = 'CA0001_20261201-000000.000000_0001'
+    obs_b = 'CA0002_20261201-000000.000000_0002'
+    obs_c = 'CA0003_20261201-000000.000000_0003'
+    obs_x = 'CA0004_20261201-000000.000000_0004'
+    obs_y = 'CA0005_20261201-000000.000000_0005'
+
+    # A/B and A/B/C are the same meteor, X/Y is another meteor between them in time
+    for idx, (tid, jdt_i, obs_list) in enumerate([ \
+            ('AB', jdt, [obs_a, obs_b]), \
+            ('XY', jdt + 1e-6, [obs_x, obs_y]), \
+            ('ABC', jdt + 2e-6, [obs_a, obs_b, obs_c])]):
+        longname = '20261201_000000.00{:d}_CA'.format(idx + 1)
+        rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+            '20261201_000000_trajectory.pickle')
+        savePickle(_fakeTraj(tid, longname, jdt_i, obs_ids=obs_list, phase_1_only=False), \
+            os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
+        _addTrajRow(dh, tid, jdt_i, status=1, phase_1_only=0, rel_path=rel, obs_ids=obs_list)
+
+    dh.observations_db.addPairedObservations([obs_a, obs_b, obs_c, obs_x, obs_y], [jdt]*5)
+    dt0 = datetime.datetime(2026, 11, 30, tzinfo=datetime.timezone.utc)
+    dt1 = datetime.datetime(2026, 12, 2, tzinfo=datetime.timezone.utc)
+    dh.updateTrajectoryDatabase(dt_range=(dt0, dt1))
+
+    # The smaller solution of the meteor is removed, the other two stay
+    assert dh.trajectory_db.getTrajStatus('AB') == 0
+    assert dh.trajectory_db.getTrajStatus('XY') == 1
+    assert dh.trajectory_db.getTrajStatus('ABC') == 1
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testRemoveTrajectoryAlsoRemovesFolderMovedByMonteCarlo(tmp_path):
+    """ Removing a trajectory through an object read before a Monte Carlo run moved its folder also
+        removes the folder the database points to, so the disk scan does not restore it.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+    jdt = datetime2JD(datetime.datetime(2026, 12, 1, 0, 0, 0, tzinfo=datetime.timezone.utc))
+
+    # The folder before and after the Monte Carlo run
+    old_name, new_name = '20261201_000000.001_CA', '20261201_000000.002_CA'
+    old_rel, new_rel = [os.path.join('trajectories', '2026', '202612', '20261201', name, \
+        '20261201_000000_trajectory.pickle') for name in (old_name, new_name)]
+    savePickle(_fakeTraj('TMC', new_name, jdt, phase_1_only=False), \
+        os.path.join(dh.output_dir, os.path.dirname(new_rel)), os.path.basename(new_rel))
+    _addTrajRow(dh, 'TMC', jdt, status=1, phase_1_only=0, rel_path=new_rel)
+
+    # Remove through the object which still points at the old folder
+    stale = TrajectoryReduced(None, json_dict={'jdt_ref': jdt, 'traj_id': 'TMC', \
+        'traj_file_path': os.path.join(dh.output_dir, old_rel)})
+    dh.removeTrajectory(stale)
+
+    assert dh.trajectory_db.getTrajStatus('TMC') == 0
+    assert not os.path.isdir(os.path.dirname(os.path.join(dh.output_dir, new_rel)))
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testSplitStageRebuildRetainsOldSolutionOnFailureAndReplacesOnSuccess(tmp_path):
     """ With mcmode=4 the old trajectory is preserved across handoff, mcmode=1 deletes it only on success. """
 

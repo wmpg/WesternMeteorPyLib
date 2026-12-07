@@ -19,7 +19,7 @@ from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase
     DummyTrajReduced
 from wmpl.Trajectory.CorrelateEngine import TrajectoryConstraints, TrajectoryCorrelator, MCMODE_SIMPLE, \
     MCMODE_PHASE2
-from wmpl.Trajectory.CorrelateRMS import RMSDataHandle
+from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, DatabaseJSON
 from wmpl.Utils.TrajConversions import datetime2JD
 
 
@@ -377,6 +377,81 @@ def testStep1bDeferredRebuildKeepsGoodTrajectoryAndReplacesOnSuccess(monkeypatch
 
 
 
+def testStep1bPartialRebuildCandidateKeepsExistingTrajectory(monkeypatch):
+    """ A new observation which pairs better with one observation of an existing trajectory than the
+        trajectory's own observations pair with each other does not form a second trajectory sharing that
+        observation.
+    """
+
+    monkeypatch.setattr(CE, 'PlaneIntersection', lambda o1, o2: _PI(10.0, 0.0, 0.0))
+
+    # Existing trajectory A/B, new observation D pairs with A at a larger angle and does not pair with B
+    d = _MetObs('HR000D', 0.10)
+    a = _MetObs('HR000A', 0.30)
+    b = _MetObs('HR000B', 0.50)
+    pair_table = {frozenset(['HR000D', 'HR000A']): _PI(25.0, 120.0, 40.0), \
+        frozenset(['HR000A', 'HR000B']): _PI(10.0, 20.0, 12.0)}
+
+    traj_ab = _TrajReduced('T_HR000A_HR000B', [a, b])
+    dh = _FakeDH([d, a, b], {traj_ab.traj_id: traj_ab}, [a.id, b.id])
+    tc = _makeCorrelator(dh, pair_table)
+
+    for _ in range(2):
+        _runPass(dh, tc)
+        assert list(dh.trajs.keys()) == ['T_HR000A_HR000B']
+        assert d.id not in dh.paired
+
+
+
+def testStep1bDeferredLegacyAugmentationHoldsBackNewObservations(monkeypatch):
+    """ The new observations of a legacy trajectory, whose augmentation is deferred because a Monte Carlo
+        run claimed it during step 1b, are held back instead of forming a second trajectory.
+    """
+
+    monkeypatch.setattr(CE, 'PlaneIntersection', lambda o1, o2: _PI(10.0, 0.0, 0.0))
+
+    a = _MetObs('HR000A', 0.10)
+    b = _MetObs('HR000B', 0.20)
+    d = _MetObs('HR000D', 0.30)
+    e = _MetObs('HR000E', 0.40)
+    pi = _PI(20.0, 20.0, 12.0)
+    pair_table = {frozenset(p): pi for p in [('HR000A', 'HR000B'), ('HR000A', 'HR000D'), \
+        ('HR000A', 'HR000E'), ('HR000B', 'HR000D'), ('HR000B', 'HR000E'), ('HR000D', 'HR000E')]}
+
+    # Legacy trajectory without a candidate ID, not claimed when step 1b starts
+    traj_ab = _TrajReduced('T_LEGACY', [a, b])
+    traj_ab.cand_id = None
+    dh = _FakeDH([a, b, d, e], {traj_ab.traj_id: traj_ab}, [a.id, b.id])
+    tc = _makeCorrelator(dh, pair_table)
+    solve_ok = tc.solveTrajectory
+
+    # The Monte Carlo stage claims the legacy trajectory before its augmentation is saved
+    def _solve(traj, mc_runs, mcmode=None, matched_obs=None, orig_traj=None, verbose=False):
+        if (orig_traj is not None) and (orig_traj.traj_id == 'T_LEGACY'):
+            tc.last_solve_deferred = True
+            dh.log.append(('deferred', orig_traj.traj_id))
+            return False
+        return solve_ok(traj, mc_runs, mcmode=mcmode, matched_obs=matched_obs, orig_traj=orig_traj, \
+            verbose=verbose)
+
+    tc.solveTrajectory = _solve
+
+    # The full trajectory of the legacy path needs the number of Monte Carlo runs
+    orig_load = dh.loadFullTraj
+
+    def _load(traj_reduced):
+        traj = orig_load(traj_reduced)
+        traj.mc_runs = 10
+        return traj
+
+    dh.loadFullTraj = _load
+
+    assert _runPass(dh, tc) == [('deferred', 'T_LEGACY')]
+    assert list(dh.trajs.keys()) == ['T_LEGACY']
+    assert (d.id not in dh.paired) and (e.id not in dh.paired)
+
+
+
 def testMarkTrajAsProcessedChecksTrajIdAndPreMCSupersession(tmp_path):
     """ markTrajAsProcessed leaves a rebuilt trajectory's phase1 input intact when sharing a folder name,
         and solveTrajectory skips Monte Carlo before running if superseded.
@@ -570,6 +645,37 @@ def testObservationsMigrationAndCorrelateDBCLI(tmp_path):
         capture_output=True, text=True)
     assert res_purge.returncode == 0
     assert 'removed 1 trajectories' in res_purge.stdout
+
+
+
+def testJsonMigrationDecidedByObservationsDatabase(tmp_path):
+    """ The JSON migration still runs when the Monte Carlo stage created trajectory rows first, and a JSON
+        database that cannot be read is reported without its backup overwriting it.
+    """
+
+    root = str(tmp_path)
+
+    # Trajectory rows written by a Monte Carlo stage started first do not cancel the migration
+    trajdb = TrajectoryDatabase(root)
+    jd_in = datetime2JD(datetime.datetime(2026, 11, 28, 12, 0, 0, tzinfo=datetime.timezone.utc))
+    trajdb.addTrajectory(_makeTraj(root, jd_in, 'MC_FIRST', 'm1', ['US0001_20261128-120000.000000']))
+    trajdb.closeTrajDatabase()
+    assert RMSDataHandle.sqliteDatabasesEmpty(None, root) is True
+
+    # An empty observations database without a recorded state still needs the migration
+    obsdb = ObservationsDatabase(root)
+    obsdb.closeObsDatabase()
+    assert RMSDataHandle.sqliteDatabasesEmpty(None, root) is True
+
+    # A damaged JSON file is reported as not loaded, and its backup does not overwrite it
+    json_path = os.path.join(root, 'processed_trajectories.json')
+    with open(json_path, 'w') as f:
+        f.write('{"paired_obs": {"US0001": [')
+    with open(json_path + '.bak', 'w') as f:
+        f.write('{"paired_obs": {"US0001": [')
+    assert DatabaseJSON(json_path).load_ok is False
+    with open(json_path) as f:
+        assert f.read() == '{"paired_obs": {"US0001": ['
 
 
 

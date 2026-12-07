@@ -191,10 +191,19 @@ class DatabaseJSON(object):
         self.failed_trajectories = {}
 
         # Load the database from a JSON file
-        self.load(verbose=verbose)
+        self.load_ok = self.load(verbose=verbose)
+
+
 
     def load(self, verbose=False):
-        """ Load the database from a JSON file. """
+        """ Load the database from a JSON file, or from its backup if the file is damaged.
+
+        Keyword arguments:
+            verbose: [bool] Verbose logging. False by default.
+
+        Return:
+            [bool] True if the file or its backup was loaded, False otherwise.
+        """
 
         # location of last backup of the database, in case we need to use it
         db_bak_file_path = self.db_file_path + ".bak"
@@ -215,8 +224,7 @@ class DatabaseJSON(object):
 
                 try:
                     if os.path.exists(db_bak_file_path):
-                        shutil.copy2(db_bak_file_path, self.db_file_path)
-                        self.__dict__ = json.load(open(self.db_file_path))
+                        self.__dict__ = json.load(open(db_bak_file_path))
                         db_is_ok = True
 
                 except Exception:
@@ -239,8 +247,13 @@ class DatabaseJSON(object):
                     # Set the trajectory dictionary
                     setattr(self, traj_dict_str, trajectories_obj_dict)
 
+        else:
+            db_is_ok = False
+
         # do this here because the object dict is overwritten during the load operation above
         self.verbose = verbose
+
+        return db_is_ok
 
 
 class MeteorPointRMS(object):
@@ -544,17 +557,23 @@ class RMSDataHandle(object):
 
         if mcmode != MCMODE_PHASE2:
 
-            # No need to load the legacy JSON file if we already have the sqlite databases with records. Empty
-            #   databases do not count, e.g. the one created by a Monte Carlo stage started first
-            if self.sqliteDatabasesEmpty(db_dir) and os.path.isfile(database_path):
+            # Convert the legacy JSON database if the migration has not finished yet, marking it in progress
+            #   first so an interrupted conversion is run again on the next start
+            migrate_json = self.sqliteDatabasesEmpty(db_dir) and os.path.isfile(database_path)
+            self.observations_db = ObservationsDatabase(db_dir)
+            self.old_db = None
+            if migrate_json:
+                self.observations_db.setMigrationState('in_progress')
                 log.info("Loading old JSON database: {:s}".format(database_path))
                 self.old_db = DatabaseJSON(database_path, verbose=self.verbose)
-            else:
-                self.old_db = None
 
-            self.observations_db = ObservationsDatabase(db_dir)
-            if self.old_db is not None:
-                self.observations_db.setMigrationState('in_progress')
+                # Stop if the JSON database cannot be read, as solving without it would duplicate every
+                #   trajectory in the lookback window
+                if not self.old_db.load_ok:
+                    log.error("The JSON database {:s} could not be loaded, fix or remove it and " \
+                        "restart".format(database_path))
+                    raise RuntimeError("unable to load the JSON database {:s}".format(database_path))
+
             if hasattr(self.old_db, 'paired_obs'):
                 # Copy any legacy paired obs data into sqlite
                 self.observations_db.copyObsJsonRecords(self.old_db.paired_obs, dt_range)
@@ -745,12 +764,14 @@ class RMSDataHandle(object):
         if older_than != 0:
             archdate = datetime.datetime.now(datetime.timezone.utc) - relativedelta(months=older_than)
             if self.dt_range:
-                archdate = min(archdate, self.dt_range[0])
+                archdate = min(archdate, self.dt_range[0] - datetime.timedelta(days=2))
             arch_prefix = archdate.strftime("%Y%m")
         else:
             archdate = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=21)
+
+            # Keep the day before the window, as its folders are loaded with the window
             if self.dt_range:
-                archdate = min(archdate, self.dt_range[0])
+                archdate = min(archdate, self.dt_range[0] - datetime.timedelta(days=2))
             arch_prefix = None
         archdate_jd = datetime2JD(archdate)
 
@@ -1306,11 +1327,28 @@ class RMSDataHandle(object):
                 and not isinstance(row.obs_ids[0], int), axis=1)
             traj_df = traj_df[traj_df.validrow]
 
-            # Now add a column containing the next trajectory's observations
-            traj_df['obs_ids_next'] = traj_df.obs_ids.shift(-1)
-            traj_df['ign_obs_ids_next'] = traj_df.ign_obs_ids.shift(-1)
-            traj_df['traj_id_next'] = traj_df.traj_id.shift(-1)
-            traj_df['traj_path_next'] = traj_df.traj_file_path.shift(-1)
+            # Pair each trajectory with the next one in time and with every other trajectory that shares an
+            #   observation with it, as trajectories of other meteors may fall between them
+            traj_df = traj_df.reset_index(drop=True)
+            pair_idx = set((i, i + 1) for i in range(len(traj_df) - 1))
+            obs_rows = {}
+            for i, obs_ids in enumerate(traj_df.obs_ids):
+                for obs_id in obs_ids:
+                    obs_rows.setdefault(obs_id, []).append(i)
+            for rows in obs_rows.values():
+                for a in range(len(rows)):
+                    for b in range(a + 1, len(rows)):
+                        pair_idx.add((min(rows[a], rows[b]), max(rows[a], rows[b])))
+            pair_idx = sorted(pair_idx)
+
+            # Put the later trajectory of each pair into the columns of the next trajectory
+            second_df = traj_df.loc[[p[1] for p in pair_idx]].reset_index(drop=True)
+            traj_df = traj_df.loc[[p[0] for p in pair_idx]].reset_index(drop=True)
+            traj_df['obs_ids_next'] = second_df.obs_ids
+            traj_df['ign_obs_ids_next'] = second_df.ign_obs_ids
+            traj_df['traj_id_next'] = second_df.traj_id
+            traj_df['traj_path_next'] = second_df.traj_file_path
+            removed_ids = set()
 
             # Get a list of any trajectories with exactly the same observations.
             #   Then remove whichever one isn't on disk
@@ -1318,16 +1356,24 @@ class RMSDataHandle(object):
             log.info('  - looking for exact matches by observation id')
             same_obs = traj_df.query('obs_ids == obs_ids_next')
             for idx, rw in same_obs.iterrows():
+
+                # Skip pairs with a trajectory removed earlier in this loop
+                if (rw.traj_id in removed_ids) or (rw.traj_id_next in removed_ids):
+                    traj_df.drop(idx, inplace=True)
+                    continue
+
                 # First check that both trajectories exist on disk. If either traj doesn't exist on disk
                 #   remove it from the database and move onto the next row
                 if not os.path.isfile(rw.traj_file_path):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id))
                     self.trajectory_db.removeTrajectoryById(rw.traj_id)
+                    removed_ids.add(rw.traj_id)
                     traj_df.drop(idx, inplace=True)
                     continue
                 if not os.path.isfile(rw.traj_path_next):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id_next))
                     self.trajectory_db.removeTrajectoryById(rw.traj_id_next)
+                    removed_ids.add(rw.traj_id_next)
                     traj_df.drop(idx, inplace=True)
                     continue
 
@@ -1346,12 +1392,14 @@ class RMSDataHandle(object):
                         remove_path = rw.traj_file_path
                     log.info('   - removing duplicate trajectory {} from database'.format(remove_id))
                     self.trajectory_db.removeTrajectoryById(remove_id)
+                    removed_ids.add(remove_id)
                 else:
                     # If the locations are different, remove the first one
                     remove_id = rw.traj_id
                     remove_path = rw.traj_file_path
                     log.info('   - removing duplicate trajectory {} from database'.format(remove_id))
                     self.trajectory_db.removeTrajectoryById(remove_id)
+                    removed_ids.add(remove_id)
                     log.info('    - and removing files from {}'.format(remove_path))
                     shutil.rmtree(os.path.split(remove_path)[0], ignore_errors=True)
                     if os.path.isfile(remove_path):
@@ -1376,8 +1424,6 @@ class RMSDataHandle(object):
                     traj_df['overlapids'] = traj_df.apply(lambda row: atleastOneObs(row.obs_ids, \
                         row.obs_ids_next), axis=1)
                     common_obs = traj_df[traj_df.overlapids]
-
-                    removed_ids = set()
 
                     for idx, rw in common_obs.iterrows():
 
@@ -1909,8 +1955,8 @@ class RMSDataHandle(object):
 
 
     def sqliteDatabasesEmpty(self, db_dir):
-        """ Check whether the observation and trajectory databases are missing, hold no records, or have an
-            unfinished JSON migration, i.e. whether the legacy JSON database still needs to be converted.
+        """ Check whether the legacy JSON database still needs to be converted. Only the observations
+            database is checked, as the Monte Carlo stage never opens it but may add trajectory rows first.
 
         Arguments:
             db_dir: [str] Folder of the databases.
@@ -1920,41 +1966,33 @@ class RMSDataHandle(object):
         """
 
         obs_db_path = os.path.join(db_dir, 'observations.db')
-        if os.path.isfile(obs_db_path):
-            try:
-                con = sqlite3.connect(obs_db_path)
-                rws = con.execute("select count(name) from sqlite_master where type='table' and name=?", \
-                    ('migration_meta',)).fetchall()
-                if rws[0][0]:
-                    row = con.execute( \
-                        "select value from migration_meta where key='json_migrated'").fetchone()
-                    if row is not None:
-                        con.close()
-                        return row[0] != 'done'
-                con.close()
-            except Exception:
-                return False
+        if not os.path.isfile(obs_db_path):
+            return True
 
-        for db_name, tables in [('observations.db', ['paired_obs']), \
-                ('trajectories.db', ['trajectories', 'failed_trajectories'])]:
+        try:
+            con = sqlite3.connect(obs_db_path)
 
-            db_path = os.path.join(db_dir, db_name)
-            if not os.path.isfile(db_path):
-                continue
+            # A recorded migration state decides
+            rws = con.execute("select count(name) from sqlite_master where type='table' and name=?", \
+                ('migration_meta',)).fetchall()
+            if rws[0][0]:
+                row = con.execute("select value from migration_meta where key='json_migrated'").fetchone()
+                if row is not None:
+                    con.close()
+                    return row[0] != 'done'
 
-            try:
-                con = sqlite3.connect(db_path)
-                for table_name in tables:
-                    rws = con.execute("select count(name) from sqlite_master where type='table' and name=?", \
-                        (table_name,)).fetchall()
-                    if rws[0][0] and con.execute('select count(*) from {}'.format(table_name)).fetchone()[0]:
-                        con.close()
-                        return False
-                con.close()
-            except Exception:
-                return False
+            # Otherwise migrate only into an empty observations database
+            rws = con.execute("select count(name) from sqlite_master where type='table' and name=?", \
+                ('paired_obs',)).fetchall()
+            num_obs = 0
+            if rws[0][0]:
+                num_obs = con.execute('select count(*) from paired_obs').fetchone()[0]
+            con.close()
 
-        return True
+        except Exception:
+            return False
+
+        return num_obs == 0
 
 
 
@@ -2237,6 +2275,24 @@ class RMSDataHandle(object):
                 log.warning('unable to remove {}'.format(traj_dir))
             else:
                 log.info('removed {} from disk'.format(traj_dir))
+
+        # Also remove the folder the database points to, if a Monte Carlo run moved the trajectory since
+        #   the given object was read, so the disk scan does not restore the removed trajectory
+        traj_id = getattr(traj_reduced, 'traj_id', None)
+        if (traj_id is not None) and (self.trajectory_db is not None):
+            for traj_row in self.trajectory_db.getTrajById(self.output_dir, traj_id):
+                cur_path = traj_row['traj_file_path']
+                if (cur_path == traj_reduced.traj_file_path) or (not os.path.isfile(cur_path)):
+                    continue
+
+                # Remove the folder only if its pickle belongs to this trajectory
+                try:
+                    cur_traj = loadPickle(*os.path.split(cur_path))
+                except Exception:
+                    continue
+                if getattr(cur_traj, 'traj_id', None) == traj_id:
+                    shutil.rmtree(os.path.dirname(cur_path), ignore_errors=True)
+                    log.info('removed {} from disk'.format(os.path.dirname(cur_path)))
 
         self.trajectory_db.removeTrajectoryById(traj_reduced.traj_id)
 

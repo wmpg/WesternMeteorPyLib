@@ -1812,6 +1812,7 @@ class TrajectoryCorrelator(object):
                                 traj_full.cand_id = cand_id
                                 traj_reduced.cand_id = cand_id
                                 augment_mcmode = MCMODE_PHASE1 | (self.dh.mc_mode & MCMODE_PHASE2)
+                                self.last_solve_deferred = False
                                 successful_traj_fit = self.solveTrajectory(traj_full, traj_full.mc_runs, \
                                     mcmode=augment_mcmode, matched_obs=candidate_observations, \
                                     orig_traj=traj_reduced, verbose=verbose)
@@ -1823,6 +1824,15 @@ class TrajectoryCorrelator(object):
                                     log.info("Remove paired observations from the processing list...")
                                     for _, met_obs_temp in candidate_observations:
                                         unpaired_observations.remove(met_obs_temp)
+
+                                # If a Monte Carlo run claimed the trajectory meanwhile, hold back the new
+                                #   observations so they do not form a second trajectory of the same meteor
+                                elif self.last_solve_deferred:
+                                    log.info("Trajectory {:s} is being processed, holding back the new " \
+                                        "observations".format(str(traj_reduced.traj_id)))
+                                    for _, met_obs in candidate_observations:
+                                        met_obs.held_back = True
+                                        met_obs.processed = True
 
                                 else:
                                     log.info("New trajectory solution failed, keeping the old trajectory...")
@@ -1978,6 +1988,16 @@ class TrajectoryCorrelator(object):
 
                                 if drop_cand:
                                     continue
+
+                                # A candidate holding only part of an existing trajectory gives those
+                                #   observations back to it, as the trajectory is kept
+                                if matched_rb is None:
+                                    for rb in pending_rebuilds:
+                                        if cand_obs_ids & rb['old_all_ids']:
+                                            traj_cand = [entry for entry in traj_cand \
+                                                if entry[1].id not in rb['old_all_ids']]
+                                    if len(set(entry[1].station_code for entry in traj_cand)) < 2:
+                                        continue
 
                                 # In candidate-only mode keep the existing trajectory until the simple
                                 #   stage actually fits the replacement, dropping only candidates that
