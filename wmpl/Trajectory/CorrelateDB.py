@@ -73,6 +73,31 @@ def splitTrajFilePath(traj_file_path):
 
     return root_path, '/'.join(parts[ind:])
 
+
+
+def trajPayloadExists(root_path, traj_file_path):
+    """ Check if the trajectory file exists, or its phase1 input waits in the queue of the output root.
+
+    Arguments:
+        root_path: [str] Output root of the correlator.
+        traj_file_path: [str] Path to the trajectory pickle relative to the output root.
+
+    Return:
+        [bool] True if the trajectory file or its queued phase1 input exists.
+    """
+
+    if os.path.isfile(os.path.join(root_path, traj_file_path)):
+        return True
+
+    # The phase1 input is named after the trajectory folder
+    phase1_name = os.path.basename(os.path.dirname(traj_file_path.replace('\\', '/'))) + '_trajectory.pickle'
+    for name in [phase1_name, phase1_name + '_processing']:
+        if os.path.isfile(os.path.join(root_path, 'phase1', name)):
+            return True
+
+    return False
+
+
 ############################################################
 # Classes to handle the Observation and Trajectory databases
 ############################################################
@@ -877,8 +902,8 @@ class TrajectoryDatabase(object):
                         return -1
 
         # A disk scan does not replace another trajectory at the same reference time which is being
-        #   processed, or which holds all observations of the one on disk and whose files exist, as the folder
-        #   on disk is then an older solution of the same meteor
+        #   processed, or which holds all observations of the one on disk and whose files or queued phase1
+        #   input exist, as the folder on disk is then an older solution of the same meteor
         if (not force_add) and (vals['jdt_ref'] is not None):
             rws = self.dbhandle.execute( \
                 'select traj_id, traj_file_path, status, obs_ids, ign_obs_ids from {} where status>=1 ' \
@@ -895,7 +920,7 @@ class TrajectoryDatabase(object):
                         return 0
                     other_obs = set(json.loads(other_obs_json or '[]') + json.loads(other_ign_json or '[]'))
                     if disk_obs and (disk_obs <= other_obs) and (other_path != new_tr_path) \
-                        and os.path.isfile(os.path.join(root_path, other_path)):
+                        and trajPayloadExists(root_path, other_path):
                         return -1
 
         if verbose:

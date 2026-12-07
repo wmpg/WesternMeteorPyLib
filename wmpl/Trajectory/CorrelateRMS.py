@@ -2712,8 +2712,14 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return
 
+        # Keep the rows if another importer has already queued the phase1 input of the trajectory
+        phase1_name = folder_name + '_trajectory.pickle'
+        for name in [phase1_name, phase1_name + '_processing']:
+            if os.path.isfile(os.path.join(self.phase1_dir, name)):
+                return
+
         # Keep the rows while another payload of the same trajectory waits to be imported
-        pending_names = [folder_name, folder_name + '_trajectory.pickle']
+        pending_names = [folder_name, phase1_name]
         for pending_dir in [os.path.join(files_dir, 'trajectories'), os.path.join(files_dir, 'phase1')]:
             try:
                 entries = os.listdir(pending_dir)

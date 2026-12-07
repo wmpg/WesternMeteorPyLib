@@ -860,6 +860,46 @@ def testDiskScanKeepsSupersetAtSameReferenceTime(tmp_path):
 
 
 
+def testDiskScanKeepsSupersetWithQueuedPhase1Input(tmp_path):
+    """ A disk scan does not replace a superset at the same reference time whose folder is missing but whose
+        phase1 input waits in the queue, while a superset with neither is replaced.
+    """
+
+    day_dir = os.path.join(str(tmp_path), 'trajectories', '2026', '202607', '20260712')
+    sub_name, sup_name = '20260712_222508.099_UK', '20260712_222508.099_UK_IE'
+    os.makedirs(os.path.join(day_dir, sub_name))
+    sub_path = os.path.join(day_dir, sub_name, loaded_traj_path)
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), sub_path)
+
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db')
+
+    # Superset A/B/C whose folder is not installed
+    sup = TrajectoryReduced(traj_file_path=sub_path)
+    sup.traj_id, sup.obs_ids, sup.ign_obs_ids = 'T_ABC', ['A', 'B', 'C'], []
+    sup.traj_file_path = os.path.join(day_dir, sup_name, loaded_traj_path)
+    assert trajdb.addTrajectory(sup) == 1
+
+    # Older subset A/B on disk at the same reference time
+    sub = TrajectoryReduced(traj_file_path=sub_path)
+    sub.traj_id, sub.obs_ids, sub.ign_obs_ids = 'T_AB', ['A', 'B'], []
+
+    # The superset is kept while its phase1 input is queued
+    phase1_dir = os.path.join(str(tmp_path), 'phase1')
+    os.makedirs(phase1_dir)
+    phase1_file = os.path.join(phase1_dir, sup_name + '_trajectory.pickle')
+    open(phase1_file, 'w').close()
+    assert trajdb.addTrajectory(sub, force_add=False) == -1
+    assert trajdb.getTrajStatus('T_ABC') == 1
+
+    # Without the phase1 input the superset row is stale and the subset on disk is added
+    os.remove(phase1_file)
+    assert trajdb.addTrajectory(sub, force_add=False) == 1
+    assert trajdb.getTrajStatus('T_AB') == 1
+
+    trajdb.closeTrajDatabase()
+
+
+
 @pytest.mark.parametrize("mc_mode", [1, 7])
 def testUpdateTrajectoryDatabaseKeepsTrajectoriesWithARelativePath(tmp_path, monkeypatch, mc_mode):
     """ A relative data path must not make live trajectories look deleted.
