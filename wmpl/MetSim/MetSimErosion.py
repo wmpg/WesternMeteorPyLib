@@ -1158,8 +1158,10 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                         new_frag_mass = parent_initial_mass*(frag_entry.mass_percent/100.0)/frag_entry.number
                         frag_entry.mass = new_frag_mass*frag_entry.number
 
-                        # Decrease the parent mass
+                        # Decrease the parent mass, which takes the shape of the shape factor again
                         frag.m -= new_frag_mass
+                        if new_frag_mass > 0:
+                            frag.m_shape = frag.m
 
                         # Create the new fragment
                         frag_new = frag.spawn_child()
@@ -1206,8 +1208,10 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                     dust_mass = frag.m*(frag_entry.mass_percent/100.0)
                     frag_entry.mass = dust_mass
 
-                    # Subtract from the parent mass
+                    # Subtract from the parent mass, which takes the shape of the shape factor again
                     frag.m -= dust_mass
+                    if dust_mass > 0:
+                        frag.m_shape = frag.m
 
                     # Create the new fragment
                     frag_new = frag.spawn_child()
@@ -1229,10 +1233,6 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                     # Add fragments to the list
                     frag_children_all += grain_children
                     const.n_active += len(grain_children)
-
-                # The main fragment takes the shape of the shape factor again if the entry took mass from it
-                if frag.m < parent_initial_mass:
-                    frag.m_shape = frag.m
 
                 # Set the fragmentation as finished
                 frag_entry.done = True
