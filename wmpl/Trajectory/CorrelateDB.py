@@ -1414,6 +1414,37 @@ class TrajectoryDatabase(object):
 
 
 
+    def retireImportedTrajectory(self, traj_id):
+        """ Mark a pending remotely imported trajectory row (status=2, claim_owner='importing') removed when
+            its uploaded files are discarded.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [bool] True if a pending row was retired, False otherwise.
+        """
+
+        if not traj_id:
+            return False
+
+        for retry in range(10):
+            try:
+                cur = self.dbhandle.execute( \
+                    "update trajectories set status=0, claim_owner=NULL where traj_id=? and status=2 " \
+                    "and claim_owner='importing'", (traj_id,))
+                self.dbhandle.commit()
+                return cur.rowcount > 0
+            except sqlite3.OperationalError:
+                sleep(1)
+            except Exception as e:
+                log.warning('failed to retire imported trajectory {}: {}'.format(traj_id, e))
+                return False
+
+        return False
+
+
+
     def activateImportedTrajectory(self, traj_id):
         """ Activate a pending remotely imported trajectory row (status=2, claim_owner='importing') once its
             uploaded files have been installed on disk.
@@ -1934,8 +1965,7 @@ class TrajectoryDatabase(object):
                     for obs_id in json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]'):
                         self.merged_obs.append((obs_id, jdt_ref))
                 src_ids = set(rw[0] for rw in self.dbhandle.execute( \
-                    'select traj_id from sourcedb.trajectories where ifnull(status, 1)<>0').fetchall() \
-                    if rw[0] is not None)
+                    'select traj_id from sourcedb.trajectories').fetchall() if rw[0] is not None)
                 self.rejected_traj_ids = src_ids - accepted_ids
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True

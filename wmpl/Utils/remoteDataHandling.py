@@ -914,6 +914,13 @@ class RemoteDataHandler(object):
                     except Exception:
                         pass
 
+                    # Remove the completion marker of an earlier upload of the same folder, so the parent does
+                    #   not take the folder while it is being overwritten
+                    try:
+                        self.sftp_client.remove("{:s}/{:s}".format(rem_path, UPLOAD_COMPLETE_MARKER))
+                    except Exception:
+                        pass
+
                     # Upload all files in the folder, setting the trajectory success flag to False if any
                     #   upload fails
                     for fil in filenames:

@@ -644,15 +644,28 @@ class RMSDataHandle(object):
 
 
     def initialiseRemoteDataHandling(self):
-        # Initialise remote data handling, if the config file is present
+        """ Initialise the remote data handling if a wmpl_remote.cfg file is found. A child node must run
+            only the simple (1) or the Monte Carlo (2) stage, because a child uploads and then deletes its
+            local results and purges its databases.
+        """
+
         remote_cfg = resolveRemoteCfgPath(getattr(self, 'dir_path', None), \
             db_dir=getattr(self, 'db_dir', None), remote_cfg=getattr(self, 'remote_cfg_path', None))
         if os.path.isfile(remote_cfg):
-            log.info('remote data management requested, initialising')
+            log.info("remote data management requested, initialising from {:s}".format(remote_cfg))
             self.remote_data_handler = RemoteDataHandler(remote_cfg)
             if not self.remote_data_handler.initialised:
                 self.remote_data_handler = None
                 return
+
+            # Refuse to run as a child in a stage that keeps its results locally
+            if (self.remote_data_handler.mode == 'child') \
+                and (getattr(self, 'mc_mode', None) not in (MCMODE_PHASE1, MCMODE_PHASE2)):
+                log.error("{:s} sets child mode, which needs --mcmode 1 or 2, remote data handling is " \
+                    "disabled".format(remote_cfg))
+                self.remote_data_handler = None
+                return
+
             if self.remote_data_handler.mode == 'child':
                 # Clear the stop flag only on startup, so an operator-created stop file holds a running child
                 if getattr(self, 'clear_flags', False):
@@ -2742,7 +2755,15 @@ class RMSDataHandle(object):
             merged_rejected_ids = set()
             if verbose:
                 log.info("checking for uploaded traj databases in {}".format(files_dir))
-            for trajdb_path in sorted(glob.glob(os.path.join(files_dir, 'trajectories*.db'))):
+            # Merge the snapshots in the order they were uploaded, as their names are random
+            def _uploadTime(path):
+                try:
+                    return os.path.getmtime(path)
+                except OSError:
+                    return float('inf')
+
+            trajdb_paths = sorted(glob.glob(os.path.join(files_dir, 'trajectories*.db')), key=_uploadTime)
+            for trajdb_path in trajdb_paths:
                 if '.importing_' in os.path.basename(trajdb_path):
                     continue
                 claim_db = self._makeImportClaimName(trajdb_path)
@@ -2875,6 +2896,11 @@ class RMSDataHandle(object):
                         log.info("{:s} was rejected or superseded, discarding the upload".format( \
                             str(uploaded_traj.traj_id)))
                         shutil.rmtree(claim_path, ignore_errors=True)
+
+                        # Retire a pending imported row of the discarded upload and free its observations
+                        if self.trajectory_db.retireImportedTrajectory(uploaded_traj.traj_id):
+                            self.releaseUnusedObservations(list(getattr(uploaded_traj, 'obs_ids', None) \
+                                or []) + list(getattr(uploaded_traj, 'ign_obs_ids', None) or []))
                         continue
 
                     # Keep unknown non-rejected mode-1 folders pending until their database snapshot arrives
@@ -2976,6 +3002,11 @@ class RMSDataHandle(object):
                             os.remove(claim_file)
                         except OSError:
                             pass
+
+                        # Retire a pending imported row of the discarded upload and free its observations
+                        if self.trajectory_db.retireImportedTrajectory(ph1_traj.traj_id):
+                            self.releaseUnusedObservations(list(getattr(ph1_traj, 'obs_ids', None) or []) \
+                                + list(getattr(ph1_traj, 'ign_obs_ids', None) or []))
                         continue
 
                     # Keep unknown non-rejected phase1 inputs pending until their database snapshot arrives

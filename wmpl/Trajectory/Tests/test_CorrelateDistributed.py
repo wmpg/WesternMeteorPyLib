@@ -1607,3 +1607,93 @@ def testIdleChildReceivesLastQueuedItem(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testChildModeRefusedForLocalStages(tmp_path, monkeypatch):
+    """ A child configuration is ignored by the candidate and combined stages, which keep their results. """
+
+    base = str(tmp_path)
+    data_dir = os.path.join(base, 'data')
+    db_dir = os.path.join(base, 'db')
+    os.makedirs(data_dir)
+    os.makedirs(db_dir)
+    key = os.path.join(base, 'key')
+    open(key, 'w').close()
+    with open(os.path.join(data_dir, 'wmpl_remote.cfg'), 'w') as f:
+        f.write('[mode]\nmode = child\n[sftp]\nhost = parent\nuser = node1\nkey = {}\n'.format(key))
+
+    monkeypatch.setattr(RMSDataHandle, 'getRemoteData', lambda self, verbose=False: False)
+
+    def _initialise(mcmode):
+        dh = RMSDataHandle.__new__(RMSDataHandle)
+        dh.dir_path = data_dir
+        dh.db_dir = db_dir
+        dh.remote_cfg_path = None
+        dh.mc_mode = mcmode
+        dh.clear_flags = False
+        dh.initialiseRemoteDataHandling()
+        return dh.remote_data_handler
+
+    # The local stages refuse the child configuration
+    for mcmode in [MCMODE_CANDS, MCMODE_CANDS | MCMODE_PHASE1, MCMODE_CANDS | MCMODE_PHASE1 | MCMODE_PHASE2]:
+        assert _initialise(mcmode) is None
+
+    # The simple and Monte Carlo stages run as children
+    for mcmode in [MCMODE_PHASE1, MCMODE_PHASE2]:
+        rh = _initialise(mcmode)
+        assert (rh is not None) and (rh.mode == 'child')
+
+
+
+def testDiscardedLateSubsetUploadRetiresPendingRow(tmp_path):
+    """ A late child upload of a subset solution, discarded because a superset is installed, does not leave
+        its pending row holding the observations.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt1, jdt2 = 2461385.5400555558, 2461385.5400455558
+    ln1, ln2 = '20261211_005740.800_CA', '20261211_005739.936_CA'
+    rel1 = os.path.join('trajectories', '2026', '202612', '20261211', ln1, \
+        '20261211_005740_trajectory.pickle')
+    rel2 = os.path.join('trajectories', '2026', '202612', '20261211', ln2, \
+        '20261211_005739_trajectory.pickle')
+    obs1 = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+    obs2 = obs1 + ['CA0003_20261211-005740.800000_0001']
+
+    # Superset solution already installed on the parent
+    savePickle(_fakeTraj('T2', ln2, jdt_ref=jdt2, obs_ids=obs2), \
+        os.path.join(dh.output_dir, os.path.dirname(rel2)), os.path.basename(rel2))
+    _addTrajRow(dh, 'T2', jdt2, status=1, rel_path=rel2, obs_ids=obs2)
+
+    # Late child upload of the subset solution, with its database, folder and phase1 input
+    cdir = os.path.join(base, 'c')
+    os.makedirs(cdir)
+    cdb = TrajectoryDatabase(cdir)
+    cdb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt1, 'T1', rel1, 1, json.dumps(obs1), '[]', 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
+    t1 = _fakeTraj('T1', ln1, jdt_ref=jdt1, obs_ids=obs1)
+    tdir = os.path.join(home1, 'files', 'trajectories', ln1)
+    savePickle(t1, tdir, os.path.basename(rel1))
+    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(t1, os.path.join(home1, 'files', 'phase1'), ln1 + '_trajectory.pickle')
+
+    dh.moveUploadedData()
+
+    # The subset is discarded and its row retired, so only the superset holds the observations
+    assert dh.trajectory_db.getTrajStatus('T1') == 0
+    assert not os.path.isfile(os.path.join(dh.output_dir, rel1))
+    assert os.listdir(os.path.join(home1, 'files', 'trajectories')) == []
+    dh.trajectory_db.removeTrajectoryById('T2')
+    assert len(dh.trajectory_db.obsUsedByActive(obs1)) == 0
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
