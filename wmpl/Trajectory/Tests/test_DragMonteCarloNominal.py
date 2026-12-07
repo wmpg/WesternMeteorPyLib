@@ -5,6 +5,10 @@ and the clocks without the gravity drop, which on a long shallow meteor moves th
 hundreds of metres, and the second pass did not bring them back. The runs were then centred away from the
 nominal solution, so that the nominal initial velocity and K were outside their own Monte Carlo ranges.
 
+The nominal solution itself stopped once the clocks did not move by more than 5 ms between passes, while
+the speeds of the gravity drop, which each pass takes from the previous one, were still changing. Another
+pass, as in a Monte Carlo run, then moved the end speed by 4.6 m/s.
+
 Run with pytest:
     python -m pytest wmpl/Trajectory/Tests/test_DragMonteCarloNominal.py -v
 """
@@ -84,3 +88,18 @@ def testZeroNoiseRunKeepsVelocityKAndClocks():
 
     clock_diff = np.array(traj_mc.time_diffs_final) - np.array(traj.time_diffs_final)
     assert np.max(np.abs(clock_diff)) < 1e-4
+
+
+
+def testZeroNoiseRunKeepsTheSpeeds():
+    """ Check that a Monte Carlo run without noise keeps the speeds of the nominal solution all along the
+        meteor. Before the fix the nominal solution stopped one pass early, and the run moved the end speed
+        by 4.6 m/s.
+    """
+
+    traj = _solveShallowMeteor()
+    traj_mc = _zeroNoiseRun(traj)
+
+    drag_fit = traj.drag_timing_fit
+    vel_mc = traj_mc.drag_timing_fit.velocityAtLength(drag_fit.len_grid)
+    assert np.max(np.abs(vel_mc - drag_fit.vel_grid)) < 2.0

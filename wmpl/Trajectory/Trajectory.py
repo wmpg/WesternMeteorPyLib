@@ -3725,6 +3725,9 @@ DRAG_TRAJ_AIR_TOL = 1e-6
 # Default convergence tolerance on incremental station time offsets between coupled passes (s)
 DRAG_TRAJ_DT_TOL = 5e-3
 
+# Convergence tolerance on the largest change of the model speeds between coupled passes (m/s)
+DRAG_TRAJ_DV_TOL = 1.0
+
 # Default maximum number of coupled LoS and drag-timing iterations
 DRAG_TRAJ_MAX_ITER = 4
 
@@ -11274,6 +11277,7 @@ class Trajectory(object):
                     self.gravity_factor, air_rotation=getattr(self, 'air_rotation', True))
 
             # Fit the physical drag model and free station timing offsets jointly
+            prev_pass_fit = drag_fit
             success, drag_fit, dt_step, v_init, v_init_std, vel_fit = self.estimateDragTiming(weights, \
                 drop_grid_func=drop_func, penalty=penalty, gap_penalty_factor=gap_penalty_factor, \
                 n_knots=n_knots, check_clock_outliers=((it == 0) and (not _mc_run)), \
@@ -11313,9 +11317,16 @@ class Trajectory(object):
             if numStationsNotIgnored(self.observations) < 2:
                 return False
 
-            # Stop once the required passes have run and incremental clock shifts have converged
+            # Compute the largest change of the model speeds since the previous pass, if there was one
+            dv_step = 0.0
+            if prev_pass_fit is not None:
+                dv_step = float(np.max(np.abs(drag_fit.vel_grid \
+                    - prev_pass_fit.velocityAtLength(drag_fit.len_grid))))
+
+            # Stop once the required passes have run and the clock shifts and the speeds have converged, as the
+            #   gravity drop of a pass takes the speeds of the previous one
             min_passes = 2 if (self.gravity_correction or self.estimate_timing_vel) else 1
-            if (it + 1 >= min_passes) and (np.max(np.abs(dt_step)) < dt_tol):
+            if (it + 1 >= min_passes) and (np.max(np.abs(dt_step)) < dt_tol) and (dv_step < DRAG_TRAJ_DV_TOL):
                 break
 
 
