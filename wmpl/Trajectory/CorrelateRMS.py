@@ -2749,6 +2749,9 @@ class RMSDataHandle(object):
                 if any((entry == name) or entry.startswith(name + '.importing_') for name in pending_names):
                     return
 
+        # Drop the trajectory from the snapshots kept for a later merge, as nothing of it is left to install
+        self._dropFromSnapshots(files_dir, folder_name)
+
         for traj_id, traj_file_path, obs_ids in self.trajectory_db.getImportingTrajectories(folder_name):
 
             # Keep a row whose solution is already installed or queued
@@ -2903,6 +2906,42 @@ class RMSDataHandle(object):
                 log.warning("releasing the claim of {} on {} which never received it".format(base_cand, \
                     owner))
                 self.candidate_db.unmarkBeingProcessed(base_cand)
+
+
+
+    def _dropFromSnapshots(self, files_dir, folder_name):
+        """ Remove the rows of the trajectories in the given folder from the database snapshots waiting in the
+            upload folder of a node, and remove a snapshot left without rows.
+
+        Arguments:
+            files_dir: [str] Upload folder of the node.
+            folder_name: [str] Name of the trajectory folder.
+        """
+
+        for snapshot_path in glob.glob(os.path.join(files_dir, 'trajectories*.db')):
+            if '.importing_' in os.path.basename(snapshot_path):
+                continue
+
+            try:
+                con = sqlite3.connect(snapshot_path, timeout=30.0)
+                rows = con.execute('select traj_id, traj_file_path from trajectories').fetchall()
+                drop_ids = [traj_id for traj_id, traj_file_path in rows if traj_file_path \
+                    and (os.path.basename(os.path.dirname(traj_file_path)) == folder_name)]
+                if drop_ids:
+                    con.execute('delete from trajectories where traj_id in ({})'.format( \
+                        ','.join(['?']*len(drop_ids))), drop_ids)
+                    con.commit()
+                    log.info("{:s} has no usable upload left, dropping it from {:s}".format(folder_name, \
+                        os.path.basename(snapshot_path)))
+                empty = drop_ids and (len(drop_ids) == len(rows)) and (con.execute( \
+                    'select count(*) from failed_trajectories').fetchone()[0] == 0)
+                con.close()
+            except Exception as e:
+                log.warning('unable to update the snapshot {}: {}'.format(snapshot_path, e))
+                continue
+
+            if empty:
+                self._removeDbWithSidecars(snapshot_path)
 
 
 

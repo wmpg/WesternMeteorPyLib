@@ -5,6 +5,7 @@
 from __future__ import print_function, division, absolute_import
 
 import datetime
+import glob
 import json
 import logging
 import os
@@ -1262,6 +1263,59 @@ def testReturnedInputIsBackBeforeTheClaimIsReleased(tmp_path, monkeypatch):
     dh._redistribCands = _redistrib
     dh.checkAndRedistribCands()
     assert lock_free == [False]
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testDeferredUploadWithoutUsablePayloadIsDropped(tmp_path):
+    """ A child extension deferred behind a live claim whose trajectory and phase1 pickles both cannot be
+        loaded is dropped from the kept snapshot, so it is not merged without files once the claim ends.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home, 200, 1)])
+    longname = '20261201_000000.000_CA'
+    J = 2461000.5
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_000000_trajectory.pickle')
+
+    # P (a, b) is claimed by the local Monte Carlo run when the child sends C (a, b, c) at the same time
+    _addTrajRow(dh, 'P', J, status=2, rel_path=rel, obs_ids=['a', 'b'], claim_owner='local')
+    savePickle(_fakeTraj('P', longname, J, obs_ids=['a', 'b']), \
+        os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
+    cdb_dir = os.path.join(base, 'cdb')
+    os.makedirs(cdb_dir)
+    cdb = TrajectoryDatabase(cdb_dir)
+    cdb.dbhandle.execute('insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, ' \
+        'obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', (J, 'C', rel, 1, \
+        json.dumps(['a', 'b', 'c']), '[]', 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdb_dir, 'trajectories.db'), os.path.join(home, 'files', 'trajectories-x.db'))
+
+    # Both payloads of C are unreadable
+    tdir = os.path.join(home, 'files', 'trajectories', longname)
+    os.makedirs(tdir)
+    with open(os.path.join(tdir, os.path.basename(rel)), 'wb') as f:
+        f.write(b'not a pickle')
+    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    with open(os.path.join(home, 'files', 'phase1', longname + '_trajectory.pickle'), 'wb') as f:
+        f.write(b'not a pickle')
+
+    dh.moveUploadedData()
+
+    # Once the claim ends, nothing of C is merged
+    dh.trajectory_db.unmarkBeingProcessed('P')
+    dh.moveUploadedData()
+
+    assert dh.trajectory_db.getTrajStatus('C') is None
+    assert dh.trajectory_db.getTrajStatus('P') == 1
+    assert not dh.observations_db.checkObsPaired('c')
+    assert not glob.glob(os.path.join(home, 'files', 'trajectories*.db'))
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
