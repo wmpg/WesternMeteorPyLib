@@ -11151,10 +11151,14 @@ class Trajectory(object):
 
         ### Iterate coupled line-of-sight and drag-timing passes ###
 
-        # Cap MC runs to 2 passes (straight and gravity) since clocks are already aligned
+        # Cap MC runs to 2 passes since clocks are already aligned
         n_passes = 2 if _mc_run else max_iter
         drag_fit = None
         dt_step = np.zeros(len(self.observations), dtype=np.float64)
+
+        # Drop MC runs by gravity from their first pass with the speeds of the nominal solution, so that a run
+        #   without noise reproduces the nominal fit instead of refitting the clocks on the straight line
+        mc_gravity = _mc_run and (prev_drag is not None) and (self.gravity_vel is not None)
 
         for it in range(n_passes):
 
@@ -11162,9 +11166,9 @@ class Trajectory(object):
             if (it > 0) and (np.max(np.abs(dt_step)) > 0.0):
                 self._reinitObservations(weights=weights, incident_angles=self.incident_angles)
 
-            use_gravity = (it > 0) and self.gravity_correction
+            use_gravity = ((it > 0) or mc_gravity) and self.gravity_correction
 
-            # Update gravity drop reference point and vertical entry speed on Pass 2+
+            # Update gravity drop reference point and vertical entry speed when the drop is applied
             if use_gravity and (self.gravity_vel is not None):
                 eci0, self.gravity_r0 = gravityDropReference(self.observations, self.state_vect_mini, \
                     self.radiant_eci_mini, v_init=self.v_init)
@@ -11193,11 +11197,12 @@ class Trajectory(object):
 
             # Build gravity drop evaluator along the length grid when gravity is active
             drop_func = None
-            if use_gravity and (self.gravity_vel is not None) and (drag_fit is not None):
+            drop_fit = drag_fit if (drag_fit is not None) else (prev_drag if mc_gravity else None)
+            if use_gravity and (self.gravity_vel is not None) and (drop_fit is not None):
                 t0_drop = dropTimeOrigin(self.observations)
                 eci0_drop = gravityDropOrigin(self.observations, self.state_vect_mini, \
                     self.radiant_eci_mini, self.gravity_vel, t0_drop)
-                prev_fit = drag_fit
+                prev_fit = drop_fit
                 drop_func = lambda lg, pf=prev_fit, e0=eci0_drop, t0=t0_drop: gravityDropVectors(e0, \
                     self.radiant_eci_mini, pf.timeAtLength(lg) - t0, self.gravity_vel, t0, \
                     self.gravity_factor, air_rotation=getattr(self, 'air_rotation', True))
