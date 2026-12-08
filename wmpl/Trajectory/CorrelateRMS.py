@@ -51,9 +51,15 @@ JSON_DB_NAME = "processed_trajectories.json"
 # Auto run frequency (hours)
 AUTO_RUN_FREQUENCY = 6
 
+# Shortest time between two purges of a processed data folder by one process (s)
+PURGE_INTERVAL = 86400
+
 ### ###
 
 log = logging.getLogger("wmpl_logger")
+
+# Time of the last purge of each processed data folder by this process
+last_purge_times = {}
 
 
 class TrajectoryReduced(object):
@@ -400,6 +406,25 @@ class PlateparDummy:
 
 
 
+def processedFileTime(file_name):
+    """ Return the time at the start of the name of a candidate or phase 1 file.
+
+    Arguments:
+        file_name: [str] File name which starts with the time as YYYYMMDD_HHMMSS.
+
+    Return:
+        [float] Unix time of the name, or None if the name does not start with a time.
+    """
+
+    try:
+        dt = datetime.datetime.strptime(file_name[:15], '%Y%m%d_%H%M%S')
+    except ValueError:
+        return None
+
+    return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
+
 def resolveRemoteCfgPath(dir_path, db_dir=None, remote_cfg=None):
     """ Resolve the path to wmpl_remote.cfg from an explicit path, the data source directory, or db_dir.
 
@@ -700,15 +725,40 @@ class RMSDataHandle(object):
 
 
     def purgeProcessedData(self, dir_path, days_back=14, verbose=False):
-        """ Purge processed candidate or phase1 data if it is older than a default of 14 days. """
+        """ Purge processed candidate or phase1 data older than the given number of days. Each folder is
+            purged at most once in PURGE_INTERVAL seconds by one process.
 
-        refdt = time.time() - days_back*86400
+        Arguments:
+            dir_path: [str] Folder with the processed data.
+
+        Keyword arguments:
+            days_back: [int] Age of the oldest data which is kept (days). 14 by default.
+            verbose: [bool] Log every removed file. False by default.
+
+        Return:
+            num_removed: [int] Number of removed files.
+        """
+
+        # Skip the purge if this process purged the folder recently, as it reads the whole folder on the
+        #   network disk
+        now = time.time()
+        if now - last_purge_times.get(dir_path, 0) < PURGE_INTERVAL:
+            return 0
+        last_purge_times[dir_path] = now
+
+        refdt = now - days_back*86400
         num_removed = 0
         log.info('purging processed data from {} thats older than {} days'.format(dir_path, days_back))
 
         for file_name in glob.glob(os.path.join(dir_path, '*.pickle*')):
             try:
-                file_dt = os.stat(file_name).st_mtime
+
+                # Take the time from the file name, so the file time is read from the disk only for files
+                #   with other names
+                file_dt = processedFileTime(os.path.basename(file_name))
+                if file_dt is None:
+                    file_dt = os.stat(file_name).st_mtime
+
                 if file_dt < refdt:
                     if verbose:
                         log.info('removing {}'.format(file_name))

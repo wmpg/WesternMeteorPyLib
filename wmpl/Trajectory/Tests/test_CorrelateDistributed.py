@@ -2469,3 +2469,51 @@ def testMissingRowRecoveryDoesNotEvictAPublishedSuperset(tmp_path, monkeypatch):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testProcessedDataIsPurgedOnceADayByTheDateInItsName(tmp_path, monkeypatch):
+    """ The processed data are purged by the time in the file name, without reading the file times of such
+        files, and a folder is purged again only after the purge interval.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    monkeypatch.setattr(crms, 'last_purge_times', {})
+
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    proc_dir = str(tmp_path)
+
+    # An old and a recent file named by their time, and an old file with another name
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    old_name = (now_dt - datetime.timedelta(days=20)).strftime('%Y%m%d_%H%M%S') + '.123_CA_trajectory.pickle'
+    new_name = (now_dt - datetime.timedelta(days=2)).strftime('%Y%m%d_%H%M%S') + '.123_CA_trajectory.pickle'
+    other_name = 'other_trajectory.pickle'
+    for name in [old_name, new_name, other_name]:
+        open(os.path.join(proc_dir, name), 'w').close()
+    os.utime(os.path.join(proc_dir, other_name), (time.time() - 20*86400, time.time() - 20*86400))
+
+    # Only the file without a time in its name has its file time read
+    stat_orig = os.stat
+    stat_names = []
+
+    def recordStat(path, *args, **kwargs):
+        stat_names.append(os.path.basename(str(path)))
+        return stat_orig(path, *args, **kwargs)
+
+    monkeypatch.setattr(crms.os, 'stat', recordStat)
+    assert dh.purgeProcessedData(proc_dir, days_back=14) == 2
+    monkeypatch.setattr(crms.os, 'stat', stat_orig)
+
+    assert stat_names == [other_name]
+    assert sorted(os.listdir(proc_dir)) == [new_name]
+
+    # The folder is not purged again within the purge interval
+    open(os.path.join(proc_dir, old_name), 'w').close()
+    assert dh.purgeProcessedData(proc_dir, days_back=14) == 0
+    assert os.path.isfile(os.path.join(proc_dir, old_name))
+
+    # It is purged again after the interval
+    crms.last_purge_times[proc_dir] -= crms.PURGE_INTERVAL
+    assert dh.purgeProcessedData(proc_dir, days_back=14) == 1
+    assert sorted(os.listdir(proc_dir)) == [new_name]
