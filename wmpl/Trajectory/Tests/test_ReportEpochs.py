@@ -1,0 +1,108 @@
+""" Tests that the Julian dates of the observed points follow their corrected times, and that each time in the
+    trajectory report is given for its own epoch.
+
+Run with pytest:
+    python -m pytest wmpl/Trajectory/Tests/test_ReportEpochs.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import numpy as np
+import pytest
+
+from wmpl.Trajectory.Tests.SyntheticTrajectory import observeStraightMeteor, straightMeteorPoints, \
+    STRAIGHT_JDT_REF
+from wmpl.Utils.TrajConversions import jd2Date, jd2DynamicalTimeJD
+
+
+# The station whose clock is behind, and by how much (s), so the reference Julian date is taken from its first
+#   point and is earlier than the beginning of the meteor
+CLOCK_STATION = 'B'
+CLOCK_OFFSET = -2.0
+
+
+
+def solveWithClockOffset(drag_fit_timing, calc_orbit=True):
+    """ Solve the straight synthetic meteor with the clock of one station behind.
+
+    Arguments:
+        drag_fit_timing: [bool] Use the drag-coupled solver.
+
+    Keyword arguments:
+        calc_orbit: [bool] Compute the orbit. True by default.
+
+    Return:
+        traj: [Trajectory object] Solved trajectory.
+    """
+
+    traj, _, _ = observeStraightMeteor(noise=1e-6, clock_offsets={CLOCK_STATION: CLOCK_OFFSET}, \
+        drag_fit_timing=drag_fit_timing, max_toffset=5.0, calc_orbit=calc_orbit)
+    traj.run()
+
+    return traj
+
+
+
+@pytest.mark.parametrize('drag_fit_timing', [False, True])
+def testJDDataIsTheCorrectedTimeOfEachPoint(drag_fit_timing):
+    """ After the timing fit, the Julian date of each point is the time of the point given by the clock of its
+        station and the fitted time offset of that station.
+    """
+
+    traj = solveWithClockOffset(drag_fit_timing)
+    times = straightMeteorPoints()[0]
+
+    for obs, time_diff in zip(traj.observations, traj.time_diffs_final):
+
+        # The time of the point by the clock of the station, corrected by the fitted time offset
+        clock_offset = CLOCK_OFFSET if obs.station_id == CLOCK_STATION else 0.0
+        jd_expected = STRAIGHT_JDT_REF + (times[:len(obs.JD_data)] + clock_offset + time_diff)/86400.0
+
+        assert np.max(np.abs(obs.JD_data - jd_expected))*86400 < 1e-4
+
+        # The Julian dates follow the times relative to the reference Julian date of the trajectory
+        assert np.max(np.abs(obs.JD_data - (traj.jdt_ref + obs.time_data/86400.0)))*86400 < 1e-4
+
+
+
+def testReportGivesEachTimeForItsEpoch():
+    """ The time under the reference Julian date is that Julian date, the reference point is given with its own
+        Julian date and its time from the reference Julian date, and JD dynamic is the TT of the reference
+        point.
+    """
+
+    traj = solveWithClockOffset(True)
+    report = traj.saveReport(None, None, verbose=False, save_results=False)
+    lines = report.splitlines()
+
+    # The reference point is later than the reference Julian date, as the clock of one station is behind
+    assert 86400*(traj.orbit.jd_ref - traj.jdt_ref) > 1.0
+
+    # The reference Julian date and its time
+    i = [j for j, line in enumerate(lines) if line.startswith("Reference JD:")][0]
+    assert float(lines[i].split()[2]) == pytest.approx(traj.jdt_ref, abs=1e-11)
+    assert lines[i + 1] == "Time: " + str(jd2Date(traj.jdt_ref, dt_obj=True)) + " UTC"
+
+    # The epoch of the reference point
+    i = [j for j, line in enumerate(lines) if line.startswith("Reference point on the trajectory")][0]
+    time_line = lines[i + 1]
+    assert time_line.startswith("  Time: " + str(jd2Date(traj.orbit.jd_ref, dt_obj=True)) + " UTC (JD ")
+    assert float(time_line.split("(JD ")[1].split(",")[0]) == pytest.approx(traj.orbit.jd_ref, abs=1e-11)
+    t_ref = float(time_line.split("t = ")[1].split(" s")[0])
+    assert t_ref == pytest.approx(86400*(traj.orbit.jd_ref - traj.jdt_ref), abs=1e-6)
+
+    # JD dynamic is the TT of the reference point
+    assert traj.orbit.jd_dyn == pytest.approx(jd2DynamicalTimeJD(traj.orbit.jd_ref), abs=1e-11)
+    line = [line for line in lines if "JD dynamic" in line][0]
+    assert float(line.split("=")[1].split()[0]) == pytest.approx(traj.orbit.jd_dyn, abs=1e-11)
+
+
+
+def testReportWithoutOrbit():
+    """ The report of a trajectory solved without the orbit gives the reference Julian date and its time. """
+
+    traj = solveWithClockOffset(True, calc_orbit=False)
+    report = traj.saveReport(None, None, verbose=False, save_results=False)
+
+    assert "Time: " + str(jd2Date(traj.jdt_ref, dt_obj=True)) + " UTC" in report
+    assert "Reference point on the trajectory" not in report
