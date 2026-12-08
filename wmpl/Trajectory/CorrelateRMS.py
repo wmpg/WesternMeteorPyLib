@@ -2634,34 +2634,43 @@ class RMSDataHandle(object):
 
         traj_obs = set((getattr(traj, 'obs_ids', None) or []) + (getattr(traj, 'ign_obs_ids', None) or []))
 
-        # Only retire the queued phase1 input if it still holds this trajectory (and has not been augmented
-        #   with more observations), so a discarded MC run never retires a newer input
-        if os.path.isfile(src_file):
-            same_traj = True
-            expected_id = getattr(traj, 'traj_id', None)
-            if expected_id is not None:
-                try:
-                    src_obj = loadPickle(self.phase1_dir, pickle_name)
-                    src_id = getattr(src_obj, 'traj_id', None)
-                    src_obs = set((getattr(src_obj, 'obs_ids', None) or []) \
-                        + (getattr(src_obj, 'ign_obs_ids', None) or []))
-                    if (src_id not in (None, expected_id)) or (traj_obs and (traj_obs < src_obs)):
-                        log.info('phase1 input {} belongs to a newer solution, ' \
-                            'not retiring it for {}'.format(pickle_name, expected_id))
-                        same_traj = False
-                except Exception:
-                    pass
+        # Hold the publication lock, so a newer solution cannot replace the input between the check and the
+        #   move
+        _, lock_file = self.lockPublication()
+        try:
 
-            if same_traj:
-                # A successful Monte Carlo run has already saved the completed trajectory under this name,
-                #   which must not be overwritten by the input, so only remove the input then
-                if os.path.isfile(targ_file) and (os.path.getmtime(targ_file) >= os.path.getmtime(src_file)):
+            # Only retire the queued phase1 input if it still holds this trajectory (and has not been
+            #   augmented with more observations), so a discarded MC run never retires a newer input
+            if os.path.isfile(src_file):
+                same_traj = True
+                expected_id = getattr(traj, 'traj_id', None)
+                if expected_id is not None:
                     try:
-                        os.remove(src_file)
+                        src_obj = loadPickle(self.phase1_dir, pickle_name)
+                        src_id = getattr(src_obj, 'traj_id', None)
+                        src_obs = set((getattr(src_obj, 'obs_ids', None) or []) \
+                            + (getattr(src_obj, 'ign_obs_ids', None) or []))
+                        if (src_id not in (None, expected_id)) or (traj_obs and (traj_obs < src_obs)):
+                            log.info('phase1 input {} belongs to a newer solution, ' \
+                                'not retiring it for {}'.format(pickle_name, expected_id))
+                            same_traj = False
                     except Exception:
-                        log.warning("unable to remove {:s}".format(src_file))
-                else:
-                    safeCopyOrMove(pickle_name, self.phase1_dir, targ_dir, move=True)
+                        pass
+
+                if same_traj:
+                    # A successful Monte Carlo run has already saved the completed trajectory under this
+                    #   name, which must not be overwritten by the input, so only remove the input then
+                    if os.path.isfile(targ_file) \
+                        and (os.path.getmtime(targ_file) >= os.path.getmtime(src_file)):
+                        try:
+                            os.remove(src_file)
+                        except Exception:
+                            log.warning("unable to remove {:s}".format(src_file))
+                    else:
+                        safeCopyOrMove(pickle_name, self.phase1_dir, targ_dir, move=True)
+
+        finally:
+            self.unlockPublication(lock_file)
 
         if self.trajectory_db and (not self.isSupersededTrajectory(traj.traj_id, \
             obs_ids=traj_obs if traj_obs else None)):

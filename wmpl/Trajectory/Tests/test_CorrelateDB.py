@@ -1025,6 +1025,7 @@ def testMarkTrajAsProcessedKeepsTheMonteCarloCopy(tmp_path):
 
     dh = RMSDataHandle.__new__(RMSDataHandle)
     dh.phase1_dir = os.path.join(str(tmp_path), 'phase1')
+    dh.db_dir = str(tmp_path)
     dh.trajectory_db = None
     os.makedirs(os.path.join(dh.phase1_dir, 'processed'))
 

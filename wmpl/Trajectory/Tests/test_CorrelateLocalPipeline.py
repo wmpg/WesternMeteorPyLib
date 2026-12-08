@@ -500,9 +500,11 @@ def testMarkTrajAsProcessedChecksTrajIdAndPreMCSupersession(tmp_path):
     """
 
     class _StubDH(object):
-        pass
+        lockPublication = RMSDataHandle.lockPublication
+        unlockPublication = RMSDataHandle.unlockPublication
 
     dh = _StubDH()
+    dh.db_dir = str(tmp_path)
     dh.phase1_dir = str(tmp_path/'phase1')
     os.makedirs(os.path.join(dh.phase1_dir, 'processed'))
     dh.trajectory_db = None

@@ -2350,3 +2350,60 @@ def testMonteCarloLoaderDoesNotRetireAReplacedInput(tmp_path, monkeypatch):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testMonteCarloCompletionDoesNotRetireAReplacedInput(tmp_path, monkeypatch):
+    """ A superset published under the same phase1 name while a finished Monte Carlo run retires its input
+        waits for the retirement, so the new input stays queued.
+    """
+
+    import threading
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE2)
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    pick = ln + '_trajectory.pickle'
+    obs_old = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+    obs_new = obs_old + ['CA0003_20261211-005740.800000_0001']
+
+    # The A/B solution finished its Monte Carlo run
+    _addTrajRow(dh, 'T_AB', jdt, status=2, obs_ids=obs_old)
+    traj_ab = _fakeTraj('T_AB', ln, jdt_ref=jdt, obs_ids=obs_old)
+    traj_ab.phase1_input_name = pick
+    savePickle(traj_ab, dh.phase1_dir, pick)
+
+    # The simple stage publishes A/B/C under the same name, taking the publication lock as it does
+    def publish():
+        _, lock_file = dh.lockPublication()
+        try:
+            savePickle(_fakeTraj('T_ABC', ln, jdt_ref=jdt, obs_ids=obs_new), dh.phase1_dir, pick)
+        finally:
+            dh.unlockPublication(lock_file)
+
+    # Start the publication right after the completion checked the input
+    publisher = threading.Thread(target=publish)
+    load_orig = crms.loadPickle
+
+    def loadThenPublish(*args, **kwargs):
+        obj = load_orig(*args, **kwargs)
+        if not publisher.is_alive() and (publisher.ident is None):
+            publisher.start()
+            publisher.join(timeout=1.0)
+        return obj
+
+    monkeypatch.setattr(crms, 'loadPickle', loadThenPublish)
+    dh.markTrajAsProcessed(traj_ab)
+    publisher.join()
+
+    # The A/B input is retired and the A/B/C input stays queued
+    assert load_orig(dh.phase1_dir, pick).traj_id == 'T_ABC'
+    assert load_orig(os.path.join(dh.phase1_dir, 'processed'), pick).traj_id == 'T_AB'
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
