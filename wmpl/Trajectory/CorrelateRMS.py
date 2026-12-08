@@ -1153,6 +1153,14 @@ class RMSDataHandle(object):
             log.info("")
             log.info("  Finished loading unpaired observations!")
 
+        # Report the use of the cache
+        ingest_db = getattr(self, 'ingest_db', None)
+        if verbose and (ingest_db is not None):
+            log.info("  Night folders read from the disk: {:d}, taken from the cache: {:d}".format( \
+                ingest_db.n_read, ingest_db.n_cached))
+            ingest_db.n_read = 0
+            ingest_db.n_cached = 0
+
         return unpaired_met_obs_list
 
     def yearMonthDayDirInDtRange(self, dir_name):

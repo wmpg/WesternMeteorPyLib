@@ -200,6 +200,11 @@ class IngestDatabase(object):
 
         self.db_full_name = os.path.join(db_path, db_name)
         log.info('opening database {}'.format(self.db_full_name))
+
+        # Number of night folders read from the disk and taken from the cache
+        self.n_read = 0
+        self.n_cached = 0
+
         self.dbhandle = sqlite3.connect(self.db_full_name, timeout=30.0)
         self.dbhandle.execute('pragma journal_mode=wal')
 
@@ -372,6 +377,7 @@ def loadNightFolder(ingest_db, station_code, rel_proc_path, proc_path, night_jd,
         night = ingest_db.getNight(rel_proc_path)
         if (night is not None) and (night['parser_version'] == PARSER_VERSION) \
             and (night['checked_at'] >= pass_start):
+            ingest_db.n_cached += 1
             return night['latest_obs'], ingest_db.getObservations(rel_proc_path)
 
     # List the folder, skipping files and removed folders
@@ -388,10 +394,12 @@ def loadNightFolder(ingest_db, station_code, rel_proc_path, proc_path, night_jd,
     now = time.time()
     if (night is not None) and (night['parser_version'] == PARSER_VERSION) and (night['key'] == key):
         ingest_db.setChecked(rel_proc_path, now)
+        ingest_db.n_cached += 1
         return night['latest_obs'], ingest_db.getObservations(rel_proc_path)
 
     # Read the folder and cache it
     _, latest_obs, records = readNightFolder(station_code, proc_path, file_names)
     ingest_db.saveNight(rel_proc_path, station_code, night_jd, key, latest_obs, records, now)
+    ingest_db.n_read += 1
 
     return latest_obs, records
