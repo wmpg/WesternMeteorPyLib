@@ -20,6 +20,7 @@ from collections import OrderedDict
 
 import numpy as np
 import pytest
+import scipy.integrate
 
 import matplotlib
 matplotlib.use('Agg')
@@ -54,6 +55,92 @@ def testFractionOfAStarRefraction():
 
 
 
+def _isaRefractivity(ht):
+    """ Refractivity of the ISA atmosphere relative to sea level, as the air density (troposphere, isothermal
+        above 11 km).
+
+    Arguments:
+        ht: [float] Height above sea level (m).
+
+    Return:
+        [float] Refractivity relative to sea level.
+    """
+
+    if ht < 11e3:
+        return (1 - 2.25577e-5*ht)**4.25588
+
+    return (1 - 2.25577e-5*11e3)**4.25588*np.exp(-(ht - 11e3)/6341.62)
+
+
+
+def _rayTrace(elev_app, ht, ele):
+    """ Trace a ray exactly through the ISA atmosphere over a spherical Earth, by the invariant n r cos(elev)
+        of a spherically layered medium (Bouguer).
+
+    Arguments:
+        elev_app: [float] Elevation the light arrives from at the station (radians).
+        ht: [float] Height of the point on the ray (m).
+        ele: [float] Height of the station above sea level (m).
+
+    Return:
+        (elev, dist, star):
+            - elev: [float] Elevation of the straight line to the point at height ht (radians).
+            - dist: [float] Distance to that point (m).
+            - star: [float] Refraction of a star at elev_app (radians).
+    """
+
+    r_earth = 6371e3
+    n_sea = 2.7775e-4
+    r0 = r_earth + ele
+    invariant = (1 + n_sea*_isaRefractivity(ele))*r0*np.cos(elev_app)
+
+    # Polar angle swept by the ray up to a radius
+    def sweep(r_top):
+        integrand = lambda r: invariant/(r*np.sqrt(((1 + n_sea*_isaRefractivity(r - r_earth))*r)**2 \
+            - invariant**2))
+        points = [r_earth + 11e3] if (r0 < r_earth + 11e3 < r_top) else None
+        return scipy.integrate.quad(integrand, r0, r_top, points=points, limit=500, epsabs=1e-14, \
+            epsrel=1e-12)[0]
+
+    # Take the straight line to the point at height ht
+    angle = sweep(r_earth + ht)
+    dx, dy = (r_earth + ht)*np.sin(angle), (r_earth + ht)*np.cos(angle) - r0
+
+    # Take the direction of the ray above the air, in the frame of the station
+    r_top = r_earth + 300e3
+    star = elev_app - (np.arccos(invariant/r_top) - sweep(r_top))
+
+    return np.arctan2(dy, dx), np.hypot(dx, dy), star
+
+
+
+@pytest.mark.parametrize("elev_deg, max_error, min_size", [(5.0, 4.0, 200.0), (10.0, 0.5, 60.0), \
+    (20.0, 0.05, 15.0), (45.0, 0.01, 3.0)])
+def testFractionAgreesWithARayTrace(elev_deg, max_error, min_size):
+    """ The fraction of a star's refraction is integrated to first order, along the straight line of sight.
+        Against an exact ray trace through the same ISA atmosphere, the correction leaves a meteor at 100 km
+        within 3.2 m at 5 deg elevation, 0.34 m at 10 deg, 0.03 m at 20 deg and 0.001 m at 45 deg, where it
+        is 219, 67, 18 and 3.2 m.
+    """
+
+    ele = 300.0
+    elev_app = np.radians(elev_deg)
+    elev_true, dist, star = _rayTrace(elev_app, 100e3, ele)
+
+    # The fraction of the star's refraction which the meteor gets
+    fraction = (elev_app - elev_true)/star
+
+    # Take the fraction meteorRefraction gives, from the elevation which had Bennett's refraction removed
+    bennett = np.radians(1.0/np.tan(np.radians(elev_deg + 7.31/(elev_deg + 4.4)))/60)
+    correction = meteorRefraction(np.array([elev_app - bennett]), np.array([dist]), ele, scale=1.0)[0]
+    fraction_pr = 1 - correction/bennett
+
+    # Compare the meteor's position at its distance, and check the size of the correction
+    assert abs(fraction_pr - fraction)*star*dist < max_error
+    assert (1 - fraction)*star*dist > min_size
+
+
+
 def _solve(meteor_refraction, clock_offsets, refraction=None):
     """ Solve a noise-free straight meteor whose elevations had a star's refraction removed.
 
@@ -67,8 +154,11 @@ def _solve(meteor_refraction, clock_offsets, refraction=None):
             air density of every station's height.
 
     Return:
-        (traj, points, radiant_eci, elevations): solved trajectory, true ECI points, true radiant, and the true
-            elevations per station ID.
+        (traj, points, radiant_eci, elevations):
+            - traj: [Trajectory object] Solved trajectory.
+            - points: [ndarray] True ECI points of the meteor (m).
+            - radiant_eci: [ndarray] True radiant unit vector in ECI.
+            - elevations: [dict] True elevations per station ID (radians).
     """
 
     times, points, _, radiant_eci = straightMeteorPoints()
@@ -84,8 +174,8 @@ def _solve(meteor_refraction, clock_offsets, refraction=None):
         stations = np.array([geo2Cartesian(np.radians(lat), np.radians(lon), ele, jd) for jd in jds])
         dist = np.linalg.norm(points - stations, axis=1)
 
-        # Take a star's refraction out of the meteor's, as the file says: the elevations which the correction
-        #   raises back
+        # Take a star's refraction out of the meteor's as the file says, giving the elevations which the
+        #   correction raises back
         info = (refraction or {}).get(station_id)
         measured = np.copy(elev)
         if (info is None) or info['corrected']:
@@ -106,9 +196,9 @@ def _solve(meteor_refraction, clock_offsets, refraction=None):
 @pytest.mark.parametrize("clock_offsets", [{}, {'B': 0.03}])
 def testMeteorIsRecovered(clock_offsets):
     """ Without the correction the true points were up to 8.3 m off the line and the radiant 17.5 arcsec,
-        and station D got a spurious 3 ms clock offset. With it the meteor is recovered, and the elevations are
-        the true ones: corrected once, also after the observations are rebuilt with B's clock offset (a second
-        correction would leave D 277 arcsec high).
+        and station D got a spurious 3 ms clock offset. With it the meteor is recovered, and the elevations
+        are the true ones: corrected once, also after the observations are rebuilt with B's clock offset (a
+        second correction would leave D 277 arcsec high).
     """
 
     traj, points, radiant_eci, elevations = _solve(False, clock_offsets)
@@ -130,8 +220,8 @@ def testCorrectionFollowsTheFile():
         ones. Correcting D as well would leave it up to 277 arcsec high.
     """
 
-    STAR = {'corrected': True, 'target': 'star', 'model': 'bennett'}
-    refraction = {'A': dict(STAR, scale=0.80), 'D': {'corrected': False, 'target': None, 'model': None, \
+    star = {'corrected': True, 'target': 'star', 'model': 'bennett'}
+    refraction = {'A': dict(star, scale=0.80), 'D': {'corrected': False, 'target': None, 'model': None, \
         'scale': None}}
 
     traj, points, radiant_eci, elevations = _solve(True, {}, refraction=refraction)
@@ -155,7 +245,9 @@ def testECSVHeaderIsRead(tmp_path):
 
     paths = []
     for name, file_meta in (('with.ecsv', header), ('without.ecsv', meta)):
-        data = QTable(meta=OrderedDict(file_meta))  # written one key per line, as RMS writes it
+
+        # Write the header one key per line, as RMS writes it
+        data = QTable(meta=OrderedDict(file_meta))
         data['datetime'] = ["2026-01-31T23:25:00.{:06d}".format(40000*i) for i in range(5)]
         data['azimuth'] = np.linspace(100.0, 110.0, 5)
         data['altitude'] = np.linspace(30.0, 25.0, 5)

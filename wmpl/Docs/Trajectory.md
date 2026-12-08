@@ -41,6 +41,7 @@ Run any of them with `--help` for the full list of options. The ones that matter
 | `-v`, `--vinitht` | Estimate the initial velocity as the average above this height, in km. |
 | `--disableairrot` | Keep the air at rest when computing the drop across the path (see [The drop](#the-drop)). |
 | `--losfit` | Line-of-sight cost function: `huber` (default, signed angles with soft-L1 seed + Huber loss), `least_squares`, or `angles` (legacy Nelder-Mead sum of absolute angles). |
+| `--meteorrefraction` | ECSV only. Raise the lines of sight from the refraction of a star, which RMS removes, to the smaller refraction of the meteor at its distance (see [Refraction of the meteor](#refraction-of-the-meteor)). Off by default. |
 | `-l`, `--plotallspatial` | Save the full set of diagnostic plots. |
 
 To see the solver working on a synthetic example without any data of your own:
@@ -123,6 +124,26 @@ Nelder-Mead (`angleSumMeasurements2Line()`, `nelderMeadLine()`), preceded by smo
 (`LOS_SMOOTHING` = 10, 1, 0.1, 0.01 arcsec) to avoid stopping at L1 kinks.
 
 ![How far the radiants of 344 fireballs were from the best line, before and after the smoothing](figures/Trajectory_los_smoothing.png)
+
+### Refraction of the meteor
+
+RMS removes the refraction of a star (Bennett's formula, scaled for the station height) from every pick. The
+light of a meteor crosses only the air below it and is bent less, so its lines of sight come out too low. For a
+meteor at 100 km the error at the meteor is about 30 m at 15 deg elevation, 70 m at 10 deg and 220 m at 5 deg,
+and much larger for a fireball low in the atmosphere.
+
+With `meteor_refraction=True` (`--meteorrefraction` in the ECSV CLI, off by default), the least squares
+line-of-sight fit takes the distance along each line of sight to its first line (the soft-L1 seed), raises the
+elevation by the part of the star's refraction that the meteor does not get (`meteorRefraction()`), and fits the
+corrected lines of sight. The fraction is integrated to first order along the line of sight over a spherical
+Earth in the ISA atmosphere. Against an exact ray trace it is within 0.5 m at the meteor above 10 deg elevation
+and 4 m at 5 deg. The correction is applied once, and kept by the rebuilt observations and the Monte Carlo runs.
+
+An ECSV file written by RMS with CroatianMeteorNetwork/RMS#1239 says what was removed
+(`refraction_corrected`, `refraction_target`, `refraction_model`, `refraction_scale`). The station is then
+corrected with that scale, or left as it is if no star's refraction was removed by Bennett's formula. A file
+without these keys is taken to have had Bennett's refraction removed with the ISA scale of the station height.
+The `angles` fit does not apply the correction.
 
 
 

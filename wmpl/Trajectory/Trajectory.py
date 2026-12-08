@@ -204,7 +204,7 @@ class ObservedPoints(object):
         # Observations comment (may be the FF file name)
         self.comment = comment
 
-        # What the astrometry removed from the measurements, if their file says it: a dict with 'corrected',
+        # What the astrometry removed from the measurements if their file says it, as a dict with 'corrected',
         #   'target', 'model' and 'scale' (see the ECSV keys of CroatianMeteorNetwork/RMS#1239), or None
         self.refraction = None
 
@@ -1895,10 +1895,11 @@ REFRACTION_WEIGHTS = np.convolve(np.diff(REFRACTION_PATH), [0.5, 0.5])
 
 
 def meteorRefraction(elev, dist, ele, scale=None):
-    """ Compute how much to raise the elevations of points at finite distances that had the refraction of a star
-        removed, as RMS's astrometry removes it from every pick. The light of a meteor crosses only the air
-        below it, so it is bent less: the straight line to a point at distance D is (1/D) int_0^D (D - s) k ds
-        from the arrival direction, and a star int_0^inf k ds, with k the curvature of the ray at distance s.
+    """ Compute how much to raise the elevations of points at finite distances that had the refraction of a
+        star removed, as RMS's astrometry removes it from every pick. The light of a meteor crosses only the
+        air below it, so it is bent less. The straight line to a point at distance D is
+        (1/D) int_0^D (D - s) k ds from the arrival direction, and a star int_0^inf k ds, with k the curvature
+        of the ray at distance s.
         k is integrated to first order along the apparent line of sight over a spherical Earth, in the ISA
         atmosphere (troposphere, isothermal above 11 km). The refraction of a star is the one RMS removes:
         Bennett's formula of the apparent elevation, times a scale for the station's height.
@@ -1910,7 +1911,8 @@ def meteorRefraction(elev, dist, ele, scale=None):
 
     Keyword arguments:
         scale: [float] Scale of Bennett's formula the refraction was removed with, as the ECSV file gives it
-            (refraction_scale). None by default, for the air density at the station's height, as RMS scales it.
+            (refraction_scale). None by default, for the air density at the station's height, as RMS scales
+            it.
 
     Return:
         [ndarray] Corrections to add to the elevations (radians).
@@ -1919,9 +1921,8 @@ def meteorRefraction(elev, dist, ele, scale=None):
     if scale is None:
         scale = (1 - 2.25577e-5*ele)**4.25588
 
-    # Refraction of a star at the apparent elevation, held below -0.5 deg as RMS holds it. Each step shrinks the
-    #   error at least 4 times (the derivative of the formula is at most 0.263 in magnitude, at the horizon), so
-    #   20 steps give the apparent elevation to double precision at any elevation, as RMS's Newton steps do
+    # Find the apparent elevation and the refraction of a star there, held below -0.5 deg as RMS holds it, in
+    #   20 steps which give it to double precision as each shrinks the error at least 4 times
     elev = np.asarray(elev, dtype=np.float64)
     elev_app = np.copy(elev)
     for _ in range(20):
@@ -1930,8 +1931,8 @@ def meteorRefraction(elev, dist, ele, scale=None):
         elev_app = elev + refraction
     elev_app = elev_app[:, None]
 
-    # Weighted curvature of the ray along the line of sight: the height gradient of the air density times
-    #   the sine of the zenith angle (r0 cos(elev)/r)
+    # Compute the weighted curvature of the ray along the line of sight, as the height gradient of the air
+    #   density times the sine of the zenith angle (r0 cos(elev)/r)
     r = np.sqrt((6371e3 + ele)**2 + REFRACTION_PATH**2 + 2*(6371e3 + ele)*REFRACTION_PATH*np.sin(elev_app))
     ht = r - 6371e3
     density_gradient = np.where(ht < 11e3, 9.6003e-5*np.clip(1 - 2.25577e-5*ht, 0, None)**3.25588, \
@@ -6401,8 +6402,8 @@ class Trajectory(object):
                 sandwich covariance (see leastSquaresLine and losFormalUncertainty). 'least_squares' fits
                 signed angles by linear least squares. 'angles' minimizes the weighted sum of absolute angles
                 with Nelder-Mead (see nelderMeadLine).
-            meteor_refraction: [bool] The measurements had the refraction of a star removed, as RMS removes
-                it: raise them to the refraction of a meteor at its distance, which the first line of the
+            meteor_refraction: [bool] Raise the measurements, which had the refraction of a star removed as
+                RMS removes it, to the refraction of a meteor at its distance, which the first line of the
                 least squares line-of-sight fit gives (see meteorRefraction). A station whose ECSV file says
                 what was removed (ObservedPoints.refraction, CroatianMeteorNetwork/RMS#1239) is corrected
                 by it, or left as it is if no star's refraction was. Not done by the 'angles' fit. False by
@@ -8607,6 +8608,8 @@ class Trajectory(object):
 
         out_str += "Reference JD: {:20.12f}\n".format(self.jdt_ref)
         out_str += "Time: " + str(jd2Date(self.orbit.jd_ref, dt_obj=True)) + " UTC\n"
+
+        # Say if the measurements were corrected for the refraction of the meteor
         if getattr(self, 'meteor_refraction_done', False):
             out_str += "Measurements raised from a star's refraction to the meteor's at its distance\n"
 
@@ -10770,7 +10773,11 @@ class Trajectory(object):
         """
 
         los_fit = getattr(self, 'los_fit', 'huber')
-        options = {'refraction': self.correctMeteorRefraction} if getattr(self, 'meteor_refraction', False) else {}
+
+        # Correct the lines of sight for the refraction of the meteor with the first line
+        options = {}
+        if getattr(self, 'meteor_refraction', False):
+            options['refraction'] = self.correctMeteorRefraction
 
         if los_fit == 'least_squares':
             return leastSquaresLine, dict(options, loss='linear')
