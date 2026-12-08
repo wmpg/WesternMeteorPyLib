@@ -9,6 +9,7 @@ import glob
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 import types
@@ -2402,6 +2403,68 @@ def testMonteCarloCompletionDoesNotRetireAReplacedInput(tmp_path, monkeypatch):
     # The A/B input is retired and the A/B/C input stays queued
     assert load_orig(dh.phase1_dir, pick).traj_id == 'T_ABC'
     assert load_orig(os.path.join(dh.phase1_dir, 'processed'), pick).traj_id == 'T_AB'
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testMissingRowRecoveryDoesNotEvictAPublishedSuperset(tmp_path, monkeypatch):
+    """ A queued input whose row is missing is re-inserted by the Monte Carlo loader. A superset published
+        at the same reference time during the recovery must not be replaced by the re-inserted row.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    # Let the lightweight test trajectories pass the type check of the loader
+    monkeypatch.setattr(crms, 'Trajectory', types.SimpleNamespace)
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE2)
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    pick = ln + '_trajectory.pickle'
+    obs_old = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+    obs_new = obs_old + ['CA0003_20261211-005740.800000_0001']
+
+    # The queued A/B input has no database row
+    savePickle(_fakeTraj('T_AB', ln, jdt_ref=jdt, obs_ids=obs_old), dh.phase1_dir, pick)
+
+    # The simple stage publishes A/B/C at the same reference time, taking the publication lock as it does
+    def publish():
+        _, lock_file = dh.lockPublication()
+        try:
+            con = sqlite3.connect(os.path.join(dh.db_dir, 'trajectories.db'))
+            con.execute('insert or replace into trajectories (jdt_ref, traj_id, traj_file_path, ' \
+                'phase_1_only, obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+                (jdt, 'T_ABC', "", 1, json.dumps(obs_new), '[]', 1))
+            con.commit()
+            con.close()
+        finally:
+            dh.unlockPublication(lock_file)
+
+    # Start the publication when the loader re-inserts the A/B row, which replaces a row at the same
+    #   reference time
+    publisher = threading.Thread(target=publish)
+
+    def publishThenInsert(traj, failed_jdt_ref=None, verbose=False):
+        publisher.start()
+        publisher.join(timeout=1.0)
+        dh.trajectory_db.dbhandle.execute('insert or replace into trajectories (jdt_ref, traj_id, ' \
+            'traj_file_path, phase_1_only, obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+            (traj.jdt_ref, traj.traj_id, "", 1, json.dumps(traj.obs_ids), '[]', 1))
+        dh.trajectory_db.dbhandle.commit()
+
+    monkeypatch.setattr(dh, 'addTrajectory', publishThenInsert)
+    monkeypatch.setattr(dh, 'generateTrajOutputDirectoryPath', \
+        lambda traj, make_dirs=False: os.path.join(dh.output_dir, 'trajectories', ln))
+    dh.loadPhase1Trajectories()
+    publisher.join()
+
+    # The published A/B/C row is kept
+    assert dh.trajectory_db.getTrajStatus('T_ABC') == 1
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

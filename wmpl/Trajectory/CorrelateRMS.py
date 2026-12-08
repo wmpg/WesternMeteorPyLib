@@ -2404,6 +2404,7 @@ class RMSDataHandle(object):
 
     def _retirePhase1Input(self, pick, traj_id):
         """ Move a queued phase 1 input to processed/, unless a newer solution was published under its name.
+            The caller holds the publication lock.
 
         Arguments:
             pick: [str] File name of the input in the phase 1 folder.
@@ -2413,21 +2414,66 @@ class RMSDataHandle(object):
             [bool] True if the input was retired, False if it now holds another trajectory.
         """
 
-        # Hold the publication lock, so the input cannot be replaced between the check and the move
+        # Keep the input if it was replaced after it was loaded
+        try:
+            current_traj_id = getattr(loadPickle(self.phase1_dir, pick), 'traj_id', None)
+        except Exception:
+            current_traj_id = None
+
+        if current_traj_id != traj_id:
+            log.info('{} was replaced by {}, keeping it queued'.format(traj_id, current_traj_id))
+            return False
+
+        safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), move=True)
+
+        return True
+
+
+
+    def _recoverUnclaimedPhase1Input(self, pick, traj):
+        """ Handle a queued phase 1 input whose trajectory could not be claimed: retire the input of a removed
+            or replaced trajectory, re-insert and claim a trajectory whose row is missing, or skip it.
+
+        Arguments:
+            pick: [str] File name of the input in the phase 1 folder.
+            traj: [Trajectory object] Trajectory loaded from the input.
+
+        Return:
+            [bool] True if the trajectory was re-inserted and claimed, False otherwise.
+        """
+
+        # Hold the publication lock, so a solution published at the same time is neither replaced by the
+        #   re-inserted row nor retired with the old input
         _, lock_file = self.lockPublication()
         try:
 
-            # Keep the input if it was replaced after it was loaded
-            try:
-                current_traj_id = getattr(loadPickle(self.phase1_dir, pick), 'traj_id', None)
-            except Exception:
-                current_traj_id = None
+            row_status = self.trajectory_db.getTrajStatus(traj.traj_id)
 
-            if current_traj_id != traj_id:
-                log.info('{} was replaced by {}, keeping it queued'.format(traj_id, current_traj_id))
+            # The input of a removed trajectory is retired, so it does not block newer work
+            if row_status == 0:
+                log.info('{} was removed, retiring its input'.format(traj.traj_id))
+                self._retirePhase1Input(pick, traj.traj_id)
                 return False
 
-            safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), move=True)
+            # A row which exists is claimed by another worker
+            if row_status is not None:
+                log.info('{} could not be claimed, skipped for now'.format(traj.traj_id))
+                return False
+
+            # If the database row is missing, check whether another active row took its jdt_ref
+            #   (superseded) or the row was purged/missing (re-insert from the pickle and claim it)
+            other_rows = self.trajectory_db.dbhandle.execute( \
+                'select traj_id from trajectories where jdt_ref=? and status>=1', (traj.jdt_ref,)).fetchall()
+            if other_rows:
+                log.info('{} was replaced at the same jdt_ref, retiring its input'.format(traj.traj_id))
+                self._retirePhase1Input(pick, traj.traj_id)
+                return False
+
+            log.info('{} missing from trajectories database, re-inserting from input'.format(traj.traj_id))
+            self.addTrajectory(traj)
+            if not self.trajectory_db.markBeingProcessed(traj.traj_id):
+                log.info('{} could not be claimed after re-insert, skipped for now'.format(traj.traj_id))
+                return False
 
         finally:
             self.unlockPublication(lock_file)
@@ -2490,36 +2536,7 @@ class RMSDataHandle(object):
                 # Take only the work which this process could claim, e.g. not an input which another worker
                 #   has claimed (a child node has no rows to claim)
                 if (not self.trajectory_db.markBeingProcessed(traj.traj_id)) and (not self.isRemoteChild()):
-
-                    row_status = self.trajectory_db.getTrajStatus(traj.traj_id)
-
-                    # The input of a removed trajectory is retired, so it does not block newer work
-                    if row_status == 0:
-                        log.info('{} was removed, retiring its input'.format(traj.traj_id))
-                        self._retirePhase1Input(pick, traj.traj_id)
-                        continue
-
-                    # If the database row is missing, check whether another active row took its jdt_ref
-                    #   (superseded) or the row was purged/missing (re-insert from the pickle and claim it)
-                    elif row_status is None:
-                        other_rows = self.trajectory_db.dbhandle.execute( \
-                            'select traj_id from trajectories where jdt_ref=? and status>=1', \
-                            (traj.jdt_ref,)).fetchall()
-                        if other_rows:
-                            log.info('{} was replaced at the same jdt_ref, retiring its input'.format( \
-                                traj.traj_id))
-                            self._retirePhase1Input(pick, traj.traj_id)
-                            continue
-                        log.info('{} missing from trajectories database, re-inserting from input'.format( \
-                            traj.traj_id))
-                        self.addTrajectory(traj)
-                        if not self.trajectory_db.markBeingProcessed(traj.traj_id):
-                            log.info('{} could not be claimed after re-insert, skipped for now'.format( \
-                                traj.traj_id))
-                            continue
-
-                    else:
-                        log.info('{} could not be claimed, skipped for now'.format(traj.traj_id))
+                    if not self._recoverUnclaimedPhase1Input(pick, traj):
                         continue
 
                 # Remember the exact queued input name so remote receipts match the dispatched file name
