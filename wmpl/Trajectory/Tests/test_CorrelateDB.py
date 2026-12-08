@@ -27,6 +27,7 @@
 from __future__ import print_function, division, absolute_import
 
 import datetime
+import glob
 import json
 import os
 import shutil
@@ -42,7 +43,7 @@ import pytest
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, CandidateDatabase, ObservationsDatabase, \
     DummyTrajReduced
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator
-from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced
+from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced, RMSDataHandle
 from wmpl.Utils.TrajConversions import date2JD, datetime2JD
 
 dbloc = os.path.split(__file__)[0]
@@ -943,6 +944,58 @@ def testUpdateTrajectoryDatabaseKeepsTrajectoriesWithARelativePath(tmp_path, mon
     dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
 
     assert os.path.isfile(traj_file), 'the trajectory folder was deleted'
+    assert trajdb.dbhandle.execute('select count(*) from trajectories where status=1').fetchall()[0][0] == 1
+
+    trajdb.closeTrajDatabase()
+
+
+
+def testDiskScanDoesNotReadTheFoldersOfKnownTrajectories(tmp_path, monkeypatch):
+    """ The disk scan looks for pickles only in the trajectory folders which are not in the database, as
+        reading every folder on a network disk takes most of a pass.
+    """
+
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), os.path.join(str(tmp_path), loaded_traj_path))
+    monkeypatch.chdir(tmp_path)
+
+    # A trajectory in the database and a folder which is not
+    day_dir = os.path.join('data', 'trajectories', '2026', '202607', '20260712')
+    known_dir = os.path.join(day_dir, '20260712_222508.099_UK')
+    unknown_dir = os.path.join(day_dir, '20260712_223000.000_UK')
+    for dir_path in [known_dir, unknown_dir]:
+        os.makedirs(dir_path)
+    os.makedirs(os.path.join('data', 'phase1', 'processed'))
+    traj_file = os.path.join(known_dir, loaded_traj_path)
+    shutil.copyfile(loaded_traj_path, traj_file)
+
+    trajdb = TrajectoryDatabase('data', 'trajectories.db')
+    assert trajdb.addTrajectory(TrajectoryReduced(traj_file_path=traj_file)) == 1
+
+    # Only the attributes updateTrajectoryDatabase reads
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.output_dir = 'data'
+    dh.db_dir = 'data'
+    dh.phase1_dir = os.path.join('data', 'phase1')
+    dh.trajectory_db = trajdb
+    dh.observations_db = None
+    dh.mc_mode = 1
+    dh.dt_range = (datetime.datetime(2026, 7, 12, tzinfo=datetime.timezone.utc), \
+        datetime.datetime(2026, 7, 13, tzinfo=datetime.timezone.utc))
+
+    # Record the folders searched for pickles
+    glob_orig = glob.glob
+    globbed_dirs = []
+
+    def recordGlob(pattern, *args, **kwargs):
+        globbed_dirs.append(os.path.dirname(pattern))
+        return glob_orig(pattern, *args, **kwargs)
+
+    monkeypatch.setattr(glob, 'glob', recordGlob)
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    monkeypatch.setattr(glob, 'glob', glob_orig)
+
+    assert unknown_dir in globbed_dirs
+    assert known_dir not in globbed_dirs
     assert trajdb.dbhandle.execute('select count(*) from trajectories where status=1').fetchall()[0][0] == 1
 
     trajdb.closeTrajDatabase()

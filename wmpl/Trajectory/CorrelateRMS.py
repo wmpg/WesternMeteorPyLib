@@ -1564,6 +1564,10 @@ class RMSDataHandle(object):
         except Exception:
             known_paths = set()
 
+        # Folders of the known trajectories, which are skipped without reading them on the disk, as a folder
+        #   holds a single trajectory pickle
+        known_dirs = set(rel_path.rsplit('/', 1)[0] for rel_path in known_paths)
+
         # Construct a list of all directory paths to visit. The trajectory directories are sorted in
         #   YYYY/YYYYMM/YYYYMMDD, so visit them in that order to check if they are in the datetime range
         dir_paths = set()
@@ -1588,8 +1592,13 @@ class RMSDataHandle(object):
 
                 for traj_dir in sorted(os.listdir(yyyymmdd_dir_path)):
 
-                    # Add the directory to the list of directories to visit
+                    # Skip the folders of trajectories already in the database
                     full_traj_dir = os.path.join(yyyymmdd_dir_path, traj_dir)
+                    _, rel_probe = splitTrajFilePath(os.path.join(full_traj_dir, traj_dir))
+                    if (rel_probe is not None) and (rel_probe.rsplit('/', 1)[0] in known_dirs):
+                        continue
+
+                    # Add the directory to the list of directories to visit
                     if os.path.isdir(full_traj_dir) and (full_traj_dir not in dir_paths):
 
                         for file_name in glob.glob(os.path.join(full_traj_dir, '*_trajectory.pickle')):
