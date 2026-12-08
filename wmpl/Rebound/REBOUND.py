@@ -2277,6 +2277,46 @@ def integrationEpochs(jd_ref_utc, elapsed_days):
 
 
 
+def preAtmosphericCorrection(traj):
+    """ Get the correction of the initial velocity for the drag above the first point, as it was applied to
+        the orbit of the trajectory.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory. Trajectories solved without the correction, or before it
+            was introduced, have none.
+
+    Return:
+        [float] Velocity to add to traj.v_init (m/s), 0 if the correction was not applied.
+    """
+
+    dv_pre_atm = getattr(traj.orbit, 'dv_pre_atm', getattr(traj, 'dv_pre_atm', 0.0))
+
+    if (dv_pre_atm is None) or (not np.isfinite(dv_pre_atm)):
+        return 0.0
+
+    return float(dv_pre_atm)
+
+
+
+def trajectoryStateVector(traj):
+    """ Get the state vector from which a trajectory is integrated. The velocity includes the pre-atmospheric
+        drag correction, so that the integrated orbit is the one given in the trajectory report.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory.
+
+    Return:
+        [list] Position and velocity components in ECI coordinates (epoch of date) in m and m/s,
+            [x, y, z, vx, vy, vz].
+    """
+
+    x, y, z = traj.state_vect_mini
+    vx, vy, vz = (traj.v_init + preAtmosphericCorrection(traj))*traj.radiant_eci_mini
+
+    return [x, y, z, vx, vy, vz]
+
+
+
 def reboundSimulate(
         julian_date, state_vect, traj=None,
         direction="forward", sim_days=60, n_outputs=500, obj_name="obj", obj_mass=0.0, mc_runs=100,
@@ -2365,9 +2405,7 @@ def reboundSimulate(
     if traj is not None:
 
         # Extract the state vector from the trajectory
-        x, y, z = traj.state_vect_mini
-        vx, vy, vz = traj.v_init*traj.radiant_eci_mini
-        state_vect = [x, y, z, vx, vy, vz]
+        state_vect = trajectoryStateVector(traj)
 
         # Extract the Julian date from the trajectory
         julian_date = traj.jdt_ref
@@ -2982,6 +3020,12 @@ if __name__ == "__main__":
     node_val = np.degrees(sim_outputs[-1][2].Omega)
     f_val = np.degrees(sim_outputs[-1][2].f)
 
+    # Get the speed at the start and the pre-atmospheric drag correction
+    dv_pre_atm = preAtmosphericCorrection(traj)
+    start_speed_str = "{:.5f} km/s".format((traj.v_init + dv_pre_atm)/1000)
+    if abs(dv_pre_atm) > 0.0:
+        start_speed_str += " ({:+.4f} km/s pre-atm drag corr)".format(dv_pre_atm/1000)
+
     # Print a readable summary
     hdr = "=" * 78
     print("\n" + hdr)
@@ -3004,6 +3048,7 @@ if __name__ == "__main__":
         "gravity + GR + Earth J2/J4" + j2_axis if beta is None
         else "gravity + GR + Earth J2/J4{:s} + radiation (beta = {:.3e})".format(j2_axis, beta)))
     print("  Start epoch  : {:.6f} JD (TDB)  =  {:s} UTC".format(epochs["start_jd_tdb"], epochs["start_utc"]))
+    print("  Start speed  : {:s}".format(start_speed_str))
     print("  Final epoch  : {:.6f} JD (TDB)  =  {:s} UTC".format(final_epoch_jd, epochs["final_utc"]))
     if len(sim_outputs_mc):
         print("  Monte Carlo  : {:d} realizations on {:d} core(s), seed {:d}".format(
@@ -3322,6 +3367,7 @@ if __name__ == "__main__":
             f.write("Relative energy drift of the massive subsystem: {:.3e}\n".format(
                 nominal_diag["energy_rel_drift"]))
 
+        f.write("Start speed: {:s}\n".format(start_speed_str))
         f.write("Integrator: {:s}\n".format(integrator_str))
         if whfast_warning:
             f.write("\n{:s}\n".format(whfast_warning))

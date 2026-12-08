@@ -196,6 +196,14 @@ class TrajectoryConstraints(object):
         # Save plots to disk
         self.save_plots = False
 
+        # Use the drag-coupled solver (True), the legacy solver (False), or the drag-coupled solver only for
+        #   meteors with gaps, shallow entry angles, or long and deep meteors ('auto')
+        self.drag_fit_timing = True
+
+        # Early-track deceleration model for the drag-coupled solver on faint meteors (gated events with gaps,
+        #   shallow entry angles <= 10 deg, or long deep tracks automatically use 'full_drag_fit')
+        self.drag_initial_velocity_method = 'early_decel_from_late_drag'
+
         ### ###
 
 
@@ -613,7 +621,9 @@ class TrajectoryCorrelator(object):
             mc_runs=mc_runs, mc_runs_max=2*mc_runs,
             show_plots=False, verbose=verbose, save_results=False, 
             reject_n_sigma_outliers=2, mc_cores=self.traj_constraints.mc_cores, 
-            geometric_uncert=self.traj_constraints.geometric_uncert, enable_OSM_plot=self.enableOSM)
+            geometric_uncert=self.traj_constraints.geometric_uncert, enable_OSM_plot=self.enableOSM, 
+            drag_fit_timing=self.traj_constraints.drag_fit_timing,
+            drag_initial_velocity_method=self.traj_constraints.drag_initial_velocity_method)
 
         return traj
 

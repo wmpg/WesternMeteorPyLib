@@ -2477,10 +2477,11 @@ def slantColumnFromPoints(time_data, length_data, ht_data, profile_hts, profile_
             h = p0 + p1*l + p2*l^2 + p3*t^2 + p4*t^3,
 
         where l is the distance flown through the air, the quadratic term in l is the curvature of the Earth
-        below the straight line of the solution and the terms in the time t are the gravity drop. Above the
-        first point the path follows the quadratic in l up to SLANT_COLUMN_TOP. The distances along the line
-        of a solution in an inertial frame exceed those flown through the air, which turns with the Earth, by
-        air_speed*(t - t1), where t1 is the time of the first point along the path.
+        below the straight line of the solution and the terms in the time t since the first point along the
+        path are the gravity drop. Above the first point the path follows the quadratic in l up to
+        SLANT_COLUMN_TOP. The distances along the line of a solution in an inertial frame exceed those flown
+        through the air, which turns with the Earth, by air_speed*(t - t1), where t1 is the time of the first
+        point along the path.
 
     Arguments:
         time_data: [ndarray] Time of every point (s).
@@ -2511,9 +2512,11 @@ def slantColumnFromPoints(time_data, length_data, ht_data, profile_hts, profile_
     first_index = np.argmin(length_data)
     length_air = length_data - air_speed*(time_data - time_data[first_index])
 
-    # Fit the heights with the curvature of the Earth and the gravity drop
-    design = np.column_stack([np.ones_like(length_air), length_air, length_air**2, time_data**2, \
-        time_data**3])
+    # Fit the heights with the curvature of the Earth and the gravity drop since the first point, so the
+    #   extension of the path above the first point does not depend on the origin of the time
+    time_rel = time_data - time_data[first_index]
+    design = np.column_stack([np.ones_like(length_air), length_air, length_air**2, time_rel**2, \
+        time_rel**3])
     path_coeffs = np.linalg.lstsq(design, ht_data, rcond=None)[0]
 
     # Slope of the path at the first point
@@ -8234,7 +8237,7 @@ if __name__ == "__main__":
             if obs.ignore_station:
                 continue
 
-            filter_mask = (obs.ignore_list == 0) & (obs.velocities != 0)
+            filter_mask = (obs.ignore_list == 0) & (obs.velocities != 0) & np.isfinite(obs.velocities)
 
             ht_data += obs.model_ht[filter_mask].tolist()
             time_data += obs.time_data[filter_mask].tolist()

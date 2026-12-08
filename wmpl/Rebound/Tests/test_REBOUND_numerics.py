@@ -59,6 +59,50 @@ def _series(n_samples, sep_func, a_func=None, day_step=1.0, helio_r=1.0):
     return nominal, outputs_mc
 
 
+### Starting state of the integration ###
+
+
+def _mktraj(v_init=15000.0, **kwargs):
+    """ Build a stand-in trajectory with the attributes the starting state is taken from. """
+
+    return SimpleNamespace(state_vect_mini=np.array([4.0e6, 3.0e6, 4.2e6]), v_init=v_init, \
+        radiant_eci_mini=np.array([0.6, 0.0, 0.8]), **kwargs)
+
+
+def testStartSpeedIncludesThePreAtmosphericCorrection(reb):
+    """ The integration starts with the speed of the orbit, with the drag above the first point. """
+
+    traj = _mktraj(dv_pre_atm=40.0, orbit=SimpleNamespace(dv_pre_atm=40.0))
+    state = reb.trajectoryStateVector(traj)
+
+    assert state[:3] == pytest.approx([4.0e6, 3.0e6, 4.2e6])
+    assert state[3:] == pytest.approx([0.6*15040.0, 0.0, 0.8*15040.0])
+
+
+def testStartSpeedWithoutThePreAtmosphericCorrection(reb):
+    """ Solutions without the correction, or with a correction that is not applied, start at v_init. """
+
+    trajs = [
+        _mktraj(orbit=SimpleNamespace()),
+        _mktraj(orbit=SimpleNamespace(dv_pre_atm=0.0), dv_pre_atm=0.0),
+        _mktraj(orbit=SimpleNamespace(dv_pre_atm=None)),
+        _mktraj(orbit=SimpleNamespace(dv_pre_atm=np.nan)),
+        _mktraj(orbit=None),
+    ]
+
+    for traj in trajs:
+        assert reb.preAtmosphericCorrection(traj) == 0.0
+        assert np.linalg.norm(reb.trajectoryStateVector(traj)[3:]) == pytest.approx(15000.0)
+
+
+def testStartSpeedFollowsTheOrbitOfTheTrajectory(reb):
+    """ The orbit of the trajectory decides. MetSim replaces it and clears the correction. """
+
+    traj = _mktraj(dv_pre_atm=40.0, orbit=SimpleNamespace(dv_pre_atm=0.0))
+
+    assert reb.preAtmosphericCorrection(traj) == 0.0
+
+
 ### Close-encounter detection from the tracked minima ###
 
 def testEncounterFlaggedOnlyInsideThreshold(reb):

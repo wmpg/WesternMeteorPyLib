@@ -763,11 +763,19 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         # Add the mass the fragment eroded into its mass bins and did not release as grains yet
         mass_total_active += erosionBinMass(frag)
 
+    # Only a fragment which stands for at least one whole grain can lead, as a fraction of a grain is only the
+    #   expected value of the grains left in the mass bins of an eroding fragment
+    leading_frag_candidates = [frag for frag in fragments_active_at_tick_start if frag.n_grains >= 1]
+
+    # If only fractions of a grain fly, the front-most of them leads, as all of the light comes from them
+    if not len(leading_frag_candidates):
+        leading_frag_candidates = fragments_active_at_tick_start
+
     # Track the leading fragment length (use the tick-start snapshot, not a fresh frag.active filter, so a
     #   fragment that died partway through this tick is still a candidate for it - see the snapshot's own
     #   comment above)
-    if len(fragments_active_at_tick_start):
-        leading_frag = max(fragments_active_at_tick_start, key=lambda x: x.length)
+    if len(leading_frag_candidates):
+        leading_frag = max(leading_frag_candidates, key=lambda x: x.length)
         leading_frag_length    = leading_frag.length
         leading_frag_height    = leading_frag.h
         leading_frag_vel       = leading_frag.v
