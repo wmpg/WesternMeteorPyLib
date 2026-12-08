@@ -33,12 +33,15 @@ import shutil
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import numpy as np
 import pytest
 
-from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, CandidateDatabase, ObservationsDatabase
+from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, CandidateDatabase, ObservationsDatabase, \
+    DummyTrajReduced
+from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced
 from wmpl.Utils.TrajConversions import date2JD, datetime2JD
 
@@ -1084,8 +1087,6 @@ def testLegacyRecordWithoutNewFieldsIsAdded(tmp_path):
     """ A record of the legacy JSON database, without the candidate ID and the other newer fields, is added.
         """
 
-    from wmpl.Trajectory.CorrelateDB import DummyTrajReduced
-
     legacy_dict = {'jdt_ref': exact_jdt_fail, 'traj_id': failed_traj_id, 'traj_file_path': "", \
         'participating_stations': ['UK0001', 'UK0002'], 'ignored_stations': [], 'radiant_eci_mini': None, \
         'state_vect_mini': None, 'phase_1_only': False, 'v_init': 30000.0, 'gravity_factor': 1.0}
@@ -1107,11 +1108,6 @@ def testTrajectoryWithoutAnEndPointIsLoadedWithNaN(tmp_path):
     """ A trajectory whose end point is NaN is stored as NULL, so it must be read back as NaN and fail the
         range check of step 1b instead of stopping the correlator.
     """
-
-    from types import SimpleNamespace
-
-    from wmpl.Trajectory.CorrelateDB import DummyTrajReduced
-    from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator
 
     traj_dict = {'jdt_ref': exact_jdt_succ, 'traj_id': test_traj_id, 'traj_file_path': "", \
         'participating_stations': ['US0001', 'US0002'], 'ignored_stations': [], 'radiant_eci_mini': None, \

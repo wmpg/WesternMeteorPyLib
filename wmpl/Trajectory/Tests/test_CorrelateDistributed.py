@@ -9,6 +9,7 @@ import glob
 import json
 import logging
 import os
+import threading
 import time
 import types
 
@@ -2357,8 +2358,6 @@ def testMonteCarloCompletionDoesNotRetireAReplacedInput(tmp_path, monkeypatch):
     """ A superset published under the same phase1 name while a finished Monte Carlo run retires its input
         waits for the retirement, so the new input stays queued.
     """
-
-    import threading
 
     import wmpl.Trajectory.CorrelateRMS as crms
 
