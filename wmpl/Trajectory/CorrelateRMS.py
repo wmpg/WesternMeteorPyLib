@@ -26,7 +26,7 @@ import numpy as np
 import sys
 import secrets
 
-from wmpl.Formats.CAMS import loadFTPDetectInfo
+from wmpl.Trajectory.CorrelateIngest import IngestDatabase, loadNightFolder
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
     splitTrajFilePath
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr, \
@@ -459,7 +459,7 @@ def resolveRemoteCfgPath(dir_path, db_dir=None, remote_cfg=None):
 class RMSDataHandle(object):
     def __init__(self, dir_path, dt_range=None, db_dir=None, output_dir=None, mcmode=MCMODE_ALL, \
             max_trajs=1000, verbose=False, archivemonths=0, auto=False, max_toffset=10, clear_flags=False, \
-            remote_cfg_path=None):
+            remote_cfg_path=None, ingest_cache=False):
         """ Handles data interfacing between the trajectory correlator and RMS data files on disk. 
     
         Arguments:
@@ -480,6 +480,9 @@ class RMSDataHandle(object):
             max_toffset: [float] Timing offset for potential matched observations (s). 10 by default.
             clear_flags: [bool] Clear the 'being processed' flags left by a crashed run, before any work is
                 loaded. False by default.
+            remote_cfg_path: [str] Path to the remote processing configuration. None by default.
+            ingest_cache: [bool] Keep the observations of the night folders in a local cache, so each folder is
+                read from the data disk again only when it changes. False by default.
         """
 
         self.mc_mode = mcmode
@@ -575,6 +578,15 @@ class RMSDataHandle(object):
             # Clear the flags left by a crashed run, so its candidates are picked up again
             if clear_flags and (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_CANDS):
                 self.candidate_db.clearProcessingFlag()
+
+        # Open the local cache of the observations, used by the stage which reads the night folders, and
+        #   remove the nights older than any lookback
+        self.ingest_db = None
+        self.ingest_pass_start = time.time()
+        if ingest_cache and (mcmode & MCMODE_CANDS):
+            self.ingest_db = IngestDatabase(db_dir)
+            self.ingest_db.purgeOlderThan(datetime2JD(datetime.datetime.now(datetime.timezone.utc) \
+                - datetime.timedelta(days=max(21, daysback + 3))))
 
         if mcmode != MCMODE_PHASE2:
 
@@ -855,6 +867,15 @@ class RMSDataHandle(object):
 
 
 
+    def closeIngestDatabase(self):
+        """ Close the local cache of the observations. """
+
+        if getattr(self, 'ingest_db', None):
+            self.ingest_db.closeIngestDatabase()
+            self.ingest_db = None
+
+
+
     def closeTrajectoryDatabase(self):
         if self.trajectory_db:
             self.trajectory_db.closeTrajDatabase()
@@ -1010,24 +1031,27 @@ class RMSDataHandle(object):
 
 
 
-    def initMeteorObs(self, station_code, ftpdetectinfo_path, platepars_recalibrated_dict):
-        """ Init meteor observations from the FTPdetectinfo file and recalibrated platepars. """
+    def buildMeteorObs(self, station_code, obs_dt, record, rel_proc_path):
+        """ Make the observation used by the correlator from a meteor read from a night folder.
 
-        # Load station coordinates
-        if len(list(platepars_recalibrated_dict.keys())):
+        Arguments:
+            station_code: [str] Station code.
+            obs_dt: [datetime] Beginning of the FF file of the meteor.
+            record: [dict] Meteor read by readNightFolder().
+            rel_proc_path: [str] Path of the night folder relative to the data folder.
 
-            pp_dict = platepars_recalibrated_dict[list(platepars_recalibrated_dict.keys())[0]]
-            pp = PlateparDummy(**pp_dict)
-            stations_dict = {station_code: [np.radians(pp.lat), np.radians(pp.lon), pp.elev]}
+        Return:
+            [MeteorObsRMS] Observation, whose bad_data is True if it is too short.
+        """
 
-            # Load the FTPdetectinfo file
-            meteor_list = loadFTPDetectInfo(ftpdetectinfo_path, stations_dict, join_broken_meteors=True)
+        # Convert the angles of the picks to degrees
+        meteor_data = []
+        for frame, time_rel, x, y, azim, alt, ra, dec, mag in record['points']:
+            meteor_data.append(MeteorPointRMS(frame, time_rel, x, y, np.degrees(ra), np.degrees(dec), \
+                np.degrees(azim), np.degrees(alt), mag))
 
-        else:
-            meteor_list = []
-
-
-        return meteor_list
+        return MeteorObsRMS(station_code, obs_dt, PlateparDummy(**record['platepar']), meteor_data, \
+            rel_proc_path, ff_name=record['ff_name'])
 
 
 
@@ -1062,51 +1086,15 @@ class RMSDataHandle(object):
                 log.info("")
                 log.info("Processing station: {} {}".format(station_code, rel_proc_path))
 
-            ftpdetectinfo_name = None
-            platepar_recalibrated_name = None
-
-            # Skip files, only take directories
-            if os.path.isfile(proc_path):
-                continue
-
-            # Find FTPdetectinfo and platepar files and skip if they're not both present
-            file_list = os.listdir(proc_path)
-            joined_file_list = ' '.join(file_list)
-
-            if 'FTPdetectinfo' not in joined_file_list \
-                or 'platepars_all_recalibrated.json' not in joined_file_list:
-                continue
-
-            # Okay, we at least have the required files, lets try loading them
-            for name in file_list:
-
-                # Find FTPdetectinfo
-                if name.startswith("FTPdetectinfo") and name.endswith('.txt') and \
-                        ("backup" not in name) and ("uncalibrated" not in name) \
-                            and ("unfiltered" not in name):
-                    ftpdetectinfo_name = name
-                    continue
-
-                if name == "platepars_all_recalibrated.json":
-
-                    try:
-                        # Try loading the recalibrated platepars
-                        with open(os.path.join(proc_path, name)) as f:
-                            platepars_recalibrated_dict = json.load(f)
-                            platepar_recalibrated_name = name
-                            continue
-
-                    except:
-                        pass
-
+            # Read the observations of the folder, from the local cache if it is used
+            night_jd = datetime2JD(night_dt) if night_dt is not None else 0.0
+            latest_obs, records = loadNightFolder(getattr(self, 'ingest_db', None), station_code, \
+                rel_proc_path, proc_path, night_jd, getattr(self, 'ingest_pass_start', 0.0))
 
             # Skip these observations if no data files were found inside
-            if (ftpdetectinfo_name is None) or (platepar_recalibrated_name is None):
+            if latest_obs is None:
                 if verbose:
                     log.info("  Skipping {} due to missing data files...".format(rel_proc_path))
-                continue
-
-            if len(platepars_recalibrated_dict) == 0:
                 continue
 
             # More accurate check that the night datetime is within the given range of times, if the range
@@ -1114,78 +1102,39 @@ class RMSDataHandle(object):
             if (dt_range is not None) and (night_dt is not None):
                 dt_beg, dt_end = dt_range
 
-                # Find the time of the latest detection in this dataset.
-                #   We add on 10s to the time of the latest detection to allow for the duration of an RMS FF
-                #   block
-
-                latest_obs = datetime.datetime.strptime(list(platepars_recalibrated_dict.keys())[-1][10:25], \
-                    '%Y%m%d_%H%M%S')
-                latest_obs = latest_obs.replace(tzinfo=datetime.timezone.utc) + datetime.timedelta(seconds=10)
-
-                # Filter out any folders whose start-date is after the bucket end date, or whose
-                #   latest observaton is before the bucket start date
-
-                if (latest_obs < dt_beg) or (night_dt > dt_end):
+                # Filter out any folders whose start-date is after the bucket end date, or whose latest
+                #   observation is before the bucket start date
+                latest_obs_dt = datetime.datetime.fromtimestamp(latest_obs, tz=datetime.timezone.utc)
+                if (latest_obs_dt < dt_beg) or (night_dt > dt_end):
                     continue
 
             if station_code != prev_station:
                 station_count += 1
                 prev_station = station_code
 
-            # If all files exist, init the meteor container object
-            cams_met_obs_list = self.initMeteorObs(station_code, os.path.join(proc_path, 
-                ftpdetectinfo_name), platepars_recalibrated_dict)
-
             # Format the observation object to the one required by the trajectory correlator
             added_count = 0
-            for cams_met_obs in cams_met_obs_list:
+            for record in records:
 
-                obs_dt = jd2Date(cams_met_obs.jdt_ref, dt_obj=True, tzinfo=datetime.timezone.utc)
+                obs_dt = jd2Date(record['jdt_ref'], dt_obj=True, tzinfo=datetime.timezone.utc)
 
                 if dt_range and (obs_dt < dt_beg or obs_dt > dt_end):
                     continue
 
-                # Get the platepars of all FF files, a meteor joined across FF files has their names
-                #   separated by commas
-                ff_names = cams_met_obs.ff_name.split(',')
-                if not all(ff_name in platepars_recalibrated_dict for ff_name in ff_names):
+                # Skip meteors whose FF files have no platepar
+                if not record['pp_found']:
                     if verbose:
-                        log.info("    Skipping {:s}, not found in platepar dict".format(cams_met_obs.ff_name))
+                        log.info("    Skipping {:s}, not found in platepar dict".format(record['ff_name']))
                     continue
-
-                pp_list = [PlateparDummy(**platepars_recalibrated_dict[ff_name]) for ff_name in ff_names]
-                pp = pp_list[0]
-
 
                 # Skip observations which weren't recalibrated
-                if not all(getattr(pp_temp, "auto_recalibrated", True) for pp_temp in pp_list):
+                if not record['recalibrated']:
                     if verbose:
-                        log.info("    Skipping {:s}, not recalibrated!".format(cams_met_obs.ff_name))
+                        log.info("    Skipping {:s}, not recalibrated!".format(record['ff_name']))
                     continue
 
-
-                # Init meteor data
-                meteor_data = []
-                for entry in zip(cams_met_obs.frames, cams_met_obs.time_data, cams_met_obs.x_data,
-                        cams_met_obs.y_data, cams_met_obs.azim_data, cams_met_obs.elev_data, 
-                        cams_met_obs.ra_data, cams_met_obs.dec_data, cams_met_obs.mag_data):
-
-                    frame, time_rel, x, y, azim, alt, ra, dec, mag = entry
-
-                    met_point = MeteorPointRMS(frame, time_rel, x, y, np.degrees(ra), np.degrees(dec), 
-                        np.degrees(azim), np.degrees(alt), mag)
-
-                    meteor_data.append(met_point)
-
-
                 # Init the new meteor observation object
-                met_obs = MeteorObsRMS( \
-                    station_code, \
-                    obs_dt, \
-                    pp,
-                    meteor_data, 
-                    rel_proc_path, 
-                    ff_name=cams_met_obs.ff_name)
+                met_obs = self.buildMeteorObs(station_code, obs_dt, record, rel_proc_path)
 
                 # Skip bad observations
                 if met_obs.bad_data:
@@ -1193,7 +1142,6 @@ class RMSDataHandle(object):
 
                 # Add only unpaired observations
                 if not self.checkIfObsPaired(met_obs.id, verbose=self.verbose):
-                    # print(" ", station_code, met_obs.reference_dt, rel_proc_path)
                     added_count += 1
                     unpaired_met_obs_list.append(met_obs)
 
@@ -4440,6 +4388,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     arg_parser.add_argument('--addlogsuffix', help='add a suffix to the log to show what stage it is.', default=False, action="store_true")
 
+    arg_parser.add_argument('--ingestcache', help='Keep the observations of the night folders in a local cache in the database folder (ingest.db), so each night folder is read from the data disk again only when its FTPdetectinfo or recalibrated platepars change.', default=False, action="store_true")
+
     arg_parser.add_argument('--radec_at_ref', \
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
         action="store_true")
@@ -4700,7 +4650,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             cml_args.dir_path, dt_range=event_time_range, db_dir=cml_args.dbdir, output_dir=cml_args.outdir, \
             mcmode=mcmode, max_trajs=max_trajs, verbose=verbose, archivemonths=archivemonths, \
             auto=cml_args.auto, max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time), \
-            remote_cfg_path=cml_args.remotecfg)
+            remote_cfg_path=cml_args.remotecfg, ingest_cache=cml_args.ingestcache)
 
         # On the first pass, the status flags on candidates and trajectories are cleared when the data
         #   handle is
@@ -4856,6 +4806,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                 if mcmode & MCMODE_CANDS:
                     dh.closeObservationsDatabase()
                     dh.closeCandidatesDatabase()
+                    dh.closeIngestDatabase()
                     dh.closeTrajectoryDatabase()
 
             else:
