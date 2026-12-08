@@ -33,7 +33,8 @@ from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryCons
     createFitPool, MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
-from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fileNameTime
+from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fileNameTime, \
+    ProgressPrinter
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -764,7 +765,10 @@ class RMSDataHandle(object):
         num_removed = 0
         log.info('purging processed data from {} thats older than {} days'.format(dir_path, days_back))
 
-        for file_name in glob.glob(os.path.join(dir_path, '*.pickle*')):
+        file_names = glob.glob(os.path.join(dir_path, '*.pickle*'))
+        progress = ProgressPrinter("  Purging", total=len(file_names), unit="files")
+        for file_name in file_names:
+            progress.update()
             try:
 
                 # A file is written after the time in its name, so a file named after the cutoff is kept
@@ -785,6 +789,7 @@ class RMSDataHandle(object):
                 continue
             except Exception as e:
                 log.error("Error removing file {}: {}".format(file_name, e))
+        progress.finish()
 
         return num_removed
 
@@ -966,7 +971,9 @@ class RMSDataHandle(object):
             min_dt = (self.dt_range[0] + datetime.timedelta(days=-1)).replace(tzinfo=datetime.timezone.utc)
 
         # Go through all station directories
+        progress = ProgressPrinter("  Finding unprocessed data", total=len(station_list), unit="stations")
         for station_name in station_list:
+            progress.update(detail=station_name)
 
             station_path = os.path.join(self.dir_path, station_name)
 
@@ -976,6 +983,7 @@ class RMSDataHandle(object):
                 night_path_rel = os.path.join(station_name, night_name)
 
                 processing_list.append([station_name, night_path_rel, night_path, night_dt])
+        progress.finish()
 
         return processing_list
 
@@ -1428,7 +1436,11 @@ class RMSDataHandle(object):
             day_jds = [datetime2JD(datetime.datetime.strptime(day, '%Y%m%d')) for day in day_listings]
             traj_list = self.trajectory_db.getTrajBasics(self.output_dir, [min(day_jds), max(day_jds) + 1.0])
         i = 0
+        progress = ProgressPrinter("  Matching trajectories to the disk", total=len(traj_list), \
+            unit="trajectories")
         for traj in traj_list:
+            progress.update()
+
             # Check phase1-path as well in case the traj upload from remote nodes is still pending
             try:
 
@@ -1465,6 +1477,7 @@ class RMSDataHandle(object):
                     i += 1
             except Exception:
                 pass
+        progress.finish()
         log.info('  removed {} deleted trajectories'.format(i))
 
         #
@@ -1694,7 +1707,10 @@ class RMSDataHandle(object):
             # Catch for folder not existing for some reason
             if day_listings[yyyymmdd]:
 
+                progress = ProgressPrinter("  Adding found trajectories of {:s}".format(yyyymmdd), \
+                    total=len(day_listings[yyyymmdd]), unit="folders")
                 for traj_dir in day_listings[yyyymmdd]:
+                    progress.update()
 
                     # Skip the folders of trajectories already in the database
                     full_traj_dir = os.path.join(yyyymmdd_dir_path, traj_dir)
@@ -1736,6 +1752,7 @@ class RMSDataHandle(object):
                                     log.info("   Added {:6d} trajectories".format(counter))
 
                         dir_paths.add(full_traj_dir)
+                progress.finish()
 
         dur = (datetime.datetime.now() - start_time).total_seconds()
         log.info("  Added {:6d} trajectories in {:.0f} seconds".format(counter, dur))
@@ -2346,7 +2363,9 @@ class RMSDataHandle(object):
             return
 
         n_requeued = 0
+        progress = ProgressPrinter("  Checking the Monte Carlo queue", total=len(rows), unit="solutions")
         for traj_id, rel_path in rows:
+            progress.update()
 
             # Skip inputs that are already queued or processed for this specific trajectory ID, before
             #   reading the trajectory file on the disk
@@ -2385,6 +2404,7 @@ class RMSDataHandle(object):
             queued_files.add(phase1_name)
             queued_traj_ids.add(traj_id)
             n_requeued += 1
+        progress.finish()
 
         if n_requeued:
             log.info("  queued {:d} solutions again for the Monte Carlo stage".format(n_requeued))

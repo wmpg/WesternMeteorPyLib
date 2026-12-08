@@ -6,6 +6,7 @@ import datetime
 import os
 import sys
 import errno
+import time
 import uuid
 import shutil
 
@@ -113,6 +114,92 @@ def unlockFile(lock_file):
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     finally:
         lock_file.close()
+
+
+
+class ProgressPrinter(object):
+    def __init__(self, label, total=None, unit="", stream=None):
+        """ Print the progress of a long loop to the terminal, so it can be seen that the program is working.
+            In a terminal one line is rewritten at most every 2 s, otherwise a line is printed at most every
+            60 s. Nothing is written to the log.
+
+        Arguments:
+            label: [str] What the loop does, e.g. "Finding unprocessed data".
+
+        Keyword arguments:
+            total: [int] Number of items in the loop, or None if not known. None by default.
+            unit: [str] Name of the items, e.g. "stations". Empty by default.
+            stream: [file] Where to print, sys.stdout if None. None by default.
+        """
+
+        self.label = label
+        self.total = total
+        self.unit = unit
+        self.stream = sys.stdout if stream is None else stream
+
+        # Rewrite one line in a terminal, otherwise print a line now and then
+        isatty = getattr(self.stream, 'isatty', None)
+        self.is_terminal = bool(isatty()) if isatty is not None else False
+        self.interval = 2.0 if self.is_terminal else 60.0
+
+        self.count = 0
+        self.start_time = time.time()
+        self.last_print = self.start_time
+        self.printed = False
+
+
+
+    def update(self, count=None, detail=""):
+        """ Count one more item, or set the count, and print the progress if enough time passed.
+
+        Keyword arguments:
+            count: [int] Number of items done, or None to count one more. None by default.
+            detail: [str] What is being done now, e.g. the station code. Empty by default.
+        """
+
+        self.count = self.count + 1 if count is None else count
+
+        now = time.time()
+        if now - self.last_print >= self.interval:
+            self.last_print = now
+            self.write(detail)
+
+
+
+    def write(self, detail=""):
+        """ Print the progress now.
+
+        Keyword arguments:
+            detail: [str] What is being done now. Empty by default.
+        """
+
+        text = "{:s}: {:d}".format(self.label, self.count)
+        if self.total:
+            text += "/{:d}".format(self.total)
+        if self.unit:
+            text += " {:s}".format(self.unit)
+        if self.total:
+            text += " ({:.0f}%)".format(100.0*self.count/self.total)
+        text += ", {:.0f} s".format(time.time() - self.start_time)
+        if detail:
+            text += ", {:s}".format(detail)
+
+        if self.is_terminal:
+            self.stream.write("\r" + text[:100].ljust(100))
+        else:
+            self.stream.write(text + "\n")
+        self.stream.flush()
+        self.printed = True
+
+
+
+    def finish(self):
+        """ End the progress line in a terminal, so the next output starts on a new line. """
+
+        if self.printed and self.is_terminal:
+            self.write()
+            self.stream.write("\n")
+            self.stream.flush()
 
 
 
