@@ -452,6 +452,53 @@ def testStep1bDeferredLegacyAugmentationHoldsBackNewObservations(monkeypatch):
 
 
 
+def testStep1bFailedLegacyAugmentationIsNotRetried(monkeypatch):
+    """ The new observations which failed to extend a legacy trajectory are not tried again on the next
+        pass, unless another observation joins them.
+    """
+
+    monkeypatch.setattr(CE, 'PlaneIntersection', lambda o1, o2: _PI(10.0, 0.0, 0.0))
+
+    a = _MetObs('HR000A', 0.10)
+    b = _MetObs('HR000B', 0.20)
+    d = _MetObs('HR000D', 0.30)
+    e = _MetObs('HR000E', 0.40)
+    pi = _PI(20.0, 20.0, 12.0)
+    pair_table = {frozenset(p): pi for p in [('HR000A', 'HR000B'), ('HR000A', 'HR000D'), \
+        ('HR000A', 'HR000E'), ('HR000B', 'HR000D'), ('HR000B', 'HR000E'), ('HR000D', 'HR000E')]}
+
+    # Legacy trajectory without a candidate ID and one new observation
+    traj_ab = _TrajReduced('T_LEGACY', [a, b])
+    traj_ab.cand_id = None
+    dh = _FakeDH([a, b, d], {traj_ab.traj_id: traj_ab}, [a.id, b.id])
+    tc = _makeCorrelator(dh, pair_table)
+
+    # The augmentation of the legacy trajectory fails
+    def _solve(traj, mc_runs, mcmode=None, matched_obs=None, orig_traj=None, verbose=False):
+        dh.log.append(('solve', orig_traj.traj_id if orig_traj is not None else None))
+        return False
+
+    tc.solveTrajectory = _solve
+
+    # The full trajectory of the legacy path needs the number of Monte Carlo runs
+    orig_load = dh.loadFullTraj
+
+    def _load(traj_reduced):
+        traj = orig_load(traj_reduced)
+        traj.mc_runs = 10
+        return traj
+
+    dh.loadFullTraj = _load
+
+    assert ('solve', 'T_LEGACY') in _runPass(dh, tc)
+    assert ('solve', 'T_LEGACY') not in _runPass(dh, tc)
+
+    # Another observation is tried with the rejected one
+    dh.all_obs.append(e)
+    assert ('solve', 'T_LEGACY') in _runPass(dh, tc)
+
+
+
 def testStep1bMissingStationDataKeepsTrajectoryPaired(monkeypatch):
     """ An existing trajectory whose raw station data were removed is extended with a new observation
         instead of being rebuilt, and its observations stay paired.
