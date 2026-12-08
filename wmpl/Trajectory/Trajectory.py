@@ -460,6 +460,18 @@ class ObservedPoints(object):
 
 
 
+    def __getstate__(self):
+        """ Store JD_data in the pickle as well, so the observations can be read by older versions of WMPL,
+            which keep it as an attribute. When the pickle is loaded, the property takes precedence over it.
+        """
+
+        state = self.__dict__.copy()
+        state['JD_data'] = self.JD_data
+
+        return state
+
+
+
     def calcAzimuthal(self):
         """ Calculate azimuthal coordinates from right ascension and declination.
 

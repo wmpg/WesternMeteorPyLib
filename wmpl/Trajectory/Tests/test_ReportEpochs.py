@@ -7,6 +7,8 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import pickle
+
 import numpy as np
 import pytest
 
@@ -106,3 +108,22 @@ def testReportWithoutOrbit():
 
     assert "Time: " + str(jd2Date(traj.jdt_ref, dt_obj=True)) + " UTC" in report
     assert "Reference point on the trajectory" not in report
+
+
+
+def testPickledObservationsKeepTheJulianDates():
+    """ The pickle of the observations stores their Julian dates for older versions of WMPL, and after it is
+        loaded the Julian dates follow the times again.
+    """
+
+    traj = solveWithClockOffset(True, calc_orbit=False)
+    obs = traj.observations[1]
+
+    # The pickled state has the Julian dates
+    state = obs.__getstate__()
+    assert np.array_equal(state['JD_data'], obs.JD_data)
+
+    # The loaded observations follow a shift of the times
+    obs_loaded = pickle.loads(pickle.dumps(obs))
+    obs_loaded.time_data = obs_loaded.time_data + 1.0
+    assert np.allclose(obs_loaded.JD_data, obs.JD_data + 1.0/86400.0, rtol=0, atol=1e-9)
