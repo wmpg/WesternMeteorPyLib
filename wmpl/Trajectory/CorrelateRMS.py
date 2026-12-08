@@ -625,6 +625,9 @@ class RMSDataHandle(object):
 
             self.initialiseRemoteDataHandling()
 
+            # Release the remote claims whose receipt is installed
+            self.releaseClaimsOfInstalledReceipts([0.0, 1.0e10])
+
             dt_beg, dt_end = self.loadPhase1Trajectories()
             self.processing_list = None
             self.dt_range = [dt_beg, dt_end]
@@ -1539,11 +1542,12 @@ class RMSDataHandle(object):
                             self.removePhase1Input(remove_path)
 
 
+        # Release the remote claims whose receipt is installed
+        self.releaseClaimsOfInstalledReceipts(jdt_range)
+
         # Queue again for the Monte Carlo stage the solutions without it whose input is not queued, e.g.
-        #   when a
-        #   run stopped between recording a solution and queuing it. Only solutions saved more than 10
-        #   minutes ago
-        #   are checked, so one which another process is still queuing is left alone
+        #   when a run stopped between recording a solution and queuing it, leaving alone the solutions saved
+        #   in the last 10 minutes, which another process may still be queuing
         if self.mc_mode & MCMODE_PHASE1:
             self.requeueMissingPhase1Inputs(jdt_range, min_age_s=600)
 
@@ -2078,6 +2082,57 @@ class RMSDataHandle(object):
 
 
 
+    def releaseClaimsOfInstalledReceipts(self, jdt_range):
+        """ Release the remote claims whose Monte Carlo receipt from the claiming node is already installed,
+            which happens when an import stops between installing the receipt and releasing the claim.
+
+        Arguments:
+            jdt_range: [list] Range of Julian dates to check.
+        """
+
+        if (self.trajectory_db is None) or self.isRemoteChild():
+            return
+
+        # Only trajectories claimed by remote nodes can have a receipt, so the folder is not read without them
+        remote_rows = self.trajectory_db.dbhandle.execute( \
+            "select traj_id, claim_owner from trajectories where status=2 and claim_owner is not NULL " \
+            "and claim_owner not in ('', 'local', 'importing') and jdt_ref>=? and jdt_ref<=?", \
+            (jdt_range[0], jdt_range[1])).fetchall()
+        if not remote_rows:
+            return
+
+        # Index the receipts of the remote nodes, whose names end with the node name, by trajectory ID
+        processed_dir = os.path.join(self.phase1_dir, 'processed')
+        receipts_by_id = {}
+        try:
+            for fname in os.listdir(processed_dir):
+                tid = extractPhase1TrajId(fname)
+                if (tid is not None) and ('.pickle-' in fname):
+                    receipts_by_id.setdefault(tid, []).append(fname)
+        except OSError:
+            return
+
+        for traj_id, owner in remote_rows:
+            for fname in receipts_by_id.get(traj_id, []):
+                if not fname.endswith('.pickle-{}'.format(owner)):
+                    continue
+
+                try:
+                    receipt_traj = loadPickle(processed_dir, fname)
+                except Exception:
+                    continue
+
+                # A receipt for an obsolete subset of an augmented trajectory with the same ID keeps the claim
+                receipt_obs = set((getattr(receipt_traj, 'obs_ids', None) or []) \
+                    + (getattr(receipt_traj, 'ign_obs_ids', None) or [])) or None
+                if not self.isSupersededTrajectory(traj_id, obs_ids=receipt_obs):
+                    log.info("  releasing the claim on {} (owner {}), whose receipt is installed".format( \
+                        traj_id, owner))
+                    self.trajectory_db.unmarkBeingProcessed(traj_id)
+                    break
+
+
+
     def requeueMissingPhase1Inputs(self, jdt_range, min_age_s=600):
         """ Queue again for the Monte Carlo stage the active solutions without the Monte Carlo phase whose
             phase1 input is neither queued, being processed nor claimed.
@@ -2108,7 +2163,6 @@ class RMSDataHandle(object):
 
         processed_dir = os.path.join(self.phase1_dir, 'processed')
         processed_traj_ids = set()
-        node_receipts_by_id = {}
         legacy_processed_by_base = {}
         if os.path.isdir(processed_dir):
             try:
@@ -2116,10 +2170,6 @@ class RMSDataHandle(object):
                     tid = extractPhase1TrajId(fname)
                     if tid is not None:
                         processed_traj_ids.add(tid)
-
-                        # Receipts of remote nodes end with the node name
-                        if '.pickle-' in fname:
-                            node_receipts_by_id.setdefault(tid, []).append(fname)
                     else:
                         base_name = fname.split('.pickle-', 1)[0] + '.pickle' if '.pickle-' in fname \
                             else fname
@@ -2147,24 +2197,6 @@ class RMSDataHandle(object):
                 traj_file = os.path.join(self.output_dir, rel_path)
                 if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
                     continue
-
-                # Release the claim if the receipt of the claiming node is already installed, e.g. when the
-                #   import stopped between installing the receipt and releasing the claim. A receipt for an
-                #   obsolete subset of an augmented trajectory with the same ID does not release it
-                owner_receipts = [fname for fname in node_receipts_by_id.get(traj_id, []) \
-                    if fname.endswith('.pickle-{}'.format(owner))]
-                for fname in owner_receipts:
-                    try:
-                        receipt_traj = loadPickle(processed_dir, fname)
-                    except Exception:
-                        continue
-                    receipt_obs = set((getattr(receipt_traj, 'obs_ids', None) or []) \
-                        + (getattr(receipt_traj, 'ign_obs_ids', None) or [])) or None
-                    if not self.isSupersededTrajectory(traj_id, obs_ids=receipt_obs):
-                        log.info("  releasing the claim on {} (owner {}), whose receipt is " \
-                            "installed".format(traj_id, owner))
-                        self.trajectory_db.unmarkBeingProcessed(traj_id)
-                        break
 
                 phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
                 if (traj_id in processed_traj_ids) or ((phase1_name + '_processing') in queued_files):
