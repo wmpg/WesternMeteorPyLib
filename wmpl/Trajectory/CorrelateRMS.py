@@ -4227,6 +4227,21 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     console_handler.setFormatter(log_formatter)
     log.addHandler(console_handler)
 
+    def logUncaughtException(exc_type, exc_value, exc_traceback):
+        """ Write an exception which stops the correlator to the log file.
+
+        Arguments:
+            exc_type: [type] Exception class.
+            exc_value: [Exception] Exception instance.
+            exc_traceback: [traceback] Traceback of the exception.
+        """
+
+        log.critical("Uncaught exception, the correlator stops", \
+            exc_info=(exc_type, exc_value, exc_traceback))
+
+    # Log the uncaught exceptions, which otherwise only go to the console
+    sys.excepthook = logUncaughtException
+
     ###
     if cml_args.autofreq is not None:
         AUTO_RUN_FREQUENCY = cml_args.autofreq/60

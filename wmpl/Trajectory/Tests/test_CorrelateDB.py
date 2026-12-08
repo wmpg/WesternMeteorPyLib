@@ -35,6 +35,7 @@ import threading
 import time
 from zipfile import ZipFile
 
+import numpy as np
 import pytest
 
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, CandidateDatabase, ObservationsDatabase
@@ -1096,6 +1097,44 @@ def testLegacyRecordWithoutNewFieldsIsAdded(tmp_path):
         rows = trajdb.dbhandle.execute('select cand_id from {} where traj_id=?'.format(table_name), \
             (failed_traj_id,)).fetchall()
         assert rows == [(None,)]
+
+    trajdb.closeTrajDatabase()
+
+
+
+def testTrajectoryWithoutAnEndPointIsLoadedWithNaN(tmp_path):
+    """ A trajectory whose end point is NaN is stored as NULL, so it must be read back as NaN and fail the
+        range check of step 1b instead of stopping the correlator.
+    """
+
+    from types import SimpleNamespace
+
+    from wmpl.Trajectory.CorrelateDB import DummyTrajReduced
+    from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator
+
+    traj_dict = {'jdt_ref': exact_jdt_succ, 'traj_id': test_traj_id, 'traj_file_path': "", \
+        'participating_stations': ['US0001', 'US0002'], 'ignored_stations': [], 'radiant_eci_mini': None, \
+        'state_vect_mini': None, 'phase_1_only': True, 'v_init': 30000.0, 'gravity_factor': 1.0, \
+        'v0z': -10000.0, 'v_avg': 29000.0, 'rbeg_jd': exact_jdt_succ, 'rend_jd': exact_jdt_succ, \
+        'rbeg_lat': 0.22, 'rbeg_lon': -2.34, 'rbeg_ele': 100000.0, 'rend_lat': np.nan, \
+        'rend_lon': np.nan, 'rend_ele': np.nan}
+
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db')
+    assert trajdb.addTrajectory(DummyTrajReduced(json_dict=dict(traj_dict))) == 1
+
+    # The end point is stored as NULL and read back as NaN
+    row = trajdb.dbhandle.execute('select rend_lat, rend_lon, rend_ele from trajectories').fetchone()
+    assert row == (None, None, None)
+    trajs = trajdb.getTrajectories('.', [exact_jdt_succ, exact_jdt_succ])
+    assert len(trajs) == 1
+    assert all(np.isnan(trajs[0][key]) for key in ['rend_lat', 'rend_lon', 'rend_ele'])
+    assert trajs[0]['rbeg_lat'] == 0.22
+
+    # The range check rejects the station far from the beginning without raising
+    traj_reduced = TrajectoryReduced(None, json_dict=trajs[0])
+    corr = SimpleNamespace(traj_constraints=SimpleNamespace(max_station_dist=600.0))
+    platepar = SimpleNamespace(lat=45.0, lon=10.0)
+    assert not TrajectoryCorrelator.trajectoryRangeCheck(corr, traj_reduced, platepar)
 
     trajdb.closeTrajDatabase()
 

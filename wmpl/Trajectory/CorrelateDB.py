@@ -1208,9 +1208,14 @@ class TrajectoryDatabase(object):
         else:
             rows = self.dbhandle.execute("SELECT {} FROM {} WHERE jdt_ref>=? and jdt_ref<=? {}".format( \
                 req_fields, table_name, sts_test), (jdt_start, jdt_end,)).fetchall()
+
+        # SQLite stores NaN as NULL, so restore it in the floating point columns
+        float_cols = set(range(8, 10)) if failed else set(range(8, 20))
+
         trajs = []
         for rw in rows:
-            rw = [np.nan if x == 'NaN' else x for x in rw]
+            rw = [np.nan if (x == 'NaN') or ((i in float_cols) and (x is None)) else x \
+                for i, x in enumerate(rw)]
             if failed:
                 json_dict = {'jdt_ref': rw[0], 'traj_id': rw[1], \
                     'traj_file_path': os.path.join(output_dir, rw[2]), \
