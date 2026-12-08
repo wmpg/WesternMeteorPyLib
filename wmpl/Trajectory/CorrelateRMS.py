@@ -613,6 +613,9 @@ class RMSDataHandle(object):
             # In phase 1, initialise and collect data second as we load candidates dynamically
             self.initialiseRemoteDataHandling()
 
+            # Release the remote claims whose receipt is installed
+            self.releaseClaimsOfInstalledReceipts()
+
         else:
             # In phase 2, initialise and collect data first as we need the phase1 traj on disk already
             self.trajectory_db = TrajectoryDatabase(db_dir)
@@ -626,7 +629,7 @@ class RMSDataHandle(object):
             self.initialiseRemoteDataHandling()
 
             # Release the remote claims whose receipt is installed
-            self.releaseClaimsOfInstalledReceipts([0.0, 1.0e10])
+            self.releaseClaimsOfInstalledReceipts()
 
             dt_beg, dt_end = self.loadPhase1Trajectories()
             self.processing_list = None
@@ -1542,9 +1545,6 @@ class RMSDataHandle(object):
                             self.removePhase1Input(remove_path)
 
 
-        # Release the remote claims whose receipt is installed
-        self.releaseClaimsOfInstalledReceipts(jdt_range)
-
         # Queue again for the Monte Carlo stage the solutions without it whose input is not queued, e.g.
         #   when a run stopped between recording a solution and queuing it, leaving alone the solutions saved
         #   in the last 10 minutes, which another process may still be queuing
@@ -2082,54 +2082,59 @@ class RMSDataHandle(object):
 
 
 
-    def releaseClaimsOfInstalledReceipts(self, jdt_range):
+    def releaseClaimsOfInstalledReceipts(self):
         """ Release the remote claims whose Monte Carlo receipt from the claiming node is already installed,
             which happens when an import stops between installing the receipt and releasing the claim.
-
-        Arguments:
-            jdt_range: [list] Range of Julian dates to check.
         """
 
         if (self.trajectory_db is None) or self.isRemoteChild():
             return
 
-        # Only trajectories claimed by remote nodes can have a receipt, so the folder is not read without them
-        remote_rows = self.trajectory_db.dbhandle.execute( \
-            "select traj_id, claim_owner from trajectories where status=2 and claim_owner is not NULL " \
-            "and claim_owner not in ('', 'local', 'importing') and jdt_ref>=? and jdt_ref<=?", \
-            (jdt_range[0], jdt_range[1])).fetchall()
-        if not remote_rows:
-            return
-
-        # Index the receipts of the remote nodes, whose names end with the node name, by trajectory ID
-        processed_dir = os.path.join(self.phase1_dir, 'processed')
-        receipts_by_id = {}
+        # Hold the publication lock, so no other process changes the claims during the check
+        _, lock_file = self.lockPublication()
         try:
-            for fname in os.listdir(processed_dir):
-                tid = extractPhase1TrajId(fname)
-                if (tid is not None) and ('.pickle-' in fname):
-                    receipts_by_id.setdefault(tid, []).append(fname)
-        except OSError:
-            return
 
-        for traj_id, owner in remote_rows:
-            for fname in receipts_by_id.get(traj_id, []):
-                if not fname.endswith('.pickle-{}'.format(owner)):
-                    continue
+            # Only trajectories claimed by remote nodes can have a receipt, so the folder is not read
+            #   without them
+            remote_rows = self.trajectory_db.dbhandle.execute( \
+                "select traj_id, claim_owner from trajectories where status=2 and claim_owner is not NULL " \
+                "and claim_owner not in ('', 'local', 'importing')").fetchall()
+            if not remote_rows:
+                return
 
-                try:
-                    receipt_traj = loadPickle(processed_dir, fname)
-                except Exception:
-                    continue
+            # Index the receipts of the remote nodes, whose names end with the node name, by trajectory ID
+            processed_dir = os.path.join(self.phase1_dir, 'processed')
+            receipts_by_id = {}
+            try:
+                for fname in os.listdir(processed_dir):
+                    tid = extractPhase1TrajId(fname)
+                    if (tid is not None) and ('.pickle-' in fname):
+                        receipts_by_id.setdefault(tid, []).append(fname)
+            except OSError:
+                return
 
-                # A receipt for an obsolete subset of an augmented trajectory with the same ID keeps the claim
-                receipt_obs = set((getattr(receipt_traj, 'obs_ids', None) or []) \
-                    + (getattr(receipt_traj, 'ign_obs_ids', None) or [])) or None
-                if not self.isSupersededTrajectory(traj_id, obs_ids=receipt_obs):
-                    log.info("  releasing the claim on {} (owner {}), whose receipt is installed".format( \
-                        traj_id, owner))
-                    self.trajectory_db.unmarkBeingProcessed(traj_id)
-                    break
+            for traj_id, owner in remote_rows:
+                for fname in receipts_by_id.get(traj_id, []):
+                    if not fname.endswith('.pickle-{}'.format(owner)):
+                        continue
+
+                    try:
+                        receipt_traj = loadPickle(processed_dir, fname)
+                    except Exception:
+                        continue
+
+                    # A receipt for an obsolete subset of an augmented trajectory with the same ID keeps the
+                    #   claim
+                    receipt_obs = set((getattr(receipt_traj, 'obs_ids', None) or []) \
+                        + (getattr(receipt_traj, 'ign_obs_ids', None) or [])) or None
+                    if not self.isSupersededTrajectory(traj_id, obs_ids=receipt_obs):
+                        log.info("  releasing the claim on {} (owner {}), whose receipt is " \
+                            "installed".format(traj_id, owner))
+                        self.trajectory_db.unmarkBeingProcessed(traj_id)
+                        break
+
+        finally:
+            self.unlockPublication(lock_file)
 
 
 

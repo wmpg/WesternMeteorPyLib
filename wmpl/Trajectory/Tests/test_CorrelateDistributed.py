@@ -2595,7 +2595,17 @@ def testInstalledReceiptReleasesAStrandedClaim(tmp_path):
     savePickle(_fakeTraj('T2', ln, jdt_ref=jdt + 0.01, obs_ids=obs), proc_dir, \
         makeDispatchedPhase1Name(ln + '_trajectory.pickle', 'T2') + '-node1')
 
-    dh.releaseClaimsOfInstalledReceipts([jdt - 1, jdt + 1])
+    # The claims are released under the publication lock
+    lock_orig = dh.lockPublication
+    lock_calls = []
+
+    def recordLock(wait=True):
+        lock_calls.append(wait)
+        return lock_orig(wait=wait)
+
+    dh.lockPublication = recordLock
+    dh.releaseClaimsOfInstalledReceipts()
+    assert lock_calls == [True]
 
     assert dh.trajectory_db.getTrajStatus('T1') == 1
     assert dh.trajectory_db.getTrajStatus('T2') == 2
