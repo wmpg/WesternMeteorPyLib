@@ -1835,6 +1835,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'grain_mass_min': r"$m_{l}$ [kg]",
         'grain_mass_max': r"$m_{u}$ [kg]",
         'mass_index': r"$s$",
+        'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]"
     }
@@ -1868,6 +1869,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'grain_mass_min': r"$m_{l}$ [kg]",
         'grain_mass_max': r"$m_{u}$ [kg]",
         'mass_index': r"$s$",
+        'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]"
     }
@@ -2999,6 +3001,8 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         "erosion_rho_change": (100, 4000),
         "erosion_sigma_change": (0.001/1e6, 0.05/1e6),
         "erosion_coeff_change": (1/1e12, 2/1e6),  # log transformation applied later
+        # From the cross-section kept to the shape kept
+        "shape_change_coeff": (0.0, 2/3.0),
         "noise_lag": (10, object_meteor.noise_lag), # more of a peak around the real value
         "noise_lum": (5, object_meteor.noise_lum) # look for more values at higher uncertainty can be because of the noise
     }
@@ -3019,6 +3023,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         "erosion_coeff_change": ["log"],
         "erosion_rho_change": [],
         "erosion_sigma_change": [],
+        "shape_change_coeff": [],
         "noise_lag": ["invgamma"],
         "noise_lum": ["invgamma"]
     }
@@ -3043,6 +3048,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         default_bounds.pop("erosion_coeff_change")
         default_bounds.pop("erosion_rho_change")
         default_bounds.pop("erosion_sigma_change")
+        default_bounds.pop("shape_change_coeff")
 
         bounds = [default_bounds[key] for key in default_bounds]
         flags_dict = {key: default_flags.get(key, []) for key in default_bounds}
@@ -3116,6 +3122,8 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
                             fixed_values[name] = est
                         elif name == "erosion_height_start":
                             fixed_values[name] = h_beg
+                        elif name == "shape_change_coeff":
+                            fixed_values[name] = 2/3.0
                         else:
                             fixed_values[name] = np.mean(default_bounds[name])
                     continue

@@ -71,8 +71,9 @@ cdef class FragmentCy:
     # Shape-density coeff
     cdef public double K
 
-    # Initial fragment mass, and the instantaneous fragment mass (kg)
-    cdef public double m_init, m
+    # Initial fragment mass, the instantaneous fragment mass, and the mass at which the fragment last had the
+    #   shape of the shape factor (kg)
+    cdef public double m_init, m, m_shape
 
     # Density (kg/m^3)
     cdef public double rho
@@ -188,6 +189,7 @@ cdef class FragmentCy:
         # Shape-density coefficient, masses, density and ablation coefficient
         self.K = 0
         self.m_init = 0
+        self.m_shape = 0
         self.m = 0
         self.rho = 0
         self.sigma = 0
@@ -293,6 +295,7 @@ cdef class FragmentCy:
         # Set the initial mass, height, density, velocity and the coefficients
         self.m = m
         self.m_init = m
+        self.m_shape = m
         self.h = sim_const.h_init
         self.rho = rho
         self.v = v_init
@@ -373,7 +376,8 @@ cdef class FragmentCy:
             'rk4_substep': self.rk4_substep,
             'h': self.h,
             'gamma': self.gamma,
-            'zenith_angle': self.zenith_angle
+            'zenith_angle': self.zenith_angle,
+            'm_shape': self.m_shape
             }
 
         # Add the attributes added by callers
@@ -399,6 +403,7 @@ cdef class FragmentCy:
         child.id = self.id
         child.K = self.K
         child.m_init = self.m_init
+        child.m_shape = self.m_shape
         child.m = self.m
         child.rho = self.rho
         child.sigma = self.sigma
@@ -500,8 +505,10 @@ class Fragment(FragmentCy):
                 fragment pickled by Cython before __reduce__() was added.
         """
 
-        # Set every attribute by its name
+        # Set every attribute by its name, and the shape of the shape factor at the present mass if the
+        #   fragment was pickled by an older version of wmpl without m_shape
         if isinstance(state, dict):
+            self.m_shape = state.get('m', 0)
             for name, value in state.items():
                 setattr(self, name, value)
 
@@ -966,13 +973,18 @@ cdef double RK4_MAX_CHANGE = 0.3
 # Largest number of substeps a time step is split into
 cdef int RK4_MAX_SUBSTEPS = 65536
 
+# Type of the shape change exponent, an int to integrate the shape kept without computing the exponent
+ctypedef fused shape_exp_t:
+    int
+    double
+
 
 
 @cython.cdivision(True)
 cdef bint rk4Substep(double dt, double K, double sigma, double m, double v, double length, double h_init, \
     double cos_zc, double r_earth, double h_drop, AtmDensityTableCy atm_table, const double[::1] dens_co, \
-    double ablation_fraction, int lum_eff_type, double lum_eff, double mu, double v_kill, double *dm, \
-    double *dv, double *dl, double *de, double *dq):
+    double ablation_fraction, int lum_eff_type, double lum_eff, double mu, double v_kill, double m_shape, \
+    shape_exp_t shape_exp, double *dm, double *dv, double *dl, double *de, double *dq):
     """ Integrate the mass, the speed and the length over one Runge-Kutta step, and check that the step
         resolves the motion.
 
@@ -994,6 +1006,9 @@ cdef bint rk4Substep(double dt, double K, double sigma, double m, double v, doub
         lum_eff: [double] Constant luminous efficiency, used by the type 0 (%).
         mu: [double] Mean mass of an atom of the meteoroid (kg).
         v_kill: [double] Speed below which a fragment gives no light and no ionization (m/s).
+        m_shape: [double] Mass at which the fragment had the shape of the shape factor (kg).
+        shape_exp: [int or double] Shape change coefficient minus 2/3, the exponent of m/m_shape in K, or the
+            int 0 to keep the shape without computing it.
         dm, dv, dl: [double *] Changes of the mass (kg), the speed (m/s) and the length (m) over the step.
         de, dq: [double *] Energy radiated over the step (J), and the electron line density multiplied by
             the step (s/m).
@@ -1011,7 +1026,7 @@ cdef bint rk4Substep(double dt, double K, double sigma, double m, double v, doub
     cdef double m_stage = m
     cdef double v_stage = v
     cdef double l_stage = 0.0
-    cdef double rho_atm
+    cdef double rho_atm, K_stage
     cdef int i
 
     for i in range(4):
@@ -1033,8 +1048,11 @@ cdef bint rk4Substep(double dt, double K, double sigma, double m, double v, doub
 
         rho_atm = pathDensity(length + l_stage, h_init, cos_zc, r_earth, h_drop, atm_table, dens_co)
 
-        mk[i] = massLoss(K, sigma, m_stage, rho_atm, v_stage)
-        vk[i] = deceleration(K, m_stage, rho_atm, v_stage)
+        # Shape-density coefficient at the mass of the stage
+        K_stage = K*pow(m_stage/m_shape, shape_exp) if (shape_exp_t is double) else K
+
+        mk[i] = massLoss(K_stage, sigma, m_stage, rho_atm, v_stage)
+        vk[i] = deceleration(K_stage, m_stage, rho_atm, v_stage)
         lk[i] = v_stage
 
         # Light from the ablated mass and the deceleration by the air, and the ionization from the ablated
@@ -1063,7 +1081,7 @@ cdef bint rk4Substep(double dt, double K, double sigma, double m, double v, doub
 cdef void ablationStepRK4C(double dt, double K, double sigma, double m, double v, double length, \
     double h_init, double cos_zc, double r_earth, double h_drop, AtmDensityTableCy atm_table, \
     const double[::1] dens_co, double ablation_fraction, int lum_eff_type, double lum_eff, double mu, \
-    double v_kill, double *out, double *h_substep):
+    double v_kill, double *out, double *h_substep, double m_shape, shape_exp_t shape_exp):
     """ Integrate the mass, the speed and the length of a fragment over one time step, as ablationStepRK4,
         but with the cosine of the zenith angle, starting from the given substep, and give the results through
         pointers, so that the fragment loop calls it without making Python objects.
@@ -1092,6 +1110,8 @@ cdef void ablationStepRK4C(double dt, double K, double sigma, double m, double v
         h_substep: [double *] Substep to start with (s), the full time step if 0, set to the last substep
             which resolved the motion and was not shortened by the end of the time step (0 if there was
             none).
+        m_shape: [double] Mass at which the fragment had the shape of the shape factor (kg).
+        shape_exp: [int or double] Shape change coefficient minus 2/3 (see rk4Substep).
 
     Return:
         None
@@ -1121,9 +1141,10 @@ cdef void ablationStepRK4C(double dt, double K, double sigma, double m, double v
     cdef double de = 0.0
     cdef double dq = 0.0
 
-    # Mass and speed in the middle of the smallest substep, and the air density at its start
+    # Mass and speed in the middle of the smallest substep, and the air density and the shape-density
+    #   coefficient at its start
     cdef double m_mid, v_mid
-    cdef double rho_atm
+    cdef double rho_atm, K_now
 
     # Last substep which resolved the motion and was not shortened by the end of the time step
     cdef double h_resolved = 0.0
@@ -1154,7 +1175,8 @@ cdef void ablationStepRK4C(double dt, double K, double sigma, double m, double v
             h = dt - t
 
         resolved = rk4Substep(h, K, sigma, m_now, v_now, length + l_now, h_init, cos_zc, r_earth, h_drop, \
-            atm_table, dens_co, ablation_fraction, lum_eff_type, lum_eff, mu, v_kill, &dm, &dv, &dl, &de, &dq)
+            atm_table, dens_co, ablation_fraction, lum_eff_type, lum_eff, mu, v_kill, m_shape, shape_exp, \
+            &dm, &dv, &dl, &de, &dq)
 
         # Halve a substep which does not resolve the motion, down to the smallest substep
         if (not resolved) and (h > dt_min):
@@ -1165,8 +1187,9 @@ cdef void ablationStepRK4C(double dt, double K, double sigma, double m, double v
         #   within it, so take it with the rates at its start
         if not resolved:
             rho_atm = pathDensity(length + l_now, h_init, cos_zc, r_earth, h_drop, atm_table, dens_co)
-            dm = h*massLoss(K, sigma, m_now, rho_atm, v_now)
-            dv = h*deceleration(K, m_now, rho_atm, v_now)
+            K_now = K*pow(m_now/m_shape, shape_exp) if (shape_exp_t is double) else K
+            dm = h*massLoss(K_now, sigma, m_now, rho_atm, v_now)
+            dv = h*deceleration(K_now, m_now, rho_atm, v_now)
             dl = h*v_now
 
         # Do not ablate more mass than there is or reverse the motion
@@ -1273,7 +1296,7 @@ cpdef tuple ablationStepRK4(double dt, double K, double sigma, double m, double 
 
     # Integrate the step with the cosine of the zenith angle
     ablationStepRK4C(dt, K, sigma, m, v, length, h_init, cos(zenith_angle), r_earth, h_drop, atm_table, \
-        dens_co, ablation_fraction, lum_eff_type, lum_eff, mu, v_kill, out, &h_substep)
+        dens_co, ablation_fraction, lum_eff_type, lum_eff, mu, v_kill, out, &h_substep, 1.0, 0)
 
     return out[0], out[1], out[2], out[3], out[4]
 
@@ -1323,7 +1346,7 @@ cpdef tuple ablationStepRK4Substep(double dt, double K, double sigma, double m, 
 
     # Integrate the step with the cosine of the zenith angle, starting from the given substep
     ablationStepRK4C(dt, K, sigma, m, v, length, h_init, cos(zenith_angle), r_earth, h_drop, atm_table, \
-        dens_co, ablation_fraction, lum_eff_type, lum_eff, mu, v_kill, out, &h_substep)
+        dens_co, ablation_fraction, lum_eff_type, lum_eff, mu, v_kill, out, &h_substep, 1.0, 0)
 
     return out[0], out[1], out[2], out[3], out[4], h_substep
 
@@ -1459,6 +1482,7 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     cdef int lum_eff_type = const_obj.lum_eff_type
     cdef double lum_eff = const_obj.lum_eff
     cdef double mu = const_obj.mu
+    cdef double shape_exp = getattr(const_obj, 'shape_change_coeff', 2/3.0) - 2/3.0
     cdef double erosion_height_start = const_obj.erosion_height_start
     cdef bint erosion_on = const_obj.erosion_on
     cdef bint disruption_on = const_obj.disruption_on
@@ -1520,11 +1544,16 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
         # Integrate the mass, the speed and the length over the step together, with the air density at the
         #   height of every stage, as the density changes by about 1% in a step of a fast meteor, and add up
         #   the radiated energy and the ionization over the step, starting from the substep which resolved the
-        #   motion in the previous step
+        #   motion in the previous step, with the shape change coefficient for all but the grains
         h_substep = frag.rk4_substep
-        ablationStepRK4C(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, frag.length, h_init, \
-            cos_zc, r_earth, frag.h_grav_drop_total, atm_table, dens_co, ablation_fraction, lum_eff_type, \
-            lum_eff, mu, v_kill, rk4_out, &h_substep)
+        if frag.grain or (shape_exp == 0):
+            ablationStepRK4C(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, frag.length, h_init, \
+                cos_zc, r_earth, frag.h_grav_drop_total, atm_table, dens_co, ablation_fraction, \
+                lum_eff_type, lum_eff, mu, v_kill, rk4_out, &h_substep, 1.0, 0)
+        else:
+            ablationStepRK4C(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, frag.length, h_init, \
+                cos_zc, r_earth, frag.h_grav_drop_total, atm_table, dens_co, ablation_fraction, \
+                lum_eff_type, lum_eff, mu, v_kill, rk4_out, &h_substep, frag.m_shape, shape_exp)
 
         # Remember the substep for the next time step of the fragment
         frag.rk4_substep = h_substep
