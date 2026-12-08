@@ -268,3 +268,30 @@ def testCacheOfAnotherVersionIsMadeAgainAndOldNightsArePurged(tmp_path):
     ingest_db = IngestDatabase(str(tmp_path))
     assert ingest_db.dbhandle.execute('select count(*) from nights').fetchone()[0] == 0
     ingest_db.closeIngestDatabase()
+
+
+
+def testFailedReadIsRetriedInTheNextPass(tmp_path, monkeypatch):
+    """ A night folder whose recalibrated platepars could not be read is read again in the next pass, even
+        if its files did not change.
+    """
+
+    data_dir = _copyData(tmp_path)
+    processing_list = _processingList(data_dir)[:1]
+
+    # The platepars cannot be read in the first pass
+    load_orig = ingest.json.load
+
+    def failLoad(*args, **kwargs):
+        raise OSError("read error")
+
+    monkeypatch.setattr(ingest.json, 'load', failLoad)
+    dh = _makeHandle(data_dir, str(tmp_path), True)
+    assert dh.loadUnpairedObservations(processing_list, dt_range=DT_RANGE, verbose=False) == []
+
+    # They are read in the next pass
+    monkeypatch.setattr(ingest.json, 'load', load_orig)
+    dh.ingest_pass_start = time.time() + 1
+    assert len(dh.loadUnpairedObservations(processing_list, dt_range=DT_RANGE, verbose=False)) > 0
+
+    _close(dh)

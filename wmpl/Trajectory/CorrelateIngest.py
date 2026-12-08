@@ -390,9 +390,11 @@ def loadNightFolder(ingest_db, station_code, rel_proc_path, proc_path, night_jd,
         _, latest_obs, records = readNightFolder(station_code, proc_path, file_names)
         return latest_obs, records
 
-    # Use the cached observations if the input files did not change
+    # Use the cached observations if the input files did not change, reading again a folder whose files
+    #   were missing or could not be read
     now = time.time()
-    if (night is not None) and (night['parser_version'] == PARSER_VERSION) and (night['key'] == key):
+    if (night is not None) and (night['parser_version'] == PARSER_VERSION) and (night['key'] == key) \
+        and (night['status'] == NIGHT_OK):
         ingest_db.setChecked(rel_proc_path, now)
         ingest_db.n_cached += 1
         return night['latest_obs'], ingest_db.getObservations(rel_proc_path)
