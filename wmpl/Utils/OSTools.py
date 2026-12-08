@@ -2,6 +2,7 @@
 
 from __future__ import print_function, absolute_import, division
 
+import datetime
 import os
 import sys
 import errno
@@ -112,6 +113,25 @@ def unlockFile(lock_file):
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     finally:
         lock_file.close()
+
+
+
+def fileNameTime(file_name):
+    """ Return the UTC time at the start of a file name.
+
+    Arguments:
+        file_name: [str] File name which starts with the time as YYYYMMDD_HHMMSS.
+
+    Return:
+        [float] Unix time of the name, or None if the name does not start with a time.
+    """
+
+    try:
+        dt = datetime.datetime.strptime(file_name[:15], '%Y%m%d_%H%M%S')
+    except ValueError:
+        return None
+
+    return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
 
 
 

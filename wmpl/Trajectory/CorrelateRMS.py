@@ -33,7 +33,7 @@ from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryCons
     MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
-from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile
+from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fileNameTime
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -406,25 +406,6 @@ class PlateparDummy:
 
 
 
-def processedFileTime(file_name):
-    """ Return the time at the start of the name of a candidate or phase 1 file.
-
-    Arguments:
-        file_name: [str] File name which starts with the time as YYYYMMDD_HHMMSS.
-
-    Return:
-        [float] Unix time of the name, or None if the name does not start with a time.
-    """
-
-    try:
-        dt = datetime.datetime.strptime(file_name[:15], '%Y%m%d_%H%M%S')
-    except ValueError:
-        return None
-
-    return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
-
-
-
 def resolveRemoteCfgPath(dir_path, db_dir=None, remote_cfg=None):
     """ Resolve the path to wmpl_remote.cfg from an explicit path, the data source directory, or db_dir.
 
@@ -753,13 +734,15 @@ class RMSDataHandle(object):
         for file_name in glob.glob(os.path.join(dir_path, '*.pickle*')):
             try:
 
-                # Take the time from the file name, so the file time is read from the disk only for files
-                #   with other names
-                file_dt = processedFileTime(os.path.basename(file_name))
-                if file_dt is None:
-                    file_dt = os.stat(file_name).st_mtime
+                # A file is written after the time in its name, so a file named after the cutoff is kept
+                #   without reading its file time from the disk
+                name_dt = fileNameTime(os.path.basename(file_name))
+                if (name_dt is not None) and (name_dt >= refdt):
+                    continue
 
-                if file_dt < refdt:
+                # Remove the file if it was written before the cutoff, which keeps a recently written file
+                #   of an old meteor, e.g. a receipt still waiting to be uploaded
+                if os.stat(file_name).st_mtime < refdt:
                     if verbose:
                         log.info('removing {}'.format(file_name))
                     os.remove(file_name)

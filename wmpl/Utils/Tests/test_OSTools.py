@@ -6,7 +6,7 @@ import os
 import threading
 import time
 
-from wmpl.Utils.OSTools import lockFile, unlockFile, safeCopyOrMove, writeTextAtomic
+from wmpl.Utils.OSTools import lockFile, unlockFile, safeCopyOrMove, writeTextAtomic, fileNameTime
 
 
 
@@ -91,3 +91,13 @@ def testWriteTextAtomicKeepsTheOldFileOnFailure(tmp_path, monkeypatch):
         pass
 
     assert open(file_path).read() == 'a\nb\n'
+
+
+
+def testFileNameTime():
+    """ The time at the start of a file name is read as UTC, and a name without a time gives None. """
+
+    assert fileNameTime('20261202_085738.710_US_trajectory.pickle') == 1796201858.0
+    assert fileNameTime('20261202_085738_123456_CA_HR_abc_c.pickle') == 1796201858.0
+    assert fileNameTime('other_trajectory.pickle') is None
+    assert fileNameTime('2026') is None
