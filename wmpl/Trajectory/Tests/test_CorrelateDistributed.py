@@ -2522,3 +2522,46 @@ def testProcessedDataIsPurgedOnceADay(tmp_path, monkeypatch):
     crms.last_purge_times[proc_dir] -= crms.PURGE_INTERVAL
     assert dh.purgeProcessedData(proc_dir, days_back=14) == 1
     assert os.listdir(proc_dir) == [new_name]
+
+
+
+def testPhase1ReceiptIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
+    """ A Monte Carlo receipt of a child which cannot be copied keeps its upload name and the claim, and is
+        installed on the next pass.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE2)])
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    fil = ln + '_trajectory.pickle'
+    obs = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+
+    # The trajectory is claimed by the child, which uploaded its receipt
+    _addTrajRow(dh, 'T1', jdt, status=2, obs_ids=obs, claim_owner='node1')
+    node_proc_dir = os.path.join(home1, 'files', 'phase1', 'processed')
+    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs), node_proc_dir, fil)
+
+    # The copy of the receipt fails on the first pass
+    copy_ok = crms.safeCopyOrMove
+    monkeypatch.setattr(crms, 'safeCopyOrMove', lambda *args, **kwargs: False)
+    dh.moveUploadedData()
+
+    assert os.listdir(node_proc_dir) == [fil]
+    assert dh.trajectory_db.getTrajStatus('T1') == 2
+
+    # The receipt is installed and the claim released once the copy works again
+    monkeypatch.setattr(crms, 'safeCopyOrMove', copy_ok)
+    dh.moveUploadedData()
+
+    assert os.listdir(node_proc_dir) == []
+    assert os.path.isfile(os.path.join(dh.phase1_dir, 'processed', fil + '-node1'))
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

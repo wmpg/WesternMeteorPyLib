@@ -3552,17 +3552,26 @@ class RMSDataHandle(object):
                             + (getattr(receipt_traj, 'ign_obs_ids', None) or [])
                         if obs_list:
                             receipt_obs = set(obs_list)
-                    if self.trajectory_db and (receipt_tid is not None) \
-                        and (not self.isSupersededTrajectory(receipt_tid, obs_ids=receipt_obs)):
-                        self.trajectory_db.unmarkBeingProcessed(receipt_tid)
 
+                    # Install the receipt before the claim is released, and give it back its upload name if
+                    #   the copy fails, so a later pass installs it
                     if receipt_ok:
-                        safeCopyOrMove(claim_fil, remote_ph1dir, targ_dir, targ_name='{}-{}'.format(fil, \
-                            node.nodename), move=True)
+                        if not safeCopyOrMove(claim_fil, remote_ph1dir, targ_dir, \
+                            targ_name='{}-{}'.format(fil, node.nodename), move=True):
+                            log.warning('unable to install phase1 receipt {}, retrying later'.format(fil))
+                            try:
+                                os.rename(claim_file, src_file)
+                            except OSError:
+                                pass
+                            continue
                         moved_ph1_proc += 1
                     else:
                         self._quarantineBadUpload(claim_file, os.path.join(rejected_root, \
                             'phase1_processed'), name=fil)
+
+                    if self.trajectory_db and (receipt_tid is not None) \
+                        and (not self.isSupersededTrajectory(receipt_tid, obs_ids=receipt_obs)):
+                        self.trajectory_db.unmarkBeingProcessed(receipt_tid)
 
                 if moved_ph1_proc > 0:
                     log.info('moved {} processed phase 1 solutions from {}'.format(moved_ph1_proc, \
