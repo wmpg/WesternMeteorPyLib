@@ -2402,6 +2402,40 @@ class RMSDataHandle(object):
 
 
 
+    def _retirePhase1Input(self, pick, traj_id):
+        """ Move a queued phase 1 input to processed/, unless a newer solution was published under its name.
+
+        Arguments:
+            pick: [str] File name of the input in the phase 1 folder.
+            traj_id: [str] ID of the trajectory whose input is retired.
+
+        Return:
+            [bool] True if the input was retired, False if it now holds another trajectory.
+        """
+
+        # Hold the publication lock, so the input cannot be replaced between the check and the move
+        _, lock_file = self.lockPublication()
+        try:
+
+            # Keep the input if it was replaced after it was loaded
+            try:
+                current_traj_id = getattr(loadPickle(self.phase1_dir, pick), 'traj_id', None)
+            except Exception:
+                current_traj_id = None
+
+            if current_traj_id != traj_id:
+                log.info('{} was replaced by {}, keeping it queued'.format(traj_id, current_traj_id))
+                return False
+
+            safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), move=True)
+
+        finally:
+            self.unlockPublication(lock_file)
+
+        return True
+
+
+
     def loadPhase1Trajectories(self):
         """ Load phase 1 intersecting-planes trajectories waiting for Monte Carlo uncertainty estimation.
 
@@ -2462,8 +2496,7 @@ class RMSDataHandle(object):
                     # The input of a removed trajectory is retired, so it does not block newer work
                     if row_status == 0:
                         log.info('{} was removed, retiring its input'.format(traj.traj_id))
-                        safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), \
-                            move=True)
+                        self._retirePhase1Input(pick, traj.traj_id)
                         continue
 
                     # If the database row is missing, check whether another active row took its jdt_ref
@@ -2475,8 +2508,7 @@ class RMSDataHandle(object):
                         if other_rows:
                             log.info('{} was replaced at the same jdt_ref, retiring its input'.format( \
                                 traj.traj_id))
-                            safeCopyOrMove(pick, self.phase1_dir, \
-                                os.path.join(self.phase1_dir, 'processed'), move=True)
+                            self._retirePhase1Input(pick, traj.traj_id)
                             continue
                         log.info('{} missing from trajectories database, re-inserting from input'.format( \
                             traj.traj_id))

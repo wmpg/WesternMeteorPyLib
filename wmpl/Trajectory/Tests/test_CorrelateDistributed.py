@@ -2298,3 +2298,55 @@ def testInstalledImportIsActivated(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testMonteCarloLoaderDoesNotRetireAReplacedInput(tmp_path, monkeypatch):
+    """ When the simple stage publishes a superset under the same phase1 name while the Monte Carlo stage
+        loads the old input, the loader must not move the new input to processed/.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    # Let the lightweight test trajectories pass the type check of the loader
+    monkeypatch.setattr(crms, 'Trajectory', types.SimpleNamespace)
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE2)
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    pick = ln + '_trajectory.pickle'
+    obs_old = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+    obs_new = obs_old + ['CA0003_20261211-005740.800000_0001']
+
+    # The queued A/B solution and its active row
+    _addTrajRow(dh, 'T_AB', jdt, obs_ids=obs_old)
+    savePickle(_fakeTraj('T_AB', ln, jdt_ref=jdt, obs_ids=obs_old), dh.phase1_dir, pick)
+
+    # The simple stage replaces A/B with A/B/C under the same name after the loader read the input
+    claim = dh.trajectory_db.markBeingProcessed
+
+    def publishBeforeClaim(traj_id):
+        if traj_id == 'T_AB':
+            dh.trajectory_db.dbhandle.execute('update trajectories set traj_id=?, obs_ids=? where traj_id=?', \
+                ('T_ABC', json.dumps(obs_new), 'T_AB'))
+            dh.trajectory_db.dbhandle.commit()
+            savePickle(_fakeTraj('T_ABC', ln, jdt_ref=jdt, obs_ids=obs_new), dh.phase1_dir, pick)
+        return claim(traj_id)
+
+    monkeypatch.setattr(dh.trajectory_db, 'markBeingProcessed', publishBeforeClaim)
+    monkeypatch.setattr(dh, 'generateTrajOutputDirectoryPath', \
+        lambda traj, make_dirs=False: os.path.join(dh.output_dir, 'trajectories', ln))
+    dh.loadPhase1Trajectories()
+
+    # The A/B/C input stays queued and is loaded on the next pass
+    assert os.path.isfile(os.path.join(dh.phase1_dir, pick))
+    assert not os.path.isfile(os.path.join(dh.phase1_dir, 'processed', pick))
+    monkeypatch.setattr(dh.trajectory_db, 'markBeingProcessed', claim)
+    dh.loadPhase1Trajectories()
+    assert [traj.traj_id for traj in dh.phase1Trajectories] == ['T_ABC']
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
