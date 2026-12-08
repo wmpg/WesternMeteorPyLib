@@ -1852,6 +1852,11 @@ class TrajectoryCorrelator(object):
                                 else:
                                     log.info("New trajectory solution failed, keeping the old trajectory...")
 
+                                    # Remember the observations which failed to extend the trajectory, so the
+                                    #   later passes try it again only with other observations
+                                    self._addRejectedRebuildObs(getattr(traj_reduced, 'traj_id', None), \
+                                        [met_obs.id for _, met_obs in candidate_observations])
+
                         ### ###
 
                         # Keep unpaired observations sorted by reference time after reloading rebuilds
