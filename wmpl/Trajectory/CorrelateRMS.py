@@ -54,12 +54,27 @@ AUTO_RUN_FREQUENCY = 6
 # Shortest time between two purges of a processed data folder by one process (s)
 PURGE_INTERVAL = 86400
 
+# Shortest time between two matches of a day folder of trajectories to the database by its folder listing,
+#   and by checking every trajectory file (s)
+DISK_SYNC_INTERVAL = 86400
+DISK_SYNC_EXACT_INTERVAL = 7*86400
+
+# Shortest time between two searches for solutions missing from the Monte Carlo queue by one process (s)
+REQUEUE_INTERVAL = 3*3600
+
 ### ###
 
 log = logging.getLogger("wmpl_logger")
 
 # Time of the last purge of each processed data folder by this process
 last_purge_times = {}
+
+# Night folders of each station listed by this process with the station directory time, so a station is
+#   listed again only when its directory changes
+station_listings = {}
+
+# Time of the last search for solutions missing from the Monte Carlo queue by this process
+last_requeue_times = {}
 
 
 class TrajectoryReduced(object):
@@ -852,45 +867,89 @@ class RMSDataHandle(object):
 
         avail_station_list = []
 
-        for dir_name in sorted(os.listdir(self.dir_path)):
+        # Take the folder types from the listing, which avoids reading each folder on a network disk
+        with os.scandir(self.dir_path) as entries:
+            dir_entries = sorted(entries, key=lambda entry: entry.name)
+
+        for entry in dir_entries:
 
             # Check if the dir name matches the station name pattern
-            if os.path.isdir(os.path.join(self.dir_path, dir_name)):
-                if re.match(r"^[A-Z]{2}[A-Z0-9]{4}$", dir_name):
-                    log.info("Using station: " + dir_name)
-                    avail_station_list.append(dir_name)
+            if entry.is_dir():
+                if re.match(r"^[A-Z]{2}[A-Z0-9]{4}$", entry.name):
+                    log.info("Using station: " + entry.name)
+                    avail_station_list.append(entry.name)
                 else:
-                    log.info("Skipping directory: " + dir_name)
+                    log.info("Skipping directory: " + entry.name)
 
 
         return avail_station_list
+
+
+
+    def listStationNights(self, station_name, min_dt=None):
+        """ List the night folders of a station which begin at or after the given time. The station
+            directory is listed again only if it changed since this process last listed it.
+
+        Arguments:
+            station_name: [str] Station code.
+
+        Keyword arguments:
+            min_dt: [datetime] Earliest beginning of the listed nights, or None for all nights. None by
+                default.
+
+        Return:
+            nights: [list] (night_name, night_dt) of each night folder whose name holds its beginning time.
+        """
+
+        station_path = os.path.join(self.dir_path, station_name)
+
+        # Take the directory time before the listing, so a night added during the listing is found later
+        dir_mtime = os.stat(station_path).st_mtime_ns
+
+        # Reuse the previous listing if the directory did not change and it reaches back far enough
+        listing = station_listings.get(station_path)
+        if (listing is not None) and (min_dt is not None) and (listing[0] == dir_mtime) \
+            and (min_dt >= listing[1]):
+            return [night for night in listing[2] if night[1] >= min_dt]
+
+        nights = []
+        for night_name in os.listdir(station_path):
+
+            # Extract the date and time of directory, if possible
+            try:
+                night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), \
+                    "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
+            except ValueError:
+                log.info('Could not parse the date of the night dir: {}'.format(night_name))
+                continue
+
+            if (min_dt is None) or (night_dt >= min_dt):
+                nights.append((night_name, night_dt))
+
+        # Remember only listings limited in time, which keeps the memory small
+        if min_dt is not None:
+            station_listings[station_path] = (dir_mtime, min_dt, nights)
+
+        return nights
+
+
 
     def findUnprocessedFolders(self, station_list):
         """ Go through directories and find folders with unprocessed data. """
 
         processing_list = []
 
+        # Skip folders more than a day older the requested date range
+        min_dt = None
+        if self.dt_range is not None:
+            min_dt = (self.dt_range[0] + datetime.timedelta(days=-1)).replace(tzinfo=datetime.timezone.utc)
+
         # Go through all station directories
         for station_name in station_list:
 
             station_path = os.path.join(self.dir_path, station_name)
 
-            # Go through all directories in stations
-            for night_name in os.listdir(station_path):
-
-                # Extract the date and time of directory, if possible
-                try:
-                    night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), \
-                        "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
-                except:
-                    log.info('Could not parse the date of the night dir: {}'.format(night_name))
-                    night_dt = None
-                    continue
-                if self.dt_range is not None:
-                    # Skip folders more than a day older the requested date range
-                    if night_dt < (self.dt_range[0] \
-                        + datetime.timedelta(days=-1)).replace(tzinfo=datetime.timezone.utc):
-                        continue
+            for night_name, night_dt in self.listStationNights(station_name, min_dt=min_dt):
 
                 night_path = os.path.join(station_path, night_name)
                 night_path_rel = os.path.join(station_name, night_name)
@@ -923,32 +982,24 @@ class RMSDataHandle(object):
         dt_range = [min(obs_dts) + datetime.timedelta(minutes=-1), max(obs_dts) \
             + datetime.timedelta(minutes=1)]
 
-        for station_name in station_list:
+        # Folders within a day of the observations
+        min_dt = (dt_range[0] + datetime.timedelta(days=-1)).replace(tzinfo=datetime.timezone.utc)
+        max_dt = (dt_range[1] + datetime.timedelta(days=1)).replace(tzinfo=datetime.timezone.utc)
+
+        for station_name in sorted(set(station_list)):
             station_path = os.path.join(self.dir_path, station_name)
 
             # A station whose data were removed has no inputs to reload
-            if not os.path.isdir(station_path):
+            try:
+                station_nights = self.listStationNights(station_name, min_dt=min_dt)
+            except OSError:
                 log.info("Station directory {:s} not found, its observations cannot be reloaded".format( \
                     station_path))
                 continue
 
-            # Go through all directories in stations
-            for night_name in os.listdir(station_path):
-                # Extract the date and time of directory, if possible
-                try:
-                    night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), \
-                        "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
-                except Exception:
-                    log.info('Could not parse the date of the night dir: {}'.format(night_name))
-                    night_dt = None
-                    continue
+            for night_name, night_dt in station_nights:
 
-                # Skip folders more than a day older the requested date range
-                if night_dt < (dt_range[0] \
-                    + datetime.timedelta(days=-1)).replace(tzinfo=datetime.timezone.utc):
-                    continue
-                if night_dt > (dt_range[1] \
-                    + datetime.timedelta(days=1)).replace(tzinfo=datetime.timezone.utc):
+                if night_dt > max_dt:
                     continue
 
                 night_path = os.path.join(station_path, night_name)
@@ -1080,10 +1131,6 @@ class RMSDataHandle(object):
             if station_code != prev_station:
                 station_count += 1
                 prev_station = station_code
-
-            # Load platepars
-            with open(os.path.join(proc_path, platepar_recalibrated_name)) as f:
-                platepars_recalibrated_dict = json.load(f)
 
             # If all files exist, init the meteor container object
             cams_met_obs_list = self.initMeteorObs(station_code, os.path.join(proc_path, 
@@ -1281,6 +1328,76 @@ class RMSDataHandle(object):
 
 
 
+    def diskSyncModes(self, days):
+        """ Decide how each day folder of trajectories is matched to the database: by checking every file
+            when it was never matched or not for DISK_SYNC_EXACT_INTERVAL, by its folder listing when it was
+            not matched for DISK_SYNC_INTERVAL, otherwise not at all, as every change made by the correlator
+            also updates the database.
+
+        Arguments:
+            days: [list] Days as YYYYMMDD.
+
+        Return:
+            sync_modes: [dict] 'exact', 'listing' or None for each day.
+        """
+
+        sync_times = {}
+        if hasattr(self.trajectory_db, 'getDiskSyncTimes'):
+            sync_times = self.trajectory_db.getDiskSyncTimes(days)
+
+        now = time.time()
+        sync_modes = {}
+        for day in days:
+            if (day not in sync_times) or (now - sync_times[day][1] >= DISK_SYNC_EXACT_INTERVAL):
+                sync_modes[day] = 'exact'
+            elif now - sync_times[day][0] >= DISK_SYNC_INTERVAL:
+                sync_modes[day] = 'listing'
+            else:
+                sync_modes[day] = None
+
+        return sync_modes
+
+
+
+    def listTrajectoryDays(self, traj_dir_path, day_dts, sync_modes):
+        """ List the trajectory folders of each day which is matched to the database.
+
+        Arguments:
+            traj_dir_path: [str] Folder of the trajectories.
+            day_dts: [list] Datetimes of the days.
+            sync_modes: [dict] Matching mode of each day as YYYYMMDD, None for the days not matched.
+
+        Return:
+            day_listings: [dict] Sorted trajectory folder names of each day which is matched.
+        """
+
+        day_listings = {}
+
+        # Do not match anything if the trajectories are not reachable, e.g. on an unmounted network disk,
+        #   which would make every trajectory look deleted
+        if not os.path.isdir(traj_dir_path):
+            log.warning("  Trajectory folder {:s} not found, not matching it to the database".format( \
+                traj_dir_path))
+            return day_listings
+
+        for curr_dt in day_dts:
+            day = curr_dt.strftime('%Y%m%d')
+            if sync_modes.get(day) is None:
+                continue
+
+            day_dir_path = os.path.join(traj_dir_path, curr_dt.strftime('%Y'), curr_dt.strftime('%Y%m'), day)
+            try:
+                day_listings[day] = sorted(os.listdir(day_dir_path))
+            except FileNotFoundError:
+                day_listings[day] = []
+            except OSError as e:
+                log.warning("  Unable to list {:s}, not matching it to the database: {}".format( \
+                    day_dir_path, e))
+
+        return day_listings
+
+
+
     def updateTrajectoryDatabase(self, dt_range=None, verbose=False):
         """ Update the trajectory database to match what is on disk and remove duplicate trajectories.
 
@@ -1300,6 +1417,17 @@ class RMSDataHandle(object):
         _, lock_file = self.lockPublication()
         try:
             self._updateTrajectoryDatabase(dt_range=dt_range, verbose=verbose)
+
+            # Queue again for the Monte Carlo stage the solutions without it whose input is not queued, e.g.
+            #   when a run stopped between recording a solution and queuing it, at most every
+            #   REQUEUE_INTERVAL over the whole time range
+            if self.mc_mode & MCMODE_PHASE1:
+                now = time.time()
+                if now - last_requeue_times.get(self.phase1_dir, 0) >= REQUEUE_INTERVAL:
+                    last_requeue_times[self.phase1_dir] = now
+                    requeue_beg, requeue_end = self.dt_range if self.dt_range is not None else dt_range
+                    self.requeueMissingPhase1Inputs([datetime2JD(requeue_beg), datetime2JD(requeue_end)], \
+                        min_age_s=600)
         finally:
             self.unlockPublication(lock_file)
 
@@ -1328,15 +1456,35 @@ class RMSDataHandle(object):
 
         jdt_range = [datetime2JD(dt_beg), datetime2JD(dt_end)]
 
+        # Days of the trajectory folders checked around the range
+        dt_diff = max((dt_end - dt_beg).days, 1) + 2
+        scan_dts = [dt_beg + datetime.timedelta(days=d) for d in range(dt_diff)]
+
+        # Match to the disk only the days which were not matched recently, listing each day folder once
+        sync_modes = self.diskSyncModes([curr_dt.strftime('%Y%m%d') for curr_dt in scan_dts])
+        day_listings = self.listTrajectoryDays(traj_dir_path, scan_dts, sync_modes)
+        log.info("  Matching {:d} of {:d} days to the disk".format(len(day_listings), len(scan_dts)))
+
         # A child node deletes its results once they are uploaded, so it does not remove their rows here
-        if self.isRemoteChild():
+        if self.isRemoteChild() or (not day_listings):
             traj_list = []
         else:
-            traj_list = self.trajectory_db.getTrajBasics(self.output_dir, jdt_range)
+            day_jds = [datetime2JD(datetime.datetime.strptime(day, '%Y%m%d')) for day in day_listings]
+            traj_list = self.trajectory_db.getTrajBasics(self.output_dir, [min(day_jds), max(day_jds) + 1.0])
         i = 0
         for traj in traj_list:
             # Check phase1-path as well in case the traj upload from remote nodes is still pending
             try:
+
+                # Check only the trajectories of the days being matched, and those whose folder is listed only
+                #   when every file of the day is checked
+                traj_day = jd2Date(traj['jdt_ref'], dt_obj=True).strftime('%Y%m%d')
+                if traj_day not in day_listings:
+                    continue
+                traj_folder = os.path.basename(os.path.dirname(traj['traj_file_path']))
+                if (sync_modes[traj_day] != 'exact') and (traj_folder in day_listings[traj_day]):
+                    continue
+
                 ph1_path = os.path.split(traj['traj_file_path'])[0]
                 ph1_path = os.path.join(self.phase1_dir, '{}_trajectory.pickle'.format( \
                     os.path.split(ph1_path)[1]))
@@ -1545,12 +1693,6 @@ class RMSDataHandle(object):
                             self.removePhase1Input(remove_path)
 
 
-        # Queue again for the Monte Carlo stage the solutions without it whose input is not queued, e.g.
-        #   when a run stopped between recording a solution and queuing it, leaving alone the solutions saved
-        #   in the last 10 minutes, which another process may still be queuing
-        if self.mc_mode & MCMODE_PHASE1:
-            self.requeueMissingPhase1Inputs(jdt_range, min_age_s=600)
-
         # Finally, scan the disk for trajectories that need to be added to the database.
         #   These can arise during distributed processing or phase2 analysis if the jdt_ref changes
         #   significantly
@@ -1578,23 +1720,20 @@ class RMSDataHandle(object):
 
         start_time = datetime.datetime.now()
 
-        # Iterate over the days in the range
-        dt_diff = max((dt_end - dt_beg).days, 1) + 2
+        # Iterate over the days being matched
+        for curr_dt in scan_dts:
+            yyyymmdd = curr_dt.strftime('%Y%m%d')
+            if yyyymmdd not in day_listings:
+                continue
 
-        for d in range(dt_diff):
-            curr_dt = dt_beg + datetime.timedelta(days=d)
             log.info('checking {}'.format(curr_dt))
-            yyyy = curr_dt.year
-            yyyymm = '{}{:02d}'.format(yyyy, curr_dt.month)
-            yyyymmdd = '{}{:02d}{:02d}'.format(yyyy, curr_dt.month, curr_dt.day)
-
-            yyyymmdd_dir_path = os.path.join(traj_dir_path, '{}'.format(yyyy), '{}'.format(yyyymm), \
-                '{}'.format(yyyymmdd))
+            yyyymmdd_dir_path = os.path.join(traj_dir_path, curr_dt.strftime('%Y'), \
+                curr_dt.strftime('%Y%m'), yyyymmdd)
 
             # Catch for folder not existing for some reason
-            if os.path.isdir(yyyymmdd_dir_path):
+            if day_listings[yyyymmdd]:
 
-                for traj_dir in sorted(os.listdir(yyyymmdd_dir_path)):
+                for traj_dir in day_listings[yyyymmdd]:
 
                     # Skip the folders of trajectories already in the database
                     full_traj_dir = os.path.join(yyyymmdd_dir_path, traj_dir)
@@ -1639,6 +1778,11 @@ class RMSDataHandle(object):
 
         dur = (datetime.datetime.now() - start_time).total_seconds()
         log.info("  Added {:6d} trajectories in {:.0f} seconds".format(counter, dur))
+
+        # Record the days matched to the disk
+        if hasattr(self.trajectory_db, 'setDiskSyncTime'):
+            for day in day_listings:
+                self.trajectory_db.setDiskSyncTime(day, exact=(sync_modes[day] == 'exact'))
 
 
 
@@ -2200,11 +2344,11 @@ class RMSDataHandle(object):
             node_cache = {}
             for traj_id, rel_path, owner in remote_rows:
                 traj_file = os.path.join(self.output_dir, rel_path)
-                if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
-                    continue
-
                 phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
                 if (traj_id in processed_traj_ids) or ((phase1_name + '_processing') in queued_files):
+                    continue
+
+                if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
                     continue
 
                 # Scan the claiming node's phase1, inprogress, and processed directories once per node
@@ -2243,14 +2387,15 @@ class RMSDataHandle(object):
         n_requeued = 0
         for traj_id, rel_path in rows:
 
+            # Skip inputs that are already queued or processed for this specific trajectory ID, before
+            #   reading the trajectory file on the disk
             traj_file = os.path.join(self.output_dir, rel_path)
-            if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
-                continue
-
-            # Skip inputs that are already queued or processed for this specific trajectory ID
             phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
             if (traj_id in queued_traj_ids) or (traj_id in processed_traj_ids) \
                 or (phase1_name in queued_files) or ((phase1_name + '_processing') in queued_files):
+                continue
+
+            if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
                 continue
 
             # For legacy receipts without an embedded traj_id, inspect only matching base names

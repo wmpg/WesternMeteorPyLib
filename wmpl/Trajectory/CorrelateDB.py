@@ -34,6 +34,7 @@ import logging.handlers
 import os
 import sqlite3
 import sys
+import time
 from time import sleep
 
 import numpy as np
@@ -596,6 +597,7 @@ class TrajectoryDatabase(object):
                     con.execute('drop table if exists trajectories')
                     con.execute('drop table if exists failed_trajectories')
                     con.execute('drop table if exists rejected_obs')
+                    con.execute('drop table if exists disk_sync')
                     con.commit()
                 con.execute("""CREATE TABLE IF NOT EXISTS trajectories(
                             jdt_ref REAL UNIQUE,
@@ -641,6 +643,10 @@ class TrajectoryDatabase(object):
                             cand_id VARCHAR) """)
                 con.execute('CREATE TABLE IF NOT EXISTS rejected_obs(' \
                     'traj_id VARCHAR, obs_id VARCHAR, UNIQUE(traj_id, obs_id))')
+
+                # Time when each day folder of trajectories was last matched to the database
+                con.execute('CREATE TABLE IF NOT EXISTS disk_sync(' \
+                    'day VARCHAR UNIQUE, listed_at REAL, exact_at REAL)')
                 con.commit()
                 break
             except sqlite3.OperationalError as e:
@@ -1724,6 +1730,10 @@ class TrajectoryDatabase(object):
                         table_name, where_clause), (archdate_jd,))
                 self.dbhandle.execute( \
                     'delete from rejected_obs where traj_id not in (select traj_id from trajectories)')
+
+                # Match the purged days to the disk again if they are processed later
+                self.dbhandle.execute('delete from disk_sync where day<?', \
+                    (jd2Date(archdate_jd, dt_obj=True).strftime('%Y%m%d'),))
                 self.dbhandle.commit()
 
                 return True
@@ -1740,6 +1750,48 @@ class TrajectoryDatabase(object):
         return  False
 
 
+
+
+
+    def getDiskSyncTimes(self, days):
+        """ Get the times when the given day folders of trajectories were last matched to the database.
+
+        Arguments:
+            days: [list] Days as YYYYMMDD.
+
+        Return:
+            sync_times: [dict] (listed_at, exact_at) Unix times of each day which was matched before.
+        """
+
+        sync_times = {}
+        for day in days:
+            row = self.dbhandle.execute('select listed_at, exact_at from disk_sync where day=?', \
+                (day,)).fetchone()
+            if row is not None:
+                sync_times[day] = (row[0], row[1])
+
+        return sync_times
+
+
+
+    def setDiskSyncTime(self, day, exact=False):
+        """ Record that a day folder of trajectories was matched to the database now.
+
+        Arguments:
+            day: [str] Day as YYYYMMDD.
+
+        Keyword arguments:
+            exact: [bool] Every trajectory file of the day was checked, not only the folder listing. False by
+                default.
+        """
+
+        now = time.time()
+        self.dbhandle.execute('insert or ignore into disk_sync (day, listed_at, exact_at) values (?,?,?)', \
+            (day, now, 0.0))
+        self.dbhandle.execute('update disk_sync set listed_at=? where day=?', (now, day))
+        if exact:
+            self.dbhandle.execute('update disk_sync set exact_at=? where day=?', (now, day))
+        self.dbhandle.commit()
 
     def copyTrajJsonRecords(self, trajectories, dt_range=None, failed=True, max_days=14, force_add=False):
         """ Copy the trajectories from the old JSON database. Generally only recent records are copied,

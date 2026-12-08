@@ -1521,3 +1521,34 @@ def testLockedTrajDb():
     assert numrows == 1
     resetTrajDb(trajdb)
 
+
+
+
+def testDiskSyncTimesFollowThePurgeAndTheMerge(tmp_path):
+    """ The times when the day folders were matched to the disk are deleted with the purged days and with
+        purge_records, and a merged database does not bring its own.
+    """
+
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db')
+    for day in ['20260701', '20260720']:
+        trajdb.setDiskSyncTime(day, exact=True)
+    assert set(trajdb.getDiskSyncTimes(['20260701', '20260720'])) == {'20260701', '20260720'}
+
+    # The purged days are matched again later
+    assert trajdb.purgeTrajDatabase(archdate_jd=date2JD(2026, 7, 10, 0, 0, 0))
+    assert set(trajdb.getDiskSyncTimes(['20260701', '20260720'])) == {'20260720'}
+
+    # A merged database does not bring its own times
+    other_dir = os.path.join(str(tmp_path), 'other')
+    os.makedirs(other_dir)
+    otherdb = TrajectoryDatabase(other_dir, 'trajectories.db')
+    otherdb.setDiskSyncTime('20260705')
+    otherdb.closeTrajDatabase()
+    assert trajdb.mergeTrajDatabase(os.path.join(other_dir, 'trajectories.db'))
+    assert set(trajdb.getDiskSyncTimes(['20260705', '20260720'])) == {'20260720'}
+    trajdb.closeTrajDatabase()
+
+    # Purging the records forgets the times
+    trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db', purge_records=True)
+    assert trajdb.getDiskSyncTimes(['20260720']) == {}
+    trajdb.closeTrajDatabase()

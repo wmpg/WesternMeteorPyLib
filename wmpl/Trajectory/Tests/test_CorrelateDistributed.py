@@ -9,6 +9,7 @@ import glob
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -2613,3 +2614,226 @@ def testInstalledReceiptReleasesAStrandedClaim(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def _makeSyncParent(base):
+    """ Build a parent data handle with one trajectory row whose folder is on the disk, for the tests of
+        matching the trajectory folders to the database.
+    """
+
+    dh = _makeParent(base, [])
+    dh.mc_mode = MCMODE_CANDS
+    dh.dt_range = (datetime.datetime(2026, 12, 11, tzinfo=datetime.timezone.utc), \
+        datetime.datetime(2026, 12, 12, tzinfo=datetime.timezone.utc))
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    _addTrajRow(dh, 'T1', jdt, rel_path=rel)
+    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt), os.path.join(dh.output_dir, os.path.dirname(rel)), \
+        os.path.basename(rel))
+
+    return dh, os.path.join(dh.output_dir, os.path.dirname(rel))
+
+
+
+def testTrajectoryDaysAreMatchedToTheDiskOnceADay(tmp_path):
+    """ A day folder of trajectories is matched to the database once and then skipped until
+        DISK_SYNC_INTERVAL passes, after which its listing finds a folder deleted outside the correlator.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    dh, traj_dir = _makeSyncParent(str(tmp_path))
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+
+    sync_times = dh.trajectory_db.getDiskSyncTimes(['20261211'])
+    assert sync_times['20261211'][1] > 0
+
+    # A folder deleted outside the correlator is not noticed within the interval
+    shutil.rmtree(traj_dir)
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+
+    # It is noticed by the listing once the interval passed
+    dh.trajectory_db.dbhandle.execute('update disk_sync set listed_at=listed_at-?', (crms.DISK_SYNC_INTERVAL,))
+    dh.trajectory_db.dbhandle.commit()
+    assert dh.diskSyncModes(['20261211'])['20261211'] == 'listing'
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    assert dh.trajectory_db.getTrajStatus('T1') == 0
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testListedTrajectoryFoldersAreNotRead(tmp_path, monkeypatch):
+    """ Matching a day by its listing does not read the files of the trajectory folders it lists, while
+        the exact matching after DISK_SYNC_EXACT_INTERVAL does.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    dh, traj_dir = _makeSyncParent(str(tmp_path))
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+
+    isfile_orig = os.path.isfile
+    checked = []
+
+    def recordIsfile(path):
+        checked.append(path)
+        return isfile_orig(path)
+
+    monkeypatch.setattr(crms.os.path, 'isfile', recordIsfile)
+
+    # By the listing
+    dh.trajectory_db.dbhandle.execute('update disk_sync set listed_at=listed_at-?', (crms.DISK_SYNC_INTERVAL,))
+    dh.trajectory_db.dbhandle.commit()
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    assert not any(traj_dir in path for path in checked)
+
+    # Every file
+    dh.trajectory_db.dbhandle.execute('update disk_sync set listed_at=0, exact_at=0')
+    dh.trajectory_db.dbhandle.commit()
+    assert dh.diskSyncModes(['20261211'])['20261211'] == 'exact'
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    assert any(traj_dir in path for path in checked)
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+
+    monkeypatch.setattr(crms.os.path, 'isfile', isfile_orig)
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testUnreachableTrajectoryFolderIsNotMatched(tmp_path):
+    """ If the trajectory folder cannot be reached, e.g. on an unmounted network disk, no trajectory is
+        removed and no day is recorded as matched.
+    """
+
+    dh, traj_dir = _makeSyncParent(str(tmp_path))
+    shutil.rmtree(os.path.join(dh.output_dir, 'trajectories'))
+
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+    assert dh.trajectory_db.getDiskSyncTimes(['20261211']) == {}
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testMissingMonteCarloInputsAreSearchedAtMostEveryInterval(tmp_path, monkeypatch):
+    """ The search for solutions missing from the Monte Carlo queue runs once per REQUEUE_INTERVAL, not on
+        every database update.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    monkeypatch.setattr(crms, 'last_requeue_times', {})
+
+    dh, _ = _makeSyncParent(str(tmp_path))
+    dh.mc_mode = MCMODE_CANDS | MCMODE_PHASE1
+
+    requeue_ranges = []
+    monkeypatch.setattr(dh, 'requeueMissingPhase1Inputs', \
+        lambda jdt_range, min_age_s=600: requeue_ranges.append(jdt_range))
+
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    assert len(requeue_ranges) == 1
+
+    crms.last_requeue_times[dh.phase1_dir] -= crms.REQUEUE_INTERVAL
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    assert len(requeue_ranges) == 2
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testStationIsListedAgainOnlyWhenItChanges(tmp_path, monkeypatch):
+    """ The night folders of a station are listed again only when the station directory changed, and a
+        listing reaching less far back than requested is not reused.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    monkeypatch.setattr(crms, 'station_listings', {})
+
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.dir_path = str(tmp_path)
+    station_dir = os.path.join(dh.dir_path, 'CA0001')
+    for night_name in ['CA0001_20261210_010000_000000_detected', 'CA0001_20261211_010000_000000_detected']:
+        os.makedirs(os.path.join(station_dir, night_name))
+    os.utime(station_dir, ns=(1000000000, 1000000000))
+
+    listdir_orig = os.listdir
+    listed = []
+
+    def recordListdir(path):
+        listed.append(path)
+        return listdir_orig(path)
+
+    monkeypatch.setattr(crms.os, 'listdir', recordListdir)
+    min_dt = datetime.datetime(2026, 12, 10, 12, tzinfo=datetime.timezone.utc)
+
+    # The second listing is reused
+    nights = dh.listStationNights('CA0001', min_dt=min_dt)
+    assert [night[0] for night in nights] == ['CA0001_20261211_010000_000000_detected']
+    assert dh.listStationNights('CA0001', min_dt=min_dt) == nights
+    assert len(listed) == 1
+
+    # A new night changes the directory and is found
+    os.makedirs(os.path.join(station_dir, 'CA0001_20261212_010000_000000_detected'))
+    os.utime(station_dir, ns=(2000000000, 2000000000))
+    assert len(dh.listStationNights('CA0001', min_dt=min_dt)) == 2
+    assert len(listed) == 2
+
+    # An earlier start lists the station again
+    assert len(dh.listStationNights('CA0001', min_dt=min_dt - datetime.timedelta(days=1))) == 3
+    assert len(listed) == 3
+
+    monkeypatch.setattr(crms.os, 'listdir', listdir_orig)
+
+
+
+def testRecalibratedPlateparsAreReadOncePerFolder(tmp_path, monkeypatch):
+    """ The recalibrated platepars of a night folder are read once when its observations are loaded. """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'correlator')
+    night_name = 'UK002F_20260712_210544_527636'
+
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.dir_path = data_dir
+    dh.observations_db = ObservationsDatabase(str(tmp_path))
+    dh.verbose = False
+    processing_list = [['UK002F', os.path.join('UK002F', night_name), \
+        os.path.join(data_dir, 'UK002F', night_name), \
+        datetime.datetime(2026, 7, 12, 21, 5, 44, tzinfo=datetime.timezone.utc)]]
+
+    load_orig = json.load
+    loads = []
+
+    def recordLoad(f, *args, **kwargs):
+        loads.append(getattr(f, 'name', None))
+        return load_orig(f, *args, **kwargs)
+
+    monkeypatch.setattr(crms.json, 'load', recordLoad)
+    observations = dh.loadUnpairedObservations(processing_list, dt_range=( \
+        datetime.datetime(2026, 7, 12, 12, tzinfo=datetime.timezone.utc), \
+        datetime.datetime(2026, 7, 13, 12, tzinfo=datetime.timezone.utc)), verbose=False)
+    monkeypatch.setattr(crms.json, 'load', load_orig)
+
+    assert len(observations) > 0
+    assert len([name for name in loads if 'platepars_all_recalibrated' in str(name)]) == 1
+
+    dh.observations_db.closeObsDatabase()
