@@ -4604,6 +4604,11 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                 if event_time_range is not None:
                     if dt_bins[-1][0] > event_time_range[1]:
                         dt_bins.pop(-1)
+
+                    # Drop the bins which end before the time range of interest, as none of their meteors
+                    #   are paired
+                    dt_bins = [(bin_beg, bin_end) for bin_beg, bin_end in dt_bins \
+                        if bin_end > event_time_range[0]]
             else:
                 # In mcmode 2 we want to process all loaded trajectories so set the bin start/end accordingly
                 dt_bins = [(dh.dt_range[0], dh.dt_range[1])]
