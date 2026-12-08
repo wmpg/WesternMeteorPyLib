@@ -1730,6 +1730,11 @@ class RMSDataHandle(object):
             yyyymmdd_dir_path = os.path.join(traj_dir_path, curr_dt.strftime('%Y'), \
                 curr_dt.strftime('%Y%m'), yyyymmdd)
 
+            # Add the trajectories of the whole day, as the day is not matched again until the interval passes
+            day_beg = datetime.datetime(curr_dt.year, curr_dt.month, curr_dt.day, \
+                tzinfo=datetime.timezone.utc)
+            day_range = (day_beg, day_beg + datetime.timedelta(days=1))
+
             # Catch for folder not existing for some reason
             if day_listings[yyyymmdd]:
 
@@ -1746,7 +1751,7 @@ class RMSDataHandle(object):
 
                         for file_name in glob.glob(os.path.join(full_traj_dir, '*_trajectory.pickle')):
                             short_name = os.path.split(file_name)[1]
-                            if self.trajectoryFileInDtRange(short_name, dt_range=dt_range):
+                            if self.trajectoryFileInDtRange(short_name, dt_range=day_range):
 
                                 # Skip pickles already recorded at this path in the database
                                 _, rel_path = splitTrajFilePath(file_name)

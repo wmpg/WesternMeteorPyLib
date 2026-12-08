@@ -1552,3 +1552,38 @@ def testDiskSyncTimesFollowThePurgeAndTheMerge(tmp_path):
     trajdb = TrajectoryDatabase(str(tmp_path), 'trajectories.db', purge_records=True)
     assert trajdb.getDiskSyncTimes(['20260720']) == {}
     trajdb.closeTrajDatabase()
+
+
+
+def testDiskScanAddsTheTrajectoriesOfTheWholeDay(tmp_path, monkeypatch):
+    """ A day matched to the disk in a time bin which does not cover all of it gets all its trajectories
+        added, as it is not matched again in the later bins of that day.
+    """
+
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), os.path.join(str(tmp_path), loaded_traj_path))
+    monkeypatch.chdir(tmp_path)
+
+    # A trajectory at 22:25 which is not in the database
+    traj_dir = os.path.join('data', 'trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK')
+    os.makedirs(traj_dir)
+    os.makedirs(os.path.join('data', 'phase1', 'processed'))
+    shutil.copyfile(loaded_traj_path, os.path.join(traj_dir, loaded_traj_path))
+    trajdb = TrajectoryDatabase('data', 'trajectories.db')
+
+    # Only the attributes updateTrajectoryDatabase reads
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.output_dir = 'data'
+    dh.db_dir = 'data'
+    dh.phase1_dir = os.path.join('data', 'phase1')
+    dh.trajectory_db = trajdb
+    dh.observations_db = None
+    dh.mc_mode = 4
+    dh.dt_range = (datetime.datetime(2026, 7, 12, tzinfo=datetime.timezone.utc), \
+        datetime.datetime(2026, 7, 13, tzinfo=datetime.timezone.utc))
+
+    # A bin in the morning of the day adds the trajectory of the evening
+    dh.updateTrajectoryDatabase(dt_range=(datetime.datetime(2026, 7, 12, 0, tzinfo=datetime.timezone.utc), \
+        datetime.datetime(2026, 7, 12, 6, tzinfo=datetime.timezone.utc)))
+    assert trajdb.dbhandle.execute('select count(*) from trajectories where status=1').fetchall()[0][0] == 1
+
+    trajdb.closeTrajDatabase()
