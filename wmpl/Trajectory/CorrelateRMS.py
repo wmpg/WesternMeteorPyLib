@@ -30,7 +30,7 @@ from wmpl.Trajectory.CorrelateIngest import IngestDatabase, loadNightFolder
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
     splitTrajFilePath
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr, \
-    MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
+    createFitPool, MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fileNameTime
@@ -4361,6 +4361,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     arg_parser.add_argument("--cpucores", type=int, default=-1, \
         help="Number of CPU codes to use for computation. -1 to use all cores minus one (default).")
 
+    arg_parser.add_argument("--solvecores", type=int, default=1, \
+        help="Number of worker processes which fit the simple solutions of the candidates in parallel, in the candidate and simple stages without the Monte Carlo stage. 1 to fit them one after another in the main process (default).")
+
     arg_parser.add_argument('-o', '--enableOSM', \
         help="Enable OSM based groung plots. Internet connection required.", action="store_true")
 
@@ -4434,6 +4437,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         pid_file = os.path.join(db_dir, '.{}.pid'.format(mcmodestr))
         open(pid_file, 'w').write('{}'.format(os.getpid()))
 
+    # Pool of worker processes which fit the simple solutions, stopped by the signal handler
+    fit_pools = []
+
     # Signal handler created inline here as it needs access to db_dir
     def signalHandler(sig, frame):
         """ Stop the correlator cleanly on CTRL-C or a termination signal.
@@ -4456,6 +4462,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                 rdh.setStopFlag()
         if os.path.isfile(pid_file):
             os.remove(pid_file)
+        for fit_pool in fit_pools:
+            fit_pool.terminate()
         log.info('DONE')
         log.info('======================================')
         sys.exit(0)
@@ -4593,6 +4601,13 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     # The amount of data we'll keep active
     archivemonths = cml_args.archivemonths
+
+    # Start the worker processes which fit the simple solutions in parallel
+    fit_pool = None
+    if (cml_args.solvecores > 1) and (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2):
+        log.info("Fitting the simple solutions with {:d} worker processes".format(cml_args.solvecores))
+        fit_pool = createFitPool(cml_args.solvecores)
+        fit_pools.append(fit_pool)
 
     # Run processing. If the auto run more is not on, the loop will break after one run
     previous_start_time = None
@@ -4768,6 +4783,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                     # Run the trajectory correlator
                     tc = TrajectoryCorrelator(dh, trajectory_constraints, cml_args.velpart, data_in_j2000=True, \
                         enableOSM=cml_args.enableOSM, radec_per_point=(not cml_args.radec_at_ref))
+                    tc.fit_pool = fit_pool
                     bin_time_range = [bin_beg, bin_end]
                     num_done = tc.run(event_time_range=event_time_range, mcmode=mcmode, bin_time_range=bin_time_range, verbose=verbose)
 
@@ -4835,6 +4851,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                 dh.remote_data_handler.setStopFlag()
             if pid_file and os.path.isfile(pid_file):
                 os.remove(pid_file)
+            if fit_pool is not None:
+                fit_pool.close()
+                fit_pool.join()
             break
 
         else:

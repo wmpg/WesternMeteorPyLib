@@ -9,6 +9,7 @@ import json
 import multiprocessing
 import logging
 import os
+import signal
 import time
 import numpy as np
 
@@ -92,6 +93,118 @@ class ObservationTimeIndex(object):
         end = bisect.bisect_right(self.sorted_times, center_time + max_toffset + 1.0)
 
         return [self.observations[i] for i in sorted(self.order[beg:end])]
+
+
+
+class LogRecordCollector(logging.Handler):
+    def __init__(self):
+        """ Logging handler which keeps the log records, so another process can write them. """
+
+        logging.Handler.__init__(self)
+        self.records = []
+
+
+
+    def emit(self, record):
+        """ Keep a log record as a dictionary which can be sent to another process.
+
+        Arguments:
+            record: [LogRecord] Log record.
+        """
+
+        record_dict = dict(record.__dict__)
+        record_dict['msg'] = record.getMessage()
+        record_dict['args'] = None
+
+        # Keep the traceback as text, as it cannot be sent to another process
+        if record.exc_info:
+            record_dict['exc_text'] = logging.Formatter().formatException(record.exc_info)
+        record_dict['exc_info'] = None
+
+        self.records.append(record_dict)
+
+
+
+def initFitWorker():
+    """ Prepare a worker process of the parallel trajectory fits: the main process handles CTRL-C, and the log
+        records are kept for the main process instead of being written here.
+    """
+
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    for handler in log.handlers[:]:
+        log.removeHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+
+
+def fitTrajectoryInWorker(fit_settings, traj, mc_runs):
+    """ Fit the simple solution of a trajectory in a worker process.
+
+    Arguments:
+        fit_settings: [tuple] Trajectory constraints, part of the meteor used for the initial velocity, J2000
+            input, OSM ground maps and R.A./Dec. per point of the correlator, see
+            TrajectoryCorrelator.fitSettings().
+        traj: [Trajectory object] Trajectory with the observations.
+        mc_runs: [int] Number of Monte Carlo runs of the reinitialized trajectories.
+
+    Return:
+        (fit_result, log_records):
+            - fit_result: [tuple] Result of TrajectoryCorrelator.fitTrajectory().
+            - log_records: [list] Log records of the fit, written by the main process.
+    """
+
+    # Keep the log records of this fit
+    collector = LogRecordCollector()
+    log.addHandler(collector)
+
+    try:
+        traj_constraints, v_init_part, data_in_j2000, enableOSM, radec_per_point = fit_settings
+        tc = TrajectoryCorrelator(None, traj_constraints, v_init_part, data_in_j2000=data_in_j2000, \
+            enableOSM=enableOSM, radec_per_point=radec_per_point)
+        fit_result = tc.fitTrajectory(traj, mc_runs)
+
+    # Report any other error as a failed fit, so one trajectory does not stop the others
+    except Exception:
+        log.exception("Error during trajectory estimation!")
+        fit_result = ('error', None)
+
+    finally:
+        log.removeHandler(collector)
+
+    return fit_result, collector.records
+
+
+
+def createFitPool(workers):
+    """ Start the worker processes which fit trajectories in parallel, each with one thread for the numerical
+        libraries.
+
+    Arguments:
+        workers: [int] Number of worker processes.
+
+    Return:
+        [Pool] Pool of worker processes.
+    """
+
+    # The workers take the number of threads from the environment when they start
+    thread_vars = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS']
+    saved_vars = {var: os.environ.get(var) for var in thread_vars}
+    for var in thread_vars:
+        os.environ[var] = '1'
+
+    try:
+        pool = multiprocessing.get_context('spawn').Pool(workers, initializer=initFitWorker)
+
+    finally:
+        for var, value in saved_vars.items():
+            if value is None:
+                del os.environ[var]
+            else:
+                os.environ[var] = value
+
+    return pool
 
 
 
@@ -361,6 +474,12 @@ class TrajectoryCorrelator(object):
 
         # In-memory cache of observations that failed to extend an existing trajectory in step 1b
         self.rejected_rebuild_obs = {}
+
+        # Pool of worker processes which fit the simple solutions of the candidates in parallel, if given
+        self.fit_pool = None
+
+        # Time of the last refresh of the remote heartbeat
+        self.last_heartbeat = time.time()
 
 
 
@@ -784,7 +903,343 @@ class TrajectoryCorrelator(object):
 
 
 
-    def solveTrajectory(self, traj, mc_runs, mcmode=MCMODE_ALL, matched_obs=None, orig_traj=None, verbose=False):
+    def publishCandidate(self, cand_job, mcmode, fit_result=None, fit_log=None, verbose=False):
+        """ Solve a prepared candidate, or publish its solution fitted elsewhere, and record what happened to
+            the candidate and to the trajectory it rebuilds.
+
+        Arguments:
+            cand_job: [dict] Prepared candidate: traj, mc_runs, matched_observations, orig_traj,
+                matched_rebuild, cand_id and cand_pickle_name.
+            mcmode: [int] Correlator stages which run.
+
+        Keyword arguments:
+            fit_result: [tuple] Result of fitTrajectory() computed elsewhere, or None to fit it here. None by
+                default.
+            fit_log: [list] Log records of the fit computed elsewhere. None by default.
+            verbose: [bool] Log more details. False by default.
+
+        Return:
+            [int] 1 if the trajectory was solved, 0 otherwise.
+        """
+
+        matched_rebuild = cand_job['matched_rebuild']
+        orig_traj = cand_job['orig_traj']
+        cand_id = cand_job['cand_id']
+        cand_pickle_name = cand_job['cand_pickle_name']
+
+        # Pass the fit only if it was computed elsewhere
+        fit_kwargs = {}
+        if fit_result is not None:
+            fit_kwargs = {'fit_result': fit_result, 'fit_log': fit_log}
+
+        self.last_solve_deferred = False
+        result = self.solveTrajectory(cand_job['traj'], cand_job['mc_runs'], mcmode=mcmode, \
+            matched_obs=cand_job['matched_observations'], orig_traj=orig_traj, verbose=verbose, **fit_kwargs)
+        if result and (matched_rebuild is not None):
+            matched_rebuild['replaced'] = True
+            if (orig_traj is not None) and (orig_traj.cand_id is not None) and (orig_traj.cand_id != cand_id):
+                self.dh.removeCandidate(orig_traj)
+        if (not result) and getattr(self, 'last_solve_deferred', False):
+            if matched_rebuild is not None:
+                matched_rebuild['deferred'] = True
+            cand_db = getattr(self.dh, 'candidate_db', None)
+            if (cand_db is not None) and (cand_id is not None):
+                cand_db.unmarkBeingProcessed(cand_id)
+        else:
+            if cand_pickle_name is not None:
+                self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
+            else:
+                self.dh.markCandAsProcessed(cand_id)
+
+        # Periodically refresh the remote heartbeat during long mode-1 child batches
+        if getattr(self.dh, 'isRemoteChild', lambda: False)() \
+            and ((time.time() - self.last_heartbeat) >= 300):
+            if hasattr(self.dh, 'touchRemoteHeartbeat'):
+                self.dh.touchRemoteHeartbeat()
+            self.last_heartbeat = time.time()
+
+        return int(result)
+
+
+
+    def fitSettings(self):
+        """ Return the settings of the correlator which a worker process needs to fit a trajectory, see
+            fitTrajectoryInWorker().
+        """
+
+        return self.traj_constraints, self.v_init_part, self.data_in_j2000, self.enableOSM, \
+            self.radec_per_point
+
+
+
+    def fitTrajectory(self, traj, mc_runs, verbose=False):
+        """ Fit the simple solution of a trajectory and reject bad observations until a stable set is found.
+            It only computes, so it can run in a worker process.
+
+        Arguments:
+            traj: [Trajectory object] Trajectory with the observations.
+            mc_runs: [int] Number of Monte Carlo runs of the reinitialized trajectories.
+
+        Keyword arguments:
+            verbose: [bool] Log more details. False by default.
+
+        Return:
+            (status, traj):
+                - status: [str] 'ok' if the fit succeeded, 'failed' if it failed and should be recorded as a
+                    failed trajectory, 'error' if the solver raised an error.
+                - traj: [Trajectory object] The fitted trajectory, the one to record as failed, or None.
+        """
+
+        # Make a note of how many observations are already marked ignored
+        initial_ignore_count = len([obs for obs in traj.observations if obs.ignore_station])
+
+        # Disable Monte Carlo runs until an initial stable set of observations is found
+        traj.monte_carlo = False
+
+        # Run the solver
+        try:
+            traj_status = traj.run()
+        # If solving has failed, stop solving the trajectory
+        except ValueError as e:
+            log.info("Error during trajectory estimation!")
+            print(e)
+
+            return 'error', None
+
+        # Reject bad observations until a stable set is found, but only if there are more than 2
+        #   stations. Only one station will be rejected at one point in time
+        skip_trajectory = False
+        traj_best = None
+        ignored_station_dict = {}
+        for _ in range(len(traj.observations)):
+        
+            # If the trajectory estimation failed, skip this trajectory
+            if traj_status is None:
+                log.info("Trajectory estimation failed!")
+                skip_trajectory = True
+                break
+
+            # Store the "best" trajectory if it is good
+            else:
+
+                # If there's no best trajectory, store the current one as best
+                if traj_best is None:
+                    traj_best = copy.deepcopy(traj_status)
+
+                # Check if the current trajectory has smaller median residuals than the best
+                #    trajectory and store it as the best trajectory
+                elif np.median([obstmp.ang_res_std for obstmp in traj_status.observations \
+                    if not obstmp.ignore_station]) < np.median([obstmp.ang_res_std for obstmp \
+                        in traj_best.observations if not obstmp.ignore_station]):
+
+                    traj_best = copy.deepcopy(traj_status)
+
+
+            # Skip this part if there are less than 3 stations
+            active_obs = [obstmp for obstmp in traj.observations if not obstmp.ignore_station]
+            if len(active_obs) < 3:
+                break
+
+
+            # If there are less than 2 stations that are not ignored, skip this solution
+            if len([obstmp for obstmp in traj_status.observations if not obstmp.ignore_station]) < 2:
+                log.info("Skipping trajectory solution, not enough good observations...")
+                skip_trajectory = True
+                break
+
+            log.info("")
+
+
+            ### Check for bad observations and rerun the solution if necessary ###
+
+            
+            any_ignored_toggle = False
+            ignore_candidates = {}
+
+            # a) Reject all observations which have angular residuals <bad_station_obs_ang_limit>
+            #   times larger than the median of all other observations
+            # b) Reject all observations with higher residuals than the fixed limit
+            #   c) Keep all observations with error inside the minimum error limit, even though they
+            #   might have been rejected in a previous iteration
+            # d) Only reject a maximum of 50% of non-ignored stations
+            
+            max_rejections_possible = int(np.ceil(0.5*len(traj_status.observations))) + initial_ignore_count
+            log.info('max stations allowed to be rejected is {}'.format(max_rejections_possible))
+            for i, obs in enumerate(traj_status.observations):
+                if obs.ignore_station:
+                    continue
+                # Compute the median angular uncertainty of all other non-ignored stations
+                ang_res_list = [obstmp.ang_res_std for j, obstmp in 
+                    enumerate(traj_status.observations) if (i != j) and not obstmp.ignore_station]
+
+                # If all other stations are ignored, skip this procedure
+                if len(ang_res_list) == 0:
+                    break
+
+                ang_res_median = np.median(ang_res_list)
+
+                # Check if the current observations is larger than the minimum limit, and
+                # outside the median limit or larger than the maximum limit
+                if (obs.ang_res_std > np.radians(self.traj_constraints.min_arcsec_err/3600)) \
+                        and ((obs.ang_res_std > ang_res_median*self.traj_constraints.bad_station_obs_ang_limit) 
+                        or (obs.ang_res_std > np.radians(self.traj_constraints.max_arcsec_err/3600))):
+
+                    # Add an ignore candidate and store its angular error
+                    if obs.obs_id not in ignored_station_dict:
+                        ignore_candidates[i] = [obs.ang_res_std, ang_res_median]
+                        any_ignored_toggle = True
+
+                # If the station is inside the limit
+                else:
+
+                    # If the station was ignored, and now it is inside the limit, re-enable it
+                    if obs.obs_id in ignored_station_dict:
+
+                        log.info("Re-enabling the station: {:s}".format(obs.station_id))
+
+                        # Re-enable station and restore the original ignore list
+                        traj_status.observations[i].ignore_station = False
+                        traj_status.observations[i].ignore_list \
+                            = np.array(ignored_station_dict[obs.obs_id])
+
+                        any_ignored_toggle = True
+
+                        # Remove the station from the ignored dictionary
+                        del ignored_station_dict[obs.obs_id]
+
+
+
+            # If there are any ignored stations, rerun the solution
+            if any_ignored_toggle:
+
+                # Stop if too many observations were rejected
+                remaining_stations = len(traj_status.observations) - len(ignore_candidates)
+                if len(ignore_candidates) > max_rejections_possible or remaining_stations < 2:
+                    log.info("Too many observations ejected! Only {} left".format(remaining_stations))
+                    skip_trajectory = True
+                    break
+
+
+                # If there any candidate observations to ignore
+                if len(ignore_candidates):
+
+                    # Choose the observation with the largest error
+                    obs_ignore_indx = max(ignore_candidates, 
+                        key=lambda x: ignore_candidates.get(x)[0])
+                    obs = traj_status.observations[obs_ignore_indx]
+
+                    ### Ignore the observation with the largest error ###
+
+                    # Add the observation to the ignored dictionary and store the ignore list
+                    ignored_station_dict[obs.obs_id] = np.array(obs.ignore_list)
+
+                    # Ignore the observation
+                    traj_status.observations[obs_ignore_indx].ignore_station = True
+                    traj_status.observations[obs_ignore_indx].ignore_list \
+                        = np.ones(len(obs.time_data), dtype=np.uint8)
+
+                    ###
+
+                    ang_res_median = ignore_candidates[obs_ignore_indx][1]
+                    log.info("Ignoring station {:s}".format(obs.station_id))
+                    log.info("   obs std: {:.2f} arcsec".format(3600*np.degrees(obs.ang_res_std)))
+                    log.info("   bad lim: {:.2f} arcsec".format(3600*np.degrees(ang_res_median 
+                        *self.traj_constraints.bad_station_obs_ang_limit)))
+                    log.info("   max err: {:.2f} arcsec".format(self.traj_constraints.max_arcsec_err))
+
+
+
+
+                # Init a new trajectory object (make sure to use the new reference Julian date)
+                traj = self.initTrajectory(traj_status.jdt_ref, mc_runs, verbose=verbose)
+
+                # Disable Monte Carlo runs until an initial stable set of observations is found
+                traj.monte_carlo = False
+
+                # Reinitialize the observations. Note we *include* the ignored obs as they're internally
+                #   marked ignored
+                #   and so will be skipped, but to avoid confusion in the logs we only print the names
+                #   of the non-ignored ones
+                for obs in traj_status.observations:
+                    traj.infillWithObs(obs)
+                    if not obs.ignore_station:
+                        log.info('Adding {}'.format(obs.obs_id))
+
+                log.info("")
+                active_stns = len([obs for obs in traj.observations if not obs.ignore_station])
+                if active_stns < 2:
+                    log.info("Only {} stations left - trajectory estimation failed!".format(active_stns))
+                    skip_trajectory = True
+                    break
+
+                log.info('Rerunning the trajectory solution with {} stations...'.format(active_stns))
+                # Re-run the trajectory solution
+                try:
+                    traj_status = traj.run()
+
+                # If solving has failed, stop solving the trajectory
+                except ValueError as e:
+                    log.info("Error during trajectory estimation!")
+                    print(e)
+                    skip_trajectory = True
+                    break
+
+
+                # If the trajectory estimation failed, skip this trajectory
+                if traj_status is None:
+                    log.info("Trajectory estimation failed!")
+                    skip_trajectory = True
+                    break
+
+
+            # If there are no ignored observations, stop trying to improve the trajectory
+            else:
+                break
+
+            ### ###
+
+
+        # Skip the trajectory if no good solution was found
+        if skip_trajectory:
+            # Add the trajectory to the list of failed trajectories
+            ref_dt = jd2Date(min([met_obs.jdt_ref for met_obs in traj.observations]), dt_obj=True)
+            log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
+            traj.obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is False]
+            traj.ign_obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is True]
+            return 'failed', traj
+
+        # Restore the obs ids
+        traj_status.obs_ids = [obs.obs_id for obs in traj_status.observations \
+            if obs.ignore_station is False]
+        traj_status.ign_obs_ids = [obs.obs_id for obs in traj_status.observations \
+            if obs.ignore_station is True]
+
+        # If there are only two active stations, make sure to reject solutions which have stations with
+        #   residuals higher than the maximum limit (the ignored observations are kept for bookkeeping)
+        active_observations = [obstmp for obstmp in traj_status.observations if not obstmp.ignore_station]
+        if len(active_observations) == 2:
+            if np.any([(obstmp.ang_res_std > np.radians(self.traj_constraints.max_arcsec_err/3600)) \
+                    for obstmp in active_observations]):
+
+                ref_dt = jd2Date(min([met_obs.jdt_ref for met_obs in traj.observations]), dt_obj=True)
+                traj_status.obs_ids = [obs.obs_id for obs in traj_status.observations \
+                    if obs.ignore_station is False]
+                traj_status.ign_obs_ids = [obs.obs_id for obs in traj_status.observations \
+                    if obs.ignore_station is True]
+                log.info("2 station only solution, one station has an error above the maximum limit, " \
+                    "skipping!")
+
+                log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
+                return 'failed', traj_status
+
+
+        # Use the best trajectory solution
+        return 'ok', traj_status
+
+
+
+    def solveTrajectory(self, traj, mc_runs, mcmode=MCMODE_ALL, matched_obs=None, orig_traj=None, \
+            verbose=False, fit_result=None, fit_log=None):
         """ Given an initialized Trajectory object with observation, run the solver and automatically
             reject bad observations.
 
@@ -796,6 +1251,10 @@ class TrajectoryCorrelator(object):
             mcmode: [int] whether to run both intersecting-planes and monte carlo (0), just IP (1) or just MC (2)
             matched_obs [list] default none: list of new observations being used in the traj.
             orig_traj [trajectory] default none: original trajectory being updated, required to delete the old data if new soln found. 
+            fit_result: [tuple] Result of fitTrajectory() of this trajectory computed elsewhere, e.g. in a
+                worker process, or None to fit it here. None by default.
+            fit_log: [list] Log records of the fit computed elsewhere, which are written here. None by
+                default.
 
         Return:
             successful: [bool] True if successfully solved
@@ -827,256 +1286,28 @@ class TrajectoryCorrelator(object):
         log.info('initially ignoring {} stations...'.format(initial_ignore_count))
         successful_traj_fit = False
 
-        # Run the first phase of the solver if mcmode is MCMODE_PHASE1
+        # Run the first phase of the solver if mcmode is MCMODE_PHASE1, unless it was fitted already
         if mcmode & MCMODE_PHASE1:
-            # Disable Monte Carlo runs until an initial stable set of observations is found
-            traj.monte_carlo = False
+            if fit_result is None:
+                fit_result = self.fitTrajectory(traj, mc_runs, verbose=verbose)
 
-            # Run the solver
-            try:
-                traj_status = traj.run()
-            # If solving has failed, stop solving the trajectory
-            except ValueError as e:
-                log.info("Error during trajectory estimation!")
-                print(e)
+            # Write the log of a fit computed in another process
+            for record_dict in (fit_log or []):
+                log.handle(logging.makeLogRecord(record_dict))
 
-                # TODO do we need to add the trajectory to the failed traj database here?
+            fit_status, traj_fit = fit_result
+
+            if fit_status == 'error':
                 return False
 
-            # Reject bad observations until a stable set is found, but only if there are more than 2    
-            #   stations. Only one station will be rejected at one point in time
-            successful_traj_fit = False
-            skip_trajectory = False
-            traj_best = None
-            ignored_station_dict = {}
-            for _ in range(len(traj.observations)):
-            
-                # If the trajectory estimation failed, skip this trajectory
-                if traj_status is None:
-                    log.info("Trajectory estimation failed!")
-                    skip_trajectory = True
-                    break
-
-                # Store the "best" trajectory if it is good
-                else:
-
-                    # If there's no best trajectory, store the current one as best
-                    if traj_best is None:
-                        traj_best = copy.deepcopy(traj_status)
-
-                    # Check if the current trajectory has smaller median residuals than the best
-                    #    trajectory and store it as the best trajectory
-                    elif np.median([obstmp.ang_res_std for obstmp in traj_status.observations \
-                        if not obstmp.ignore_station]) < np.median([obstmp.ang_res_std for obstmp \
-                            in traj_best.observations if not obstmp.ignore_station]):
-
-                        traj_best = copy.deepcopy(traj_status)
-
-
-                # Skip this part if there are less than 3 stations
-                active_obs = [obstmp for obstmp in traj.observations if not obstmp.ignore_station]
-                if len(active_obs) < 3:
-                    break
-
-
-                # If there are less than 2 stations that are not ignored, skip this solution
-                if len([obstmp for obstmp in traj_status.observations if not obstmp.ignore_station]) < 2:
-                    log.info("Skipping trajectory solution, not enough good observations...")
-                    skip_trajectory = True
-                    break
-
-                log.info("")
-
-
-                ### Check for bad observations and rerun the solution if necessary ###
-
-                
-                any_ignored_toggle = False
-                ignore_candidates = {}
-
-                # a) Reject all observations which have angular residuals <bad_station_obs_ang_limit>
-                #   times larger than the median of all other observations
-                # b) Reject all observations with higher residuals than the fixed limit
-                #   c) Keep all observations with error inside the minimum error limit, even though they
-                #   might have been rejected in a previous iteration
-                # d) Only reject a maximum of 50% of non-ignored stations
-                
-                max_rejections_possible = int(np.ceil(0.5*len(traj_status.observations))) + initial_ignore_count
-                log.info('max stations allowed to be rejected is {}'.format(max_rejections_possible))
-                for i, obs in enumerate(traj_status.observations):
-                    if obs.ignore_station:
-                        continue
-                    # Compute the median angular uncertainty of all other non-ignored stations
-                    ang_res_list = [obstmp.ang_res_std for j, obstmp in 
-                        enumerate(traj_status.observations) if (i != j) and not obstmp.ignore_station]
-
-                    # If all other stations are ignored, skip this procedure
-                    if len(ang_res_list) == 0:
-                        break
-
-                    ang_res_median = np.median(ang_res_list)
-
-                    # Check if the current observations is larger than the minimum limit, and
-                    # outside the median limit or larger than the maximum limit
-                    if (obs.ang_res_std > np.radians(self.traj_constraints.min_arcsec_err/3600)) \
-                            and ((obs.ang_res_std > ang_res_median*self.traj_constraints.bad_station_obs_ang_limit) 
-                            or (obs.ang_res_std > np.radians(self.traj_constraints.max_arcsec_err/3600))):
-
-                        # Add an ignore candidate and store its angular error
-                        if obs.obs_id not in ignored_station_dict:
-                            ignore_candidates[i] = [obs.ang_res_std, ang_res_median]
-                            any_ignored_toggle = True
-
-                    # If the station is inside the limit
-                    else:
-
-                        # If the station was ignored, and now it is inside the limit, re-enable it
-                        if obs.obs_id in ignored_station_dict:
-
-                            log.info("Re-enabling the station: {:s}".format(obs.station_id))
-
-                            # Re-enable station and restore the original ignore list
-                            traj_status.observations[i].ignore_station = False
-                            traj_status.observations[i].ignore_list \
-                                = np.array(ignored_station_dict[obs.obs_id])
-
-                            any_ignored_toggle = True
-
-                            # Remove the station from the ignored dictionary
-                            del ignored_station_dict[obs.obs_id]
-
-
-
-                # If there are any ignored stations, rerun the solution
-                if any_ignored_toggle:
-
-                    # Stop if too many observations were rejected
-                    remaining_stations = len(traj_status.observations) - len(ignore_candidates)
-                    if len(ignore_candidates) > max_rejections_possible or remaining_stations < 2:
-                        log.info("Too many observations ejected! Only {} left".format(remaining_stations))
-                        skip_trajectory = True
-                        break
-
-
-                    # If there any candidate observations to ignore
-                    if len(ignore_candidates):
-
-                        # Choose the observation with the largest error
-                        obs_ignore_indx = max(ignore_candidates, 
-                            key=lambda x: ignore_candidates.get(x)[0])
-                        obs = traj_status.observations[obs_ignore_indx]
-
-                        ### Ignore the observation with the largest error ###
-
-                        # Add the observation to the ignored dictionary and store the ignore list
-                        ignored_station_dict[obs.obs_id] = np.array(obs.ignore_list)
-
-                        # Ignore the observation
-                        traj_status.observations[obs_ignore_indx].ignore_station = True
-                        traj_status.observations[obs_ignore_indx].ignore_list \
-                            = np.ones(len(obs.time_data), dtype=np.uint8)
-
-                        ###
-
-                        ang_res_median = ignore_candidates[obs_ignore_indx][1]
-                        log.info("Ignoring station {:s}".format(obs.station_id))
-                        log.info("   obs std: {:.2f} arcsec".format(3600*np.degrees(obs.ang_res_std)))
-                        log.info("   bad lim: {:.2f} arcsec".format(3600*np.degrees(ang_res_median 
-                            *self.traj_constraints.bad_station_obs_ang_limit)))
-                        log.info("   max err: {:.2f} arcsec".format(self.traj_constraints.max_arcsec_err))
-
-
-
-
-                    # Init a new trajectory object (make sure to use the new reference Julian date)
-                    traj = self.initTrajectory(traj_status.jdt_ref, mc_runs, verbose=verbose)
-
-                    # Disable Monte Carlo runs until an initial stable set of observations is found
-                    traj.monte_carlo = False
-
-                    # Reinitialize the observations. Note we *include* the ignored obs as they're internally
-                    #   marked ignored
-                    #   and so will be skipped, but to avoid confusion in the logs we only print the names
-                    #   of the non-ignored ones
-                    for obs in traj_status.observations:
-                        traj.infillWithObs(obs)
-                        if not obs.ignore_station:
-                            log.info('Adding {}'.format(obs.obs_id))
-
-                    log.info("")
-                    active_stns = len([obs for obs in traj.observations if not obs.ignore_station])
-                    if active_stns < 2:
-                        log.info("Only {} stations left - trajectory estimation failed!".format(active_stns))
-                        skip_trajectory = True
-                        break
-
-                    log.info('Rerunning the trajectory solution with {} stations...'.format(active_stns))
-                    # Re-run the trajectory solution
-                    try:
-                        traj_status = traj.run()
-
-                    # If solving has failed, stop solving the trajectory
-                    except ValueError as e:
-                        log.info("Error during trajectory estimation!")
-                        print(e)
-                        skip_trajectory = True
-                        break
-
-
-                    # If the trajectory estimation failed, skip this trajectory
-                    if traj_status is None:
-                        log.info("Trajectory estimation failed!")
-                        skip_trajectory = True
-                        break
-
-
-                # If there are no ignored observations, stop trying to improve the trajectory
-                else:
-                    break
-
-                ### ###
-
-
-            # Skip the trajectory if no good solution was found
-            if skip_trajectory:
-                # Add the trajectory to the list of failed trajectories
-                ref_dt = jd2Date(min([met_obs.jdt_ref for met_obs in traj.observations]), dt_obj=True)
-                log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
-                traj.obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is False]
-                traj.ign_obs_ids = [obs.obs_id for obs in traj.observations if obs.ignore_station is True]
-                traj.cand_id = saved_cand_id
-                self.dh.addTrajectory(traj, failed_jdt_ref=jdt_ref, verbose=verbose)
+            # Add a failed solution to the failed trajectories, so it is not computed again
+            if fit_status == 'failed':
+                traj_fit.cand_id = saved_cand_id
+                self.dh.addTrajectory(traj_fit, failed_jdt_ref=jdt_ref, verbose=verbose)
                 return False
-
-            # Restore the obs ids
-            traj_status.obs_ids = [obs.obs_id for obs in traj_status.observations \
-                if obs.ignore_station is False]
-            traj_status.ign_obs_ids = [obs.obs_id for obs in traj_status.observations \
-                if obs.ignore_station is True]
-
-            # If there are only two active stations, make sure to reject solutions which have stations with
-            #   residuals higher than the maximum limit (the ignored observations are kept for bookkeeping)
-            active_observations = [obstmp for obstmp in traj_status.observations if not obstmp.ignore_station]
-            if len(active_observations) == 2:
-                if np.any([(obstmp.ang_res_std > np.radians(self.traj_constraints.max_arcsec_err/3600)) \
-                        for obstmp in active_observations]):
-
-                    ref_dt = jd2Date(min([met_obs.jdt_ref for met_obs in traj.observations]), dt_obj=True)
-                    traj_status.obs_ids = [obs.obs_id for obs in traj_status.observations \
-                        if obs.ignore_station is False]
-                    traj_status.ign_obs_ids = [obs.obs_id for obs in traj_status.observations \
-                        if obs.ignore_station is True]
-                    log.info("2 station only solution, one station has an error above the maximum limit, " \
-                        "skipping!")
-
-                    log.info("Trajectory at {} skipped and added to fails!".format(ref_dt.isoformat()))
-                    traj.cand_id = saved_cand_id
-                    self.dh.addTrajectory(traj_status, failed_jdt_ref=jdt_ref, verbose=verbose)
-                    return False
-
 
             # Use the best trajectory solution
-            traj = traj_status
+            traj = traj_fit
 
         # if we're only doing the simple solution, then print the results
         if mcmode == MCMODE_PHASE1:
@@ -2160,9 +2391,13 @@ class TrajectoryCorrelator(object):
             log.info("-----------------------")
             log.info("")
 
+            # Fit the simple solutions in worker processes if there is a pool, without the Monte Carlo phase
+            fit_pool = self.fit_pool if ((mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2)) else None
+            fit_jobs = []
+
             # Go through all candidate trajectories and compute the complete trajectory solution
             loaded_cand_files = getattr(self.dh, 'loaded_cand_files', {})
-            last_heartbeat = time.time()
+            self.last_heartbeat = time.time()
             for cand_idx, matched_observations in enumerate(candidate_trajectories):
 
                 matched_rebuild = cand_orig_rebuilds.get(cand_idx)
@@ -2368,32 +2603,20 @@ class TrajectoryCorrelator(object):
                             continue
                         else:
                             orig_traj = old_tr
-                    self.last_solve_deferred = False
-                    result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, \
-                        matched_obs=matched_observations, orig_traj=orig_traj, verbose=verbose)
-                    if result and (matched_rebuild is not None):
-                        matched_rebuild['replaced'] = True
-                        if (orig_traj is not None) and (orig_traj.cand_id is not None) \
-                            and (orig_traj.cand_id != cand_id):
-                            self.dh.removeCandidate(orig_traj)
-                    if (not result) and getattr(self, 'last_solve_deferred', False):
-                        if matched_rebuild is not None:
-                            matched_rebuild['deferred'] = True
-                        cand_db = getattr(self.dh, 'candidate_db', None)
-                        if (cand_db is not None) and (cand_id is not None):
-                            cand_db.unmarkBeingProcessed(cand_id)
-                    else:
-                        if cand_pickle_name is not None:
-                            self.dh.markCandAsProcessed(cand_id, pickle_name=cand_pickle_name)
-                        else:
-                            self.dh.markCandAsProcessed(cand_id)
-                    traj_solved_count += int(result)
 
-                    # Periodically refresh the remote heartbeat during long mode-1 child batches
-                    if is_remote_child and ((time.time() - last_heartbeat) >= 300):
-                        if hasattr(self.dh, 'touchRemoteHeartbeat'):
-                            self.dh.touchRemoteHeartbeat()
-                        last_heartbeat = time.time()
+                    cand_job = {'traj': traj, 'mc_runs': mc_runs, \
+                        'matched_observations': matched_observations, 'orig_traj': orig_traj, \
+                        'matched_rebuild': matched_rebuild, 'cand_id': cand_id, \
+                        'cand_pickle_name': cand_pickle_name}
+
+                    # Fit in a worker process, and publish the results in the order of the candidates below
+                    if fit_pool is not None:
+                        cand_job['fit'] = fit_pool.apply_async(fitTrajectoryInWorker, \
+                            (self.fitSettings(), traj, mc_runs))
+                        fit_jobs.append(cand_job)
+                        continue
+
+                    traj_solved_count += self.publishCandidate(cand_job, mcmode, verbose=verbose)
 
                     # End of if mcmode != MCMODE_PHASE2
                 else:
@@ -2433,6 +2656,12 @@ class TrajectoryCorrelator(object):
                     if getattr(self.dh, 'isRemoteChild', lambda: False)() \
                         and hasattr(self.dh, 'uploadChildProgress'):
                         self.dh.uploadChildProgress(mcmode=mcmode, verbose=verbose)
+
+            # Publish the solutions fitted in the worker processes, in the order of the candidates
+            for cand_job in fit_jobs:
+                fit_result, fit_log = cand_job['fit'].get()
+                traj_solved_count += self.publishCandidate(cand_job, mcmode, fit_result=fit_result, \
+                    fit_log=fit_log, verbose=verbose)
 
             # Restore paired status and record rejected observations for any step 1b rebuild that did not
             #   produce a replacement trajectory (skipping blacklisting when deferred by a live claim)

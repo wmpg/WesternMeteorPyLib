@@ -4,6 +4,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import copy
 import datetime
 import itertools
 import os
@@ -18,8 +19,9 @@ import wmpl.Trajectory.CorrelateEngine as CE
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
     DummyTrajReduced
 from wmpl.Trajectory.CorrelateEngine import TrajectoryConstraints, TrajectoryCorrelator, MCMODE_SIMPLE, \
-    MCMODE_PHASE2
+    MCMODE_PHASE2, createFitPool, fitTrajectoryInWorker
 from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, DatabaseJSON
+from wmpl.Trajectory.Tests.SyntheticTrajectory import observeStraightMeteor
 from wmpl.Utils.TrajConversions import datetime2JD
 
 
@@ -846,3 +848,28 @@ def testObservationTimeIndexTakesTheObservationsNearATime():
 
         # Those taken in addition are at most 1 s farther away
         assert all(abs((obs.mean_dt - met_obs.mean_dt).total_seconds()) <= 11.0 for obs in near)
+
+
+
+def testFitInAWorkerProcessEqualsTheFitInTheMainProcess():
+    """ A trajectory fitted in a worker process gives the same solution as in the main process, and the log
+        records of the fit are returned for the main process.
+    """
+
+    traj, _, _ = observeStraightMeteor(calc_orbit=False)
+    tc = TrajectoryCorrelator(None, TrajectoryConstraints(), 0.4)
+
+    main_status, main_traj = tc.fitTrajectory(copy.deepcopy(traj), 10)
+
+    fit_pool = createFitPool(2)
+    try:
+        (worker_status, worker_traj), log_records = fit_pool.apply(fitTrajectoryInWorker, \
+            (tc.fitSettings(), traj, 10))
+    finally:
+        fit_pool.terminate()
+
+    assert main_status == worker_status == 'ok'
+    assert np.allclose(worker_traj.state_vect_mini, main_traj.state_vect_mini, rtol=0, atol=1e-6)
+    assert np.allclose(worker_traj.radiant_eci_mini, main_traj.radiant_eci_mini, rtol=0, atol=1e-12)
+    assert abs(worker_traj.v_init - main_traj.v_init) < 1e-6
+    assert any('max stations allowed to be rejected' in record['msg'] for record in log_records)
