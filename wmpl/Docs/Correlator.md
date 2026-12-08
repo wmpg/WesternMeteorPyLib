@@ -179,6 +179,8 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `-a`, `--auto` | Run continuously over the last `PREV_DAYS` days. Default when given without a value: `5`. |
 | `--autofreq` | Minutes between passes in auto mode. Default: `360`. |
 | `--cpucores` | Cores to use. `-1` means all but one. Default: `-1`. |
+| `--solvecores` | Worker processes which fit the simple solutions of the candidates in parallel, in runs with the candidate or simple stage and without the Monte Carlo stage. Default: `1`, one after another in the main process. |
+| `--ingestcache` | Keep the observations read from the night folders in `ingest.db` in `--dbdir`, so a night folder is read from the data disk again only when its FTPdetectinfo or recalibrated platepars change. |
 | `--mcmode` | Stage bitmask. See [Operation modes](#operation-modes). Default: `0`, meaning everything. |
 | `--maxtrajs` | Most candidates or solutions to load per pass in a single-stage run. Default: unlimited. |
 | `--dbdir` | Where the databases live. Default: the data directory. Must be on a local disk, see [The databases](#the-databases). |
@@ -215,9 +217,14 @@ The GMN server runs two processes at the same time, one finding and solving cand
 the uncertainties:
 
 ``` bash
-python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 5 --cpucores 4 --autofreq 60 --addlogsuffix
+python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 5 --cpucores 4 --solvecores 8 --ingestcache --autofreq 60 --addlogsuffix
 python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 2 --cpucores 8 --autofreq 60 --maxtrajs 200 --addlogsuffix
 ```
+
+`--solvecores 8` fits the candidates on 8 worker processes; the main process still pairs the
+observations and writes the solutions one after another, in the order of the candidates, so the
+results are the same as with one process. `--ingestcache` matters when the data disk is slow, e.g. a
+network disk: the night folders are then read once instead of in every pass.
 
 `--maxtrajs 200` keeps the Monte Carlo process from claiming more trajectories at the start of a pass
 than it finishes in about an hour, so new observations of those meteors are not held back for long.
