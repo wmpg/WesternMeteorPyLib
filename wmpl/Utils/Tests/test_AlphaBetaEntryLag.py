@@ -296,6 +296,25 @@ def testSlantColumnFollowsTheAirAlongThePath():
 
 
 
+def testSlantColumnAndFitDoNotDependOnTheTimeOrigin():
+    """ A trajectory whose reference time is long before the meteor, e.g. from a station with a wrong clock,
+        gives the same column heights and the same fit as with the time measured from the first point.
+    """
+
+    time_data, length_data, ht_data, station_data = _syntheticMeteor()
+    v_ref = V_ENTRY_TRUE - 60.0
+
+    inputs, result = _fitSyntheticMeteor(time_data, length_data, ht_data, station_data, v_ref)
+    inputs_shifted, result_shifted = _fitSyntheticMeteor(time_data + 16.0, length_data, ht_data, \
+        station_data, v_ref)
+
+    assert np.allclose(inputs_shifted[2], inputs[2], rtol=1e-9, atol=1e-9)
+
+    for idx in range(3):
+        assert np.isclose(result_shifted[idx], result[idx], rtol=1e-6)
+
+
+
 def testAirSpeedAlongPath():
     """ A meteor moving east above the equator moves with the rotation of the Earth, one moving north does
         not.

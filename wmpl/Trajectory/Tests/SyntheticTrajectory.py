@@ -285,7 +285,8 @@ def stationAzimAlt(eci_points, jds, lat, lon, ele):
 
 
 
-def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_offsets=None, **kwargs):
+def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_offsets=None, delays=None, \
+    **kwargs):
     """ Observe the visible part of the synthetic meteor from the stations, three by default, and make a
         trajectory object. The times are relative to the beginning of the visible part.
 
@@ -299,6 +300,9 @@ def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_off
         stations: [list] Stations in the form of STATIONS. None by default, in which case STATIONS is used.
         clock_offsets: [dict] Seconds by which the clock of the station is ahead, per station ID. None by
             default, when all clocks are exact.
+        delays: [dict] Functions of the time which give the seconds by which the picks of the station lag
+            behind the meteor, per station ID, e.g. picks of a fading meteor. None by default, when all picks
+            are on the meteor.
         kwargs: Passed to the Trajectory object. The solver takes the drag against the rotating air into
             account only for a meteor integrated with it.
 
@@ -313,6 +317,9 @@ def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_off
 
     if clock_offsets is None:
         clock_offsets = {}
+
+    if delays is None:
+        delays = {}
 
     traj_kwargs = dict(meastype=2, max_toffset=1.0, gravity_correction=False, monte_carlo=False, \
         show_plots=False, save_results=False, verbose=False, \
@@ -329,8 +336,9 @@ def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_off
         times = np.arange(frac_beg*duration + rng.uniform(0, 1/fps), frac_end*duration, 1/fps)
         jds = JDT_REF + times/86400.0
 
-        # Compute the direction of every point as seen from the station
-        azim, elev = stationAzimAlt(meteor.eciAtTime(times), jds, lat, lon, ele)
+        # Compute the direction of every point as seen from the station, lagging behind if the picks do
+        delay = delays[station_id](times) if station_id in delays else 0.0
+        azim, elev = stationAzimAlt(meteor.eciAtTime(times - delay), jds, lat, lon, ele)
 
         # Add noise to the measurements
         azim = azim + rng.normal(0, noise, len(azim))/np.cos(elev)
