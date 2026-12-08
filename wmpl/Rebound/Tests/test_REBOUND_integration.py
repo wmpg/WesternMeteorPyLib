@@ -210,12 +210,12 @@ def testNamedParticlesAndHeartbeatWorkOnTheInstalledVersion(realReb):
 def testEndToEndIntegrationMatchesReference(realReb):
     """ Integrate the example trajectory 60 days back and compare with a reference solution.
 
-    The reference was computed with rebound 5.1.1 and reboundx 5.1.0, with the J2000 coordinates
-    nutated as well as precessed to the epoch of date, the time unit consistent with G = 1
-    (DAYS_PER_SIM_TIME) and the Earth's J2/J4 symmetric about its pole of date. With the J2/J4 about
-    the ecliptic pole instead, a was 10.97618 AU. The tolerance leaves room for floating-point
-    differences between platforms, while catching any real change in the dynamics. It needs
-    REBOUNDx >= 4.4.0, which orients the J2/J4.
+    The reference was computed with rebound 5.1.1 and reboundx 5.1.0, and rebound 4.4.11 with reboundx
+    4.5.0 gives the same values. The J2000 coordinates are nutated as well as precessed to the epoch of
+    date, the time unit is consistent with G = 1 (DAYS_PER_SIM_TIME) and the Earth's J2/J4 is symmetric
+    about its pole of date. With the J2/J4 about the ecliptic pole instead, a was 10.97618 AU. The
+    tolerance leaves room for floating-point differences between platforms, while catching any real
+    change in the dynamics. It needs REBOUNDx >= 4.4.0, which orients the J2/J4.
     """
 
     from wmpl.Config import config

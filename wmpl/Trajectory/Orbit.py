@@ -414,7 +414,7 @@ def calcOrbitalElements(jd_ref, ra_g, dec_g, v_g, eci_ref):
     # Calculate the dynamical JD
     jd_dyn = jd2DynamicalTimeJD(jd_ref)
 
-    # Calculate the ecliptic latitude and longitude of the geocentric radiant (J2000 epoch)
+    # Calculate the ecliptic latitude and longitude of the geocentric radiant (mean ecliptic of J2000)
     L_g, B_g = eci2RaDec(rotateVector(raDec2ECI(ra_g, dec_g), np.array([1.0, 0.0, 0.0]), -J2000_OBLIQUITY))
 
 
