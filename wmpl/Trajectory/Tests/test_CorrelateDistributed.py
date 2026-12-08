@@ -2565,3 +2565,44 @@ def testPhase1ReceiptIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testInstalledReceiptReleasesAStrandedClaim(tmp_path):
+    """ A claim left by an import which stopped after installing a child's receipt, before releasing the
+        claim, is released by the recovery of the claims, unless the receipt is for an obsolete subset.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE2)])
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    obs = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+
+    # The trajectory is still claimed by the child, whose receipt is installed
+    _addTrajRow(dh, 'T1', jdt, status=2, rel_path=rel, obs_ids=obs, claim_owner='node1')
+    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs), os.path.join(dh.output_dir, \
+        os.path.dirname(rel)), os.path.basename(rel))
+    receipt_name = makeDispatchedPhase1Name(ln + '_trajectory.pickle', 'T1') + '-node1'
+    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs), os.path.join(dh.phase1_dir, 'processed'), \
+        receipt_name)
+
+    # A receipt for a subset of the claimed observations does not release the claim
+    _addTrajRow(dh, 'T2', jdt + 0.01, status=2, rel_path=rel.replace('trajectory.pickle', 'b.pickle'), \
+        obs_ids=obs + ['CA0003_20261211-005740.800000_0001'], claim_owner='node1')
+    savePickle(_fakeTraj('T2', ln, jdt_ref=jdt + 0.01, obs_ids=obs), os.path.join(dh.output_dir, \
+        os.path.dirname(rel)), os.path.basename(rel).replace('trajectory.pickle', 'b.pickle'))
+    savePickle(_fakeTraj('T2', ln, jdt_ref=jdt + 0.01, obs_ids=obs), os.path.join(dh.phase1_dir, 'processed'), \
+        makeDispatchedPhase1Name(ln + '_trajectory.pickle', 'T2') + '-node1')
+
+    dh.requeueMissingPhase1Inputs([jdt - 1, jdt + 1], min_age_s=0)
+
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+    assert dh.trajectory_db.getTrajStatus('T2') == 2
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

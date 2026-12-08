@@ -2108,6 +2108,7 @@ class RMSDataHandle(object):
 
         processed_dir = os.path.join(self.phase1_dir, 'processed')
         processed_traj_ids = set()
+        node_receipts_by_id = {}
         legacy_processed_by_base = {}
         if os.path.isdir(processed_dir):
             try:
@@ -2115,6 +2116,10 @@ class RMSDataHandle(object):
                     tid = extractPhase1TrajId(fname)
                     if tid is not None:
                         processed_traj_ids.add(tid)
+
+                        # Receipts of remote nodes end with the node name
+                        if '.pickle-' in fname:
+                            node_receipts_by_id.setdefault(tid, []).append(fname)
                     else:
                         base_name = fname.split('.pickle-', 1)[0] + '.pickle' if '.pickle-' in fname \
                             else fname
@@ -2142,6 +2147,24 @@ class RMSDataHandle(object):
                 traj_file = os.path.join(self.output_dir, rel_path)
                 if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
                     continue
+
+                # Release the claim if the receipt of the claiming node is already installed, e.g. when the
+                #   import stopped between installing the receipt and releasing the claim. A receipt for an
+                #   obsolete subset of an augmented trajectory with the same ID does not release it
+                owner_receipts = [fname for fname in node_receipts_by_id.get(traj_id, []) \
+                    if fname.endswith('.pickle-{}'.format(owner))]
+                for fname in owner_receipts:
+                    try:
+                        receipt_traj = loadPickle(processed_dir, fname)
+                    except Exception:
+                        continue
+                    receipt_obs = set((getattr(receipt_traj, 'obs_ids', None) or []) \
+                        + (getattr(receipt_traj, 'ign_obs_ids', None) or [])) or None
+                    if not self.isSupersededTrajectory(traj_id, obs_ids=receipt_obs):
+                        log.info("  releasing the claim on {} (owner {}), whose receipt is " \
+                            "installed".format(traj_id, owner))
+                        self.trajectory_db.unmarkBeingProcessed(traj_id)
+                        break
 
                 phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
                 if (traj_id in processed_traj_ids) or ((phase1_name + '_processing') in queued_files):
