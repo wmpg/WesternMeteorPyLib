@@ -2,6 +2,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import bisect
 import copy
 import datetime
 import json
@@ -53,6 +54,44 @@ def normalizeObservationTimes(met_obs):
     # Normalize all observation times so that the first time is t = 0 s
     for i in range(len(met_obs.data)):
         met_obs.data[i].time_rel -= t_zero
+
+
+
+class ObservationTimeIndex(object):
+    def __init__(self, observations):
+        """ Index of observations by their mean time, to take those near a given time without going through
+            all of them.
+
+        Arguments:
+            observations: [list] MeteorObsRMS objects, which are not added or removed while the index is used.
+        """
+
+        self.observations = observations
+
+        # Sort the positions of the observations by their mean time
+        times = [met_obs.mean_dt.timestamp() for met_obs in observations]
+        self.order = sorted(range(len(observations)), key=lambda i: times[i])
+        self.sorted_times = [times[i] for i in self.order]
+
+
+
+    def near(self, center_dt, max_toffset):
+        """ Take the observations whose mean time is within the given offset from a time, plus 1 s of margin,
+            in the order of the indexed list.
+
+        Arguments:
+            center_dt: [datetime] Time around which the observations are taken.
+            max_toffset: [float] Largest time offset (s).
+
+        Return:
+            [list] MeteorObsRMS objects near the time.
+        """
+
+        center_time = center_dt.timestamp()
+        beg = bisect.bisect_left(self.sorted_times, center_time - max_toffset - 1.0)
+        end = bisect.bisect_right(self.sorted_times, center_time + max_toffset + 1.0)
+
+        return [self.observations[i] for i in sorted(self.order[beg:end])]
 
 
 
@@ -1871,6 +1910,9 @@ class TrajectoryCorrelator(object):
                         log.info("")
 
 
+                        # Index the observations by time, to compare each one only with those close in time
+                        time_index = ObservationTimeIndex(unpaired_observations)
+
                         # Go through all unpaired and unprocessed meteor observations
                         for met_obs in unpaired_observations:
 
@@ -1891,8 +1933,8 @@ class TrajectoryCorrelator(object):
 
                             # Find all meteors from other stations that are close in time to this meteor
                             plane_intersection_good = None
-                            time_pairs = self.dh.findTimePairs(met_obs, unpaired_observations, \
-                                self.traj_constraints.max_toffset)
+                            time_pairs = self.dh.findTimePairs(met_obs, time_index.near(met_obs.mean_dt, \
+                                self.traj_constraints.max_toffset), self.traj_constraints.max_toffset)
                             for met_pair_candidate in time_pairs:
 
                                 log.info("")

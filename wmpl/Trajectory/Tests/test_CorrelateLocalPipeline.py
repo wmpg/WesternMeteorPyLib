@@ -822,3 +822,27 @@ def testJoinBrokenMeteorsThreeFFFiles(tmp_path):
     assert len(meteor_list) == 1
     assert len(meteor_list[0].frames) == 44
     assert meteor_list[0].ff_name.count(',') == 2
+
+
+
+def testObservationTimeIndexTakesTheObservationsNearATime():
+    """ The time index returns every observation within the offset of a time, in the order of the list, so
+        the pairs found among them are the same as among all observations.
+    """
+
+    # Observations in shuffled time order, some at the edges of the window
+    offsets = [5.0, -30.0, 0.0, 10.0, 10.2, -10.0, -11.5, 2.5, 40.0, -9.99, 9.99, 3.0]
+    observations = [_MetObs('HR{:04d}'.format(i), off) for i, off in enumerate(offsets)]
+    time_index = CE.ObservationTimeIndex(observations)
+
+    for met_obs in observations:
+        near = time_index.near(met_obs.mean_dt, 10.0)
+
+        # Every observation within the offset is taken, in the order of the list
+        within = [obs for obs in observations \
+            if abs((obs.mean_dt - met_obs.mean_dt).total_seconds()) <= 10.0]
+        assert [obs for obs in near if obs in within] == within
+        assert near == [obs for obs in observations if obs in near]
+
+        # Those taken in addition are at most 1 s farther away
+        assert all(abs((obs.mean_dt - met_obs.mean_dt).total_seconds()) <= 11.0 for obs in near)
