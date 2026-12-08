@@ -23,6 +23,7 @@ import numpy as np
 
 from wmpl.Formats.CAMS import loadFTPDetectInfo
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints
+from wmpl.Trajectory.Trajectory import checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -1736,11 +1737,20 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         type=float, default=25.0)
 
     arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', 
-        help='Fixed part from the beginning of the meteor on which the initial velocity estimation using the sliding fit will start. Default is 0.4 (40 percent), but for noisier data this should be bumped up to 0.5.', 
+        help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. It has no effect on meteors solved with the drag-coupled solver (see --dragfit). Default is 0.4.',
         type=float, default=0.40)
 
     arg_parser.add_argument('-d', '--disablemc', 
         help='Disable Monte Carlo.', action="store_true")
+
+    arg_parser.add_argument('--dragfit', choices=['on', 'auto', 'off'], default='on',
+        help="Use the drag-coupled trajectory solver. 'on' (default) uses it for all meteors (applying --drag-initial-velocity-method on faint meteors and full_drag_fit on meteors with gaps, entry angle <= 10 deg, or long deep tracks). 'auto' uses the drag solver only on those gated meteors and the legacy solver for all others. 'off' uses the legacy solver for all meteors.")
+
+    arg_parser.add_argument('--drag-initial-velocity-method',
+        choices=['full_drag_fit', 'constant_early_velocity', 'early_decel_from_late_drag',
+            'early_decel_from_photometric_mass'],
+        default='early_decel_from_late_drag',
+        help="Early-track deceleration method for the drag-coupled solver on faint meteors. 'early_decel_from_late_drag' (default, no photometry) fits with zero drag over the first 40 percent and reconstructs v_beg from the late-track drag (recommended for GMN). 'early_decel_from_photometric_mass' estimates early deceleration from photometric mass (recommended for calibrated photometry such as EMCCD/CAMO; falls back to late drag if magnitudes are missing). 'constant_early_velocity' fits zero drag over the first 40 percent with no back-correction. 'full_drag_fit' fits monotonic drag from the first point.")
 
     arg_parser.add_argument('-u', '--uncerttime', 
         help="Compute uncertainties by culling solutions with worse value of the time fit than the LoS solution. This may increase the computation time considerably.", 
@@ -1789,8 +1799,15 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     
     arg_parser.add_argument('--verbose', '--verbose', help='Verbose logging.', default=False, action="store_true")
 
+    arg_parser.add_argument('--radec_at_ref', \
+        help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
+        action="store_true")
+
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
+
+    # Make sure the initial velocity part is a fraction, before any data is loaded
+    checkVInitPart(cml_args.velpart)
 
     ############################
 
@@ -1862,6 +1879,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     trajectory_constraints.save_plots = cml_args.saveplots
     trajectory_constraints.geometric_uncert = not cml_args.uncerttime
     trajectory_constraints.max_stations = max_stations
+    trajectory_constraints.drag_fit_timing = {'auto': 'auto', 'on': True, 'off': False}[cml_args.dragfit]
+    trajectory_constraints.drag_initial_velocity_method = cml_args.drag_initial_velocity_method
 
     if cml_args.minerr is not None:
         trajectory_constraints.min_arcsec_err = cml_args.minerr
@@ -2030,7 +2049,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                         dh.removeDuplicateTrajectories(dt_range=[bin_beg, bin_end])
 
                     # Run the trajectory correlator
-                    tc = TrajectoryCorrelator(dh, trajectory_constraints, cml_args.velpart, data_in_j2000=True, enableOSM=cml_args.enableOSM)
+                    tc = TrajectoryCorrelator(dh, trajectory_constraints, cml_args.velpart, data_in_j2000=True, \
+                        enableOSM=cml_args.enableOSM, radec_per_point=(not cml_args.radec_at_ref))
                     bin_time_range = [bin_beg, bin_end]
                     tc.run(event_time_range=event_time_range, mcmode=cml_args.mcmode, bin_time_range=bin_time_range)
             else:

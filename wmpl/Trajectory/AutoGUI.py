@@ -331,6 +331,9 @@ class FileMonitorApp(QMainWindow):
             self.traj = solveTrajectoryGeneric(jdt_ref, meteor_list, self.dir_path, solver=kwargs.solver, \
                 max_toffset=max_toffset, monte_carlo=False, save_results=False, \
                 geometric_uncert=kwargs.uncertgeom, gravity_correction=(not kwargs.disablegravity),
+                air_rotation=(not kwargs.disableairrot), \
+                drag_fit_timing=(not kwargs.disabledragfit), \
+                pre_atm_correction=(not kwargs.disablepreatm), \
                 gravity_factor=kwargs.gfact,
                 plot_all_spatial_residuals=False, plot_file_type=kwargs.imgformat, \
                 show_plots=False, v_init_part=kwargs.velpart, v_init_ht=vinitht, \
@@ -771,8 +774,8 @@ class FileMonitorApp(QMainWindow):
                 self.plotted_points['vel'][str(obs.station_id)] = [obs.velocities[1:]/1000, obs.time_data[1:]]
 
                 # Determine the max/min velocity and height, as this is needed for plotting both height/time axes
-                vel_max = max(np.max(obs.velocities[1:]/1000), vel_max)
-                vel_min = min(np.min(obs.velocities[1:]/1000), vel_min)
+                vel_max = max(np.nanmax(obs.velocities[1:]/1000), vel_max)
+                vel_min = min(np.nanmin(obs.velocities[1:]/1000), vel_min)
 
 
             self.ax_vel.set_xlabel('Velocity (km/s)')

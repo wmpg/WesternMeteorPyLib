@@ -9,7 +9,11 @@ one and what is inside it.
 
 - [Running the solver](#running-the-solver)
 - [The trajectory pickle](#the-trajectory-pickle)
+- [Time scale](#time-scale)
 - [Loading a pickle in Python](#loading-a-pickle-in-python)
+- [How the line is fitted to the lines of sight](#how-the-line-is-fitted-to-the-lines-of-sight)
+- [Drag-coupled timing and initial velocity estimation](#drag-coupled-timing-and-initial-velocity-estimation)
+- [How the solver takes gravity into account](#how-the-solver-takes-gravity-into-account)
 
 ---
 
@@ -33,8 +37,10 @@ Run any of them with `--help` for the full list of options. The ones that matter
 | `-s`, `--solver` | Which solver to use. `original` (default) is the Monte Carlo solver; `gural0`–`gural3` are the Gural multi-parameter fits with constant, linear, quadratic and exponential deceleration. |
 | `-r`, `--mcruns` | Number of Monte Carlo runs used to estimate the uncertainties. |
 | `-d`, `--disablemc` | Only compute the geometric solution, skipping the Monte Carlo step. Fast, but gives no uncertainties. |
-| `-t`, `--maxtoffset` | Maximum timing offset allowed between stations, in seconds. |
+| `-t`, `--maxtoffset` | Maximum timing offset allowed between stations, in seconds, 5 s by default. With 3 or more stations, a station whose clock needs a larger offset is ignored. |
 | `-v`, `--vinitht` | Estimate the initial velocity as the average above this height, in km. |
+| `--disableairrot` | Keep the air at rest when computing the drop across the path (see [The drop](#the-drop)). |
+| `--losfit` | Line-of-sight cost function: `huber` (default, signed angles with soft-L1 seed + Huber loss), `least_squares`, or `angles` (legacy Nelder-Mead sum of absolute angles). |
 | `-l`, `--plotallspatial` | Save the full set of diagnostic plots. |
 
 To see the solver working on a synthetic example without any data of your own:
@@ -57,6 +63,17 @@ other tools are:
 | `traj.state_vect_mini`, `traj.v_init`, `traj.radiant_eci_mini` | Position, speed and radiant direction at the reference point. Together these are the state vector REBOUND starts from. |
 | `traj.uncertainties` | One-sigma uncertainties from the Monte Carlo runs, used to draw clones. |
 | `traj.observations` | The per-station observations that went into the fit. |
+| `traj.gravity_t0`, `traj.gravity_vel` | Time from which the gravity drop is computed, and the speeds of the meteor against time with which it is computed (see below). Pickles from before they were added have neither. |
+
+## Time scale
+
+The solver takes the times of the measurements as UTC and computes the rotation of the Earth (the sidereal
+time) from them, without the difference UT1 - UTC, which stays below 0.9 s. RMS and CAMS reduce their
+observations the same way. The R.A./Dec. of star-calibrated measurements are right in the inertial frame, so
+for them the Earth-fixed frame of the solution is turned by the rotation of the Earth during UT1 - UTC, up to
+13.5 arcsec. On the straight synthetic meteor of the tests (3 stations, 2.5 s at 30 km/s), with UT1 - UTC of
+0.5 s and 0.9 s the trajectory is 3.7 m and 6.6 m off the true line in the Earth-fixed frame and the radiant
+2.7 and 4.9 arcsec off in it, while the inertial radiant moves by 0.16 and 0.28 arcsec.
 
 ## Loading a pickle in Python
 
@@ -73,3 +90,252 @@ print("a = {:.4f} AU, e = {:.4f}".format(traj.orbit.a, traj.orbit.e))
 
 Once you have the pickle, see [the REBOUND manual](REBOUND.md) for integrating the orbit backwards or
 forwards in time.
+
+
+
+## How the line is fitted to the lines of sight
+
+The solver starts from the line where the planes of the lines of sight of two stations intersect, and then
+fits the line to all stations at once over the four degrees of freedom of a local line frame (two turns and
+two cross-track shifts, `lineFrame()`). Each station is weighted by `sin^2(incident_angle)` when more than
+two stations are active.
+
+By default (`los_fit='huber'`, `--losfit huber`), the solver minimizes the **signed across-track angles**
+between each line of sight and the plane through its station holding the (gravity- and air-dropped) trajectory
+line (`angleResidualsMeasurements2Line()`, `leastSquaresLine()`). Because the signed angle varies smoothly
+across the line, trust-region reflective least squares (`scipy.optimize.least_squares`) converges in ~120
+evaluations instead of ~2000 for Nelder-Mead — running **3.8-4.9x faster** without Monte Carlo and
+**2.8-3.7x faster** with Monte Carlo. To prevent a badly miscalibrated station from pulling the fit or
+inflating the residual scale, Stage 1 runs with a smooth-L1 (`soft_l1`, 1 arcsec scale) loss, and Stage 2
+refits with a Huber loss scaled to `1.345 * MAD` (Huber 1964). A per-station Huber M-estimator sandwich
+covariance gives the formal 1-sigma radiant and cross-track position uncertainties from the scatter of the
+lines of sight (`traj.losFormalUncertainty()`, printed in the text report; note that systematic station
+calibration offsets are not captured by formal scatter alone).
+
+Benchmarking across 345 real fireballs (1,377 held-out station evaluations across 264 multi-station events)
+shows zero new failures, a 3.9x speedup without Monte Carlo, and better out-of-sample prediction of held-out
+stations than the legacy L1 angle fit (beating `angles` on 53.4% of stations and cutting 90th-percentile
+held-out median residuals by 12% and leave-one-out radiant shifts by 16%).
+
+`los_fit='least_squares'` (`--losfit least_squares`) fits the signed angles by plain linear least squares.
+The legacy L1 fit (`los_fit='angles'`, `--losfit angles`) minimizes the weighted sum of unsigned angles with
+Nelder-Mead (`angleSumMeasurements2Line()`, `nelderMeadLine()`), preceded by smoothing continuation
+(`LOS_SMOOTHING` = 10, 1, 0.1, 0.01 arcsec) to avoid stopping at L1 kinks.
+
+![How far the radiants of 344 fireballs were from the best line, before and after the smoothing](figures/Trajectory_los_smoothing.png)
+
+
+
+## Drag-coupled timing and initial velocity estimation
+
+By default (`drag_fit_timing=True`), the solver couples the 3D line-of-sight fit with a physical drag-timing
+model (`DragTimingFit`) that solves `dv/dt = -K(L)*rho(h)*v_air^2 + g_along` with a non-decreasing ballistic
+coefficient `K(L)` jointly with free station clock offsets. Unlike the legacy pairwise-overlap timing solver
+(`drag_fit_timing=False`), this handles non-overlapping stations and unobserved gaps smoothly and runs more
+than 2x faster in bulk correlation.
+
+### Choosing `drag_initial_velocity_method`
+
+On short, faint meteors observed at high altitudes where air density is tiny, fitting a completely free initial
+ballistic coefficient `K_0` from the very first frame makes `v_init` and `K_0` strongly collinear: astrometric
+and timing noise can inflate `K_0`, biasing `v_init` high and creating spurious hyperbolic orbits. Conversely,
+forcing zero drag over the first 40 % removes the noise blow-up but underestimates `v_init` by the true early
+deceleration (~70-100 m/s).
+
+The `drag_initial_velocity_method` parameter on `Trajectory` (and `--drag-initial-velocity-method` on
+`wmpl.Trajectory.CorrelateRMS`) lets you choose how the drag-coupled solver handles deceleration in the first
+40 % of the trajectory:
+
+| Method | What it does | When to use |
+| :--- | :--- | :--- |
+| `early_decel_from_late_drag` *(default)* | Fits with zero drag (`K = 0`) over the first 40 % of track length for stability, then analytically reconstructs `v_beg` over that prefix using `K_early = clip(0.55 * K(0.80), 0, 1.3) m^2/kg` measured from the meteor's own second half. **Does not use photometry.** | **Default for faint meteors when photometry is uncalibrated, saturated, or unavailable (e.g. GMN).** |
+| `early_decel_from_photometric_mass` | Same stable zero-early-drag fit over the first 40 %, then reconstructs `v_beg` using the single-body ballistic coefficient `K_body = clip(0.022 / m_phot^(1/3), 0.03, 2.0) m^2/kg` from the meteor's absolute magnitudes. Automatically falls back to `early_decel_from_late_drag` if magnitudes are missing. | **Opt-in for faint meteors from instruments with reliable, well-calibrated photometry (e.g. EMCCD, CAMO).** |
+| `constant_early_velocity` | Fits with zero drag (`K = 0`) over the first 40 % and free monotonic drag afterward, with **no** early-deceleration back-correction. | When you want the simplest assumption-free initial speed (the drag-coupled equivalent of the legacy 40 % linear fit). |
+| `full_drag_fit` | Fits full monotonic atmospheric drag `K(L)` starting from the very first observed point. | Fireballs, deeply penetrating meteors, shallow/low-entry-angle meteors (<= 10 deg), and trajectories with unobserved gaps. |
+
+### Automatic upgrade to `full_drag_fit`
+
+Whenever a meteor has significant observable deceleration right from the start or needs full drag propagation
+across a gap, `dragFitNeeded()` automatically upgrades the fit to `full_drag_fit` (even when one of the
+faint-meteor methods is configured):
+
+- stations lack enough pairwise length overlap to form a single connected graph;
+- an unobserved gap spans more than 10 % of the observed track length with at least 3 points on each side;
+- the entry angle is shallow (`< 10 deg`); or
+- the meteor is both long (`> 2 s`) and penetrates deeply (`< 50 km` end height).
+
+The method actually used for a solved trajectory is stored on `traj.drag_initial_velocity_method_used` (along
+with `traj.drag_k_early` and `traj.drag_dv_early`) and printed as `Early v_init` in the Drag fit section of
+the text report. Monte Carlo runs preserve the nominal method choice and propagate the early-deceleration
+reconstruction on every MC trial.
+
+### Usage examples
+
+```python
+# Faint meteor without trusted photometry (default, e.g. GMN)
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='early_decel_from_late_drag')
+
+# Faint meteor with well-calibrated photometry (e.g. EMCCD / CAMO)
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='early_decel_from_photometric_mass')
+
+# Force full unconstrained drag from the first observed point
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='full_drag_fit')
+```
+
+In bulk RMS correlation (`wmpl.Trajectory.CorrelateRMS`):
+
+```bash
+# Default GMN mode: fast drag-coupled solver on all meteors, photometry-free early decel on faint meteors,
+#   and automatic full_drag_fit on gaps, shallow (<= 10 deg), and long deep meteors
+python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data
+
+# Calibrated-photometry archive (e.g. EMCCD)
+python -m wmpl.Trajectory.CorrelateRMS /path/to/data --drag-initial-velocity-method early_decel_from_photometric_mass
+
+# Legacy pairwise timing on faint meteors, drag fit only on gated events (PR #269 behavior)
+python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --dragfit auto
+```
+
+### Validation summary
+
+- **Synthetic MetSim erosion faint meteors (`N = 333`, 15-72 km/s, coupled LoS + 20 MC runs):**
+  `early_decel_from_late_drag` achieves `-33 +/- 199 m/s` vs true `v_beg` (2.4 % `> 1 km/s` outliers,
+  2.4x faster than legacy's `-54 +/- 304 m/s` and 8.4 % `> 1 km/s` outliers) with calibrated MC uncertainties
+  (`MAD(z) = 1.02` vs `5.24` for legacy). `early_decel_from_photometric_mass` further tightens this to
+  `-27 +/- 191 m/s` (`MAD(z) = 1.01`).
+- **Dedicated low-entry-angle faint MetSim test (`N = 80`, 5-20 deg, 15-60 km/s):** confirms the 10 deg
+  upgrade gate to `full_drag_fit`, with 0 % `> 500 m/s` errors across all 80 cases.
+- **Real GMN data (2026-11-28, `N = 2,777` quality-filtered meteors, coupled LoS + MC):** 100 % solved,
+  >2.5x faster than legacy, hyperbolic fraction `6.23 %` (vs `6.09 %` gated legacy and `9.69 %` unmodified
+  `full_drag_fit`), and tighter shower `V_g` dispersion on 8 of 11 showers (`mean MAD ratio = 0.944`).
+
+
+
+## How the solver takes gravity into account
+
+A meteor does not fly in a straight line: gravity bends its path down. The solver fits a straight line to
+the lines of sight of all stations, so it fits the line the meteor would have followed without gravity,
+the line along its direction of flight at the beginning, and moves every point of the model down from that
+line by how far gravity has pulled the meteor at that time (the gravity drop). The line, and so the
+radiant, is only right if the drop is right.
+
+### The drop
+
+Gravity pulls the meteor towards the centre of the Earth. Only the part of the pull across the path moves
+the meteor off the line. The part along the path speeds it up, which is already in the lengths measured
+along the line.
+
+The pull across the path gives the meteor a small speed across the path, which grows by `g_across` every
+second, and the air slows that speed in the same way as it slows the meteor: if the meteor loses 20 % of its
+speed in a second, it also loses 20 % of its speed across the path. So the speed across the path `w`
+follows
+
+```
+dw/dt = g_across - (a_drag/v)*w
+```
+
+where `v` is the speed of the meteor and `a_drag` its deceleration by the air (the change of its speed
+without gravity along the path). The drop is the integral of `w` over time. Gravity is taken from the
+centre of the Earth at every point along the line, so it also turns with the curvature of the Earth along
+long, shallow paths (`gravityDropTable()` in `Trajectory.py`).
+
+The air rotates with the Earth, eastwards at up to 465 m/s at the equator, so the drag acts against the
+velocity of the meteor relative to the air, not against its velocity in ECI. The drag pulls the speed
+across the path towards the speed of the air across the path, so the equation is
+
+```
+dw/dt = g_across + a_drag/(v - u_along)*(u_across - w)
+```
+
+where `u = omega x r` is the velocity of the air at the points of the line. This moves a decelerating
+fireball across its line even without gravity. On a fireball which slows from 13 to 3.3 km/s at 45 deg N,
+integrated with the rotating air, the radiant is within 2.1 arcsec and the positions within 0.8 m, against
+525 arcsec and 284 m with the air at rest in the solver. The rotating air is used by default.
+`Trajectory(air_rotation=False)`, or `--disableairrot` on the command line, keeps the air at rest in ECI.
+
+340 fireballs of the GMN and UWO databases were solved without the Monte Carlo, with and without the
+rotating air. The radiants moved by 161 arcsec (median) and by 916 arcsec at the 90th percentile,
+depending on how much the fireball slows:
+
+| Speed lost (1 - v_avg/v_init) | Events | Radiant moved (median) | Change of the angular residuals (median) |
+| :--- | ---: | ---: | ---: |
+| below 5 % | 100 | 17 arcsec | 0 % |
+| 5 - 15 % | 120 | 247 arcsec | -1.6 % |
+| 15 - 30 % | 79 | 374 arcsec | -2.9 % |
+| above 30 % | 11 | 1747 arcsec | -30 % |
+
+The residuals of all 11 fireballs which lost more than 30 % of their speed went down. In some events the
+residuals of single stations at the slow end went up, mostly of uncalibrated casual videos whose picks
+could have been adjusted to the old solution. Solving takes 12 % more CPU time, as the minimisation
+needs more steps.
+
+Before, every point was dropped by the free fall `g*t^2/2` along its own vertical. That is right for a
+short, fast meteor, but a decelerating fireball drops much less than a free fall, and the vertical is not
+the direction across the path. The figure shows the drop of two fireballs below the line of their beginning,
+integrated exactly with gravity and drag (dotted), with the free fall (orange) and with the drop across the
+path slowed by the drag (blue). The fireball which slows from 13 to 3.3 km/s drops by 74 m, not by 102 m.
+
+![The drop below the line of the beginning of two fireballs](figures/Trajectory_gravity_drop.png)
+
+### The speeds
+
+The drop needs the speed of the meteor at every time. The solver takes it from the pass before the gravity
+pass, by fitting the drag equation
+
+```
+dv/dt = -K*rho*v^2 + g_along
+```
+
+to the lengths and times of the used points of all stations, with the air density of the NRLMSIS model
+along the line and a ballistic coefficient `K` which can only grow, as in [DragFit](DragFit.md), but only
+over the observed part (`wmpl.Utils.DragVelocity`). This takes about 30 ms. If there are fewer than 12
+points or the fit fails, the Jacchia (1955) model of the length is fitted instead. The speeds are kept in the
+trajectory as `traj.gravity_vel`.
+
+Gravity along the path speeds the meteor up, and the lengths keep the length it gained from it,
+`g_along*t^2/2`, as they are the real distances along the path (DragFit and MetSim model it). It is taken off
+before the initial velocity is fitted to the lengths, so the initial velocity is the speed at the beginning,
+and off the lag, so the lag is the deceleration by the air only.
+
+The drop starts at the first time of the used stations (`traj.gravity_t0`), so a station which the solver
+does not use does not change the solution.
+
+### Checks
+
+The tests in `wmpl/Trajectory/Tests/test_GravityDropAcrossPath.py` integrate fireballs exactly, with the
+central gravity of the Earth, the drag and the mass loss, observe them from three stations and solve them.
+Without noise, the radiant was off by 4 to 26 arcsec with the free fall and the lengths by 25 to 215 m.
+With the drop across the path slowed by the drag, the radiant is within 0.2 arcsec and the lengths within
+3 m. With 30 arcsec of noise on the measurements, the median error of the radiant over 20 runs of the
+decelerating fireball goes from 56 to 12 arcsec. For the fireball at 15 km/s it stays at 9-10 arcsec, which
+is the noise.
+
+![Radiant errors on exact synthetic fireballs](figures/Trajectory_gravity_synthetic.png)
+
+344 fireballs of the GMN and UWO databases were solved again without the Monte Carlo. Their radiants moved
+by 21 arcsec (median), more for longer events: about 1 arcsec for events shorter than 2 s, 12 arcsec for
+2-5 s, 25 arcsec for 5-10 s and 29 arcsec for longer ones (3 or more stations). The residuals did not change
+(median ratio 1.000), and solving takes 9 % longer. The largest moves are events seen from 2 stations, whose
+line is weakly constrained, and events where the minimisation stopped early before.
+
+![How far the radiants of 344 fireballs moved](figures/Trajectory_gravity_database.png)
+
+### Older solutions
+
+Pickles solved before the speeds were added have no `traj.gravity_vel`. DragFit and DynamicMassFit drop
+their points vertically, as the solver did when it solved them, so they stay consistent with their line.
+Solve them again to use the new drop.
+
+Pickles solved before the rotating air was added are solved again with it, so their radiants move as in the
+table above. Use `--disableairrot` to solve them again with the air at rest.
+
+### Limits
+
+- The drop is computed from the line of the current solution, so it assumes that the drop is small next to
+  the path, as it is (hundreds of metres against tens to hundreds of kilometres).
+- The Earth's gravity is that of a point mass. The flattening of the Earth changes it by about 0.1 %.
+- The speeds come from one drag fit to all stations. If the timing of a station is wrong, so are the speeds
+  at its times, but the drop changes slowly with the speed.
