@@ -63,10 +63,11 @@ Solving a meteor is done in three stages:
    station), and the intersection of the two planes of the lines of sight gives a plausible meteor:
    it begins between 50 and 150 km and ends between 20 and 130 km, below where it began, the
    average velocities measured by the two stations differ by no more than `--maxveldiff` percent, and
-   their mean is between 3 and 73 km/s. A group of paired observations is a candidate. Candidates
-   which begin within `--maxtoffset` seconds of each other and share two or more observations are
-   merged; candidates which share only one observation are merged only if their radiants are within
-   15 deg of each other.
+   their mean is between 3 and 73 km/s. A group of paired observations is a candidate. Two
+   candidates are compared by the mean times of their reference observations (the last observation
+   of each candidate). If these are within `--maxtoffset` seconds and the candidates share two or more
+   observations, they are merged; if they share only one observation, they are merged only if their
+   radiants are within 15 deg of each other.
 2. The simple stage. Each candidate is solved with the trajectory solver without the Monte Carlo
    uncertainty estimation. Stations with large fit errors are rejected (`--minerr`, `--maxerr`) and
    the solution is redone. Solutions with a convergence angle below 3 deg between the stations are
@@ -559,54 +560,51 @@ python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database t
 
 ### The databases are on a network disk
 
-SQLite does not work reliably there. Stop the correlator,
-move the `*.db` files (with their `-wal` and `-shm` files, if any) to a local disk, and give that
-folder as `--dbdir`.
+SQLite does not work reliably there. Stop the correlator, move the `*.db` files (with their `-wal` and
+`-shm` files, if any) to a local disk, and give that folder as `--dbdir`.
 
 ### `database is locked` errors
 
-Another program holds the database, e.g. an open `sqlite3` session.
-Close it. The correlator retries for a while before it gives up.
+Another program holds the database, e.g. an open `sqlite3` session. Close it. The correlator retries
+for a while before it gives up.
 
 ### `candidates/` stays empty
 
-The combined modes do not write candidates, see
-[Operation modes](#operation-modes). Only a `4` process writes them.
+The combined modes do not write candidates, see [Operation modes](#operation-modes). Only a `4` process
+writes them.
 
 ### A `1` process solves nothing
 
-It only solves what a `4` process writes to `candidates/`. To find
-and solve candidates in one process, use `--mcmode 5`.
+It only solves what a `4` process writes to `candidates/`. To find and solve candidates in one process,
+use `--mcmode 5`.
 
 ### The Monte Carlo queue keeps growing
 
-`phase1/` fills faster than the `2` process empties it. Give
-it more cores (`--cpucores`), or add [child nodes](CorrelatorDistributed.md) for the Monte Carlo
-stage.
+`phase1/` fills faster than the `2` process empties it. Give it more cores (`--cpucores`), or add
+[child nodes](CorrelatorDistributed.md) for the Monte Carlo stage.
 
 ### A pass takes much longer than usual
 
-Look at the times in the log to see which step is slow. If
-it is the start of the pass or the reading of the night folders, the data disk is slow; use
-`--ingestcache`. If it is step 1b on a day which has not been processed by this version before, it
-is the one-time cost described in [What to expect](#what-to-expect).
+Look at the times in the log to see which step is slow. If it is the start of the pass or the reading
+of the night folders, the data disk is slow; use `--ingestcache`. If it is step 1b on a day which has
+not been processed by this version before, it is the one-time cost described in [What to
+expect](#what-to-expect).
 
 ### The process is stuck
 
-Look at the progress line in the terminal and at the last lines of the log.
-If neither changes for a long time, stop it with CTRL-C and start it again; this is safe, see
-[Stopping and restarting](#stopping-and-restarting).
+Look at the progress line in the terminal and at the last lines of the log. If neither changes for a
+long time, stop it with CTRL-C and start it again; this is safe, see [Stopping and
+restarting](#stopping-and-restarting).
 
 ### A meteor was solved twice, or not merged with a late station
 
-The two solutions are merged or
-the duplicate is removed in a later pass over the same day, see [The databases](#the-databases). The
-day must still be in the lookback window.
+The two solutions are merged or the duplicate is removed in a later pass over the same day, see [The
+databases](#the-databases). The day must still be in the lookback window.
 
 ### A crashed `4` process left stale candidates
 
-Purge the candidates from a little before the last
-bin in the log onwards and restart it with a lookback that covers the purged period:
+Purge the candidates from a little before the last bin in the log onwards and restart it with a
+lookback that covers the purged period:
 
 ``` bash
 python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database candidates \
@@ -617,13 +615,11 @@ This is not needed for `5` and `7` processes, which keep the candidates in memor
 
 ### `*.db-wal` files are left after a crash
 
-Leave them and start the correlator. SQLite finishes the
-last transaction itself.
+Leave them and start the correlator. SQLite finishes the last transaction itself.
 
 ### Two processes write to the same log
 
 Give `--addlogsuffix` to every process.
-
 ---
 
 Related: [distributed processing](CorrelatorDistributed.md), [solving a single

@@ -183,17 +183,19 @@ scp ~/.ssh/wmpl.pub user@parent:/tmp/node1.pub
 
 ### Create the account on the parent
 
-Every child gets its own account on the parent, so the children cannot see each other's work. Create
-the account and the folders:
+Every child gets its own account on the parent, with its own group, so the children cannot see each
+other's work. Create the account and the folders, and make the home directory private:
 
 ``` bash
-sudo groupadd wmpl
-sudo useradd -m -g wmpl -s /bin/bash node1
+sudo useradd -m -U -s /bin/bash node1
 sudo mkdir -p ~node1/files/candidates/inprogress ~node1/files/candidates/processed \
     ~node1/files/phase1/inprogress ~node1/files/phase1/processed ~node1/files/trajectories
-sudo chown -R node1:wmpl ~node1/files
-sudo chmod -R 775 ~node1/files
+sudo chown -R node1:node1 ~node1/files
+sudo chmod 700 ~node1
+sudo chmod -R 770 ~node1/files
 ```
+
+Do not put the children in a shared group, or they can change each other's work.
 
 The folders are used like this:
 
@@ -215,9 +217,8 @@ The folders are used like this:
 ### Give the parent's account access
 
 The account which runs the correlator on the parent must be able to read and write in the child's
-home directory. Membership in the group is not enough, because the home directory belongs to the
-child's account. Give access with an ACL, replacing `user` with the account which runs the
-correlator:
+home directory, which is private to the child's account. Give access with an ACL, replacing `user`
+with the account which runs the correlator:
 
 ``` bash
 sudo setfacl -R -m u:user:rwx ~node1
@@ -393,43 +394,38 @@ child is skipped, the parent cannot see its `files/` folder (see [Troubleshootin
 
 ### `Permission denied (publickey)` when the child connects
 
-The child's public key is not in
-`~/.ssh/authorized_keys` of its account on the parent, or the permissions are too open. The file must
-have mode 600, in a `.ssh` folder with mode 700, both owned by the child's account.
+The child's public key is not in `~/.ssh/authorized_keys` of its account on the parent, or the
+permissions are too open. The file must have mode 600, in a `.ssh` folder with mode 700, both owned by
+the child's account.
 
 ### The parent says a child is skipped because it has no `files` folder
 
-The parent's account cannot
-read the child's home directory. Group membership is not enough; set the ACL described in [Give the
+The parent's account cannot read the child's home directory. Set the ACL described in [Give the
 parent's account access](#give-the-parents-account-access).
 
 ### A child never gets work
 
-Check, in this order: the `stop` file left from the setup, a capacity or
-stage of 0, a stage which does not match what the parent writes (a simple-solution child needs a
-`--mcmode 4` parent, see [Which stages can run on a child](#which-stages-can-run-on-a-child)), and
-whether the child already holds as many files as its capacity, waiting or in `inprogress/`.
+Check, in this order: the `stop` file left from the setup, a capacity or stage of 0, a stage which does
+not match what the parent writes (a simple-solution child needs a `--mcmode 4` parent, see [Which
+stages can run on a child](#which-stages-can-run-on-a-child)), and whether the child already holds as
+many files as its capacity, waiting or in `inprogress/`.
 
 ### A child's backlog keeps growing
 
-`--maxtrajs` is given to the child and is smaller than its
-capacity. Remove it.
+`--maxtrajs` is given to the child and is smaller than its capacity. Remove it.
 
 ### The child logs that remote processing is disabled
 
-The configuration file says `child`, but the
-process does not run `--mcmode 1` or `2`.
+The configuration file says `child`, but the process does not run `--mcmode 1` or `2`.
 
 ### Uploads end up in `files/rejected/`
 
-The parent could not read them, e.g. a damaged pickle or a
-trajectory folder without a trajectory pickle. Look at the files to find out why; the parent does
-not import them.
+The parent could not read them, e.g. a damaged pickle or a trajectory folder without a trajectory
+pickle. Look at the files to find out why; the parent does not import them.
 
 ### The child is dead and its work is waiting
 
 See [After a child crashes](#after-a-child-crashes).
-
 ---
 
 Related: [the correlator](Correlator.md) and [solving a single trajectory](Trajectory.md).
