@@ -206,12 +206,21 @@ official_repo = https://github.com/wmpg/WesternMeteorPyLib.git
 official_branch = master
 ```
 
-The parent's WMPL must be a git clone, so it can fetch the official branch into it. It keeps the
-fetched branch under `refs/wmpl_official/branch`, which does not touch its own branches.
+The parent's WMPL must be a git clone, so it can fetch the official branch into it. It keeps each
+fetched branch under its own reference in `refs/wmpl_official/`, which does not touch its own
+branches, so a branch fetched from another repository is never used in place of the official one.
+
+Every solution also records the code which computed it: the solver version, the commit, and whether
+WMPL had local changes, which the report gives too. The parent checks each uploaded solution in the
+same way, so the results of older or other code are not used even when they arrive after the child
+was updated.
 
 If a child is rejected, the parent gives it no new work, takes back everything it holds, and does
 not use anything it uploads: the solutions and database copies go to `files/rejected/version/`, and
-the inputs it finished go back into the parent's queue, so they are solved again. The parent writes
+the candidates it finished go back into the parent's queue, so they are solved again. A Monte Carlo
+solution of a rejected child, or one computed by other code, is quarantined too, and its claim is kept
+until the parent queues the input again from its own archive, which it does when it next looks for
+solutions without a Monte Carlo run (at most every 3 hours). The parent writes
 the reason into `files/VERSION_REJECTED.txt` in the child's folder, and warns about the child once per
 pass in its log. The parent also writes the minimum version and the official repository and branch
 into `files/min_solver_version`.

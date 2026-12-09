@@ -39,7 +39,7 @@ from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
     MAX_REMOTE_CHILD_CAPACITY, makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
-    makeDispatchedCandName, stripDispatchToken, readNodeReport
+    makeDispatchedCandName, stripDispatchToken
 
 ### CONSTANTS ###
 
@@ -3329,7 +3329,7 @@ class RMSDataHandle(object):
 
 
 
-    def _rejectOutdatedNode(self, node, files_dir):
+    def _rejectOutdatedNode(self, node, files_dir, reason, report):
         """ Keep the results of a node whose code the parent does not accept out of the archive, see
             RemoteDataHandler.nodeRejection(). Its solutions and databases are quarantined, and the inputs it
             finished are taken back, so they are solved again.
@@ -3337,16 +3337,17 @@ class RMSDataHandle(object):
         Arguments:
             node: [RemoteNode] The child node.
             files_dir: [str] The 'files' folder of the node on the parent.
+            reason: [str] Why the results of the node are not accepted.
+            report: [dict] Report of the node the reason is about, or None.
         """
 
         # Warn once per pass for each node
         if node.nodename not in self.outdated_nodes_warned:
             self.outdated_nodes_warned.add(node.nodename)
-            report = readNodeReport(files_dir) or {}
+            report = report or {}
             log.warning("results of node {:s} are not accepted: {:s} (branch {:s}, origin {:s}); its " \
-                "results are not used and it gets no work".format(node.nodename, \
-                self.remote_data_handler.nodeRejection(files_dir), str(report.get('branch')), \
-                str(report.get('origin'))))
+                "results are not used and it gets no work".format(node.nodename, reason, \
+                str(report.get('branch')), str(report.get('origin'))))
 
         version_dir = os.path.join(files_dir, 'rejected', 'version')
 
@@ -3366,15 +3367,17 @@ class RMSDataHandle(object):
             for ph1_path in glob.glob(os.path.join(files_dir, 'phase1', '*.pickle')):
                 self._quarantineBadUpload(ph1_path, os.path.join(version_dir, 'phase1'))
 
-        # Take back the inputs the node finished, so they are solved again with an accepted version
+        # Take back the candidates the node finished, which are its unchanged inputs, so they are solved again
         if node.mode in (MCMODE_PHASE1, 0):
             for full_name in glob.glob(os.path.join(files_dir, 'candidates', 'processed', '*.pickle')):
                 src_path, src_name = os.path.split(full_name)
                 self._returnCandInput(src_path, src_name)
+
+        # Quarantine the Monte Carlo solutions the node gives as receipts, keeping their claims, so the
+        #   original inputs are queued again from the archive (see requeueMissingPhase1Inputs)
         if node.mode in (MCMODE_PHASE2, 0):
             for full_name in glob.glob(os.path.join(files_dir, 'phase1', 'processed', '*.pickle')):
-                src_path, src_name = os.path.split(full_name)
-                self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0))
+                self._quarantineBadUpload(full_name, os.path.join(version_dir, 'phase1_processed'))
 
 
 
@@ -3400,8 +3403,9 @@ class RMSDataHandle(object):
             rejected_root = os.path.join(files_dir, 'rejected')
 
             # Use nothing from a node whose code the parent does not accept, and tell its operator why
-            if not self.remote_data_handler.updateNodeNotices(files_dir):
-                self._rejectOutdatedNode(node, files_dir)
+            reason, report = self.remote_data_handler.updateNodeNotices(files_dir)
+            if reason is not None:
+                self._rejectOutdatedNode(node, files_dir, reason, report)
                 continue
 
             self._recoverStaleImports(files_dir)
@@ -3522,6 +3526,16 @@ class RMSDataHandle(object):
                         log.warning('unable to load uploaded trajectory pickle in {}: {}'.format(traj, e))
                         self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'trajectories'), \
                             name=traj)
+                        self._retireQuarantinedImport(files_dir, traj)
+                        continue
+
+                    # Use only solutions computed by accepted code
+                    result_reason = self.remote_data_handler.resultRejection(uploaded_traj)
+                    if result_reason is not None:
+                        log.warning("not using the upload {:s} of {:s}: {:s}".format(traj, node.nodename, \
+                            result_reason))
+                        self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'version', \
+                            'trajectories'), name=traj)
                         self._retireQuarantinedImport(files_dir, traj)
                         continue
 
@@ -3663,6 +3677,17 @@ class RMSDataHandle(object):
                             self._retireQuarantinedImport(files_dir, fil[:-len('_trajectory.pickle')])
                         continue
 
+                    # Use only solutions computed by accepted code
+                    result_reason = self.remote_data_handler.resultRejection(ph1_traj)
+                    if result_reason is not None:
+                        log.warning("not using the upload {:s} of {:s}: {:s}".format(fil, node.nodename, \
+                            result_reason))
+                        self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'version', 'phase1'), \
+                            name=fil)
+                        if fil.endswith('_trajectory.pickle'):
+                            self._retireQuarantinedImport(files_dir, fil[:-len('_trajectory.pickle')])
+                        continue
+
                     installed_file = None
                     try:
                         installed_file = os.path.join( \
@@ -3789,6 +3814,17 @@ class RMSDataHandle(object):
                         receipt_ok = False
                         receipt_tid = extractPhase1TrajId(fil)
                         log.warning('unable to load phase1 receipt {}: {}'.format(fil, e))
+
+                    # Keep the Monte Carlo solution of code which is not accepted out of the archive, keeping its
+                    #   claim, so the input is queued again from the archive (see requeueMissingPhase1Inputs)
+                    if receipt_traj is not None:
+                        result_reason = self.remote_data_handler.resultRejection(receipt_traj)
+                        if result_reason is not None:
+                            log.warning("not using the receipt {:s} of {:s}: {:s}".format(fil, node.nodename, \
+                                result_reason))
+                            self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'version', \
+                                'phase1_processed'), name=fil)
+                            continue
 
                     # Do not release a live claim if this receipt is for an obsolete subset of an augmented
                     #   trajectory sharing the same traj_id

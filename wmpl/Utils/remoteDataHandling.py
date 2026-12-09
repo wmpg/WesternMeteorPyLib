@@ -24,6 +24,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import hashlib
 import json
 import logging
 import os
@@ -75,8 +76,8 @@ VERSION_NOTICE_FILE = 'VERSION_REJECTED.txt'
 DEFAULT_OFFICIAL_REPO = 'https://github.com/wmpg/WesternMeteorPyLib.git'
 DEFAULT_OFFICIAL_BRANCH = 'master'
 
-# Local reference under which the parent keeps the fetched official branch
-OFFICIAL_REF = 'refs/wmpl_official/branch'
+# Folder of the local references under which the parent keeps the fetched official branches
+OFFICIAL_REF_PREFIX = 'refs/wmpl_official/'
 
 
 
@@ -159,6 +160,11 @@ class OfficialCommitChecker(object):
         self.official_repo = official_repo
         self.official_branch = official_branch
         self.repo_dir = repo_dir
+
+        # Keep each official repository and branch under its own reference, so a branch fetched earlier from
+        #   another source is never used in its place
+        self.ref = OFFICIAL_REF_PREFIX + hashlib.sha1("{:s} {:s}".format(official_repo, \
+            official_branch).encode('utf-8')).hexdigest()[:16]
         self.fetched = False
         self.fetch_ok = False
         self.verdicts = {}
@@ -175,13 +181,13 @@ class OfficialCommitChecker(object):
         if not self.fetched:
             self.fetched = True
             code, _ = runGit(self.repo_dir, ['fetch', '--quiet', self.official_repo, \
-                '+refs/heads/{:s}:{:s}'.format(self.official_branch, OFFICIAL_REF)])
+                '+refs/heads/{:s}:{:s}'.format(self.official_branch, self.ref)])
             self.fetch_ok = (code == 0)
             if not self.fetch_ok:
                 log.warning("unable to fetch the official branch {:s} of {:s}, using the last fetched " \
                     "one".format(self.official_branch, self.official_repo))
 
-        code, _ = runGit(self.repo_dir, ['rev-parse', '--verify', '--quiet', OFFICIAL_REF])
+        code, _ = runGit(self.repo_dir, ['rev-parse', '--verify', '--quiet', self.ref])
         return code == 0
 
 
@@ -207,7 +213,7 @@ class OfficialCommitChecker(object):
         if not self.fetch():
             return None
 
-        code, _ = runGit(self.repo_dir, ['merge-base', '--is-ancestor', commit, OFFICIAL_REF])
+        code, _ = runGit(self.repo_dir, ['merge-base', '--is-ancestor', commit, self.ref])
         if code == 0:
             verdict = True
         elif code == 1:
@@ -762,7 +768,7 @@ class RemoteDataHandler(object):
 
 
     def nodeRejection(self, files_dir):
-        """ Check whether the parent accepts the results of a child node, from the report of the child.
+        """ Check whether the parent accepts the results of a child node, see nodeVerdict().
 
         Arguments:
             files_dir: [str] The 'files' folder of the child on the parent.
@@ -771,10 +777,26 @@ class RemoteDataHandler(object):
             [str] Why the results are not accepted, or None if they are.
         """
 
+        return self.nodeVerdict(files_dir)[0]
+
+
+
+    def nodeVerdict(self, files_dir):
+        """ Check whether the parent accepts the results of a child node, from the report of the child.
+
+        Arguments:
+            files_dir: [str] The 'files' folder of the child on the parent.
+
+        Return:
+            (reason, report):
+                - reason: [str] Why the results are not accepted, or None if they are.
+                - report: [dict] The report the verdict is about, or None if there is none.
+        """
+
         report = readNodeReport(files_dir)
         key = (files_dir, json.dumps(report, sort_keys=True))
         if key in self.node_verdicts:
-            return self.node_verdicts[key]
+            return self.node_verdicts[key], report
 
         if (report is None) or (not report.get('commit')) or (report.get('dirty') is None):
             reason = "version information missing"
@@ -801,7 +823,43 @@ class RemoteDataHandler(object):
                     "other branch)".format(report['commit'], self.official_repo, self.official_branch)
 
         self.node_verdicts[key] = reason
-        return reason
+        return reason, report
+
+
+
+    def resultRejection(self, result):
+        """ Check whether the parent accepts an uploaded result, from the code which computed it, so results
+            of older or other code are never used, also when the child has been updated since.
+
+        Arguments:
+            result: [Trajectory object] Uploaded solution.
+
+        Return:
+            [str] Why the result is not accepted, or None if it is.
+        """
+
+        version = getattr(result, 'solver_version', None)
+        commit = getattr(result, 'wmpl_commit', None)
+        modified = getattr(result, 'wmpl_modified', None)
+
+        if (version is None) or (not commit) or (commit == "unknown") or (modified is None):
+            return "the solution does not say which code computed it"
+
+        if version < MIN_REMOTE_SOLVER_VERSION:
+            return "the solution was computed by version {:s}, older than the minimum {:s}".format( \
+                formatSolverVersion(version), formatSolverVersion(MIN_REMOTE_SOLVER_VERSION))
+
+        if modified:
+            return "the solution was computed by WMPL with local modifications"
+
+        if self.commit_checker is None:
+            self.commit_checker = OfficialCommitChecker(self.official_repo, self.official_branch)
+
+        if not self.commit_checker.isOfficial(commit):
+            return "the solution was computed by the commit {:s}, which is not verified to be on the official " \
+                "branch {:s} {:s}".format(commit, self.official_repo, self.official_branch)
+
+        return None
 
 
 
@@ -827,7 +885,9 @@ class RemoteDataHandler(object):
             files_dir: [str] The 'files' folder of the child on the parent.
 
         Return:
-            [bool] True if the results of the child are accepted.
+            (reason, report):
+                - reason: [str] Why the results of the child are not accepted, or None if they are.
+                - report: [dict] The report of the child the verdict is about, or None.
         """
 
         # Publish the oldest accepted version and the official code, so the child can check its version
@@ -846,7 +906,7 @@ class RemoteDataHandler(object):
             except OSError:
                 log.warning('unable to write {}'.format(min_path))
 
-        reason = self.nodeRejection(files_dir)
+        reason, report = self.nodeVerdict(files_dir)
         notice_path = os.path.join(files_dir, VERSION_NOTICE_FILE)
         if reason is None:
             if os.path.isfile(notice_path):
@@ -855,14 +915,14 @@ class RemoteDataHandler(object):
                 except OSError:
                     pass
         else:
-            notice = noticeKey(readNodeReport(files_dir)) + "\n" + versionRejectionMessage(reason, \
-                self.official_repo, self.official_branch) + "\n"
+            notice = noticeKey(report) + "\n" + versionRejectionMessage(reason, self.official_repo, \
+                self.official_branch) + "\n"
             try:
                 writeTextAtomic(notice_path, notice)
             except OSError:
                 log.warning('unable to write {}'.format(notice_path))
 
-        return reason is None
+        return reason, report
 
 
 

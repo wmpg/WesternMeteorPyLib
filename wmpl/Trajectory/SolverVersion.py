@@ -5,13 +5,12 @@ from __future__ import print_function, division, absolute_import
 import datetime
 
 
-# Version of the solutions this code produces, the UTC time (YYYYMMDDHHMM) of the last commit which changed
-#   the results of the trajectory solver or the correlator. Bump it to the UTC time of every such commit
+# Version of the solutions, set to the UTC time (YYYYMMDDHHMM) of every commit which changes the results of
+#   the trajectory solver or the correlator
 SOLVER_VERSION = 202612091400
 
-# Oldest version whose solutions a parent node accepts from its child nodes. Raising it is a deliberate
-#   decision, taken when older solutions are no longer good enough, and every child on an older version
-#   then has to be updated
+# Oldest version whose solutions a parent accepts from its children, raised only by a deliberate decision
+#   that older solutions are no longer good enough
 MIN_REMOTE_SOLVER_VERSION = 202612091400
 
 

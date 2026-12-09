@@ -11,6 +11,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 import types
@@ -255,6 +256,12 @@ def _fakeTraj(traj_id, longname, jdt_ref=2461000.5, obs_ids=None, phase_1_only=T
     t.obs_ids = list(obs_ids) if obs_ids is not None else ['a', 'b']
     t.ign_obs_ids = []
     t.observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=False)]
+
+    # Computed by the current official code without local changes
+    t.solver_version = SOLVER_VERSION
+    t.wmpl_commit = OFFICIAL_TEST_COMMIT
+    t.wmpl_modified = False
+
     return t
 
 
@@ -2986,11 +2993,16 @@ def testParentRejectsTheResultsOfAnOutdatedChild(tmp_path, monkeypatch):
     assert os.listdir(os.path.join(home, 'files', 'trajectories')) == []
     assert os.path.isdir(os.path.join(home, 'files', 'rejected', 'version', 'trajectories', names[0][:-18]))
 
-    # Both inputs are back in the local queue and nothing is claimed by the child
-    for i, name in enumerate(names):
-        assert os.path.isfile(os.path.join(dh.phase1_dir, name))
-        assert dh.trajectory_db.getTrajStatus('T{}'.format(i)) == 1
+    # The input in progress is back in the local queue with its claim released
+    assert os.path.isfile(os.path.join(dh.phase1_dir, names[1]))
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
     assert glob.glob(os.path.join(home, 'files', 'phase1', '**', '*.pickle'), recursive=True) == []
+
+    # The Monte Carlo solution given as the receipt of the finished input is quarantined, and the claim is
+    #   kept, so the input is queued again from the archive
+    assert len(glob.glob(os.path.join(home, 'files', 'rejected', 'version', 'phase1_processed', \
+        '*.pickle'))) == 1
+    assert dh.trajectory_db.getTrajStatus('T0') == 2
 
     # The operator is told why, and the parent publishes the oldest accepted version
     notice = open(os.path.join(home, 'files', VERSION_NOTICE_FILE)).read()
@@ -3081,8 +3093,6 @@ def _git(repo_dir, *args):
         [str] Output of the command.
     """
 
-    import subprocess
-
     return subprocess.run(['git', '-C', repo_dir] + list(args), check=True, stdout=subprocess.PIPE, \
         stderr=subprocess.PIPE).stdout.decode().strip()
 
@@ -3162,25 +3172,26 @@ def testOnlyCommitsOfTheOfficialBranchAreAccepted(tmp_path):
 
 
 def testUnverifiableCommitsAreNotAccepted(tmp_path):
-    """ If the official branch cannot be fetched, the last fetched one is used, and a commit which it does
-        not contain cannot be verified and is not accepted.
+    """ If the official branch cannot be fetched, the branch fetched last from the same source is used, a
+        commit which it does not contain cannot be verified and is not accepted, and a branch fetched from
+        another source is never used.
     """
 
     official, parent_repo, commits = _makeRepos(str(tmp_path))
     OfficialCommitChecker(official, 'master', repo_dir=parent_repo).fetch()
     new_commit = _commit(official, 'e.txt')
 
-    checker = OfficialCommitChecker(os.path.join(str(tmp_path), 'missing_repo'), 'master', \
-        repo_dir=parent_repo)
+    # The official repository cannot be reached
+    unreachable = official + '_unreachable'
+    os.rename(official, unreachable)
+    checker = OfficialCommitChecker(official, 'master', repo_dir=parent_repo)
     assert checker.isOfficial(commits['master']) is True
     assert checker.isOfficial(new_commit) is None
 
-    # Nothing can be verified without any fetched official branch
-    other_clone = os.path.join(str(tmp_path), 'other_clone')
-    _git(str(tmp_path), 'clone', '-q', official, other_clone)
-    checker = OfficialCommitChecker(os.path.join(str(tmp_path), 'missing_repo'), 'master', \
-        repo_dir=other_clone)
+    # Another official branch, which was never fetched, is not replaced by the branch fetched before
+    checker = OfficialCommitChecker(official, 'other', repo_dir=parent_repo)
     assert checker.isOfficial(commits['master']) is None
+    os.rename(unreachable, official)
 
 
 
@@ -3204,13 +3215,13 @@ def testParentGivesTheReasonForEachRejection(tmp_path):
 
     for report, reason in cases:
         report()
-        assert rh.updateNodeNotices(files_dir) is False
+        assert rh.updateNodeNotices(files_dir)[0] is not None
         notice = open(os.path.join(files_dir, VERSION_NOTICE_FILE)).read()
         assert reason in notice
         assert notice.splitlines()[0] == noticeKey(rdh_mod.readNodeReport(files_dir))
 
     _reportVersion(home, SOLVER_VERSION)
-    assert rh.updateNodeNotices(files_dir) is True
+    assert rh.updateNodeNotices(files_dir)[0] is None
     assert not os.path.isfile(os.path.join(files_dir, VERSION_NOTICE_FILE))
 
     dh.trajectory_db.closeTrajDatabase()
@@ -3243,3 +3254,106 @@ def testChildStopsOnANoticeAboutItsCode(tmp_path, monkeypatch):
         f.write(noticeKey(report) + "\nRejected due to version mismatch: old notice.\n")
     rh.collectRemoteData('phase1', cout)
     assert rh.version_rejected is None
+
+
+
+def testResultsOfOtherCodeAreNotUsed(tmp_path, monkeypatch):
+    """ An accepted child's uploads computed by older, modified or unofficial code, e.g. before the child
+        was updated, are quarantined, and the input of a rejected Monte Carlo solution is queued again from
+        the archive.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    dh.remote_data_handler.nodes[-1].capacity = 0
+    files_dir = os.path.join(home, 'files')
+
+    # A solution in the archive which the child took for the Monte Carlo stage
+    jdt = 2461000.5
+    longname = '20261201_040000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_040000_trajectory.pickle')
+    tdir = os.path.dirname(os.path.join(dh.output_dir, rel))
+    os.makedirs(tdir, exist_ok=True)
+    savePickle(_fakeTraj('MC1', longname, jdt_ref=jdt), tdir, '20261201_040000_trajectory.pickle')
+    _addTrajRow(dh, 'MC1', jdt, status=1, phase_1_only=1, rel_path=rel)
+    assert dh.trajectory_db.markBeingProcessed('MC1', owner='node2') is True
+
+    # The child sends back the Monte Carlo solution, computed by code with local changes
+    mc_traj = _fakeTraj('MC1', longname, jdt_ref=jdt, phase_1_only=False)
+    mc_traj.wmpl_modified = True
+    upload_dir = os.path.join(files_dir, 'trajectories', longname)
+    os.makedirs(upload_dir)
+    savePickle(mc_traj, upload_dir, '20261201_040000_trajectory.pickle')
+    open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    receipt_name = makeDispatchedPhase1Name(longname + '_trajectory.pickle', 'MC1')
+    savePickle(mc_traj, os.path.join(files_dir, 'phase1', 'processed'), receipt_name)
+
+    # A solution of another trajectory computed by an old version
+    old_traj = _fakeTraj('OLD1', '20261201_050000.000_CA', jdt_ref=jdt + 0.01, phase_1_only=False)
+    old_traj.solver_version = MIN_REMOTE_SOLVER_VERSION - 1
+    old_dir = os.path.join(files_dir, 'trajectories', old_traj.longname)
+    os.makedirs(old_dir)
+    savePickle(old_traj, old_dir, '20261201_050000_trajectory.pickle')
+    open(os.path.join(old_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    dh.moveUploadedData()
+
+    # Nothing is installed, everything is quarantined, and the claim of the Monte Carlo input is kept
+    assert os.listdir(os.path.join(files_dir, 'trajectories')) == []
+    assert sorted(os.listdir(os.path.join(files_dir, 'rejected', 'version', 'trajectories'))) \
+        == sorted([longname, old_traj.longname])
+    assert os.listdir(os.path.join(files_dir, 'rejected', 'version', 'phase1_processed')) == [receipt_name]
+    assert os.listdir(os.path.join(dh.phase1_dir, 'processed')) == []
+    assert dh.trajectory_db.getTrajStatus('MC1') == 2
+    assert loadPickle(tdir, '20261201_040000_trajectory.pickle').phase_1_only is True
+
+    # The input is queued again from the archive, to the child as its current code is accepted
+    dh.requeueMissingPhase1Inputs((jdt - 0.1, jdt + 0.1), min_age_s=0)
+    assert any('MC1' in name for name in os.listdir(os.path.join(files_dir, 'phase1')))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testNoticeIsAboutTheReportOfTheVerdict(tmp_path):
+    """ The notice is written for the report the verdict was made on, also when the child publishes a new
+        report while the parent checks the old one.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    rh = dh.remote_data_handler
+    files_dir = os.path.join(home, 'files')
+    _reportVersion(home, SOLVER_VERSION, dirty=True)
+    old_report = rdh_mod.readNodeReport(files_dir)
+
+    # The child publishes an accepted report while the parent checks the old one
+    check = rh.nodeVerdict
+
+    def checkWhileUpdating(path):
+        verdict = check(path)
+        _reportVersion(home, SOLVER_VERSION)
+        return verdict
+
+    rh.nodeVerdict = checkWhileUpdating
+    reason, report = rh.updateNodeNotices(files_dir)
+    rh.nodeVerdict = check
+
+    assert "local modifications" in reason
+    assert report == old_report
+    notice = open(os.path.join(files_dir, VERSION_NOTICE_FILE)).read()
+    assert notice.splitlines()[0] == noticeKey(old_report)
+
+    # The parent warns with the reason of the verdict
+    node = rh.getAllRemoteNodes()[0]
+    dh._rejectOutdatedNode(node, files_dir, reason, report)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

@@ -9,6 +9,7 @@ import errno
 import time
 import uuid
 import shutil
+import subprocess
 
 # not used here but required to force-load Cartopy before basemap. Otherwise
 # loadBaseMap() crashes on Windows 10
@@ -223,8 +224,6 @@ def runGit(repo_dir, args, timeout=120):
             - returncode: [int] Exit code of git, or None if git could not be run.
             - output: [str] Standard output with the surrounding white space removed.
     """
-
-    import subprocess
 
     try:
         result = subprocess.run(['git', '-C', repo_dir] + list(args), stdout=subprocess.PIPE, \

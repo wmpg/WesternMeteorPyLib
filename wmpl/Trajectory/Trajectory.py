@@ -51,7 +51,7 @@ from wmpl.Utils.Math import vectNorm, vectMag, meanAngle, findClosestPoints, fin
     RMSD, angleBetweenSphericalCoords, angleBetweenVectors, lineFunc, normalizeAngleWrap, \
     confidenceInterval, medianStddev, isGraphConnected, integratedAutocorrTime
 from wmpl.Utils.Misc import valueFormat
-from wmpl.Utils.OSTools import mkdirP, wmplGitCommit
+from wmpl.Utils.OSTools import mkdirP, wmplGitCommit, wmplGitInfo
 from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, formatSolverVersion
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, ballisticCoeffMass, \
     earthRotationVelocity, propagateSingleBodyAblation
@@ -6591,9 +6591,11 @@ class Trajectory(object):
         # Correct the measurements once for the refraction of a meteor at its distance
         self.meteor_refraction = meteor_refraction
 
-        # Version of the solver and git commit of WMPL which computed the solution, set by run()
+        # Version of the solver, and the git commit of WMPL and whether it had local changes, of the code
+        #   which computed the solution, set by run()
         self.solver_version = None
         self.wmpl_commit = None
+        self.wmpl_modified = None
 
         # If True, pure geometric uncertainties will be computed and culling of solutions based on cost
         #   function value will not be done
@@ -12048,8 +12050,10 @@ class Trajectory(object):
         """
 
         # Record the version of the code which computes this solution
+        wmpl_git = wmplGitInfo()
         self.solver_version = SOLVER_VERSION
-        self.wmpl_commit = wmplGitCommit()
+        self.wmpl_commit = wmpl_git['commit'] or "unknown"
+        self.wmpl_modified = wmpl_git['dirty']
 
         # Make sure there are at least 2 stations
         if numStationsNotIgnored(self.observations) < 2:
