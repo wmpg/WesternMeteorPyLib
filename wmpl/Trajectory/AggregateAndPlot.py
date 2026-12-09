@@ -2081,9 +2081,98 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
 
 
 
+def listTrajectoryDays(dir_path, time_beg, time_end):
+    """ List the day folders between two times in the folder structure written by CorrelateRMS
+        (YYYY/YYYYMM/YYYYMMDD/trajectory folder), in the same form as walkDirsToDepth lists them. Only the
+        folders of these days are listed, not the whole archive.
+
+    Arguments:
+        dir_path: [str] Path to the folder with the trajectories.
+        time_beg: [datetime] First time.
+        time_end: [datetime] Last time.
+
+    Return:
+        [list] For each existing day folder, in time order, a list with its path, the names of the folders
+            in it and the names of the files in it.
+    """
+
+    day_entries = []
+
+    # Go through the days, with one day of margin on each side
+    day_date = time_beg.date() - datetime.timedelta(days=1)
+    last_date = time_end.date() + datetime.timedelta(days=1)
+    while day_date <= last_date:
+
+        day_path = os.path.join(dir_path, day_date.strftime("%Y"), day_date.strftime("%Y%m"), \
+            day_date.strftime("%Y%m%d"))
+
+        # The type of the entries comes with the listing, so the folders are not checked one by one
+        try:
+            dir_list = []
+            file_list = []
+            for entry in sorted(os.scandir(day_path), key=lambda entry: entry.name):
+                if entry.is_dir():
+                    dir_list.append(entry.name)
+                else:
+                    file_list.append(entry.name)
+
+            day_entries.append([day_path, dir_list, file_list])
+
+        except OSError:
+            pass
+
+        day_date += datetime.timedelta(days=1)
+
+    return day_entries
+
+
+
+def refreshTrajectoryDays(walk_dirs_all, dir_path, time_beg, time_end):
+    """ List again the day folders between two times, so the trajectories written since the first listing
+        are loaded too.
+
+    Arguments:
+        walk_dirs_all: [list] Listing of the day folders, see listTrajectoryDays.
+        dir_path: [str] Path to the folder with the trajectories.
+        time_beg: [datetime] First time.
+        time_end: [datetime] Last time.
+
+    Return:
+        [list] Listing of the day folders with the new listings of these days, in time order.
+    """
+
+    new_entries = listTrajectoryDays(dir_path, time_beg, time_end)
+    new_paths = set(entry[0] for entry in new_entries)
+
+    walk_dirs_all = [entry for entry in walk_dirs_all if entry[0] not in new_paths] + new_entries
+
+    return sorted(walk_dirs_all, key=lambda entry: entry[0])
+
+
+
+def copyLatestFiles(copy_list, suffix_list):
+    """ Copy the newest plots or summary files to the names the website links to.
+
+    Arguments:
+        copy_list: [list] For each file a list with its folder, the name of the file to copy (or None to skip
+            it) and the name to copy it to.
+        suffix_list: [list] Endings added to both names, e.g. the plot types.
+    """
+
+    for file_dir, copy_name, latest_name in copy_list:
+
+        if copy_name is None:
+            continue
+
+        for suffix in suffix_list:
+            shutil.copy2(os.path.join(file_dir, copy_name + suffix), \
+                os.path.join(file_dir, latest_name + suffix))
+
+
+
 def generateAutoPlotsAndReports(
         dir_path, traj_quality_params, 
-        prev_sols=10, sol_window=1, output_dir=None, skip_plots=False, traj_cache=None):
+        prev_sols=10, sol_window=1, output_dir=None, skip_plots=False, traj_cache=None, time_now=None):
     """ Auto generate plots per degree of solar longitude and put them in the AUTO_OUTPUT_DATA_DIR that is 
         in the parent directory of dir_path. 
     
@@ -2098,6 +2187,7 @@ def generateAutoPlotsAndReports(
         skip_plots: [bool] Skip plotting. False by default.
         traj_cache: [TrajectoryCache object] Cache of the stripped trajectories, so unchanged pickle files
             are not read again. None by default.
+        time_now: [datetime] Time of the cycle (UTC). The current time if None. None by default.
     """
 
     if output_dir is None:
@@ -2130,13 +2220,17 @@ def generateAutoPlotsAndReports(
     ### Generate daily plots and summary files for the last N days ###
 
     # Compute the time of the next closest integer solar longitude in degrees
-    time_now = datetime.datetime.now(datetime.timezone.utc)
+    if time_now is None:
+        time_now = datetime.datetime.now(datetime.timezone.utc)
     sol_lon_now = np.degrees(jd2SolLonSteyaert(datetime2JD(time_now)))
     sol_lon_next = np.ceil(sol_lon_now)
 
-    # Pre-load all trajectory directories, so they don't have to be listed every time
-    print("Loading directory tree with all trajectories...")
-    walk_dirs_all = walkDirsToDepth(dir_path, depth=TRAJ_DIRS_WALK_DEPTH)
+    # List the trajectory folders of the days of this cycle once, from the beginning of the month of the
+    #   earliest daily bin (the monthly bins start there)
+    print("Listing the trajectory folders...")
+    list_beg = time_now - datetime.timedelta(days=(prev_sols + sol_window + 2)*365.25/360.0)
+    list_beg = datetime.datetime(list_beg.year, list_beg.month, 1)
+    walk_dirs_all = listTrajectoryDays(dir_path, list_beg, time_now)
 
     # Generate plots for every day
     most_recent_plot_file = None
@@ -2155,6 +2249,10 @@ def generateAutoPlotsAndReports(
         time_beg_est = time_end_est - datetime.timedelta(days=sol_window)
         time_beg = jd2Date(solLon2jdSteyaert(time_beg_est.year, time_beg_est.month, 
             np.radians(sol_lon_beg)), dt_obj=True)
+
+        # List the folders of the two newest bins again, as trajectories are written during the cycle
+        if sol_decrement < 2:
+            walk_dirs_all = refreshTrajectoryDays(walk_dirs_all, dir_path, time_beg, time_end)
 
 
         # Load all trajectories within the given time range
@@ -2201,6 +2299,19 @@ def generateAutoPlotsAndReports(
             # Store yesterday's data
             if yesterday_summary_file is None:
                 yesterday_summary_file = summary_name
+
+
+    # Publish the newest daily plots and summaries before the slower monthly and yearly steps
+    print("Copying the latest daily plots and reports...")
+    if not skip_plots:
+        copyLatestFiles([
+            [plots_daily_dir, most_recent_plot_file, "scecliptic_latest_daily"],
+            [plots_daily_dir, yesterday_plot_file,   "scecliptic_yesterday"]],    # noqa: E241
+            ["_vg.png", "_density.png"])
+
+    copyLatestFiles([
+        [summary_daily_dir, most_recent_summary_file, "traj_summary_latest_daily.txt"],
+        [summary_daily_dir, yesterday_summary_file,   "traj_summary_yesterday.txt"]], [""]) # noqa: E241
 
 
     ### ###
@@ -2256,6 +2367,15 @@ def generateAutoPlotsAndReports(
         # Write the trajectory summary
         summary_name = "traj_summary_monthly_{:4d}{:02d}.txt".format(dt_beg.year, dt_beg.month)
         writeOrbitSummaryFile(summary_monthly_dir, traj_list, summary_name)
+
+
+    # Publish the newest monthly plots
+    if not skip_plots:
+        print("Copying the latest monthly plots...")
+        copyLatestFiles([
+            [plots_monthly_dir, latest_monthly_plot_file, "scecliptic_latest_monthly"],
+            [plots_monthly_dir, last_month_plot_file,     "scecliptic_last_month"]],  # noqa: E241
+            ["_vg.png", "_density.png"])
 
 
     ### 
@@ -2388,52 +2508,6 @@ def generateAutoPlotsAndReports(
 
 
 
-    ### Link to latest files ###
-
-    if not skip_plots:
-
-        plot_copy_list = [
-            [plots_daily_dir,   most_recent_plot_file,    "scecliptic_latest_daily"],   # noqa: E241
-            [plots_daily_dir,   yesterday_plot_file,      "scecliptic_yesterday"],      # noqa: E241
-            [plots_monthly_dir, latest_monthly_plot_file, "scecliptic_latest_monthly"], # noqa: E241
-            [plots_monthly_dir, last_month_plot_file,     "scecliptic_last_month"]]     # noqa: E241
-
-        # Link latest plots per day and month
-        for plots_dir, plot_copy_name, plot_name in plot_copy_list:
-
-            # Set the most recent daily plots
-            if plot_copy_name is not None:
-
-                print("Copying latest plots...")
-
-                # Set latest plots
-                suffix_list = ["_vg.png", "_density.png"]
-                for suffix in suffix_list:
-                    shutil.copy2(os.path.join(plots_dir, plot_copy_name + suffix), 
-                        os.path.join(plots_dir, plot_name + suffix))
-
-    
-    # Link to latest summary files
-    summary_copy_list = [
-        [summary_daily_dir, most_recent_summary_file, "traj_summary_latest_daily.txt"], 
-        [summary_daily_dir, yesterday_summary_file,   "traj_summary_yesterday.txt"]] # noqa: E241
-
-    for summary_dir, summary_copy_name, summary_name in summary_copy_list:
-        
-        # Set the most recent daily summary file
-        if summary_copy_name is not None:
-
-            print("Copying latest report...")
-
-            # Set latest summary file
-            shutil.copy2(os.path.join(summary_dir, summary_copy_name), 
-                os.path.join(summary_dir, summary_name))
-
-
-    ### ###
-
-
-
 
 
 
@@ -2501,7 +2575,7 @@ if __name__ == "__main__":
         help="""verbose mode, prints more messages.""")
     
     arg_parser.add_argument('--autofreq', '--autofreq', type=int, default=360,
-        help="Minutes to wait between runs in auto-mode")
+        help="Minutes to wait between runs in auto-mode. 360 by default. With --cache, a cycle needs to read only the changed trajectories, so 60 is recommended.")
 
     arg_parser.add_argument('--cache', metavar='CACHE_PATH', type=str,
         help="Auto mode only. Path to a local SQLite file which keeps the trajectories loaded in the last cycle, so a pickle file is read again only when it changes. At the end of each cycle the trajectories which were not loaded in it are removed, so the file holds at most the time range of one cycle. Put it on a local disk. Not used by default.")
