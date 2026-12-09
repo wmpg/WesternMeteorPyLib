@@ -15,8 +15,8 @@ from wmpl.Utils.Earth import calcEarthRectangularCoordJPL
 from wmpl.Utils.OrbitConstants import GAUSS_K
 from wmpl.Utils.ShowerAssociation import associateShower
 from wmpl.Utils.SolarLongitude import jd2SolLonJPL
-from wmpl.Utils.TrajConversions import J2000_JD, J2000_OBLIQUITY, AU, SUN_MU, SUN_MASS, G, SIDEREAL_YEAR, \
-    jd2LST, jd2Date, jd2DynamicalTimeJD, eci2RaDec, altAz2RADec, raDec2AltAz, raDec2Ecliptic, cartesian2Geo,\
+from wmpl.Utils.TrajConversions import J2000_OBLIQUITY, AU, SUN_MU, SUN_MASS, G, SIDEREAL_YEAR, \
+    jd2LST, jd2Date, jd2DynamicalTimeJD, eci2RaDec, altAz2RADec, raDec2AltAz, raDec2ECI, cartesian2Geo,\
     eclipticToRectangularVelocityVect, correctedEclipticCoord, datetime2JD, \
     geo2Cartesian, equatorialCoordDateToJ2000, equatorialCoordJ2000ToDate, eciDateToJ2000
 from wmpl.Utils.Math import vectNorm, vectMag, rotateVector
@@ -205,7 +205,7 @@ class Orbit(object):
 
         # Check if the orbit was calculated
         if self.ra_g is not None:
-            out_str += "  JD dynamic   = {:20.12f} \n".format(self.jd_dyn)
+            out_str += "  JD dynamic   = {:20.12f} (TT of the reference point)\n".format(self.jd_dyn)
             out_str += "  LST apparent = {:.10f} deg\n".format(np.degrees(self.lst_ref))
 
 
@@ -304,7 +304,7 @@ class Orbit(object):
                 uncertainties, 'v_h_y'))
             out_str += "  Vh_z   = {:s} km/s\n".format(valueFormat("{:>9.5f}", self.v_h_z, '{:.5f}', \
                 uncertainties, 'v_h_z'))
-            out_str += "Orbit:\n"
+            out_str += "Orbit (heliocentric osculating elements at JD dynamic, ecliptic and equinox J2000):\n"
             out_str += "  La Sun = {:s} deg\n".format(valueFormat("{:>10.6f}", self.la_sun, '{:.6f}', \
                 uncertainties, 'la_sun', deg=True))
             out_str += "  a      = {:s} AU\n".format(valueFormat("{:>10.6f}", self.a, '{:.6f}', \
@@ -414,8 +414,8 @@ def calcOrbitalElements(jd_ref, ra_g, dec_g, v_g, eci_ref):
     # Calculate the dynamical JD
     jd_dyn = jd2DynamicalTimeJD(jd_ref)
 
-    # Calculate the ecliptic latitude and longitude of the geocentric radiant (J2000 epoch)
-    L_g, B_g = raDec2Ecliptic(J2000_JD.days, ra_g, dec_g)
+    # Calculate the ecliptic latitude and longitude of the geocentric radiant (mean ecliptic of J2000)
+    L_g, B_g = eci2RaDec(rotateVector(raDec2ECI(ra_g, dec_g), np.array([1.0, 0.0, 0.0]), -J2000_OBLIQUITY))
 
 
     # Load the JPL ephemerids data

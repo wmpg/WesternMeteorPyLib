@@ -509,6 +509,33 @@ class ObservedPoints(object):
 
 
 
+    def updateJulianDates(self, jdt_ref, geometry=True):
+        """ Compute the Julian dates of the points from their times, after the timing offsets moved the times,
+            and the lines of sight and the positions of the station in ECI coordinates at those dates.
+
+        Arguments:
+            jdt_ref: [float] Reference Julian date of the times.
+
+        Keyword arguments:
+            geometry: [bool] Also compute the lines of sight and the positions of the station in ECI
+                coordinates. True by default.
+        """
+
+        self.JD_data = jdt_ref + self.time_data/86400.0
+
+        if geometry:
+
+            # The azimuth and the elevation are fixed to the Earth, so the directions in ECI coordinates turn
+            #   with the dates
+            self.calcEquatorial()
+            self.calcECI()
+
+            self.stat_eci_los = np.ascontiguousarray(
+                np.array(geo2Cartesian_vect(self.lat, self.lon, self.ele, self.JD_data)).T
+                )
+
+
+
     def planeFit(self):
         """ Fits a plane through station position and observed points, by SVD of the lines of sight. """
 
@@ -8571,8 +8598,10 @@ class Trajectory(object):
 
 
 
-        out_str += "Reference JD: {:20.12f}\n".format(self.jdt_ref)
-        out_str += "Time: " + str(jd2Date(self.orbit.jd_ref, dt_obj=True)) + " UTC\n"
+        # Write the reference JD, which is t = 0 of all relative times in the report
+        out_str += "Reference JD: {:20.12f} (t = 0 for all relative times in this report)\n".format( \
+            self.jdt_ref)
+        out_str += "Time: " + str(jd2Date(self.jdt_ref, dt_obj=True)) + " UTC\n"
 
         out_str += "\n\n"
 
@@ -8660,8 +8689,10 @@ class Trajectory(object):
         out_str += "\n"
 
         if self.orbit is not None:
-            out_str += "Reference point on the trajectory:\n"
-            out_str += "  Time: " + str(jd2Date(self.orbit.jd_ref, dt_obj=True)) + " UTC\n"
+            out_str += "Reference point on the trajectory (epoch of the state vector, radiant and orbit):\n"
+            out_str += "  Time: " + str(jd2Date(self.orbit.jd_ref, dt_obj=True)) \
+                + " UTC (JD {:20.12f}, t = {:.6f} s from the reference JD)\n".format(self.orbit.jd_ref, \
+                86400*(self.orbit.jd_ref - self.jdt_ref))
             out_str += "  Lat      = {:s} deg\n".format(valueFormat("{:>11.6f}", self.orbit.lat_ref, \
                 '{:6.4f}', uncertainties, 'lat_ref', deg=True))
             out_str += "  Lon      = {:s} deg\n".format(valueFormat("{:>11.6f}", self.orbit.lon_ref, \
@@ -10608,6 +10639,27 @@ class Trajectory(object):
 
 
 
+    def _refreshObservationTimes(self):
+        """ Compute the Julian dates of the points from their times, and, if the dates moved by 1 ms or more,
+            the lines of sight and the positions of the stations in ECI coordinates at those dates, as the
+            second pass of the timing fit moves the times after the geometry was computed.
+
+        Return:
+            [bool] True if the lines of sight and the positions of the stations were computed again.
+        """
+
+        # Find the largest move of the dates (s)
+        jd_shift = max(86400*np.max(np.abs(obs.JD_data - (self.jdt_ref + obs.time_data/86400.0)), \
+            initial=0.0) for obs in self.observations)
+
+        geometry = jd_shift >= 1e-3
+        for obs in self.observations:
+            obs.updateJulianDates(self.jdt_ref, geometry=geometry)
+
+        return geometry
+
+
+
     def _normalizeTimes(self):
         """ Shift all observation times so the earliest used point starts at 0 s, updating jdt_ref,
             meastype 1 RA/Dec measurements and t_ref_station.
@@ -12077,6 +12129,18 @@ class Trajectory(object):
             for obs, obs_noise in zip(self.observations, self.obs_noisy):
                 obs.time_data = np.copy(obs_noise.time_data)
 
+
+        # Compute the geometry at the times moved by the second pass of the timing fit, and the lengths and
+        #   the lag on it
+        if self._refreshObservationTimes():
+
+            self.calcVelocity(self.state_vect_mini, self.radiant_eci_mini, self.observations, weights, \
+                gravity=self.gravity_correction)
+
+            if self.velocity_fit is not None:
+                for obs in self.observations:
+                    obs.lag = obs.state_vect_dist - self.gravityLengthAlongPath(self.observations, \
+                        obs.time_data) - lineFunc(obs.time_data, *self.velocity_fit)
 
 
         # If the stations have no time overlap at all, skip further computations
