@@ -233,14 +233,14 @@ def _makeChild(base, name, home, fail_get_after=None, fail_put_substr=None, fail
 
 
 def _addTrajRow(dh, traj_id, jdt_ref, status=1, phase_1_only=1, rel_path="", obs_ids=None, \
-        ign_obs_ids=None, claim_owner=None):
+        ign_obs_ids=None, claim_owner=None, claim_token=None):
     """ Insert a trajectory row directly into the parent SQLite database. """
 
     dh.trajectory_db.dbhandle.execute( \
         'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status, claim_owner) values (?,?,?,?,?,?,?,?)', \
+        'ign_obs_ids, status, claim_owner, claim_token) values (?,?,?,?,?,?,?,?,?)', \
         (jdt_ref, traj_id, rel_path, phase_1_only, json.dumps(obs_ids or ['a', 'b']), \
-        json.dumps(ign_obs_ids or []), status, claim_owner))
+        json.dumps(ign_obs_ids or []), status, claim_owner, claim_token))
     dh.trajectory_db.dbhandle.commit()
 
 
@@ -2613,9 +2613,11 @@ def testPhase1ReceiptIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
     obs = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
 
     # The trajectory is claimed by the child, which uploaded its receipt
-    _addTrajRow(dh, 'T1', jdt, status=2, obs_ids=obs, claim_owner='node1')
+    _addTrajRow(dh, 'T1', jdt, status=2, obs_ids=obs, claim_owner='node1', claim_token='tok1')
     node_proc_dir = os.path.join(home1, 'files', 'phase1', 'processed')
-    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs), node_proc_dir, fil)
+    receipt = _fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs)
+    receipt.assignment_token = 'tok1'
+    savePickle(receipt, node_proc_dir, fil)
 
     # The copy of the receipt fails on the first pass
     copy_ok = crms.safeCopyOrMove
@@ -3267,3 +3269,60 @@ def testChildStopsOnANoticeAboutItsCode(tmp_path, monkeypatch):
         f.write(noticeKey(report) + "\nRejected due to version mismatch: old notice.\n")
     rh.collectRemoteData('phase1', cout)
     assert rh.version_rejected is None
+
+
+
+
+def testResultOfATakenBackAssignmentIsNotUsed(tmp_path, monkeypatch):
+    """ A Monte Carlo solution and receipt of an assignment which was taken back and given again are
+        quarantined without changing the current claim, the current assignment is accepted, and installing
+        its receipt clears the token.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    dh.remote_data_handler.nodes[-1].capacity = 0
+    files_dir = os.path.join(home, 'files')
+
+    longname = '20261201_040000.000_CA'
+    name = longname + '_trajectory.pickle'
+    _addTrajRow(dh, 'T0', 2461000.5)
+
+    # The input is given to the child, taken back, and given again, each time with a new token
+    traj = _fakeTraj('T0', longname, jdt_ref=2461000.5)
+    dh.saveCandOrTraj(traj, name, 'phase1')
+    first_token = dh.trajectory_db.getClaimToken('T0')[1]
+    disp_name = os.listdir(os.path.join(files_dir, 'phase1'))[0]
+    assert loadPickle(os.path.join(files_dir, 'phase1'), disp_name).assignment_token == first_token
+    dh.returnPhase1Input(os.path.join(files_dir, 'phase1'), disp_name)
+    assert dh.trajectory_db.getClaimToken('T0') == (None, None)
+    dh.saveCandOrTraj(loadPickle(dh.phase1_dir, name), name, 'phase1')
+    owner, second_token = dh.trajectory_db.getClaimToken('T0')
+    assert (owner == 'node2') and second_token and (second_token != first_token)
+
+    # The child uploads the receipt of the first assignment late
+    late = _fakeTraj('T0', longname, jdt_ref=2461000.5, phase_1_only=False)
+    late.assignment_token = first_token
+    savePickle(late, os.path.join(files_dir, 'phase1', 'processed'), disp_name)
+    dh.moveUploadedData()
+
+    assert os.listdir(os.path.join(files_dir, 'rejected', 'stale')) == [disp_name]
+    assert os.listdir(os.path.join(dh.phase1_dir, 'processed')) == []
+    assert dh.trajectory_db.getClaimToken('T0') == ('node2', second_token)
+    assert dh.trajectory_db.getTrajStatus('T0') == 2
+
+    # The receipt of the current assignment is accepted, and the claim and the token are released
+    current = _fakeTraj('T0', longname, jdt_ref=2461000.5)
+    current.assignment_token = second_token
+    savePickle(current, os.path.join(files_dir, 'phase1', 'processed'), disp_name)
+    dh.moveUploadedData()
+
+    assert len(os.listdir(os.path.join(dh.phase1_dir, 'processed'))) == 1
+    assert dh.trajectory_db.getClaimToken('T0') == (None, None)
+    assert dh.trajectory_db.getTrajStatus('T0') == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

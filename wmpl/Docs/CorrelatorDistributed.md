@@ -155,6 +155,14 @@ The parent takes work back from a child in these cases:
   receipt, e.g. because it was deleted by hand, the parent releases the claim and queues the solution
   again.
 
+A child may still finish and upload work which was taken back. To tell such results apart, the parent
+gives every simple solution it sends to a child a random token, which it keeps with the claim in the
+database (`claim_token`) and writes into the file. The child carries the token into its Monte Carlo
+solution and its receipt. The parent uses a result only if its token is the token of the current
+claim; otherwise it moves the result into `files/rejected/stale/`, logs "result of an assignment that
+was taken back" and leaves the current claim as it is. The token is cleared when the receipt is
+installed or the work is taken back.
+
 ## Claims in the database
 
 In the parent's `trajectories.db`, a trajectory with status `2` has one of these values in

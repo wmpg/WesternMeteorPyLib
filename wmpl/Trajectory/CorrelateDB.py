@@ -665,7 +665,8 @@ class TrajectoryDatabase(object):
         """ Add any new columns missing from the trajectories and failed_trajectories tables. """
 
         table_cols = { \
-            'trajectories': [('cand_id', 'VARCHAR'), ('claim_owner', 'VARCHAR')], \
+            'trajectories': [('cand_id', 'VARCHAR'), ('claim_owner', 'VARCHAR'), \
+                ('claim_token', 'VARCHAR')], \
             'failed_trajectories': [('cand_id', 'VARCHAR')]}
 
         for retry in range(10):
@@ -1423,7 +1424,7 @@ class TrajectoryDatabase(object):
 
 
 
-    def markBeingProcessed(self, traj_id, clear=False, owner='local'):
+    def markBeingProcessed(self, traj_id, clear=False, owner='local', token=None):
         """ Mark or unmark a trajectory as being processed.
 
         Arguments:
@@ -1433,6 +1434,8 @@ class TrajectoryDatabase(object):
             clear: [bool] Clear the 'being processed' marker instead of setting it. False by default.
             owner: [str] Claim owner ('local' or remote node name) when setting the claim. 'local' by
                 default.
+            token: [str] Token of the assignment of the trajectory to a remote node, which its result has
+                to carry (see getClaimToken). None by default.
 
         Return:
             [bool] True if the trajectory is found and was then marked being processed, False if there
@@ -1446,9 +1449,10 @@ class TrajectoryDatabase(object):
                 statuscode = 1 if clear else 2
                 prev_status = 2 if clear else 1
                 claim_val = None if clear else owner
+                token_val = None if clear else token
                 cur = self.dbhandle.execute( \
-                    'update trajectories set status=?, claim_owner=? WHERE traj_id=? and status=?', \
-                    (statuscode, claim_val, traj_id, prev_status,))
+                    'update trajectories set status=?, claim_owner=?, claim_token=? WHERE traj_id=? ' \
+                    'and status=?', (statuscode, claim_val, token_val, traj_id, prev_status,))
                 self.dbhandle.commit()
                 if clear:
                     return self.isBeingProcessed(traj_id, clear)
@@ -1463,6 +1467,51 @@ class TrajectoryDatabase(object):
 
         # If we get to here, the retries failed
         return False
+
+
+
+    def getClaimToken(self, traj_id):
+        """ Get the token of the current assignment of a trajectory to a remote node. It is set when the
+            trajectory is given to a node and cleared when the claim is released or the work taken back,
+            except by the import of its Monte Carlo solution, as its receipt still has to be checked.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            (claim_owner, claim_token):
+                - claim_owner: [str] Owner of the claim, or None.
+                - claim_token: [str] Token of the assignment, or None.
+        """
+
+        try:
+            row = self.dbhandle.execute('select claim_owner, claim_token from trajectories where traj_id=?', \
+                (traj_id,)).fetchone()
+        except Exception as e:
+            log.warning('unable to read the claim of {}: {}'.format(traj_id, e))
+            return None, None
+
+        if row is None:
+            return None, None
+
+        return row[0], row[1]
+
+
+
+    def clearClaimToken(self, traj_id, token):
+        """ Clear the token of an assignment once its receipt is installed.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+            token: [str] Token of the assignment.
+        """
+
+        try:
+            self.dbhandle.execute('update trajectories set claim_token=NULL where traj_id=? ' \
+                'and claim_token=?', (traj_id, token))
+            self.dbhandle.commit()
+        except Exception as e:
+            log.warning('unable to clear the claim token of {}: {}'.format(traj_id, e))
 
 
 
@@ -1497,7 +1546,8 @@ class TrajectoryDatabase(object):
         for retry in range(10):
             try:
                 cur = self.dbhandle.execute( \
-                    "update trajectories set status=0, claim_owner=NULL where traj_id=? and status=2 " \
+                    "update trajectories set status=0, claim_owner=NULL, claim_token=NULL where traj_id=? " \
+                    "and status=2 " \
                     "and claim_owner='importing'", (traj_id,))
                 self.dbhandle.commit()
                 return cur.rowcount > 0
@@ -1567,7 +1617,8 @@ class TrajectoryDatabase(object):
         for retry in range(10):
             try:
                 cur = self.dbhandle.execute( \
-                    "update trajectories set status=1, claim_owner=NULL where traj_id=? and status=2 " \
+                    "update trajectories set status=1, claim_owner=NULL, claim_token=NULL where traj_id=? " \
+                    "and status=2 " \
                     "and claim_owner='importing'", (traj_id,))
                 self.dbhandle.commit()
                 return cur.rowcount > 0
@@ -1596,10 +1647,11 @@ class TrajectoryDatabase(object):
         for retry in range(10):
             try:
                 if owner is None:
-                    self.dbhandle.execute('update trajectories set status=1, claim_owner=NULL WHERE status=2')
+                    self.dbhandle.execute('update trajectories set status=1, claim_owner=NULL, ' \
+                        'claim_token=NULL WHERE status=2')
                 else:
                     self.dbhandle.execute( \
-                        'update trajectories set status=1, claim_owner=NULL ' \
+                        'update trajectories set status=1, claim_owner=NULL, claim_token=NULL ' \
                         'WHERE status=2 and (claim_owner is NULL or claim_owner=?)', (owner,))
                 self.dbhandle.commit()
                 return True

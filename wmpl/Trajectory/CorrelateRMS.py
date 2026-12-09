@@ -3329,6 +3329,33 @@ class RMSDataHandle(object):
 
 
 
+    def _isTakenBackAssignment(self, node, result, check_owner=True):
+        """ Check if a result or receipt of a node is from an assignment which was taken back, i.e. its token
+            is not the token of the current claim of the trajectory.
+
+        Arguments:
+            node: [RemoteNode] The child node.
+            result: [Trajectory object] Uploaded Monte Carlo solution or receipt.
+
+        Keyword arguments:
+            check_owner: [bool] Also require the claim to be held by the node, which the import of the Monte
+                Carlo solution releases before its receipt is checked. True by default.
+
+        Return:
+            [bool] True if the result is from an assignment which was taken back.
+        """
+
+        if self.trajectory_db is None:
+            return False
+
+        claim_owner, claim_token = self.trajectory_db.getClaimToken(getattr(result, 'traj_id', None))
+        if check_owner and (claim_owner != node.nodename):
+            return True
+
+        return (claim_token is None) or (getattr(result, 'assignment_token', None) != claim_token)
+
+
+
     def _rejectOutdatedNode(self, node, files_dir, reason, report):
         """ Keep the results of a node whose code the parent does not accept out of the archive, see
             RemoteDataHandler.nodeRejection(). Everything it uploaded is quarantined in
@@ -3538,6 +3565,12 @@ class RMSDataHandle(object):
 
                     db_rejected = self.trajectory_db.isTrajectoryRejected(uploaded_traj)
                     is_ph1 = bool(getattr(uploaded_traj, 'phase_1_only', False))
+
+                    # Use a Monte Carlo solution only from the current assignment of the trajectory
+                    if (not is_ph1) and self._isTakenBackAssignment(node, uploaded_traj):
+                        log.info("result of an assignment that was taken back: {:s}".format(traj))
+                        self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'stale'), name=traj)
+                        continue
 
                     # A late result of an older candidate does not replace the installed solution of the
                     #   same meteor, which has all of its observations
@@ -3788,6 +3821,13 @@ class RMSDataHandle(object):
                         receipt_tid = extractPhase1TrajId(fil)
                         log.warning('unable to load phase1 receipt {}: {}'.format(fil, e))
 
+                    # Use a receipt only from the current assignment of the trajectory, keeping the claim
+                    if (receipt_traj is not None) and self._isTakenBackAssignment(node, receipt_traj, \
+                        check_owner=False):
+                        log.info("result of an assignment that was taken back: {:s}".format(fil))
+                        self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'stale'), name=fil)
+                        continue
+
                     # Do not release a live claim if this receipt is for an obsolete subset of an augmented
                     #   trajectory sharing the same traj_id
                     receipt_obs = None
@@ -3816,6 +3856,11 @@ class RMSDataHandle(object):
                     if self.trajectory_db and (receipt_tid is not None) \
                         and (not self.isSupersededTrajectory(receipt_tid, obs_ids=receipt_obs)):
                         self.trajectory_db.unmarkBeingProcessed(receipt_tid)
+
+                    # The assignment is finished, so its token is no longer valid
+                    if self.trajectory_db and (receipt_traj is not None):
+                        self.trajectory_db.clearClaimToken(receipt_tid, getattr(receipt_traj, \
+                            'assignment_token', None))
 
                 if moved_ph1_proc > 0:
                     log.info('moved {} processed phase 1 solutions from {}'.format(moved_ph1_proc, \
@@ -4053,12 +4098,19 @@ class RMSDataHandle(object):
                                 name=src_name)
                             continue
 
+                        # Give the assignment a token, which its result has to carry back
+                        token = uuid.uuid4().hex
                         if self.trajectory_db and (not self.trajectory_db.markBeingProcessed( \
-                            tmp_traj.traj_id, owner=node.nodename)):
+                            tmp_traj.traj_id, owner=node.nodename, token=token)):
                             continue
+                        tmp_traj.assignment_token = token
                         disp_name = makeDispatchedPhase1Name(src_name, tmp_traj.traj_id)
                         log.info('moving {} to {} as {}'.format(full_name, node.nodename, disp_name))
-                        if not safeCopyOrMove(src_name, src_path, targ_dir, targ_name=disp_name, move=True):
+                        try:
+                            savePickle(tmp_traj, targ_dir, disp_name)
+                            os.remove(full_name)
+                        except Exception as e:
+                            log.warning('unable to move {} to {}: {}'.format(full_name, node.nodename, e))
                             if self.trajectory_db:
                                 self.trajectory_db.unmarkBeingProcessed(tmp_traj.traj_id)
                             continue
@@ -4350,8 +4402,13 @@ class RMSDataHandle(object):
         if chosen_node is not None:
             if savetype == 'phase1':
                 if self.trajectory_db and hasattr(traj, 'traj_id'):
-                    if self.trajectory_db.markBeingProcessed(traj.traj_id, owner=chosen_node.nodename):
+
+                    # Give the assignment a token, which its result has to carry back
+                    token = uuid.uuid4().hex
+                    if self.trajectory_db.markBeingProcessed(traj.traj_id, owner=chosen_node.nodename, \
+                        token=token):
                         claimed = True
+                        traj.assignment_token = token
                         out_file_name = makeDispatchedPhase1Name(file_name, traj.traj_id)
                         self.last_dispatch_node = chosen_node.nodename
                     else:

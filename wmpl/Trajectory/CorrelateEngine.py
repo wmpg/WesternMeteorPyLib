@@ -1267,6 +1267,7 @@ class TrajectoryCorrelator(object):
         jdt_ref = traj.jdt_ref
         saved_traj_id = traj.traj_id
         saved_cand_id = traj.cand_id
+        saved_token = getattr(traj, 'assignment_token', None)
         log.info("")
         log.info("Solving the trajectory at {}...".format(jd2Date(jdt_ref, dt_obj=True, \
             tzinfo=datetime.timezone.utc).strftime('%Y-%m-%dZ%H:%M:%S.%f')))
@@ -1485,6 +1486,7 @@ class TrajectoryCorrelator(object):
                 # Restore the original traj_id so that the phase1 and phase 2 results use the same ID
                 if mcmode == MCMODE_PHASE2:
                     traj.traj_id = saved_traj_id
+                    traj.assignment_token = saved_token
                     traj.phase_1_only = False
                     if (orig_traj is not None) and hasattr(orig_traj, 'phase1_input_name'):
                         traj.phase1_input_name = orig_traj.phase1_input_name
