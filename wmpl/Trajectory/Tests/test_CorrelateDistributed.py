@@ -3799,15 +3799,19 @@ def testDiscardedSubsetLeavesTheNewerPendingRow(tmp_path):
 
 
 def testNodeWhichCannotBeCheckedDefersDeletion(tmp_path, monkeypatch):
-    """ If the upload folder of another node cannot be read, the payload is counted as possibly pending,
-        so no row is deleted for an upload which cannot be read.
+    """ If the upload folder of another node cannot be read, the deletion of the pending row of an
+        unreadable upload is deferred and done on a later pass, once the node can be checked.
     """
+
+    import wmpl.Trajectory.CorrelateRMS as crms_mod
 
     base = str(tmp_path)
     home = _makeNodeHome(base, 'node2')
     home3 = _makeNodeHome(base, 'node3')
     dh = _makeParent(base, [('node2', home, 200, 1), ('node3', home3, 200, 1)])
     longname = '20261201_060000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, '20261201_060000_trajectory.pickle')
+    _addTrajRow(dh, 'Z', 2461000.7, status=2, rel_path=rel, obs_ids=['f', 'g'], claim_owner='importing')
     assert dh._payloadPendingOnAnyNode(longname) is False
 
     listdir = os.listdir
@@ -3817,9 +3821,45 @@ def testNodeWhichCannotBeCheckedDefersDeletion(tmp_path, monkeypatch):
             raise OSError(5, "Input/output error")
         return listdir(path)
 
+    # The other node cannot be checked, so the row is kept and the cleanup deferred
     monkeypatch.setattr(os, 'listdir', _failingListdir)
-    assert dh._payloadPendingOnAnyNode(longname) is True
+    assert dh._payloadPendingOnAnyNode(longname) is None
+    dh._deleteQuarantinedImport(longname, None, None)
     monkeypatch.setattr(os, 'listdir', listdir)
+    assert dh.trajectory_db.getTrajStatus('Z') == 2
+    assert os.path.isfile(os.path.join(dh.db_dir, crms_mod.DEFERRED_CLEANUP_FILE))
+
+    # The next pass does the cleanup
+    dh.moveUploadedData()
+    assert dh.trajectory_db.getTrajStatus('Z') is None
+    assert json.load(open(os.path.join(dh.db_dir, crms_mod.DEFERRED_CLEANUP_FILE))) == []
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCorruptUploadKeepsThePendingRowOfAnotherNode(tmp_path):
+    """ A corrupt upload of one child does not retire the pending row of a folder whose payload another
+        child still holds.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    home3 = _makeNodeHome(base, 'node3')
+    dh = _makeParent(base, [('node2', home, 200, 1), ('node3', home3, 200, 1)])
+    longname = '20261201_040000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, '20261201_040000_trajectory.pickle')
+    _addTrajRow(dh, 'ABC', 2461000.5, status=2, rel_path=rel, obs_ids=['a', 'b', 'c'], claim_owner='importing')
+    os.makedirs(os.path.join(home3, 'files', 'trajectories', longname))
+
+    dh._retireQuarantinedImport(os.path.join(home, 'files'), longname)
+    assert dh.trajectory_db.getTrajStatus('ABC') == 2
+
+    shutil.rmtree(os.path.join(home3, 'files', 'trajectories', longname))
+    dh._retireQuarantinedImport(os.path.join(home, 'files'), longname)
+    assert dh.trajectory_db.getTrajStatus('ABC') == 0
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

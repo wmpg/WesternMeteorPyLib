@@ -68,7 +68,8 @@ class NPCompatUnpickler(pickle.Unpickler):
 
 
 def loadPickle(dir_path, file_name):
-    """ Loads pickle file.
+    """ Loads pickle file. Trajectories pickled by older versions get the attributes added since, e.g. the
+        L-BFGS-B station cutoff, which estimateTimingAndVelocity reads.
 
     Arguments:
         dir_path: [str] Path of the directory where the pickle file will be stored.
@@ -124,8 +125,7 @@ def loadPickle(dir_path, file_name):
         if not hasattr(p, 'v0z'):
             p.v0z = 0.0
 
-        # If the L-BFGS-B station cutoff is missing, add its default. Trajectories pickled before the
-        #   cutoff became a parameter do not carry it, and estimateTimingAndVelocity reads it
+        # If the L-BFGS-B station cutoff is missing, add its default
         if not hasattr(p, 'l_bfgs_b_cutoff'):
             p.l_bfgs_b_cutoff = 5
 

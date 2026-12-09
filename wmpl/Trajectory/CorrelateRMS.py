@@ -67,6 +67,10 @@ REQUEUE_INTERVAL = 3*3600
 # File in the output folder of a child with the code which did its local work
 WORK_CODE_FILE = 'work_code.json'
 
+# File in the database folder of a parent with the cleanups of pending imports deferred because a node
+#   could not be checked
+DEFERRED_CLEANUP_FILE = 'deferred_import_cleanup.json'
+
 # File in the output folder of a child which marks that the inputs of discarded work still have to be put
 #   back on the parent
 RETURN_PENDING_FILE = 'return_pending'
@@ -3031,17 +3035,14 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return
 
-        # Keep the rows while another payload of the same trajectory waits to be imported
-        pending_names = [folder_name, folder_name + '_trajectory.pickle']
-        for pending_dir in [os.path.join(files_dir, 'trajectories'), os.path.join(files_dir, 'phase1')]:
-            try:
-                entries = os.listdir(pending_dir)
-            except OSError:
-                continue
-
-            for entry in entries:
-                if any((entry == name) or entry.startswith(name + '.importing_') for name in pending_names):
-                    return
+        # Keep the rows while another payload of the same trajectory waits to be imported on any node, and
+        #   try again later if a node cannot be checked
+        pending = self._payloadPendingOnAnyNode(folder_name)
+        if pending is None:
+            self._deferImportCleanup('retire', folder_name, files_dir=files_dir)
+            return
+        if pending:
+            return
 
         # Drop the trajectory from the snapshots kept for a later merge, as nothing of it is left to install
         self._dropFromSnapshots(files_dir, folder_name)
@@ -3396,25 +3397,73 @@ class RMSDataHandle(object):
             folder_name: [str] Name of the trajectory folder.
 
         Return:
-            [bool] True if a node holds a payload of the folder, or if a node could not be checked.
+            [bool] True if a node holds a payload of the folder, False if none does, and None if a node could
+                not be checked.
         """
 
         pending_names = [folder_name, folder_name + '_trajectory.pickle']
+        unknown = False
         for node in self.remote_data_handler.getAllRemoteNodes():
             for sub_dir in ['trajectories', 'phase1']:
                 try:
                     entries = os.listdir(os.path.join(node.dirpath, 'files', sub_dir))
                 except FileNotFoundError:
                     continue
-
-                # Count a folder which cannot be read as holding a payload, so nothing is deleted
                 except OSError:
-                    return True
+                    unknown = True
+                    continue
                 if any((entry == name) or entry.startswith(name + '.importing_') for entry in entries \
                     for name in pending_names):
                     return True
 
-        return False
+        return None if unknown else False
+
+
+
+    def _deferImportCleanup(self, kind, folder_name, files_dir=None):
+        """ Remember a cleanup of pending imported rows which could not be done because a node could not be
+            checked, so it is tried again on the next passes (see _retryImportCleanups).
+
+        Arguments:
+            kind: [str] 'retire' for a corrupt upload, 'delete' for an unreadable upload of earlier code.
+            folder_name: [str] Name of the trajectory folder.
+
+        Keyword arguments:
+            files_dir: [str] Upload folder of the node of the upload. None by default.
+        """
+
+        path = os.path.join(self.db_dir, DEFERRED_CLEANUP_FILE)
+        try:
+            with open(path) as f:
+                entries = json.load(f)
+        except Exception:
+            entries = []
+
+        entry = [kind, folder_name, files_dir]
+        if entry not in entries:
+            entries.append(entry)
+            writeTextAtomic(path, json.dumps(entries))
+            log.warning("a node could not be checked, the pending import of {:s} is cleaned up " \
+                "later".format(folder_name))
+
+
+
+    def _retryImportCleanups(self):
+        """ Try again the cleanups of pending imported rows deferred because a node could not be checked. """
+
+        path = os.path.join(self.db_dir, DEFERRED_CLEANUP_FILE)
+        try:
+            with open(path) as f:
+                entries = json.load(f)
+        except Exception:
+            return
+
+        writeTextAtomic(path, json.dumps([]))
+        for kind, folder_name, files_dir in entries:
+            if kind == 'retire':
+                self._retireQuarantinedImport(files_dir, folder_name)
+            else:
+                self._deleteQuarantinedImport(folder_name, None, None)
 
 
 
@@ -3435,8 +3484,13 @@ class RMSDataHandle(object):
             return
 
         unreadable = (traj_id is None) or (obs_ids is None)
-        if unreadable and self._payloadPendingOnAnyNode(folder_name):
-            return
+        if unreadable:
+            pending = self._payloadPendingOnAnyNode(folder_name)
+            if pending is None:
+                self._deferImportCleanup('delete', folder_name)
+                return
+            if pending:
+                return
 
         for row_id, row_path, row_obs in self.trajectory_db.getImportingTrajectories(folder_name):
 
@@ -3561,6 +3615,9 @@ class RMSDataHandle(object):
         """
 
         log.info('merging in any remotely processed data')
+
+        # Try again the cleanups which a node which could not be checked held back
+        self._retryImportCleanups()
         for node in self.remote_data_handler.getAllRemoteNodes():
             files_dir = os.path.join(node.dirpath, 'files')
 
