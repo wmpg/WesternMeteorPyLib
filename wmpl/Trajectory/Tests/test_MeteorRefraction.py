@@ -219,11 +219,13 @@ def testMeteorIsRecovered(clock_offsets):
 
 
 
-def testFixedEpochRaDecKeepTheNormalizedEpoch():
+@pytest.mark.parametrize("legacy", [False, True])
+def testFixedEpochRaDecKeepTheNormalizedEpoch(legacy):
     """ R.A./Dec. given at a fixed epoch (no radec_jd) are encoded at the trajectory's reference time, which
         moves to the first point when the times are normalized. The corrected measurements must be encoded at
         that time too, or the rebuilt observations after the timing fit are rotated by the Earth's rotation
-        over the shift (4.5 arcsec for 0.3 s here). With them, the meteor is recovered.
+        over the shift (4.5 arcsec for 0.3 s here). With them, the meteor is recovered, also for observations
+        saved before radec_jd existed.
     """
 
     times, points, _, radiant_eci = straightMeteorPoints()
@@ -248,6 +250,10 @@ def testFixedEpochRaDecKeepTheNormalizedEpoch():
         ra, dec = altAz2RADec_vect(azim, measured, jdt_ref, np.radians(lat), np.radians(lon))
         traj.infillTrajectory(ra, dec, times + shift, np.radians(lat), np.radians(lon), ele, \
             station_id=station_id)
+
+        # Remove the epochs, as observations saved by an older version of WMPL did not have them
+        if legacy:
+            del traj.observations[-1].radec_jd
 
     traj.run()
 

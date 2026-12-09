@@ -10889,8 +10889,8 @@ class Trajectory(object):
             # Keep the input measurements in their type, the R.A./Dec. at the times they were computed at, or
             #   at the reference time of the trajectory as _normalizeTimes encodes them
             if self.meastype == 1:
-                jds = obs.radec_jd if (obs.radec_jd is not None) \
-                    else np.full(len(obs.elev_data), self.jdt_ref)
+                radec_jd = getattr(obs, 'radec_jd', None)
+                jds = radec_jd if (radec_jd is not None) else np.full(len(obs.elev_data), self.jdt_ref)
                 obs.meas1, obs.meas2 = altAz2RADec_vect(obs.azim_data, obs.elev_data, jds, obs.lat, obs.lon)
             else:
                 obs.meas2 = obs.elev_data if (self.meastype == 2) else np.pi/2 - obs.elev_data
