@@ -324,10 +324,10 @@ def saveECSV(dir_path, meteor_observations,
             'fov_vert': fov_vert,                          # Vertical extent of the field of view, decimal degrees
            }
 
-        # Keep what the astrometry removed from the directions, if it is known (CroatianMeteorNetwork/RMS#1239)
+        # Keep what the astrometry removed from the directions if it is known (CroatianMeteorNetwork/RMS#1239)
         refraction = getattr(meteor, 'refraction', None)
         if refraction is not None:
-            meta_dict['refraction_corrected'] = 'true' if refraction['corrected'] else 'false'
+            meta_dict['refraction_corrected'] = bool(refraction['corrected'])
             for key in ('target', 'model', 'scale'):
                 if refraction['corrected'] and (refraction.get(key) is not None):
                     meta_dict['refraction_' + key] = refraction[key]
@@ -352,8 +352,11 @@ def saveECSV(dir_path, meteor_observations,
 
             value = meta_dict[key]
 
+            # Write a string quoted and a boolean as YAML writes it
             if isinstance(value, str):
                 value_str = "'{:s}'".format(value)
+            elif isinstance(value, (bool, np.bool_)):
+                value_str = 'true' if value else 'false'
             else:
                 value_str = str(value)
 

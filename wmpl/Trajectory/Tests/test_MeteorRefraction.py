@@ -393,3 +393,8 @@ def testECSVHeaderIsRead(tmp_path):
     _, saved = loadECSVs(sorted(str(path) for path in out_dir.iterdir()), no_prepare=True)
     assert sorted([str(meteor.refraction) for meteor in saved]) \
         == sorted([str(meteor.refraction) for meteor in meteors])
+
+    # Read the saved flags with astropy as YAML booleans
+    flags = [QTable.read(str(path), format='ascii.ecsv').meta.get('refraction_corrected') \
+        for path in sorted(out_dir.iterdir())]
+    assert sorted(flag for flag in flags if flag is not None) == [False, True]
