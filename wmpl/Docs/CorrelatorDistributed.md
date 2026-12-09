@@ -72,12 +72,20 @@ solved there by the parent's own processes. The parent always counts itself as o
 
 ### Giving out work
 
-In every pass, the parent looks at each child in turn. If the child's work folder and its
-`inprogress/` folder are both empty, the parent moves new work into the work folder: candidates into
-`files/candidates/`, simple solutions into `files/phase1/`. It moves at most as many files as the
-child's capacity in the configuration file, at most half of the files waiting on the parent, and at
-most 1000 files if the capacity is unlimited. Work is therefore given out in batches, and a child
-gets a new batch only after it has finished the previous one.
+The parent gives out work in two ways.
+
+When it writes a new candidate or simple solution, it picks a node at random among those which run
+the right stage, have no `stop` file and have room, and writes the file there: into the child's
+`files/candidates/` or `files/phase1/`, or into its own `candidates/` or `phase1/`. A child has room
+while the number of its files waiting and in `inprogress/` is below its capacity (1000 if the
+capacity is unlimited). The parent itself always has room, so new work is spread over the parent
+and the children as it is produced.
+
+In addition, after every bin the parent looks at each child in turn. If the child's work folder and
+its `inprogress/` folder are both empty, the parent moves work waiting on the parent into the child's
+work folder: at most as many files as the child's capacity, at most half of the files waiting on
+the parent, and at most 1000 files if the capacity is unlimited. This keeps an idle child busy when
+the parent has a backlog.
 
 A simple solution which is given to a child is claimed in the parent's database with the child's
 name, so the parent's own processes leave it alone (see [Claims in the
@@ -96,11 +104,13 @@ The child uploads its results in a fixed order, so the parent never sees a resul
 not all there yet:
 
 1. The trajectory folders and, for a simple-solution child, the new `phase1/` files. Each trajectory
-   folder gets a marker file, `.upload_complete`, once all its files are uploaded. Single files are
+   folder gets a marker file, `upload_complete`, once all its files are uploaded. Single files are
    uploaded under a temporary name and renamed when complete. A Monte Carlo child uploads each
    trajectory as soon as it is solved, not at the end of the batch.
-2. For a simple-solution child, copies of its databases, `trajectories-<node>.db` and
-   `observations-<node>.db`, which record the new trajectories and paired observations. A Monte Carlo
+2. For a simple-solution child, copies of its databases, `trajectories-<uuid>.db` and
+   `observations-<uuid>.db`, which record the new trajectories and paired observations. The two
+   copies of one upload share a random `<uuid>`, so a child can leave several pairs if the parent
+   has not imported the earlier ones yet. A Monte Carlo
    child does not send databases, as the parent updates its own database when the solutions arrive.
 3. Last, the child moves each input it has finished into `processed/` (`files/candidates/processed/`
    or `files/phase1/processed/`). This is the receipt which tells the parent that the work is done.
@@ -119,7 +129,7 @@ Before it reads an uploaded file or folder, the parent renames it to a name endi
 only one of them gets each file. If a parent stops in the middle of an import, the claimed files are
 renamed back after one hour, going by the time in the name, and imported again.
 
-A trajectory folder is imported only once it has its `.upload_complete` marker. The rows from a
+A trajectory folder is imported only once it has its `upload_complete` marker. The rows from a
 child's database copy are first added as pending (status `2`, claim owner `importing`) and become
 valid only when the trajectory folder or `phase1/` file they belong to is in place. If the folder
 arrives before the database copy, it waits for it. A pending row is replaced if a newer copy brings
@@ -135,8 +145,11 @@ The parent takes work back from a child in these cases:
 - Files which the child has not downloaded within six hours are moved back to the parent.
 - Files in `inprogress/` are moved back once both the file and the child's `heartbeat` file are
   older than six hours, which means the child has stopped working on them.
-- When a child has a `stop` file, or its capacity is set to 0, the parent moves back all the work
-  which the child has not started.
+- When a child has a `stop` file, the parent moves back all its work at once, both the files
+  waiting and the files in `inprogress/`, even if the child is still solving them.
+- When a child's capacity is set to 0 or its line is removed from the configuration file, the
+  parent moves back only the files the child has not downloaded, and lets the child finish and
+  upload the rest.
 - If a simple solution claimed by a child disappears from all the child's folders without a
   receipt, e.g. because it was deleted by hand, the parent releases the claim and queues the solution
   again.
@@ -267,7 +280,7 @@ claims), and three values separated by commas:
 | Value | Meaning |
 | :--- | :--- |
 | Home directory | The child's home directory on the parent. The parent writes into its `files/` folder. |
-| Capacity | How many files the child gets in one batch. `0` stops giving it work, `-1` means no limit (up to 1000 per batch). |
+| Capacity | How many files the child may hold at a time, waiting and in progress together. `0` stops giving it work, `-1` means no limit (up to 1000). |
 | Stage | `1` for simple solutions, `2` for Monte Carlo. `0` stops giving it work. |
 
 If a child's `files/` folder does not exist or cannot be read by the parent's account, the child gets
@@ -296,9 +309,9 @@ key = ~/.ssh/wmpl
 
 ### Choosing the capacity
 
-The capacity is the size of one batch. A child gets a new batch only when it has finished the
-previous one, so a capacity which takes the child a few hours keeps it busy without holding back
-too much work. As a starting point, a four-core desktop solves about 200 Monte Carlo solutions in a
+The capacity limits how much work a child holds at a time, waiting and in progress together. A
+capacity which takes the child a few hours to solve keeps it busy without holding back too much
+work. As a starting point, a four-core desktop solves about 200 Monte Carlo solutions in a
 few hours, and several times more simple solutions. Watch how long the first batches take and
 adjust.
 
@@ -324,7 +337,7 @@ uses (`using nodes [...]`) and the ones it only drains (`draining nodes [...]`).
 ### Stopping a child
 
 Stop a child with CTRL-C. It creates its `stop` file on the parent and exits, and the parent then
-takes back the work the child has not started. A child also creates the `stop` file when it finishes
+takes back all the work the child had. A child also creates the `stop` file when it finishes
 a single pass without `--auto`.
 
 You can also create `~node1/files/stop` on the parent by hand, to hold a child without stopping it.
@@ -333,8 +346,10 @@ file created by hand; only starting the child again deletes it.
 
 ### Pausing or removing a child
 
-To pause a child, create its `stop` file or set its capacity to 0. Let it finish and upload its
-current batch, and let the parent run one pass to import the results and take back the rest.
+To pause a running child gracefully, set its capacity to 0. The parent takes back the work the child
+has not downloaded, and the child finishes and uploads what it has. A `stop` file pauses the child
+too, but the parent then takes back also the work the child is solving, which may then be solved
+twice; use it for a child which is not running.
 
 To remove a child, set its capacity to 0 or delete its line from `[children]`, wait until the child
 has stopped, and leave `~node1/files/` in place until the parent has imported everything. Then the
@@ -344,11 +359,14 @@ account can be deleted.
 
 The work the child had downloaded stays in `inprogress/` on the parent. The parent takes it back
 after six hours (see [Taking work back](#taking-work-back)). If you know the child is dead and do not
-want to wait, move the files back yourself:
+want to wait, create its `stop` file on the parent:
 
 ``` bash
-mv ~node1/files/phase1/inprogress/*.pickle ~node1/files/phase1/
+sudo -u node1 touch ~node1/files/stop
 ```
+
+At the end of its next bin, the parent takes back all the child's work and releases the claims.
+Starting the child again deletes the `stop` file.
 
 To find out which child solved a trajectory, search the parent's log for the child's name.
 
@@ -362,9 +380,10 @@ To find out which child solved a trajectory, search the parent's log for the chi
 
 ## What to expect
 
-When a child starts, it gets its first batch in the parent's next pass, so the first work can take up
-to one `--autofreq` of the parent to arrive. The results of a batch appear on the parent in the pass
-after they were uploaded. A Monte Carlo child sends each trajectory as soon as it is solved, so its
+A child gets work as soon as the parent writes new candidates or simple solutions, or at the end of
+the parent's next bin if the parent has a backlog, so the first work can take up to one
+`--autofreq` of the parent to arrive. The results of a batch appear on the parent when it next
+imports, at the start of a pass or after a bin. A Monte Carlo child sends each trajectory as soon as it is solved, so its
 results arrive steadily; a simple-solution child sends a whole batch at once.
 
 The parent's log shows the import and the distribution of the work in every pass. If the log says a
@@ -389,7 +408,7 @@ parent's account access](#give-the-parents-account-access).
 Check, in this order: the `stop` file left from the setup, a capacity or
 stage of 0, a stage which does not match what the parent writes (a simple-solution child needs a
 `--mcmode 4` parent, see [Which stages can run on a child](#which-stages-can-run-on-a-child)), and
-whether the child's previous batch is still in its work folder or in `inprogress/`.
+whether the child already holds as many files as its capacity, waiting or in `inprogress/`.
 
 ### A child's backlog keeps growing
 

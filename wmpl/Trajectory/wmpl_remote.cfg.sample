@@ -19,8 +19,8 @@ mode = parent
 #   name = home directory on the parent, capacity, stage
 #
 # home directory: the child's home directory on the parent, which has the files/ folder
-# capacity: how many files the child gets in one batch, 0 gives it no work, -1 means no limit (up to
-#   1000 per batch)
+# capacity: how many files the child may hold at a time, waiting and in progress together, 0 gives it
+#   no work, -1 means no limit (up to 1000)
 # stage: 1 for the simple solutions (needs a --mcmode 4 parent), 2 for the Monte Carlo solutions,
 #   0 gives it no work
 node1 = /home/node1,500,1

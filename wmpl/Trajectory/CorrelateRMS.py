@@ -4364,7 +4364,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         help='Save plots to disk.', action="store_true")
 
     arg_parser.add_argument('-r', '--timerange', metavar='TIME_RANGE', \
-        help="""Only compute the trajectories in the given range of time. The time range should be given in the format: "(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)".""", \
+        help="""Only compute the trajectories in the given range of time. The time range should be given in the format: "(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)". The Monte Carlo stage alone (--mcmode 2) ignores it and solves everything waiting in phase1.""", \
         type=str)
 
     arg_parser.add_argument('-a', '--auto', metavar='PREV_DAYS', type=float, default=None, const=5.0, \

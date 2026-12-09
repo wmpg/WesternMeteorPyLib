@@ -61,9 +61,9 @@ Solving a meteor is done in three stages:
    apart, the stations are between 5 km and `--maxstationdist` apart and in the same region (North
    America, South America, Europe, Australia or New Zealand; stations elsewhere can pair with any
    station), and the intersection of the two planes of the lines of sight gives a plausible meteor:
-   it begins between 50 and 150 km and ends between 20 and 130 km, below where it began, and the
-   average velocities measured by the two stations are between 3 and 73 km/s and differ by no more
-   than `--maxveldiff` percent. A group of paired observations is a candidate, and candidates which
+   it begins between 50 and 150 km and ends between 20 and 130 km, below where it began, the
+   average velocities measured by the two stations differ by no more than `--maxveldiff` percent, and
+   their mean is between 3 and 73 km/s. A group of paired observations is a candidate, and candidates which
    share observations and have radiants within 15 deg of each other are merged.
 2. The simple stage. Each candidate is solved with the trajectory solver without the Monte Carlo
    uncertainty estimation. Stations with large fit errors are rejected (`--minerr`, `--maxerr`) and
@@ -178,8 +178,9 @@ write its candidates to `candidates/`; it solves them right away and writes only
 to `phase1/`, where a `2` process picks them up. A `1` process on its own solves only what a `4`
 process wrote to `candidates/`.
 
-Only the values 0, 1, 2, 3, 4, 5 and 7 are recognised. Any other value runs the full pipeline and
-its log suffix is `MIXED`.
+Only the values 0, 1, 2, 3, 4, 5 and 7 are supported. Other values (e.g. 6) are not changed to a full
+run: the stages whose bits are set are run, which may not make sense, and the log file gets no
+suffix. Do not use them.
 
 ## Input data
 
@@ -504,7 +505,7 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `-u`, `--uncerttime` | Compute the uncertainties by culling the Monte Carlo solutions with a worse timing fit than the line-of-sight solution. Much slower. |
 | `-l`, `--saveplots` | Save the plots of every trajectory. |
 | `-o`, `--enableOSM` | Use OpenStreetMap ground plots. Needs an internet connection. |
-| `-r`, `--timerange` | Process only a time range, given as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. |
+| `-r`, `--timerange` | Process only a time range, given as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. A Monte Carlo process (`--mcmode 2`) ignores it and solves whatever is waiting in `phase1/`. |
 | `-a`, `--auto` | Run continuously over the last `PREV_DAYS` days. `5` if given without a value. |
 | `--autofreq` | Minutes from the start of one pass to the start of the next. `360` by default. |
 | `--mcmode` | Stages to run, see [Operation modes](#operation-modes). `0` (all) by default. |
@@ -541,7 +542,7 @@ the command line to look into the databases.
 | `describe` | Prints the columns of each table |
 | `purge` | Deletes the records in `--timerange` |
 | `execute` | Runs the SQL statement in `--stmt` |
-| `copy` | Copies the paired observations and failed trajectories in `--timerange` from an old `processed_trajectories.json` in `--dir_path` |
+| `copy` | Copies the paired observations, the failed trajectories and the successful trajectories in `--timerange` from an old `processed_trajectories.json` in `--dir_path` |
 
 For example, to count the trajectories in each state:
 
