@@ -293,6 +293,64 @@ def testSavedTrajectoryIsNotCorrectedAgain():
 
 
 
+def testStationAddedLaterIsCorrected():
+    """ A station added to a solved trajectory, as the correlator adds new observations, is corrected when
+        the trajectory is solved again, and the stations corrected before are not corrected again.
+    """
+
+    times, points, _, radiant_eci = straightMeteorPoints()
+    traj = Trajectory(STRAIGHT_JDT_REF, meastype=2, max_toffset=1.0, gravity_correction=False, \
+        monte_carlo=False, show_plots=False, save_results=False, verbose=False, air_rotation=False, \
+        meteor_refraction=True)
+
+    elevations = {}
+    jds = STRAIGHT_JDT_REF + times/86400.0
+    for station_id, lat, lon, ele in STRAIGHT_STATIONS + [FAR_STATION]:
+
+        # Solve without the far station first
+        if station_id == FAR_STATION[0]:
+            traj.run()
+
+        azim, elev = stationAzimAlt(points, jds, lat, lon, ele)
+        stations = np.array([geo2Cartesian(np.radians(lat), np.radians(lon), ele, jd) for jd in jds])
+        dist = np.linalg.norm(points - stations, axis=1)
+
+        # Take a star's refraction out of the meteor's
+        measured = np.copy(elev)
+        for _ in range(5):
+            measured = elev - meteorRefraction(measured, dist, ele)
+
+        traj.infillTrajectory(azim, measured, times, np.radians(lat), np.radians(lon), ele, \
+            station_id=station_id)
+        elevations[station_id] = elev
+
+    traj.run()
+
+    miss = np.linalg.norm(np.cross(points - traj.state_vect_mini, traj.radiant_eci_mini), axis=1)
+    assert np.max(miss) < 0.1
+    for obs in traj.observations:
+        assert np.max(np.abs(obs.elev_data - elevations[obs.station_id])) < np.radians(1.0/3600)
+
+
+
+def testReportSaysOnlyWhatWasCorrected(tmp_path):
+    """ The report says the measurements were raised only if those of some station were, not when every file
+        says no star's refraction was removed.
+    """
+
+    none_removed = {'corrected': False, 'target': None, 'model': None, 'scale': None}
+    refraction = {station[0]: none_removed for station in STRAIGHT_STATIONS + [FAR_STATION]}
+
+    traj, _, _, _ = _solve(True, {}, refraction=refraction)
+    report = traj.saveReport(str(tmp_path), 'none', verbose=False, save_results=False)
+    assert "Measurements raised" not in report
+
+    traj, _, _, _ = _solve(True, {})
+    report = traj.saveReport(str(tmp_path), 'all', verbose=False, save_results=False)
+    assert "Measurements raised" in report
+
+
+
 def testECSVHeaderIsRead(tmp_path):
     """ The ECSV reader keeps what the file says was removed (CroatianMeteorNetwork/RMS#1239), takes a YAML
         null as not given, and gives None for a file which does not say it.

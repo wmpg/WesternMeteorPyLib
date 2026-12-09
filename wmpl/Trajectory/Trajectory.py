@@ -2952,6 +2952,12 @@ def trajNoiseGenerator(traj, noise_sigma):
                 ignore_list=obs.ignore_list, magnitudes=obs.magnitudes, fov_beg=obs.fov_beg, \
                 fov_end=obs.fov_end, obs_id=obs.obs_id, comment=obs.comment)
 
+            # Keep what was removed from the measurements and whether they were corrected for the refraction
+            #   of the meteor, so the noisy measurements are not corrected again
+            traj_mc.observations[-1].refraction = getattr(obs, 'refraction', None)
+            traj_mc.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', \
+                False)
+
             
         # Do not show plots or perform additional optimizations
         traj_mc.verbose = False
@@ -6509,7 +6515,6 @@ class Trajectory(object):
 
         # Correct the measurements once for the refraction of a meteor at its distance
         self.meteor_refraction = meteor_refraction
-        self.meteor_refraction_done = False
 
         # If True, pure geometric uncertainties will be computed and culling of solutions based on cost
         #   function value will not be done
@@ -8617,8 +8622,8 @@ class Trajectory(object):
         out_str += "Reference JD: {:20.12f}\n".format(self.jdt_ref)
         out_str += "Time: " + str(jd2Date(self.orbit.jd_ref, dt_obj=True)) + " UTC\n"
 
-        # Say if the measurements were corrected for the refraction of the meteor
-        if getattr(self, 'meteor_refraction_done', False):
+        # Say if the measurements of any station were corrected for the refraction of the meteor
+        if any(getattr(obs, 'meteor_refraction_applied', False) for obs in self.observations):
             out_str += "Measurements raised from a star's refraction to the meteor's at its distance\n"
 
         out_str += "\n\n"
@@ -10804,8 +10809,10 @@ class Trajectory(object):
         """ Correct the measurements of all stations once for the refraction of a meteor at its distance (see
             meteorRefraction), with the distances along the lines of sight to the given line, and with what
             the file of each station says was removed if it says it (ObservedPoints.refraction). The input
-            measurements are corrected too, so the observations rebuilt from them after a timing update and
-            the Monte Carlo runs keep the correction.
+            measurements are corrected too, and each observation remembers it
+            (ObservedPoints.meteor_refraction_applied), so the observations rebuilt from them after a timing
+            update, the Monte Carlo runs and a saved trajectory solved again keep the correction, while a
+            station added later is corrected.
 
         Arguments:
             params: [ndarray] Line (ECI state vector and radiant vector joined).
@@ -10813,9 +10820,6 @@ class Trajectory(object):
         Return:
             [bool] True if any measurements were corrected now, False if they all already were.
         """
-
-        if getattr(self, 'meteor_refraction_done', False):
-            return False
 
         corrected = False
         for obs in self.observations:
@@ -10851,8 +10855,6 @@ class Trajectory(object):
 
             obs.meteor_refraction_applied = True
             corrected = True
-
-        self.meteor_refraction_done = True
 
         return corrected
 
