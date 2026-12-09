@@ -3682,8 +3682,8 @@ class RMSDataHandle(object):
                     if result_reason is not None:
                         log.warning("not using the upload {:s} of {:s}: {:s}".format(fil, node.nodename, \
                             result_reason))
-                        self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'version', 'phase1'), \
-                            name=fil)
+                        self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'version', \
+                            'phase1'), name=fil)
                         if fil.endswith('_trajectory.pickle'):
                             self._retireQuarantinedImport(files_dir, fil[:-len('_trajectory.pickle')])
                         continue
@@ -3815,13 +3815,14 @@ class RMSDataHandle(object):
                         receipt_tid = extractPhase1TrajId(fil)
                         log.warning('unable to load phase1 receipt {}: {}'.format(fil, e))
 
-                    # Keep the Monte Carlo solution of code which is not accepted out of the archive, keeping its
-                    #   claim, so the input is queued again from the archive (see requeueMissingPhase1Inputs)
+                    # Keep a Monte Carlo solution of code which is not accepted out of the archive and keep
+                    #   its claim, so the input is queued again from the archive (see
+                    #   requeueMissingPhase1Inputs)
                     if receipt_traj is not None:
                         result_reason = self.remote_data_handler.resultRejection(receipt_traj)
                         if result_reason is not None:
-                            log.warning("not using the receipt {:s} of {:s}: {:s}".format(fil, node.nodename, \
-                                result_reason))
+                            log.warning("not using the receipt {:s} of {:s}: {:s}".format(fil, \
+                                node.nodename, result_reason))
                             self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'version', \
                                 'phase1_processed'), name=fil)
                             continue
