@@ -1615,6 +1615,50 @@ class TrajectoryCache(object):
 
 
 
+def openTrajectoryCache(cache_path):
+    """ Open the cache of the loaded trajectories, or continue without it if it cannot be opened.
+
+    Arguments:
+        cache_path: [str] Path to the SQLite file of the cache.
+
+    Return:
+        [TrajectoryCache object] Opened cache, or None if it could not be opened.
+    """
+
+    try:
+        return TrajectoryCache(cache_path)
+
+    except (sqlite3.Error, OSError) as e:
+        print("The trajectory cache {:s} could not be opened, continuing without it: {:s}".format( \
+            cache_path, str(e)))
+        return None
+
+
+
+def finishTrajectoryCache(traj_cache):
+    """ Remove the trajectories which were not loaded in this cycle from the cache and close it. A failure of
+        the cache is only reported, so the auto mode continues.
+
+    Arguments:
+        traj_cache: [TrajectoryCache object] Cache of the stripped trajectories.
+    """
+
+    try:
+        n_removed = traj_cache.pruneUnused()
+        print("Removed {:d} trajectories from the cache which were not loaded in this cycle".format( \
+            n_removed))
+
+    except sqlite3.Error as e:
+        print("The trajectory cache could not be pruned: {:s}".format(str(e)))
+
+    try:
+        traj_cache.close()
+
+    except sqlite3.Error as e:
+        print("The trajectory cache could not be closed: {:s}".format(str(e)))
+
+
+
 def loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=None):
     """ Load a trajectory pickle file and strip it, or take it from the cache if the file did not change.
 
@@ -2571,7 +2615,7 @@ if __name__ == "__main__":
             # Open the cache of the loaded trajectories
             traj_cache = None
             if cml_args.cache is not None:
-                traj_cache = TrajectoryCache(cml_args.cache)
+                traj_cache = openTrajectoryCache(cml_args.cache)
 
             # Generate the latest plots
             generateAutoPlotsAndReports(cml_args.dir_path, traj_quality_params, prev_sols=prev_sols, 
@@ -2579,10 +2623,7 @@ if __name__ == "__main__":
 
             # Keep only the trajectories loaded in this cycle in the cache
             if traj_cache is not None:
-                n_removed = traj_cache.pruneUnused()
-                print("Removed {:d} trajectories from the cache which were not loaded in this cycle".format( \
-                    n_removed))
-                traj_cache.close()
+                finishTrajectoryCache(traj_cache)
 
 
 

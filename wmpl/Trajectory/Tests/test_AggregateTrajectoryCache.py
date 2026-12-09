@@ -15,7 +15,8 @@ import sqlite3
 import pytest
 
 import wmpl.Trajectory.AggregateAndPlot as aggregate
-from wmpl.Trajectory.AggregateAndPlot import TrajectoryCache, loadTrajectoryPickles, writeOrbitSummaryFile
+from wmpl.Trajectory.AggregateAndPlot import TrajectoryCache, finishTrajectoryCache, \
+    loadTrajectoryPickles, openTrajectoryCache, writeOrbitSummaryFile
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeStraightMeteor
 from wmpl.Utils.Pickling import savePickle
 from wmpl.Utils.TrajConversions import jd2Date
@@ -204,6 +205,21 @@ def testUnreadableCacheFallsBackToThePickles(tmp_path, solvedTrajectory):
     assert traj_cache.n_read == 2*N_TRAJS
 
     traj_cache.dbhandle.close()
+
+
+
+def testFailingCacheDoesNotStopTheAutoMode(tmp_path, solvedTrajectory):
+    """ Check that a cache which cannot be opened, pruned or closed only reports the failure. """
+
+    # A cache file in a folder which is a file cannot be opened
+    blocker = tmp_path/"blocker"
+    blocker.write_text("")
+    assert openTrajectoryCache(str(blocker/"cache.db")) is None
+
+    # A cache whose table is gone cannot be pruned, and the failure is reported
+    traj_cache = openTrajectoryCache(str(tmp_path/"cache.db"))
+    traj_cache.dbhandle.execute("drop table trajectories")
+    finishTrajectoryCache(traj_cache)
 
 
 
