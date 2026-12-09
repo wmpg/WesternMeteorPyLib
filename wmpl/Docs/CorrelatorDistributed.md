@@ -66,7 +66,7 @@ What a child can get depends on what the parent writes to files:
   [Correlator.md](Correlator.md#three-processes)).
 
 Work which no child takes, e.g. because all children are full or stopped, stays on the parent and is
-solved there by the parent's own processes. The parent always counts itself as one of the nodes.
+solved there by the parent's own processes.
 
 ## How the files move
 
@@ -74,12 +74,12 @@ solved there by the parent's own processes. The parent always counts itself as o
 
 The parent gives out work in two ways.
 
-When it writes a new candidate or simple solution, it picks a node at random among those which run
-the right stage, have no `stop` file and have room, and writes the file there: into the child's
-`files/candidates/` or `files/phase1/`, or into its own `candidates/` or `phase1/`. A child has room
-while the number of its files waiting and in `inprogress/` is below its capacity (1000 if the
-capacity is unlimited). The parent itself always has room, so new work is spread over the parent
-and the children as it is produced.
+When it writes a new candidate or simple solution, it picks a child at random among those which
+run the right stage, have no `stop` file and have room, and writes the file into the child's
+`files/candidates/` or `files/phase1/`. A child has room while the number of its files waiting and
+in `inprogress/` is below its capacity (1000 if the capacity is unlimited). Only if no child has
+room is the file written to the parent's own `candidates/` or `phase1/`, where the parent's own
+processes solve it. So while the children have room, they get all the new work.
 
 In addition, after every bin the parent looks at each child in turn. If the child's work folder and
 its `inprogress/` folder are both empty, the parent moves work waiting on the parent into the child's
@@ -203,7 +203,7 @@ The folders are used like this:
     |-- candidates/        candidates given to this child
     |   |-- inprogress/    candidates the child has downloaded
     |   `-- processed/     receipts of the candidates the child has solved
-    |-- phase1/            simple solutions, given to a Monte Carlo child or uploaded by a simple-solution child
+    |-- phase1/            simple solutions, for a Monte Carlo child or from a simple-solution child
     |   |-- inprogress/    simple solutions the child has downloaded
     |   `-- processed/     receipts of the simple solutions the child has solved
     |-- trajectories/      solved trajectories uploaded by the child
@@ -380,11 +380,11 @@ To find out which child solved a trajectory, search the parent's log for the chi
 
 ## What to expect
 
-A child gets work as soon as the parent writes new candidates or simple solutions, or at the end of
-the parent's next bin if the parent has a backlog, so the first work can take up to one
-`--autofreq` of the parent to arrive. The results of a batch appear on the parent when it next
-imports, at the start of a pass or after a bin. A Monte Carlo child sends each trajectory as soon as it is solved, so its
-results arrive steadily; a simple-solution child sends a whole batch at once.
+A child gets work as soon as the parent writes new candidates or simple solutions, or at the end of the
+parent's next bin if the parent has a backlog, so the first work can take up to one `--autofreq` of the
+parent to arrive. The results of a batch appear on the parent when it next imports, at the start of a
+pass or after a bin. A Monte Carlo child sends each trajectory as soon as it is solved, so its results
+arrive steadily; a simple-solution child sends a whole batch at once.
 
 The parent's log shows the import and the distribution of the work in every pass. If the log says a
 child is skipped, the parent cannot see its `files/` folder (see [Troubleshooting](#troubleshooting)).

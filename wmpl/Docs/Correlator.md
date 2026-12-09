@@ -63,8 +63,10 @@ Solving a meteor is done in three stages:
    station), and the intersection of the two planes of the lines of sight gives a plausible meteor:
    it begins between 50 and 150 km and ends between 20 and 130 km, below where it began, the
    average velocities measured by the two stations differ by no more than `--maxveldiff` percent, and
-   their mean is between 3 and 73 km/s. A group of paired observations is a candidate, and candidates which
-   share observations and have radiants within 15 deg of each other are merged.
+   their mean is between 3 and 73 km/s. A group of paired observations is a candidate. Candidates
+   which begin within `--maxtoffset` seconds of each other and share two or more observations are
+   merged; candidates which share only one observation are merged only if their radiants are within
+   15 deg of each other.
 2. The simple stage. Each candidate is solved with the trajectory solver without the Monte Carlo
    uncertainty estimation. Stations with large fit errors are rejected (`--minerr`, `--maxerr`) and
    the solution is redone. Solutions with a convergence angle below 3 deg between the stations are
@@ -348,9 +350,9 @@ bit more than the number of cores. The Monte Carlo stage is usually the bottlene
 of the cores. If its queue (`phase1/`) keeps growing from pass to pass, it needs more cores or
 [child nodes](CorrelatorDistributed.md).
 
-`--maxtrajs` limits how many simple solutions the `2` process takes in one pass in `--auto` mode.
-The default of 1000 is fine on a single server. A lower value makes each Monte Carlo pass shorter, so a trajectory waiting
-for new observations is released sooner.
+`--maxtrajs` limits how many simple solutions the `2` process takes in one pass in `--auto` mode. The
+default of 1000 is fine on a single server. A lower value makes each Monte Carlo pass shorter, so a
+trajectory waiting for new observations is released sooner.
 
 ### Three processes
 
