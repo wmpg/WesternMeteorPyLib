@@ -39,7 +39,7 @@ from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
     MAX_REMOTE_CHILD_CAPACITY, makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
-    makeDispatchedCandName, stripDispatchToken
+    makeDispatchedCandName, stripDispatchToken, readCodeSince
 from wmpl.Trajectory.SolverVersion import SOLVER_VERSION
 
 ### CONSTANTS ###
@@ -3337,7 +3337,7 @@ class RMSDataHandle(object):
 
 
 
-    def _rejectOutdatedNode(self, node, files_dir, reason, report):
+    def _rejectOutdatedNode(self, node, files_dir, reason, report, before=None):
         """ Keep the results of a node whose code the parent does not accept out of the archive, see
             RemoteDataHandler.nodeRejection(). Its solutions and databases are quarantined, and the inputs it
             finished are taken back, so they are solved again.
@@ -3347,10 +3347,23 @@ class RMSDataHandle(object):
             files_dir: [str] The 'files' folder of the node on the parent.
             reason: [str] Why the results of the node are not accepted.
             report: [dict] Report of the node the reason is about, or None.
+
+        Keyword arguments:
+            before: [float] Reject only the uploads made before this time (Unix time), i.e. by earlier code
+                of the node, which is otherwise accepted. All uploads if None, None by default.
         """
 
-        # Warn once per pass for each node
-        if node.nodename not in self.outdated_nodes_warned:
+        # Reject an upload only if it was made before the given time
+        def _old(path):
+            if before is None:
+                return True
+            try:
+                return os.path.getmtime(path) < before
+            except OSError:
+                return False
+
+        # Warn once per pass for each rejected node
+        if (before is None) and (node.nodename not in self.outdated_nodes_warned):
             self.outdated_nodes_warned.add(node.nodename)
             report = report or {}
             log.warning("results of node {:s} are not accepted: {:s} (branch {:s}, origin {:s}); its " \
@@ -3359,33 +3372,40 @@ class RMSDataHandle(object):
 
         version_dir = os.path.join(files_dir, 'rejected', 'version')
 
-        # Quarantine the uploaded trajectory folders and database snapshots
+        # Quarantine the uploaded trajectory folders (judged by their completion marker, uploaded last) and
+        #   database snapshots
         remote_trajdir = os.path.join(files_dir, 'trajectories')
         if os.path.isdir(remote_trajdir):
             for traj in os.listdir(remote_trajdir):
-                if os.path.isdir(os.path.join(remote_trajdir, traj)):
-                    self._quarantineBadUpload(os.path.join(remote_trajdir, traj), \
-                        os.path.join(version_dir, 'trajectories'), name=traj)
+                traj_path = os.path.join(remote_trajdir, traj)
+                if os.path.isdir(traj_path) and ((before is None) \
+                    or _old(os.path.join(traj_path, UPLOAD_COMPLETE_MARKER))):
+                    self._quarantineBadUpload(traj_path, os.path.join(version_dir, 'trajectories'), name=traj)
         for db_path in glob.glob(os.path.join(files_dir, 'trajectories*.db*')) \
             + glob.glob(os.path.join(files_dir, 'observations*.db*')):
-            self._quarantineBadUpload(db_path, os.path.join(version_dir, 'databases'))
+            if _old(db_path):
+                self._quarantineBadUpload(db_path, os.path.join(version_dir, 'databases'))
 
         # Quarantine the phase1 solutions of a node in the simple stage, which are its results
         if node.mode == MCMODE_PHASE1:
             for ph1_path in glob.glob(os.path.join(files_dir, 'phase1', '*.pickle')):
-                self._quarantineBadUpload(ph1_path, os.path.join(version_dir, 'phase1'))
+                if _old(ph1_path):
+                    self._quarantineBadUpload(ph1_path, os.path.join(version_dir, 'phase1'))
 
         # Take back the candidates the node finished, which are its unchanged inputs, so they are solved again
         if node.mode in (MCMODE_PHASE1, 0):
             for full_name in glob.glob(os.path.join(files_dir, 'candidates', 'processed', '*.pickle')):
-                src_path, src_name = os.path.split(full_name)
-                self._returnCandInput(src_path, src_name)
+                if _old(full_name):
+                    src_path, src_name = os.path.split(full_name)
+                    self._returnCandInput(src_path, src_name)
 
         # Quarantine the Monte Carlo solutions the node gives as receipts, and queue the inputs again from
         #   the archive, as the receipts are not the original inputs
         if node.mode in (MCMODE_PHASE2, 0):
             receipt_jds = []
             for full_name in glob.glob(os.path.join(files_dir, 'phase1', 'processed', '*.pickle')):
+                if not _old(full_name):
+                    continue
                 try:
                     receipt_jds.append(float(loadPickle(*os.path.split(full_name)).jdt_ref))
                 except Exception:
@@ -3424,6 +3444,14 @@ class RMSDataHandle(object):
             if reason is not None:
                 self._rejectOutdatedNode(node, files_dir, reason, report)
                 continue
+
+            # Use the uploads only once the node has recorded when its code changed, rejecting the uploads
+            #   made before that by earlier code
+            since, since_report = readCodeSince(files_dir)
+            if (since is None) or (since_report != report):
+                log.info("waiting for node {:s} to record the change of its code".format(node.nodename))
+                continue
+            self._rejectOutdatedNode(node, files_dir, None, report, before=since)
 
             self._recoverStaleImports(files_dir)
 
@@ -4183,6 +4211,10 @@ class RMSDataHandle(object):
             reject_dir = self.discardRejectedWork()
             log.warning("the local work was done by other code than the code which runs now, it was moved to " \
                 "{:s} and is not uploaded".format(reject_dir))
+
+            # Put the inputs of the discarded work back into the queue on the parent
+            if self.remote_data_handler is not None:
+                self.remote_data_handler.returnInProgress()
 
         writeTextAtomic(stamp_path, json.dumps(current))
 

@@ -29,7 +29,7 @@ from wmpl.Utils.TrajConversions import datetime2JD
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
     makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
     makeDispatchedCandName, stripDispatchToken, SOLVER_VERSION_FILE, MIN_SOLVER_VERSION_FILE, \
-    VERSION_NOTICE_FILE, OfficialCommitChecker, noticeKey
+    VERSION_NOTICE_FILE, OfficialCommitChecker, noticeKey, CODE_SINCE_FILE
 from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION
 
 
@@ -114,6 +114,7 @@ def officialChildCode(monkeypatch):
 
     monkeypatch.setattr(rdh_mod, 'wmplGitInfo', lambda: {'commit': OFFICIAL_TEST_COMMIT, 'branch': 'master', \
         'origin': 'https://example.org/wmpl.git', 'dirty': False})
+    monkeypatch.setattr(rdh_mod, 'SOLVER_VERSION', SOLVER_VERSION)
 
 
 
@@ -136,9 +137,16 @@ def _reportVersion(home, version, commit=OFFICIAL_TEST_COMMIT, dirty=False):
         return
 
     os.makedirs(os.path.dirname(version_path), exist_ok=True)
+    report = {'solver_version': version, 'commit': commit, 'branch': 'master', \
+        'origin': 'https://example.org/wmpl.git', 'dirty': dirty}
     with open(version_path, 'w') as f:
-        json.dump({'solver_version': version, 'commit': commit, 'branch': 'master', \
-            'origin': 'https://example.org/wmpl.git', 'dirty': dirty}, f)
+        json.dump(report, f)
+
+    # The code has run since long before the uploads of the test
+    since_path = os.path.join(home, 'files', CODE_SINCE_FILE)
+    with open(since_path, 'w') as f:
+        json.dump(report, f)
+    os.utime(since_path, (1.0, 1.0))
 
 
 
@@ -3338,3 +3346,126 @@ def testNoticeIsAboutTheReportOfTheVerdict(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testUploadsOfEarlierCodeAreNotUsed(tmp_path, monkeypatch):
+    """ Uploads staged on the parent before a child changed its code are not used, even though the new
+        code is accepted, and their inputs are solved again; uploads made since are used.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    dh.remote_data_handler.nodes[-1].capacity = 0
+    files_dir = os.path.join(home, 'files')
+
+    # Two solutions in the archive, both taken by the child for the Monte Carlo stage
+    jdt = 2461000.5
+    longnames = ['20261201_040000.000_CA', '20261201_050000.000_CA']
+    for i, longname in enumerate(longnames):
+        rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+            longname[:15] + '_trajectory.pickle')
+        tdir = os.path.dirname(os.path.join(dh.output_dir, rel))
+        os.makedirs(tdir, exist_ok=True)
+        savePickle(_fakeTraj('MC{:d}'.format(i), longname, jdt_ref=jdt + i/100), tdir, os.path.basename(rel))
+        _addTrajRow(dh, 'MC{:d}'.format(i), jdt + i/100, status=1, phase_1_only=1, rel_path=rel)
+        assert dh.trajectory_db.markBeingProcessed('MC{:d}'.format(i), owner='node2') is True
+
+    # The first one is uploaded an hour before the code of the child changed, and the receipt of the second
+    #   one, whose Monte Carlo run failed, after the change
+    for i, longname in enumerate(longnames):
+        mc_traj = _fakeTraj('MC{:d}'.format(i), longname, jdt_ref=jdt + i/100, phase_1_only=(i == 1))
+        if i == 0:
+            upload_dir = os.path.join(files_dir, 'trajectories', longname)
+            os.makedirs(upload_dir)
+            savePickle(mc_traj, upload_dir, longname[:15] + '_trajectory.pickle')
+            open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+        receipt_name = makeDispatchedPhase1Name(longname + '_trajectory.pickle', 'MC{:d}'.format(i))
+        savePickle(mc_traj, os.path.join(files_dir, 'phase1', 'processed'), receipt_name)
+
+    since = time.time() - 1800
+    os.utime(os.path.join(files_dir, CODE_SINCE_FILE), (since, since))
+    old_receipt = makeDispatchedPhase1Name(longnames[0] + '_trajectory.pickle', 'MC0')
+    for path in [os.path.join(files_dir, 'trajectories', longnames[0], UPLOAD_COMPLETE_MARKER), \
+            os.path.join(files_dir, 'phase1', 'processed', old_receipt)]:
+        os.utime(path, (since - 3600, since - 3600))
+
+    dh.moveUploadedData()
+
+    # The upload of the earlier code is quarantined and its input queued again from the archive, to the
+    #   child, whose new code is accepted
+    assert os.listdir(os.path.join(files_dir, 'rejected', 'version', 'trajectories')) == [longnames[0]]
+    assert os.listdir(os.path.join(files_dir, 'rejected', 'version', 'phase1_processed')) == [old_receipt]
+    assert any('MC0' in name for name in os.listdir(os.path.join(files_dir, 'phase1')))
+
+    # The receipt of the new code is used
+    assert os.listdir(os.path.join(files_dir, 'trajectories')) == []
+    assert len(os.listdir(os.path.join(dh.phase1_dir, 'processed'))) == 1
+    assert dh.trajectory_db.getTrajStatus('MC1') == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testParentWaitsForTheRecordOfACodeChange(tmp_path):
+    """ The parent uses no uploads of a child whose record of its last code change is not about the code it
+        reports, as the child is between writing the two.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    files_dir = os.path.join(home, 'files')
+
+    upload_dir = os.path.join(files_dir, 'trajectories', '20261201_040000.000_CA')
+    os.makedirs(upload_dir)
+    savePickle(_fakeTraj('X', '20261201_040000.000_CA', phase_1_only=False), upload_dir, \
+        '20261201_040000_trajectory.pickle')
+    open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    with open(os.path.join(files_dir, CODE_SINCE_FILE), 'w') as f:
+        json.dump({'solver_version': SOLVER_VERSION, 'commit': 'c'*40, 'dirty': False}, f)
+
+    dh.moveUploadedData()
+    assert os.listdir(os.path.join(files_dir, 'trajectories')) == ['20261201_040000.000_CA']
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testChildRecordsCodeChangesAndReturnsItsWork(tmp_path, monkeypatch):
+    """ A child records a change of its code on the parent only when the code changes, and puts the inputs
+        it took back into its queue when it sets its work aside.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    files_dir = os.path.join(home, 'files')
+    rh, cout = _makeChild(base, 'node2', home)
+
+    # The child runs other code than the one recorded
+    rh.collectRemoteData('phase1', cout)
+    since_path = os.path.join(files_dir, CODE_SINCE_FILE)
+    recorded = json.load(open(since_path))
+    assert recorded['commit'] == OFFICIAL_TEST_COMMIT
+    assert recorded['branch'] == 'master'
+    first = os.path.getmtime(since_path)
+
+    # The same code is not recorded again
+    os.utime(since_path, (first - 100, first - 100))
+    rh.collectRemoteData('phase1', cout)
+    assert os.path.getmtime(since_path) == first - 100
+
+    # Inputs the child took go back into its queue
+    name = '20261201_000000.000_CA__tid_A_trajectory.pickle'
+    savePickle(_fakeTraj('A', '20261201_000000.000_CA'), os.path.join(files_dir, 'phase1', 'inprogress'), name)
+    rh.returnInProgress()
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', name))
+    assert os.listdir(os.path.join(files_dir, 'phase1', 'inprogress')) == []

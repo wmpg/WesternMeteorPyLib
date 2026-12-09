@@ -216,9 +216,12 @@ WMPL had local changes, and the report gives them too.
 The parent judges the uploads of a child by the code the child reports, so a child uploads only work
 done by that code. It keeps the code which did its local work in `work_code.json` in its output
 folder, and when it starts with other code, e.g. after an update, it moves the work which waits to be
-uploaded into `rejected_version/` in its output folder and clears its databases before it uploads
-anything. The parent takes back the inputs of that work and solves them again. Like the flag for local
-changes, this relies on the operators of the children not to work around it.
+uploaded into `rejected_version/` in its output folder, clears its databases and puts the inputs it
+had taken back into its queue on the parent, before it uploads anything. The first time it connects
+with new code, it also writes `files/code_since.json`, and the parent does not use what the child
+uploaded before that file was written: it quarantines those uploads and solves their inputs again.
+Until the child has written the file for the code it reports, the parent waits with its uploads. Like
+the flag for local changes, this relies on the operators of the children not to work around it.
 
 If a child is rejected, the parent gives it no new work, takes back everything it holds, and does
 not use anything it uploads: the solutions and database copies go to `files/rejected/version/`, and
