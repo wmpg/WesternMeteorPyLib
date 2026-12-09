@@ -324,6 +324,14 @@ def saveECSV(dir_path, meteor_observations,
             'fov_vert': fov_vert,                          # Vertical extent of the field of view, decimal degrees
            }
 
+        # Keep what the astrometry removed from the directions, if it is known (CroatianMeteorNetwork/RMS#1239)
+        refraction = getattr(meteor, 'refraction', None)
+        if refraction is not None:
+            meta_dict['refraction_corrected'] = 'true' if refraction['corrected'] else 'false'
+            for key in ('target', 'model', 'scale'):
+                if refraction['corrected'] and (refraction.get(key) is not None):
+                    meta_dict['refraction_' + key] = refraction[key]
+
                 # Write the header
         out_str = """# %ECSV 0.9
 # ---

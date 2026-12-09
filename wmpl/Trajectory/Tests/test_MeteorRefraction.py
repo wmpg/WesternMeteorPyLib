@@ -381,3 +381,15 @@ def testECSVHeaderIsRead(tmp_path):
     assert meteors[0].refraction == {'corrected': True, 'target': 'star', 'model': 'bennett', 'scale': 0.96}
     assert meteors[1].refraction is None
     assert meteors[2].refraction == {'corrected': False, 'target': None, 'model': None, 'scale': None}
+
+    # Keep the keys when the observations are saved again
+    from wmpl.Formats.ECSV import saveECSV
+    for meteor in meteors:
+        meteor.x_data = np.linspace(300.0, 500.0, 5)
+        meteor.y_data = np.linspace(200.0, 300.0, 5)
+    out_dir = tmp_path/'saved'
+    out_dir.mkdir()
+    saveECSV(str(out_dir), meteors)
+    _, saved = loadECSVs(sorted(str(path) for path in out_dir.iterdir()), no_prepare=True)
+    assert sorted([str(meteor.refraction) for meteor in saved]) \
+        == sorted([str(meteor.refraction) for meteor in meteors])
