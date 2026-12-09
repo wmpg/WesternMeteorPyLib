@@ -172,6 +172,9 @@ class ObservedPoints(object):
         # Store the number of measurement
         self.kmeas = len(self.time_data)
 
+        # Calculate JD of each point
+        self.JD_data = self.jdt_ref + self.time_data/86400.0
+
         # Station info
         self.lat = lat
         self.lon = lon
@@ -342,10 +345,6 @@ class ObservedPoints(object):
 
         
 
-        # Keep the Julian dates at which the lines of sight and the station positions are converted to ECI, as
-        #   JD_data follows the time offsets estimated later
-        self.eci_jd = self.jdt_ref + self.time_data/86400.0
-
         # Calculate equatorial coordinates
         self.calcEquatorial()
 
@@ -453,53 +452,6 @@ class ObservedPoints(object):
         # plt.show()
 
         # ###
-
-
-
-    @property
-    def JD_data(self):
-        """ Julian date of each point, computed on access so that it follows the shifts of time_data. """
-
-        return self.jdt_ref + self.time_data/86400.0
-
-
-
-    def __getstate__(self):
-        """ Store JD_data in the pickle as well, so the observations can be read by older versions of WMPL,
-            which keep it as an attribute. When the pickle is loaded, the property takes precedence over it.
-        """
-
-        state = self.__dict__.copy()
-        state['JD_data'] = self.JD_data
-
-        return state
-
-
-
-    def __setstate__(self, state):
-        """ Load the observations from a pickle. Older versions of WMPL kept JD_data as an attribute, and did
-            not always move jdt_ref of the observations with their times, so jdt_ref is moved to give the
-            stored Julian dates.
-
-        Arguments:
-            state: [dict] Attributes of the observations.
-        """
-
-        jd_data = state.pop('JD_data', None)
-        self.__dict__.update(state)
-
-        if (jd_data is None) or (self.__dict__.get('time_data') is None) or (len(jd_data) == 0):
-            return
-
-        # Move the reference Julian date by the difference to the stored Julian dates, if it is larger than
-        #   the resolution of a Julian date
-        jd_diff = np.median(np.asarray(jd_data) - (self.jdt_ref + np.asarray(self.time_data)/86400.0))
-        if 86400*abs(jd_diff) > 1e-4:
-            self.jdt_ref = self.jdt_ref + jd_diff
-
-        # Observations pickled before the epoch of the ECI vectors was kept have it in JD_data
-        if 'eci_jd' not in self.__dict__:
-            self.eci_jd = np.asarray(jd_data)
 
 
 
@@ -2890,9 +2842,8 @@ def trajNoiseGenerator(traj, noise_sigma):
             azim_noise_list = []
             elev_noise_list = []
 
-            # Go through all ECI unit vectors of measurement LoS, add the noise and calculate alt/az coords at
-            #   the Julian dates the vectors were computed at
-            for jd, rhat in zip(getattr(obs, 'eci_jd', obs.JD_data), obs.meas_eci_los):
+            # Go through all ECI unit vectors of measurement LoS, add the noise and calculate alt/az coords
+            for jd, rhat in zip(obs.JD_data, obs.meas_eci_los):
 
                 # Unit vector pointing from the station to the meteor observation point in ECI coordinates
                 rhat = vectNorm(rhat)
@@ -8168,10 +8119,9 @@ class Trajectory(object):
             drops = self.dropAcrossPath(observations, obs, state_vect, radiant_eci, t0) \
                 if self.gravity_correction else None
 
-            # Go through all individual position measurement from each site, converting the directions at the
-            #   Julian dates the ECI geometry was computed at
-            for i, (t, jd, stat, meas) in enumerate(zip(obs.time_data, getattr(obs, 'eci_jd', obs.JD_data), \
-                obs.stat_eci_los, obs.meas_eci_los)):
+            # Go through all individual position measurement from each site
+            for i, (t, jd, stat, meas) in enumerate(zip(obs.time_data, obs.JD_data, obs.stat_eci_los, \
+                obs.meas_eci_los)):
 
                 # Calculate closest points of approach (observed line of sight to radiant line)
                 _, rad_cpa, _ = findClosestPoints(stat, meas, state_vect, radiant_eci)
@@ -8464,9 +8414,6 @@ class Trajectory(object):
                     # Handle class-specific things
                     if class_name == "ObservedPoints":
                         key_name += "." + d[key].station_id
-
-                        # Write the Julian dates of the points, which are computed from their times
-                        d[key].__dict__['JD_data'] = d[key].JD_data
 
                     elif class_name == "PlaneIntersection":
                         key_name += "." + d[key].obs1.station_id + "_" + d[key].obs2.station_id
@@ -10669,10 +10616,8 @@ class Trajectory(object):
         # Normalize all station times so the earliest observation starts at 0 s
         if t0 != 0.0:
 
-            # Move the time origin of each station too, so the absolute time of each point is unchanged
             for obs in self.observations:
                 obs.time_data = obs.time_data - t0
-                obs.jdt_ref = obs.jdt_ref + t0/86400.0
 
                 # Shift excluded time ranges to match the updated time origin
                 if getattr(obs, 'excluded_time', None) is not None:
@@ -11327,7 +11272,7 @@ class Trajectory(object):
             orig_obs_work = copy.deepcopy(_orig_obs)
             for obs_o, obs_n in zip(orig_obs_work, self.observations):
                 obs_o.time_data = np.copy(obs_n.time_data)
-                obs_o.jdt_ref = self.jdt_ref
+                obs_o.JD_data = self.jdt_ref + obs_o.time_data/86400.0
                 obs_o.ignore_station = obs_n.ignore_station
                 obs_o.ignore_list = np.copy(obs_n.ignore_list)
                 if self.meastype == 2:
@@ -11441,7 +11386,6 @@ class Trajectory(object):
             if _mc_run and (noisy_obs_backup is not None):
                 for obs_o, obs_n in zip(self.observations, noisy_obs_backup):
                     obs_n.time_data = np.copy(obs_o.time_data)
-                    obs_n.jdt_ref = obs_o.jdt_ref
                 orig_obs_work = list(self.observations)
                 self.observations = noisy_obs_backup
 
@@ -11472,7 +11416,7 @@ class Trajectory(object):
             self._reinitObservations(weights=weights, incident_angles=self.incident_angles)
         else:
             for obs in self.observations:
-                obs.jdt_ref = self.jdt_ref
+                obs.JD_data = self.jdt_ref + obs.time_data/86400.0
 
         self.time_diffs_final = cum_offsets
         self.drag_timing_fit = drag_fit
@@ -11931,11 +11875,12 @@ class Trajectory(object):
             # Replace the noisy observations with original observations
             self.observations = _orig_obs
 
-            # Keep the times of the noisy observations and their origin, which the normalization of the times
-            #   moved and the run after the timing estimation updated
-            for obs, obs_noise in zip(self.observations, self.obs_noisy):
-                obs.time_data = np.copy(obs_noise.time_data)
-                obs.jdt_ref = obs_noise.jdt_ref
+
+            # If this is the run of recalculating the parameters after updating the timing, preserve the
+            # timing as well
+            if _rerun_timing:
+                for obs, obs_noise in zip(self.observations, self.obs_noisy):
+                    obs.time_data = np.copy(obs_noise.time_data)
 
 
         # Calculate velocity at each point
@@ -12055,7 +12000,6 @@ class Trajectory(object):
                     # Keep the updated timings
                     for obs, obs_noise in zip(self.observations, self.obs_noisy):
                         obs_noise.time_data = np.copy(obs.time_data)
-                        obs_noise.jdt_ref = obs.jdt_ref
 
                     # Switch back to noisy observations, but with updated timing
                     self.observations = self.obs_noisy
@@ -12117,7 +12061,6 @@ class Trajectory(object):
             # Keep the updated timings
             for obs, obs_noise in zip(self.observations, self.obs_noisy):
                 obs.time_data = np.copy(obs_noise.time_data)
-                obs.jdt_ref = obs_noise.jdt_ref
 
 
         # Compute the geometry at the times moved by the second pass of the timing fit, and the lengths and
