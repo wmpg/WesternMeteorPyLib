@@ -3341,46 +3341,89 @@ class RMSDataHandle(object):
 
 
 
-    def _payloadTrajId(self, path):
-        """ Read the trajectory ID of an uploaded trajectory folder or phase1 pickle.
+    def _payloadIdentity(self, path):
+        """ Read the trajectory ID and the observations of an uploaded trajectory folder or phase1 pickle.
 
         Arguments:
             path: [str] Trajectory folder or pickle.
 
         Return:
-            [str] Trajectory ID, or None if it cannot be read.
+            (traj_id, obs_ids):
+                - traj_id: [str] Trajectory ID, or None if it cannot be read.
+                - obs_ids: [set] IDs of the used and ignored observations, or None if they cannot be read.
         """
 
         try:
             if os.path.isdir(path):
                 names = [name for name in os.listdir(path) if name.endswith('_trajectory.pickle')]
                 if not names:
-                    return None
+                    return None, None
                 path = os.path.join(path, names[0])
-            return getattr(loadPickle(*os.path.split(path)), 'traj_id', None)
+            traj = loadPickle(*os.path.split(path))
         except Exception:
-            return None
+            return None, None
+
+        obs_ids = list(getattr(traj, 'obs_ids', None) or []) + list(getattr(traj, 'ign_obs_ids', None) or [])
+        return getattr(traj, 'traj_id', None), (set(obs_ids) if obs_ids else None)
 
 
 
-    def _deleteQuarantinedImport(self, folder_name, traj_id):
-        """ Delete the pending imported row of a quarantined payload of code which is not accepted, matching
-            the trajectory ID of the payload, so pending rows of other solutions in the same folder are kept,
-            and free its observations.
+    def _payloadPendingOnAnyNode(self, folder_name):
+        """ Check if a payload of a trajectory folder still waits to be imported on any node.
 
         Arguments:
             folder_name: [str] Name of the trajectory folder.
-            traj_id: [str] Trajectory ID of the payload, or None if it could not be read, in which case
-                nothing is deleted.
+
+        Return:
+            [bool] True if a node holds a payload of the folder.
         """
 
-        if (self.trajectory_db is None) or (traj_id is None):
+        pending_names = [folder_name, folder_name + '_trajectory.pickle']
+        for node in self.remote_data_handler.getAllRemoteNodes():
+            for sub_dir in ['trajectories', 'phase1']:
+                try:
+                    entries = os.listdir(os.path.join(node.dirpath, 'files', sub_dir))
+                except OSError:
+                    continue
+                if any((entry == name) or entry.startswith(name + '.importing_') for entry in entries \
+                    for name in pending_names):
+                    return True
+
+        return False
+
+
+
+    def _deleteQuarantinedImport(self, folder_name, traj_id, obs_ids):
+        """ Delete the pending imported row of a quarantined payload of code which is not accepted, and free
+            its observations. A row is deleted only if it is the solution of the payload, with the same
+            trajectory ID and observations, so pending rows of other solutions in the same folder are kept.
+            If the payload cannot be read, a row is deleted only if no payload of the folder is left on any
+            node and none is installed.
+
+        Arguments:
+            folder_name: [str] Name of the trajectory folder.
+            traj_id: [str] Trajectory ID of the payload, or None if it could not be read.
+            obs_ids: [set] Used and ignored observations of the payload, or None if they could not be read.
+        """
+
+        if self.trajectory_db is None:
             return
 
-        for row_id, _, obs_ids in self.trajectory_db.getImportingTrajectories(folder_name):
-            if (row_id == traj_id) and self.trajectory_db.deleteImportedTrajectory(row_id):
+        unreadable = (traj_id is None) or (obs_ids is None)
+        if unreadable and self._payloadPendingOnAnyNode(folder_name):
+            return
+
+        for row_id, row_path, row_obs in self.trajectory_db.getImportingTrajectories(folder_name):
+
+            if unreadable:
+                if self._installedPayloadMatches(row_id, row_path, row_obs):
+                    continue
+            elif (row_id != traj_id) or (set(row_obs) != obs_ids):
+                continue
+
+            if self.trajectory_db.deleteImportedTrajectory(row_id):
                 log.info("{:s} was made by code which is not accepted, removing it".format(str(row_id)))
-                self.releaseUnusedObservations(obs_ids)
+                self.releaseUnusedObservations(row_obs)
 
 
 
@@ -3441,19 +3484,20 @@ class RMSDataHandle(object):
             for traj in os.listdir(remote_trajdir):
                 traj_path = os.path.join(remote_trajdir, traj)
                 if ('.importing_' not in traj) and os.path.isdir(traj_path) and _oldFolder(traj_path):
-                    payload_id = self._payloadTrajId(traj_path)
+                    payload_id, payload_obs = self._payloadIdentity(traj_path)
                     self._quarantineBadUpload(traj_path, os.path.join(version_dir, 'trajectories'), name=traj)
-                    self._deleteQuarantinedImport(traj, payload_id)
+                    self._deleteQuarantinedImport(traj, payload_id, payload_obs)
 
         # Quarantine the phase1 solutions of a node in the simple stage, which are its results
         if node.mode == MCMODE_PHASE1:
             for ph1_path in glob.glob(os.path.join(files_dir, 'phase1', '*.pickle')):
                 if ('.importing_' not in ph1_path) and _old(ph1_path):
-                    payload_id = self._payloadTrajId(ph1_path)
+                    payload_id, payload_obs = self._payloadIdentity(ph1_path)
                     self._quarantineBadUpload(ph1_path, os.path.join(version_dir, 'phase1'))
                     ph1_name = os.path.basename(ph1_path)
                     if ph1_name.endswith('_trajectory.pickle'):
-                        self._deleteQuarantinedImport(ph1_name[:-len('_trajectory.pickle')], payload_id)
+                        self._deleteQuarantinedImport(ph1_name[:-len('_trajectory.pickle')], payload_id, \
+                            payload_obs)
 
         # Take back the candidates the node finished, which are its unchanged inputs, so they are solved again
         if node.mode in (MCMODE_PHASE1, 0):

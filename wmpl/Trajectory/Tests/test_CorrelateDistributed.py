@@ -3716,3 +3716,60 @@ def testStaleClaimsOfARejectedNodeAreRecovered(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testPendingRowsAreDeletedOnlyForTheirOwnPayload(tmp_path):
+    """ A payload of earlier code with the same trajectory ID as a newer pending solution of more
+        observations leaves that solution's row, and a payload which cannot be read leaves the rows of its
+        folder while another node still holds a payload of it, and deletes them otherwise.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    home3 = _makeNodeHome(base, 'node3')
+    dh = _makeParent(base, [('node2', home, 200, 1), ('node3', home3, 200, 1)])
+    files_dir = os.path.join(home, 'files')
+    node = [n for n in dh.remote_data_handler.getAllRemoteNodes() if n.nodename == 'node2'][0]
+    since = time.time() - 1800
+    os.utime(os.path.join(files_dir, CODE_SINCE_FILE), (since, since))
+
+    def _stage(longname, files):
+        upload_dir = os.path.join(files_dir, 'trajectories', longname)
+        os.makedirs(upload_dir)
+        for name, obj in files:
+            if obj is None:
+                open(os.path.join(upload_dir, name), 'w').close()
+            else:
+                savePickle(obj, upload_dir, name)
+        for name in os.listdir(upload_dir):
+            os.utime(os.path.join(upload_dir, name), (since - 3600, since - 3600))
+
+    # The same trajectory ID, the newer pending solution with one more observation
+    long1 = '20261201_040000.000_CA'
+    rel1 = os.path.join('trajectories', '2026', '202612', '20261201', long1, '20261201_040000_trajectory.pickle')
+    _addTrajRow(dh, 'X', 2461000.5, status=2, rel_path=rel1, obs_ids=['a', 'b', 'c'], claim_owner='importing')
+    _stage(long1, [('20261201_040000_trajectory.pickle', _fakeTraj('X', long1, obs_ids=['a', 'b']))])
+
+    # An upload which cannot be read, while node3 still holds a payload of the same folder
+    long2 = '20261201_050000.000_CA'
+    rel2 = os.path.join('trajectories', '2026', '202612', '20261201', long2, '20261201_050000_trajectory.pickle')
+    _addTrajRow(dh, 'Y', 2461000.6, status=2, rel_path=rel2, obs_ids=['d', 'e'], claim_owner='importing')
+    _stage(long2, [('20261201_050000_trajectory.pickle.filepart', None)])
+    os.makedirs(os.path.join(home3, 'files', 'trajectories', long2))
+
+    # An upload which cannot be read, with no payload of its folder left anywhere
+    long3 = '20261201_060000.000_CA'
+    rel3 = os.path.join('trajectories', '2026', '202612', '20261201', long3, '20261201_060000_trajectory.pickle')
+    _addTrajRow(dh, 'Z', 2461000.7, status=2, rel_path=rel3, obs_ids=['f', 'g'], claim_owner='importing')
+    _stage(long3, [('20261201_060000_trajectory.pickle.filepart', None)])
+
+    dh._rejectOutdatedNode(node, files_dir, None, rdh_mod.readNodeReport(files_dir), before=since)
+
+    assert dh.trajectory_db.getTrajStatus('X') == 2
+    assert dh.trajectory_db.getTrajStatus('Y') == 2
+    assert dh.trajectory_db.getTrajStatus('Z') is None
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
