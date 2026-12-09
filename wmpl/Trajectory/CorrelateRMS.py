@@ -3965,7 +3965,7 @@ class RMSDataHandle(object):
             #   node's stage so a mode-1 node's uploaded phase1 outputs are never treated as phase1 inputs
             if stop_present or drain_only:
                 if not version_ok:
-                    reason = 'its results are not accepted'
+                    reason = 'results not accepted'
                 else:
                     reason = 'stopfile has appeared' if stop_present else 'node is disabled'
                 if node.mode in (MCMODE_PHASE1, 0):
