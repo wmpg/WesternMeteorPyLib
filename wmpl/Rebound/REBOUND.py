@@ -54,7 +54,6 @@ from wmpl.Utils.TrajConversions import (
     raDec2ECI
 )
 from wmpl.Utils.Math import rotateVector
-from wmpl.Utils.Earth import calcTrueObliquity
 from wmpl.Utils.OrbitClassification import classifyBorovicka
 
 
@@ -1365,8 +1364,7 @@ def convertToBarycentric(state_vect, jd, log_file_path="", ephem_source="local",
     if len(log_file_path):
         log(f"Position vector in equatorial ECI, J2000: {geo_pos}")
 
-    eps = calcTrueObliquity(J2000_JD.days)
-    eps = -eps
+    eps = -J2000_OBLIQUITY
     rotM = scipy.linalg.expm(
         np.cross(
             np.eye(3),
