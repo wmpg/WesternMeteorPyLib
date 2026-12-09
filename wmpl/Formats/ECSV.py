@@ -112,9 +112,11 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
                     if (station_id is None) and (key == 'dfn_camera_codename'):
                         station_id = text
 
-                    # What the astrometry removed from the directions (CroatianMeteorNetwork/RMS#1239)
+                    # What the astrometry removed from the directions (CroatianMeteorNetwork/RMS#1239), with a
+                    #   YAML null taken as not given
                     if key.startswith('refraction_'):
-                        refraction[key[len('refraction_'):]] = text
+                        refraction[key[len('refraction_'):]] = None if (text.lower() in ('null', '~', '')) \
+                            else text
 
 
             if (station_lat is None) or (station_lon is None) or (station_ele is None) \
@@ -210,9 +212,9 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
             # Keep what the astrometry removed from the directions, if the file says it
             meteor.refraction = None
             if 'corrected' in refraction:
-                meteor.refraction = {'corrected': refraction['corrected'].lower() == 'true', \
+                meteor.refraction = {'corrected': str(refraction['corrected']).lower() == 'true', \
                     'target': refraction.get('target'), 'model': refraction.get('model'), \
-                    'scale': (float(refraction['scale']) if ('scale' in refraction) else None)}
+                    'scale': (float(refraction['scale']) if (refraction.get('scale') is not None) else None)}
 
             # Add data to meteor object
             for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag in zip(time_data, x_data, y_data, \

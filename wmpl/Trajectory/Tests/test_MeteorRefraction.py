@@ -232,9 +232,33 @@ def testCorrectionFollowsTheFile():
 
 
 
+def testSavedTrajectoryIsNotCorrectedAgain():
+    """ A saved trajectory solved again with the correction, as solveTrajectoryPickle does, keeps the
+        measurements it already corrected: the elevations stay the true ones and the meteor is recovered.
+    """
+
+    traj_saved, points, radiant_eci, elevations = _solve(True, {})
+
+    # Rebuild the trajectory from the saved observations
+    traj = Trajectory(STRAIGHT_JDT_REF, meastype=2, max_toffset=1.0, gravity_correction=False, \
+        monte_carlo=False, show_plots=False, save_results=False, verbose=False, air_rotation=False, \
+        meteor_refraction=True)
+    for obs in traj_saved.observations:
+        traj.infillWithObs(obs, meastype=2)
+
+    traj.run()
+
+    miss = np.linalg.norm(np.cross(points - traj.state_vect_mini, traj.radiant_eci_mini), axis=1)
+    assert np.max(miss) < 0.1
+    for obs in traj.observations:
+        assert np.max(np.abs(obs.elev_data - elevations[obs.station_id])) < np.radians(1.0/3600)
+
+
+
 def testECSVHeaderIsRead(tmp_path):
-    """ The ECSV reader keeps what the file says was removed (CroatianMeteorNetwork/RMS#1239), and None for a
-        file which does not say it. """
+    """ The ECSV reader keeps what the file says was removed (CroatianMeteorNetwork/RMS#1239), takes a YAML
+        null as not given, and gives None for a file which does not say it.
+    """
 
     QTable = pytest.importorskip("astropy.table").QTable
     from wmpl.Formats.ECSV import loadECSVs
@@ -242,9 +266,10 @@ def testECSVHeaderIsRead(tmp_path):
     meta = {'obs_latitude': 45.0, 'obs_longitude': 15.0, 'obs_elevation': 300.0, 'camera_id': 'XX0001'}
     header = dict(meta, refraction_corrected=True, refraction_target='star', refraction_model='bennett', \
         refraction_scale=0.96)
+    header_null = dict(meta, refraction_corrected=False, refraction_scale=None)
 
     paths = []
-    for name, file_meta in (('with.ecsv', header), ('without.ecsv', meta)):
+    for name, file_meta in (('with.ecsv', header), ('without.ecsv', meta), ('null.ecsv', header_null)):
 
         # Write the header one key per line, as RMS writes it
         data = QTable(meta=OrderedDict(file_meta))
@@ -259,3 +284,4 @@ def testECSVHeaderIsRead(tmp_path):
     _, meteors = loadECSVs(paths, no_prepare=True)
     assert meteors[0].refraction == {'corrected': True, 'target': 'star', 'model': 'bennett', 'scale': 0.96}
     assert meteors[1].refraction is None
+    assert meteors[2].refraction == {'corrected': False, 'target': None, 'model': None, 'scale': None}

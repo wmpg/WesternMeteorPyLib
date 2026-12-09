@@ -208,6 +208,9 @@ class ObservedPoints(object):
         #   'target', 'model' and 'scale' (see the ECSV keys of CroatianMeteorNetwork/RMS#1239), or None
         self.refraction = None
 
+        # True if the measurements were already raised to the refraction of the meteor at its distance
+        self.meteor_refraction_applied = False
+
         ######################################################################################################
 
 
@@ -2196,10 +2199,13 @@ def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', refraction=No
         params, solution, nit, nfev = fitLineFrames(np.array(x0, dtype=np.float64), fit_args, \
             loss='soft_l1', f_scale=1.0, maxfev=maxfev)
 
-        # Correct the lines of sight for the refraction of a meteor at the distances of the robust seed, so
-        #   the Huber fit below takes the corrected ones
-        if refraction is not None:
-            refraction(params)
+        # Correct the lines of sight for the refraction of a meteor at the distances of the robust seed, and
+        #   refit the seed to the corrected ones so the Huber scale below is not inflated by the correction
+        if (refraction is not None) and refraction(params):
+            params, solution, seed_nit, seed_nfev = fitLineFrames(params, fit_args, loss='soft_l1', \
+                f_scale=1.0, maxfev=maxfev)
+            nit += seed_nit
+            nfev += seed_nfev
 
         # Scale the Huber threshold to LOS_HUBER_K times the MAD standard deviation of Stage-1 residuals
         f_scale = 1.0
@@ -6899,8 +6905,10 @@ class Trajectory(object):
             magnitudes=magnitudes, fov_beg=obs.fov_beg, fov_end=obs.fov_end, obs_id=obs.obs_id, \
             comment=obs.comment, ignore_station=obs.ignore_station, radec_jd=radec_jd)
 
-        # Keep what the file of the station says was removed from its measurements
+        # Keep what the file of the station says was removed from its measurements, and whether they were
+        #   already corrected for the refraction of the meteor
         self.observations[-1].refraction = getattr(obs, 'refraction', None)
+        self.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', False)
 
 
 
@@ -10803,13 +10811,18 @@ class Trajectory(object):
             params: [ndarray] Line (ECI state vector and radiant vector joined).
 
         Return:
-            [bool] True if the measurements were corrected now, False if they already were.
+            [bool] True if any measurements were corrected now, False if they all already were.
         """
 
         if getattr(self, 'meteor_refraction_done', False):
             return False
 
+        corrected = False
         for obs in self.observations:
+
+            # Leave the measurements already corrected, e.g. those of a saved trajectory solved again
+            if getattr(obs, 'meteor_refraction_applied', False):
+                continue
 
             # Leave a station whose file says no star's refraction was removed by Bennett's formula
             #   (CroatianMeteorNetwork/RMS#1239), and take the scale it was removed with from it
@@ -10834,9 +10847,12 @@ class Trajectory(object):
             obs.calcECI()
             obs.plane_N = obs.planeFit()
 
+            obs.meteor_refraction_applied = True
+            corrected = True
+
         self.meteor_refraction_done = True
 
-        return True
+        return corrected
 
 
 
