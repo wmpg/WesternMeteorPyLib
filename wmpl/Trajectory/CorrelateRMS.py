@@ -3019,17 +3019,13 @@ class RMSDataHandle(object):
 
 
 
-    def _retireQuarantinedImport(self, files_dir, folder_name, delete=False):
+    def _retireQuarantinedImport(self, files_dir, folder_name):
         """ Retire the pending imported rows of a trajectory whose last uploaded payload was quarantined, and
             free their observations.
 
         Arguments:
             files_dir: [str] Upload folder of the node.
             folder_name: [str] Name of the trajectory folder.
-
-        Keyword arguments:
-            delete: [bool] Delete the rows instead of marking them removed, for payloads of code which is not
-                accepted, so they do not block a new solution of the same meteor. False by default.
         """
 
         if self.trajectory_db is None:
@@ -3056,11 +3052,7 @@ class RMSDataHandle(object):
             if self._installedPayloadMatches(traj_id, traj_file_path, obs_ids):
                 continue
 
-            if delete:
-                retired = self.trajectory_db.deleteImportedTrajectory(traj_id)
-            else:
-                retired = self.trajectory_db.retireImportedTrajectory(traj_id)
-            if retired:
+            if self.trajectory_db.retireImportedTrajectory(traj_id):
                 log.info("{:s} has no usable upload left, retiring it".format(str(traj_id)))
                 self.releaseUnusedObservations(obs_ids)
 
@@ -3349,6 +3341,49 @@ class RMSDataHandle(object):
 
 
 
+    def _payloadTrajId(self, path):
+        """ Read the trajectory ID of an uploaded trajectory folder or phase1 pickle.
+
+        Arguments:
+            path: [str] Trajectory folder or pickle.
+
+        Return:
+            [str] Trajectory ID, or None if it cannot be read.
+        """
+
+        try:
+            if os.path.isdir(path):
+                names = [name for name in os.listdir(path) if name.endswith('_trajectory.pickle')]
+                if not names:
+                    return None
+                path = os.path.join(path, names[0])
+            return getattr(loadPickle(*os.path.split(path)), 'traj_id', None)
+        except Exception:
+            return None
+
+
+
+    def _deleteQuarantinedImport(self, folder_name, traj_id):
+        """ Delete the pending imported row of a quarantined payload of code which is not accepted, matching
+            the trajectory ID of the payload, so pending rows of other solutions in the same folder are kept,
+            and free its observations.
+
+        Arguments:
+            folder_name: [str] Name of the trajectory folder.
+            traj_id: [str] Trajectory ID of the payload, or None if it could not be read, in which case
+                nothing is deleted.
+        """
+
+        if (self.trajectory_db is None) or (traj_id is None):
+            return
+
+        for row_id, _, obs_ids in self.trajectory_db.getImportingTrajectories(folder_name):
+            if (row_id == traj_id) and self.trajectory_db.deleteImportedTrajectory(row_id):
+                log.info("{:s} was made by code which is not accepted, removing it".format(str(row_id)))
+                self.releaseUnusedObservations(obs_ids)
+
+
+
     def _rejectOutdatedNode(self, node, files_dir, reason, report, before=None):
         """ Keep the results of a node whose code the parent does not accept out of the archive, see
             RemoteDataHandler.nodeRejection(). Its solutions and databases are quarantined, and the inputs it
@@ -3406,18 +3441,19 @@ class RMSDataHandle(object):
             for traj in os.listdir(remote_trajdir):
                 traj_path = os.path.join(remote_trajdir, traj)
                 if ('.importing_' not in traj) and os.path.isdir(traj_path) and _oldFolder(traj_path):
+                    payload_id = self._payloadTrajId(traj_path)
                     self._quarantineBadUpload(traj_path, os.path.join(version_dir, 'trajectories'), name=traj)
-                    self._retireQuarantinedImport(files_dir, traj, delete=True)
+                    self._deleteQuarantinedImport(traj, payload_id)
 
         # Quarantine the phase1 solutions of a node in the simple stage, which are its results
         if node.mode == MCMODE_PHASE1:
             for ph1_path in glob.glob(os.path.join(files_dir, 'phase1', '*.pickle')):
                 if ('.importing_' not in ph1_path) and _old(ph1_path):
+                    payload_id = self._payloadTrajId(ph1_path)
                     self._quarantineBadUpload(ph1_path, os.path.join(version_dir, 'phase1'))
                     ph1_name = os.path.basename(ph1_path)
                     if ph1_name.endswith('_trajectory.pickle'):
-                        self._retireQuarantinedImport(files_dir, ph1_name[:-len('_trajectory.pickle')], \
-                            delete=True)
+                        self._deleteQuarantinedImport(ph1_name[:-len('_trajectory.pickle')], payload_id)
 
         # Take back the candidates the node finished, which are its unchanged inputs, so they are solved again
         if node.mode in (MCMODE_PHASE1, 0):
@@ -3466,6 +3502,13 @@ class RMSDataHandle(object):
 
             rejected_root = os.path.join(files_dir, 'rejected')
 
+            # Recover the uploads claimed by an interrupted import once, before the code of the node is
+            #   checked, so they are judged like the other uploads
+            for sub_dir in ['', 'trajectories', 'phase1', os.path.join('phase1', 'processed'), \
+                    os.path.join('candidates', 'processed')]:
+                if os.path.isdir(os.path.join(files_dir, sub_dir)):
+                    self._recoverStaleImports(os.path.join(files_dir, sub_dir))
+
             # Use nothing from a node whose code the parent does not accept, and tell its operator why
             reason, report = self.remote_data_handler.updateNodeNotices(files_dir)
             if reason is not None:
@@ -3473,18 +3516,12 @@ class RMSDataHandle(object):
                 continue
 
             # Use the uploads only once the node has recorded when its code changed, rejecting the uploads
-            #   made before that by earlier code, also those an interrupted import had claimed
+            #   made before that by earlier code
             since, since_report = readCodeSince(files_dir)
             if (since is None) or (since_report != report):
                 log.info("waiting for node {:s} to record the change of its code".format(node.nodename))
                 continue
-            for sub_dir in ['', 'trajectories', 'phase1', os.path.join('phase1', 'processed'), \
-                    os.path.join('candidates', 'processed')]:
-                if os.path.isdir(os.path.join(files_dir, sub_dir)):
-                    self._recoverStaleImports(os.path.join(files_dir, sub_dir))
             self._rejectOutdatedNode(node, files_dir, None, report, before=since)
-
-            self._recoverStaleImports(files_dir)
 
             # Merge trajectory databases first and pair only observations belonging to accepted trajectories,
             #   removing each companion observations database once its trajectory database has merged
@@ -3552,7 +3589,6 @@ class RMSDataHandle(object):
             moved_trajs = 0
             remote_trajdir = os.path.join(files_dir, 'trajectories')
             if os.path.isdir(remote_trajdir):
-                self._recoverStaleImports(remote_trajdir)
                 if verbose:
                     log.info('checking for uploaded trajectories in {}'.format(remote_trajdir))
                 try:
@@ -3713,7 +3749,6 @@ class RMSDataHandle(object):
             # If the node was in mode 1 then move any uploaded phase1 solutions
             remote_ph1dir = os.path.join(files_dir, 'phase1')
             if os.path.isdir(remote_ph1dir) and node.mode == MCMODE_PHASE1:
-                self._recoverStaleImports(remote_ph1dir)
                 log.info('checking for uploaded phase1 in {}'.format(remote_ph1dir))
                 os.makedirs(self.phase1_dir, exist_ok=True)
                 moved_ph1 = 0
@@ -3804,7 +3839,6 @@ class RMSDataHandle(object):
             # If the node was in mode 1 (or unknown drain mode) move any uploaded processed candidate receipts
             remote_canddir = os.path.join(files_dir, 'candidates', 'processed')
             if os.path.isdir(remote_canddir) and node.mode in (MCMODE_PHASE1, 0):
-                self._recoverStaleImports(remote_canddir)
                 log.info('checking for processed candidates in {}'.format(remote_canddir))
                 moved_cands = 0
                 targ_dir = os.path.join(self.candidate_dir, 'processed')
@@ -3838,7 +3872,6 @@ class RMSDataHandle(object):
             # If the node was in mode 2 (or unknown drain mode) move any processed phase1 receipts
             remote_ph1dir = os.path.join(files_dir, 'phase1', 'processed')
             if os.path.isdir(remote_ph1dir) and node.mode in (MCMODE_PHASE2, 0):
-                self._recoverStaleImports(remote_ph1dir)
                 log.info('checking for processed phase1 in {}'.format(remote_ph1dir))
                 targ_dir = os.path.join(self.phase1_dir, 'processed')
                 os.makedirs(targ_dir, exist_ok=True)

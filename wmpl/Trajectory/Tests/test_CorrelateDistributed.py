@@ -3651,3 +3651,68 @@ def testFailedListingKeepsTheReturnPending(tmp_path, monkeypatch):
 
     monkeypatch.setattr(FakeSFTP, 'listdir', _failingListdir)
     assert rh.returnInProgress() is False
+
+
+
+def testOnlyThePendingRowOfTheQuarantinedPayloadIsDeleted(tmp_path):
+    """ Quarantining a payload of earlier code deletes only the pending row of its own trajectory, not the
+        pending row of another solution of the same folder uploaded by another child.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 1)])
+    files_dir = os.path.join(home, 'files')
+
+    longname = '20261201_040000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_040000_trajectory.pickle')
+    _addTrajRow(dh, 'AB', 2461000.5, status=2, rel_path=rel, obs_ids=['a', 'b'], claim_owner='importing')
+    _addTrajRow(dh, 'ABC', 2461000.6, status=2, rel_path=rel, obs_ids=['a', 'b', 'c'], \
+        claim_owner='importing')
+
+    # The earlier code of this child uploaded A/B
+    upload_dir = os.path.join(files_dir, 'trajectories', longname)
+    os.makedirs(upload_dir)
+    savePickle(_fakeTraj('AB', longname, obs_ids=['a', 'b']), upload_dir, '20261201_040000_trajectory.pickle')
+    since = time.time() - 1800
+    for name in os.listdir(upload_dir):
+        os.utime(os.path.join(upload_dir, name), (since - 3600, since - 3600))
+    os.utime(os.path.join(files_dir, CODE_SINCE_FILE), (since, since))
+
+    node = dh.remote_data_handler.getAllRemoteNodes()[0]
+    dh._rejectOutdatedNode(node, files_dir, None, rdh_mod.readNodeReport(files_dir), before=since)
+
+    assert dh.trajectory_db.getTrajStatus('AB') is None
+    assert dh.trajectory_db.getTrajStatus('ABC') == 2
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testStaleClaimsOfARejectedNodeAreRecovered(tmp_path):
+    """ A candidate receipt which an interrupted import had claimed is recovered also when the node is
+        rejected, so the candidate goes back to the queue.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 1)])
+    files_dir = os.path.join(home, 'files')
+    _reportVersion(home, MIN_REMOTE_SOLVER_VERSION - 1)
+
+    name = '20261201_040000.000_CA.pickle'
+    claim_name = '{:s}.importing_1_{:d}_abcdef12'.format(name, int(time.time() - 7200))
+    savePickle(_fakeTraj('C1', '20261201_040000.000_CA'), os.path.join(files_dir, 'candidates', 'processed'), \
+        claim_name)
+
+    dh.moveUploadedData()
+
+    assert os.listdir(os.path.join(files_dir, 'candidates', 'processed')) == []
+    assert os.path.isfile(os.path.join(dh.candidate_dir, name))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
