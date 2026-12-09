@@ -39,7 +39,7 @@ from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
     MAX_REMOTE_CHILD_CAPACITY, makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
-    makeDispatchedCandName, stripDispatchToken
+    makeDispatchedCandName, stripDispatchToken, readNodeReport
 
 ### CONSTANTS ###
 
@@ -492,6 +492,9 @@ class RMSDataHandle(object):
         self.clear_flags = clear_flags
         self.remote_cfg_path = remote_cfg_path
         self.last_dispatch_node = None
+
+        # Child nodes warned about in this pass because their solver version is too old
+        self.outdated_nodes_warned = set()
 
         # Max diff between observations - used when loading observations to make sure we don't miss any
         #   towards the end of the time bucket
@@ -3326,6 +3329,55 @@ class RMSDataHandle(object):
 
 
 
+    def _rejectOutdatedNode(self, node, files_dir):
+        """ Keep the results of a node whose code the parent does not accept out of the archive, see
+            RemoteDataHandler.nodeRejection(). Its solutions and databases are quarantined, and the inputs it
+            finished are taken back, so they are solved again.
+
+        Arguments:
+            node: [RemoteNode] The child node.
+            files_dir: [str] The 'files' folder of the node on the parent.
+        """
+
+        # Warn once per pass for each node
+        if node.nodename not in self.outdated_nodes_warned:
+            self.outdated_nodes_warned.add(node.nodename)
+            report = readNodeReport(files_dir) or {}
+            log.warning("results of node {:s} are not accepted: {:s} (branch {:s}, origin {:s}); its " \
+                "results are not used and it gets no work".format(node.nodename, \
+                self.remote_data_handler.nodeRejection(files_dir), str(report.get('branch')), \
+                str(report.get('origin'))))
+
+        version_dir = os.path.join(files_dir, 'rejected', 'version')
+
+        # Quarantine the uploaded trajectory folders and database snapshots
+        remote_trajdir = os.path.join(files_dir, 'trajectories')
+        if os.path.isdir(remote_trajdir):
+            for traj in os.listdir(remote_trajdir):
+                if os.path.isdir(os.path.join(remote_trajdir, traj)):
+                    self._quarantineBadUpload(os.path.join(remote_trajdir, traj), \
+                        os.path.join(version_dir, 'trajectories'), name=traj)
+        for db_path in glob.glob(os.path.join(files_dir, 'trajectories*.db*')) \
+            + glob.glob(os.path.join(files_dir, 'observations*.db*')):
+            self._quarantineBadUpload(db_path, os.path.join(version_dir, 'databases'))
+
+        # Quarantine the phase1 solutions of a node in the simple stage, which are its results
+        if node.mode == MCMODE_PHASE1:
+            for ph1_path in glob.glob(os.path.join(files_dir, 'phase1', '*.pickle')):
+                self._quarantineBadUpload(ph1_path, os.path.join(version_dir, 'phase1'))
+
+        # Take back the inputs the node finished, so they are solved again with an accepted version
+        if node.mode in (MCMODE_PHASE1, 0):
+            for full_name in glob.glob(os.path.join(files_dir, 'candidates', 'processed', '*.pickle')):
+                src_path, src_name = os.path.split(full_name)
+                self._returnCandInput(src_path, src_name)
+        if node.mode in (MCMODE_PHASE2, 0):
+            for full_name in glob.glob(os.path.join(files_dir, 'phase1', 'processed', '*.pickle')):
+                src_path, src_name = os.path.split(full_name)
+                self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0))
+
+
+
     def _importUploadedData(self, verbose=False):
         """ Merge the uploaded databases and install the uploaded files of all nodes.
 
@@ -3346,6 +3398,12 @@ class RMSDataHandle(object):
                 continue
 
             rejected_root = os.path.join(files_dir, 'rejected')
+
+            # Use nothing from a node whose code the parent does not accept, and tell its operator why
+            if not self.remote_data_handler.updateNodeNotices(files_dir):
+                self._rejectOutdatedNode(node, files_dir)
+                continue
+
             self._recoverStaleImports(files_dir)
 
             # Merge trajectory databases first and pair only observations belonging to accepted trajectories,
@@ -3898,13 +3956,18 @@ class RMSDataHandle(object):
             if not os.path.isdir(files_dir):
                 continue
 
-            stop_present = os.path.isfile(os.path.join(files_dir, 'stop'))
+            # Take back all work of a node with a stop file, or whose code the parent does not accept
+            version_ok = self.remote_data_handler.nodeAccepted(files_dir)
+            stop_present = os.path.isfile(os.path.join(files_dir, 'stop')) or (not version_ok)
             drain_only = (node.capacity == 0)
 
             # Reclaim pending inputs when stop is set or the node is disabled (drain-only), respecting the
             #   node's stage so a mode-1 node's uploaded phase1 outputs are never treated as phase1 inputs
             if stop_present or drain_only:
-                reason = 'stopfile has appeared' if stop_present else 'node is disabled'
+                if not version_ok:
+                    reason = 'its results are not accepted'
+                else:
+                    reason = 'stopfile has appeared' if stop_present else 'node is disabled'
                 if node.mode in (MCMODE_PHASE1, 0):
                     cand_dirs = [os.path.join(files_dir, 'candidates')]
                     if stop_present:
@@ -4077,6 +4140,40 @@ class RMSDataHandle(object):
 
 
 
+    def discardRejectedWork(self):
+        """ Set aside the local work of a child whose solver version the parent rejected, and clear its
+            databases, so results of the old version are never uploaded after an update. The parent has
+            taken back the inputs of this work.
+
+        Return:
+            [str] Folder the local work was moved to.
+        """
+
+        reject_dir = os.path.join(self.output_dir, 'rejected_version', \
+            datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M%S'))
+        os.makedirs(reject_dir, exist_ok=True)
+
+        # Move the downloaded inputs, the solutions, and the lists of finished inputs
+        for name in ['candidates', 'phase1', 'trajectories', 'processed_candidates.txt', \
+                'processed_phase1.txt']:
+            src = os.path.join(self.output_dir, name)
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(reject_dir, name))
+
+        # Clear the records of the old version from the databases of the child
+        if self.trajectory_db is not None:
+            self.closeTrajectoryDatabase()
+            self.trajectory_db = TrajectoryDatabase(self.db_dir, purge_records=True)
+            self.closeTrajectoryDatabase()
+        if self.observations_db is not None:
+            self.closeObservationsDatabase()
+            self.observations_db = ObservationsDatabase(self.db_dir, purge_records=True)
+            self.closeObservationsDatabase()
+
+        return reject_dir
+
+
+
     def getRemoteData(self, verbose=False):
         """
         Used in 'child' mode: Wrapper around the remote data handling function to
@@ -4226,7 +4323,8 @@ class RMSDataHandle(object):
                         stop_sts = os.path.isfile(os.path.join(bucket.dirpath, 'files', 'stop'))
                     except Exception:
                         continue
-                    if stop_sts:
+                    if stop_sts or (not self.remote_data_handler.nodeAccepted(os.path.join(bucket.dirpath, \
+                        'files'))):
                         continue
 
                     tmp_save_dir = os.path.join(bucket.dirpath, 'files', savetype)
@@ -4687,6 +4785,24 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             mcmode=mcmode, max_trajs=max_trajs, verbose=verbose, archivemonths=archivemonths, \
             auto=cml_args.auto, max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time), \
             remote_cfg_path=cml_args.remotecfg, ingest_cache=cml_args.ingestcache)
+
+        # Stop a child whose code the parent does not accept, telling its operator why
+        if dh.remote_data_handler and (dh.remote_data_handler.mode == 'child') \
+            and (dh.remote_data_handler.version_rejected is not None):
+
+            message = dh.remote_data_handler.version_rejected
+            reject_dir = dh.discardRejectedWork()
+            print("")
+            print("!"*100)
+            print(message)
+            print("The local work of this node was moved to {:s}.".format(reject_dir))
+            print("!"*100)
+            print("")
+            log.error(message)
+            log.error("The local work of this node was moved to {:s}".format(reject_dir))
+            if pid_file and os.path.isfile(pid_file):
+                os.remove(pid_file)
+            sys.exit(1)
 
         # On the first pass, the status flags on candidates and trajectories are cleared when the data handle
         #   is initialised, before any work is loaded. This ensures that if a process crashes, any left-behind

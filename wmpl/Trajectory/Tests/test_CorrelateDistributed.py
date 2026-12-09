@@ -16,6 +16,7 @@ import time
 import types
 
 import numpy as np
+import pytest
 
 import wmpl.Utils.remoteDataHandling as rdh_mod
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, ObservationsDatabase, CandidateDatabase
@@ -26,7 +27,9 @@ from wmpl.Utils.Pickling import savePickle, loadPickle
 from wmpl.Utils.TrajConversions import datetime2JD
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
     makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
-    makeDispatchedCandName, stripDispatchToken
+    makeDispatchedCandName, stripDispatchToken, SOLVER_VERSION_FILE, MIN_SOLVER_VERSION_FILE, \
+    VERSION_NOTICE_FILE, OfficialCommitChecker, noticeKey
+from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION
 
 
 class FakeSFTP(object):
@@ -77,6 +80,10 @@ class FakeSFTP(object):
             fw.write(fr.read())
 
 
+    def open(self, p, mode='r'):
+        return open(self._p(p), 'rb' if 'r' in mode else 'wb')
+
+
     def remove(self, p):
         os.remove(self._p(p))
 
@@ -91,6 +98,49 @@ class FakeSFTP(object):
 
 
 
+# Commit which the test parents take as being on the official branch
+OFFICIAL_TEST_COMMIT = 'a'*40
+
+
+
+@pytest.fixture(autouse=True)
+def officialChildCode(monkeypatch):
+    """ Let the test children report the official test commit without local modifications.
+
+    Arguments:
+        monkeypatch: [MonkeyPatch] Pytest fixture.
+    """
+
+    monkeypatch.setattr(rdh_mod, 'wmplGitInfo', lambda: {'commit': OFFICIAL_TEST_COMMIT, 'branch': 'master', \
+        'origin': 'https://example.org/wmpl.git', 'dirty': False})
+
+
+
+def _reportVersion(home, version, commit=OFFICIAL_TEST_COMMIT, dirty=False):
+    """ Write the solver version and git information a child reports into its folder on the parent.
+
+    Arguments:
+        home: [str] Home folder of the child on the parent.
+        version: [int] Solver version to report, or None to remove the report.
+
+    Keyword arguments:
+        commit: [str] Commit of the child. OFFICIAL_TEST_COMMIT by default.
+        dirty: [bool] Whether the child has local modifications. False by default.
+    """
+
+    version_path = os.path.join(home, 'files', SOLVER_VERSION_FILE)
+    if version is None:
+        if os.path.isfile(version_path):
+            os.remove(version_path)
+        return
+
+    os.makedirs(os.path.dirname(version_path), exist_ok=True)
+    with open(version_path, 'w') as f:
+        json.dump({'solver_version': version, 'commit': commit, 'branch': 'master', \
+            'origin': 'https://example.org/wmpl.git', 'dirty': dirty}, f)
+
+
+
 def _makeNodeHome(base, name):
     """ Create a fake child home directory structure on the parent. """
 
@@ -98,6 +148,10 @@ def _makeNodeHome(base, name):
     for sub in ['candidates/processed', 'candidates/inprogress', 'phase1/processed', 'phase1/inprogress', \
             'trajectories']:
         os.makedirs(os.path.join(home, 'files', sub), exist_ok=True)
+
+    # The node has reported the current solver version and official code, as a running child does
+    _reportVersion(home, SOLVER_VERSION)
+
     return home
 
 
@@ -132,6 +186,12 @@ def _makeParent(base, nodes, mcmode=MCMODE_CANDS | MCMODE_PHASE1):
     dh.clear_flags = False
     dh.last_dispatch_node = None
     dh.dt_range = None
+    dh.outdated_nodes_warned = set()
+
+    # Accept the commit of the test children as official without a git repository
+    dh.remote_data_handler.commit_checker = types.SimpleNamespace(isOfficial=lambda commit: \
+        commit == OFFICIAL_TEST_COMMIT)
+
     return dh
 
 
@@ -722,7 +782,8 @@ def testReceiptIsSavedBeforeTheRemoteInputIsMoved(tmp_path, monkeypatch):
 
     def _renameAndStop(self, a, b):
         rename(self, a, b)
-        raise KeyboardInterrupt
+        if 'inprogress' in b:
+            raise KeyboardInterrupt
 
     monkeypatch.setattr(FakeSFTP, 'rename', _renameAndStop)
     rh, cout = _makeChild(base, 'node2', home)
@@ -2837,3 +2898,348 @@ def testRecalibratedPlateparsAreReadOncePerFolder(tmp_path, monkeypatch):
     assert len([name for name in loads if 'platepars_all_recalibrated' in str(name)]) == 1
 
     dh.observations_db.closeObsDatabase()
+
+
+
+def testSolutionAndReportGiveTheSolverVersion():
+    """ A solved trajectory records the solver version and the WMPL commit, and the report gives both. """
+
+    from wmpl.Trajectory.Tests.SyntheticTrajectory import observeStraightMeteor
+
+    traj, _, _ = observeStraightMeteor(noise=1e-6, calc_orbit=False)
+    traj.run()
+
+    assert traj.solver_version == SOLVER_VERSION
+    assert traj.wmpl_commit
+
+    report = traj.saveReport(None, None, verbose=False, save_results=False)
+    assert "Solver version: {:d}".format(SOLVER_VERSION) in report
+    assert "WMPL version commit: {:s}".format(traj.wmpl_commit) in report
+
+
+
+def testParentSendsNoWorkToAChildWithAnOldVersion(tmp_path, monkeypatch):
+    """ A child which reported an old solver version, or none, gets no work, and the work stays local. """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+
+    for i, version in enumerate([None, MIN_REMOTE_SOLVER_VERSION - 1]):
+        _reportVersion(home, version)
+        name = '20261201_0{:d}0000.000_CA_trajectory.pickle'.format(i)
+        _addTrajRow(dh, 'A{:d}'.format(i), 2461000.5 + i)
+        dh.saveCandOrTraj(_fakeTraj('A{:d}'.format(i), name[:-18]), name, 'phase1')
+
+        assert glob.glob(os.path.join(home, 'files', 'phase1', '*.pickle')) == []
+        assert os.path.isfile(os.path.join(dh.phase1_dir, name))
+        os.remove(os.path.join(dh.phase1_dir, name))
+
+    # With the current version, the child gets the work
+    _reportVersion(home, SOLVER_VERSION)
+    name = '20261202_000000.000_CA_trajectory.pickle'
+    _addTrajRow(dh, 'B', 2461002.5)
+    dh.saveCandOrTraj(_fakeTraj('B', name[:-18]), name, 'phase1')
+    assert len(glob.glob(os.path.join(home, 'files', 'phase1', '*.pickle'))) == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testParentRejectsTheResultsOfAnOutdatedChild(tmp_path, monkeypatch):
+    """ The parent quarantines the solutions of a child whose version is too old, takes back its finished
+        and pending inputs with their claims released, and leaves a notice for its operator.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+
+    # Give the child two inputs, one of which it finished and one which it is still solving
+    names = ['20261201_0{}0000.000_CA_trajectory.pickle'.format(i) for i in range(2)]
+    for i, name in enumerate(names):
+        _addTrajRow(dh, 'T{}'.format(i), 2461000.5 + i)
+        dh.saveCandOrTraj(_fakeTraj('T{}'.format(i), name[:-18]), name, 'phase1')
+        assert dh.trajectory_db.getTrajStatus('T{}'.format(i)) == 2
+
+    queued = sorted(glob.glob(os.path.join(home, 'files', 'phase1', '*.pickle')))
+    assert len(queued) == 2
+    shutil.move(queued[0], os.path.join(home, 'files', 'phase1', 'processed'))
+    shutil.move(queued[1], os.path.join(home, 'files', 'phase1', 'inprogress'))
+
+    # The child uploaded a solution
+    upload_dir = os.path.join(home, 'files', 'trajectories', names[0][:-18])
+    os.makedirs(upload_dir)
+    savePickle(_fakeTraj('T0', names[0][:-18], phase_1_only=False), upload_dir, names[0])
+    open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    # The version of the child is too old
+    _reportVersion(home, MIN_REMOTE_SOLVER_VERSION - 1)
+    dh.moveUploadedData()
+    dh.checkAndRedistribCands()
+
+    # The solution is quarantined, not installed
+    assert os.listdir(os.path.join(home, 'files', 'trajectories')) == []
+    assert os.path.isdir(os.path.join(home, 'files', 'rejected', 'version', 'trajectories', names[0][:-18]))
+
+    # Both inputs are back in the local queue and nothing is claimed by the child
+    for i, name in enumerate(names):
+        assert os.path.isfile(os.path.join(dh.phase1_dir, name))
+        assert dh.trajectory_db.getTrajStatus('T{}'.format(i)) == 1
+    assert glob.glob(os.path.join(home, 'files', 'phase1', '**', '*.pickle'), recursive=True) == []
+
+    # The operator is told why, and the parent publishes the oldest accepted version
+    notice = open(os.path.join(home, 'files', VERSION_NOTICE_FILE)).read()
+    assert "Rejected due to version mismatch" in notice
+    assert "older than the minimum" in notice
+    assert "Please run the official WMPL code" in notice
+    assert int(open(os.path.join(home, 'files', MIN_SOLVER_VERSION_FILE)).read().split()[0]) \
+        == MIN_REMOTE_SOLVER_VERSION
+
+    # Once the child is updated, the notice goes away
+    _reportVersion(home, SOLVER_VERSION)
+    dh.moveUploadedData()
+    assert not os.path.isfile(os.path.join(home, 'files', VERSION_NOTICE_FILE))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testChildWithAnOldVersionTakesNoWork(tmp_path, monkeypatch):
+    """ A child older than the version the parent publishes reports its version, downloads and uploads
+        nothing, and takes work again once it is updated.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    _reportVersion(home, None)
+    name = '20261201_000000.000_CA_trajectory.pickle'
+    savePickle(_fakeTraj('T0', name[:-18]), os.path.join(home, 'files', 'phase1'), name)
+    rh, cout = _makeChild(base, 'node2', home)
+
+    # The parent accepts only versions newer than the one of this child
+    with open(os.path.join(home, 'files', MIN_SOLVER_VERSION_FILE), 'w') as f:
+        f.write("{:d}\n".format(SOLVER_VERSION + 1))
+
+    assert rh.collectRemoteData('phase1', cout) is False
+    assert "older than the minimum" in rh.version_rejected
+    assert "Please run the official WMPL code" in rh.version_rejected
+    assert os.listdir(os.path.join(cout, 'phase1')) == ['processed']
+    assert rh.uploadToRemote(cout, db_names=()) is False
+
+    # The child reported its version to the parent
+    info = json.load(open(os.path.join(home, 'files', SOLVER_VERSION_FILE)))
+    assert info['solver_version'] == SOLVER_VERSION
+
+    # Accepted again once the parent's minimum is no newer than this version
+    with open(os.path.join(home, 'files', MIN_SOLVER_VERSION_FILE), 'w') as f:
+        f.write("{:d}\n".format(SOLVER_VERSION))
+    assert rh.collectRemoteData('phase1', cout) is True
+    assert rh.version_rejected is None
+    assert sorted(os.listdir(os.path.join(cout, 'phase1'))) == sorted(['processed', name])
+
+
+
+def testRejectedChildSetsItsWorkAside(tmp_path):
+    """ A rejected child moves its local work aside and clears its databases, so nothing solved by the old
+        version is uploaded after an update.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+    for sub in ['phase1', 'trajectories/2026/202612/20261201/X']:
+        os.makedirs(os.path.join(dh.output_dir, sub), exist_ok=True)
+    open(os.path.join(dh.output_dir, 'processed_phase1.txt'), 'w').close()
+    _addTrajRow(dh, 'OLD', 2461000.5)
+
+    reject_dir = dh.discardRejectedWork()
+
+    for name in ['phase1', 'trajectories', 'processed_phase1.txt']:
+        assert not os.path.exists(os.path.join(dh.output_dir, name))
+        assert os.path.exists(os.path.join(reject_dir, name))
+    assert TrajectoryDatabase(dh.db_dir).getTrajStatus('OLD') is None
+
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def _git(repo_dir, *args):
+    """ Run a git command for a test, failing the test if it fails.
+
+    Arguments:
+        repo_dir: [str] Repository folder.
+        args: [str] Arguments of the git command.
+
+    Return:
+        [str] Output of the command.
+    """
+
+    import subprocess
+
+    return subprocess.run(['git', '-C', repo_dir] + list(args), check=True, stdout=subprocess.PIPE, \
+        stderr=subprocess.PIPE).stdout.decode().strip()
+
+
+
+def _commit(repo_dir, name):
+    """ Make a commit with one new file in a test repository.
+
+    Arguments:
+        repo_dir: [str] Repository folder.
+        name: [str] Name of the file and the commit message.
+
+    Return:
+        [str] Hash of the commit.
+    """
+
+    with open(os.path.join(repo_dir, name), 'w') as f:
+        f.write(name)
+    _git(repo_dir, 'add', name)
+    _git(repo_dir, '-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '-q', '-m', name)
+    return _git(repo_dir, 'rev-parse', 'HEAD')
+
+
+
+def _makeRepos(base):
+    """ Make an official repository with a master branch and another branch, a fork with its own commit,
+        and a clone of the official repository for the parent.
+
+    Arguments:
+        base: [str] Folder for the repositories.
+
+    Return:
+        (official, parent_repo, commits):
+            - official: [str] Path of the official repository.
+            - parent_repo: [str] Path of the clone of the parent.
+            - commits: [dict] Hashes of the commits 'master', 'branch' and 'fork'.
+    """
+
+    official = os.path.join(base, 'official')
+    os.makedirs(official)
+    _git(official, 'init', '-q', '-b', 'master')
+    commits = {'master_old': _commit(official, 'a.txt')}
+    _git(official, 'checkout', '-q', '-b', 'other')
+    commits['branch'] = _commit(official, 'b.txt')
+    _git(official, 'checkout', '-q', 'master')
+    commits['master'] = _commit(official, 'c.txt')
+
+    fork = os.path.join(base, 'fork')
+    _git(base, 'clone', '-q', official, fork)
+    commits['fork'] = _commit(fork, 'd.txt')
+
+    parent_repo = os.path.join(base, 'parent_repo')
+    _git(base, 'clone', '-q', official, parent_repo)
+
+    return official, parent_repo, commits
+
+
+
+def testOnlyCommitsOfTheOfficialBranchAreAccepted(tmp_path):
+    """ Commits on the official branch, also older ones, are accepted, and commits of a fork or of another
+        branch of the official repository are not, whatever the child reports about its repository.
+    """
+
+    official, parent_repo, commits = _makeRepos(str(tmp_path))
+    checker = OfficialCommitChecker(official, 'master', repo_dir=parent_repo)
+
+    assert checker.isOfficial(commits['master']) is True
+    assert checker.isOfficial(commits['master_old']) is True
+    assert checker.isOfficial(commits['branch']) is False
+    assert checker.isOfficial(commits['fork']) is False
+    assert checker.isOfficial('not a commit') is False
+
+    # A commit added to the official branch later is accepted by a new checker, as in the next pass
+    new_commit = _commit(official, 'e.txt')
+    assert OfficialCommitChecker(official, 'master', repo_dir=parent_repo).isOfficial(new_commit) is True
+
+
+
+def testUnverifiableCommitsAreNotAccepted(tmp_path):
+    """ If the official branch cannot be fetched, the last fetched one is used, and a commit which it does
+        not contain cannot be verified and is not accepted.
+    """
+
+    official, parent_repo, commits = _makeRepos(str(tmp_path))
+    OfficialCommitChecker(official, 'master', repo_dir=parent_repo).fetch()
+    new_commit = _commit(official, 'e.txt')
+
+    checker = OfficialCommitChecker(os.path.join(str(tmp_path), 'missing_repo'), 'master', \
+        repo_dir=parent_repo)
+    assert checker.isOfficial(commits['master']) is True
+    assert checker.isOfficial(new_commit) is None
+
+    # Nothing can be verified without any fetched official branch
+    other_clone = os.path.join(str(tmp_path), 'other_clone')
+    _git(str(tmp_path), 'clone', '-q', official, other_clone)
+    checker = OfficialCommitChecker(os.path.join(str(tmp_path), 'missing_repo'), 'master', \
+        repo_dir=other_clone)
+    assert checker.isOfficial(commits['master']) is None
+
+
+
+def testParentGivesTheReasonForEachRejection(tmp_path):
+    """ The parent rejects a child with missing information, an old version, local modifications or an
+        unofficial commit, says why in the notice, and accepts an official commit without modifications.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    rh = dh.remote_data_handler
+    files_dir = os.path.join(home, 'files')
+
+    cases = [
+        (lambda: _reportVersion(home, None), "version information missing"),
+        (lambda: _reportVersion(home, MIN_REMOTE_SOLVER_VERSION - 1), "older than the minimum"),
+        (lambda: _reportVersion(home, SOLVER_VERSION, dirty=True), "local modifications"),
+        (lambda: _reportVersion(home, SOLVER_VERSION, commit='b'*40), "not on the official branch"),
+        ]
+
+    for report, reason in cases:
+        report()
+        assert rh.updateNodeNotices(files_dir) is False
+        notice = open(os.path.join(files_dir, VERSION_NOTICE_FILE)).read()
+        assert reason in notice
+        assert notice.splitlines()[0] == noticeKey(rdh_mod.readNodeReport(files_dir))
+
+    _reportVersion(home, SOLVER_VERSION)
+    assert rh.updateNodeNotices(files_dir) is True
+    assert not os.path.isfile(os.path.join(files_dir, VERSION_NOTICE_FILE))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testChildStopsOnANoticeAboutItsCode(tmp_path, monkeypatch):
+    """ A child stops on a notice of the parent about the code it runs, and ignores an old notice once its
+        code has changed.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    rh, cout = _makeChild(base, 'node2', home)
+    report = dict(rdh_mod.wmplGitInfo(), solver_version=SOLVER_VERSION)
+
+    # A notice about the code of this child
+    with open(os.path.join(home, 'files', VERSION_NOTICE_FILE), 'w') as f:
+        f.write(noticeKey(report) + "\nRejected due to version mismatch: this node runs WMPL with local " \
+            "modifications. Please run the official WMPL code.\n")
+    assert rh.collectRemoteData('phase1', cout) is False
+    assert "local modifications" in rh.version_rejected
+
+    # A notice about other code, e.g. from before the child was updated
+    report['commit'] = 'c'*40
+    with open(os.path.join(home, 'files', VERSION_NOTICE_FILE), 'w') as f:
+        f.write(noticeKey(report) + "\nRejected due to version mismatch: old notice.\n")
+    rh.collectRemoteData('phase1', cout)
+    assert rh.version_rejected is None

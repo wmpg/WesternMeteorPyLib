@@ -37,7 +37,8 @@ from configparser import ConfigParser
 import paramiko
 
 from wmpl.Utils.Pickling import loadPickle
-from wmpl.Utils.OSTools import writeTextAtomic
+from wmpl.Utils.OSTools import writeTextAtomic, wmplGitInfo, runGit
+from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION, formatSolverVersion
 
 
 log = logging.getLogger("wmpl_logger")
@@ -60,6 +61,167 @@ CAND_DISP_TAG = '__disp_'
 
 # Default cap for unlimited (-1) remote child queues
 MAX_REMOTE_CHILD_CAPACITY = 1000
+
+# File in a child's folder on the parent with the solver version and the git information of the child
+SOLVER_VERSION_FILE = 'solver_version.json'
+
+# File in a child's folder on the parent with the oldest solver version the parent accepts
+MIN_SOLVER_VERSION_FILE = 'min_solver_version'
+
+# Notice which the parent leaves in the folder of a child whose results it does not accept
+VERSION_NOTICE_FILE = 'VERSION_REJECTED.txt'
+
+# Repository and branch whose code a parent accepts results from, unless wmpl_remote.cfg gives others
+DEFAULT_OFFICIAL_REPO = 'https://github.com/wmpg/WesternMeteorPyLib.git'
+DEFAULT_OFFICIAL_BRANCH = 'master'
+
+# Local reference under which the parent keeps the fetched official branch
+OFFICIAL_REF = 'refs/wmpl_official/branch'
+
+
+
+def versionRejectionMessage(reason, official_repo, official_branch):
+    """ Message shown to the operator of a child node whose results the parent does not accept.
+
+    Arguments:
+        reason: [str] Why the results are not accepted.
+        official_repo: [str] Repository of the code the parent accepts.
+        official_branch: [str] Branch of the code the parent accepts.
+
+    Return:
+        [str] The message.
+    """
+
+    return "Rejected due to version mismatch: {:s}. Its results are not used and it gets no new work. " \
+        "Please run the official WMPL code ({:s}, branch {:s}), update to the latest version and restart " \
+        "the correlator.".format(reason, official_repo, official_branch)
+
+
+
+def readNodeReport(files_dir):
+    """ Read the solver version and the git information which a child node reported in its folder on the
+        parent.
+
+    Arguments:
+        files_dir: [str] The 'files' folder of the child on the parent.
+
+    Return:
+        [dict] The report, with the keys 'solver_version', 'commit', 'branch', 'origin' and 'dirty', or None
+            if the child did not report.
+    """
+
+    try:
+        with open(os.path.join(files_dir, SOLVER_VERSION_FILE)) as f:
+            report = json.load(f)
+        report['solver_version'] = int(report['solver_version'])
+        return report
+    except Exception:
+        return None
+
+
+
+def noticeKey(report):
+    """ First line of a rejection notice, which names the code the notice is about, so a child which has
+        changed its code since ignores an old notice.
+
+    Arguments:
+        report: [dict] Report of the child, see readNodeReport(), or None.
+
+    Return:
+        [str] The line.
+    """
+
+    report = report or {}
+    return "code: version {:s}, commit {:s}, modified {:s}".format(str(report.get('solver_version')), \
+        str(report.get('commit')), str(report.get('dirty')))
+
+
+
+class OfficialCommitChecker(object):
+    """ Check whether commits are on the official branch, using the git repository of the installed WMPL. """
+
+    def __init__(self, official_repo, official_branch, repo_dir=None):
+        """ Checker of commits against the official branch.
+
+        Arguments:
+            official_repo: [str] URL or path of the official repository.
+            official_branch: [str] Official branch.
+
+        Keyword arguments:
+            repo_dir: [str] Git repository used to fetch the official branch into. The repository of the
+                installed WMPL if None, None by default.
+        """
+
+        if repo_dir is None:
+            import wmpl
+            repo_dir = os.path.dirname(os.path.abspath(wmpl.__file__))
+
+        self.official_repo = official_repo
+        self.official_branch = official_branch
+        self.repo_dir = repo_dir
+        self.fetched = False
+        self.fetch_ok = False
+        self.verdicts = {}
+
+
+
+    def fetch(self):
+        """ Fetch the official branch, at most once in the life of the checker.
+
+        Return:
+            [bool] True if the official branch is available, fetched now or earlier.
+        """
+
+        if not self.fetched:
+            self.fetched = True
+            code, _ = runGit(self.repo_dir, ['fetch', '--quiet', self.official_repo, \
+                '+refs/heads/{:s}:{:s}'.format(self.official_branch, OFFICIAL_REF)])
+            self.fetch_ok = (code == 0)
+            if not self.fetch_ok:
+                log.warning("unable to fetch the official branch {:s} of {:s}, using the last fetched " \
+                    "one".format(self.official_branch, self.official_repo))
+
+        code, _ = runGit(self.repo_dir, ['rev-parse', '--verify', '--quiet', OFFICIAL_REF])
+        return code == 0
+
+
+
+    def isOfficial(self, commit):
+        """ Check if a commit is on the official branch.
+
+        Arguments:
+            commit: [str] Hash of the commit.
+
+        Return:
+            [bool] True if the commit is on the official branch, False if it is not, and None if this could
+                not be checked.
+        """
+
+        if commit in self.verdicts:
+            return self.verdicts[commit]
+
+        if not re.match(r'^[0-9a-f]{40}$', str(commit)):
+            return False
+
+        # Fetch the official branch once a commit not checked before appears
+        if not self.fetch():
+            return None
+
+        code, _ = runGit(self.repo_dir, ['merge-base', '--is-ancestor', commit, OFFICIAL_REF])
+        if code == 0:
+            verdict = True
+        elif code == 1:
+            verdict = False
+
+        # A commit unknown to the repository (exit code 128) is not on the official branch, unless the fetch
+        #   failed and the commit may be newer than the last fetched branch
+        elif (code == 128) and self.fetch_ok:
+            verdict = False
+        else:
+            verdict = None
+
+        self.verdicts[commit] = verdict
+        return verdict
 
 
 
@@ -289,6 +451,15 @@ class RemoteDataHandler(object):
         self.ssh_client = None
         self.sftp_client = None
 
+        # Message for the operator, set on a child whose results the parent does not accept
+        self.version_rejected = None
+
+        # Code whose results a parent accepts, and the checks of the reports of its children in this pass
+        self.official_repo = DEFAULT_OFFICIAL_REPO
+        self.official_branch = DEFAULT_OFFICIAL_BRANCH
+        self.commit_checker = None
+        self.node_verdicts = {}
+
         if not os.path.isfile(cfg_file):
             log.warning('unable to find {}, not enabling remote processing'.format(cfg_file))
             return
@@ -305,6 +476,11 @@ class RemoteDataHandler(object):
             return
 
         if parsed_mode == 'parent':
+
+            # The repository and branch of the code whose results are accepted
+            self.official_repo = cfg['mode'].get('official_repo', DEFAULT_OFFICIAL_REPO).strip()
+            self.official_branch = cfg['mode'].get('official_branch', DEFAULT_OFFICIAL_BRANCH).strip()
+
             if 'children' not in cfg.sections():
                 log.warning('remote cfg: children section missing, not enabling remote processing')
                 return
@@ -513,6 +689,181 @@ class RemoteDataHandler(object):
             except Exception:
                 pass
 
+        self._reportSolverVersionOpen()
+
+
+
+    def _reportSolverVersionOpen(self):
+        """ Tell the parent the solver version and the git information of this child, and check whether the
+            parent accepts them, on the currently open SFTP session. Sets version_rejected to the message for
+            the operator if it does not.
+
+        Return:
+            [bool] True if the parent accepts the results of this child.
+        """
+
+        if not self.sftp_client:
+            return self.version_rejected is None
+
+        report = wmplGitInfo()
+        report['solver_version'] = SOLVER_VERSION
+
+        # Write the report of this child
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix='wmpl_ver_')
+            with os.fdopen(fd, 'w') as f:
+                json.dump(report, f)
+            self.putWithRetry(tmp_path, 'files/{}'.format(SOLVER_VERSION_FILE))
+        except Exception:
+            pass
+        finally:
+            if tmp_path and os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+        self.version_rejected = None
+
+        # Read the oldest version the parent accepts and its official code, accepting any version if the
+        #   parent gives none
+        min_version = None
+        official_repo, official_branch = DEFAULT_OFFICIAL_REPO, DEFAULT_OFFICIAL_BRANCH
+        try:
+            with self.sftp_client.open('files/{}'.format(MIN_SOLVER_VERSION_FILE), 'r') as f:
+                min_lines = f.read().decode('utf-8').split()
+            min_version = int(min_lines[0])
+            if len(min_lines) >= 3:
+                official_repo, official_branch = min_lines[1], min_lines[2]
+        except Exception:
+            min_version = None
+
+        # Read a notice of the parent, which applies only to the code this child reports now
+        notice = None
+        try:
+            with self.sftp_client.open('files/{}'.format(VERSION_NOTICE_FILE), 'r') as f:
+                notice = f.read().decode('utf-8')
+        except Exception:
+            notice = None
+
+        if (min_version is not None) and (SOLVER_VERSION < min_version):
+            reason = "the version {:s} of this node is older than the minimum {:s}".format( \
+                formatSolverVersion(SOLVER_VERSION), formatSolverVersion(min_version))
+            self.version_rejected = versionRejectionMessage(reason, official_repo, official_branch)
+
+        elif notice:
+            lines = notice.splitlines()
+            if lines and (lines[0] == noticeKey(report)) and (len(lines) > 1):
+                self.version_rejected = lines[1]
+
+        return self.version_rejected is None
+
+
+
+    def nodeRejection(self, files_dir):
+        """ Check whether the parent accepts the results of a child node, from the report of the child.
+
+        Arguments:
+            files_dir: [str] The 'files' folder of the child on the parent.
+
+        Return:
+            [str] Why the results are not accepted, or None if they are.
+        """
+
+        report = readNodeReport(files_dir)
+        key = (files_dir, json.dumps(report, sort_keys=True))
+        if key in self.node_verdicts:
+            return self.node_verdicts[key]
+
+        if (report is None) or (not report.get('commit')) or (report.get('dirty') is None):
+            reason = "version information missing"
+
+        elif report['solver_version'] < MIN_REMOTE_SOLVER_VERSION:
+            reason = "the version {:s} of this node is older than the minimum {:s}".format( \
+                formatSolverVersion(report['solver_version']), formatSolverVersion(MIN_REMOTE_SOLVER_VERSION))
+
+        elif report['dirty']:
+            reason = "this node runs WMPL with local modifications"
+
+        else:
+            if self.commit_checker is None:
+                self.commit_checker = OfficialCommitChecker(self.official_repo, self.official_branch)
+
+            official = self.commit_checker.isOfficial(report['commit'])
+            if official:
+                reason = None
+            elif official is None:
+                reason = "the commit {:s} of this node could not be checked against the official branch " \
+                    "{:s} {:s}".format(report['commit'], self.official_repo, self.official_branch)
+            else:
+                reason = "the commit {:s} of this node is not on the official branch {:s} {:s} (fork or " \
+                    "other branch)".format(report['commit'], self.official_repo, self.official_branch)
+
+        self.node_verdicts[key] = reason
+        return reason
+
+
+
+    def nodeAccepted(self, files_dir):
+        """ Check whether the parent accepts the results of a child node, see nodeRejection().
+
+        Arguments:
+            files_dir: [str] The 'files' folder of the child on the parent.
+
+        Return:
+            [bool] True if the results are accepted.
+        """
+
+        return self.nodeRejection(files_dir) is None
+
+
+
+    def updateNodeNotices(self, files_dir):
+        """ Publish the oldest accepted solver version in the folder of a child node, and write or remove the
+            notice for its operator.
+
+        Arguments:
+            files_dir: [str] The 'files' folder of the child on the parent.
+
+        Return:
+            [bool] True if the results of the child are accepted.
+        """
+
+        # Publish the oldest accepted version and the official code, so the child can check its version
+        #   before it does any work
+        min_path = os.path.join(files_dir, MIN_SOLVER_VERSION_FILE)
+        min_text = "{:d}\n{:s}\n{:s}\n".format(MIN_REMOTE_SOLVER_VERSION, self.official_repo, \
+            self.official_branch)
+        try:
+            with open(min_path) as f:
+                published = f.read()
+        except OSError:
+            published = None
+        if published != min_text:
+            try:
+                writeTextAtomic(min_path, min_text)
+            except OSError:
+                log.warning('unable to write {}'.format(min_path))
+
+        reason = self.nodeRejection(files_dir)
+        notice_path = os.path.join(files_dir, VERSION_NOTICE_FILE)
+        if reason is None:
+            if os.path.isfile(notice_path):
+                try:
+                    os.remove(notice_path)
+                except OSError:
+                    pass
+        else:
+            notice = noticeKey(readNodeReport(files_dir)) + "\n" + versionRejectionMessage(reason, \
+                self.official_repo, self.official_branch) + "\n"
+            try:
+                writeTextAtomic(notice_path, notice)
+            except OSError:
+                log.warning('unable to write {}'.format(notice_path))
+
+        return reason is None
+
 
 
     def _touchHeartbeatOpen(self):
@@ -661,6 +1012,12 @@ class RemoteDataHandler(object):
             return False
 
         self._ensureRemoteDirs()
+
+        # Take no work if the parent does not accept the solver version of this child
+        if self.version_rejected is not None:
+            log.error(self.version_rejected)
+            self.closeSFTPConnection()
+            return False
 
         # Respect a stop file placed on the parent while the child is running
         try:
@@ -872,6 +1229,12 @@ class RemoteDataHandler(object):
         failed_traj_dirs = set()
 
         self._ensureRemoteDirs()
+
+        # Upload nothing if the parent does not accept the solver version of this child
+        if self.version_rejected is not None:
+            log.error(self.version_rejected)
+            self.closeSFTPConnection()
+            return False
 
         # 1) Upload phase1 outputs generated by a mode-1 child, never a mode-2 child's downloaded inputs
         if upload_phase1:

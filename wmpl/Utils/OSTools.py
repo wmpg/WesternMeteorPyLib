@@ -203,6 +203,92 @@ class ProgressPrinter(object):
 
 
 
+# Git information of the installed WMPL, read once per process by wmplGitInfo()
+_WMPL_GIT_INFO = None
+
+
+
+def runGit(repo_dir, args, timeout=120):
+    """ Run a git command in a repository.
+
+    Arguments:
+        repo_dir: [str] Folder in the repository.
+        args: [list] Arguments of the git command, e.g. ['rev-parse', 'HEAD'].
+
+    Keyword arguments:
+        timeout: [float] Time limit of the command (s). 120 by default.
+
+    Return:
+        (returncode, output):
+            - returncode: [int] Exit code of git, or None if git could not be run.
+            - output: [str] Standard output with the surrounding white space removed.
+    """
+
+    import subprocess
+
+    try:
+        result = subprocess.run(['git', '-C', repo_dir] + list(args), stdout=subprocess.PIPE, \
+            stderr=subprocess.PIPE, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+
+    return result.returncode, result.stdout.decode('utf-8', 'replace').strip()
+
+
+
+def wmplGitInfo():
+    """ Return the git information of the installed WMPL, found from the location of the package and not
+        from the current working directory.
+
+    Return:
+        [dict] With the keys 'commit' (hash, or None), 'branch' (name, or None), 'origin' (URL of the origin
+            remote, or None) and 'dirty' (True if tracked files under wmpl/ have uncommitted changes, or None
+            if this is not known).
+    """
+
+    global _WMPL_GIT_INFO
+
+    if _WMPL_GIT_INFO is None:
+
+        import wmpl
+
+        pkg_dir = os.path.dirname(os.path.abspath(wmpl.__file__))
+        info = {'commit': None, 'branch': None, 'origin': None, 'dirty': None}
+
+        code, out = runGit(pkg_dir, ['rev-parse', 'HEAD'])
+        if (code == 0) and out:
+            info['commit'] = out
+
+            code, out = runGit(pkg_dir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+            if code == 0:
+                info['branch'] = out
+
+            code, out = runGit(pkg_dir, ['config', '--get', 'remote.origin.url'])
+            if code == 0:
+                info['origin'] = out
+
+            # Uncommitted changes to the tracked files of the package
+            code, out = runGit(pkg_dir, ['status', '--porcelain', '--untracked-files=no', '--', pkg_dir])
+            if code == 0:
+                info['dirty'] = bool(out)
+
+        _WMPL_GIT_INFO = info
+
+    return dict(_WMPL_GIT_INFO)
+
+
+
+def wmplGitCommit():
+    """ Return the git commit of the installed WMPL, see wmplGitInfo().
+
+    Return:
+        [str] Hash of the commit, or "unknown" if git is not available or WMPL is not in a git repository.
+    """
+
+    return wmplGitInfo()['commit'] or "unknown"
+
+
+
 def fileNameTime(file_name):
     """ Return the UTC time at the start of a file name.
 

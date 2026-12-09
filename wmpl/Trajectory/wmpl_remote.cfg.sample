@@ -11,6 +11,11 @@
 # child: this computer takes work from the parent given in the [sftp] section
 mode = parent
 
+# Read only on the parent: the repository and branch whose code the children must run, unmodified, for
+#   their results to be used. These are the defaults
+# official_repo = https://github.com/wmpg/WesternMeteorPyLib.git
+# official_branch = master
+
 
 [children]
 
