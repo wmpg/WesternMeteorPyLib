@@ -341,12 +341,15 @@ def testPickleSolvedAgainIsCorrectedOnce(tmp_path, corrected_before, remove_stat
 
 
 
-def testEvFilesOfACorrectedTrajectoryAreCorrectedOnce(tmp_path):
-    """ The ev files dumped from a corrected trajectory hold the measured elevations, without the correction,
-        so solving them again corrects them once and recovers the meteor.
+@pytest.mark.parametrize("scales", [None, {FAR_STATION[0]: 0.80}])
+def testEvFilesOfACorrectedTrajectoryAreCorrectedOnce(tmp_path, scales):
+    """ The ev files dumped from a corrected trajectory hold the elevations which the solver, correcting them
+        with the scale of the station's height as for every ev file, turns into the corrected ones, also if
+        the file of the station gave another scale. Solving them again corrects them once, to the same
+        elevations, and recovers the meteor.
     """
 
-    traj_saved, points, radiant_eci, _ = _solve(True, {})
+    traj_saved, points, radiant_eci, _ = _solve(True, {}, scales=scales)
     savePickle(traj_saved, str(tmp_path), 'saved.pickle')
     dumpAsEvFiles(str(tmp_path), 'saved.pickle')
 
@@ -358,6 +361,11 @@ def testEvFilesOfACorrectedTrajectoryAreCorrectedOnce(tmp_path):
     assert np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))*3600 < 1.0
     miss = np.linalg.norm(np.cross(points - traj.state_vect_mini, traj.radiant_eci_mini), axis=1)
     assert np.max(miss) < 2.0
+
+    # The elevations are corrected as they were before they were dumped, to the distances of a line fitted
+    #   to the rounded measurements
+    for obs, obs_saved in zip(traj.observations, traj_saved.observations):
+        assert np.max(np.abs(obs.elev_data - obs_saved.elev_data)) < np.radians(0.5/3600)
 
 
 
@@ -398,6 +406,16 @@ def testStationAddedLaterIsCorrected():
     assert np.max(miss) < 0.1
     for obs in traj.observations:
         assert np.max(np.abs(obs.elev_data - elevations[obs.station_id])) < np.radians(1.0/3600)
+
+
+
+def testTrajectorySavedBeforeTheOptionCorrects():
+    """ A trajectory saved before the option existed, without the attribute, corrects as the default does. """
+
+    traj = Trajectory(STRAIGHT_JDT_REF)
+    del traj.meteor_refraction
+
+    assert traj.lineOfSightMethod()[1]['refraction'] == traj.correctMeteorRefraction
 
 
 

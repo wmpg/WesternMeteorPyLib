@@ -208,10 +208,8 @@ class ObservedPoints(object):
         #   says it (refraction_scale of CroatianMeteorNetwork/RMS#1239), or None for the station's height
         self.refraction_scale = None
 
-        # True if the measurements were already raised to the refraction of the meteor at its distance, and
-        #   by how much (radians)
+        # True if the measurements were already raised to the refraction of the meteor at its distance
         self.meteor_refraction_applied = False
-        self.meteor_refraction_raise = None
 
         ######################################################################################################
 
@@ -6945,7 +6943,6 @@ class Trajectory(object):
         #   for the refraction of the meteor
         self.observations[-1].refraction_scale = getattr(obs, 'refraction_scale', None)
         self.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', False)
-        self.observations[-1].meteor_refraction_raise = getattr(obs, 'meteor_refraction_raise', None)
 
 
 
@@ -10840,9 +10837,10 @@ class Trajectory(object):
 
         los_fit = getattr(self, 'los_fit', 'huber')
 
-        # Correct the lines of sight for the refraction of the meteor with the first line
+        # Correct the lines of sight for the refraction of the meteor with the first line, also for a
+        #   trajectory saved before the option existed
         options = {}
-        if getattr(self, 'meteor_refraction', False):
+        if getattr(self, 'meteor_refraction', True):
             options['refraction'] = self.correctMeteorRefraction
 
         if los_fit == 'least_squares':
@@ -10884,10 +10882,9 @@ class Trajectory(object):
                 continue
 
             los_cpa, _, _ = findClosestPoints_vect(obs.stat_eci_los, obs.meas_eci_los, params[:3], params[3:])
-            obs.meteor_refraction_raise = meteorRefraction(obs.elev_data, \
+            obs.elev_data = obs.elev_data + meteorRefraction(obs.elev_data, \
                 np.linalg.norm(los_cpa - obs.stat_eci_los, axis=1), obs.ele, \
                 scale=getattr(obs, 'refraction_scale', None))
-            obs.elev_data = obs.elev_data + obs.meteor_refraction_raise
 
             # Keep the input measurements in their type, the R.A./Dec. at the times they were computed at, or
             #   at the reference time of the trajectory as _normalizeTimes encodes them

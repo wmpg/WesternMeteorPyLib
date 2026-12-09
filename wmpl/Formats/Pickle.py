@@ -9,9 +9,10 @@ import numpy as np
 
 from wmpl.Formats.EvUWO import writeEvFile
 from wmpl.Formats.GenericFunctions import addSolverOptions
+from wmpl.Utils.Math import findClosestPoints_vect
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import jd2Date
-from wmpl.Trajectory.Trajectory import Trajectory
+from wmpl.Trajectory.Trajectory import Trajectory, meteorRefraction
 from wmpl.Trajectory.GuralTrajectory import GuralTrajectory
 
 
@@ -34,11 +35,16 @@ def dumpAsEvFiles(dir_path, file_name):
 
         ev_file_name = 'ev_' + date_str + '.txt'
 
-        # Write the elevations as measured, without the correction for the refraction of the meteor, which
-        #   the solver applies to them again
+        # Write the elevations which the solver turns into the corrected ones when it corrects them for the
+        #   refraction of the meteor again, with the scale of the station's height as for every ev file and
+        #   the distances to the trajectory
         elev_data = obs.elev_data
-        if getattr(obs, 'meteor_refraction_raise', None) is not None:
-            elev_data = elev_data - obs.meteor_refraction_raise
+        if getattr(obs, 'meteor_refraction_applied', False):
+            los_cpa, _, _ = findClosestPoints_vect(obs.stat_eci_los, obs.meas_eci_los, traj.state_vect_mini, \
+                traj.radiant_eci_mini)
+            dist = np.linalg.norm(los_cpa - obs.stat_eci_los, axis=1)
+            for _ in range(5):
+                elev_data = obs.elev_data - meteorRefraction(elev_data, dist, obs.ele)
 
         # Convert azimuth and altitude to theta/tphi
         theta_data = np.pi/2.0 - elev_data
