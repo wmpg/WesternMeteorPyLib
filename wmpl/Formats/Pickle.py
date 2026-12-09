@@ -34,8 +34,14 @@ def dumpAsEvFiles(dir_path, file_name):
 
         ev_file_name = 'ev_' + date_str + '.txt'
 
+        # Write the elevations as measured, without the correction for the refraction of the meteor, which
+        #   the solver applies to them again
+        elev_data = obs.elev_data
+        if getattr(obs, 'meteor_refraction_raise', None) is not None:
+            elev_data = elev_data - obs.meteor_refraction_raise
+
         # Convert azimuth and altitude to theta/tphi
-        theta_data = np.pi/2.0 - obs.elev_data
+        theta_data = np.pi/2.0 - elev_data
         phi_data = (np.pi/2.0 - obs.azim_data)%(2*np.pi)
 
         # Write the ev_* file

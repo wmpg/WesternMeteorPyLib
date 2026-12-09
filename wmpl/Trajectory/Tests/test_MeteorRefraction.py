@@ -27,7 +27,8 @@ import scipy.integrate
 import matplotlib
 matplotlib.use('Agg')
 
-from wmpl.Formats.Pickle import solveTrajectoryPickle
+from wmpl.Formats.EvUWO import solveTrajectoryEv
+from wmpl.Formats.Pickle import dumpAsEvFiles, solveTrajectoryPickle
 from wmpl.Trajectory.CorrelateEngine import TrajectoryConstraints, TrajectoryCorrelator
 from wmpl.Trajectory.Trajectory import Trajectory, meteorRefraction
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_JDT_REF, STRAIGHT_STATIONS, stationAzimAlt, \
@@ -337,6 +338,26 @@ def testPickleSolvedAgainIsCorrectedOnce(tmp_path, corrected_before, remove_stat
     for obs in traj.observations:
         assert obs.meteor_refraction_applied
         assert np.max(np.abs(obs.elev_data - elevations[obs.station_id])) < np.radians(1.0/3600)
+
+
+
+def testEvFilesOfACorrectedTrajectoryAreCorrectedOnce(tmp_path):
+    """ The ev files dumped from a corrected trajectory hold the measured elevations, without the correction,
+        so solving them again corrects them once and recovers the meteor.
+    """
+
+    traj_saved, points, radiant_eci, _ = _solve(True, {})
+    savePickle(traj_saved, str(tmp_path), 'saved.pickle')
+    dumpAsEvFiles(str(tmp_path), 'saved.pickle')
+
+    paths = sorted(str(path) for path in tmp_path.iterdir() if path.name.startswith('ev_'))
+    traj = solveTrajectoryEv(paths, max_toffset=1.0, gravity_correction=False, air_rotation=False, \
+        monte_carlo=False, show_plots=False, save_results=False, verbose=False)
+
+    # The ev files keep the times to the millisecond and the angles to 1e-5 deg
+    assert np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))*3600 < 1.0
+    miss = np.linalg.norm(np.cross(points - traj.state_vect_mini, traj.radiant_eci_mini), axis=1)
+    assert np.max(miss) < 2.0
 
 
 
