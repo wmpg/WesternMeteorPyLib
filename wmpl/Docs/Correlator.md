@@ -1,148 +1,243 @@
 # Correlating RMS data into trajectories
 
-**`wmpl.Trajectory.CorrelateRMS`** scans a directory tree of RMS station data, finds groups of
-observations that saw the same meteor, solves each group into a trajectory and an orbit, and
-remembers what it has already done so it can be left running. It is the bulk counterpart to
-[solving a single event](Trajectory.md): you point it at an archive rather than at one meteor.
+`wmpl.Trajectory.CorrelateRMS` goes through an archive of RMS station data, finds the observations of
+the same meteor from different stations, and solves them into trajectories and orbits. It remembers
+what it has already done, so it can be left running on a live archive and only the new data is
+processed in each pass. It is the bulk counterpart of [solving a single event](Trajectory.md).
 
-The work splits into three stages, which can run in one process, as separate processes on one
-server, or spread across several servers. This page covers all three arrangements.
+This page describes how the correlator works and how to run it on one server. The work can also be
+spread over several computers, with one parent and any number of child nodes; that is described in
+[distributed processing](CorrelatorDistributed.md), which assumes you have read this page first.
+
+If you are upgrading from a WMPL version from before December 2026, which kept the processed
+trajectories in `processed_trajectories.json`, see
+[PR #61](https://github.com/wmpg/WesternMeteorPyLib/pull/61) for how to convert the database.
 
 ## Table of Contents
 
 - [Quick start](#quick-start)
+- [How it works](#how-it-works)
 - [Operation modes](#operation-modes)
-- [What it reads](#what-it-reads)
-- [What it writes](#what-it-writes)
-- [Command line reference](#command-line-reference)
-- [Continuous processing on one server](#continuous-processing-on-one-server)
-- [Distributed processing](#distributed-processing)
-- [How syncing and uploads work](#how-syncing-and-uploads-work)
-- [Setting up a child node](#setting-up-a-child-node)
-- [The remote configuration file](#the-remote-configuration-file)
-- [Running and managing the nodes](#running-and-managing-the-nodes)
+- [Input data](#input-data)
+- [Output](#output)
 - [The databases](#the-databases)
+- [Setting up a server](#setting-up-a-server)
+- [What to expect](#what-to-expect)
+- [Monitoring](#monitoring)
+- [Stopping and restarting](#stopping-and-restarting)
+- [Command line reference](#command-line-reference)
 - [Inspecting the databases with CorrelateDB](#inspecting-the-databases-with-correlatedb)
-- [Worked examples](#worked-examples)
 - [Troubleshooting](#troubleshooting)
 
 ---
 
 ## Quick start
 
-Run every stage in one pass over a data directory:
+To solve everything in a data directory once, with every stage in one process, run:
 
 ``` bash
 python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data
 ```
 
-That is the form to use for a one-off analysis. To keep a live archive up to date, run it
-continuously over the last few days of data:
+To keep an archive up to date, run it continuously over the last few days of data. This runs a pass
+every 60 minutes over the last 5 days:
 
 ``` bash
-python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data -a 5 --autofreq 60
+python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --auto 5 --autofreq 60
 ```
 
-For a busy archive, split the stages into three processes that run at their own cadences. Each one
-needs its own log file, which is what `--addlogsuffix` is for:
+The databases are kept in the data directory unless `--dbdir` is given. They must be on a local disk
+(see [The databases](#the-databases)), so if the data is on a network disk, always give `--dbdir`.
+For a busy archive, use the two-process setup described in [Setting up a server](#setting-up-a-server).
 
-``` bash
-python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --mcmode 4 -a 3 --autofreq 15 --addlogsuffix
-python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --mcmode 1 -a 3 --autofreq 30 --addlogsuffix
-python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --mcmode 2 -a 3 --autofreq 30 --addlogsuffix
-```
+## How it works
+
+### The three stages
+
+Solving a meteor is done in three stages:
+
+1. The candidate stage. The observations of all stations are read and the ones which could be the same
+   meteor are grouped. Two observations are paired if they are no more than `--maxtoffset` seconds
+   apart, the stations are between 5 km and `--maxstationdist` apart and in the same region (North
+   America, South America, Europe, Australia or New Zealand; stations elsewhere can pair with any
+   station), and the intersection of the two planes of the lines of sight gives a plausible meteor:
+   it begins between 50 and 150 km and ends between 20 and 130 km, below where it began, and the
+   average velocities measured by the two stations are between 3 and 73 km/s and differ by no more
+   than `--maxveldiff` percent. A group of paired observations is a candidate, and candidates which
+   share observations and have radiants within 15 deg of each other are merged.
+2. The simple stage. Each candidate is solved with the trajectory solver without the Monte Carlo
+   uncertainty estimation. Stations with large fit errors are rejected (`--minerr`, `--maxerr`) and
+   the solution is redone. Solutions with a convergence angle below 3 deg between the stations are
+   not kept. A successful solution is saved in `trajectories/` and its observations are marked as
+   paired, so they are not used again.
+3. The Monte Carlo stage. Each simple solution is solved again with the full Monte Carlo procedure, which
+   gives the uncertainties. This is by far the most expensive stage.
+
+The stages can run in one process, or each in its own process, possibly on different computers. The
+stages hand the work to each other through files: candidates are written to `candidates/` and simple
+solutions waiting for the Monte Carlo stage to `phase1/`. The `--mcmode` option selects which stages
+a process runs (see [Operation modes](#operation-modes)).
+
+### Passes and time bins
+
+The correlator works in passes. Without `--auto` it makes one pass and stops. With `--auto N` it
+makes a pass over the last `N` days, waits until `--autofreq` minutes have passed since the start of
+the pass, and starts the next one. If a pass took longer than the lookback window, the next pass
+starts two days before the beginning of the previous one, so no data is skipped.
+
+Within a pass, the time range is split into bins of one day (six hours when only candidates are
+produced). The bins are processed in order, oldest first. Each bin is loaded with a margin on both
+sides, so meteors at the edges of a bin are paired with observations from the next bin.
+
+A pass of a process which finds candidates does the following:
+
+1. It lists the station folders and their night folders in the time range, and selects the night
+   folders which have the needed files.
+2. For each bin, it checks that the trajectories in the database still exist on disk and adds any
+   trajectory folder which is on disk but not in the database (see [Disk checks](#disk-checks)).
+3. It loads the unpaired observations of the bin, either from the night folders or from the ingest
+   cache (see [The ingest cache](#the-ingest-cache)).
+4. It checks whether any of the new observations belong to trajectories which are already solved
+   (step 1b in the log). Such a trajectory is rebuilt with the new observations, and if the new
+   solution fails the old one is kept. A failed attempt is recorded, so it is not tried again with the
+   same observations.
+5. It pairs the remaining observations into new candidates (step 2) and merges candidates which
+   share observations (step 3).
+6. It solves the candidates (step 7), or writes them to `candidates/` if this process only finds
+   candidates.
+
+A process which only solves candidates or only runs the Monte Carlo stage loads the waiting files
+from `candidates/` or `phase1/` and solves them, in `--auto` mode at most `--maxtrajs` per pass.
+
+### Publishing the solutions
+
+Several processes can write to the same output tree and databases at the same time: for example one
+process which finds and solves candidates and one which runs the Monte Carlo stage, or a parent
+which imports the results of its child nodes. To keep them from getting in each other's way, every
+change which must stay consistent between the files on disk and the databases (saving a solution,
+replacing an old trajectory with a rebuilt one, importing results from a child) is done while
+holding a lock, the file `.import.lock` in `--dbdir`. Only one process holds it at a time, and the
+others wait.
+
+A trajectory which is being solved by one process is claimed in the database, so another process
+does not rebuild it at the same time. New observations of a trajectory which is in the Monte Carlo
+stage are held back and added in a later pass, once the Monte Carlo solution is saved.
+
+### Parallel solving
+
+The simple solutions can be fitted in parallel. With `--solvecores N`, the candidates are fitted by
+`N` worker processes, while the main process still pairs the observations and saves the solutions
+one after another, in the same order as with one process. The results are the same as with
+`--solvecores 1`. This is only used in processes which run the candidate or simple stage without
+the Monte Carlo stage. The Monte Carlo stage is parallelised separately, each trajectory over
+`--cpucores` cores.
+
+### The ingest cache
+
+Reading the FTPdetectinfo files and the recalibrated plate solutions of thousands of night folders
+in every pass is slow when the data is on a network disk. With `--ingestcache`, the observations
+read from each night folder are kept in `ingest.db` in `--dbdir`. A night folder is read from the
+data disk again only when the name, size or modification time of its FTPdetectinfo file or of its
+`platepars_all_recalibrated.json` changes. A folder which could not be read is tried again in the
+next pass. Nights older than the lookback window (at least 21 days) are removed from the cache.
+
+The cache only changes how fast the data is read, not the results. It can be deleted at any time
+when the correlator is stopped; it is then rebuilt in the next pass.
+
+### Disk checks
+
+The database of trajectories is kept in step with the `trajectories/` folder: a trajectory deleted
+from disk is removed from the database, and a trajectory folder which is on disk but not in the
+database (e.g. copied in by hand) is added. Listing the trajectory folders of a day on a slow disk
+takes time, so each day is checked fully the first time it is seen and again every 7 days, and with
+a quicker listing of the day folder once a day in between. When the correlator itself writes or
+removes a trajectory, it updates the database at the same time, so the checks only catch changes
+made from outside.
 
 ## Operation modes
 
-`--mcmode` is a **bitmask**, not a list of alternatives. Three stages can be switched on
-independently and combined by adding their values:
+`--mcmode` is a bitmask. The three stages are switched on by adding their values:
 
-| Mode | Constant | What it does | Reads | Writes |
-| :--- | :--- | :--- | :--- | :--- |
-| `4` | `MCMODE_CANDS` | Finds groups of observations that saw the same meteor | The station folders | `candidates/` |
-| `1` | `MCMODE_PHASE1` | Solves each candidate without Monte Carlo | `candidates/` | `phase1/` and `trajectories/` |
-| `2` | `MCMODE_PHASE2` | Re-solves with the full Monte Carlo uncertainty run | `phase1/` | `trajectories/` |
-
-Adding them gives the combined modes:
-
-| Value | Constant | Runs | Use it when |
+| Value | What the process does | Reads | Writes |
 | :--- | :--- | :--- | :--- |
-| `5` | `MCMODE_SIMPLE` | Candidates, then simple solutions | You want fast solutions and no uncertainties |
-| `3` | `MCMODE_BOTH` | Simple solutions, then Monte Carlo | Candidates are produced elsewhere |
-| `7` | `MCMODE_ALL` | Everything | The default full pipeline |
-| `0` | — | Everything, remapped to `7` | The flag is omitted, or a one-off analysis |
+| `4` | Finds candidates | The station folders | `candidates/` |
+| `1` | Computes the simple solutions of the candidates | `candidates/` | `trajectories/`, `phase1/` |
+| `2` | Computes the Monte Carlo solutions | `phase1/` | `trajectories/` |
 
-**In the combined modes the candidates are not written.** A run with `--mcmode 5` keeps the
-candidates in memory and goes straight on to solving them, so `candidates/` stays empty. It does write
-its simple solutions to `phase1/`, so a separate `--mcmode 2` process can add the uncertainties. The
-stages hand work to each other through the file system, which is what makes them separable across
-processes and servers.
+The combinations which can be used are:
 
-**`--mcmode 1` on its own only solves the candidates in `candidates/`.** It needs a `--mcmode 4` process
-to produce them, and solves nothing without one. To find and solve candidates in one process, use
-`--mcmode 5`.
+| Value | Stages | Use |
+| :--- | :--- | :--- |
+| `0` or `7` | All three | One-off analyses and small archives. `0` is the default and means `7`. |
+| `5` | Candidates and simple solutions | The usual production setup, together with a `2` process |
+| `3` | Simple and Monte Carlo solutions | Candidates are produced by a separate `4` process |
+| `4`, `1`, `2` | One stage each | Three separate processes, or child nodes |
 
-**An unrecognised value is treated as a full run.** `getMcModeStr` only knows 0, 1, 2, 3, 4, 5 and
-7, and anything else falls through to the full pipeline with a log suffix of `MIXED`.
+In the combined modes the work is handed over in memory, not through files. A `5` process does not
+write its candidates to `candidates/`; it solves them right away and writes only the simple solutions
+to `phase1/`, where a `2` process picks them up. A `1` process on its own solves only what a `4`
+process wrote to `candidates/`.
 
-## What it reads
+Only the values 0, 1, 2, 3, 4, 5 and 7 are recognised. Any other value runs the full pipeline and
+its log suffix is `MIXED`.
 
-The data directory holds one folder per station, each containing one folder per night, and each of
-those an RMS `FTPdetectinfo` file together with the recalibrated plate solutions:
+## Input data
+
+The data directory holds one folder per station, each holding one folder per night, as written by
+RMS:
 
 ``` bash
 rms_data/
-├── XX0001/
-│   └── XX0001_20260712_210544_527636/
-│       ├── FTPdetectinfo_XX0001_20260712_210544_527636.txt
-│       └── platepars_all_recalibrated.json
-├── XX0002/
-│   └── XX0002_20260712_211431_942892/
-│       ├── FTPdetectinfo_XX0002_20260712_211431_942892.txt
-│       └── platepars_all_recalibrated.json
-└── wmpl_remote.cfg          (only for distributed processing)
+|-- XX0001/
+|   `-- XX0001_20260712_210544_527636/
+|       |-- FTPdetectinfo_XX0001_20260712_210544_527636.txt
+|       `-- platepars_all_recalibrated.json
+`-- XX0002/
+    `-- XX0002_20260712_211431_942892/
+        |-- FTPdetectinfo_XX0002_20260712_211431_942892.txt
+        `-- platepars_all_recalibrated.json
 ```
 
-A night folder is skipped unless both files are present. The correlator walks the tree on every
-pass, so stations and nights can be added while it is running.
+A night folder is used only if it has both the FTPdetectinfo file and the recalibrated plate
+solutions. The folders are listed again in every pass, so new stations and nights can be added while
+the correlator is running. The night is taken from the folder name, which is how the folders in the
+lookback window are found without opening them.
 
-`wmpl_remote.cfg` is read at the start of **every** pass — from `--remotecfg` if given, otherwise
-from the data directory (`dir_path`), falling back to `--dbdir` if `--dbdir` differs — so changing
-node capacities does not need a restart.
+## Output
 
-## What it writes
-
-Under `--outdir`, which defaults to the data directory:
+Everything is written to `--outdir`, which is the data directory by default:
 
 ``` bash
 trajectories/
-└── 2026/
-    └── 202607/
-        └── 20260712/
-            └── 20260712_221506.294_UK/
-                ├── 20260712_221506_trajectory.pickle
-                ├── 20260712_221506_report.txt
-                └── ... plots
+`-- 2026/
+    `-- 202607/
+        `-- 20260712/
+            `-- 20260712_221506.294_UK/
+                |-- 20260712_221506_trajectory.pickle
+                |-- 20260712_221506_report.txt
+                `-- ... plots
 candidates/
-└── processed/
+`-- processed/
 phase1/
-└── processed/
+`-- processed/
 ```
 
-| Path | Contents |
-| :--- | :--- |
-| `trajectories/YYYY/YYYYMM/YYYYMMDD/` | One folder per solved trajectory, named from its reference time to the millisecond and the sorted two-letter country codes of its stations, e.g. `20260712_221506.294_UK` or `20260712_221506.294_BE_FR` |
-| `candidates/` | Candidate observation groups waiting for a simple solution |
-| `phase1/` | Simple solutions waiting for the Monte Carlo stage |
-| `*/processed/` | Inputs already consumed, kept for a while so a crash can be recovered |
+Each trajectory is saved in its own folder, named after its reference time to the millisecond and
+the sorted two-letter country codes of its stations, e.g. `20260712_221506.294_UK` or
+`20260712_221506.294_BE_FR`. When the Monte Carlo solution is computed, it replaces the simple one.
+It is usually saved in the same folder, but if the Monte Carlo run shifts the reference time, the
+folder gets the new name and the database is updated to point to it.
 
-Consumed inputs are not kept forever. Processed candidates are removed after 21 days and processed
-phase 1 solutions after twice that, both measured against the lookback window when `-a` or `-r` is
-given.
+`candidates/` and `phase1/` hold the work waiting for the next stage. Once a file is used, it is
+moved to `processed/`, where it is kept for a while so the work can be recovered after a crash.
+Processed files are kept for the lookback window plus one day (21 days without `--auto` or
+`--timerange`), the processed `phase1/` files for twice as long. Each process removes the old files
+at most once a day.
 
-The log file is `correlate_rms_<YYYYmmdd_HHMMSS>.log` in `--logdir`, rotated at midnight with seven
-days kept. With `--addlogsuffix` the stage name is appended, so concurrent instances do not share a
-file:
+The log is written to `--logdir` (by default `--outdir`), in a file named
+`correlate_rms_<YYYYmmdd_HHMMSS>.log` after the start time. It is rotated at midnight and the last
+seven days are kept. When several processes share a log folder, use `--addlogsuffix`, which appends
+the stage to the file name:
 
 | `--mcmode` | Log file suffix |
 | :--- | :--- |
@@ -153,574 +248,380 @@ file:
 | `3` | `_simplemc` |
 | `0` or `7` | `_full` |
 
+## The databases
+
+The correlator keeps its state in SQLite databases in `--dbdir`:
+
+| Database | What it holds |
+| :--- | :--- |
+| `observations.db` | The observations which are paired into a trajectory (`paired_obs`) |
+| `trajectories.db` | Every trajectory with its observations and the path of its folder (`trajectories`), the trajectories which failed to solve (`failed_trajectories`), the observations which failed to extend an existing trajectory (`rejected_obs`), and when each day of `trajectories/` was last checked (`disk_sync`) |
+| `candidates.db` | The candidates written to `candidates/` and whether they were solved |
+| `ingest.db` | The observations read from the night folders, only with `--ingestcache` |
+
+The databases are split because SQLite allows only one writer at a time, so the stages block each
+other less. They use write-ahead logging, which does not work on network file systems such as NFS
+or SMB. **Keep `--dbdir` on a local disk**, even if the data directory is on a network disk.
+
+Every row has a status:
+
+| `status` | Meaning |
+| :--- | :--- |
+| `1` | Valid |
+| `0` | Deleted. The row is kept until it is purged or archived |
+| `2` | Being processed |
+
+A trajectory with status `2` also records who claimed it in `claim_owner`. `local` means a process on
+this computer. Claims can only be left behind by a process which stopped, so the process which makes
+them clears them when it starts: the Monte Carlo process (`--mcmode 2`) clears the `local` claims of
+trajectories, and a process which only solves candidates (`--mcmode 1`) clears the flags of the
+candidates. The other values of `claim_owner` are used in distributed processing and are described in
+[distributed processing](CorrelatorDistributed.md#claims-in-the-database).
+
+Old records are removed at the start of every pass of a process which finds candidates (`--mcmode`
+`4`, `5` or `7`), so that only one process does it. Records older than 21 days, or older than the
+start of the lookback window minus two days if that is earlier, are deleted. With `--archivemonths
+N`, records older than `N` months are moved to monthly archive databases instead
+(`YYYYMM_observations.db` and `YYYYMM_trajectories.db`), and the archive never cuts into the
+lookback window. Candidates are not archived.
+
+After a crash there may be `*.db-wal` and `*.db-shm` files next to a database. Do not delete them.
+SQLite finishes or rolls back the last transaction when the database is next opened.
+
+When two solutions share all their observations, they are duplicates; one is kept and the other is
+removed from the database, and from the disk if it is in a different folder. When they share only
+some observations, which happens e.g. when a station uploads its data late and a better solution is
+found for a meteor which was already solved, the solution with more observations is kept, the other
+one is removed, and its observations which are not in the kept solution are released to be paired
+again.
+
+## Setting up a server
+
+### Choose the folders
+
+Decide where the data, the output, the databases and the logs go. The data and the output can be on
+a network disk, the databases cannot. A typical layout is:
+
+``` bash
+/data/rms_data       # station folders, written by the upload server
+/data/rms_data       # output (trajectories/, candidates/, phase1/), the default --outdir
+/home/user/traj_db   # databases, on a local disk
+/home/user/traj_logs # logs
+```
+
+### One process
+
+For a small archive, or to try the correlator out, one process with every stage is enough:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateRMS /data/rms_data --dbdir /home/user/traj_db \
+    --logdir /home/user/traj_logs --auto 5 --autofreq 60
+```
+
+### Two processes
+
+For a large archive, the Monte Carlo stage should run in its own process, so the simple solutions
+are not held up by it. We recommend two processes running at the same time: one which finds and
+solves the candidates (`--mcmode 5`), and one which computes the Monte Carlo solutions (`--mcmode
+2`):
+
+``` bash
+python -m wmpl.Trajectory.CorrelateRMS /data/rms_data --dbdir /home/user/traj_db \
+    --logdir /home/user/traj_logs --addlogsuffix --auto 6 --autofreq 60 \
+    --mcmode 5 --ingestcache --solvecores 8
+
+python -m wmpl.Trajectory.CorrelateRMS /data/rms_data --dbdir /home/user/traj_db \
+    --logdir /home/user/traj_logs --addlogsuffix --auto 6 --autofreq 60 \
+    --mcmode 2 --cpucores 8
+```
+
+Both processes must use the same data directory, `--outdir` and `--dbdir`. Run each in its own
+`screen` or `tmux` session, or as a service, so they keep running after you log out.
+
+Start the `--mcmode 5` process first. It creates the databases if they do not exist, which the
+`--mcmode 2` process needs.
+
+`--solvecores` and `--cpucores` share the cores of the computer. The `5` process uses its workers
+only while it solves candidates, which is a small part of a pass, so the two numbers can add up to a
+bit more than the number of cores. The Monte Carlo stage is usually the bottleneck, so give it most
+of the cores. If its queue (`phase1/`) keeps growing from pass to pass, it needs more cores or
+[child nodes](CorrelatorDistributed.md).
+
+`--maxtrajs` limits how many simple solutions the `2` process takes in one pass in `--auto` mode.
+The default of 1000 is fine on a single server. A lower value makes each Monte Carlo pass shorter, so a trajectory waiting
+for new observations is released sooner.
+
+### Three processes
+
+The stages can also run as three processes, `--mcmode 4`, `1` and `2`. This is only needed when the
+simple solutions are computed on [child nodes](CorrelatorDistributed.md), because a child can only
+take candidates from `candidates/`, which only a `4` process writes:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateRMS /data/rms_data --dbdir /home/user/traj_db --addlogsuffix \
+    --auto 3 --autofreq 15 --mcmode 4
+python -m wmpl.Trajectory.CorrelateRMS /data/rms_data --dbdir /home/user/traj_db --addlogsuffix \
+    --auto 3 --autofreq 30 --mcmode 1 --solvecores 8
+python -m wmpl.Trajectory.CorrelateRMS /data/rms_data --dbdir /home/user/traj_db --addlogsuffix \
+    --auto 3 --autofreq 30 --mcmode 2 --cpucores 8
+```
+
+A `4` process writes candidates every six hours of data, so the solvers can start early.
+
+## What to expect
+
+### The first run on an empty database
+
+The first pass reads every night folder in the time range and solves everything, so it is by far
+the longest one. Without `--auto` or `--timerange` the time range is the whole archive. A good way
+to start is to run over a short time range first (`--timerange`) and check the results.
+
+### The first passes on an existing archive
+
+When the correlator is started on an archive which already has trajectories (e.g. after an upgrade),
+the first passes are slow for two reasons. The ingest cache is empty, so every night folder is read
+from the data disk. And trajectories which were solved by an older version have no observation IDs in
+the database, so new observations of them are added with a slower method (step 1b), many of which
+fail and are then recorded. Both costs are paid once per day of data: from the second pass over a
+day on, the cache is full and the failed attempts are not repeated.
+
+### Steady state
+
+Once the cache is full, a pass spends most of its time on reading the new data and on solving. The
+steps take roughly, from the most to the least expensive:
+
+1. Solving the candidates, which is proportional to the number of new meteors and is divided by
+   `--solvecores`.
+2. Listing the station folders at the start of a pass and reading the new night folders, which
+   depends mostly on the speed of the data disk.
+3. Checking new observations against existing trajectories (step 1b).
+4. Pairing (step 2), which only compares observations close in time and is fast even for a large
+   network.
+
+The Monte Carlo stage takes many times longer per trajectory than the simple solution, so on a busy
+night its queue grows for some hours before it catches up. With enough cores it catches up within a
+day; if it does not, see [Two processes](#two-processes).
+
+## Monitoring
+
+### The log
+
+The log shows each pass and each bin. A normal pass of a `5` process looks like this (the time stamps
+at the start of each line are left out):
+
+``` bash
+Finding unprocessed data...
+  Matching 1 of 3 days to the disk
+  Added      0 trajectories in 0 seconds
+PROCESSING TIME BIN:
+2026-07-12 06:00:00+00:00, 2026-07-13 06:00:00+00:00
+  Night folders read from the disk: 35, taken from the cache: 1360
+loaded 15203 observations
+0)  PAIRING TRAJECTORIES IN TIME BIN:
+    1b) CHECKING IF PREVIOUSLY ESTIMATED TRAJECTORIES HAVE NEW OBSERVATIONS
+    2) PAIRING OBSERVATIONS INTO NEW TRAJECTORIES
+3) MERGING BROKEN OBSERVATIONS
+7) SOLVING 1129 TRAJECTORIES candsimple
+SOLVED 432 TRAJECTORIES
+...
+Total run time: 1:12:47.123456
+Next run time: 2026-07-13 10:49:26+00:00, waiting 2754 seconds..
+```
+
+`SOLVING` counts the candidates and `SOLVED` the new trajectories. Candidates which failed before
+with the same observations are skipped, so the two numbers can differ a lot. The `2` process logs
+`6) LOADING PHASE1 SOLUTIONS` and `7) SOLVING N TRAJECTORIES mcphase`.
+
+An error which stops the correlator is written to the log with the full traceback, as a `CRITICAL`
+entry.
+
+### The terminal
+
+Some steps work through many folders without writing to the log: removing old processed files,
+listing the stations, checking the trajectories on disk, and checking the Monte Carlo queue. They
+print their progress to the terminal, not to the log, by rewriting one line at most every 2 s:
+
+``` bash
+  Finding unprocessed data: 523/1921 stations (27%), 41 s, XX0523
+```
+
+When the output is not a terminal, e.g. redirected to a file, a line is printed at most once a
+minute instead.
+
+### Is it working?
+
+While the correlator lists folders or reads data, it waits on the disk, so the CPU looks idle; the
+progress line in the terminal shows that it is moving. The workers of `--solvecores` are only busy
+during step 7.
+
+Each running process writes its process ID to a file in `--dbdir`, e.g. `.candsimple.pid`, and
+removes it when it exits cleanly.
+
+The queues can be checked with `CorrelateDB` (see below) or by counting the files waiting in
+`phase1/` and `candidates/`:
+
+``` bash
+ls /data/rms_data/phase1/*.pickle | wc -l
+```
+
+## Stopping and restarting
+
+Stop a process with CTRL-C, or by sending it `SIGINT`. It logs `CTRL-C pressed, exiting
+gracefully....`, stops the worker processes and exits. A process can be stopped at any point:
+
+- A solution is either saved completely, with its files and database records, or not at all.
+- Claims left by a stopped process are cleared when the correlator starts again, and the candidates
+  and simple solutions which were being worked on are picked up again.
+- Observations are marked as paired only after their solution is saved, so nothing is lost; at worst
+  a few candidates are solved twice.
+
+To restart, start the processes again in the same order, `5` before `2`. To update WMPL, stop the
+processes, update the code, and start them again.
+
+If a process is stopped while it solves, the meteors of that bin may be grouped slightly differently
+after the restart than they would have been without the interruption, because a part of the bin was
+already saved. This is normal and happens in the same way when data arrives late.
+
 ## Command line reference
 
 ``` bash
 python -m wmpl.Trajectory.CorrelateRMS --help
 ```
 
-| Flag | Description |
+| Option | Description |
 | :--- | :--- |
-| `dir_path` | **Required.** Root data directory. Helper files are written here unless redirected. |
-| `-t`, `--maxtoffset` | Maximum time offset between stations, in seconds. Default: `10`. |
-| `-s`, `--maxstationdist` | Maximum distance between paired stations, in km. Default: `600`. |
-| `-m`, `--minerr` | Error in arcsec below which a station is never rejected. Default: `30`. |
-| `-M`, `--maxerr` | Error in arcsec above which a station is rejected. Default: `180`. |
-| `-v`, `--maxveldiff` | Maximum velocity difference between two stations, in percent. Default: `25`. |
-| `-p`, `--velpart` | Fraction from the start of the meteor used for the initial velocity fit. Default: `0.4`; raise to `0.5` for noisy data. Has no effect on meteors solved with the drag-coupled solver (`--dragfit`). |
-| `--dragfit` | Control the drag-coupled timing solver (`on`, `auto`, `off`). Default: `on` (uses the drag-coupled solver on all meteors, applying `--drag-initial-velocity-method` on faint meteors and `full_drag_fit` on meteors with gaps, entry angle `< 10 deg`, or long deep tracks). `auto` uses it only on those gated meteors; `off` uses the legacy solver everywhere. |
-| `--drag-initial-velocity-method` | Early-track deceleration method for faint meteors when `--dragfit on` (`early_decel_from_late_drag`, `early_decel_from_photometric_mass`, `constant_early_velocity`, `full_drag_fit`). Default: `early_decel_from_late_drag` (photometry-free, for GMN); use `early_decel_from_photometric_mass` for calibrated photometry such as EMCCD/CAMO. See [Trajectory.md](Trajectory.md#drag-coupled-timing-and-initial-velocity-estimation). |
-| `-x`, `--maxstations` | Use only the best N stations in a solution. Default: `15`. |
-| `-d`, `--disablemc` | Disable Monte Carlo. |
-| `-u`, `--uncerttime` | Cull solutions with a worse time fit than the line-of-sight solution. Considerably slower. |
-| `-l`, `--saveplots` | Save plots to disk. |
+| `dir_path` | The data directory with the station folders. |
+| `-t`, `--maxtoffset` | Largest time difference between the observations of two stations, in seconds. `10` by default. |
+| `-s`, `--maxstationdist` | Largest distance between two paired stations, in km. `600` by default. |
+| `-m`, `--minerr` | Fit error in arcsec below which a station is never rejected. `30` by default. |
+| `-M`, `--maxerr` | Fit error in arcsec above which a station is rejected. `180` by default. |
+| `-v`, `--maxveldiff` | Largest difference between the velocities measured by two stations, in percent. `25` by default. |
+| `-p`, `--velpart` | Fraction of the points from the beginning of the meteor at which the fit of the initial velocity starts. `0.4` by default. Not used by the drag-coupled solver. |
+| `--dragfit` | Use the drag-coupled solver: `on` for all meteors (default), `auto` only for meteors with gaps, shallow or long deep tracks, `off` never. See [Trajectory.md](Trajectory.md#drag-coupled-timing-and-initial-velocity-estimation). |
+| `--drag-initial-velocity-method` | How the drag-coupled solver estimates the deceleration at the beginning of faint meteors. `early_decel_from_late_drag` by default, which needs no photometry. |
+| `-x`, `--maxstations` | Use only the best N stations in a solution, `-1` for all. `15` by default. |
+| `-d`, `--disablemc` | Do not run the Monte Carlo procedure. |
+| `-u`, `--uncerttime` | Compute the uncertainties by culling the Monte Carlo solutions with a worse timing fit than the line-of-sight solution. Much slower. |
+| `-l`, `--saveplots` | Save the plots of every trajectory. |
 | `-o`, `--enableOSM` | Use OpenStreetMap ground plots. Needs an internet connection. |
-| `-r`, `--timerange` | Only process a time range, as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. |
-| `-a`, `--auto` | Run continuously over the last `PREV_DAYS` days. Default when given without a value: `5`. |
-| `--autofreq` | Minutes between passes in auto mode. Default: `360`. |
-| `--cpucores` | Cores to use. `-1` means all but one. Default: `-1`. |
-| `--solvecores` | Worker processes which fit the simple solutions of the candidates in parallel, in runs with the candidate or simple stage and without the Monte Carlo stage. Default: `1`, one after another in the main process. |
-| `--ingestcache` | Keep the observations read from the night folders in `ingest.db` in `--dbdir`, so a night folder is read from the data disk again only when its FTPdetectinfo or recalibrated platepars change. |
-| `--mcmode` | Stage bitmask. See [Operation modes](#operation-modes). Default: `0`, meaning everything. |
-| `--maxtrajs` | Most candidates or solutions to load per pass in a single-stage run. Default: unlimited. |
-| `--dbdir` | Where the databases live. Default: the data directory. Must be on a local disk, see [The databases](#the-databases). |
-| `--outdir` | Where trajectories and intermediate files go. Default: the data directory. |
-| `--logdir` | Where logs go. Default: the output directory. |
-| `--remotecfg` | Path to `wmpl_remote.cfg` (or a directory containing it) for distributed processing. Default: looks in the data directory first, then `--dbdir`. |
-| `--archivemonths` | Months of history to keep before archiving. Default: `0`, which purges instead. |
-| `--addlogsuffix` | Append the stage name to the log file name. |
-| `--verbose` | Verbose logging. |
-
-**`--archivemonths` defaults to purging, not archiving.** With the default `0`, records older than
-the retention window are deleted rather than moved into a monthly archive database. Retention never
-drops below 21 days, and when `-r` is given the cutoff is the earlier of the two.
-
-**`--remotehost` has been removed.** Distributed processing is configured entirely through
-`wmpl_remote.cfg`. Command lines that still pass `--remotehost` now fail to parse; delete the flag
-and write a configuration file instead.
-
-## Continuous processing on one server
-
-One process running everything is simplest, but the three stages have very different throughputs, so
-a busy archive is better served by three processes at three cadences. Measured on a 16-core server:
-
-| Stage | Throughput | Suggested `--autofreq` | Suggested `--maxtrajs` |
-| :--- | :--- | :--- | :--- |
-| `--mcmode 4` candidates | ~6000 candidates/hour | 15 | not needed |
-| `--mcmode 1` simple | ~1000 candidates/hour | 30 | 200 |
-| `--mcmode 2` Monte Carlo | ~200 solutions/hour | 30 to 60 | 200 |
-
-The Monte Carlo stage dominates the cost, which is why it is the one worth moving onto other
-machines.
-
-The GMN server runs two processes at the same time, one finding and solving candidates and one adding
-the uncertainties:
-
-``` bash
-python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 5 --cpucores 4 --solvecores 8 --ingestcache --autofreq 60 --addlogsuffix
-python -m wmpl.Trajectory.CorrelateRMS rms_data --dbdir /local/disk/traj_db --auto 6 --mcmode 2 --cpucores 8 --autofreq 60 --maxtrajs 200 --addlogsuffix
-```
-
-`--solvecores 8` fits the candidates on 8 worker processes; the main process still pairs the
-observations and writes the solutions one after another, in the order of the candidates, so the
-results are the same as with one process. `--ingestcache` matters when the data disk is slow, e.g. a
-network disk: the night folders are then read once instead of in every pass.
-
-`--maxtrajs 200` keeps the Monte Carlo process from claiming more trajectories at the start of a pass
-than it finishes in about an hour, so new observations of those meteors are not held back for long.
-
-While the Monte Carlo process works on a trajectory, the other process does not rebuild it. New
-observations of that meteor are held back and added on a later pass, once the Monte Carlo solution
-is saved.
-
-## Distributed processing
-
-In distributed mode a **parent** node owns everything durable and one or more **child** nodes own
-nothing. The parent holds the raw data, the output tree and the databases; children receive work,
-solve it, and hand the results back.
-
-The transport is **SFTP over SSH**, and the parent never connects outwards. Each child has a Unix
-account on the parent, and the parent hands out work simply by writing files into that account's
-home directory on its own file system. The child logs in over SFTP, pulls the work, and pushes the
-results back into the same place:
-
-``` bash
-parent  --writes-->  /home/node1/files/candidates/   --child pulls-->  child solves
-child   --pushes-->  /home/node1/files/{phase1,trajectories}/ and its own *.db  --parent merges-->  parent
-```
-
-A child runs exactly one stage, either `--mcmode 1` or `--mcmode 2`, chosen per node in the
-configuration file. `paramiko` provides the SFTP client and is already a requirement of the library.
-
-## How syncing and uploads work
-
-Parent and child nodes never share live SQLite databases over the network and never require external
-`rsync` jobs. All transfers are driven by the correlator itself using atomic staging and strict
-ordering so that crashes, slow links, or concurrent parent processes cannot corrupt state:
-
-### 1. Downloading work (`candidates/` and `phase1/`)
-
-- When a child pulls a batch over SFTP, each pickle is downloaded to a temporary `.part` file and
-  renamed locally only after the transfer finishes.
-- On the parent, the child moves each downloaded input into `files/candidates/inprogress/` (mode 1)
-  or `files/phase1/inprogress/` (mode 2), so neither the same child nor a parent top-up treats it as
-  undownloaded work.
-- While solving a batch, the child periodically updates `files/heartbeat` on the parent so long Monte
-  Carlo batches are not mistaken for stalled work.
-
-### 2. Uploading results (strict upload order)
-
-After solving, the child uploads its outputs back to its `files/` directory in a strict order:
-
-1. **Trajectory folders and `phase1/` pickles first.** Each trajectory folder is uploaded and closed
-   with an `.upload_complete` marker file once every file inside it has landed; individual pickles
-   are written as `.filepart` and atomically renamed. Mode 2 children upload each finished trajectory
-   folder and its receipt per item as soon as it completes.
-2. **Database snapshots second.** Mode 1 children copy and upload their `trajectories-<node>.db` (and
-   companion `observations-<node>.db`) only after the trajectory folders and `phase1/` pickles they
-   reference are already in place.
-3. **Processed receipts last.** Only after the outputs and databases are safely on the parent does the
-   child move the consumed input into `candidates/processed/` or `phase1/processed/` as a completion
-   receipt.
-
-### 3. How the parent imports uploads safely
-
-On every pass, the parent runs `moveUploadedData()` over every configured node (and over disabled or
-removed nodes that still have a `files/` directory to drain):
-
-- **Atomic import claims:** Before reading any uploaded `.db`, completed trajectory folder (must have
-  `.upload_complete`), `phase1/` pickle, or receipt, the parent renames it to
-  `<name>.importing_<pid>_<epoch>_<rand>`. Concurrent parent instances never race on the same upload,
-  and if a parent crashes mid-import, stale `.importing_*` entries older than 1 hour (measured from
-  the embedded claim timestamp, not file modification time) are automatically restored.
-- **Staged pending DB rows:** When a child's `trajectories-*.db` is merged, newly imported rows are
-  inserted with `status=2, claim_owner='importing'` and are only activated to `status=1` once their
-  matching trajectory folder or `phase1/` pickle is installed on disk. If a folder arrives before its
-  DB snapshot, it is left pending until the snapshot arrives. Older pending rows are automatically
-  replaced if a newer snapshot brings a strict observation superset at the same reference time.
-- **Quarantine for corrupt uploads:** Unloadable or corrupt pickles and folders without a trajectory
-  pickle are moved to `files/rejected/` instead of blocking the queue.
-
-### 4. How to pause, drain, or sync a node properly
-
-- **Do not manually `rsync` or `scp` live `*.db` files** into `--dbdir`, and do not manually copy
-  incomplete trajectory folders into `trajectories/`. Always let the child's SFTP sync and the parent's
-  importer perform merges and installs.
-- **To pause or stop a child cleanly:** create `~node1/files/stop` on the parent (or set its capacity
-  to `0` in `wmpl_remote.cfg`). Let the child finish its current batch and upload its results and
-  receipts, then let the parent complete one pass to import all uploads and pull back any remaining
-  queued work.
-- **To decommission a child:** set its capacity to `0` or remove its line from `[children]` in
-  `wmpl_remote.cfg`, wait for the child to stop, and leave `~node1/files/` in place for at least one
-  parent pass so the parent drains any final uploads, receipts, and queued items before you remove the
-  account.
-
-## Setting up a child node
-
-This is a one-time setup, and most of it happens on the parent. The commands are for Linux; a child
-can also run on Windows, either natively or under WSL2.
-
-### Create a key on the child
-
-On the child machine, create a key pair and copy the public half to the parent:
-
-``` bash
-ssh-keygen -t ed25519 -f ~/.ssh/wmpl -C "wmpl node1"
-scp ~/.ssh/wmpl.pub parent:/tmp/node1.pub
-```
-
-### Create the account and folders on the parent
-
-Give every child its own account, so nodes cannot see each other's work:
-
-``` bash
-sudo groupadd wmpl
-sudo useradd -m -g wmpl -s /bin/bash node1
-sudo mkdir -p ~node1/files/candidates/inprogress ~node1/files/candidates/processed \
-    ~node1/files/phase1/inprogress ~node1/files/phase1/processed ~node1/files/trajectories
-sudo chown -R node1:wmpl ~node1/files
-sudo chmod -R 775 ~node1/files
-```
-
-The resulting layout is what the parent and child agree on:
-
-``` bash
-/home/node1/
-└── files/
-    ├── candidates/        work assigned to this node
-    │   ├── inprogress/    candidates currently downloaded by the child
-    │   └── processed/     candidates it has consumed
-    ├── phase1/            simple solutions, in either direction
-    │   ├── inprogress/    phase 1 work currently downloaded by the child
-    │   └── processed/     phase 1 work it has consumed
-    ├── trajectories/      finished trajectories waiting to be collected
-    ├── rejected/          unloadable or corrupt uploads quarantined by the parent
-    ├── heartbeat          updated by the child while actively solving
-    └── stop               present means "assign no more work"
-```
-
-### Grant the parent account access
-
-The account that runs the correlator must be able to read and write inside the child's home.
-Group membership alone is not enough, because the home directory itself is owned by the child. Use a
-POSIX ACL, substituting the account the correlator runs as:
-
-``` bash
-sudo setfacl -R -m u:ubuntu:rwx ~node1
-sudo setfacl -R -d -m u:ubuntu:rwx ~node1
-```
-
-The solver sets its own permissions on the files it creates. Do not change them.
-
-### Enable the login and hold the node back
-
-Install the child's public key, then create the `stop` file so the parent does not start assigning
-work before the child is ready:
-
-``` bash
-sudo -u node1 mkdir -p ~node1/.ssh
-sudo -u node1 sh -c 'cat /tmp/node1.pub >> ~/.ssh/authorized_keys'
-sudo -u node1 chmod 700 ~node1/.ssh && sudo -u node1 chmod 600 ~node1/.ssh/authorized_keys
-sudo -u node1 touch ~node1/files/stop
-```
-
-Check the login from the child before going further:
-
-``` bash
-ssh -i ~/.ssh/wmpl node1@parent
-```
-
-## The remote configuration file
-
-Copy `wmpl/Trajectory/wmpl_remote.cfg.sample` to `wmpl_remote.cfg` in the data source directory
-(`dir_path`), or place it anywhere else and pass `--remotecfg /path/to/wmpl_remote.cfg` (for backwards
-compatibility, `--dbdir/wmpl_remote.cfg` is also checked if not found in `dir_path`). **Every node
-needs its own copy**, and it is re-read on every pass, so capacities can be changed while the system
-runs.
-
-| Section | Key | Meaning |
-| :--- | :--- | :--- |
-| `[mode]` | `mode` | `parent` (or `master`) or `child`. Decides which of the other sections is used. |
-| `[children]` | `<name>` | One line per child node, read by the parent. See below. |
-| `[sftp]` | `host`, `user`, `key` | How a child reaches the parent. `port` is optional and defaults to 22. |
-
-Each child line is three comma-separated fields:
-
-| Field | Meaning |
-| :--- | :--- |
-| `dirpath` | The node's home directory on the parent, whose `files/` folder the parent writes into |
-| `capacity` | How many items may be queued for it. `0` disables the node, `-1` means unlimited |
-| `mcmode` | `1` for the simple stage or `2` for the Monte Carlo stage |
-
-On the parent:
-
-``` bash
-[mode]
-mode = parent
-
-[children]
-node1 = /home/node1,500,1
-node2 = /home/node2,400,1
-node3 = /home/node3,200,2
-```
-
-On a child:
-
-``` bash
-[mode]
-mode = child
-
-[sftp]
-host = parent.example.com
-user = node1
-key = ~/.ssh/wmpl
-```
-
-A node whose `files/` folder does not exist, or is not readable by the correlator's account, is
-treated as having capacity 0 and is logged as skipped. Setting a node's capacity to 0 (or removing its
-line from `[children]`) stops new assignments while the parent still drains and merges any remaining
-queued work, uploads and receipts from that node. As a starting point on a 4-core desktop, 500
-suits the simple stage and 200 the Monte Carlo stage, which takes roughly three hours for 200
-solutions. Note that a parent running with `--mcmode 5` solves candidates in memory and only queues
-`phase1/` work, so only `--mcmode 2` (Monte Carlo) children receive work in a `5 + 2` setup; mode 1
-children require a `--mcmode 4` candidate parent.
-
-## Running and managing the nodes
-
-### Starting a child
-
-A child runs the same program, in a single stage, with its own log:
-
-``` bash
-python -m wmpl.Trajectory.CorrelateRMS /path/to/work --mcmode 1 -a 3 --autofreq 15 --addlogsuffix
-```
-
-Starting up clears the `stop` file, so the parent begins assigning work on its next pass.
-
-**Do not pass `--maxtrajs` on a child.** The parent fills the node up to its configured capacity; if
-the child then only loads a smaller number per pass, the difference accumulates as a backlog that
-never clears.
-
-### The stop file
-
-A file called `stop` in the node's `files/` folder means "assign no more work". The child creates it
-when interrupted with Ctrl-C and on a clean exit, and you can create it by hand at any time. A
-running child in `--auto` mode does not delete a hand-created `stop` file (only child startup clears
-it), and skips downloading new work while it is present. When the parent sees `stop`, it pulls back
-remaining work assigned to that node for that node's stage.
-
-### How work is assigned
-
-The parent tops a node up only when both its target folder and `inprogress/` folder are empty, so
-work is handed out in batches rather than trickling. At most half of the pending pool moves at once,
-an unlimited capacity is capped at 1000 items (both on direct dispatch and on redistribution), and
-anything already marked as being processed is skipped. If no node can take the work, it stays on the
-parent and is solved there.
-
-### Reclaiming stale work
-
-Anything left undownloaded in a node's queue for more than six hours is moved back to the parent.
-Work that a child has moved into `inprogress/` is only reclaimed once both the file and the child's
-`heartbeat` file are older than six hours, so long Monte Carlo batches on a healthy child are not
-reclaimed while running. Monte Carlo children also upload each finished trajectory and its receipt
-per item.
-
-### After a child crashes
-
-Work the child had downloaded but not finished sits in `inprogress/` on the parent (either
-`~node1/files/candidates/inprogress/` or `~node1/files/phase1/inprogress/`). The parent automatically
-reclaims it once both the file and `heartbeat` are older than six hours. If you do not want to wait six
-hours after confirming the child is dead, move the files back out of `inprogress/` (or out of `processed/`
-if a batch needs to be re-run) into the parent folder so they are picked up on the next pass:
-
-``` bash
-mv ~node1/files/candidates/inprogress/*.pickle ~node1/files/candidates/
-```
-
-To find out which node had a given trajectory, search the parent's log:
-
-``` bash
-egrep "node1|node2" correlate_rms_*_cands.log | grep saving
-```
-
-### Distributing the Monte Carlo stage
-
-Add a node with mode `2` in `[children]` and start the child with `--mcmode 2`. Since the Monte
-Carlo stage is by far the most expensive, this is usually where extra machines pay off first.
-
-## The databases
-
-Three SQLite databases in `--dbdir` replace the single `processed_trajectories.json` used
-previously. They are split deliberately: SQLite allows only one writer at a time, and separating the
-three kinds of record keeps the stages from blocking each other.
-
-| Database | Tables | Written mainly by |
-| :--- | :--- | :--- |
-| `observations.db` | `paired_obs` | The simple stage |
-| `trajectories.db` | `trajectories`, `failed_trajectories` | The simple and Monte Carlo stages |
-| `candidates.db` | `candidates` | The candidate stage |
-
-All three use write-ahead logging, which needs shared memory between the processes. **Keep `--dbdir` on
-a local disk**: SQLite write-ahead logging does not work on network file systems such as NFS or SMB,
-even when the data directory is on one. Every row carries a status:
-
-| `status` | Meaning |
-| :--- | :--- |
-| `1` | Live |
-| `0` | Deleted. The row is kept until it is purged or archived |
-| `2` | Being processed right now (or staged pending file install) |
-
-In `trajectories.db`, rows with `status = 2` also record a `claim_owner` so local and remote work do not
-interfere with each other:
-
-| `claim_owner` | Meaning |
-| :--- | :--- |
-| `local` | Claimed by a local correlator process on the parent (reset to `1` on parent startup after a crash) |
-| `<node_name>` | Dispatched to a remote Monte Carlo child node (kept intact across parent restarts; released when the child's receipt arrives or automatically recovered if the input disappears from every remote node) |
-| `importing` | Staged from a child's `trajectories-*.db` snapshot and waiting for the parent to install its trajectory folder or `phase1/` pickle before activating to `1` |
-
-Because startup recovery only resets `claim_owner = 'local'` claims, restarting a parent process does not
-clobber trajectories actively running on remote children. If a remote child loses a dispatched `phase1`
-file without sending a receipt, the parent detects that the input is no longer queued or in progress on
-any child node and automatically resets its claim and requeues the `phase1` input on the next pass.
-
-### Migrating from the JSON database
-
-The conversion is automatic and happens once. On startup of a stage other than the Monte Carlo one, if
-`observations.db` in `--dbdir` is missing, holds no observations, or records an unfinished conversion,
-the legacy `processed_trajectories.json` **in `--dbdir`** is read and its recent records are copied
-across. The conversion is marked in progress before the JSON file is read and done at the end, so an
-interrupted conversion runs again on the next start. If the JSON file (and its `.bak` copy) cannot be
-read, the correlator stops with an error instead of solving the whole window again. When moving the
-databases to a new `--dbdir`, copy or link the JSON file there first, and make sure no old `*.db` files
-are in it, or the conversion is skipped. Start the `--mcmode 5` job first and the `--mcmode 2` job once
-the log reports the conversion done.
-
-Only the lookback window is copied, which is five days under a plain `-a`, and only the paired
-observations and the failed trajectories. The successful trajectories of that window are added to
-`trajectories.db` by the scan of `trajectories/` on the first pass. They have no observation IDs, so
-when new observations arrive for them, they are extended with the older method instead of being
-rebuilt. The JSON file is then never read again and is left in place as a historical record.
-
-### Historic reruns
-
-Because only the window was copied, a run over data from before the cutover finds no paired
-observations and no failed trajectories, and reanalyses the raw data from scratch. To avoid that,
-backfill the databases for the period you are about to process:
-
-``` bash
-python -m wmpl.Trajectory.CorrelateDB --dir_path rms_data --action copy --timerange "(20260101-000000,20260401-000000)"
-```
-
-This takes a few minutes per week of data.
-
-### Archiving and retention
-
-With `--archivemonths N`, records older than N months are moved into monthly archive databases named
-`YYYYMM_observations.db` and so on. With the default `0` they are deleted instead. Retention is
-never shorter than 21 days. Candidates are never archived, since they are already capped at 21 days.
-
-### Write-ahead logs
-
-After a crash you may find `*.db-wal` and `*.db-shm` files next to a database. **Do not delete
-them.** SQLite completes or rolls back the outstanding transaction the next time the database is
-opened; at worst a few observations are processed twice.
-
-### Duplicates and mergeable trajectories
-
-Two solutions that share **all** their observations are duplicates: one copy is kept and the duplicate
-is removed from the database (and from disk if it lives in a different folder). Two solutions that
-share **some** observations are mergeable, which typically happens when a camera uploads late and a
-second, better solution appears for a meteor already solved. The solution with the most observations
-(including ignored ones) is kept, the other is removed from the database and disk, and any
-observations unique to the removed solution are unpaired for the next pass.
+| `-r`, `--timerange` | Process only a time range, given as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. |
+| `-a`, `--auto` | Run continuously over the last `PREV_DAYS` days. `5` if given without a value. |
+| `--autofreq` | Minutes from the start of one pass to the start of the next. `360` by default. |
+| `--mcmode` | Stages to run, see [Operation modes](#operation-modes). `0` (all) by default. |
+| `--cpucores` | Cores used by the Monte Carlo procedure. `-1` (all cores) by default. |
+| `--solvecores` | Worker processes which fit the simple solutions in parallel, see [Parallel solving](#parallel-solving). `1` by default. |
+| `--ingestcache` | Keep the observations read from the night folders in `ingest.db`, see [The ingest cache](#the-ingest-cache). |
+| `--maxtrajs` | Most candidates or simple solutions loaded in one pass by a `1` or `2` process in `--auto` mode. `1000` by default. |
+| `--dbdir` | Folder of the databases, on a local disk. The data directory by default. |
+| `--outdir` | Folder of the output. The data directory by default. |
+| `--logdir` | Folder of the logs. `--outdir` by default. |
+| `--remotecfg` | Path of `wmpl_remote.cfg`, or the folder which holds it, see [distributed processing](CorrelatorDistributed.md). |
+| `--archivemonths` | Months of records kept in the databases before they are archived. `0` by default, which deletes old records instead. |
+| `--addlogsuffix` | Append the stage to the log file name. |
+| `--verbose` | Write more detail to the log. |
+| `--radec_at_ref` | Only to reproduce solutions of old WMPL versions, which converted all points to azimuth and altitude at the reference time. Do not use otherwise. |
 
 ## Inspecting the databases with CorrelateDB
 
-`wmpl.Trajectory.CorrelateDB` is both the database layer and a small administrative command line.
+`wmpl.Trajectory.CorrelateDB` is the database layer of the correlator, and it can also be run from
+the command line to look into the databases.
 
-| Flag | Description |
+| Option | Description |
 | :--- | :--- |
-| `--dir_path` | **Required.** Directory holding the databases. |
-| `--database` | `observations`, `trajectories` or `candidates` (with or without `.db`). |
-| `--action` | `status`, `describe`, `copy`, `purge` or `execute`. |
-| `--stmt` | The SQL to run with `--action execute`. |
-| `-r`, `--timerange` | Time range for `--action copy` and `--action purge`. |
-| `--logdir` | Where to write the log. Defaults to a `logs` folder beside the databases. |
+| `--dir_path` | Folder of the databases (`--dbdir`). |
+| `--database` | `observations`, `trajectories` or `candidates`. |
+| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. |
+| `--stmt` | SQL statement for `--action execute`. |
+| `-r`, `--timerange` | Time range for `purge` and `copy`, as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. |
+| `--logdir` | Folder of the log. A `logs` folder next to the databases by default. |
 
 | Action | What it does |
 | :--- | :--- |
-| `status` | Prints how many rows each table holds. Needs `--database` |
-| `describe` | Prints the schema of each table in the database. Needs `--database` |
-| `copy` | Backfills `observations.db` and `trajectories.db` from the legacy JSON over `--timerange`. Ignores `--database` |
-| `purge` | Deletes records within `--timerange` from the selected database. Needs `--database` and `-r` |
-| `execute` | Runs the statement in `--stmt`. Needs `--database` |
+| `status` | Prints the number of valid records, and of deleted records (failed trajectories for `trajectories`) |
+| `describe` | Prints the columns of each table |
+| `purge` | Deletes the records in `--timerange` |
+| `execute` | Runs the SQL statement in `--stmt` |
+| `copy` | Copies the paired observations and failed trajectories in `--timerange` from an old `processed_trajectories.json` in `--dir_path` |
+
+For example, to count the trajectories in each state:
 
 ``` bash
-python -m wmpl.Trajectory.CorrelateDB --dir_path rms_data --database trajectories --action status
-python -m wmpl.Trajectory.CorrelateDB --dir_path rms_data --database trajectories --action execute --stmt "select count(*) from trajectories where status=2"
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectories \
+    --action execute --stmt "select status, count(*) from trajectories group by status"
 ```
 
-`--action execute` runs raw SQL against a live database, so treat it as an administrator's tool.
-
-## Worked examples
-
-**Reprocess one night.** No auto mode, one pass, everything in one process:
-
-``` bash
-python -m wmpl.Trajectory.CorrelateRMS rms_data -r "(20260712-120000,20260713-120000)"
-```
-
-**A candidate finder on the parent**, looking three days back, every quarter of an hour:
-
-``` bash
-python -m wmpl.Trajectory.CorrelateRMS rms_data --mcmode 4 -a 3 --autofreq 15 --addlogsuffix
-```
-
-**A simple-solution stage**, capped so a pass does not run unboundedly long:
-
-``` bash
-python -m wmpl.Trajectory.CorrelateRMS rms_data --mcmode 1 -a 3 --autofreq 30 --maxtrajs 500 --addlogsuffix
-```
-
-**A Monte Carlo stage** on a dedicated machine, with plots and an archive cutover at six months:
-
-``` bash
-python -m wmpl.Trajectory.CorrelateRMS rms_data --mcmode 2 -a 3 --autofreq 30 --maxtrajs 200 \
-    --archivemonths 6 --saveplots --addlogsuffix
-```
+`execute` and `purge` change a live database, so stop the correlator first unless you only read.
 
 ## Troubleshooting
 
-**`unrecognized arguments: --remotehost`.** The flag was removed. Configure the nodes in
-`wmpl_remote.cfg` in the data directory (or pass `--remotecfg`) instead.
+### The databases are on a network disk
 
-**`Permission denied (publickey)` when a child connects.** The child's public key is not in
-`~/.ssh/authorized_keys` of its account on the parent, or that file's permissions are too open. It
-must be mode 600 inside a mode 700 `.ssh` directory owned by the child account.
+SQLite does not work reliably there. Stop the correlator,
+move the `*.db` files (with their `-wal` and `-shm` files, if any) to a local disk, and give that
+folder as `--dbdir`.
 
-**The parent logs that a node is skipped because it has no `files` folder.** The correlator's
-account cannot see into the child's home directory. Group membership is not sufficient, because the
-home directory belongs to the child account; apply the `setfacl` ACL shown above.
+### `database is locked` errors
 
-**A child downloads work but its backlog keeps growing.** `--maxtrajs` is set on the child below the
-capacity configured for it on the parent. Remove `--maxtrajs` from the child's command line.
+Another program holds the database, e.g. an open `sqlite3` session.
+Close it. The correlator retries for a while before it gives up.
 
-**A node is never given any work.** Check, in this order: the `stop` file left over from setup, a
-capacity of `0`, a node `mcmode` that does not match the stage producing work, and a target folder
-that is not yet empty, since a node is only topped up once it has drained.
+### `candidates/` stays empty
 
-**`candidates/` stays empty although the correlator is running.** The combined modes keep
-intermediate results in memory. Only `--mcmode 4`, `1` and `2` individually write the handover files.
+The combined modes do not write candidates, see
+[Operation modes](#operation-modes). Only a `4` process writes them.
 
-**A `--mcmode` value behaves like a full run.** Only 0, 1, 2, 3, 4, 5 and 7 are recognised; anything
-else falls through to the full pipeline and logs its stage as `MIXED`.
+### A `1` process solves nothing
 
-**A historic rerun resolves everything from scratch.** The migration only copied the lookback
-window, so earlier observations look unpaired. Backfill with `CorrelateDB --action copy` over the
-period first.
+It only solves what a `4` process writes to `candidates/`. To find
+and solve candidates in one process, use `--mcmode 5`.
 
-**The JSON database was not migrated.** Migration only runs while `observations.db` holds no
-observations and no finished conversion. Once it does, the JSON file is ignored; use
-`CorrelateDB --action copy` to bring records across afterwards. Stop the correlator first, or copy into
-a separate `--dbdir`: the copy marks the observations of the period paired.
+### The Monte Carlo queue keeps growing
 
-**`*.db-wal` files are left after a crash.** Leave them alone and restart. Deleting them discards a
-transaction SQLite is able to finish on its own.
+`phase1/` fills faster than the `2` process empties it. Give
+it more cores (`--cpucores`), or add [child nodes](CorrelatorDistributed.md) for the Monte Carlo
+stage.
 
-**Two instances write to the same log file.** Pass `--addlogsuffix` to every instance so each stage
-gets its own file.
+### A pass takes much longer than usual
 
-**Recovering from a crash.** Because of the distributed, multiphase nature of the process, it is possible
-that a crash will lose in-memory candidates and solutions, causing a discrepancy between the database
-and what has been persisted to disk.
+Look at the times in the log to see which step is slow. If
+it is the start of the pass or the reading of the night folders, the data disk is slow; use
+`--ingestcache`. If it is step 1b on a day which has not been processed by this version before, it
+is the one-time cost described in [What to expect](#what-to-expect).
 
-In `--mcmode 5` + `--mcmode 2` or `--mcmode 7`, you do **not** need to purge `observations.db`:
-simply restart the correlator (startup clears stale processing flags, and observations are only marked
-paired after a solution is written). Purging `paired_obs` in those modes is unnecessary and forces a
-costly rerun of already-solved meteors.
+### The process is stuck
 
-Only if a split `--mcmode 4` candidate-finder crashed and left stale entries in `candidates.db` do you
-need to purge from the last complete time bucket onward. For example, if the system crashed after this
-log message:
+Look at the progress line in the terminal and at the last lines of the log.
+If neither changes for a long time, stop it with CTRL-C and start it again; this is safe, see
+[Stopping and restarting](#stopping-and-restarting).
+
+### A meteor was solved twice, or not merged with a late station
+
+The two solutions are merged or
+the duplicate is removed in a later pass over the same day, see [The databases](#the-databases). The
+day must still be in the lookback window.
+
+### A crashed `4` process left stale candidates
+
+Purge the candidates from a little before the last
+bin in the log onwards and restart it with a lookback that covers the purged period:
 
 ``` bash
-CorrelateRMS   :2602 - PROCESSING TIME BIN:
-CorrelateRMS   :2603 - 2026-11-11 19:47:58+00:00, 2026-11-12 01:47:58+00:00
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database candidates \
+    --action purge -r "(20261111-190000,20261113-000000)"
 ```
 
-Then you can purge candidates (and, only if needed for a split `4+1+2` recovery, observations) from a
-little before `2026-11-11 19:47:58` to the current date (in this example assumed to be midnight on
-`2026-11-13`):
+This is not needed for `5` and `7` processes, which keep the candidates in memory.
 
-```bash
-python -m wmpl.Trajectory.CorrelateDB --dir_path rms_data --database candidates.db --action purge -r "(20261111-190000,20261113-000000)"
-```
+### `*.db-wal` files are left after a crash
 
-Then when the candidate-finder is restarted (with sufficient lookback via the `-a` parameter), it will
-rescan the purged period and recreate any lost candidates and solutions.
+Leave them and start the correlator. SQLite finishes the
+last transaction itself.
+
+### Two processes write to the same log
+
+Give `--addlogsuffix` to every process.
 
 ---
 
-Related: [solving a single trajectory](Trajectory.md), and
-[integrating the resulting orbits](REBOUND.md).
+Related: [distributed processing](CorrelatorDistributed.md), [solving a single
+trajectory](Trajectory.md), and [integrating the resulting orbits](REBOUND.md).

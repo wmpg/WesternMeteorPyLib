@@ -1,29 +1,37 @@
-# Configuration file for WMPL distributed processing.
-# Copy to `wmpl_remote.cfg` in the data source directory (or anywhere else and pass `--remotecfg`).
+# Configuration file for the distributed processing of the RMS correlator (wmpl.Trajectory.CorrelateRMS).
+#
+# Copy this file to wmpl_remote.cfg in the data directory, or anywhere else and give its path with
+# --remotecfg. Every node needs its own copy. The file is read again at the start of every pass, so it
+# can be changed while the correlator runs. See wmpl/Docs/CorrelatorDistributed.md.
+
 
 [mode]
-# if mode is 'parent' then [children] lists the child processing nodes and capacity of each
-# if mode is 'child' then the [sftp] section says how the child will connect to the parent.
-# Each node must have its own copy of this file and each child must have its own credentials
 
-mode = child
+# parent: this computer holds the data and the databases and gives work to the children listed below
+# child: this computer takes work from the parent given in the [sftp] section
+mode = parent
 
-# details of the child nodes. Each line must have three values separated by commas
-# * folder that each node will use. These must map to each node's sftp user's homedir.
-# * capacity - number of candidates or trajectories to solve. Allows loadbalancing
-# * operation mode - 0: disabled, 1: solving candidates, 2: monte-carlo phase
-# the node names can be used to differentiate children
 
 [children]
-node1 = /home/node1,200,1
-node2 = /home/node2,400,1
-node3 = /home/node3,0,2
+
+# Read only on the parent. One line per child:
+#
+#   name = home directory on the parent, capacity, stage
+#
+# home directory: the child's home directory on the parent, which has the files/ folder
+# capacity: how many files the child gets in one batch, 0 gives it no work, -1 means no limit (up to
+#   1000 per batch)
+# stage: 1 for the simple solutions (needs a --mcmode 4 parent), 2 for the Monte Carlo solutions,
+#   0 gives it no work
+node1 = /home/node1,500,1
+node2 = /home/node2,200,2
+node3 = /home/node3,200,2
 
 
 [sftp]
-# sftp login details for client to connect to the parent when running in 'child' mode
-# if the port is nonstandard (ie not 22) then uncomment and set as required
-host = testserver.somedomain.com
+
+# Read only on a child, which uses it to log in to the parent. The port is 22 unless given.
+host = parent.example.com
 user = node1
 key = ~/.ssh/wmpl
-#port=2222
+# port = 22
