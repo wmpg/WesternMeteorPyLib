@@ -137,10 +137,11 @@ def readCodeSince(files_dir):
             - report: [dict] The report of the code since then, or None.
     """
 
+    # Take the time and the report from the same opened file, so a replacement in between cannot mix them
     path = os.path.join(files_dir, CODE_SINCE_FILE)
     try:
-        since = os.path.getmtime(path)
         with open(path) as f:
+            since = os.fstat(f.fileno()).st_mtime
             report = json.load(f)
         report['solver_version'] = int(report['solver_version'])
         return since, report
@@ -820,10 +821,15 @@ class RemoteDataHandler(object):
     def returnInProgress(self):
         """ Put the inputs this child took from its queue on the parent back into the queue, e.g. after its
             local work was set aside, so they are downloaded and solved again.
+
+        Return:
+            [bool] True if all inputs were put back, False otherwise.
         """
 
         if not self.initialised or (self.mode != 'child') or not self.getSFTPConnection():
-            return
+            return False
+
+        all_ok = True
 
         for datatype in ['candidates', 'phase1']:
             inprog_dir = 'files/{}/inprogress'.format(datatype)
@@ -836,8 +842,11 @@ class RemoteDataHandler(object):
                     self.sftp_client.rename('{}/{}'.format(inprog_dir, name), 'files/{}/{}'.format(datatype, name))
                 except Exception:
                     log.warning('unable to put {} back into the queue on the parent'.format(name))
+                    all_ok = False
 
         self.closeSFTPConnection()
+
+        return all_ok
 
 
 

@@ -3388,8 +3388,9 @@ def testUploadsOfEarlierCodeAreNotUsed(tmp_path, monkeypatch):
     since = time.time() - 1800
     os.utime(os.path.join(files_dir, CODE_SINCE_FILE), (since, since))
     old_receipt = makeDispatchedPhase1Name(longnames[0] + '_trajectory.pickle', 'MC0')
-    for path in [os.path.join(files_dir, 'trajectories', longnames[0], UPLOAD_COMPLETE_MARKER), \
-            os.path.join(files_dir, 'phase1', 'processed', old_receipt)]:
+    old_dir = os.path.join(files_dir, 'trajectories', longnames[0])
+    for path in [os.path.join(old_dir, name) for name in os.listdir(old_dir)] \
+            + [os.path.join(files_dir, 'phase1', 'processed', old_receipt)]:
         os.utime(path, (since - 3600, since - 3600))
 
     dh.moveUploadedData()
@@ -3469,3 +3470,80 @@ def testChildRecordsCodeChangesAndReturnsItsWork(tmp_path, monkeypatch):
     rh.returnInProgress()
     assert os.path.isfile(os.path.join(files_dir, 'phase1', name))
     assert os.listdir(os.path.join(files_dir, 'phase1', 'inprogress')) == []
+
+
+
+def testPendingImportOfEarlierCodeIsDeleted(tmp_path):
+    """ A row merged from a snapshot of earlier code, whose trajectory folder is quarantined after the code
+        changed, is deleted with no record left, so a new solution of the meteor is not blocked.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 1)])
+    files_dir = os.path.join(home, 'files')
+
+    longname = '20261201_040000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_040000_trajectory.pickle')
+    _addTrajRow(dh, 'P1', 2461000.5, status=2, rel_path=rel, obs_ids=['o1', 'o2'], claim_owner='importing')
+
+    # Its folder was uploaded before the code of the child changed
+    upload_dir = os.path.join(files_dir, 'trajectories', longname)
+    os.makedirs(upload_dir)
+    savePickle(_fakeTraj('P1', longname, obs_ids=['o1', 'o2']), upload_dir, '20261201_040000_trajectory.pickle')
+    since = time.time() - 1800
+    for name in os.listdir(upload_dir):
+        os.utime(os.path.join(upload_dir, name), (since - 3600, since - 3600))
+    os.utime(os.path.join(files_dir, CODE_SINCE_FILE), (since, since))
+
+    dh.moveUploadedData()
+
+    assert os.listdir(os.path.join(files_dir, 'rejected', 'version', 'trajectories')) == [longname]
+    assert dh.trajectory_db.getTrajStatus('P1') is None
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testChildRetriesPuttingBackDiscardedInputs(tmp_path, monkeypatch):
+    """ If the inputs of discarded work cannot be put back on the parent, the child tries again on the next
+        pass, until it works.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms_mod
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+    os.makedirs(os.path.join(dh.output_dir, 'phase1'), exist_ok=True)
+    monkeypatch.setattr(crms_mod, 'wmplGitInfo', rdh_mod.wmplGitInfo)
+
+    results = [False, True]
+    calls = []
+
+    def _return():
+        calls.append(1)
+        return results[len(calls) - 1]
+
+    dh.remote_data_handler.returnInProgress = _return
+    marker = os.path.join(dh.output_dir, crms_mod.RETURN_PENDING_FILE)
+
+    # The work of unknown code is set aside, but the parent cannot be reached
+    dh.checkLocalWorkCode()
+    assert len(calls) == 1
+    assert os.path.isfile(marker)
+
+    # The next pass puts the inputs back
+    dh.checkLocalWorkCode()
+    assert len(calls) == 2
+    assert not os.path.isfile(marker)
+
+    # Nothing more to do
+    dh.checkLocalWorkCode()
+    assert len(calls) == 2
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

@@ -67,6 +67,10 @@ REQUEUE_INTERVAL = 3*3600
 # File in the output folder of a child with the code which did its local work
 WORK_CODE_FILE = 'work_code.json'
 
+# File in the output folder of a child which marks that the inputs of discarded work still have to be put
+#   back on the parent
+RETURN_PENDING_FILE = 'return_pending'
+
 ### ###
 
 log = logging.getLogger("wmpl_logger")
@@ -3015,13 +3019,17 @@ class RMSDataHandle(object):
 
 
 
-    def _retireQuarantinedImport(self, files_dir, folder_name):
+    def _retireQuarantinedImport(self, files_dir, folder_name, delete=False):
         """ Retire the pending imported rows of a trajectory whose last uploaded payload was quarantined, and
             free their observations.
 
         Arguments:
             files_dir: [str] Upload folder of the node.
             folder_name: [str] Name of the trajectory folder.
+
+        Keyword arguments:
+            delete: [bool] Delete the rows instead of marking them removed, for payloads of code which is not
+                accepted, so they do not block a new solution of the same meteor. False by default.
         """
 
         if self.trajectory_db is None:
@@ -3048,7 +3056,11 @@ class RMSDataHandle(object):
             if self._installedPayloadMatches(traj_id, traj_file_path, obs_ids):
                 continue
 
-            if self.trajectory_db.retireImportedTrajectory(traj_id):
+            if delete:
+                retired = self.trajectory_db.deleteImportedTrajectory(traj_id)
+            else:
+                retired = self.trajectory_db.retireImportedTrajectory(traj_id)
+            if retired:
                 log.info("{:s} has no usable upload left, retiring it".format(str(traj_id)))
                 self.releaseUnusedObservations(obs_ids)
 
@@ -3362,6 +3374,15 @@ class RMSDataHandle(object):
             except OSError:
                 return False
 
+        # Reject a trajectory folder only if all its files were uploaded before the given time
+        def _oldFolder(path):
+            if before is None:
+                return True
+            try:
+                return all(_old(os.path.join(path, name)) for name in os.listdir(path))
+            except OSError:
+                return False
+
         # Warn once per pass for each rejected node
         if (before is None) and (node.nodename not in self.outdated_nodes_warned):
             self.outdated_nodes_warned.add(node.nodename)
@@ -3378,9 +3399,9 @@ class RMSDataHandle(object):
         if os.path.isdir(remote_trajdir):
             for traj in os.listdir(remote_trajdir):
                 traj_path = os.path.join(remote_trajdir, traj)
-                if os.path.isdir(traj_path) and ((before is None) \
-                    or _old(os.path.join(traj_path, UPLOAD_COMPLETE_MARKER))):
+                if ('.importing_' not in traj) and os.path.isdir(traj_path) and _oldFolder(traj_path):
                     self._quarantineBadUpload(traj_path, os.path.join(version_dir, 'trajectories'), name=traj)
+                    self._retireQuarantinedImport(files_dir, traj, delete=True)
         for db_path in glob.glob(os.path.join(files_dir, 'trajectories*.db*')) \
             + glob.glob(os.path.join(files_dir, 'observations*.db*')):
             if _old(db_path):
@@ -3391,6 +3412,10 @@ class RMSDataHandle(object):
             for ph1_path in glob.glob(os.path.join(files_dir, 'phase1', '*.pickle')):
                 if _old(ph1_path):
                     self._quarantineBadUpload(ph1_path, os.path.join(version_dir, 'phase1'))
+                    ph1_name = os.path.basename(ph1_path)
+                    if ph1_name.endswith('_trajectory.pickle'):
+                        self._retireQuarantinedImport(files_dir, ph1_name[:-len('_trajectory.pickle')], \
+                            delete=True)
 
         # Take back the candidates the node finished, which are its unchanged inputs, so they are solved again
         if node.mode in (MCMODE_PHASE1, 0):
@@ -4207,16 +4232,23 @@ class RMSDataHandle(object):
         # Work left from code which is not known counts as other code
         pending = any(os.path.exists(os.path.join(self.output_dir, name)) for name in ['candidates', \
             'phase1', 'trajectories', 'processed_candidates.txt', 'processed_phase1.txt'])
+        return_marker = os.path.join(self.output_dir, RETURN_PENDING_FILE)
         if pending and (previous != current):
             reject_dir = self.discardRejectedWork()
             log.warning("the local work was done by other code than the code which runs now, it was moved to " \
                 "{:s} and is not uploaded".format(reject_dir))
-
-            # Put the inputs of the discarded work back into the queue on the parent
-            if self.remote_data_handler is not None:
-                self.remote_data_handler.returnInProgress()
+            open(return_marker, 'w').close()
 
         writeTextAtomic(stamp_path, json.dumps(current))
+
+        # Put the inputs of the discarded work back into the queue on the parent, retrying on later passes
+        #   until it works
+        if os.path.isfile(return_marker) and (self.remote_data_handler is not None):
+            if self.remote_data_handler.returnInProgress():
+                os.remove(return_marker)
+            else:
+                log.warning("unable to put the inputs of the discarded work back on the parent, retrying on " \
+                    "the next pass")
 
 
 
