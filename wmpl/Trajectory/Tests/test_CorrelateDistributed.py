@@ -3547,3 +3547,107 @@ def testChildRetriesPuttingBackDiscardedInputs(tmp_path, monkeypatch):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testStaleImportClaimsOfEarlierCodeAreNotUsed(tmp_path):
+    """ A trajectory folder of earlier code which an interrupted import had claimed is recovered before the
+        code change is applied, and quarantined, not installed.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 1)])
+    files_dir = os.path.join(home, 'files')
+
+    longname = '20261201_040000.000_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_040000_trajectory.pickle')
+    _addTrajRow(dh, 'P1', 2461000.5, status=2, rel_path=rel, obs_ids=['o1', 'o2'], claim_owner='importing')
+
+    # The folder of earlier code, claimed two hours ago by an importer which stopped
+    claim_name = '{:s}.importing_1_{:d}_abcdef12'.format(longname, int(time.time() - 7200))
+    upload_dir = os.path.join(files_dir, 'trajectories', claim_name)
+    os.makedirs(upload_dir)
+    savePickle(_fakeTraj('P1', longname, obs_ids=['o1', 'o2']), upload_dir, '20261201_040000_trajectory.pickle')
+    open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    since = time.time() - 1800
+    for name in os.listdir(upload_dir):
+        os.utime(os.path.join(upload_dir, name), (since - 3600, since - 3600))
+    os.utime(os.path.join(files_dir, CODE_SINCE_FILE), (since, since))
+
+    dh.moveUploadedData()
+
+    assert os.listdir(os.path.join(files_dir, 'trajectories')) == []
+    assert os.listdir(os.path.join(files_dir, 'rejected', 'version', 'trajectories')) == [longname]
+    assert dh.trajectory_db.getTrajStatus('P1') is None
+    assert not os.path.exists(os.path.join(dh.output_dir, rel))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testSnapshotsOfEarlierCodeAreQuarantinedWhole(tmp_path):
+    """ A database snapshot of earlier code is quarantined before the rows of its quarantined trajectories
+        are dropped from snapshots, so editing it cannot make it look new.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 1)])
+    files_dir = os.path.join(home, 'files')
+    since = time.time() - 1800
+
+    # A snapshot and a trajectory folder, both uploaded before the code of the child changed
+    snapshot = os.path.join(files_dir, 'trajectories-0123.db')
+    con = sqlite3.connect(snapshot)
+    con.execute("create table trajectories (traj_id text, traj_file_path text)")
+    con.execute("insert into trajectories values ('P1', 'x/20261201_040000.000_CA/y')")
+    con.commit()
+    con.close()
+    longname = '20261201_040000.000_CA'
+    upload_dir = os.path.join(files_dir, 'trajectories', longname)
+    os.makedirs(upload_dir)
+    savePickle(_fakeTraj('P1', longname), upload_dir, '20261201_040000_trajectory.pickle')
+    for path in [snapshot] + [os.path.join(upload_dir, name) for name in os.listdir(upload_dir)]:
+        os.utime(path, (since - 3600, since - 3600))
+    os.utime(os.path.join(files_dir, CODE_SINCE_FILE), (since, since))
+
+    node = dh.remote_data_handler.getAllRemoteNodes()[0]
+    dh._rejectOutdatedNode(node, files_dir, None, rdh_mod.readNodeReport(files_dir), before=since)
+
+    assert not os.path.exists(snapshot)
+    assert os.listdir(os.path.join(files_dir, 'rejected', 'version', 'databases')) == ['trajectories-0123.db']
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testFailedListingKeepsTheReturnPending(tmp_path, monkeypatch):
+    """ A child which cannot list its in-progress inputs on the parent reports that they were not put back,
+        while a missing folder counts as nothing to put back.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    rh, cout = _makeChild(base, 'node2', home)
+    rh.returnInProgress()
+    assert rh.returnInProgress() is True
+
+    shutil.rmtree(os.path.join(home, 'files', 'phase1', 'inprogress'))
+    assert rh.returnInProgress() is True
+
+    listdir = FakeSFTP.listdir
+
+    def _failingListdir(self, p):
+        if 'inprogress' in p:
+            raise IOError("connection dropped")
+        return listdir(self, p)
+
+    monkeypatch.setattr(FakeSFTP, 'listdir', _failingListdir)
+    assert rh.returnInProgress() is False

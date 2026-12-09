@@ -24,6 +24,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import errno
 import hashlib
 import json
 import logging
@@ -835,8 +836,13 @@ class RemoteDataHandler(object):
             inprog_dir = 'files/{}/inprogress'.format(datatype)
             try:
                 names = [name for name in self.sftp_client.listdir(inprog_dir) if name.endswith('.pickle')]
-            except Exception:
+
+            # A missing folder holds nothing to put back, but a failed listing has to be tried again
+            except Exception as e:
                 names = []
+                if getattr(e, 'errno', None) != errno.ENOENT:
+                    log.warning('unable to list {} on the parent: {}'.format(inprog_dir, e))
+                    all_ok = False
             for name in names:
                 try:
                     self.sftp_client.rename('{}/{}'.format(inprog_dir, name), 'files/{}/{}'.format(datatype, name))

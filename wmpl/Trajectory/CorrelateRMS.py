@@ -3393,8 +3393,14 @@ class RMSDataHandle(object):
 
         version_dir = os.path.join(files_dir, 'rejected', 'version')
 
-        # Quarantine the uploaded trajectory folders (judged by their completion marker, uploaded last) and
-        #   database snapshots
+        # Quarantine the database snapshots first, as dropping the rows of a quarantined trajectory from a
+        #   snapshot changes its time
+        for db_path in glob.glob(os.path.join(files_dir, 'trajectories*.db*')) \
+            + glob.glob(os.path.join(files_dir, 'observations*.db*')):
+            if ('.importing_' not in db_path) and _old(db_path):
+                self._quarantineBadUpload(db_path, os.path.join(version_dir, 'databases'))
+
+        # Quarantine the uploaded trajectory folders, judged by all their files
         remote_trajdir = os.path.join(files_dir, 'trajectories')
         if os.path.isdir(remote_trajdir):
             for traj in os.listdir(remote_trajdir):
@@ -3402,15 +3408,11 @@ class RMSDataHandle(object):
                 if ('.importing_' not in traj) and os.path.isdir(traj_path) and _oldFolder(traj_path):
                     self._quarantineBadUpload(traj_path, os.path.join(version_dir, 'trajectories'), name=traj)
                     self._retireQuarantinedImport(files_dir, traj, delete=True)
-        for db_path in glob.glob(os.path.join(files_dir, 'trajectories*.db*')) \
-            + glob.glob(os.path.join(files_dir, 'observations*.db*')):
-            if _old(db_path):
-                self._quarantineBadUpload(db_path, os.path.join(version_dir, 'databases'))
 
         # Quarantine the phase1 solutions of a node in the simple stage, which are its results
         if node.mode == MCMODE_PHASE1:
             for ph1_path in glob.glob(os.path.join(files_dir, 'phase1', '*.pickle')):
-                if _old(ph1_path):
+                if ('.importing_' not in ph1_path) and _old(ph1_path):
                     self._quarantineBadUpload(ph1_path, os.path.join(version_dir, 'phase1'))
                     ph1_name = os.path.basename(ph1_path)
                     if ph1_name.endswith('_trajectory.pickle'):
@@ -3420,7 +3422,7 @@ class RMSDataHandle(object):
         # Take back the candidates the node finished, which are its unchanged inputs, so they are solved again
         if node.mode in (MCMODE_PHASE1, 0):
             for full_name in glob.glob(os.path.join(files_dir, 'candidates', 'processed', '*.pickle')):
-                if _old(full_name):
+                if ('.importing_' not in full_name) and _old(full_name):
                     src_path, src_name = os.path.split(full_name)
                     self._returnCandInput(src_path, src_name)
 
@@ -3429,7 +3431,7 @@ class RMSDataHandle(object):
         if node.mode in (MCMODE_PHASE2, 0):
             receipt_jds = []
             for full_name in glob.glob(os.path.join(files_dir, 'phase1', 'processed', '*.pickle')):
-                if not _old(full_name):
+                if ('.importing_' in full_name) or (not _old(full_name)):
                     continue
                 try:
                     receipt_jds.append(float(loadPickle(*os.path.split(full_name)).jdt_ref))
@@ -3471,11 +3473,15 @@ class RMSDataHandle(object):
                 continue
 
             # Use the uploads only once the node has recorded when its code changed, rejecting the uploads
-            #   made before that by earlier code
+            #   made before that by earlier code, also those an interrupted import had claimed
             since, since_report = readCodeSince(files_dir)
             if (since is None) or (since_report != report):
                 log.info("waiting for node {:s} to record the change of its code".format(node.nodename))
                 continue
+            for sub_dir in ['', 'trajectories', 'phase1', os.path.join('phase1', 'processed'), \
+                    os.path.join('candidates', 'processed')]:
+                if os.path.isdir(os.path.join(files_dir, sub_dir)):
+                    self._recoverStaleImports(os.path.join(files_dir, sub_dir))
             self._rejectOutdatedNode(node, files_dir, None, report, before=since)
 
             self._recoverStaleImports(files_dir)
