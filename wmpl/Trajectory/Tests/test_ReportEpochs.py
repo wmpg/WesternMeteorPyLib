@@ -223,3 +223,25 @@ def testJsonHasTheJulianDates():
     for obs, obs_json in zip(traj.observations, traj_json['observations']):
         obs_dict = obs_json["ObservedPoints." + obs.station_id]
         assert np.allclose(obs_dict['JD_data'], obs.JD_data, rtol=0, atol=1e-9)
+
+
+
+def testMonteCarloRunKeepsTheAbsoluteTimes():
+    """ A Monte Carlo run of the legacy solver gives the points the same Julian dates as the nominal solution,
+        also when the earliest time of the nominal solution is not zero and the run moves the time origin.
+    """
+
+    traj = solveWithClockOffset(False, calc_orbit=False)
+    jd_nominal = [np.copy(obs.JD_data) for obs in traj.observations]
+
+    # Move the time origin 50 ms earlier, keeping the Julian dates of the points
+    for obs in traj.observations:
+        obs.time_data = obs.time_data + 0.05
+        obs.jdt_ref = obs.jdt_ref - 0.05/86400.0
+    traj.jdt_ref = traj.jdt_ref - 0.05/86400.0
+
+    _, traj_mc, obs_orig = next(trajNoiseGenerator(traj, 0.1))
+    traj_mc.run(_mc_run=True, _orig_obs=obs_orig)
+
+    for obs, jd in zip(traj_mc.observations, jd_nominal):
+        assert abs(np.median(obs.JD_data - jd[:len(obs.JD_data)]))*86400 < 1e-3

@@ -11883,13 +11883,11 @@ class Trajectory(object):
             # Replace the noisy observations with original observations
             self.observations = _orig_obs
 
-
-            # If this is the run of recalculating the parameters after updating the timing, preserve the
-            # timing as well
-            if _rerun_timing:
-                for obs, obs_noise in zip(self.observations, self.obs_noisy):
-                    obs.time_data = np.copy(obs_noise.time_data)
-                    obs.jdt_ref = obs_noise.jdt_ref
+            # Keep the times of the noisy observations and their origin, which the normalization of the times
+            #   moved and the run after the timing estimation updated
+            for obs, obs_noise in zip(self.observations, self.obs_noisy):
+                obs.time_data = np.copy(obs_noise.time_data)
+                obs.jdt_ref = obs_noise.jdt_ref
 
 
         # Calculate velocity at each point
