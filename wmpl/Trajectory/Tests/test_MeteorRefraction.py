@@ -29,7 +29,7 @@ from wmpl.Trajectory.Trajectory import Trajectory, meteorRefraction
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_JDT_REF, STRAIGHT_STATIONS, stationAzimAlt, \
     straightMeteorPoints
 from wmpl.Utils.Math import angleBetweenVectors
-from wmpl.Utils.TrajConversions import geo2Cartesian
+from wmpl.Utils.TrajConversions import altAz2RADec_vect, geo2Cartesian
 
 
 # A station far from the meteor, which sees it at 3-16 deg elevation
@@ -211,6 +211,44 @@ def testMeteorIsRecovered(clock_offsets):
     assert np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))*3600 < 0.2
     for obs in traj.observations:
         assert np.max(np.abs(obs.elev_data - elevations[obs.station_id])) < np.radians(1.0/3600)
+
+
+
+def testFixedEpochRaDecKeepTheNormalizedEpoch():
+    """ R.A./Dec. given at a fixed epoch (no radec_jd) are encoded at the trajectory's reference time, which
+        moves to the first point when the times are normalized. The corrected measurements must be encoded at
+        that time too, or the rebuilt observations after the timing fit are rotated by the Earth's rotation
+        over the shift (4.5 arcsec for 0.3 s here). With them, the meteor is recovered.
+    """
+
+    times, points, _, radiant_eci = straightMeteorPoints()
+    shift = 0.3
+    jdt_ref = STRAIGHT_JDT_REF - shift/86400.0
+    traj = Trajectory(jdt_ref, meastype=1, max_toffset=1.0, gravity_correction=False, monte_carlo=False, \
+        show_plots=False, save_results=False, verbose=False, air_rotation=False, meteor_refraction=True)
+
+    jds = STRAIGHT_JDT_REF + times/86400.0
+    for station_id, lat, lon, ele in STRAIGHT_STATIONS + [FAR_STATION]:
+
+        azim, elev = stationAzimAlt(points, jds, lat, lon, ele)
+        stations = np.array([geo2Cartesian(np.radians(lat), np.radians(lon), ele, jd) for jd in jds])
+        dist = np.linalg.norm(points - stations, axis=1)
+
+        # Take a star's refraction out of the meteor's
+        measured = np.copy(elev)
+        for _ in range(5):
+            measured = elev - meteorRefraction(measured, dist, ele)
+
+        # Give the R.A./Dec. at the fixed epoch of the trajectory, with the times starting after it
+        ra, dec = altAz2RADec_vect(azim, measured, jdt_ref, np.radians(lat), np.radians(lon))
+        traj.infillTrajectory(ra, dec, times + shift, np.radians(lat), np.radians(lon), ele, \
+            station_id=station_id)
+
+    traj.run()
+
+    miss = np.linalg.norm(np.cross(points - traj.state_vect_mini, traj.radiant_eci_mini), axis=1)
+    assert np.max(miss) < 0.5
+    assert np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))*3600 < 0.5
 
 
 
