@@ -1511,37 +1511,6 @@ class TrajectoryDatabase(object):
 
 
 
-    def deleteImportedTrajectory(self, traj_id):
-        """ Delete a pending remotely imported trajectory row (status=2, claim_owner='importing') whose
-            uploaded files were made by code which is not accepted, leaving no record which would block a
-            new solution of the same meteor.
-
-        Arguments:
-            traj_id: [str] Trajectory ID.
-
-        Return:
-            [bool] True if a pending row was deleted, False otherwise.
-        """
-
-        if not traj_id:
-            return False
-
-        for retry in range(10):
-            try:
-                cur = self.dbhandle.execute("delete from trajectories where traj_id=? and status=2 " \
-                    "and claim_owner='importing'", (traj_id,))
-                self.dbhandle.commit()
-                return cur.rowcount > 0
-            except sqlite3.OperationalError:
-                sleep(1)
-            except Exception as e:
-                log.warning('failed to delete imported trajectory {}: {}'.format(traj_id, e))
-                return False
-
-        return False
-
-
-
     def getImportingTrajectories(self, folder_name=None):
         """ Get the pending remotely imported trajectory rows (status=2, claim_owner='importing') whose
             files go into the given trajectory folder.

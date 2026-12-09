@@ -171,90 +171,44 @@ Restarting the parent therefore does not disturb the work which is running on th
 ## Versions of the children
 
 The parent uses the results of a child only if the child runs the official WMPL code, unmodified,
-and not older than a minimum version. Otherwise the same observations could give different solutions
-depending on which computer solved them.
+and not older than a minimum version, so that the same observations give the same solutions on every
+computer.
 
-Every time a child connects, it writes into `files/solver_version.json` on the parent:
+Every time a child connects, it writes its solver version (`SOLVER_VERSION` in
+`wmpl/Trajectory/SolverVersion.py`), its git commit, branch and origin, and whether its WMPL has
+uncommitted changes into `files/solver_version.json` on the parent. The parent accepts the child if:
 
-- the solver version of its code, `SOLVER_VERSION` in `wmpl/Trajectory/SolverVersion.py`;
-- the git commit, the branch and the URL of the `origin` remote of its WMPL;
-- whether the files of its WMPL have changes which are not committed.
+1. the version is not older than `MIN_REMOTE_SOLVER_VERSION`;
+2. there are no local changes (the child says this about itself);
+3. the commit is in the history of the official branch. The parent checks this itself: it fetches the
+   official branch into its own WMPL repository, so a fork or another branch is rejected whatever the
+   child reports. If the fetch fails, the branch fetched last is used.
 
-The parent then checks, once per pass for each child:
+The official code is `https://github.com/wmpg/WesternMeteorPyLib.git`, branch `master`, unless the
+parent's configuration file gives `official_repo` and `official_branch` in `[mode]`. The parent's WMPL
+must be a git clone.
 
-1. The report is there and complete. A child which cannot run `git`, or which was installed without
-   git, cannot report its commit, and is rejected.
-2. The solver version is not older than `MIN_REMOTE_SOLVER_VERSION` in
-   `wmpl/Trajectory/SolverVersion.py`.
-3. There are no local changes. This is what the child says about itself, so it relies on the
-   operators of the children not to hide changes.
-4. The commit is on the official branch. The parent does not trust the branch and the remote which
-   the child reports, but checks the commit itself: it fetches the official branch into its own WMPL
-   repository and checks that the commit is in its history. An older commit of the official branch
-   is accepted (as long as the version is new enough), a commit of a fork or of another branch is
-   not. The official branch is fetched again at the start of every pass, but only if a child reports
-   a commit not seen before. If the fetch fails, the parent uses the branch it fetched last, and a
-   commit which that does not contain is rejected until a fetch succeeds.
-
-The official repository and branch are `https://github.com/wmpg/WesternMeteorPyLib.git` and `master`,
-unless the parent's configuration file gives others:
-
-``` ini
-[mode]
-mode = parent
-official_repo = https://github.com/wmpg/WesternMeteorPyLib.git
-official_branch = master
-```
-
-The parent's WMPL must be a git clone, so it can fetch the official branch into it. It keeps each
-fetched branch under its own reference in `refs/wmpl_official/`, which does not touch its own
-branches, so a branch fetched from another repository is never used in place of the official one.
-
-Every solution also records the code which computed it, the solver version, the commit and whether
-WMPL had local changes, and the report gives them too.
-
-The parent judges the uploads of a child by the code the child reports, so a child uploads only work
-done by that code. It keeps the code which did its local work in `work_code.json` in its output
-folder, and when it starts with other code, e.g. after an update, it moves the work which waits to be
-uploaded into `rejected_version/` in its output folder, clears its databases and puts the inputs it
-had taken back into its queue on the parent, before it uploads anything. The first time it connects
-with new code, it also writes `files/code_since.json`, and the parent does not use what the child
-uploaded before that file was written: it quarantines those uploads and solves their inputs again.
-Until the child has written the file for the code it reports, the parent waits with its uploads. Like
-the flag for local changes, this relies on the operators of the children not to work around it.
-
-If a child is rejected, the parent gives it no new work, takes back everything it holds, and does
-not use anything it uploads: the solutions and database copies go to `files/rejected/version/`, and
-the candidates it finished go back into the parent's queue, so they are solved again. The receipts of
-a Monte Carlo child are its Monte Carlo solutions, so they are quarantined too, and the parent queues
-their inputs again from its own archive. The parent writes
-the reason into `files/VERSION_REJECTED.txt` in the child's folder, and warns about the child once per
-pass in its log. The parent also writes the minimum version and the official repository and branch
-into `files/min_solver_version`.
-
-The child reads both files when it connects. If its version is older than the minimum, or the notice
-is about the code it runs, it moves its local work into `rejected_version/` in its output folder,
-clears its databases, prints the message below on the screen and in its log, and stops:
+A rejected child gets no work, the parent takes back its pending work as for a `stop` file, and
+everything it uploaded goes to `files/rejected/version/`. The candidates it finished go back into the
+queue, and its Monte Carlo inputs are queued again from the archive. The parent writes the reason into
+`files/VERSION_REJECTED.txt`. The child reads it when it connects, sets its local work aside in
+`rejected_version/` in its output folder, prints the reason and stops, e.g.:
 
 ```
-Rejected due to version mismatch: the commit ... of this node is not on the official branch
-https://github.com/wmpg/WesternMeteorPyLib.git master (fork or other branch). Its results are not
+Rejected due to version mismatch: this node runs WMPL with local modifications. Its results are not
 used and it gets no new work. Please run the official WMPL code
 (https://github.com/wmpg/WesternMeteorPyLib.git, branch master), update to the latest version and
 restart the correlator.
 ```
 
-The reason is one of: the version is older than the minimum, the commit is not on the official branch
-(fork or other branch), the commit could not be checked against the official branch, local
-modifications, or version information missing. After the operator updates the child and starts it
-again, the child reports its new code, the parent accepts it at its next pass and removes the notice,
-and the child gets work again. A child running WMPL from before these checks cannot read the notice:
-it keeps running, but the parent gives it no work and uses nothing it uploads.
+**Before updating a child, stop it with CTRL-C so it finishes uploading, then update it.** The parent
+judges everything a child has uploaded by the code the child reports now, so results of the old code
+which are still waiting to be uploaded or imported would otherwise be taken as results of the new
+code.
 
-The solver version is the UTC time of a commit, written as `YYYYMMDDHHMM`, e.g. `202612091400` for
-2026-12-09 14:00 UTC. A commit which changes the solutions sets `SOLVER_VERSION` to its own UTC time.
-Raising `MIN_REMOTE_SOLVER_VERSION` is a separate, deliberate decision: it is done when the solutions
-of older code are no longer good enough, and every child older than that then has to be updated.
+The solver version is the UTC time of a commit, written as `YYYYMMDDHHMM`. A commit which changes the
+solutions sets `SOLVER_VERSION` to its own UTC time. Raising `MIN_REMOTE_SOLVER_VERSION` is a separate,
+deliberate decision, taken when the solutions of older code are no longer good enough.
 
 ## Setting up a child
 
@@ -515,8 +469,7 @@ The configuration file says `child`, but the process does not run `--mcmode 1` o
 
 The parent does not accept the code of the child, and the message says why. Update the child to the
 latest official code (`git checkout master` and `git pull` in its WMPL folder, and undo any local
-changes) and start it again. The parent writes the same message into `files/VERSION_REJECTED.txt` in
-the child's folder. See [Versions of the children](#versions-of-the-children).
+changes) and start it again.
 
 ### Uploads end up in `files/rejected/`
 

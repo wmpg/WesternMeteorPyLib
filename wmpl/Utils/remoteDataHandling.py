@@ -24,7 +24,6 @@
 
 from __future__ import print_function, division, absolute_import
 
-import errno
 import hashlib
 import json
 import logging
@@ -66,10 +65,6 @@ MAX_REMOTE_CHILD_CAPACITY = 1000
 
 # File in a child's folder on the parent with the solver version and the git information of the child
 SOLVER_VERSION_FILE = 'solver_version.json'
-
-# File in a child's folder on the parent rewritten only when the code of the child changes, so its time
-#   tells the parent which uploads were made by earlier code
-CODE_SINCE_FILE = 'code_since.json'
 
 # File in a child's folder on the parent with the oldest solver version the parent accepts
 MIN_SOLVER_VERSION_FILE = 'min_solver_version'
@@ -123,31 +118,6 @@ def readNodeReport(files_dir):
         return report
     except Exception:
         return None
-
-
-
-def readCodeSince(files_dir):
-    """ Read when the code of a child node last changed, on the clock of the parent.
-
-    Arguments:
-        files_dir: [str] The 'files' folder of the child on the parent.
-
-    Return:
-        (since, report):
-            - since: [float] Time of the change (Unix time), or None if the child did not record it.
-            - report: [dict] The report of the code since then, or None.
-    """
-
-    # Take the time and the report from the same opened file, so a replacement in between cannot mix them
-    path = os.path.join(files_dir, CODE_SINCE_FILE)
-    try:
-        with open(path) as f:
-            since = os.fstat(f.fileno()).st_mtime
-            report = json.load(f)
-        report['solver_version'] = int(report['solver_version'])
-        return since, report
-    except Exception:
-        return None, None
 
 
 
@@ -258,6 +228,8 @@ class OfficialCommitChecker(object):
 
         self.verdicts[commit] = verdict
         return verdict
+
+
 
 
 
@@ -762,28 +734,6 @@ class RemoteDataHandler(object):
 
         self.version_rejected = None
 
-        # Mark a change of the code on the parent, so it does not judge uploads of earlier code by this report
-        try:
-            with self.sftp_client.open('files/{}'.format(CODE_SINCE_FILE), 'r') as f:
-                since_report = json.loads(f.read().decode('utf-8'))
-        except Exception:
-            since_report = None
-        if since_report != json.loads(json.dumps(report)):
-            tmp_path = None
-            try:
-                fd, tmp_path = tempfile.mkstemp(prefix='wmpl_since_')
-                with os.fdopen(fd, 'w') as f:
-                    json.dump(report, f)
-                self.putWithRetry(tmp_path, 'files/{}'.format(CODE_SINCE_FILE))
-            except Exception:
-                pass
-            finally:
-                if tmp_path and os.path.isfile(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-
         # Read the oldest version the parent accepts and its official code, accepting any version if the
         #   parent gives none
         min_version = None
@@ -816,43 +766,6 @@ class RemoteDataHandler(object):
                 self.version_rejected = lines[1]
 
         return self.version_rejected is None
-
-
-
-    def returnInProgress(self):
-        """ Put the inputs this child took from its queue on the parent back into the queue, e.g. after its
-            local work was set aside, so they are downloaded and solved again.
-
-        Return:
-            [bool] True if all inputs were put back, False otherwise.
-        """
-
-        if not self.initialised or (self.mode != 'child') or not self.getSFTPConnection():
-            return False
-
-        all_ok = True
-
-        for datatype in ['candidates', 'phase1']:
-            inprog_dir = 'files/{}/inprogress'.format(datatype)
-            try:
-                names = [name for name in self.sftp_client.listdir(inprog_dir) if name.endswith('.pickle')]
-
-            # A missing folder holds nothing to put back, but a failed listing has to be tried again
-            except Exception as e:
-                names = []
-                if getattr(e, 'errno', None) != errno.ENOENT:
-                    log.warning('unable to list {} on the parent: {}'.format(inprog_dir, e))
-                    all_ok = False
-            for name in names:
-                try:
-                    self.sftp_client.rename('{}/{}'.format(inprog_dir, name), 'files/{}/{}'.format(datatype, name))
-                except Exception:
-                    log.warning('unable to put {} back into the queue on the parent'.format(name))
-                    all_ok = False
-
-        self.closeSFTPConnection()
-
-        return all_ok
 
 
 
@@ -1126,7 +1039,7 @@ class RemoteDataHandler(object):
 
         self._ensureRemoteDirs()
 
-        # Take no work if the parent does not accept the solver version of this child
+        # Take no work if the parent does not accept the code of this child
         if self.version_rejected is not None:
             log.error(self.version_rejected)
             self.closeSFTPConnection()
@@ -1343,7 +1256,7 @@ class RemoteDataHandler(object):
 
         self._ensureRemoteDirs()
 
-        # Upload nothing if the parent does not accept the solver version of this child
+        # Upload nothing if the parent does not accept the code of this child
         if self.version_rejected is not None:
             log.error(self.version_rejected)
             self.closeSFTPConnection()
