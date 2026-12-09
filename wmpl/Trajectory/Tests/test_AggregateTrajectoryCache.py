@@ -188,6 +188,25 @@ def testSummaryIsTheSameWithAndWithoutTheCache(tmp_path, solvedTrajectory):
 
 
 
+def testUnreadableCacheFallsBackToThePickles(tmp_path, solvedTrajectory):
+    """ Check that the trajectories are read from the pickle files when the cache cannot be queried. """
+
+    archive_dir = str(tmp_path/"trajectories")
+    writeArchive(archive_dir, solvedTrajectory)
+    traj_cache = TrajectoryCache(str(tmp_path/"cache.db"))
+    loadTrajectoryPickles(archive_dir, QualityParams(), traj_cache=traj_cache)
+
+    # Make every query of the cache fail
+    traj_cache.dbhandle.execute("drop table trajectories")
+
+    traj_list = loadTrajectoryPickles(archive_dir, QualityParams(), traj_cache=traj_cache)
+    assert len(traj_list) == N_TRAJS
+    assert traj_cache.n_read == 2*N_TRAJS
+
+    traj_cache.dbhandle.close()
+
+
+
 def testNewCacheVersionDropsTheCachedTrajectories(tmp_path, solvedTrajectory, monkeypatch):
     """ Check that a cache written with another version of the stripping is emptied when it is opened. """
 

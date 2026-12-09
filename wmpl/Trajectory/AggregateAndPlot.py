@@ -1545,14 +1545,14 @@ class TrajectoryCache(object):
             [Trajectory object] Stripped trajectory, or None if it is not in the cache or the file changed.
         """
 
-        row = self.dbhandle.execute("select mtime_ns, size, data from trajectories where path=?", \
-            (file_path,)).fetchone()
-
-        if (row is None) or (row[0] != mtime_ns) or (row[1] != size):
-            return None
-
-        # Read the file again if the cached trajectory cannot be restored
+        # Read the file again if the cache cannot be queried or the cached trajectory cannot be restored
         try:
+            row = self.dbhandle.execute("select mtime_ns, size, data from trajectories where path=?", \
+                (file_path,)).fetchone()
+
+            if (row is None) or (row[0] != mtime_ns) or (row[1] != size):
+                return None
+
             return pickle.loads(zlib.decompress(row[2]))
 
         except Exception:
