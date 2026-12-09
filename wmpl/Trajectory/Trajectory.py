@@ -209,6 +209,13 @@ class ObservedPoints(object):
         # Observations comment (may be the FF file name)
         self.comment = comment
 
+        # Scale of Bennett's formula with which the astrometry removed the refraction of a star, if the file
+        #   says it (refraction_scale of CroatianMeteorNetwork/RMS#1239), or None for the station's height
+        self.refraction_scale = None
+
+        # True if the measurements were already raised to the refraction of the meteor at its distance
+        self.meteor_refraction_applied = False
+
         ######################################################################################################
 
 
@@ -1916,6 +1923,64 @@ LOS_HUBER_K = 1.345
 #   of scipy.optimize.least_squares, which are absolute for the gradient, act at the scale of the residuals
 LOS_LSQ_RESIDUAL_UNIT = np.radians(1.0/3600)
 
+# Points along a line of sight at which its refraction is integrated (m), closely spaced in the dense air near
+#   the station and logarithmically spaced out beyond the air, with their trapezoidal weights
+REFRACTION_PATH = np.r_[np.linspace(0.0, 20e3, 201)[:-1], np.geomspace(20e3, 3000e3, 300)]
+REFRACTION_WEIGHTS = np.convolve(np.diff(REFRACTION_PATH), [0.5, 0.5])
+
+
+
+def meteorRefraction(elev, dist, ele, scale=None):
+    """ Compute how much to raise the elevations of points at finite distances that had the refraction of a
+        star removed, as RMS's astrometry removes it from every pick. The light of a meteor crosses only the
+        air below it, so it is bent less. The straight line to a point at distance D is
+        (1/D) int_0^D (D - s) k ds from the arrival direction, and a star int_0^inf k ds, with k the curvature
+        of the ray at distance s.
+        k is integrated to first order along the apparent line of sight over a spherical Earth, in the ISA
+        atmosphere (troposphere, isothermal above 11 km). The refraction of a star is the one RMS removes:
+        Bennett's formula of the apparent elevation, times a scale for the station's height.
+
+    Arguments:
+        elev: [ndarray] Elevations with the refraction of a star removed (radians).
+        dist: [ndarray] Distances from the station to the points (m).
+        ele: [float] Height of the station above sea level (m).
+
+    Keyword arguments:
+        scale: [float] Scale of Bennett's formula the refraction was removed with, as the ECSV file gives it
+            (refraction_scale). None by default, for the air density at the station's height, as RMS scales
+            it.
+
+    Return:
+        [ndarray] Corrections to add to the elevations (radians).
+    """
+
+    if scale is None:
+        scale = (1 - 2.25577e-5*ele)**4.25588
+
+    # Find the apparent elevation and the refraction of a star there, held below -0.5 deg as RMS holds it, in
+    #   20 steps which give it to double precision as each shrinks the error at least 4 times
+    elev = np.asarray(elev, dtype=np.float64)
+    elev_app = np.copy(elev)
+    for _ in range(20):
+        elev_deg = np.maximum(np.degrees(elev_app), -0.5)
+        refraction = scale*np.radians(1.0/np.tan(np.radians(elev_deg + 7.31/(elev_deg + 4.4)))/60)
+        elev_app = elev + refraction
+    elev_app = elev_app[:, None]
+
+    # Compute the weighted curvature of the ray along the line of sight, as the height gradient of the air
+    #   density times the sine of the zenith angle (r0 cos(elev)/r)
+    r = np.sqrt((6371e3 + ele)**2 + REFRACTION_PATH**2 + 2*(6371e3 + ele)*REFRACTION_PATH*np.sin(elev_app))
+    ht = r - 6371e3
+    density_gradient = np.where(ht < 11e3, 9.6003e-5*np.clip(1 - 2.25577e-5*ht, 0, None)**3.25588, \
+        4.6845e-5*np.exp(-(ht - 11e3)/6341.62))
+    curvature = density_gradient*np.cos(elev_app)/r*REFRACTION_WEIGHTS
+
+    # Take the fraction of the star's refraction which bends the line to each point (all of it at infinity)
+    dist = np.where(np.isfinite(dist) & (np.asarray(dist) > 0), dist, np.inf)[:, None]
+    fraction = np.sum(curvature*np.clip(1 - REFRACTION_PATH/dist, 0, None), axis=1)/np.sum(curvature, axis=1)
+
+    return (1 - fraction)*refraction
+
 
 
 def _resolveLosWeights(observations, weights):
@@ -2114,7 +2179,7 @@ def fitLineFrames(params, args, loss='linear', f_scale=1.0, maxfev=None):
 
 
 
-def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', **kwargs):
+def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', refraction=None, **kwargs):
     """ Fit a line to the lines of sight by least squares of signed across-track angles (see
         angleResidualsMeasurements2Line), with the scipy.optimize.minimize interface of nelderMeadLine. With
         the Huber loss, an initial smooth-L1 (soft_l1) pass at 1 arcsec scale finds a robust seed unaffected
@@ -2134,6 +2199,10 @@ def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', **kwargs):
         args: [tuple] Arguments of the cost, starting with observations and station weights.
         maxfev: [int] Maximum number of residual evaluations per stage. None by default.
         loss: [str] 'linear' for least squares, or 'huber'. 'linear' by default.
+        refraction: [function] Called with the first line (the soft-L1 seed, or the least squares fit) to
+            correct the lines of sight for the refraction of a meteor at their distances, and returns True if
+            it did (see Trajectory.correctMeteorRefraction). The line is then fitted to the corrected lines of
+            sight. None by default.
         kwargs: [dict] Extra arguments passed by scipy.optimize.minimize, unused.
 
     Return:
@@ -2150,11 +2219,26 @@ def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', **kwargs):
     if loss == 'linear':
         params, solution, nit, nfev = fitLineFrames(np.array(x0, dtype=np.float64), fit_args, \
             maxfev=maxfev)
+
+        # Refit the lines of sight corrected for the refraction of a meteor at the distances of this line
+        if (refraction is not None) and refraction(params):
+            params, solution, fit_nit, fit_nfev = fitLineFrames(params, fit_args, maxfev=maxfev)
+            nit += fit_nit
+            nfev += fit_nfev
+
     else:
 
         # Use a smooth-L1 seed at 1 arcsec scale so a miscalibrated station cannot inflate the MAD scale
         params, solution, nit, nfev = fitLineFrames(np.array(x0, dtype=np.float64), fit_args, \
             loss='soft_l1', f_scale=1.0, maxfev=maxfev)
+
+        # Correct the lines of sight for the refraction of a meteor at the distances of the robust seed, and
+        #   refit the seed to the corrected ones so the Huber scale below is not inflated by the correction
+        if (refraction is not None) and refraction(params):
+            params, solution, seed_nit, seed_nfev = fitLineFrames(params, fit_args, loss='soft_l1', \
+                f_scale=1.0, maxfev=maxfev)
+            nit += seed_nit
+            nfev += seed_nfev
 
         # Scale the Huber threshold to LOS_HUBER_K times the MAD standard deviation of Stage-1 residuals
         f_scale = 1.0
@@ -2900,6 +2984,12 @@ def trajNoiseGenerator(traj, noise_sigma):
                 obs.ele, station_id=obs.station_id, excluded_time=obs.excluded_time, \
                 ignore_list=obs.ignore_list, magnitudes=obs.magnitudes, fov_beg=obs.fov_beg, \
                 fov_end=obs.fov_end, obs_id=obs.obs_id, comment=obs.comment)
+
+            # Keep the refraction scale and whether the measurements were corrected for the refraction of the
+            #   meteor, so the noisy measurements are not corrected again
+            traj_mc.observations[-1].refraction_scale = getattr(obs, 'refraction_scale', None)
+            traj_mc.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', \
+                False)
 
             
         # Do not show plots or perform additional optimizations
@@ -6256,7 +6346,7 @@ class Trajectory(object):
         pre_atm_correction=True, drag_max_iter=DRAG_TRAJ_MAX_ITER, drag_dt_tol=DRAG_TRAJ_DT_TOL, \
         drag_penalty=1.0, drag_gap_penalty=1.0, drag_n_knots=None, drag_max_k0=DRAG_TRAJ_MAX_K0, \
         drag_initial_velocity_method='early_decel_from_late_drag', los_fit='huber', l_bfgs_b_cutoff=5, \
-        parentlogger=None):
+        parentlogger=None, meteor_refraction=True):
         """ Init the Ceplecha trajectory solver.
 
         Arguments:
@@ -6378,6 +6468,14 @@ class Trajectory(object):
                 method. 5 by default.
             parentlogger: [logging.Logger] Logger of the caller to log to. None by default, in which case
                 this module's logger is used.
+            meteor_refraction: [bool] Raise the measurements, which had the refraction of a star removed, to
+                the refraction of a meteor at its distance, which the first line of the least squares
+                line-of-sight fit gives (see meteorRefraction). The astrometry of a star-calibrated camera
+                removes the refraction of a star from every measurement, by a refraction model or because a
+                plate fitted to the stars without one absorbs it, so every station is corrected. The scale
+                of Bennett's formula is the one the ECSV file gives (ObservedPoints.refraction_scale,
+                CroatianMeteorNetwork/RMS#1239), otherwise the one of the air density at the station's
+                height. Not done by the 'angles' fit. True by default.
 
         """
 
@@ -6494,6 +6592,9 @@ class Trajectory(object):
 
         # Cost function of the line-of-sight fit
         self.los_fit = los_fit
+
+        # Correct the measurements once for the refraction of a meteor at its distance
+        self.meteor_refraction = meteor_refraction
 
         # If True, pure geometric uncertainties will be computed and culling of solutions based on cost
         #   function value will not be done
@@ -6889,6 +6990,11 @@ class Trajectory(object):
             station_id=obs.station_id, excluded_time=excluded_time, ignore_list=ignore_list, \
             magnitudes=magnitudes, fov_beg=obs.fov_beg, fov_end=obs.fov_end, obs_id=obs.obs_id, \
             comment=obs.comment, ignore_station=obs.ignore_station, radec_jd=radec_jd)
+
+        # Keep the refraction scale of the station's file, and whether the measurements were already corrected
+        #   for the refraction of the meteor
+        self.observations[-1].refraction_scale = getattr(obs, 'refraction_scale', None)
+        self.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', False)
 
 
 
@@ -8602,6 +8708,10 @@ class Trajectory(object):
         out_str += "Reference JD: {:20.12f} (t = 0 for all relative times in this report)\n".format( \
             self.jdt_ref)
         out_str += "Time: " + str(jd2Date(self.jdt_ref, dt_obj=True)) + " UTC\n"
+
+        # Say if the measurements of any station were corrected for the refraction of the meteor
+        if any(getattr(obs, 'meteor_refraction_applied', False) for obs in self.observations):
+            out_str += "Measurements raised from a star's refraction to the meteor's at its distance\n"
 
         out_str += "\n\n"
 
@@ -10789,16 +10899,72 @@ class Trajectory(object):
 
         los_fit = getattr(self, 'los_fit', 'huber')
 
+        # Correct the lines of sight for the refraction of the meteor with the first line, also for a
+        #   trajectory saved before the option existed
+        options = {}
+        if getattr(self, 'meteor_refraction', True):
+            options['refraction'] = self.correctMeteorRefraction
+
         if los_fit == 'least_squares':
-            return leastSquaresLine, {'loss': 'linear'}
+            return leastSquaresLine, dict(options, loss='linear')
 
         elif los_fit == 'huber':
-            return leastSquaresLine, {'loss': 'huber'}
+            return leastSquaresLine, dict(options, loss='huber')
 
         elif los_fit != 'angles':
             self.log.warning("Unknown line-of-sight fit '{:s}', fitting the angles".format(str(los_fit)))
 
         return nelderMeadLine, {}
+
+
+
+    def correctMeteorRefraction(self, params):
+        """ Correct the measurements of all stations once for the refraction of a meteor at its distance (see
+            meteorRefraction), with the distances along the lines of sight to the given line. Every station
+            had the refraction of a star removed, by a refraction model or absorbed by a plate fitted to the
+            stars without one. The scale of Bennett's formula is the one the file of the station gives
+            (ObservedPoints.refraction_scale), otherwise the one of the station's height. The input
+            measurements are corrected too, and each observation remembers it
+            (ObservedPoints.meteor_refraction_applied), so the observations rebuilt from them after a timing
+            update, the Monte Carlo runs and a saved trajectory solved again keep the correction, while a
+            station added later is corrected.
+
+        Arguments:
+            params: [ndarray] Line (ECI state vector and radiant vector joined).
+
+        Return:
+            [bool] True if any measurements were corrected now, False if they all already were.
+        """
+
+        corrected = False
+        for obs in self.observations:
+
+            # Leave the measurements already corrected, e.g. those of a saved trajectory solved again
+            if getattr(obs, 'meteor_refraction_applied', False):
+                continue
+
+            los_cpa, _, _ = findClosestPoints_vect(obs.stat_eci_los, obs.meas_eci_los, params[:3], params[3:])
+            obs.elev_data = obs.elev_data + meteorRefraction(obs.elev_data, \
+                np.linalg.norm(los_cpa - obs.stat_eci_los, axis=1), obs.ele, \
+                scale=getattr(obs, 'refraction_scale', None))
+
+            # Keep the input measurements in their type, the R.A./Dec. at the times they were computed at, or
+            #   at the reference time of the trajectory as _normalizeTimes encodes them
+            if self.meastype == 1:
+                radec_jd = getattr(obs, 'radec_jd', None)
+                jds = radec_jd if (radec_jd is not None) else np.full(len(obs.elev_data), self.jdt_ref)
+                obs.meas1, obs.meas2 = altAz2RADec_vect(obs.azim_data, obs.elev_data, jds, obs.lat, obs.lon)
+            else:
+                obs.meas2 = obs.elev_data if (self.meastype == 2) else np.pi/2 - obs.elev_data
+
+            obs.calcEquatorial()
+            obs.calcECI()
+            obs.plane_N = obs.planeFit()
+
+            obs.meteor_refraction_applied = True
+            corrected = True
+
+        return corrected
 
 
 

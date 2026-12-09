@@ -98,7 +98,7 @@ def solveWithIgnoredStation(clock_lead):
 
     traj = Trajectory(observed.jdt_ref, meastype=2, max_toffset=1.0, estimate_timing_vel=False, \
         gravity_correction=True, filter_picks=False, monte_carlo=False, calc_orbit=False, show_plots=False, \
-        save_results=False, verbose=False)
+        save_results=False, verbose=False, meteor_refraction=False)
 
     for obs in observed.observations:
         traj.infillTrajectory(obs.azim_data, obs.elev_data, obs.time_data, obs.lat, obs.lon, obs.ele, \

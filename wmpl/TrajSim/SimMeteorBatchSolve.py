@@ -174,18 +174,21 @@ if __name__ == "__main__":
                         save_results = False
 
                     # Init the trajectory (LoS or intersecing planes), with the air at rest as in the
-                    #   simulation
+                    #   simulation, and without the refraction of the meteor, as the simulated directions are
+                    #   the true ones
                     traj = Trajectory(sim_met.jdt_ref, output_dir=output_dir, max_toffset=t_max_offset, \
                         meastype=2, show_plots=False, save_results=save_results, monte_carlo=False, \
-                        gravity_correction=gravity_correction, air_rotation=False, traj_id=unique_id)
+                        gravity_correction=gravity_correction, air_rotation=False, traj_id=unique_id, \
+                        meteor_refraction=False)
 
 
                 elif traj_solver == 'monte_carlo':
 
-                    # Init the trajectory, with the air at rest as in the simulation
+                    # Init the trajectory, with the air at rest as in the simulation, and without the
+                    #   refraction of the meteor, as the simulated directions are the true ones
                     traj = Trajectory(sim_met.jdt_ref, output_dir=output_dir, max_toffset=t_max_offset, \
                         meastype=2, show_plots=False, mc_runs=100, gravity_correction=gravity_correction,\
-                        air_rotation=False, traj_id=unique_id)
+                        air_rotation=False, traj_id=unique_id, meteor_refraction=False)
 
                 
                 elif 'gural' in traj_solver:

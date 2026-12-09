@@ -4,9 +4,12 @@ from __future__ import print_function, division, absolute_import
 
 
 import os
+import pickle
+import sqlite3
 import time
 import datetime
 import shutil
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -76,6 +79,12 @@ PLOT_SHOWER_RADIUS = 3.0
 
 # Power of a zero magnitude meteor
 P_0M = 1210
+
+# Version of the trajectory cache, to be increased when the stripping of the loaded trajectories changes
+TRAJ_CACHE_VERSION = 1
+
+# Fraction of the cached trajectories which have to be removed in one cycle for the cache file to be compacted
+TRAJ_CACHE_VACUUM_FRACTION = 0.2
 
 ### ###
 
@@ -1423,8 +1432,282 @@ def checkTrajDirInTimeRange(dir_name, time_beg, time_end):
     return True
 
 
+def stripTrajectory(traj):
+    """ Delete the parts of a loaded trajectory which are not needed for the summaries and plots, to conserve
+        memory.
+
+    Arguments:
+        traj: [Trajectory object] Trajectory loaded from a pickle file. It is changed in place.
+
+    Return:
+        traj: [Trajectory object] The same trajectory without the Monte Carlo runs, the plane intersections,
+            the noisy observations and the per-point data of the observations which are not used.
+    """
+
+    # Delete all stored MC runs to conserve memory
+    if traj.uncertainties is not None:
+        if hasattr(traj.uncertainties, "mc_traj_list"):
+            del traj.uncertainties.mc_traj_list
+
+
+    # Delete plane intersections
+    if traj.intersection_list:
+        del traj.intersection_list
+
+    # Delete observations with added noise used during MC runs
+    if hasattr(traj, "obs_noisy"):
+        del traj.obs_noisy
+
+
+    # Delete stuff in observations
+    for obs in traj.observations:
+        del obs.meas1
+        del obs.meas2
+        del obs.magnitudes
+        del obs.azim_data
+        del obs.elev_data
+        del obs.ra_data
+        del obs.dec_data
+        del obs.velocities
+        del obs.velocities_prev_point
+        del obs.model_ra
+        del obs.model_dec
+        del obs.model_azim
+        del obs.model_elev
+        del obs.model_fit1
+        del obs.model_fit2
+        del obs.length
+        del obs.lag
+        del obs.state_vect_dist
+        del obs.meas_lat
+        del obs.meas_lon
+        del obs.meas_range
+        del obs.model_lat
+        del obs.model_lon
+        del obs.model_range
+        del obs.meas_eci
+        del obs.meas_eci_los
+        del obs.model_eci
+
+
+    return traj
+
+
+
+class TrajectoryCache(object):
+    def __init__(self, cache_path):
+        """ Local cache of the stripped trajectories loaded from pickle files in the auto mode, so a pickle
+            file is read again only when it changes. A cached trajectory is valid as long as the modification
+            time and the size of its pickle file are the same. At the end of each cycle only the trajectories
+            loaded in that cycle are kept, so the cache holds at most the time range of one cycle.
+
+        Arguments:
+            cache_path: [str] Path to the SQLite file of the cache. It should be on a local disk.
+        """
+
+        self.cache_path = cache_path
+
+        cache_dir = os.path.dirname(os.path.abspath(cache_path))
+        mkdirP(cache_dir)
+
+        self.dbhandle = sqlite3.connect(cache_path)
+        self.dbhandle.execute("create table if not exists meta (key VARCHAR PRIMARY KEY, value VARCHAR)")
+        self.dbhandle.execute("create table if not exists trajectories (path VARCHAR PRIMARY KEY, " \
+            "mtime_ns INTEGER, size INTEGER, data BLOB)")
+
+        # Remove all cached trajectories if they were stripped by another version of the code
+        row = self.dbhandle.execute("select value from meta where key='version'").fetchone()
+        if (row is None) or (row[0] != str(TRAJ_CACHE_VERSION)):
+            self.dbhandle.execute("delete from trajectories")
+            self.dbhandle.execute("insert or replace into meta (key, value) values ('version', ?)", \
+                (str(TRAJ_CACHE_VERSION),))
+
+        self.dbhandle.commit()
+
+        # Paths of the pickle files loaded in this cycle
+        self.seen_paths = set()
+
+        # Counters of the trajectories taken from the cache and read from the disk
+        self.n_cached = 0
+        self.n_read = 0
+
+
+
+    def getTrajectory(self, file_path, mtime_ns, size):
+        """ Return the cached trajectory of the given pickle file if the file did not change.
+
+        Arguments:
+            file_path: [str] Path to the pickle file.
+            mtime_ns: [int] Modification time of the pickle file (ns).
+            size: [int] Size of the pickle file (bytes).
+
+        Return:
+            [Trajectory object] Stripped trajectory, or None if it is not in the cache or the file changed.
+        """
+
+        # Read the file again if the cache cannot be queried or the cached trajectory cannot be restored
+        try:
+            row = self.dbhandle.execute("select mtime_ns, size, data from trajectories where path=?", \
+                (file_path,)).fetchone()
+
+            if (row is None) or (row[0] != mtime_ns) or (row[1] != size):
+                return None
+
+            return pickle.loads(zlib.decompress(row[2]))
+
+        except Exception:
+            return None
+
+
+
+    def saveTrajectory(self, file_path, mtime_ns, size, traj):
+        """ Store a stripped trajectory in the cache.
+
+        Arguments:
+            file_path: [str] Path to the pickle file.
+            mtime_ns: [int] Modification time of the pickle file (ns).
+            size: [int] Size of the pickle file (bytes).
+            traj: [Trajectory object] Stripped trajectory.
+        """
+
+        data = zlib.compress(pickle.dumps(traj, protocol=2))
+        self.dbhandle.execute("insert or replace into trajectories (path, mtime_ns, size, data) " \
+            "values (?, ?, ?, ?)", (file_path, mtime_ns, size, data))
+
+
+
+    def pruneUnused(self):
+        """ Remove the trajectories which were not loaded in this cycle, i.e. those older than the earliest
+            time range of the cycle and those whose pickle file was removed, and compact the cache file if
+            many were removed.
+
+        Return:
+            [int] Number of removed trajectories.
+        """
+
+        cached_paths = [row[0] for row in self.dbhandle.execute("select path from trajectories")]
+        unused_paths = [path for path in cached_paths if path not in self.seen_paths]
+
+        self.dbhandle.executemany("delete from trajectories where path=?", \
+            [(path,) for path in unused_paths])
+        self.dbhandle.commit()
+
+        # Compact the file so it shrinks after many trajectories were removed
+        if cached_paths and (len(unused_paths) > TRAJ_CACHE_VACUUM_FRACTION*len(cached_paths)):
+            self.dbhandle.execute("vacuum")
+
+        return len(unused_paths)
+
+
+
+    def commit(self):
+        """ Write the changes to the cache file. """
+
+        self.dbhandle.commit()
+
+
+
+    def close(self):
+        """ Write the changes and close the cache file. """
+
+        self.dbhandle.commit()
+        self.dbhandle.close()
+
+
+
+def openTrajectoryCache(cache_path):
+    """ Open the cache of the loaded trajectories, or continue without it if it cannot be opened.
+
+    Arguments:
+        cache_path: [str] Path to the SQLite file of the cache.
+
+    Return:
+        [TrajectoryCache object] Opened cache, or None if it could not be opened.
+    """
+
+    try:
+        return TrajectoryCache(cache_path)
+
+    except (sqlite3.Error, OSError) as e:
+        print("The trajectory cache {:s} could not be opened, continuing without it: {:s}".format( \
+            cache_path, str(e)))
+        return None
+
+
+
+def finishTrajectoryCache(traj_cache):
+    """ Remove the trajectories which were not loaded in this cycle from the cache and close it. A failure of
+        the cache is only reported, so the auto mode continues.
+
+    Arguments:
+        traj_cache: [TrajectoryCache object] Cache of the stripped trajectories.
+    """
+
+    try:
+        n_removed = traj_cache.pruneUnused()
+        print("Removed {:d} trajectories from the cache which were not loaded in this cycle".format( \
+            n_removed))
+
+    except sqlite3.Error as e:
+        print("The trajectory cache could not be pruned: {:s}".format(str(e)))
+
+    try:
+        traj_cache.close()
+
+    except sqlite3.Error as e:
+        print("The trajectory cache could not be closed: {:s}".format(str(e)))
+
+
+
+def loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=None):
+    """ Load a trajectory pickle file and strip it, or take it from the cache if the file did not change.
+
+    Arguments:
+        traj_dir_path: [str] Path to the directory with the pickle file.
+        file_name: [str] Name of the pickle file.
+
+    Keyword arguments:
+        traj_cache: [TrajectoryCache object] Cache of the stripped trajectories. None by default, in which
+            case the pickle file is always read.
+
+    Return:
+        [Trajectory object] Stripped trajectory.
+    """
+
+    if traj_cache is None:
+        return stripTrajectory(loadPickle(traj_dir_path, file_name))
+
+    file_path = os.path.abspath(os.path.join(traj_dir_path, file_name))
+    traj_cache.seen_paths.add(file_path)
+    file_stat = os.stat(file_path)
+
+    # Take the trajectory from the cache if the file did not change
+    traj = traj_cache.getTrajectory(file_path, file_stat.st_mtime_ns, file_stat.st_size)
+    if traj is not None:
+        traj_cache.n_cached += 1
+        return traj
+
+    # Read the file and strip the trajectory
+    traj = stripTrajectory(loadPickle(traj_dir_path, file_name))
+    traj_cache.n_read += 1
+
+    # Cache the trajectory, writing the cache to the disk now and then, and keep the trajectory if the cache
+    #   cannot be written
+    try:
+        traj_cache.saveTrajectory(file_path, file_stat.st_mtime_ns, file_stat.st_size, traj)
+
+        if traj_cache.n_read%500 == 0:
+            traj_cache.commit()
+
+    except sqlite3.Error as e:
+        print("Trajectory {:s} could not be cached: {:s}".format(file_path, str(e)))
+
+    return traj
+
+
+
 def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end=None, verbose=False, 
-        filter_duplicates=True, walk_rms_traj_dirs=False, walk_dirs_all=None):
+        filter_duplicates=True, walk_rms_traj_dirs=False, walk_dirs_all=None, traj_cache=None):
     """ Load trajectory pickle files with the given quality constraints and in the given time range. 
     
     Arguments:
@@ -1441,6 +1724,8 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
         walk_rms_traj_dirs: [bool] Assume a normal RMS trajectory directory structure 
             (YYYY/YYYYMM/YYYYMMDD/YYYYMMDD_HHMMSS_CODE). False by default.
         walk_dirs_all: [list] Walked directories, so they don't have to be walked again.
+        traj_cache: [TrajectoryCache object] Cache of the stripped trajectories, so unchanged pickle files
+            are not read again. None by default.
 
 
     Return:
@@ -1486,6 +1771,11 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
         if not len(walk_list):
             return []
 
+
+    # Remember the counters of the cache to report the numbers for this call
+    n_cached_beg, n_read_beg = 0, 0
+    if traj_cache is not None:
+        n_cached_beg, n_read_beg = traj_cache.n_cached, traj_cache.n_read
 
     traj_list = []
     loaded_trajs_count = 0
@@ -1545,9 +1835,9 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
                             print("Failed to read the time for file name: {:s}".format(file_name))
 
 
-                # Load the pickle file
+                # Load the pickle file, or take the trajectory from the cache if the file did not change
                 try:
-                    traj = loadPickle(traj_dir_path, file_name)
+                    traj = loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=traj_cache)
 
                 except:
                     print("Error opening trajectory file: {:s}".format(os.path.join(traj_dir_path, file_name)))
@@ -1573,56 +1863,6 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
                     if loaded_trajs_count % 1000 == 0:
                         print("Loaded {:d} trajectories...".format(loaded_trajs_count))
 
-
-                ### DELETE UNNECESSARY OBJECTS AND ARGUMENTS TO CONSERVE MEMORY ###
-
-                # Delete all stored MC runs to conserve memory
-                if traj.uncertainties is not None:
-                    if hasattr(traj.uncertainties, "mc_traj_list"):
-                        del traj.uncertainties.mc_traj_list
-                    
-
-                # Delete plane intersections
-                if traj.intersection_list:
-                    del traj.intersection_list
-
-                # Delete observations with added noise used during MC runs
-                if hasattr(traj, "obs_noisy"):
-                    del traj.obs_noisy
-
-
-                # Delete stuff in observations
-                for obs in traj.observations:
-                    del obs.meas1
-                    del obs.meas2
-                    del obs.magnitudes
-                    del obs.azim_data
-                    del obs.elev_data
-                    del obs.ra_data
-                    del obs.dec_data
-                    del obs.velocities
-                    del obs.velocities_prev_point
-                    del obs.model_ra
-                    del obs.model_dec
-                    del obs.model_azim
-                    del obs.model_elev
-                    del obs.model_fit1
-                    del obs.model_fit2
-                    del obs.length
-                    del obs.lag
-                    del obs.state_vect_dist
-                    del obs.meas_lat
-                    del obs.meas_lon
-                    del obs.meas_range
-                    del obs.model_lat
-                    del obs.model_lon
-                    del obs.model_range
-                    del obs.meas_eci
-                    del obs.meas_eci_los
-                    del obs.model_eci
-
-
-                ### ###
 
                 
                 # Skip those with no orbit solution
@@ -1731,6 +1971,18 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
                 # Add the trajectory to the output list
                 traj_list.append(traj)
 
+    # Write the newly cached trajectories and say where the trajectories were taken from
+    if traj_cache is not None:
+
+        try:
+            traj_cache.commit()
+
+        except sqlite3.Error as e:
+            print("The trajectory cache could not be written: {:s}".format(str(e)))
+
+        print("Loaded {:d} trajectories: {:d} from the cache, {:d} from the disk".format(loaded_trajs_count, \
+            traj_cache.n_cached - n_cached_beg, traj_cache.n_read - n_read_beg))
+
     # Sort trajectories by time
     if verbose:
         print(f"Loaded {loaded_trajs_count} trajectories...")
@@ -1831,7 +2083,7 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
 
 def generateAutoPlotsAndReports(
         dir_path, traj_quality_params, 
-        prev_sols=10, sol_window=1, output_dir=None, skip_plots=False):
+        prev_sols=10, sol_window=1, output_dir=None, skip_plots=False, traj_cache=None):
     """ Auto generate plots per degree of solar longitude and put them in the AUTO_OUTPUT_DATA_DIR that is 
         in the parent directory of dir_path. 
     
@@ -1844,6 +2096,8 @@ def generateAutoPlotsAndReports(
         sol_window: [float] Window of solar longitudes for plots and graphs in degrees.
         output_dir: [str] Output directory. If None, dir_path will be used.
         skip_plots: [bool] Skip plotting. False by default.
+        traj_cache: [TrajectoryCache object] Cache of the stripped trajectories, so unchanged pickle files
+            are not read again. None by default.
     """
 
     if output_dir is None:
@@ -1905,7 +2159,8 @@ def generateAutoPlotsAndReports(
 
         # Load all trajectories within the given time range
         traj_list = loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=time_beg, 
-            time_end=time_end, verbose=True, walk_rms_traj_dirs=True, walk_dirs_all=walk_dirs_all)
+            time_end=time_end, verbose=True, walk_rms_traj_dirs=True, walk_dirs_all=walk_dirs_all, \
+            traj_cache=traj_cache)
 
 
         # Skip if no trajectories are loaded
@@ -1969,7 +2224,8 @@ def generateAutoPlotsAndReports(
 
         # Load all trajectories within the given time range
         traj_list = loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=dt_beg, 
-            time_end=dt_end, verbose=True, walk_rms_traj_dirs=True, walk_dirs_all=walk_dirs_all)
+            time_end=dt_end, verbose=True, walk_rms_traj_dirs=True, walk_dirs_all=walk_dirs_all, \
+            traj_cache=traj_cache)
 
 
         # Skip if no trajectories are loaded
@@ -2246,6 +2502,9 @@ if __name__ == "__main__":
     
     arg_parser.add_argument('--autofreq', '--autofreq', type=int, default=360,
         help="Minutes to wait between runs in auto-mode")
+
+    arg_parser.add_argument('--cache', metavar='CACHE_PATH', type=str,
+        help="Auto mode only. Path to a local SQLite file which keeps the trajectories loaded in the last cycle, so a pickle file is read again only when it changes. At the end of each cycle the trajectories which were not loaded in it are removed, so the file holds at most the time range of one cycle. Put it on a local disk. Not used by default.")
     
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
@@ -2353,9 +2612,18 @@ if __name__ == "__main__":
                     prev_sols = cml_args.autofirst
 
 
+            # Open the cache of the loaded trajectories
+            traj_cache = None
+            if cml_args.cache is not None:
+                traj_cache = openTrajectoryCache(cml_args.cache)
+
             # Generate the latest plots
             generateAutoPlotsAndReports(cml_args.dir_path, traj_quality_params, prev_sols=prev_sols, 
-                output_dir=cml_args.output, skip_plots=cml_args.skipplots)
+                output_dir=cml_args.output, skip_plots=cml_args.skipplots, traj_cache=traj_cache)
+
+            # Keep only the trajectories loaded in this cycle in the cache
+            if traj_cache is not None:
+                finishTrajectoryCache(traj_cache)
 
 
 
