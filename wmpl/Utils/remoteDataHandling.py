@@ -827,42 +827,6 @@ class RemoteDataHandler(object):
 
 
 
-    def resultRejection(self, result):
-        """ Check whether the parent accepts an uploaded result, from the code which computed it, so results
-            of older or other code are never used, also when the child has been updated since.
-
-        Arguments:
-            result: [Trajectory object] Uploaded solution.
-
-        Return:
-            [str] Why the result is not accepted, or None if it is.
-        """
-
-        version = getattr(result, 'solver_version', None)
-        commit = getattr(result, 'wmpl_commit', None)
-        modified = getattr(result, 'wmpl_modified', None)
-
-        if (version is None) or (not commit) or (commit == "unknown") or (modified is None):
-            return "the solution does not say which code computed it"
-
-        if version < MIN_REMOTE_SOLVER_VERSION:
-            return "the solution was computed by version {:s}, older than the minimum {:s}".format( \
-                formatSolverVersion(version), formatSolverVersion(MIN_REMOTE_SOLVER_VERSION))
-
-        if modified:
-            return "the solution was computed by WMPL with local modifications"
-
-        if self.commit_checker is None:
-            self.commit_checker = OfficialCommitChecker(self.official_repo, self.official_branch)
-
-        if not self.commit_checker.isOfficial(commit):
-            return "the solution was computed by the commit {:s}, which is not verified to be on the official " \
-                "branch {:s} {:s}".format(commit, self.official_repo, self.official_branch)
-
-        return None
-
-
-
     def nodeAccepted(self, files_dir):
         """ Check whether the parent accepts the results of a child node, see nodeRejection().
 

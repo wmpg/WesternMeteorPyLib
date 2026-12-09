@@ -34,12 +34,13 @@ from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryCons
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fileNameTime, \
-    ProgressPrinter
+    ProgressPrinter, writeTextAtomic, wmplGitInfo
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
     MAX_REMOTE_CHILD_CAPACITY, makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
     makeDispatchedCandName, stripDispatchToken
+from wmpl.Trajectory.SolverVersion import SOLVER_VERSION
 
 ### CONSTANTS ###
 
@@ -62,6 +63,9 @@ DISK_SYNC_EXACT_INTERVAL = 7*86400
 
 # Shortest time between two searches for solutions missing from the Monte Carlo queue by one process (s)
 REQUEUE_INTERVAL = 3*3600
+
+# File in the output folder of a child with the code which did its local work
+WORK_CODE_FILE = 'work_code.json'
 
 ### ###
 
@@ -730,6 +734,10 @@ class RMSDataHandle(object):
                 # Clear the stop flag only on startup, so an operator-created stop file holds a running child
                 if getattr(self, 'clear_flags', False):
                     self.remote_data_handler.clearStopFlag()
+
+                # Never upload work of other code, e.g. from before this child was updated
+                self.checkLocalWorkCode()
+
                 status = self.getRemoteData(verbose=False)
             else:
                 status = self.moveUploadedData(verbose=False)
@@ -3373,11 +3381,20 @@ class RMSDataHandle(object):
                 src_path, src_name = os.path.split(full_name)
                 self._returnCandInput(src_path, src_name)
 
-        # Quarantine the Monte Carlo solutions the node gives as receipts, keeping their claims, so the
-        #   original inputs are queued again from the archive (see requeueMissingPhase1Inputs)
+        # Quarantine the Monte Carlo solutions the node gives as receipts, and queue the inputs again from
+        #   the archive, as the receipts are not the original inputs
         if node.mode in (MCMODE_PHASE2, 0):
+            receipt_jds = []
             for full_name in glob.glob(os.path.join(files_dir, 'phase1', 'processed', '*.pickle')):
+                try:
+                    receipt_jds.append(float(loadPickle(*os.path.split(full_name)).jdt_ref))
+                except Exception:
+                    pass
                 self._quarantineBadUpload(full_name, os.path.join(version_dir, 'phase1_processed'))
+
+            if receipt_jds:
+                self.requeueMissingPhase1Inputs([min(receipt_jds) - 1e-3, max(receipt_jds) + 1e-3], \
+                    min_age_s=0)
 
 
 
@@ -3529,16 +3546,6 @@ class RMSDataHandle(object):
                         self._retireQuarantinedImport(files_dir, traj)
                         continue
 
-                    # Use only solutions computed by accepted code
-                    result_reason = self.remote_data_handler.resultRejection(uploaded_traj)
-                    if result_reason is not None:
-                        log.warning("not using the upload {:s} of {:s}: {:s}".format(traj, node.nodename, \
-                            result_reason))
-                        self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'version', \
-                            'trajectories'), name=traj)
-                        self._retireQuarantinedImport(files_dir, traj)
-                        continue
-
                     uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id)
 
                     # Keep an upload held back only by a live claim on an older solution of the same meteor,
@@ -3677,17 +3684,6 @@ class RMSDataHandle(object):
                             self._retireQuarantinedImport(files_dir, fil[:-len('_trajectory.pickle')])
                         continue
 
-                    # Use only solutions computed by accepted code
-                    result_reason = self.remote_data_handler.resultRejection(ph1_traj)
-                    if result_reason is not None:
-                        log.warning("not using the upload {:s} of {:s}: {:s}".format(fil, node.nodename, \
-                            result_reason))
-                        self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'version', \
-                            'phase1'), name=fil)
-                        if fil.endswith('_trajectory.pickle'):
-                            self._retireQuarantinedImport(files_dir, fil[:-len('_trajectory.pickle')])
-                        continue
-
                     installed_file = None
                     try:
                         installed_file = os.path.join( \
@@ -3814,18 +3810,6 @@ class RMSDataHandle(object):
                         receipt_ok = False
                         receipt_tid = extractPhase1TrajId(fil)
                         log.warning('unable to load phase1 receipt {}: {}'.format(fil, e))
-
-                    # Keep a Monte Carlo solution of code which is not accepted out of the archive and keep
-                    #   its claim, so the input is queued again from the archive (see
-                    #   requeueMissingPhase1Inputs)
-                    if receipt_traj is not None:
-                        result_reason = self.remote_data_handler.resultRejection(receipt_traj)
-                        if result_reason is not None:
-                            log.warning("not using the receipt {:s} of {:s}: {:s}".format(fil, \
-                                node.nodename, result_reason))
-                            self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'version', \
-                                'phase1_processed'), name=fil)
-                            continue
 
                     # Do not release a live claim if this receipt is for an obsolete subset of an augmented
                     #   trajectory sharing the same traj_id
@@ -4177,10 +4161,36 @@ class RMSDataHandle(object):
 
 
 
+    def checkLocalWorkCode(self):
+        """ Set aside the local work of a child which was done by other code than the code which runs now,
+            e.g. before the child was updated, as the parent accepts results only of the code a child reports.
+            The parent takes back the inputs of this work, so they are solved again.
+        """
+
+        stamp_path = os.path.join(self.output_dir, WORK_CODE_FILE)
+        current = dict(wmplGitInfo(), solver_version=SOLVER_VERSION)
+
+        try:
+            with open(stamp_path) as f:
+                previous = json.load(f)
+        except Exception:
+            previous = None
+
+        # Work left from code which is not known counts as other code
+        pending = any(os.path.exists(os.path.join(self.output_dir, name)) for name in ['candidates', \
+            'phase1', 'trajectories', 'processed_candidates.txt', 'processed_phase1.txt'])
+        if pending and (previous != current):
+            reject_dir = self.discardRejectedWork()
+            log.warning("the local work was done by other code than the code which runs now, it was moved to " \
+                "{:s} and is not uploaded".format(reject_dir))
+
+        writeTextAtomic(stamp_path, json.dumps(current))
+
+
+
     def discardRejectedWork(self):
-        """ Set aside the local work of a child whose solver version the parent rejected, and clear its
-            databases, so results of the old version are never uploaded after an update. The parent has
-            taken back the inputs of this work.
+        """ Set aside the local work of a child and clear its databases, so results of code which the parent
+            does not accept are never uploaded. The parent takes back the inputs of this work.
 
         Return:
             [str] Folder the local work was moved to.
@@ -4197,15 +4207,13 @@ class RMSDataHandle(object):
             if os.path.exists(src):
                 shutil.move(src, os.path.join(reject_dir, name))
 
-        # Clear the records of the old version from the databases of the child
+        # Clear the records of the other code from the databases of the child
         if self.trajectory_db is not None:
             self.closeTrajectoryDatabase()
             self.trajectory_db = TrajectoryDatabase(self.db_dir, purge_records=True)
-            self.closeTrajectoryDatabase()
         if self.observations_db is not None:
             self.closeObservationsDatabase()
             self.observations_db = ObservationsDatabase(self.db_dir, purge_records=True)
-            self.closeObservationsDatabase()
 
         return reject_dir
 

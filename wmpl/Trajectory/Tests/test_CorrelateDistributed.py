@@ -1977,6 +1977,7 @@ def testChildModeRefusedForLocalStages(tmp_path, monkeypatch):
         f.write('[mode]\nmode = child\n[sftp]\nhost = parent\nuser = node1\nkey = {}\n'.format(key))
 
     monkeypatch.setattr(RMSDataHandle, 'getRemoteData', lambda self, verbose=False: False)
+    monkeypatch.setattr(RMSDataHandle, 'checkLocalWorkCode', lambda self: None)
 
     def _initialise(mcmode):
         dh = RMSDataHandle.__new__(RMSDataHandle)
@@ -2966,11 +2967,18 @@ def testParentRejectsTheResultsOfAnOutdatedChild(tmp_path, monkeypatch):
     home = _makeNodeHome(base, 'node2')
     dh = _makeParent(base, [('node2', home, 200, 2)])
 
-    # Give the child two inputs, one of which it finished and one which it is still solving
+    # Give the child two inputs, one of which it finished and one which it is still solving, with their
+    #   solutions in the archive
     names = ['20261201_0{}0000.000_CA_trajectory.pickle'.format(i) for i in range(2)]
     for i, name in enumerate(names):
-        _addTrajRow(dh, 'T{}'.format(i), 2461000.5 + i)
-        dh.saveCandOrTraj(_fakeTraj('T{}'.format(i), name[:-18]), name, 'phase1')
+        rel = os.path.join('trajectories', '2026', '202612', '20261201', name[:-18], \
+            '20261201_0{}0000_trajectory.pickle'.format(i))
+        tdir = os.path.dirname(os.path.join(dh.output_dir, rel))
+        os.makedirs(tdir, exist_ok=True)
+        savePickle(_fakeTraj('T{}'.format(i), name[:-18], jdt_ref=2461000.5 + i), tdir, \
+            os.path.basename(rel))
+        _addTrajRow(dh, 'T{}'.format(i), 2461000.5 + i, rel_path=rel)
+        dh.saveCandOrTraj(_fakeTraj('T{}'.format(i), name[:-18], jdt_ref=2461000.5 + i), name, 'phase1')
         assert dh.trajectory_db.getTrajStatus('T{}'.format(i)) == 2
 
     queued = sorted(glob.glob(os.path.join(home, 'files', 'phase1', '*.pickle')))
@@ -2981,7 +2989,7 @@ def testParentRejectsTheResultsOfAnOutdatedChild(tmp_path, monkeypatch):
     # The child uploaded a solution
     upload_dir = os.path.join(home, 'files', 'trajectories', names[0][:-18])
     os.makedirs(upload_dir)
-    savePickle(_fakeTraj('T0', names[0][:-18], phase_1_only=False), upload_dir, names[0])
+    savePickle(_fakeTraj('T0', names[0][:-18], jdt_ref=2461000.5, phase_1_only=False), upload_dir, names[0])
     open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
 
     # The version of the child is too old
@@ -2993,16 +3001,15 @@ def testParentRejectsTheResultsOfAnOutdatedChild(tmp_path, monkeypatch):
     assert os.listdir(os.path.join(home, 'files', 'trajectories')) == []
     assert os.path.isdir(os.path.join(home, 'files', 'rejected', 'version', 'trajectories', names[0][:-18]))
 
-    # The input in progress is back in the local queue with its claim released
-    assert os.path.isfile(os.path.join(dh.phase1_dir, names[1]))
-    assert dh.trajectory_db.getTrajStatus('T1') == 1
+    # Both inputs are back in the local queue with their claims released, the finished one queued again
+    #   from the archive, and the Monte Carlo solution given as its receipt is quarantined
+    for i, name in enumerate(names):
+        assert os.path.isfile(os.path.join(dh.phase1_dir, name))
+        assert dh.trajectory_db.getTrajStatus('T{}'.format(i)) == 1
+    assert loadPickle(dh.phase1_dir, names[0]).phase_1_only is True
     assert glob.glob(os.path.join(home, 'files', 'phase1', '**', '*.pickle'), recursive=True) == []
-
-    # The Monte Carlo solution given as the receipt of the finished input is quarantined, and the claim is
-    #   kept, so the input is queued again from the archive
     assert len(glob.glob(os.path.join(home, 'files', 'rejected', 'version', 'phase1_processed', \
         '*.pickle'))) == 1
-    assert dh.trajectory_db.getTrajStatus('T0') == 2
 
     # The operator is told why, and the parent publishes the oldest accepted version
     notice = open(os.path.join(home, 'files', VERSION_NOTICE_FILE)).read()
@@ -3257,62 +3264,36 @@ def testChildStopsOnANoticeAboutItsCode(tmp_path, monkeypatch):
 
 
 
-def testResultsOfOtherCodeAreNotUsed(tmp_path, monkeypatch):
-    """ An accepted child's uploads computed by older, modified or unofficial code, e.g. before the child
-        was updated, are quarantined, and the input of a rejected Monte Carlo solution is queued again from
-        the archive.
+def testChildSetsAsideWorkOfOtherCode(tmp_path, monkeypatch):
+    """ A child which was updated, or changed, while its work waited to be uploaded sets the work aside
+        before it uploads anything, and keeps the work of its current code.
     """
 
-    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    import wmpl.Trajectory.CorrelateRMS as crms_mod
+
     base = str(tmp_path)
-    home = _makeNodeHome(base, 'node2')
-    dh = _makeParent(base, [('node2', home, 200, 2)])
-    dh.remote_data_handler.nodes[-1].capacity = 0
-    files_dir = os.path.join(home, 'files')
+    dh = _makeParent(base, [])
+    for sub in ['phase1', 'trajectories/2026/202612/20261201/X']:
+        os.makedirs(os.path.join(dh.output_dir, sub), exist_ok=True)
+    open(os.path.join(dh.output_dir, 'processed_phase1.txt'), 'w').close()
+    _addTrajRow(dh, 'FAILED', 2461000.5)
 
-    # A solution in the archive which the child took for the Monte Carlo stage
-    jdt = 2461000.5
-    longname = '20261201_040000.000_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
-        '20261201_040000_trajectory.pickle')
-    tdir = os.path.dirname(os.path.join(dh.output_dir, rel))
-    os.makedirs(tdir, exist_ok=True)
-    savePickle(_fakeTraj('MC1', longname, jdt_ref=jdt), tdir, '20261201_040000_trajectory.pickle')
-    _addTrajRow(dh, 'MC1', jdt, status=1, phase_1_only=1, rel_path=rel)
-    assert dh.trajectory_db.markBeingProcessed('MC1', owner='node2') is True
+    # The work was done by other code
+    with open(os.path.join(dh.output_dir, crms_mod.WORK_CODE_FILE), 'w') as f:
+        json.dump(dict(rdh_mod.wmplGitInfo(), commit='b'*40, solver_version=SOLVER_VERSION), f)
+    monkeypatch.setattr(crms_mod, 'wmplGitInfo', rdh_mod.wmplGitInfo)
+    dh.checkLocalWorkCode()
 
-    # The child sends back the Monte Carlo solution, computed by code with local changes
-    mc_traj = _fakeTraj('MC1', longname, jdt_ref=jdt, phase_1_only=False)
-    mc_traj.wmpl_modified = True
-    upload_dir = os.path.join(files_dir, 'trajectories', longname)
-    os.makedirs(upload_dir)
-    savePickle(mc_traj, upload_dir, '20261201_040000_trajectory.pickle')
-    open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
-    receipt_name = makeDispatchedPhase1Name(longname + '_trajectory.pickle', 'MC1')
-    savePickle(mc_traj, os.path.join(files_dir, 'phase1', 'processed'), receipt_name)
+    for name in ['phase1', 'trajectories', 'processed_phase1.txt']:
+        assert not os.path.exists(os.path.join(dh.output_dir, name))
+    assert dh.trajectory_db.getTrajStatus('FAILED') is None
+    assert len(os.listdir(os.path.join(dh.output_dir, 'rejected_version'))) == 1
 
-    # A solution of another trajectory computed by an old version
-    old_traj = _fakeTraj('OLD1', '20261201_050000.000_CA', jdt_ref=jdt + 0.01, phase_1_only=False)
-    old_traj.solver_version = MIN_REMOTE_SOLVER_VERSION - 1
-    old_dir = os.path.join(files_dir, 'trajectories', old_traj.longname)
-    os.makedirs(old_dir)
-    savePickle(old_traj, old_dir, '20261201_050000_trajectory.pickle')
-    open(os.path.join(old_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
-
-    dh.moveUploadedData()
-
-    # Nothing is installed, everything is quarantined, and the claim of the Monte Carlo input is kept
-    assert os.listdir(os.path.join(files_dir, 'trajectories')) == []
-    assert sorted(os.listdir(os.path.join(files_dir, 'rejected', 'version', 'trajectories'))) \
-        == sorted([longname, old_traj.longname])
-    assert os.listdir(os.path.join(files_dir, 'rejected', 'version', 'phase1_processed')) == [receipt_name]
-    assert os.listdir(os.path.join(dh.phase1_dir, 'processed')) == []
-    assert dh.trajectory_db.getTrajStatus('MC1') == 2
-    assert loadPickle(tdir, '20261201_040000_trajectory.pickle').phase_1_only is True
-
-    # The input is queued again from the archive, to the child as its current code is accepted
-    dh.requeueMissingPhase1Inputs((jdt - 0.1, jdt + 0.1), min_age_s=0)
-    assert any('MC1' in name for name in os.listdir(os.path.join(files_dir, 'phase1')))
+    # Work of the code which runs now is kept
+    os.makedirs(os.path.join(dh.output_dir, 'phase1'))
+    dh.checkLocalWorkCode()
+    assert os.path.isdir(os.path.join(dh.output_dir, 'phase1'))
+    assert len(os.listdir(os.path.join(dh.output_dir, 'rejected_version'))) == 1
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
