@@ -292,8 +292,8 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
                 meteor.longitude, meteor.height, station_id=meteor.station_id, \
                 magnitudes=meteor.mag_data, comment=comment, radec_jd=radec_jd)
 
-            # The refraction the astrometry removed, if the file says it (see Trajectory.meteor_refraction)
-            traj.observations[-1].refraction = getattr(meteor, 'refraction', None)
+            # Take the refraction scale the file gives, if any (see Trajectory.meteor_refraction)
+            traj.observations[-1].refraction_scale = getattr(meteor, 'refraction_scale', None)
 
         elif solver.lower().startswith('gural'):
 
@@ -500,25 +500,6 @@ def addSolverOptions(arg_parser, skip_velpart=False):
 
     arg_parser.add_argument('-o', '--enableOSM', 
         help="Enable OSM based groung plots. Internet connection required.", action="store_true")
-
-    return arg_parser
-
-
-
-def addMeteorRefractionOption(arg_parser):
-    """ Add the option which turns off the correction for the refraction of the meteor, for the command line
-        tools of data from star-calibrated cameras such as RMS, where it is on by default.
-
-    Arguments:
-        arg_parser: [ArgumentParser] Parser to add the option to.
-
-    Return:
-        arg_parser: [ArgumentParser] Parser with the option.
-    """
-
-    arg_parser.add_argument('--disablemeteorrefraction', \
-        help="Do not correct the lines of sight for the refraction of the meteor. By default they are raised from the refraction of a star, which the astrometry removed by a refraction model or absorbed in a plate fitted to the stars, to the smaller refraction of the meteor at its distance (about 30 m at 15 deg elevation and 70 m at 10 deg for a meteor at 100 km).", \
-        action="store_true")
 
     return arg_parser
 

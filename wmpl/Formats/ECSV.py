@@ -9,8 +9,8 @@ import datetime
 
 import numpy as np
 
-from wmpl.Formats.GenericFunctions import addKMLOptions, addMeteorRefractionOption, addSolverOptions, \
-    solveTrajectoryGeneric, MeteorObservation, prepareObservations, writeMiligInputFileMeteorObservation
+from wmpl.Formats.GenericFunctions import addKMLOptions, addSolverOptions, solveTrajectoryGeneric, \
+    MeteorObservation, prepareObservations, writeMiligInputFileMeteorObservation
 from wmpl.Utils.TrajConversions import datetime2JD, altAz2RADec_vect, equatorialCoordDateToJ2000_vect, jd2Date
 
 
@@ -209,12 +209,11 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
             # The R.A./Dec. above were computed at each point's own time
             meteor.radec_per_point = radec_per_point
 
-            # Keep what the astrometry removed from the directions, if the file says it
-            meteor.refraction = None
-            if 'corrected' in refraction:
-                meteor.refraction = {'corrected': str(refraction['corrected']).lower() == 'true', \
-                    'target': refraction.get('target'), 'model': refraction.get('model'), \
-                    'scale': (float(refraction['scale']) if (refraction.get('scale') is not None) else None)}
+            # Keep the scale of Bennett's formula with which RMS removed the refraction of a star, if it says
+            #   it
+            meteor.refraction_scale = None
+            if (str(refraction.get('corrected')).lower() == 'true') and (refraction.get('scale') is not None):
+                meteor.refraction_scale = float(refraction['scale'])
 
             # Add data to meteor object
             for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag in zip(time_data, x_data, y_data, \
@@ -324,13 +323,12 @@ def saveECSV(dir_path, meteor_observations,
             'fov_vert': fov_vert,                          # Vertical extent of the field of view, decimal degrees
            }
 
-        # Keep what the astrometry removed from the directions if it is known (CroatianMeteorNetwork/RMS#1239)
-        refraction = getattr(meteor, 'refraction', None)
-        if refraction is not None:
-            meta_dict['refraction_corrected'] = bool(refraction['corrected'])
-            for key in ('target', 'model', 'scale'):
-                if refraction['corrected'] and (refraction.get(key) is not None):
-                    meta_dict['refraction_' + key] = refraction[key]
+        # Keep the scale of Bennett's formula with which the refraction of a star was removed, if it is known
+        #   (CroatianMeteorNetwork/RMS#1239)
+        refraction_scale = getattr(meteor, 'refraction_scale', None)
+        if refraction_scale is not None:
+            meta_dict.update({'refraction_corrected': True, 'refraction_target': 'star', \
+                'refraction_model': 'bennett', 'refraction_scale': refraction_scale})
 
                 # Write the header
         out_str = """# %ECSV 0.9
@@ -443,9 +441,6 @@ if __name__ == "__main__":
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
         action="store_true")
 
-    # Correct for the refraction of the meteor unless turned off
-    arg_parser = addMeteorRefractionOption(arg_parser)
-
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
 
@@ -544,7 +539,7 @@ if __name__ == "__main__":
         air_rotation=(not cml_args.disableairrot), \
         drag_fit_timing=(not cml_args.disabledragfit), \
         pre_atm_correction=(not cml_args.disablepreatm), \
-        los_fit=cml_args.losfit, meteor_refraction=(not cml_args.disablemeteorrefraction), \
+        los_fit=cml_args.losfit, \
         gravity_factor=cml_args.gfact,
         plot_all_spatial_residuals=cml_args.plotallspatial, plot_file_type=cml_args.imgformat, \
         show_plots=(not cml_args.hideplots), v_init_part=velpart, v_init_ht=vinitht, \

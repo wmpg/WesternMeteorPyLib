@@ -41,7 +41,6 @@ Run any of them with `--help` for the full list of options. The ones that matter
 | `-v`, `--vinitht` | Estimate the initial velocity as the average above this height, in km. |
 | `--disableairrot` | Keep the air at rest when computing the drop across the path (see [The drop](#the-drop)). |
 | `--losfit` | Line-of-sight cost function: `huber` (default, signed angles with soft-L1 seed + Huber loss), `least_squares`, or `angles` (legacy Nelder-Mead sum of absolute angles). |
-| `--disablemeteorrefraction` | ECSV, RMS JSON and FTPdetectinfo tools. Do not raise the lines of sight from the refraction of a star, which the astrometry removed, to the smaller refraction of the meteor at its distance, which is done by default (see [Refraction of the meteor](#refraction-of-the-meteor)). |
 | `-l`, `--plotallspatial` | Save the full set of diagnostic plots. |
 
 To see the solver working on a synthetic example without any data of your own:
@@ -131,26 +130,22 @@ The astrometry of a star-calibrated camera removes the refraction of a star from
 formula scaled for the station height, or, for a plate fitted to the stars without a refraction model, because
 the plate absorbs it in its distortion. The light of a meteor crosses only the air below it and is bent less,
 so its lines of sight come out too low. For a meteor at 100 km the error at the meteor is about 30 m at 15 deg
-elevation, 70 m at 10 deg and 220 m at 5 deg, and much larger for a fireball low in the atmosphere.
+elevation, 70 m at 10 deg and 220 m at 5 deg, and much larger for a fireball low in the atmosphere. No input
+can have corrected for this already, as the distance to the meteor is not known at the calibration.
 
-With `meteor_refraction=True`, the least squares line-of-sight fit takes the distance along each line of sight
-to its first line (the soft-L1 seed), raises the elevation by the part of the star's refraction that the
-meteor does not get (`meteorRefraction()`), and fits the corrected lines of sight. The fraction is integrated
-to first order along the line of sight over a spherical Earth in the ISA atmosphere. Against an exact ray
-trace it is within 0.5 m at the meteor above 10 deg elevation and 4 m at 5 deg. The correction is applied once
-to each station, and kept by the rebuilt observations, the Monte Carlo runs and a saved trajectory solved
-again.
+The solver therefore corrects every station by default (`meteor_refraction=True`). The least squares
+line-of-sight fit takes the distance along each line of sight to its first line (the soft-L1 seed), raises the
+elevation by the part of the star's refraction that the meteor does not get (`meteorRefraction()`), and fits
+the corrected lines of sight. The fraction is integrated to first order along the line of sight over a
+spherical Earth in the ISA atmosphere. Against an exact ray trace it is within 0.5 m at the meteor above 10
+deg elevation and 4 m at 5 deg. It costs about 16 ms per 1000 points.
 
-Every station is corrected. The refraction of a star is Bennett's formula times the scale which the ECSV file
-gives if RMS removed it by the formula (`refraction_corrected: true` and `refraction_scale`,
-CroatianMeteorNetwork/RMS#1239), otherwise times the ISA scale of the station height, which also stands for a
-plate which absorbed the refraction (`refraction_corrected: false`, or a file without these keys).
-
-The manual solving tools of RMS data (`wmpl.Formats.ECSV`, `wmpl.Formats.RMSJSON` and the FTPdetectinfo tool
-`wmpl.Formats.CAMS`) apply it by default, and `--disablemeteorrefraction` turns it off. The `Trajectory` class
-leaves it off by default (`meteor_refraction=False`), as do the GMN correlator, the tools of the other formats
-and solving a saved pickle again, which keeps the measurements of a pickle that were already corrected. The
-`angles` fit and the Gural solver do not apply it.
+The refraction of a star is Bennett's formula times the scale which an ECSV file written by RMS gives
+(`refraction_scale`, CroatianMeteorNetwork/RMS#1239), otherwise times the ISA scale of the station height. The
+correction is applied once to each station: each observation remembers it (`meteor_refraction_applied`), so
+the rebuilt observations, the Monte Carlo runs and a saved trajectory solved again are not corrected twice,
+while a station added later and the observations of a pickle from an older version of WMPL are corrected.
+`meteor_refraction=False` turns it off. The `angles` fit and the Gural solver do not apply it.
 
 
 

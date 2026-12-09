@@ -10,8 +10,8 @@ import argparse
 
 import numpy as np
 
-from wmpl.Formats.GenericFunctions import addMeteorRefractionOption, addSolverOptions, \
-    solveTrajectoryGeneric, MeteorObservation, prepareObservations
+from wmpl.Formats.GenericFunctions import addSolverOptions, solveTrajectoryGeneric, MeteorObservation, \
+    prepareObservations
 from wmpl.Utils.TrajConversions import jd2Date
 
 
@@ -123,9 +123,6 @@ if __name__ == "__main__":
     arg_parser.add_argument('-w', '--walk', \
         help="Recursively find all manual reduction JSON files in the given folder and use them for trajectory estimation.", \
         action="store_true")
-
-    # Correct for the refraction of the meteor unless turned off
-    arg_parser = addMeteorRefractionOption(arg_parser)
 
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
@@ -241,7 +238,7 @@ if __name__ == "__main__":
         air_rotation=(not cml_args.disableairrot), \
         drag_fit_timing=(not cml_args.disabledragfit), \
         pre_atm_correction=(not cml_args.disablepreatm), \
-        los_fit=cml_args.losfit, meteor_refraction=(not cml_args.disablemeteorrefraction), \
+        los_fit=cml_args.losfit, \
         gravity_factor=cml_args.gfact,
         plot_all_spatial_residuals=cml_args.plotallspatial, plot_file_type=cml_args.imgformat, \
         show_plots=(not cml_args.hideplots), v_init_part=velpart, v_init_ht=vinitht, \

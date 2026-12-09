@@ -10,8 +10,8 @@ import sys
 import argparse
 import numpy as np
 
-from wmpl.Formats.GenericFunctions import addKMLOptions, addMeteorRefractionOption, addSolverOptions, \
-    MeteorObservation, prepareObservations, solveTrajectoryGeneric
+from wmpl.Formats.GenericFunctions import addKMLOptions, addSolverOptions, MeteorObservation, \
+    prepareObservations, solveTrajectoryGeneric
 from wmpl.Formats.Milig import StationData, writeMiligInputFile
 from wmpl.Utils.TrajConversions import date2JD
 from wmpl.Utils.Math import mergeClosePoints, angleBetweenSphericalCoords
@@ -521,9 +521,6 @@ if __name__ == "__main__":
         help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. Only used with --disabledragfit. Default is 0.4, but for noisier data this might be bumped up to 0.5.', \
         type=float, default=0.4)
 
-    # Correct for the refraction of the meteor unless turned off
-    arg_parser = addMeteorRefractionOption(arg_parser)
-
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
 
@@ -626,7 +623,7 @@ if __name__ == "__main__":
             air_rotation=(not cml_args.disableairrot), \
             drag_fit_timing=(not cml_args.disabledragfit), \
             pre_atm_correction=(not cml_args.disablepreatm), \
-            los_fit=cml_args.losfit, meteor_refraction=(not cml_args.disablemeteorrefraction), \
+            los_fit=cml_args.losfit, \
             gravity_factor=cml_args.gfact,
             plot_all_spatial_residuals=cml_args.plotallspatial, plot_file_type=cml_args.imgformat, \
             show_plots=(not cml_args.hideplots), v_init_part=velpart, v_init_ht=vinitht, \

@@ -8,10 +8,9 @@ the first line of the least squares line-of-sight fit.
 
 The tests check the fraction of a star's refraction against RMS's for targets high above the horizon and
 against an exact ray trace, and that the solver recovers a noise-free meteor whose lines of sight had a star's
-refraction removed. The correction must be applied once to every station, also when the observations are
-rebuilt after the timing fit or a saved trajectory is solved again, with the scale the ECSV file gives
-(CroatianMeteorNetwork/RMS#1239). The manual command line tools turn it on by default and the correlator
-leaves it off.
+refraction removed. The correction is on by default, also in the correlator, and must be applied once to
+every station, also when the observations are rebuilt after the timing fit or a saved trajectory is solved
+again, with the scale the ECSV file gives (CroatianMeteorNetwork/RMS#1239).
 
 Run with pytest:
     python -m pytest wmpl/Trajectory/Tests/test_MeteorRefraction.py -v
@@ -19,7 +18,6 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
-import argparse
 from collections import OrderedDict
 
 import numpy as np
@@ -29,12 +27,13 @@ import scipy.integrate
 import matplotlib
 matplotlib.use('Agg')
 
-from wmpl.Formats.GenericFunctions import addMeteorRefractionOption
+from wmpl.Formats.Pickle import solveTrajectoryPickle
 from wmpl.Trajectory.CorrelateEngine import TrajectoryConstraints, TrajectoryCorrelator
 from wmpl.Trajectory.Trajectory import Trajectory, meteorRefraction
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_JDT_REF, STRAIGHT_STATIONS, stationAzimAlt, \
     straightMeteorPoints
 from wmpl.Utils.Math import angleBetweenVectors
+from wmpl.Utils.Pickling import savePickle
 from wmpl.Utils.TrajConversions import altAz2RADec_vect, geo2Cartesian
 
 
@@ -147,7 +146,7 @@ def testFractionAgreesWithARayTrace(elev_deg, max_error, min_size):
 
 
 
-def _solve(meteor_refraction, clock_offsets, refraction=None):
+def _solve(meteor_refraction, clock_offsets, scales=None):
     """ Solve a noise-free straight meteor whose elevations had a star's refraction removed.
 
     Arguments:
@@ -155,10 +154,9 @@ def _solve(meteor_refraction, clock_offsets, refraction=None):
         clock_offsets: [dict] Seconds by which the clock of the station is ahead, per station ID.
 
     Keyword arguments:
-        refraction: [dict] What the file of a station says was removed (ObservedPoints.refraction), per
-            station ID. A star's refraction is removed with the scale it gives if it was removed by the
-            formula, otherwise with the one of the air density at the station's height, as a plate which
-            absorbed it. None by default, for the latter at every station.
+        scales: [dict] Scale of Bennett's formula which the file of a station gives
+            (ObservedPoints.refraction_scale), per station ID. A star's refraction is removed with it, or with
+            the one of the air density at the station's height if it is not given. None by default.
 
     Return:
         (traj, points, radiant_eci, elevations):
@@ -183,15 +181,14 @@ def _solve(meteor_refraction, clock_offsets, refraction=None):
 
         # Take a star's refraction out of the meteor's with the scale the file gives, giving the elevations
         #   which the correction raises back
-        info = (refraction or {}).get(station_id)
-        scale = info.get('scale') if ((info is not None) and info['corrected']) else None
+        scale = (scales or {}).get(station_id)
         measured = np.copy(elev)
         for _ in range(5):
             measured = elev - meteorRefraction(measured, dist, ele, scale=scale)
 
         traj.infillTrajectory(azim, measured, times + clock_offsets.get(station_id, 0.0), np.radians(lat), \
             np.radians(lon), ele, station_id=station_id)
-        traj.observations[-1].refraction = info
+        traj.observations[-1].refraction_scale = scale
         elevations[station_id] = elev
 
     traj.run()
@@ -259,17 +256,12 @@ def testFixedEpochRaDecKeepTheNormalizedEpoch():
 
 
 
-def testCorrectionFollowsTheFile():
-    """ A station whose file says a star's refraction was removed with another scale is corrected with it, and
-        one whose file says none was removed by a model is corrected with the scale of its height, as its
-        plate absorbed the star's refraction. The meteor is recovered and the elevations are the true ones.
+def testCorrectionTakesTheScaleOfTheFile():
+    """ A station whose file gives another scale of Bennett's formula is corrected with it, and the others
+        with the scale of their height. The meteor is recovered and the elevations are the true ones.
     """
 
-    star = {'corrected': True, 'target': 'star', 'model': 'bennett'}
-    refraction = {'A': dict(star, scale=0.80), 'D': {'corrected': False, 'target': None, 'model': None, \
-        'scale': None}}
-
-    traj, points, radiant_eci, elevations = _solve(True, {}, refraction=refraction)
+    traj, points, radiant_eci, elevations = _solve(True, {}, scales={'A': 0.80})
     miss = np.linalg.norm(np.cross(points - traj.state_vect_mini, traj.radiant_eci_mini), axis=1)
     assert np.max(miss) < 0.1
     for obs in traj.observations:
@@ -296,6 +288,54 @@ def testSavedTrajectoryIsNotCorrectedAgain():
     miss = np.linalg.norm(np.cross(points - traj.state_vect_mini, traj.radiant_eci_mini), axis=1)
     assert np.max(miss) < 0.1
     for obs in traj.observations:
+        assert np.max(np.abs(obs.elev_data - elevations[obs.station_id])) < np.radians(1.0/3600)
+
+
+
+def _resolvePickle(traj_saved, tmp_path, name, remove_state=False):
+    """ Save a solved trajectory as a pickle and solve it again with the pickle tool, by default with the
+        correction.
+
+    Arguments:
+        traj_saved: [Trajectory object] Solved trajectory to save.
+        tmp_path: [Path] Directory to save the pickle into.
+        name: [str] Name of the pickle file.
+
+    Keyword arguments:
+        remove_state: [bool] Remove the per-observation state of the correction, as in a pickle of an older
+            version of WMPL. False by default.
+
+    Return:
+        [Trajectory object] Trajectory solved again from the pickle.
+    """
+
+    # Remove the state, as an older version of WMPL did not have it
+    if remove_state:
+        for obs in traj_saved.observations:
+            del obs.meteor_refraction_applied
+
+    savePickle(traj_saved, str(tmp_path), name)
+
+    return solveTrajectoryPickle(str(tmp_path), name, monte_carlo=False, show_plots=False, \
+        save_results=False, verbose=False, gravity_correction=False, air_rotation=False)
+
+
+
+@pytest.mark.parametrize("corrected_before, remove_state", [(True, False), (False, False), (False, True)])
+def testPickleSolvedAgainIsCorrectedOnce(tmp_path, corrected_before, remove_state):
+    """ The pickle tool corrects by default. A pickle solved with the correction is not corrected again, and
+        one solved without it or saved by an older version of WMPL without the per-observation state is
+        corrected. Either way the meteor is recovered and the elevations are the true ones.
+    """
+
+    traj_saved, points, radiant_eci, elevations = _solve(corrected_before, {})
+    traj = _resolvePickle(traj_saved, tmp_path, 'saved.pickle', remove_state=remove_state)
+
+    miss = np.linalg.norm(np.cross(points - traj.state_vect_mini, traj.radiant_eci_mini), axis=1)
+    assert np.max(miss) < 0.1
+    assert np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))*3600 < 0.2
+    for obs in traj.observations:
+        assert obs.meteor_refraction_applied
         assert np.max(np.abs(obs.elev_data - elevations[obs.station_id])) < np.radians(1.0/3600)
 
 
@@ -353,35 +393,24 @@ def testReportSaysWhenCorrected(tmp_path):
 
 
 
-def testCorrelatorLeavesTheRefraction():
-    """ The trajectories of the GMN correlator are not corrected, so its results and speed do not change. """
+def testCorrelatorCorrects():
+    """ The trajectories of the GMN correlator are corrected too, by the default of the solver. """
 
     tc = TrajectoryCorrelator(None, TrajectoryConstraints(), 0.4)
     traj = tc.initTrajectory(STRAIGHT_JDT_REF, 10)
 
-    assert traj.meteor_refraction is False
-
-
-
-def testCommandLineToolsCorrectByDefault():
-    """ The manual command line tools of RMS data correct by default, and --disablemeteorrefraction turns the
-        correction off.
-    """
-
-    arg_parser = addMeteorRefractionOption(argparse.ArgumentParser())
-
-    assert not arg_parser.parse_args([]).disablemeteorrefraction
-    assert arg_parser.parse_args(['--disablemeteorrefraction']).disablemeteorrefraction
+    assert traj.meteor_refraction is True
 
 
 
 def testECSVHeaderIsRead(tmp_path):
-    """ The ECSV reader keeps what the file says was removed (CroatianMeteorNetwork/RMS#1239), takes a YAML
-        null as not given, and gives None for a file which does not say it.
+    """ The ECSV reader keeps the scale of Bennett's formula with which RMS removed the refraction of a star
+        (CroatianMeteorNetwork/RMS#1239), takes a YAML null as not given, gives None for a file which does not
+        say it, and saveECSV writes it back.
     """
 
     QTable = pytest.importorskip("astropy.table").QTable
-    from wmpl.Formats.ECSV import loadECSVs
+    from wmpl.Formats.ECSV import loadECSVs, saveECSV
 
     meta = {'obs_latitude': 45.0, 'obs_longitude': 15.0, 'obs_elevation': 300.0, 'camera_id': 'XX0001'}
     header = dict(meta, refraction_corrected=True, refraction_target='star', refraction_model='bennett', \
@@ -402,23 +431,19 @@ def testECSVHeaderIsRead(tmp_path):
         paths.append(str(tmp_path/name))
 
     _, meteors = loadECSVs(paths, no_prepare=True)
-    assert meteors[0].refraction == {'corrected': True, 'target': 'star', 'model': 'bennett', 'scale': 0.96}
-    assert meteors[1].refraction is None
-    assert meteors[2].refraction == {'corrected': False, 'target': None, 'model': None, 'scale': None}
+    assert [meteor.refraction_scale for meteor in meteors] == [0.96, None, None]
 
-    # Keep the keys when the observations are saved again
-    from wmpl.Formats.ECSV import saveECSV
+    # Keep the scale when the observations are saved again
     for meteor in meteors:
         meteor.x_data = np.linspace(300.0, 500.0, 5)
         meteor.y_data = np.linspace(200.0, 300.0, 5)
     out_dir = tmp_path/'saved'
     out_dir.mkdir()
     saveECSV(str(out_dir), meteors)
-    _, saved = loadECSVs(sorted(str(path) for path in out_dir.iterdir()), no_prepare=True)
-    assert sorted([str(meteor.refraction) for meteor in saved]) \
-        == sorted([str(meteor.refraction) for meteor in meteors])
+    saved_paths = sorted(str(path) for path in out_dir.iterdir())
+    _, saved = loadECSVs(saved_paths, no_prepare=True)
+    assert sorted(str(meteor.refraction_scale) for meteor in saved) == ['0.96', 'None', 'None']
 
-    # Read the saved flags with astropy as YAML booleans
-    flags = [QTable.read(str(path), format='ascii.ecsv').meta.get('refraction_corrected') \
-        for path in sorted(out_dir.iterdir())]
-    assert sorted(flag for flag in flags if flag is not None) == [False, True]
+    # Read the saved flag with astropy as a YAML boolean
+    flags = [QTable.read(path, format='ascii.ecsv').meta.get('refraction_corrected') for path in saved_paths]
+    assert [flag for flag in flags if flag is not None] == [True]

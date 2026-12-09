@@ -195,7 +195,8 @@ def testATrajectoryFromJ2000LinesOfSightInverts():
     jdt_ref, meteors = prepareObservations(meteors)
 
     traj = Trajectory(jdt_ref, meastype=2, estimate_timing_vel=False, gravity_correction=False, \
-        monte_carlo=False, calc_orbit=False, show_plots=False, save_results=False, verbose=False)
+        monte_carlo=False, calc_orbit=False, show_plots=False, save_results=False, verbose=False, \
+        meteor_refraction=False)
 
     # Give the azimuth and elevation at the time of each point, so the epoch convention of meastype 1 does
     #   not enter
