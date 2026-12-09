@@ -2790,11 +2790,11 @@ if __name__ == '__main__':
 
     arg_parser.add_argument('--dir_path', type=str, default=None, help='Path to the directory containing the databases.')
 
-    arg_parser.add_argument('--database', type=str, default=None, help='Database to process, either observations or trajectories')
+    arg_parser.add_argument('--database', type=str, default=None, help='Database to process: observations, trajectories or candidates.')
 
-    arg_parser.add_argument('--action', type=str, default=None, help='Action to take on the database')
+    arg_parser.add_argument('--action', type=str, default=None, help='Action to take on the database: status, describe, purge, execute or copy.')
 
-    arg_parser.add_argument('--stmt', type=str, default=None, help='statement to execute eg "select * from paired_obs"')
+    arg_parser.add_argument('--stmt', type=str, default=None, help='SQL statement for the execute action, e.g. "select * from paired_obs".')
 
     arg_parser.add_argument('--logdir', type=str, default=None, \
         help="Path to the directory where the log files will be stored. If not given, a logs folder will be created in the database folder")

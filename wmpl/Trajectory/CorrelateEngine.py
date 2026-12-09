@@ -30,8 +30,8 @@ MCMODE_BOTH = MCMODE_PHASE1 + MCMODE_PHASE2
 MCMODE_ALL = MCMODE_CANDS + MCMODE_PHASE1 + MCMODE_PHASE2
 
 # Observations from this far beyond the edges of a time bin are loaded with it, so a meteor whose stations
-#   have FF
-#   files starting on both sides of the edge is paired. Candidates are kept by the bin in which they begin (s)
+#   have FF files starting on both sides of the edge is paired. Candidates are kept by the bin in which they
+#   begin (s)
 BIN_EDGE_MARGIN = 60.0
 
 
@@ -1157,9 +1157,8 @@ class TrajectoryCorrelator(object):
                 traj.monte_carlo = False
 
                 # Reinitialize the observations. Note we *include* the ignored obs as they're internally
-                #   marked ignored
-                #   and so will be skipped, but to avoid confusion in the logs we only print the names
-                #   of the non-ignored ones
+                #   marked ignored and so will be skipped, but to avoid confusion in the logs we only print
+                #   the names of the non-ignored ones
                 for obs in traj_status.observations:
                     traj.infillWithObs(obs)
                     if not obs.ignore_station:
@@ -1810,9 +1809,9 @@ class TrajectoryCorrelator(object):
                         if (met_obs.reference_dt >= bin_beg - bin_margin) \
                         and (met_obs.reference_dt <= bin_end + bin_margin)]
 
-                    # This run keeps the candidates which begin in its part of the bin. The observations
-                    #   from the
-                    #   margins only complete them, the candidates beginning outside are kept by another run
+                    # This run keeps the candidates which begin in its part of the bin. The observations from
+                    #   the margins only complete them, the candidates beginning outside are kept by another
+                    #   run
                     own_beg, own_end = bin_beg, bin_end
                     if bin_time_range:
                         own_beg = max(own_beg, bin_time_range[0])
@@ -1938,8 +1937,7 @@ class TrajectoryCorrelator(object):
                                 obs_new.mean_dt = met_obs.mean_dt
 
                                 # Get an observation from the trajectory object with the maximum convergence
-                                #   angle to
-                                #   the reference observations
+                                #   angle to the reference observations
                                 obs_traj_best = None
                                 qc_max = 0.0
                                 for obs_tmp in traj_full.observations:
@@ -1975,9 +1973,8 @@ class TrajectoryCorrelator(object):
                                 continue
 
                             # A trajectory whose rebuilt candidate would begin outside the part of the bin
-                            #   this run
-                            #   keeps is left to the run which keeps it, so it is not removed without a
-                            #   replacement
+                            #   this run keeps is left to the run which keeps it, so it is not removed without
+                            #   a replacement
                             if candidate_observations:
                                 rebuilt_beg = min([jd2Date(traj_reduced.jdt_ref, dt_obj=True, \
                                     tzinfo=datetime.timezone.utc)] + [met_obs.reference_dt \
@@ -1991,9 +1988,8 @@ class TrajectoryCorrelator(object):
                                     continue
 
                             # A trajectory which is being processed by a Monte Carlo run cannot be rebuilt
-                            #   now. Hold
-                            #   back its new observations so they do not form a second trajectory of the same
-                            #   meteor, and add them on a later pass, when the run is done
+                            #   now. Hold back its new observations so they do not form a second trajectory of
+                            #   the same meteor, and add them on a later pass, when the run is done
                             if candidate_observations and getattr(traj_reduced, 'being_processed', False):
                                 log.info("Trajectory {:s} is being processed, holding back:".format( \
                                     str(traj_reduced.traj_id)))
@@ -2079,8 +2075,7 @@ class TrajectoryCorrelator(object):
                                         continue
 
                             # Okay, if we get to here, we have a legacy style trajectory without usable obs
-                            #   ids
-                            #   so we have to check if we can augment the old solution
+                            #   ids so we have to check if we can augment the old solution
 
                             # Add any good new observations to the legacy trajectory and re-run the solution
                             if candidate_observations:
@@ -2236,13 +2231,9 @@ class TrajectoryCorrelator(object):
                             for _, met_obs_temp, _ in matched_observations:
                                 met_obs_temp.processed = True
 
-                            # Store candidate trajectory group
-                            #   Note that this will include candidate groups that already failed on previous
-                            #   runs.
-                            #   We will exclude these later - we can't do it just yet as if new data has
-                            #   arrived, then
-                            #   in the next step, the group might be merged with another group creating a
-                            #   solvable set
+                            # Store the candidate trajectory group. This includes groups which already
+                            #   failed on previous runs, which are excluded later, as new data may merge the
+                            #   group with another one into a solvable set
                             log.info("")
                             ref_dt = min([met_obs.reference_dt for _, met_obs, _ in matched_observations])
                             log.info(" --- ADDING CANDIDATE at {} ---".format(ref_dt.isoformat()))

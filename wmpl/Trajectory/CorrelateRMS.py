@@ -570,9 +570,8 @@ class RMSDataHandle(object):
         # Open the candidate database first, as importing the uploads of remote nodes uses it
         self.candidate_db = None
         if mcmode & MCMODE_CANDS or mcmode & MCMODE_PHASE1:
-            # The stages which consume candidates keep at least the requested lookback, so historical runs
-            #   are not
-            #   purged before they are solved
+            # The stages which consume candidates keep at least the requested lookback, so historical runs are
+            #   not purged before they are solved
             daystokeep = daysback if mcmode == MCMODE_CANDS else max(999, daysback)
             self.candidate_db = CandidateDatabase(db_dir, keep=daystokeep)
 
@@ -623,10 +622,9 @@ class RMSDataHandle(object):
 
 
             if mcmode & MCMODE_CANDS:
-                # Only archive data in cand mode, otherwise we run the risk of one instance archiving  and
-                #   another
-                #   restoring data again. This can arise if candmode and phase1 are run with different auto
-                #   lookbacks
+                # Only archive data in cand mode, otherwise we run the risk of one instance archiving and
+                #   another restoring data again. This can arise if candmode and phase1 are run with different
+                #   auto lookbacks
                 self.archiveOldRecords(older_than=archivemonths)
 
                 # Load the list of stations
@@ -1482,10 +1480,8 @@ class RMSDataHandle(object):
 
         #
         # Now look for duplicate trajectories and ones with shared observations. In theory these should not
-        #   exist
-        #   but its possible for them to arise because during distributed calculations, candidates may be
-        #   found before
-        #   the last solver run has completed
+        #   exist but its possible for them to arise because during distributed calculations, candidates may
+        #   be found before the last solver run has completed
         #
         # Lambda to use to find traj with common obs
         def atleastOneObs(obs_ids, next_obs_ids):
@@ -1514,10 +1510,9 @@ class RMSDataHandle(object):
             traj_df.sort_values(by='jdt_ref', inplace=True, ignore_index=True)
 
             # During candidate finding, the solver attempts to add new observations to existing trajectories.
-            #   If the target is a legacy trajectory without obs_ids, the solver assigns simple numerical
-            #   IDs rather than
-            #   true observation ids, which are strings. We can't process these legacy values safely here so
-            #   exclude them
+            #   If the target is a legacy trajectory without obs_ids, the solver assigns simple numerical IDs
+            #   rather than true observation ids, which are strings. We can't process these legacy values
+            #   safely here so exclude them
 
             traj_df['validrow'] = traj_df.apply(lambda row: len(row.obs_ids) > 0 \
                 and not isinstance(row.obs_ids[0], int), axis=1)
@@ -1607,12 +1602,10 @@ class RMSDataHandle(object):
 
             if not traj_df.empty:
                 # If we still have some data, look for trajectories which share at least one observation.
-                #   These are candidates for being merged.
-                #   So we keep the trajectory with most observations, and unpair the non-shared ones in the
-                #   other before
-                #   deleting it. In theory, the next pass will identify the unpaired obs as possibly to add
-                #   to the remaining
-                #   trajectory. At worst it will identify the unpaired obs as a potential new candidate
+                #   These are candidates for being merged. So we keep the trajectory with most observations,
+                #   and unpair the non-shared ones in the other before deleting it. In theory, the next pass
+                #   will identify the unpaired obs as possibly to add to the remaining trajectory. At worst it
+                #   will identify the unpaired obs as a potential new candidate
                 tmpdf = traj_df.apply(lambda row: atleastOneObs(row.obs_ids, row.obs_ids_next), axis=1)
                 if tmpdf.empty or len(tmpdf.shape) > 1:
                     log.info('  - no mergeable events to analyse')
@@ -4379,13 +4372,13 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         help="""Run continuously taking the data in the last PREV_DAYS to compute the new trajectories and update the old ones. The default time range is 5 days.""")
 
     arg_parser.add_argument("--cpucores", type=int, default=-1, \
-        help="Number of CPU codes to use for computation. -1 to use all cores minus one (default).")
+        help="Number of CPU cores used by the Monte Carlo procedure. -1 to use all cores (default).")
 
     arg_parser.add_argument("--solvecores", type=int, default=1, \
         help="Number of worker processes which fit the simple solutions of the candidates in parallel, in the candidate and simple stages without the Monte Carlo stage. 1 to fit them one after another in the main process (default).")
 
     arg_parser.add_argument('-o', '--enableOSM', \
-        help="Enable OSM based groung plots. Internet connection required.", action="store_true")
+        help="Enable OSM based ground plots. Internet connection required.", action="store_true")
 
     arg_parser.add_argument("--dbdir", type=str, default=None, \
         help="Path to the directory where the trajectory database file will be stored. If not given, the database will be stored in the data directory.")
@@ -4401,23 +4394,23 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             "If not given, looks in the data directory first and then in --dbdir.")
 
     arg_parser.add_argument('-x', '--maxstations', type=int, default=15, \
-        help="Use best N stations in the solution (default is use 15 stations).")
+        help="Use the best N stations in the solution, -1 for all stations. 15 by default.")
 
     arg_parser.add_argument('--mcmode', type=int, default=0, \
-        help="Operation mode - see readme. For standalone solving either don't set this or set it to 0")
+        help="Stages to run, as a sum of 4 (find candidates), 1 (simple solutions) and 2 (Monte Carlo solutions), see wmpl/Docs/Correlator.md. 0 (default) runs all stages.")
 
     arg_parser.add_argument('--archivemonths', type=int, default=0, \
-        help="Months back to archive old data. Default 0 which means purge don't archive.")
+        help="Months of records kept in the databases before they are archived. 0 (default) deletes old records instead of archiving them.")
 
     arg_parser.add_argument('--maxtrajs', type=int, default=None, \
-        help="Max number of trajectories to reload in each pass when doing phase 1 or Monte-Carlo phase solving")
+        help="Maximum number of candidates or simple solutions loaded in one pass by the simple (1) or Monte Carlo (2) stage in auto mode. 1000 by default.")
 
     arg_parser.add_argument('--autofreq', type=int, default=360, \
-        help="Minutes to wait between runs in auto-mode")
+        help="Minutes from the start of one pass to the start of the next in auto mode. 360 by default.")
 
     arg_parser.add_argument('--verbose', help='Verbose logging.', default=False, action="store_true")
 
-    arg_parser.add_argument('--addlogsuffix', help='add a suffix to the log to show what stage it is.', default=False, action="store_true")
+    arg_parser.add_argument('--addlogsuffix', help='Append the stage to the name of the log file.', default=False, action="store_true")
 
     arg_parser.add_argument('--ingestcache', help='Keep the observations of the night folders in a local cache in the database folder (ingest.db), so each night folder is read from the data disk again only when its FTPdetectinfo or recalibrated platepars change.', default=False, action="store_true")
 
@@ -4695,12 +4688,10 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             auto=cml_args.auto, max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time), \
             remote_cfg_path=cml_args.remotecfg, ingest_cache=cml_args.ingestcache)
 
-        # On the first pass, the status flags on candidates and trajectories are cleared when the data
-        #   handle is
-        #   initialised, before any work is loaded. This ensures that if a process crashes, any left-behind
-        #   data
-        #   will get picked up. We do run a small risk of double-processing, but any successfully-processed
-        #   pickles are moved to the processed folders, so the number should be small
+        # On the first pass, the status flags on candidates and trajectories are cleared when the data handle
+        #   is initialised, before any work is loaded. This ensures that if a process crashes, any left-behind
+        #   data will get picked up. We do run a small risk of double-processing, but any
+        #   successfully-processed pickles are moved to the processed folders, so the number should be small
 
         # If there is nothing to process and we're in Candidate mode, stop
         if not dh.processing_list and (mcmode & MCMODE_CANDS):
@@ -4737,9 +4728,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                 proc_dir_dt_beg = min(proc_dir_dts)
                 proc_dir_dt_end = max(proc_dir_dts) + datetime.timedelta(days=1)
 
-                # In candidate-only mode, we want to write data out frequently so that the solvers can get
-                #   to work.
-                #   Hence set the bin-size to 6 hours
+                # In candidate-only mode, we want to write data out frequently so that the solvers can get to
+                #   work. Hence set the bin-size to 6 hours
                 bin_length = 0.25 if mcmode == MCMODE_CANDS else 1.0
 
                 # Split the processing into daily chunks
