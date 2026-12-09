@@ -217,16 +217,19 @@ The folders are used like this:
 ### Give the parent's account access
 
 The account which runs the correlator on the parent must be able to read and write in the child's
-home directory, which is private to the child's account. Give access with an ACL, replacing `user`
-with the account which runs the correlator:
+`files/` folder, inside a home directory which is private to the child's account. Give access with
+ACLs, replacing `user` with the account which runs the correlator:
 
 ``` bash
-sudo setfacl -R -m u:user:rwx ~node1
-sudo setfacl -R -d -m u:user:rwx ~node1
+sudo setfacl -m u:user:rx ~node1
+sudo setfacl -R -m u:user:rwx ~node1/files
+sudo setfacl -R -d -m u:user:rwx ~node1/files
 ```
 
-The second command makes the access apply to files created later too. The correlator sets the
-permissions of the files it creates itself; do not change them.
+The first command only lets the parent's account enter the home directory. Do not give it write
+access to the home directory itself: SSH refuses logins into a home directory which others can write
+to, so the child could not connect. The last command makes the access apply to files created later
+too. The correlator sets the permissions of the files it creates itself; do not change them.
 
 ### Allow the child to log in, and hold it back
 
