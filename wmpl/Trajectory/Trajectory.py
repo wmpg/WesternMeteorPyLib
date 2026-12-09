@@ -342,6 +342,10 @@ class ObservedPoints(object):
 
         
 
+        # Keep the Julian dates at which the lines of sight and the station positions are converted to ECI, as
+        #   JD_data follows the time offsets estimated later
+        self.eci_jd = self.jdt_ref + self.time_data/86400.0
+
         # Calculate equatorial coordinates
         self.calcEquatorial()
 
@@ -469,6 +473,33 @@ class ObservedPoints(object):
         state['JD_data'] = self.JD_data
 
         return state
+
+
+
+    def __setstate__(self, state):
+        """ Load the observations from a pickle. Older versions of WMPL kept JD_data as an attribute, and did
+            not always move jdt_ref of the observations with their times, so jdt_ref is moved to give the
+            stored Julian dates.
+
+        Arguments:
+            state: [dict] Attributes of the observations.
+        """
+
+        jd_data = state.pop('JD_data', None)
+        self.__dict__.update(state)
+
+        if (jd_data is None) or (self.__dict__.get('time_data') is None) or (len(jd_data) == 0):
+            return
+
+        # Move the reference Julian date by the difference to the stored Julian dates, if it is larger than
+        #   the resolution of a Julian date
+        jd_diff = np.median(np.asarray(jd_data) - (self.jdt_ref + np.asarray(self.time_data)/86400.0))
+        if 86400*abs(jd_diff) > 1e-4:
+            self.jdt_ref = self.jdt_ref + jd_diff
+
+        # Observations pickled before the epoch of the ECI vectors was kept have it in JD_data
+        if 'eci_jd' not in self.__dict__:
+            self.eci_jd = np.asarray(jd_data)
 
 
 
@@ -2832,8 +2863,9 @@ def trajNoiseGenerator(traj, noise_sigma):
             azim_noise_list = []
             elev_noise_list = []
 
-            # Go through all ECI unit vectors of measurement LoS, add the noise and calculate alt/az coords
-            for jd, rhat in zip(obs.JD_data, obs.meas_eci_los):
+            # Go through all ECI unit vectors of measurement LoS, add the noise and calculate alt/az coords at
+            #   the Julian dates the vectors were computed at
+            for jd, rhat in zip(getattr(obs, 'eci_jd', obs.JD_data), obs.meas_eci_los):
 
                 # Unit vector pointing from the station to the meteor observation point in ECI coordinates
                 rhat = vectNorm(rhat)

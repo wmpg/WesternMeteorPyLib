@@ -12,6 +12,7 @@ import pickle
 import numpy as np
 import pytest
 
+from wmpl.Trajectory.Trajectory import ObservedPoints, trajNoiseGenerator
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeStraightMeteor, straightMeteorPoints, \
     STRAIGHT_JDT_REF
 from wmpl.Utils.TrajConversions import jd2Date, jd2DynamicalTimeJD
@@ -127,3 +128,43 @@ def testPickledObservationsKeepTheJulianDates():
     obs_loaded = pickle.loads(pickle.dumps(obs))
     obs_loaded.time_data = obs_loaded.time_data + 1.0
     assert np.allclose(obs_loaded.JD_data, obs.JD_data + 1.0/86400.0, rtol=0, atol=1e-9)
+
+
+
+def testMonteCarloInputsWithoutNoiseAreTheMeasurements():
+    """ A Monte Carlo sample without noise has the measured azimuths and elevations, also when the timing fit
+        moved the Julian dates of the points after their lines of sight were converted to ECI.
+    """
+
+    traj = solveWithClockOffset(False, calc_orbit=False)
+
+    _, traj_mc, _ = next(trajNoiseGenerator(traj, 0.0))
+
+    # The directions agree to the rounding of the conversions, while the Julian dates of the points of the
+    #   station with the clock behind moved by about 20 ms, which turns its directions by about 0.3 arcsec
+    for obs, obs_mc in zip(traj.observations, traj_mc.observations):
+        ang_diff = np.hypot((obs_mc.azim_data - obs.azim_data)*np.cos(obs.elev_data), \
+            obs_mc.elev_data - obs.elev_data)
+        assert np.max(ang_diff) < 1e-12
+
+
+
+def testOldPicklesKeepTheirJulianDates():
+    """ Observations pickled by older versions of WMPL, whose jdt_ref was not moved with their times, load
+        with the Julian dates they were saved with, which are also the epoch of their ECI vectors.
+    """
+
+    traj = solveWithClockOffset(True, calc_orbit=False)
+    obs = traj.observations[1]
+
+    # Make the state an older version saved after moving the times by 5 s but not jdt_ref
+    state = obs.__getstate__()
+    jd_saved = np.copy(state['JD_data'])
+    state['time_data'] = state['time_data'] - 5.0
+    del state['eci_jd']
+
+    obs_loaded = ObservedPoints.__new__(ObservedPoints)
+    obs_loaded.__setstate__(state)
+
+    assert np.max(np.abs(obs_loaded.JD_data - jd_saved))*86400 < 1e-4
+    assert np.array_equal(obs_loaded.eci_jd, jd_saved)
