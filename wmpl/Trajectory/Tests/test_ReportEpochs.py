@@ -7,6 +7,9 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import contextlib
+import io
+import json
 import pickle
 
 import numpy as np
@@ -15,6 +18,7 @@ import pytest
 from wmpl.Trajectory.Trajectory import ObservedPoints, trajNoiseGenerator
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeStraightMeteor, straightMeteorPoints, \
     STRAIGHT_JDT_REF
+from wmpl.Utils.Math import angleBetweenSphericalCoords, angleBetweenVectors
 from wmpl.Utils.TrajConversions import jd2Date, jd2DynamicalTimeJD
 
 
@@ -168,3 +172,54 @@ def testOldPicklesKeepTheirJulianDates():
 
     assert np.max(np.abs(obs_loaded.JD_data - jd_saved))*86400 < 1e-4
     assert np.array_equal(obs_loaded.eci_jd, jd_saved)
+
+
+
+def testModelDirectionsAreAtTheEpochOfTheECIGeometry():
+    """ The angle between the measured and the modelled direction of each point is the angle between the line
+        of sight and the direction to the modelled point in ECI coordinates, also when the times of a station
+        were moved after its ECI geometry was computed, as the second pass of the timing fit does.
+    """
+
+    traj = solveWithClockOffset(False, calc_orbit=False)
+
+    # Move the times of one station by 20 ms, which turns the sky by about 0.3 arcsec
+    obs_moved = [obs for obs in traj.observations if obs.station_id == CLOCK_STATION][0]
+    obs_moved.time_data = obs_moved.time_data + 0.02
+
+    traj.calcECIEqAltAz(traj.state_vect_mini, traj.radiant_eci_mini, traj.observations)
+
+    for obs in traj.observations:
+        ang_model = angleBetweenSphericalCoords(obs.elev_data, obs.azim_data, obs.model_elev, obs.model_azim)
+        ang_eci = np.array([angleBetweenVectors(meas, model - stat) for meas, model, stat \
+            in zip(obs.meas_eci_los, obs.model_eci, obs.stat_eci_los)])
+        assert np.max(np.abs(ang_model - ang_eci)) < 1e-9
+
+
+
+def testMonteCarloRunKeepsTheTimeOrigins():
+    """ After a Monte Carlo run of the legacy solver the observations take their times from the reference Julian
+        date of the run.
+    """
+
+    traj = solveWithClockOffset(False, calc_orbit=False)
+
+    _, traj_mc, obs_orig = next(trajNoiseGenerator(traj, 1.0))
+    traj_mc.run(_mc_run=True, _orig_obs=obs_orig)
+
+    for obs in traj_mc.observations:
+        assert abs(obs.jdt_ref - traj_mc.jdt_ref)*86400 < 1e-6
+
+
+
+def testJsonHasTheJulianDates():
+    """ The JSON export of the trajectory has the Julian dates of the observed points. """
+
+    traj, _, _ = observeStraightMeteor(noise=1e-6, calc_orbit=False)
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj_json = json.loads(traj.toJson())
+
+    for obs, obs_json in zip(traj.observations, traj_json['observations']):
+        obs_dict = obs_json["ObservedPoints." + obs.station_id]
+        assert np.allclose(obs_dict['JD_data'], obs.JD_data, rtol=0, atol=1e-9)

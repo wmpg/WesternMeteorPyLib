@@ -8141,9 +8141,10 @@ class Trajectory(object):
             drops = self.dropAcrossPath(observations, obs, state_vect, radiant_eci, t0) \
                 if self.gravity_correction else None
 
-            # Go through all individual position measurement from each site
-            for i, (t, jd, stat, meas) in enumerate(zip(obs.time_data, obs.JD_data, obs.stat_eci_los, \
-                obs.meas_eci_los)):
+            # Go through all individual position measurement from each site, converting the directions at the
+            #   Julian dates the ECI geometry was computed at
+            for i, (t, jd, stat, meas) in enumerate(zip(obs.time_data, getattr(obs, 'eci_jd', obs.JD_data), \
+                obs.stat_eci_los, obs.meas_eci_los)):
 
                 # Calculate closest points of approach (observed line of sight to radiant line)
                 _, rad_cpa, _ = findClosestPoints(stat, meas, state_vect, radiant_eci)
@@ -8436,6 +8437,9 @@ class Trajectory(object):
                     # Handle class-specific things
                     if class_name == "ObservedPoints":
                         key_name += "." + d[key].station_id
+
+                        # Write the Julian dates of the points, which are computed from their times
+                        d[key].__dict__['JD_data'] = d[key].JD_data
 
                     elif class_name == "PlaneIntersection":
                         key_name += "." + d[key].obs1.station_id + "_" + d[key].obs2.station_id
@@ -11389,6 +11393,7 @@ class Trajectory(object):
             if _mc_run and (noisy_obs_backup is not None):
                 for obs_o, obs_n in zip(self.observations, noisy_obs_backup):
                     obs_n.time_data = np.copy(obs_o.time_data)
+                    obs_n.jdt_ref = obs_o.jdt_ref
                 orig_obs_work = list(self.observations)
                 self.observations = noisy_obs_backup
 
@@ -11884,6 +11889,7 @@ class Trajectory(object):
             if _rerun_timing:
                 for obs, obs_noise in zip(self.observations, self.obs_noisy):
                     obs.time_data = np.copy(obs_noise.time_data)
+                    obs.jdt_ref = obs_noise.jdt_ref
 
 
         # Calculate velocity at each point
@@ -12003,6 +12009,7 @@ class Trajectory(object):
                     # Keep the updated timings
                     for obs, obs_noise in zip(self.observations, self.obs_noisy):
                         obs_noise.time_data = np.copy(obs.time_data)
+                        obs_noise.jdt_ref = obs.jdt_ref
 
                     # Switch back to noisy observations, but with updated timing
                     self.observations = self.obs_noisy
@@ -12064,6 +12071,7 @@ class Trajectory(object):
             # Keep the updated timings
             for obs, obs_noise in zip(self.observations, self.obs_noisy):
                 obs.time_data = np.copy(obs_noise.time_data)
+                obs.jdt_ref = obs_noise.jdt_ref
 
 
 
