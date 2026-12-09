@@ -505,6 +505,25 @@ def addSolverOptions(arg_parser, skip_velpart=False):
 
 
 
+def addMeteorRefractionOption(arg_parser):
+    """ Add the option which turns off the correction for the refraction of the meteor, for the command line
+        tools of data from star-calibrated cameras such as RMS, where it is on by default.
+
+    Arguments:
+        arg_parser: [ArgumentParser] Parser to add the option to.
+
+    Return:
+        arg_parser: [ArgumentParser] Parser with the option.
+    """
+
+    arg_parser.add_argument('--disablemeteorrefraction', \
+        help="Do not correct the lines of sight for the refraction of the meteor. By default they are raised from the refraction of a star, which the astrometry removed by a refraction model or absorbed in a plate fitted to the stars, to the smaller refraction of the meteor at its distance (about 30 m at 15 deg elevation and 70 m at 10 deg for a meteor at 100 km).", \
+        action="store_true")
+
+    return arg_parser
+
+
+
 def addKMLOptions(arg_parser):
     """ Add the options of the 3D KML to the command line arguments parser of a solver that passes them on to
         Trajectory (save_kml and kml_measured).

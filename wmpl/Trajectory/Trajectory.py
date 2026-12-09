@@ -6414,12 +6414,15 @@ class Trajectory(object):
                 sandwich covariance (see leastSquaresLine and losFormalUncertainty). 'least_squares' fits
                 signed angles by linear least squares. 'angles' minimizes the weighted sum of absolute angles
                 with Nelder-Mead (see nelderMeadLine).
-            meteor_refraction: [bool] Raise the measurements, which had the refraction of a star removed as
-                RMS removes it, to the refraction of a meteor at its distance, which the first line of the
-                least squares line-of-sight fit gives (see meteorRefraction). A station whose ECSV file says
-                what was removed (ObservedPoints.refraction, CroatianMeteorNetwork/RMS#1239) is corrected
-                by it, or left as it is if no star's refraction was. Not done by the 'angles' fit. False by
-                default.
+            meteor_refraction: [bool] Raise the measurements, which had the refraction of a star removed, to
+                the refraction of a meteor at its distance, which the first line of the least squares
+                line-of-sight fit gives (see meteorRefraction). The astrometry of a star-calibrated camera
+                removes the refraction of a star from every measurement, by a refraction model or because a
+                plate fitted to the stars without one absorbs it, so every station is corrected. The scale
+                of Bennett's formula is the one the ECSV file gives if the refraction was removed by a model
+                (ObservedPoints.refraction, CroatianMeteorNetwork/RMS#1239), otherwise the one of the air
+                density at the station's height. Not done by the 'angles' fit. False by default, the manual
+                solving command line tools of RMS data turn it on.
 
         """
 
@@ -10807,8 +10810,10 @@ class Trajectory(object):
 
     def correctMeteorRefraction(self, params):
         """ Correct the measurements of all stations once for the refraction of a meteor at its distance (see
-            meteorRefraction), with the distances along the lines of sight to the given line, and with what
-            the file of each station says was removed if it says it (ObservedPoints.refraction). The input
+            meteorRefraction), with the distances along the lines of sight to the given line. Every station
+            had the refraction of a star removed, by a refraction model or absorbed by a plate fitted to the
+            stars without one. The scale of Bennett's formula is the one the file of the station gives if a
+            model removed it (ObservedPoints.refraction), otherwise the one of the station's height. The input
             measurements are corrected too, and each observation remembers it
             (ObservedPoints.meteor_refraction_applied), so the observations rebuilt from them after a timing
             update, the Monte Carlo runs and a saved trajectory solved again keep the correction, while a
@@ -10828,17 +10833,17 @@ class Trajectory(object):
             if getattr(obs, 'meteor_refraction_applied', False):
                 continue
 
-            # Leave a station whose file says no star's refraction was removed by Bennett's formula
-            #   (CroatianMeteorNetwork/RMS#1239), and take the scale it was removed with from it
+            # Take the scale the refraction was removed with if the file says it
+            #   (CroatianMeteorNetwork/RMS#1239), otherwise the one of the station's height, which also stands
+            #   for a plate which absorbed it
             info = getattr(obs, 'refraction', None)
-            if (info is not None) and not (info['corrected'] and (info['target'] == 'star') \
-                and (info['model'] == 'bennett')):
-                continue
+            scale = None
+            if (info is not None) and info['corrected']:
+                scale = info.get('scale')
 
             los_cpa, _, _ = findClosestPoints_vect(obs.stat_eci_los, obs.meas_eci_los, params[:3], params[3:])
             obs.elev_data = obs.elev_data + meteorRefraction(obs.elev_data, \
-                np.linalg.norm(los_cpa - obs.stat_eci_los, axis=1), obs.ele, \
-                scale=(None if info is None else info['scale']))
+                np.linalg.norm(los_cpa - obs.stat_eci_los, axis=1), obs.ele, scale=scale)
 
             # Keep the input measurements in their type, the R.A./Dec. at the times they were computed at, or
             #   at the reference time of the trajectory as _normalizeTimes encodes them

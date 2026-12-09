@@ -1,14 +1,17 @@
 """ Tests of the correction of the lines of sight for the refraction of a meteor at its distance.
 
-RMS removes the refraction of a star from every pick, but the light of a meteor crosses only the air below it
-and is bent less, so its lines of sight come out too low: about 30 m at 15 deg elevation and 70 m at 10 deg.
-meteor_refraction raises them to the meteor's refraction, at the distances of the first line of the least
-squares line-of-sight fit.
+The astrometry of a star-calibrated camera removes the refraction of a star from every pick, by a
+refraction model as RMS does or because a plate fitted to the stars absorbs it, but the light of a meteor
+crosses only the air below it and is bent less, so its lines of sight come out too low: about 30 m at 15 deg
+elevation and 70 m at 10 deg. meteor_refraction raises them to the meteor's refraction, at the distances of
+the first line of the least squares line-of-sight fit.
 
-The tests check the fraction of a star's refraction against RMS's for targets high above the horizon, and that
-the solver recovers a noise-free meteor whose lines of sight had a star's refraction removed. The correction
-must be applied once, also when the observations are rebuilt after the timing fit, and follow what the ECSV
-file of each station says was removed (CroatianMeteorNetwork/RMS#1239), which the reader keeps.
+The tests check the fraction of a star's refraction against RMS's for targets high above the horizon and
+against an exact ray trace, and that the solver recovers a noise-free meteor whose lines of sight had a star's
+refraction removed. The correction must be applied once to every station, also when the observations are
+rebuilt after the timing fit or a saved trajectory is solved again, with the scale the ECSV file gives
+(CroatianMeteorNetwork/RMS#1239). The manual command line tools turn it on by default and the correlator
+leaves it off.
 
 Run with pytest:
     python -m pytest wmpl/Trajectory/Tests/test_MeteorRefraction.py -v
@@ -16,6 +19,7 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import argparse
 from collections import OrderedDict
 
 import numpy as np
@@ -25,6 +29,8 @@ import scipy.integrate
 import matplotlib
 matplotlib.use('Agg')
 
+from wmpl.Formats.GenericFunctions import addMeteorRefractionOption
+from wmpl.Trajectory.CorrelateEngine import TrajectoryConstraints, TrajectoryCorrelator
 from wmpl.Trajectory.Trajectory import Trajectory, meteorRefraction
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_JDT_REF, STRAIGHT_STATIONS, stationAzimAlt, \
     straightMeteorPoints
@@ -150,8 +156,9 @@ def _solve(meteor_refraction, clock_offsets, refraction=None):
 
     Keyword arguments:
         refraction: [dict] What the file of a station says was removed (ObservedPoints.refraction), per
-            station ID: its scale if a star's refraction, or nothing. None by default, for a star's at the
-            air density of every station's height.
+            station ID. A star's refraction is removed with the scale it gives if it was removed by the
+            formula, otherwise with the one of the air density at the station's height, as a plate which
+            absorbed it. None by default, for the latter at every station.
 
     Return:
         (traj, points, radiant_eci, elevations):
@@ -174,13 +181,13 @@ def _solve(meteor_refraction, clock_offsets, refraction=None):
         stations = np.array([geo2Cartesian(np.radians(lat), np.radians(lon), ele, jd) for jd in jds])
         dist = np.linalg.norm(points - stations, axis=1)
 
-        # Take a star's refraction out of the meteor's as the file says, giving the elevations which the
-        #   correction raises back
+        # Take a star's refraction out of the meteor's with the scale the file gives, giving the elevations
+        #   which the correction raises back
         info = (refraction or {}).get(station_id)
+        scale = info.get('scale') if ((info is not None) and info['corrected']) else None
         measured = np.copy(elev)
-        if (info is None) or info['corrected']:
-            for _ in range(5):
-                measured = elev - meteorRefraction(measured, dist, ele, scale=(info or {}).get('scale'))
+        for _ in range(5):
+            measured = elev - meteorRefraction(measured, dist, ele, scale=scale)
 
         traj.infillTrajectory(azim, measured, times + clock_offsets.get(station_id, 0.0), np.radians(lat), \
             np.radians(lon), ele, station_id=station_id)
@@ -254,8 +261,8 @@ def testFixedEpochRaDecKeepTheNormalizedEpoch():
 
 def testCorrectionFollowsTheFile():
     """ A station whose file says a star's refraction was removed with another scale is corrected with it, and
-        one whose file says none was is left as it is: the meteor is recovered and the elevations are the true
-        ones. Correcting D as well would leave it up to 277 arcsec high.
+        one whose file says none was removed by a model is corrected with the scale of its height, as its
+        plate absorbed the star's refraction. The meteor is recovered and the elevations are the true ones.
     """
 
     star = {'corrected': True, 'target': 'star', 'model': 'bennett'}
@@ -333,21 +340,38 @@ def testStationAddedLaterIsCorrected():
 
 
 
-def testReportSaysOnlyWhatWasCorrected(tmp_path):
-    """ The report says the measurements were raised only if those of some station were, not when every file
-        says no star's refraction was removed.
-    """
+def testReportSaysWhenCorrected(tmp_path):
+    """ The report says the measurements were raised only if they were. """
 
-    none_removed = {'corrected': False, 'target': None, 'model': None, 'scale': None}
-    refraction = {station[0]: none_removed for station in STRAIGHT_STATIONS + [FAR_STATION]}
-
-    traj, _, _, _ = _solve(True, {}, refraction=refraction)
+    traj, _, _, _ = _solve(False, {})
     report = traj.saveReport(str(tmp_path), 'none', verbose=False, save_results=False)
     assert "Measurements raised" not in report
 
     traj, _, _, _ = _solve(True, {})
     report = traj.saveReport(str(tmp_path), 'all', verbose=False, save_results=False)
     assert "Measurements raised" in report
+
+
+
+def testCorrelatorLeavesTheRefraction():
+    """ The trajectories of the GMN correlator are not corrected, so its results and speed do not change. """
+
+    tc = TrajectoryCorrelator(None, TrajectoryConstraints(), 0.4)
+    traj = tc.initTrajectory(STRAIGHT_JDT_REF, 10)
+
+    assert traj.meteor_refraction is False
+
+
+
+def testCommandLineToolsCorrectByDefault():
+    """ The manual command line tools of RMS data correct by default, and --disablemeteorrefraction turns the
+        correction off.
+    """
+
+    arg_parser = addMeteorRefractionOption(argparse.ArgumentParser())
+
+    assert not arg_parser.parse_args([]).disablemeteorrefraction
+    assert arg_parser.parse_args(['--disablemeteorrefraction']).disablemeteorrefraction
 
 
 

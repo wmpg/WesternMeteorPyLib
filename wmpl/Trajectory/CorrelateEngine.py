@@ -623,7 +623,8 @@ class TrajectoryCorrelator(object):
             reject_n_sigma_outliers=2, mc_cores=self.traj_constraints.mc_cores, 
             geometric_uncert=self.traj_constraints.geometric_uncert, enable_OSM_plot=self.enableOSM, 
             drag_fit_timing=self.traj_constraints.drag_fit_timing,
-            drag_initial_velocity_method=self.traj_constraints.drag_initial_velocity_method)
+            drag_initial_velocity_method=self.traj_constraints.drag_initial_velocity_method,
+            meteor_refraction=False)
 
         return traj
 

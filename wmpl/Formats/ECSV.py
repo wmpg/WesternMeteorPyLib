@@ -9,8 +9,8 @@ import datetime
 
 import numpy as np
 
-from wmpl.Formats.GenericFunctions import addKMLOptions, addSolverOptions, solveTrajectoryGeneric, \
-    MeteorObservation, prepareObservations, writeMiligInputFileMeteorObservation
+from wmpl.Formats.GenericFunctions import addKMLOptions, addMeteorRefractionOption, addSolverOptions, \
+    solveTrajectoryGeneric, MeteorObservation, prepareObservations, writeMiligInputFileMeteorObservation
 from wmpl.Utils.TrajConversions import datetime2JD, altAz2RADec_vect, equatorialCoordDateToJ2000_vect, jd2Date
 
 
@@ -443,9 +443,8 @@ if __name__ == "__main__":
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
         action="store_true")
 
-    arg_parser.add_argument('--meteorrefraction', \
-        help="The directions had the refraction of a star removed, as RMS removes it. Raise them to the smaller refraction of the meteor at its distance (about 30 m at 15 deg elevation and 70 m at 10 deg). A file which says what was removed (CroatianMeteorNetwork/RMS#1239) is corrected by it, or left as it is if no star's refraction was.", \
-        action="store_true")
+    # Correct for the refraction of the meteor unless turned off
+    arg_parser = addMeteorRefractionOption(arg_parser)
 
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
@@ -545,7 +544,7 @@ if __name__ == "__main__":
         air_rotation=(not cml_args.disableairrot), \
         drag_fit_timing=(not cml_args.disabledragfit), \
         pre_atm_correction=(not cml_args.disablepreatm), \
-        los_fit=cml_args.losfit, meteor_refraction=cml_args.meteorrefraction, \
+        los_fit=cml_args.losfit, meteor_refraction=(not cml_args.disablemeteorrefraction), \
         gravity_factor=cml_args.gfact,
         plot_all_spatial_residuals=cml_args.plotallspatial, plot_file_type=cml_args.imgformat, \
         show_plots=(not cml_args.hideplots), v_init_part=velpart, v_init_ht=vinitht, \
