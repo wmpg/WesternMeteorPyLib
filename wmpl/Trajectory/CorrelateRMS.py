@@ -3368,6 +3368,27 @@ class RMSDataHandle(object):
 
 
 
+    def _retireDiscardedImport(self, traj):
+        """ Retire the pending imported row of a discarded upload and free its observations, only if the
+            row is the solution of the upload, with the same trajectory ID and observations, so a newer
+            pending solution with the same trajectory ID and more observations is kept.
+
+        Arguments:
+            traj: [Trajectory object] The discarded upload.
+        """
+
+        if self.trajectory_db is None:
+            return
+
+        obs_ids = set(list(getattr(traj, 'obs_ids', None) or []) + list(getattr(traj, 'ign_obs_ids', None) \
+            or []))
+        for row_id, _, row_obs in self.trajectory_db.getImportingTrajectories():
+            if (row_id == traj.traj_id) and (set(row_obs) == obs_ids) \
+                and self.trajectory_db.retireImportedTrajectory(row_id):
+                self.releaseUnusedObservations(row_obs)
+
+
+
     def _payloadPendingOnAnyNode(self, folder_name):
         """ Check if a payload of a trajectory folder still waits to be imported on any node.
 
@@ -3375,7 +3396,7 @@ class RMSDataHandle(object):
             folder_name: [str] Name of the trajectory folder.
 
         Return:
-            [bool] True if a node holds a payload of the folder.
+            [bool] True if a node holds a payload of the folder, or if a node could not be checked.
         """
 
         pending_names = [folder_name, folder_name + '_trajectory.pickle']
@@ -3383,8 +3404,12 @@ class RMSDataHandle(object):
             for sub_dir in ['trajectories', 'phase1']:
                 try:
                     entries = os.listdir(os.path.join(node.dirpath, 'files', sub_dir))
-                except OSError:
+                except FileNotFoundError:
                     continue
+
+                # Count a folder which cannot be read as holding a payload, so nothing is deleted
+                except OSError:
+                    return True
                 if any((entry == name) or entry.startswith(name + '.importing_') for entry in entries \
                     for name in pending_names):
                     return True
@@ -3736,9 +3761,7 @@ class RMSDataHandle(object):
                         shutil.rmtree(claim_path, ignore_errors=True)
 
                         # Retire a pending imported row of the discarded upload and free its observations
-                        if self.trajectory_db.retireImportedTrajectory(uploaded_traj.traj_id):
-                            self.releaseUnusedObservations(list(getattr(uploaded_traj, 'obs_ids', None) \
-                                or []) + list(getattr(uploaded_traj, 'ign_obs_ids', None) or []))
+                        self._retireDiscardedImport(uploaded_traj)
                         continue
 
                     # Keep unknown non-rejected mode-1 folders pending until their database snapshot arrives
@@ -3852,9 +3875,7 @@ class RMSDataHandle(object):
                             pass
 
                         # Retire a pending imported row of the discarded upload and free its observations
-                        if self.trajectory_db.retireImportedTrajectory(ph1_traj.traj_id):
-                            self.releaseUnusedObservations(list(getattr(ph1_traj, 'obs_ids', None) or []) \
-                                + list(getattr(ph1_traj, 'ign_obs_ids', None) or []))
+                        self._retireDiscardedImport(ph1_traj)
                         continue
 
                     # Keep unknown non-rejected phase1 inputs pending until their database snapshot arrives

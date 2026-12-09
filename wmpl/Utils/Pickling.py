@@ -20,7 +20,9 @@ def savePickle(obj, dir_path, file_name):
 
         The object is written to a temporary file which is then moved onto the target name, so a
         reader watching for the file never sees a partially written one. This matters for the
-        correlator, where one process writes trajectories that another polls for.
+        correlator, where one process writes trajectories that another polls for. The temporary name
+        has no extension, as the correlator looks for "*.pickle*" to find work, and is unique, so two
+        processes writing the same file name do not share a temporary file.
 
     Arguments:
     	obj: [object] Object which will be pickled.
@@ -31,9 +33,7 @@ def savePickle(obj, dir_path, file_name):
 
     mkdirP(dir_path)
 
-    # The temporary name must not contain ".pickle", because the correlator globs for "*.pickle*" to
-    #   find work, and it must be unique, so that two processes writing the same file name do not
-    #   share a temporary file. It carries no extension at all
+    # Write to a unique temporary name without an extension
     tmp_path = os.path.join(dir_path, "_tmp_" + uuid.uuid4().hex)
 
     with open(tmp_path, 'wb') as f:

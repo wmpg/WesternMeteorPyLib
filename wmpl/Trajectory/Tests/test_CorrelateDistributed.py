@@ -3773,3 +3773,54 @@ def testPendingRowsAreDeletedOnlyForTheirOwnPayload(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testDiscardedSubsetLeavesTheNewerPendingRow(tmp_path):
+    """ Discarding a late upload of a subset keeps the pending row of a newer solution with the same
+        trajectory ID and more observations, and retires the row of the subset itself.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+    _addTrajRow(dh, 'X', 2461000.5, status=2, rel_path='trajectories/a/b/c/x/x_trajectory.pickle', \
+        obs_ids=['a', 'b', 'c'], claim_owner='importing')
+
+    dh._retireDiscardedImport(_fakeTraj('X', '20261201_040000.000_CA', obs_ids=['a', 'b']))
+    assert dh.trajectory_db.getTrajStatus('X') == 2
+
+    dh._retireDiscardedImport(_fakeTraj('X', '20261201_040000.000_CA', obs_ids=['a', 'b', 'c']))
+    assert dh.trajectory_db.getTrajStatus('X') == 0
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testNodeWhichCannotBeCheckedDefersDeletion(tmp_path, monkeypatch):
+    """ If the upload folder of another node cannot be read, the payload is counted as possibly pending,
+        so no row is deleted for an upload which cannot be read.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    home3 = _makeNodeHome(base, 'node3')
+    dh = _makeParent(base, [('node2', home, 200, 1), ('node3', home3, 200, 1)])
+    longname = '20261201_060000.000_CA'
+    assert dh._payloadPendingOnAnyNode(longname) is False
+
+    listdir = os.listdir
+
+    def _failingListdir(path):
+        if home3 in str(path):
+            raise OSError(5, "Input/output error")
+        return listdir(path)
+
+    monkeypatch.setattr(os, 'listdir', _failingListdir)
+    assert dh._payloadPendingOnAnyNode(longname) is True
+    monkeypatch.setattr(os, 'listdir', listdir)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
