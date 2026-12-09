@@ -321,9 +321,11 @@ def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_off
     if delays is None:
         delays = {}
 
+    # Take the directions as true ones, without a star's refraction removed, so they are not corrected for the
+    #   refraction of the meteor
     traj_kwargs = dict(meastype=2, max_toffset=1.0, gravity_correction=False, monte_carlo=False, \
         show_plots=False, save_results=False, verbose=False, \
-        air_rotation=getattr(meteor, 'air_rotation', False))
+        air_rotation=getattr(meteor, 'air_rotation', False), meteor_refraction=False)
     traj_kwargs.update(kwargs)
     traj = Trajectory(JDT_REF, **traj_kwargs)
 
@@ -453,8 +455,10 @@ def observeStraightMeteor(noise=1e-4, seed=1, duration=STRAIGHT_DURATION, v_init
     times, points, begin, radiant_eci = straightMeteorPoints(duration=duration, v_init=v_init, \
         elevation=elevation, gravity_drop=gravity_drop)
 
+    # Take the directions as true ones, without a star's refraction removed, so they are not corrected for the
+    #   refraction of the meteor
     traj_kwargs = dict(meastype=2, max_toffset=1.0, gravity_correction=False, monte_carlo=False, \
-        show_plots=False, save_results=False, verbose=False, air_rotation=False)
+        show_plots=False, save_results=False, verbose=False, air_rotation=False, meteor_refraction=False)
     traj_kwargs.update(kwargs)
     traj = Trajectory(STRAIGHT_JDT_REF, **traj_kwargs)
 

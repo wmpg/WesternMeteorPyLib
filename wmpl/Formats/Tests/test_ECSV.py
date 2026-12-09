@@ -132,7 +132,7 @@ def _solveStraightMeteor(radec_per_point):
 
         traj = solveTrajectoryGeneric(jdt_ref, meteor_list, tmp_dir, estimate_timing_vel=False, \
             gravity_correction=False, filter_picks=False, monte_carlo=False, calc_orbit=False, \
-            show_plots=False, save_results=False, verbose=False)
+            show_plots=False, save_results=False, verbose=False, meteor_refraction=False)
 
     return 3600*np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))
 

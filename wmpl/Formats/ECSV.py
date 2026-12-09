@@ -73,6 +73,7 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
         station_ele = None
         station_id = None
         image_file = ''
+        refraction = {}
 
         # Load the station information from the ECSV file
         with open(ecsv_file) as f:
@@ -110,6 +111,12 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
 
                     if (station_id is None) and (key == 'dfn_camera_codename'):
                         station_id = text
+
+                    # What the astrometry removed from the directions (CroatianMeteorNetwork/RMS#1239), with a
+                    #   YAML null taken as not given
+                    if key.startswith('refraction_'):
+                        refraction[key[len('refraction_'):]] = None if (text.lower() in ('null', '~', '')) \
+                            else text
 
 
             if (station_lat is None) or (station_lon is None) or (station_ele is None) \
@@ -201,6 +208,12 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
 
             # The R.A./Dec. above were computed at each point's own time
             meteor.radec_per_point = radec_per_point
+
+            # Keep the scale of Bennett's formula with which RMS removed the refraction of a star, if it says
+            #   it
+            meteor.refraction_scale = None
+            if (str(refraction.get('corrected')).lower() == 'true') and (refraction.get('scale') is not None):
+                meteor.refraction_scale = float(refraction['scale'])
 
             # Add data to meteor object
             for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag in zip(time_data, x_data, y_data, \
@@ -310,6 +323,13 @@ def saveECSV(dir_path, meteor_observations,
             'fov_vert': fov_vert,                          # Vertical extent of the field of view, decimal degrees
            }
 
+        # Keep the scale of Bennett's formula with which the refraction of a star was removed, if it is known
+        #   (CroatianMeteorNetwork/RMS#1239)
+        refraction_scale = getattr(meteor, 'refraction_scale', None)
+        if refraction_scale is not None:
+            meta_dict.update({'refraction_corrected': True, 'refraction_target': 'star', \
+                'refraction_model': 'bennett', 'refraction_scale': refraction_scale})
+
                 # Write the header
         out_str = """# %ECSV 0.9
 # ---
@@ -330,8 +350,11 @@ def saveECSV(dir_path, meteor_observations,
 
             value = meta_dict[key]
 
+            # Write a string quoted and a boolean as YAML writes it
             if isinstance(value, str):
                 value_str = "'{:s}'".format(value)
+            elif isinstance(value, (bool, np.bool_)):
+                value_str = 'true' if value else 'false'
             else:
                 value_str = str(value)
 

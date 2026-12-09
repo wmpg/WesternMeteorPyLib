@@ -292,6 +292,9 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
                 meteor.longitude, meteor.height, station_id=meteor.station_id, \
                 magnitudes=meteor.mag_data, comment=comment, radec_jd=radec_jd)
 
+            # Take the refraction scale the file gives, if any (see Trajectory.meteor_refraction)
+            traj.observations[-1].refraction_scale = getattr(meteor, 'refraction_scale', None)
+
         elif solver.lower().startswith('gural'):
 
             ra_data = meteor.ra_data
