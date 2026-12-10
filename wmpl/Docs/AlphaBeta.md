@@ -169,6 +169,12 @@ intervals (ratio of the median widths of ln x). A fit without one station outsid
 not by itself point to an error of that station: with white noise, at least one such fit came in 103 of the
 160 realizations, and the profile intervals contained the true values in 96% of them.
 
+With only three of these stations, which together see the whole path, t is 4.30. The printed intervals then
+contained the true alpha and beta in 96/96% of the cases with white noise, 98-99/98-99% with the AR(1) errors
+and 95/98% with the smooth errors, against 79-91% for the profile intervals under these correlated errors.
+Where the jackknife was printed, it was 3.5-3.9 times as wide as the profile intervals in ln alpha and 4.8-6.6
+times in ln beta, and with the smooth errors the interval of beta spanned a median factor of about 460.
+
 `--errors` also gives the Wald uncertainties from the covariance of the fit, which are propagated into the
 masses, and draws the uncertainties in the bottom left of the summary plot:
 
