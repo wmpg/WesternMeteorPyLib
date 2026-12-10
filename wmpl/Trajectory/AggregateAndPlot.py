@@ -28,7 +28,7 @@ from wmpl.Analysis.FitPopulationAndMassIndex import fitSlope, logline
 from wmpl.Trajectory.Trajectory import addTrajectoryID
 from wmpl.Utils.Math import meanAngle, sphericalPointFromHeadingAndDistance, \
     angleBetweenSphericalCoords, generateMonthyTimeBins
-from wmpl.Utils.OSTools import mkdirP, walkDirsToDepth
+from wmpl.Utils.OSTools import mkdirP, temporaryPath, walkDirsToDepth
 from wmpl.Utils.Physics import calcMass, trajectoryLightCurve
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.PlotCelestial import CelestialPlot
@@ -166,24 +166,6 @@ def checkMeteorFOVBegEnd(traj):
 
 
     return fov_beg, fov_end
-
-
-
-def temporaryPath(file_path):
-    """ Path of a temporary file to write before it replaces the given file. It is a hidden file in the same
-        folder with the same extension, named after the process, so two processes never write the same
-        temporary file and the names of the summary files are not matched.
-
-    Arguments:
-        file_path: [str] Path to the file.
-
-    Return:
-        [str] Path to the temporary file.
-    """
-
-    dir_path, file_name = os.path.split(file_path)
-
-    return os.path.join(dir_path, ".{:d}.{:s}".format(os.getpid(), file_name))
 
 
 
