@@ -3198,8 +3198,8 @@ def stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, slope, ht_end, mu
     shape_coeff=GAMMA_A, gamma=1.0, ci=95.0):
     """ Intervals of alpha, beta and the masses from the fits without every station in turn, the jackknife
         intervals of their logarithms about the fit with all stations (see jackknifeInterval()). They are
-        used instead of the profile intervals when the residuals of the fit show errors correlated in time,
-        with an integrated autocorrelation time above ENTRY_LAG_TAU_INT_JACKKNIFE, see
+        used instead of the profile intervals when the residuals of the fit are correlated in time, with an
+        integrated autocorrelation time above ENTRY_LAG_TAU_INT_JACKKNIFE, see
         stationJackknifeAlphaBetaEntryLag().
 
     Arguments:
@@ -8728,7 +8728,7 @@ if __name__ == "__main__":
 
         # Fit again without every station, which gives the intervals when the errors are correlated in time
         n_stations = len(np.unique(station_data))
-        correlated_errors = (cml_args.lagfit == 'full') \
+        correlated_residuals = (cml_args.lagfit == 'full') \
             and (entry_fit['tau_int'] > ENTRY_LAG_TAU_INT_JACKKNIFE)
         jackknife_intervals = {}
         if (cml_args.lagfit == 'full') and (n_stations >= 3):
@@ -8742,7 +8742,7 @@ if __name__ == "__main__":
                     beta_jack))
 
             # The jackknife needs the fits without every one of the stations
-            if correlated_errors and (len(jackknife) == n_stations):
+            if correlated_residuals and (len(jackknife) == n_stations):
                 for mu in [0, 2/3]:
                     jackknife_intervals[mu] = stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, \
                         slope, ht_data_rescaled[0], mu=mu, dens=cml_args.dens, shape_coeff=cml_args.ga, \
@@ -8759,17 +8759,16 @@ if __name__ == "__main__":
                 jackknife_intervals[0]['alpha_upper']))
             print("  Beta:  {:.3g} - {:.3g}".format(jackknife_intervals[0]['beta_lower'], \
                 jackknife_intervals[0]['beta_upper']))
-            print("NOTE: The integrated autocorrelation time of the residuals is {:.2f}, above {:.1f}, " \
-                "which shows errors of the distances correlated in time. The profile intervals are then " \
-                "too narrow, use the intervals from the fits without every station".format( \
-                entry_fit['tau_int'], ENTRY_LAG_TAU_INT_JACKKNIFE))
-
-        elif correlated_errors:
-            print("NOTE: The integrated autocorrelation time of the residuals is {:.2f}, above {:.1f}, " \
-                "which shows errors of the distances correlated in time. The profile intervals are then " \
-                "too narrow, and the intervals from the fits without every station need at least three " \
-                "stations and a fit without every one of them".format(entry_fit['tau_int'], \
+            print("NOTE: The integrated autocorrelation time of the residuals is {:.2f}, above {:.1f}, so " \
+                "the residuals are correlated in time and the profile intervals are too narrow. Use the " \
+                "intervals from the fits without every station".format(entry_fit['tau_int'], \
                 ENTRY_LAG_TAU_INT_JACKKNIFE))
+
+        elif correlated_residuals:
+            print("NOTE: The integrated autocorrelation time of the residuals is {:.2f}, above {:.1f}, so " \
+                "the residuals are correlated in time and the profile intervals are too narrow. The " \
+                "intervals from the fits without every station need at least three stations and a fit " \
+                "without every one of them".format(entry_fit['tau_int'], ENTRY_LAG_TAU_INT_JACKKNIFE))
 
         print("-------------------")
         print("ln(beta)             = {:.2f}".format(np.log(beta)))
