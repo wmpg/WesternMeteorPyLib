@@ -34,7 +34,7 @@ from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryCons
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fileNameTime, \
-    ProgressPrinter
+    ProgressPrinter, writeTextAtomic
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -3356,6 +3356,75 @@ class RMSDataHandle(object):
 
 
 
+    def _hasPendingTrajUpload(self, remote_trajdir, traj_id, receipt_traj=None):
+        """ Check whether a child's trajectory upload folder for traj_id is still waiting in remote_trajdir
+            to be installed (e.g. restored after a copy failure or still being uploaded/imported).
+
+        Arguments:
+            remote_trajdir: [str] Path to the node's uploaded trajectories directory.
+            traj_id: [str] Trajectory ID of the phase1 receipt being checked.
+
+        Keyword arguments:
+            receipt_traj: [Trajectory object] Loaded receipt trajectory, if available. None by default.
+
+        Return:
+            [bool] True if a matching trajectory upload folder still awaits installation (or cannot be
+                inspected due to an I/O error), False otherwise.
+        """
+
+        if (traj_id is None) or (not os.path.isdir(remote_trajdir)):
+            return False
+
+        # Once the database already holds the installed MC solution, the folder no longer awaits install
+        if self.trajectory_db is not None:
+            row = self.trajectory_db.dbhandle.execute( \
+                'select phase_1_only from trajectories where traj_id=?', (traj_id,)).fetchone()
+            if (row is not None) and (row[0] == 0):
+                return False
+
+        expected_names = set()
+        if receipt_traj is not None:
+            for attr in ('longname', 'pre_mc_longname'):
+                val = getattr(receipt_traj, attr, None)
+                if val:
+                    expected_names.add(val)
+
+        try:
+            entries = os.listdir(remote_trajdir)
+        except OSError:
+            return True
+
+        for entry in entries:
+            full_dir = os.path.join(remote_trajdir, entry)
+            if not os.path.isdir(full_dir):
+                continue
+            base_entry = entry.split('.importing_', 1)[0]
+            try:
+                pnames = [x for x in os.listdir(full_dir) if x.endswith('_trajectory.pickle')]
+            except OSError:
+                return True
+            if not pnames:
+                if base_entry in expected_names:
+                    return True
+                continue
+            for pname in pnames:
+                try:
+                    up_obj = loadPickle(full_dir, pname)
+                    if (getattr(up_obj, 'traj_id', None) == traj_id) \
+                        and (not bool(getattr(up_obj, 'phase_1_only', False))):
+                        rec_tok = getattr(receipt_traj, 'assignment_token', None) \
+                            if receipt_traj is not None else None
+                        up_tok = getattr(up_obj, 'assignment_token', None)
+                        if (rec_tok is None) or (up_tok == rec_tok):
+                            return True
+                except Exception:
+                    if base_entry in expected_names:
+                        return True
+
+        return False
+
+
+
     def _rejectOutdatedNode(self, node, files_dir, reason, report):
         """ Keep the results of a node whose code the parent does not accept out of the archive, see
             RemoteDataHandler.nodeRejection(). Everything it uploaded is quarantined in
@@ -3495,6 +3564,7 @@ class RMSDataHandle(object):
 
             # Import completed trajectory folders, atomically claiming each folder before reading it
             moved_trajs = 0
+            deferred_mc_tids = set()
             remote_trajdir = os.path.join(files_dir, 'trajectories')
             if os.path.isdir(remote_trajdir):
                 self._recoverStaleImports(remote_trajdir)
@@ -3557,6 +3627,8 @@ class RMSDataHandle(object):
                     if (uploaded_status != 0) and self.trajectory_db.isBlockedByLiveClaim(uploaded_traj):
                         log.info("{:s} waits for the claim on an older solution to end".format( \
                             str(uploaded_traj.traj_id)))
+                        if not bool(getattr(uploaded_traj, 'phase_1_only', False)):
+                            deferred_mc_tids.add(uploaded_traj.traj_id)
                         try:
                             os.rename(claim_path, src_path)
                         except OSError:
@@ -3636,6 +3708,8 @@ class RMSDataHandle(object):
                     # Keep the upload to retry on the next pass if any file could not be copied
                     if not copy_ok:
                         log.warning("unable to copy all files of {:s}, will try later".format(traj))
+                        if not is_ph1:
+                            deferred_mc_tids.add(uploaded_traj.traj_id)
                         try:
                             os.rename(claim_path, src_path)
                         except OSError:
@@ -3826,6 +3900,18 @@ class RMSDataHandle(object):
                         check_owner=False):
                         log.info("result of an assignment that was taken back: {:s}".format(fil))
                         self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'stale'), name=fil)
+                        continue
+
+                    # Keep the receipt and its claim/token while its MC folder still awaits installation
+                    if (receipt_tid is not None) and ((receipt_tid in deferred_mc_tids) \
+                        or self._hasPendingTrajUpload(remote_trajdir, receipt_tid, \
+                        receipt_traj=receipt_traj)):
+                        log.info('deferring phase1 receipt {} while its trajectory upload awaits ' \
+                            'installation'.format(fil))
+                        try:
+                            os.rename(claim_file, src_file)
+                        except OSError:
+                            pass
                         continue
 
                     # Do not release a live claim if this receipt is for an obsolete subset of an augmented
@@ -4171,6 +4257,61 @@ class RMSDataHandle(object):
 
         if self.isRemoteChild():
             self.remote_data_handler.touchHeartbeat()
+
+
+
+    def isRemoteInputActive(self, datatype, file_name):
+        """ Check whether an assigned input file is still in inprogress/ on the parent node.
+
+        Arguments:
+            datatype: [str] Queue folder name ('candidates' or 'phase1').
+            file_name: [str] Dispatched input file name.
+
+        Return:
+            [bool] True if running locally, file_name is empty, or the input is still in inprogress/ on
+                the parent; False if the parent has taken it back.
+        """
+
+        if (not self.isRemoteChild()) or (not file_name):
+            return True
+        return self.remote_data_handler.isInputStillInProgress(datatype, file_name)
+
+
+
+    def discardCancelledInput(self, datatype, file_name, cand_id=None):
+        """ Drop a local input file that the parent has taken back, without moving it to processed/ or
+            producing any receipt or output.
+
+        Arguments:
+            datatype: [str] Queue folder name ('candidates' or 'phase1').
+            file_name: [str] Local input file name to remove.
+
+        Keyword arguments:
+            cand_id: [str] Candidate ID to release in the local candidate database, if applicable. None by
+                default.
+        """
+
+        if file_name:
+            base_dir = self.candidate_dir if datatype == 'candidates' else self.phase1_dir
+            local_path = os.path.join(base_dir, file_name)
+            if os.path.isfile(local_path):
+                try:
+                    os.remove(local_path)
+                except OSError:
+                    pass
+            receipt_file = os.path.join(self.output_dir, 'processed_{:s}.txt'.format(datatype))
+            if os.path.isfile(receipt_file):
+                try:
+                    with open(receipt_file, 'r') as f:
+                        kept = [ln.strip() for ln in f if ln.strip() and (ln.strip() != file_name)]
+                    if kept:
+                        writeTextAtomic(receipt_file, '\n'.join(kept) + '\n')
+                    else:
+                        os.remove(receipt_file)
+                except OSError:
+                    pass
+        if (datatype == 'candidates') and (self.candidate_db is not None) and (cand_id is not None):
+            self.candidate_db.unmarkBeingProcessed(cand_id)
 
 
 

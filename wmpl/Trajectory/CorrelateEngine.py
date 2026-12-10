@@ -17,6 +17,7 @@ from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajec
 from wmpl.Utils.Earth import greatCircleDistance
 from wmpl.Utils.Math import vectNorm, vectMag, angleBetweenVectors, vectorFromPointDirectionAndAngle, \
     findClosestPoints, generateDatetimeBins, meanAngle, angleBetweenSphericalCoords
+from wmpl.Utils.PyDomainParallelizer import ComputationCancelled
 from wmpl.Utils.ShowerAssociation import associateShowerTraj
 from wmpl.Utils.TrajConversions import geo2Cartesian, cartesian2Geo, raDec2AltAz, altAz2RADec, \
     raDec2ECI, datetime2JD, jd2Date, equatorialCoordJ2000ToDate_vect
@@ -481,6 +482,39 @@ class TrajectoryCorrelator(object):
         # Time of the last refresh of the remote heartbeat
         self.last_heartbeat = time.time()
 
+        # Minimum seconds between SFTP cancellation checks during a remote Monte Carlo run
+        self.mc_cancel_check_interval = 30.0
+        self.last_solve_cancelled = False
+
+
+
+    def _makeRemoteCancelCheck(self, datatype, file_name):
+        """ Build a throttled callback that returns True once the parent removes file_name from inprogress/.
+
+        Arguments:
+            datatype: [str] Queue folder name ('candidates' or 'phase1').
+            file_name: [str] Dispatched input file name in remote inprogress/.
+
+        Return:
+            [callable] Function _check(force=False) returning True if the assignment was cancelled.
+        """
+
+        state = {'last_check': time.time(), 'cancelled': False}
+
+        def _check(force=False):
+            if state['cancelled']:
+                return True
+            now = time.time()
+            if (not force) and ((now - state['last_check']) < self.mc_cancel_check_interval):
+                return False
+            state['last_check'] = now
+            if not self.dh.isRemoteInputActive(datatype, file_name):
+                state['cancelled'] = True
+                return True
+            return False
+
+        return _check
+
 
 
     def _getRejectedRebuildObs(self, traj_id):
@@ -927,6 +961,15 @@ class TrajectoryCorrelator(object):
         cand_id = cand_job['cand_id']
         cand_pickle_name = cand_job['cand_pickle_name']
 
+        # Drop a candidate fitted in a worker process if the parent took it back while it was queued
+        if (fit_result is not None) and getattr(self.dh, 'isRemoteChild', lambda: False)() \
+            and cand_pickle_name and hasattr(self.dh, 'isRemoteInputActive') \
+            and (not self.dh.isRemoteInputActive('candidates', cand_pickle_name)):
+            log.info("candidate {} was taken back by the parent, dropping".format(cand_pickle_name))
+            if hasattr(self.dh, 'discardCancelledInput'):
+                self.dh.discardCancelledInput('candidates', cand_pickle_name, cand_id=cand_id)
+            return 0
+
         # Pass the fit only if it was computed elsewhere
         fit_kwargs = {}
         if fit_result is not None:
@@ -1238,7 +1281,7 @@ class TrajectoryCorrelator(object):
 
 
     def solveTrajectory(self, traj, mc_runs, mcmode=MCMODE_ALL, matched_obs=None, orig_traj=None, \
-            verbose=False, fit_result=None, fit_log=None):
+            verbose=False, fit_result=None, fit_log=None, mc_cancel_check=None):
         """ Given an initialized Trajectory object with observation, run the solver and automatically
             reject bad observations.
 
@@ -1254,6 +1297,8 @@ class TrajectoryCorrelator(object):
                 worker process, or None to fit it here. None by default.
             fit_log: [list] Log records of the fit computed elsewhere, which are written here. None by
                 default.
+            mc_cancel_check: [callable] Optional cancellation check called between Monte Carlo batches on a
+                remote child. None by default.
 
         Return:
             successful: [bool] True if successfully solved
@@ -1264,6 +1309,7 @@ class TrajectoryCorrelator(object):
         # Reference Julian date (the one in the traj object may change later, after timing offset estimation,
         #   so we keep this one as a "hard" reference)
         self.last_solve_deferred = False
+        self.last_solve_cancelled = False
         jdt_ref = traj.jdt_ref
         saved_traj_id = traj.traj_id
         saved_cand_id = traj.cand_id
@@ -1391,12 +1437,28 @@ class TrajectoryCorrelator(object):
 
                 # Re-run the trajectory solution
                 try:
-                    traj_status = traj.run()
+                    if mc_cancel_check is not None:
+                        traj_status = traj.run(mc_cancel_check=mc_cancel_check)
+                    else:
+                        traj_status = traj.run()
+
+                except ComputationCancelled:
+                    log.info("{} was taken back by the parent during Monte Carlo, dropping".format( \
+                        saved_traj_id))
+                    self.last_solve_cancelled = True
+                    return False
 
                 # If solving has failed, stop solving the trajectory
                 except ValueError as e:
                     log.info("Error during trajectory estimation!")
                     print(e)
+                    return False
+
+                # Confirm the parent still expects this result before saving and uploading it
+                if (mc_cancel_check is not None) and mc_cancel_check(force=True):
+                    log.info("{} was taken back by the parent during Monte Carlo, dropping".format( \
+                        saved_traj_id))
+                    self.last_solve_cancelled = True
                     return False
 
 
@@ -2407,6 +2469,15 @@ class TrajectoryCorrelator(object):
 
                 # if mcmode is not 2, prepare to calculate the intersecting planes solutions
                 if mcmode != MCMODE_PHASE2:
+                    is_remote_child = getattr(self.dh, 'isRemoteChild', lambda: False)()
+                    if is_remote_child and cand_pickle_name and hasattr(self.dh, 'isRemoteInputActive') \
+                        and (not self.dh.isRemoteInputActive('candidates', cand_pickle_name)):
+                        log.info("candidate {} was taken back by the parent, dropping".format( \
+                            cand_pickle_name))
+                        if hasattr(self.dh, 'discardCancelledInput'):
+                            self.dh.discardCancelledInput('candidates', cand_pickle_name, cand_id=cand_id)
+                        continue
+
                     # Find unique station counts
                     station_counts = np.unique([entry[1].station_code for entry in matched_observations], 
                         return_counts=True)
@@ -2577,7 +2648,6 @@ class TrajectoryCorrelator(object):
                     # Pass in matched_observations so they are marked paired if used, and orig_traj for a
                     #   deferred step 1b rebuild so the old trajectory is removed only on success
                     traj.cand_id = cand_id
-                    is_remote_child = getattr(self.dh, 'isRemoteChild', lambda: False)()
                     traj_db = getattr(self.dh, 'trajectory_db', None)
                     orig_traj = None
                     if (matched_rebuild is not None) and (not is_remote_child):
@@ -2639,15 +2709,31 @@ class TrajectoryCorrelator(object):
 
                     # Pass in matched_observations here so that we can mark them unpaired if the solver fails
                     traj.cand_id = cand_id
+                    is_remote_child = getattr(self.dh, 'isRemoteChild', lambda: False)()
+                    in_name = getattr(traj, 'phase1_input_name', None)
+                    mc_cancel_check = None
+                    if is_remote_child and in_name and hasattr(self.dh, 'isRemoteInputActive'):
+                        if not self.dh.isRemoteInputActive('phase1', in_name):
+                            log.info("phase1 input {} was taken back by the parent, dropping".format( \
+                                in_name))
+                            if hasattr(self.dh, 'discardCancelledInput'):
+                                self.dh.discardCancelledInput('phase1', in_name)
+                            continue
+                        mc_cancel_check = self._makeRemoteCancelCheck('phase1', in_name)
+
+                    solve_kwargs = {'mc_cancel_check': mc_cancel_check} if mc_cancel_check is not None else {}
                     result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, \
-                        matched_obs=matched_observations, orig_traj=traj, verbose=verbose)
+                        matched_obs=matched_observations, orig_traj=traj, verbose=verbose, **solve_kwargs)
+                    if getattr(self, 'last_solve_cancelled', False):
+                        if hasattr(self.dh, 'discardCancelledInput'):
+                            self.dh.discardCancelledInput('phase1', in_name)
+                        continue
                     traj_solved_count += int(result)
                     self.dh.markTrajAsProcessed(traj)
 
                     # On a Monte Carlo child, upload each finished trajectory and its receipt immediately so
                     #   completed work is confirmed per item and the heartbeat stays fresh
-                    if getattr(self.dh, 'isRemoteChild', lambda: False)() \
-                        and hasattr(self.dh, 'uploadChildProgress'):
+                    if is_remote_child and hasattr(self.dh, 'uploadChildProgress'):
                         self.dh.uploadChildProgress(mcmode=mcmode, verbose=verbose)
 
             # Publish the solutions fitted in the worker processes, in the order of the candidates

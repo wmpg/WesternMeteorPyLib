@@ -155,13 +155,20 @@ The parent takes work back from a child in these cases:
   receipt, e.g. because it was deleted by hand, the parent releases the claim and queues the solution
   again.
 
-A child may still finish and upload work which was taken back. To tell such results apart, the parent
-gives every simple solution it sends to a child a random token, which it keeps with the claim in the
-database (`claim_token`) and writes into the file. The child carries the token into its Monte Carlo
-solution and its receipt. The parent uses a result only if its token is the token of the current
-claim; otherwise it moves the result into `files/rejected/stale/`, logs "result of an assignment that
-was taken back" and leaves the current claim as it is. The token is cleared when the receipt is
-installed or the work is taken back.
+A child may still finish and upload work which was taken back. To avoid wasting time on reclaimed
+work, a child checks over SFTP that its input is still in `inprogress/` on the parent before
+starting each item, between Monte Carlo batches (at most every 30 s), and before saving a finished
+Monte Carlo solution. If the parent has removed the file from `inprogress/`, the child drops the
+local input without writing results or a receipt. Brief connection failures do not cancel active
+work.
+
+If a child still finishes and uploads work which was taken back (for example, during a network
+outage), the parent tells such results apart with a random token given to every simple solution it
+sends to a child, which it keeps with the claim in the database (`claim_token`) and writes into the
+file. The child carries the token into its Monte Carlo solution and its receipt. The parent uses a
+result only if its token is the token of the current claim; otherwise it moves the result into
+`files/rejected/stale/`, logs "result of an assignment that was taken back" and leaves the current
+claim as it is. The token is cleared when the receipt is installed or the work is taken back.
 
 ## Claims in the database
 

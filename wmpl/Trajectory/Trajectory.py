@@ -3168,7 +3168,7 @@ def timingWeightedRun(mc_results, traj):
 
 
 def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1, geometric_uncert=False, \
-    plot_results=True, mc_cores=None, max_runs=None):
+    plot_results=True, mc_cores=None, max_runs=None, cancel_check=None):
     """ Estimates uncertainty in the trajectory solution by doing Monte Carlo runs. The MC runs are done
         in parallel on all available computer cores.
 
@@ -3220,7 +3220,8 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     # Run the MC solutions
     results_check_kwagrs = {"timing_res": traj.timing_res, "geometric_uncert": geometric_uncert}
     mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
-        results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs)
+        results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs, \
+        cancel_check=cancel_check)
 
 
     # If there are no MC runs which were successful, recompute using geometric uncertainties
@@ -3231,7 +3232,8 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         geometric_uncert = True
         results_check_kwagrs["geometric_uncert"] = geometric_uncert
         mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
-            results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs)
+            results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs, \
+            cancel_check=cancel_check)
 
 
     # Add the original trajectory in the Monte Carlo results, if it is the one which has the best length match
@@ -11720,7 +11722,7 @@ class Trajectory(object):
 
 
 
-    def _finishRun(self, _mc_run=False):
+    def _finishRun(self, _mc_run=False, mc_cancel_check=None):
         """ Compute the orbit (with optional pre-atmospheric air-column drag correction), run Monte Carlo
             uncertainties, save reports/pickles/KML/plots and return the final trajectory.
 
@@ -11776,7 +11778,7 @@ class Trajectory(object):
             traj_best, uncertainties = monteCarloTrajectory(self, mc_runs=self.mc_runs, \
                 mc_pick_multiplier=self.mc_pick_multiplier, noise_sigma=self.mc_noise_std, \
                 geometric_uncert=self.geometric_uncert, plot_results=self.save_results, \
-                mc_cores=self.mc_cores, max_runs=self.mc_runs_max)
+                mc_cores=self.mc_cores, max_runs=self.mc_runs_max, cancel_check=mc_cancel_check)
 
 
             ### Save uncertainties to the trajectory object ###
@@ -12025,8 +12027,8 @@ class Trajectory(object):
 
 
 
-    def run(self, _rerun_timing=False, _rerun_bad_picks=False, _mc_run=False, _orig_obs=None, 
-        _prev_toffsets=None):
+    def run(self, _rerun_timing=False, _rerun_bad_picks=False, _mc_run=False, _orig_obs=None, \
+        _prev_toffsets=None, mc_cancel_check=None):
         """ Estimate the trajectory from the given input points. 
         
         Keyword arguments (internal flags, DO NOT SPECIFY MANUALLY!):
@@ -12086,7 +12088,7 @@ class Trajectory(object):
         if getattr(self, 'drag_fit_timing', False) and (not _rerun_timing) and (not _rerun_bad_picks):
             if not self._runDragCoupledCore(_mc_run=_mc_run, _orig_obs=_orig_obs):
                 return None
-            return self._finishRun(_mc_run=_mc_run)
+            return self._finishRun(_mc_run=_mc_run, mc_cancel_check=mc_cancel_check)
 
 
         # Shift earliest observation to t = 0 and update reference JD
@@ -12442,7 +12444,7 @@ class Trajectory(object):
         if not self.timing_minimization_successful:
             return None
 
-        return self._finishRun(_mc_run=_mc_run)
+        return self._finishRun(_mc_run=_mc_run, mc_cancel_check=mc_cancel_check)
 
 
 

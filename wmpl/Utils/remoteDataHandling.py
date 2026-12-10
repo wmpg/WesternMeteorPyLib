@@ -24,6 +24,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import errno
 import hashlib
 import json
 import logging
@@ -930,6 +931,49 @@ class RemoteDataHandler(object):
         ok = self._touchHeartbeatOpen()
         self.closeSFTPConnection()
         return ok
+
+
+
+    def isInputStillInProgress(self, datatype, file_name, verbose=False):
+        """ Check over SFTP whether an assigned input file is still in inprogress/ (or queued) on the parent.
+
+        Returns True conservatively on transient connection or SFTP errors so a brief network outage does
+        not abort active work; returns False only when the parent reports that the file no longer exists
+        in either inprogress/ or the queue folder.
+
+        Arguments:
+            datatype: [str] Queue folder name ('candidates' or 'phase1').
+            file_name: [str] Dispatched file name in remote files/<datatype>/inprogress/.
+
+        Keyword arguments:
+            verbose: [bool] Log connection steps. False by default.
+
+        Return:
+            [bool] True if the file is still assigned on the parent (or status could not be checked), False
+                if the parent has removed it.
+        """
+
+        if (not self.initialised) or (not file_name):
+            return True
+        if not self.getSFTPConnection(verbose=verbose):
+            return True
+        try:
+            for rem_path in ('files/{}/inprogress/{}'.format(datatype, file_name), \
+                    'files/{}/{}'.format(datatype, file_name)):
+                try:
+                    self.sftp_client.stat(rem_path)
+                    return True
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    if getattr(e, 'errno', None) == errno.ENOENT:
+                        continue
+                    return True
+                except Exception:
+                    return True
+            return False
+        finally:
+            self.closeSFTPConnection()
 
 
 

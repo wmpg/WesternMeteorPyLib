@@ -61,6 +61,10 @@ class FakeSFTP(object):
         return os.listdir(self._p(p))
 
 
+    def stat(self, p):
+        return os.stat(self._p(p))
+
+
     def get(self, rem, local):
         # Mirror paramiko: open/truncate local target first, then transfer
         with open(local, 'wb') as fl:
@@ -3294,7 +3298,7 @@ def testResultOfATakenBackAssignmentIsNotUsed(tmp_path, monkeypatch):
     traj = _fakeTraj('T0', longname, jdt_ref=2461000.5)
     dh.saveCandOrTraj(traj, name, 'phase1')
     first_token = dh.trajectory_db.getClaimToken('T0')[1]
-    disp_name = os.listdir(os.path.join(files_dir, 'phase1'))[0]
+    disp_name = [x for x in os.listdir(os.path.join(files_dir, 'phase1')) if x.endswith('.pickle')][0]
     assert loadPickle(os.path.join(files_dir, 'phase1'), disp_name).assignment_token == first_token
     dh.returnPhase1Input(os.path.join(files_dir, 'phase1'), disp_name)
     assert dh.trajectory_db.getClaimToken('T0') == (None, None)
@@ -3326,3 +3330,313 @@ def testResultOfATakenBackAssignmentIsNotUsed(tmp_path, monkeypatch):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def _squareWorker(x):
+    """ Top-level pickleable worker used by testParallelComputeGeneratorStopsBetweenBatchesOnCancel. """
+
+    return x*x
+
+
+
+def testPreTokenChildVersionRejected(tmp_path):
+    """ Codex P1 on c6fad291: a child running pre-token code (202612091400) must be rejected by
+        nodeVerdict() so assignments are only dispatched to token-capable children.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    files_dir = os.path.join(home, 'files')
+
+    _reportVersion(home, 202612091400)
+    reason, _ = dh.remote_data_handler.nodeVerdict(files_dir)
+    assert reason is not None
+    assert "older than the minimum" in reason
+
+    _reportVersion(home, SOLVER_VERSION)
+    reason_ok, _ = dh.remote_data_handler.nodeVerdict(files_dir)
+    assert reason_ok is None
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch):
+    """ Codex P2 on c6fad291: if copying a current MC result folder fails, its receipt must be deferred
+        so claim_token stays intact and the restored folder installs cleanly on the next pass.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms_mod
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    dh.remote_data_handler.nodes[-1].capacity = 0
+    files_dir = os.path.join(home, 'files')
+
+    jdt = 2461005.5
+    longname = '20261205_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    rel = os.path.join('trajectories', '2026', '202612', '20261205', longname, \
+        '20261205_010000_trajectory.pickle')
+    _addTrajRow(dh, 'T_RETRY', jdt, status=1, phase_1_only=1, rel_path=rel, obs_ids=['o1', 'o2'])
+
+    # Dispatch phase1 input to node2 so it receives a live claim and token
+    ph1_traj = _fakeTraj('T_RETRY', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
+    dh.saveCandOrTraj(ph1_traj, name, 'phase1')
+    owner, tok = dh.trajectory_db.getClaimToken('T_RETRY')
+    assert (owner == 'node2') and tok
+    disp_name = [x for x in os.listdir(os.path.join(files_dir, 'phase1')) if x.endswith('.pickle')][0]
+
+    # Child uploads both the completed MC trajectory folder and its receipt with the current token
+    mc_traj = _fakeTraj('T_RETRY', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=False)
+    mc_traj.assignment_token = tok
+    mc_traj.state_vect_mini = np.array([0.0, 0.0, 6471000.0])
+    mc_traj.radiant_eci_mini = np.array([0.0, 0.0, 1.0])
+    mc_traj.v_init = 30000.0
+    mc_traj.v_avg = 29000.0
+    mc_traj.rbeg_lat = 0.7
+    mc_traj.rbeg_lon = -1.4
+    mc_traj.rbeg_ele = 100000.0
+    mc_traj.rbeg_jd = jdt
+    mc_traj.rend_lat = 0.7
+    mc_traj.rend_lon = -1.4
+    mc_traj.rend_ele = 85000.0
+    mc_traj.rend_jd = jdt + 0.5/86400.0
+    mc_traj.gravity_factor = 0.0
+    mc_traj.v0z = -20000.0
+
+    up_dir = os.path.join(files_dir, 'trajectories', longname)
+    os.makedirs(up_dir, exist_ok=True)
+    savePickle(mc_traj, up_dir, '20261205_010000_trajectory.pickle')
+    open(os.path.join(up_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    rec_traj = _fakeTraj('T_RETRY', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
+    rec_traj.assignment_token = tok
+    savePickle(rec_traj, os.path.join(files_dir, 'phase1', 'processed'), disp_name)
+
+    # Pass 1: inject a copy failure on the trajectory pickle
+    orig_copy = crms_mod.safeCopyOrMove
+    fail_once = {'active': True}
+
+    def _flakyCopy(fname, src_dir, dst_dir, **kwargs):
+        if fail_once['active'] and fname == '20261205_010000_trajectory.pickle':
+            return False
+        return orig_copy(fname, src_dir, dst_dir, **kwargs)
+
+    monkeypatch.setattr(crms_mod, 'safeCopyOrMove', _flakyCopy)
+    dh.moveUploadedData(verbose=False)
+
+    # Folder and receipt must both remain pending, with claim and token preserved
+    assert os.path.isdir(up_dir)
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', 'processed', disp_name))
+    assert dh.trajectory_db.getClaimToken('T_RETRY') == ('node2', tok)
+    assert dh.trajectory_db.getTrajStatus('T_RETRY') == 2
+    assert not os.path.isdir(os.path.join(files_dir, 'rejected', 'stale'))
+
+    # Pass 2: copy succeeds -> MC trajectory installs, DB updates to phase_1_only=0, receipt finalizes
+    fail_once['active'] = False
+    dh.moveUploadedData(verbose=False)
+
+    assert not os.path.exists(up_dir)
+    assert os.path.isfile(os.path.join(dh.output_dir, rel))
+    assert len(os.listdir(os.path.join(dh.phase1_dir, 'processed'))) == 1
+    assert dh.trajectory_db.getClaimToken('T_RETRY') == (None, None)
+    row = dh.trajectory_db.dbhandle.execute( \
+        "select status, phase_1_only from trajectories where traj_id='T_RETRY'").fetchone()
+    assert row == (1, 0)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testParallelComputeGeneratorStopsBetweenBatchesOnCancel():
+    """ parallelComputeGenerator must raise ComputationCancelled between batches when cancel_check flips. """
+
+    from wmpl.Utils.PyDomainParallelizer import parallelComputeGenerator, ComputationCancelled
+
+    generated = {'count': 0}
+
+    def _gen():
+        i = 0
+        while True:
+            generated['count'] += 1
+            yield i
+            i += 1
+
+    checks = {'n': 0}
+
+    def _cancel():
+        checks['n'] += 1
+        # Allow batch 1 (2 items), cancel before batch 2
+        return checks['n'] >= 2
+
+    with pytest.raises(ComputationCancelled):
+        parallelComputeGenerator(_gen(), _squareWorker, lambda res: res, 20, n_proc=2, cancel_check=_cancel)
+
+    assert generated['count'] == 2
+    assert checks['n'] == 2
+
+
+
+def testChildCancellationBeforeInputAndDuringMC(tmp_path, monkeypatch):
+    """ Child nodes must check remote inprogress/ before starting an item and during MC batches, dropping
+        reclaimed inputs cleanly without uploading results or receipts, while tolerating SFTP errors.
+    """
+
+    from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, MCMODE_PHASE1, \
+        MCMODE_PHASE2
+    from wmpl.Utils.PyDomainParallelizer import ComputationCancelled
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    rh, cout = _makeChild(base, 'node2', home)
+    files_dir = os.path.join(home, 'files')
+
+    # Place one dispatched phase1 input in remote inprogress/ and verify stat + fail-open behaviour
+    in_name = '20261205_020000.000_CA__tid_TCAN_trajectory.pickle'
+    rem_inprog = os.path.join(files_dir, 'phase1', 'inprogress', in_name)
+    open(rem_inprog, 'w').close()
+    assert rh.isInputStillInProgress('phase1', in_name) is True
+
+    # Transient SFTP connection failure must fail-open (return True)
+    orig_conn = rh.getSFTPConnection
+    monkeypatch.setattr(rh, 'getSFTPConnection', lambda verbose=False: False)
+    assert rh.isInputStillInProgress('phase1', in_name) is True
+    monkeypatch.setattr(rh, 'getSFTPConnection', orig_conn)
+
+    # Once parent removes the file from inprogress/, fallback to top-level queue still reports active
+    rem_queued = os.path.join(files_dir, 'phase1', in_name)
+    os.rename(rem_inprog, rem_queued)
+    assert rh.isInputStillInProgress('phase1', in_name) is True
+
+    # Once parent removes the file from both inprogress/ and the queue folder, it reports cancelled
+    os.remove(rem_queued)
+    assert rh.isInputStillInProgress('phase1', in_name) is False
+
+    # Build a minimal child RMSDataHandle wired to rh
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.mc_mode = MCMODE_PHASE2
+    dh.output_dir = cout
+    dh.db_dir = cout
+    dh.candidate_dir = os.path.join(cout, 'candidates')
+    dh.phase1_dir = os.path.join(cout, 'phase1')
+    os.makedirs(os.path.join(dh.phase1_dir, 'processed'), exist_ok=True)
+    dh.trajectory_db = None
+    dh.observations_db = None
+    dh.candidate_db = None
+    dh.remote_data_handler = rh
+    dh.verbose = False
+    dh.auto_mode = False
+    dh.max_trajs = 100
+
+    # Part A: mid-MC cancellation when parent removes file from inprogress/ between batches
+    open(rem_inprog, 'w').close()
+    local_in = os.path.join(dh.phase1_dir, in_name)
+    open(local_in, 'w').close()
+
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    tc.mc_cancel_check_interval = 0.0
+
+    # Fake MC trajectory whose run() triggers cancel_check after the parent removes the remote file
+    tr = _fakeTraj('TCAN', '20261205_020000.000_CA', jdt_ref=2461005.6, obs_ids=['o1', 'o2'], \
+        phase_1_only=True)
+    tr.phase1_input_name = in_name
+    tr.cand_id = None
+    tr.orbit = types.SimpleNamespace(ra_g=1.0, dec_g=0.5, v_g=25000.0, v_avg=26000.0)
+    tr.observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=False, obs_id='o1')]
+
+    class _FakeRunTraj(object):
+        def __init__(self):
+            self.monte_carlo = True
+
+        def infillWithObs(self, obs):
+            pass
+
+        def run(self, mc_cancel_check=None):
+            assert mc_cancel_check is not None
+            assert mc_cancel_check() is False
+            os.remove(rem_inprog)
+            if mc_cancel_check():
+                raise ComputationCancelled()
+            return self
+
+    tc.initTrajectory = lambda jdt_ref, mc_runs, verbose=False: _FakeRunTraj()
+    cancel_cb = tc._makeRemoteCancelCheck('phase1', in_name)
+    ok = tc.solveTrajectory(tr, 10, mcmode=MCMODE_PHASE2, orig_traj=tr, verbose=False, \
+        mc_cancel_check=cancel_cb)
+    assert ok is False
+    assert tc.last_solve_cancelled is True
+
+    # Discarding the cancelled input removes the local file, prunes processed_phase1.txt, and leaves
+    #   processed/ empty
+    receipt_txt = os.path.join(dh.output_dir, 'processed_phase1.txt')
+    with open(receipt_txt, 'w') as f:
+        f.write(in_name + '\n')
+    dh.discardCancelledInput('phase1', in_name)
+    assert not os.path.exists(local_in)
+    assert not os.path.exists(receipt_txt)
+    assert os.listdir(os.path.join(dh.phase1_dir, 'processed')) == []
+
+    # Post-MC forced check drops the solution if the parent takes it back right before saving
+    open(rem_inprog, 'w').close()
+
+    class _FakeLateCancelTraj(object):
+        def __init__(self):
+            self.monte_carlo = True
+
+        def infillWithObs(self, obs):
+            pass
+
+        def run(self, mc_cancel_check=None):
+            os.remove(rem_inprog)
+            return tr
+
+    tc.mc_cancel_check_interval = 300.0
+    tc.initTrajectory = lambda jdt_ref, mc_runs, verbose=False: _FakeLateCancelTraj()
+    cancel_late = tc._makeRemoteCancelCheck('phase1', in_name)
+    assert tc.solveTrajectory(tr, 10, mcmode=MCMODE_PHASE2, orig_traj=tr, verbose=False, \
+        mc_cancel_check=cancel_late) is False
+    assert tc.last_solve_cancelled is True
+
+    # Part B: pre-input cancellation via CorrelateEngine.run() for both a phase1 input and a candidate
+    os.makedirs(os.path.join(dh.candidate_dir, 'processed'), exist_ok=True)
+    dt0 = datetime.datetime(2026, 12, 5, 2, 0, 0, tzinfo=datetime.timezone.utc)
+    dh.dt_range = (dt0, dt0 + datetime.timedelta(hours=1))
+    dh.uploadChildProgress = lambda *args, **kwargs: (_ for _ in ()).throw( \
+        AssertionError("uploadChildProgress must not run for a cancelled input"))
+    dh.markTrajAsProcessed = lambda *args, **kwargs: (_ for _ in ()).throw( \
+        AssertionError("markTrajAsProcessed must not run for a cancelled input"))
+    dh.markCandAsProcessed = lambda *args, **kwargs: (_ for _ in ()).throw( \
+        AssertionError("markCandAsProcessed must not run for a cancelled input"))
+
+    # Phase1 input already missing from remote inprogress/ before run() starts solving it
+    open(local_in, 'w').close()
+    tr.intersection_list = [types.SimpleNamespace(conv_angle=np.radians(25.0))]
+    dh.phase1Trajectories = [tr]
+    tc_run = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    tc_run.solveTrajectory = lambda *args, **kwargs: (_ for _ in ()).throw( \
+        AssertionError("solveTrajectory must not run for a cancelled input"))
+    assert tc_run.run(mcmode=MCMODE_PHASE2) == 0
+    assert not os.path.exists(local_in)
+    assert os.listdir(os.path.join(dh.phase1_dir, 'processed')) == []
+
+    # Candidate already missing from remote inprogress/ before run() starts solving it
+    cand_name = '20261205_020000.000_CA__d_tok1_cand.pickle'
+    local_cand = os.path.join(dh.candidate_dir, cand_name)
+    open(local_cand, 'w').close()
+    dh.loaded_cand_files = {0: cand_name}
+    dh.loaded_cand_rebuilds = {}
+    dh.loadCandidates = lambda verbose=False: [[]]
+    dh.getCandidateId = lambda cand: 'CAND_CANCEL'
+    dh.mc_mode = MCMODE_PHASE1
+    assert tc_run.run(mcmode=MCMODE_PHASE1) == 0
+    assert not os.path.exists(local_cand)
+    assert os.listdir(os.path.join(dh.candidate_dir, 'processed')) == []
