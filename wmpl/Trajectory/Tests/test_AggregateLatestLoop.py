@@ -240,3 +240,40 @@ if __name__ == "__main__":
     import pytest as pytest_main
 
     pytest_main.main([__file__, "-v"])
+
+
+
+def testYearlyAndCompleteSummariesAreReplacedInOneStep(tmp_path, solvedTrajectory, monkeypatch):
+    """ Check that the yearly and complete summaries are swapped in with one rename instead of being copied
+        over the published file, so a reader never gets a half written file.
+    """
+
+    archive_dir = str(tmp_path/"trajectories")
+    writeArchiveOverDays(archive_dir, solvedTrajectory)
+    output_dir = str(tmp_path/"output")
+
+    # Record the renames and fail on any copy over a published yearly or complete summary
+    replaced_names = []
+    os_replace = os.replace
+    shutil_copy2 = shutil.copy2
+
+    def recordedReplace(src, dst):
+        replaced_names.append(os.path.basename(dst))
+        os_replace(src, dst)
+
+    def refusedCopy(src, dst, *args, **kwargs):
+        raise AssertionError("summary copied in place: {:s}".format(dst))
+
+    monkeypatch.setattr(aggregate.os, "replace", recordedReplace)
+    monkeypatch.setattr(aggregate.shutil, "copy2", lambda src, dst, *args, **kwargs: \
+        refusedCopy(src, dst) if (aggregate.TRAJ_SUMMARY_ALL in dst) or ("traj_summary_yearly_" in dst) \
+        else shutil_copy2(src, dst, *args, **kwargs))
+
+    generateAutoPlotsAndReports(archive_dir, QualityParams(), prev_sols=PREV_SOLS, output_dir=output_dir, \
+        skip_plots=True, time_now=cycleTime(solvedTrajectory))
+
+    summary_dir = os.path.join(output_dir, aggregate.AUTO_OUTPUT_SUMMARY_DIR)
+    assert aggregate.TRAJ_SUMMARY_ALL in replaced_names
+    assert any(name.startswith("traj_summary_yearly_") for name in replaced_names)
+    assert os.path.isfile(os.path.join(summary_dir, aggregate.TRAJ_SUMMARY_ALL))
+    assert not [name for name in os.listdir(summary_dir) if name.endswith(".tmp")]

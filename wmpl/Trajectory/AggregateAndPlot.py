@@ -2532,14 +2532,11 @@ def generateAutoPlotsAndReports(
                     # Write the header only once
                     header_written = True
 
-        # Change the name of the temp file to the summary file
+        # Replace the summary file with the temp file in one step, so it is never read half written
         if os.path.isfile(os.path.join(summary_dir, traj_summary_year_temp)):
-            
-            shutil.copy2(os.path.join(summary_dir, traj_summary_year_temp), 
-                os.path.join(summary_dir, "traj_summary_yearly_{:d}.txt".format(year)))
 
-            # Remove the temp file
-            os.remove(os.path.join(summary_dir, traj_summary_year_temp))
+            os.replace(os.path.join(summary_dir, traj_summary_year_temp), \
+                os.path.join(summary_dir, "traj_summary_yearly_{:d}.txt".format(year)))
 
             print("Saved summary file for year {:d}".format(year))
 
@@ -2585,13 +2582,10 @@ def generateAutoPlotsAndReports(
                 # Write the header only once
                 header_written = True
 
-    # Change the name of the temp file to the summary file
+    # Replace the summary file with the temp file in one step, so it is never read half written
     if os.path.isfile(os.path.join(summary_dir, traj_summary_all_temp)):
-        shutil.copy2(os.path.join(summary_dir, traj_summary_all_temp), 
+        os.replace(os.path.join(summary_dir, traj_summary_all_temp), \
             os.path.join(summary_dir, TRAJ_SUMMARY_ALL))
-
-        # Remove the temp file
-        os.remove(os.path.join(summary_dir, traj_summary_all_temp))
 
         print("Saved summary file with all orbits: {:s}".format(TRAJ_SUMMARY_ALL))
 
