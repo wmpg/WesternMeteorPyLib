@@ -299,6 +299,32 @@ def extractPhase1TrajId(file_name):
 
 
 
+def extractPhase1Token(file_name):
+    """ Extract an embedded assignment token from a dispatched phase1 pickle or receipt file name.
+
+    Arguments:
+        file_name: [str] File name or path.
+
+    Return:
+        [str] Extracted assignment token, or None if not present.
+    """
+
+    base = os.path.basename(file_name)
+    if '.pickle-' in base:
+        base = base.split('.pickle-', 1)[0] + '.pickle'
+    if PHASE1_TOKEN_TAG not in base:
+        return None
+
+    after = base.split(PHASE1_TOKEN_TAG, 1)[1]
+    suffix = '_trajectory.pickle'
+    if after.endswith(suffix):
+        return after[:-len(suffix)] or None
+    if after.endswith('.pickle'):
+        return after[:-7] or None
+    return after or None
+
+
+
 def stripDispatchedPhase1Name(file_name):
     """ Strip any embedded trajectory ID and assignment token tags from a dispatched phase1 file name.
 

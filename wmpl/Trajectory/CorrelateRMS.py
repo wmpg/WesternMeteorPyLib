@@ -38,8 +38,8 @@ from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fil
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
-    MAX_REMOTE_CHILD_CAPACITY, makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
-    makeDispatchedCandName, stripDispatchToken
+    MAX_REMOTE_CHILD_CAPACITY, makeDispatchedPhase1Name, extractPhase1TrajId, extractPhase1Token, \
+    stripDispatchedPhase1Name, makeDispatchedCandName, stripDispatchToken
 
 ### CONSTANTS ###
 
@@ -2267,14 +2267,14 @@ class RMSDataHandle(object):
                 queued_traj_ids.add(tid)
 
         processed_dir = os.path.join(self.phase1_dir, 'processed')
-        processed_traj_ids = set()
+        processed_by_tid = {}
         legacy_processed_by_base = {}
         if os.path.isdir(processed_dir):
             try:
                 for fname in os.listdir(processed_dir):
                     tid = extractPhase1TrajId(fname)
                     if tid is not None:
-                        processed_traj_ids.add(tid)
+                        processed_by_tid.setdefault(tid, []).append(fname)
                     else:
                         base_name = fname.split('.pickle-', 1)[0] + '.pickle' if '.pickle-' in fname \
                             else fname
@@ -2282,13 +2282,39 @@ class RMSDataHandle(object):
             except OSError:
                 pass
 
+        receipt_cache = {}
+
+        def _hasCoveringReceipt(traj_id, phase1_name, obs_json, ign_json):
+            """ Check whether an installed receipt covers this trajectory row's current observation set. """
+
+            row_obs = set(json.loads(obs_json or '[]') + json.loads(ign_json or '[]'))
+            cand_files = list(processed_by_tid.get(traj_id, ())) \
+                + list(legacy_processed_by_base.get(phase1_name, ()))
+            for proc_fname in cand_files:
+                if proc_fname not in receipt_cache:
+                    try:
+                        proc_obj = loadPickle(processed_dir, proc_fname)
+                        p_tid = getattr(proc_obj, 'traj_id', None)
+                        p_obs = set((getattr(proc_obj, 'obs_ids', None) or []) \
+                            + (getattr(proc_obj, 'ign_obs_ids', None) or []))
+                        receipt_cache[proc_fname] = (p_tid, p_obs)
+                    except Exception:
+                        receipt_cache[proc_fname] = (None, set())
+                p_tid, p_obs = receipt_cache[proc_fname]
+                if p_tid != traj_id:
+                    continue
+                if (not row_obs) or (not p_obs) or (row_obs <= p_obs):
+                    return True
+            return False
+
         # Recover orphaned remote claims (status=2, remote claim_owner) whose input is missing from all
         #   remote phase1, inprogress, and processed directories (e.g. an interrupted publication, or a
         #   dispatch interrupted before its input was sent, which leaves the input in the local queue)
         remote_rows = self.trajectory_db.dbhandle.execute( \
-            "select traj_id, traj_file_path, claim_owner from trajectories where status=2 and " \
-            "phase_1_only=1 and claim_owner is not NULL and claim_owner not in ('', 'local', 'importing') " \
-            "and jdt_ref>=? and jdt_ref<=?", (jdt_range[0], jdt_range[1])).fetchall()
+            "select traj_id, traj_file_path, claim_owner, obs_ids, ign_obs_ids from trajectories " \
+            "where status=2 and phase_1_only=1 and claim_owner is not NULL " \
+            "and claim_owner not in ('', 'local', 'importing') and jdt_ref>=? and jdt_ref<=?", \
+            (jdt_range[0], jdt_range[1])).fetchall()
         if remote_rows:
             remote_node_map = {}
             if self.remote_data_handler and self.remote_data_handler.initialised:
@@ -2298,10 +2324,11 @@ class RMSDataHandle(object):
                         remote_node_map[rnode.nodename] = rnode.dirpath
 
             node_cache = {}
-            for traj_id, rel_path, owner in remote_rows:
+            for traj_id, rel_path, owner, obs_json, ign_json in remote_rows:
                 traj_file = os.path.join(self.output_dir, rel_path)
                 phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
-                if (traj_id in processed_traj_ids) or ((phase1_name + '_processing') in queued_files):
+                if ((phase1_name + '_processing') in queued_files) \
+                    or _hasCoveringReceipt(traj_id, phase1_name, obs_json, ign_json):
                     continue
 
                 if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
@@ -2335,38 +2362,28 @@ class RMSDataHandle(object):
                     self.trajectory_db.unmarkBeingProcessed(traj_id)
 
         rows = self.trajectory_db.dbhandle.execute( \
-            'select traj_id, traj_file_path from trajectories where status=1 and phase_1_only=1 ' \
-            'and jdt_ref>=? and jdt_ref<=?', (jdt_range[0], jdt_range[1])).fetchall()
+            'select traj_id, traj_file_path, obs_ids, ign_obs_ids from trajectories ' \
+            'where status=1 and phase_1_only=1 and jdt_ref>=? and jdt_ref<=?', \
+            (jdt_range[0], jdt_range[1])).fetchall()
         if not rows:
             return
 
         n_requeued = 0
         progress = ProgressPrinter("  Checking the Monte Carlo queue", total=len(rows), unit="solutions")
-        for traj_id, rel_path in rows:
+        for traj_id, rel_path, obs_json, ign_json in rows:
             progress.update()
 
-            # Skip inputs that are already queued or processed for this specific trajectory ID, before
-            #   reading the trajectory file on the disk
+            # Skip inputs that are already queued or covered by an installed receipt for this trajectory
             traj_file = os.path.join(self.output_dir, rel_path)
             phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
-            if (traj_id in queued_traj_ids) or (traj_id in processed_traj_ids) \
-                or (phase1_name in queued_files) or ((phase1_name + '_processing') in queued_files):
+            if (traj_id in queued_traj_ids) or (phase1_name in queued_files) \
+                or ((phase1_name + '_processing') in queued_files):
                 continue
 
             if (not os.path.isfile(traj_file)) or (time.time() - os.path.getmtime(traj_file) < min_age_s):
                 continue
 
-            # For legacy receipts without an embedded traj_id, inspect only matching base names
-            already_processed = False
-            for proc_fname in legacy_processed_by_base.get(phase1_name, []):
-                try:
-                    proc_obj = loadPickle(processed_dir, proc_fname)
-                    if getattr(proc_obj, 'traj_id', None) == traj_id:
-                        already_processed = True
-                        break
-                except Exception:
-                    pass
-            if already_processed:
+            if _hasCoveringReceipt(traj_id, phase1_name, obs_json, ign_json):
                 continue
 
             try:
@@ -3902,6 +3919,18 @@ class RMSDataHandle(object):
                         self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'stale'), name=fil)
                         continue
 
+                    # Authenticate an unreadable receipt by owner and filename token before releasing a claim
+                    if (not receipt_ok) and self.trajectory_db and (receipt_tid is not None):
+                        fil_tok = extractPhase1Token(fil)
+                        cur_owner, cur_tok = self.trajectory_db.getClaimToken(receipt_tid)
+                        if (cur_owner != node.nodename) \
+                            or ((cur_tok is not None) and (fil_tok != cur_tok)):
+                            log.info("unreadable receipt from an assignment that was taken back: " \
+                                "{:s}".format(fil))
+                            self._quarantineBadUpload(claim_file, os.path.join(rejected_root, \
+                                'phase1_processed'), name=fil)
+                            continue
+
                     # Keep the receipt and its claim/token while its MC folder still awaits installation
                     if (receipt_tid is not None) and ((receipt_tid in deferred_mc_tids) \
                         or self._hasPendingTrajUpload(remote_trajdir, receipt_tid, \
@@ -3959,10 +3988,11 @@ class RMSDataHandle(object):
 
 
 
-    def returnPhase1Input(self, src_path, src_name, only_if_claimed=False):
+    def returnPhase1Input(self, src_path, src_name, only_if_claimed=False, node_name=None):
         """ Take a phase1 input back from a child node to the local phase1 folder, and release the claim taken
-            when it was given to the child. Unloadable files are quarantined and claims are still released via
-            any trajectory ID embedded in the file name.
+            when it was given to the child. Unloadable files are quarantined, and stale leftover inputs whose
+            assignment token, owner, or observation set no longer match the current row are discarded without
+            disturbing the current claim or overwriting newer same-ID inputs.
 
         Arguments:
             src_path: [str] Folder of the input in the node's folder.
@@ -3971,6 +4001,8 @@ class RMSDataHandle(object):
         Keyword arguments:
             only_if_claimed: [bool] Return the file only if its trajectory is currently claimed (status=2),
                 used when draining a node of unknown mode so mode-1 outputs are not touched. False by default.
+            node_name: [str] Name of the child node holding the file, used to verify claim ownership before
+                releasing a claim. None by default.
         """
 
         full_src = os.path.join(src_path, src_name)
@@ -3978,6 +4010,7 @@ class RMSDataHandle(object):
             return
 
         traj_id = None
+        tmp_traj = None
         load_ok = True
         try:
             tmp_traj = loadPickle(src_path, src_name)
@@ -3987,9 +4020,49 @@ class RMSDataHandle(object):
             traj_id = extractPhase1TrajId(src_name)
             log.warning('unloadable phase1 input {}: {}'.format(full_src, e))
 
+        file_token = getattr(tmp_traj, 'assignment_token', None) if load_ok else None
+        if file_token is None:
+            file_token = extractPhase1Token(src_name)
+
+        db_row = None
+        if self.trajectory_db and (traj_id is not None):
+            db_row = self.trajectory_db.dbhandle.execute( \
+                'select status, phase_1_only, claim_owner, claim_token, obs_ids, ign_obs_ids ' \
+                'from trajectories where traj_id=?', (traj_id,)).fetchone()
+
         if only_if_claimed and self.trajectory_db:
-            if (traj_id is None) or (self.trajectory_db.getTrajStatus(traj_id) != 2):
+            if (traj_id is None) or (db_row is None) or (db_row[0] != 2):
                 return
+
+        # Discard a stale input whose assignment, owner, status, or observation set is already obsolete
+        is_stale = False
+        if db_row is not None:
+            status, ph1_only, claim_owner, claim_token, obs_json, ign_json = db_row
+            if (status == 0) or (ph1_only == 0):
+                is_stale = True
+            elif (claim_token is not None) and (file_token != claim_token):
+                is_stale = True
+            elif (status == 2) and (node_name is not None) and (claim_owner is not None) \
+                and (claim_owner != node_name):
+                is_stale = True
+            elif load_ok:
+                tmp_obs = set((getattr(tmp_traj, 'obs_ids', None) or []) \
+                    + (getattr(tmp_traj, 'ign_obs_ids', None) or []))
+                db_obs = set(json.loads(obs_json or '[]') + json.loads(ign_json or '[]'))
+                if tmp_obs and db_obs and (tmp_obs < db_obs):
+                    is_stale = True
+
+        if is_stale:
+            if not load_ok:
+                self._quarantineBadUpload(full_src, os.path.join(self.phase1_dir, 'rejected'), name=src_name)
+            else:
+                log.info("discarding stale phase1 input {:s} without releasing current claim".format( \
+                    src_name))
+                try:
+                    os.remove(full_src)
+                except OSError:
+                    pass
+            return
 
         if not load_ok:
             self._quarantineBadUpload(full_src, os.path.join(self.phase1_dir, 'rejected'), name=src_name)
@@ -3997,23 +4070,30 @@ class RMSDataHandle(object):
                 self.trajectory_db.unmarkBeingProcessed(traj_id)
             return
 
-        # Discard an input whose trajectory was already removed while assigned to the child
-        if self.trajectory_db and (traj_id is not None) \
-            and (self.trajectory_db.getTrajStatus(traj_id) == 0):
-            try:
-                os.remove(full_src)
-            except OSError:
-                pass
-            return
-
-        # Restore the local base name unless another trajectory already occupies that name
+        # Restore the local base name unless another trajectory already occupies that name, and never
+        #   overwrite a newer same-ID payload in the local queue
         targ_name = stripDispatchedPhase1Name(src_name)
         existing_targ = os.path.join(self.phase1_dir, targ_name)
         if os.path.isfile(existing_targ) and (targ_name != src_name):
             try:
                 ex_obj = loadPickle(self.phase1_dir, targ_name)
-                if getattr(ex_obj, 'traj_id', None) not in (None, traj_id):
+                ex_tid = getattr(ex_obj, 'traj_id', None)
+                if ex_tid not in (None, traj_id):
                     targ_name = src_name
+                elif ex_tid == traj_id:
+                    ex_obs = set((getattr(ex_obj, 'obs_ids', None) or []) \
+                        + (getattr(ex_obj, 'ign_obs_ids', None) or []))
+                    tmp_obs = set((getattr(tmp_traj, 'obs_ids', None) or []) \
+                        + (getattr(tmp_traj, 'ign_obs_ids', None) or []))
+                    if (not tmp_obs) or (ex_obs and (not (ex_obs < tmp_obs))):
+                        try:
+                            os.remove(full_src)
+                        except OSError:
+                            pass
+                        if self.trajectory_db and (traj_id is not None) and (db_row is not None) \
+                            and (db_row[0] == 2):
+                            self.trajectory_db.unmarkBeingProcessed(traj_id)
+                        return
             except Exception:
                 targ_name = src_name
 
@@ -4119,7 +4199,8 @@ class RMSDataHandle(object):
                             log.info('{} {}, moving phase1 files'.format(node.nodename, reason))
                             for full_name in files_to_move:
                                 src_path, src_name = os.path.split(full_name)
-                                self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0))
+                                self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0), \
+                                    node_name=node.nodename)
             else:
                 # If the stop file isn't present and the node is idle (both queue and inprogress empty),
                 #   top it up from the local pool
@@ -4236,7 +4317,8 @@ class RMSDataHandle(object):
                     try:
                         if os.stat(full_name).st_mtime < refdt:
                             src_path, src_name = os.path.split(full_name)
-                            self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0))
+                            self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0), \
+                                node_name=node.nodename)
                     except OSError:
                         pass
                 if not hb_fresh:
@@ -4244,7 +4326,8 @@ class RMSDataHandle(object):
                         try:
                             if os.stat(full_name).st_mtime < refdt:
                                 src_path, src_name = os.path.split(full_name)
-                                self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0))
+                                self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0), \
+                                    node_name=node.nodename)
                         except OSError:
                             pass
 

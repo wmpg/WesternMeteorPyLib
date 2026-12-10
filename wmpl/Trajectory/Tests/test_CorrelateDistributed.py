@@ -27,7 +27,7 @@ from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced
 from wmpl.Utils.Pickling import savePickle, loadPickle
 from wmpl.Utils.TrajConversions import datetime2JD
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
-    makeDispatchedPhase1Name, extractPhase1TrajId, stripDispatchedPhase1Name, \
+    makeDispatchedPhase1Name, extractPhase1TrajId, extractPhase1Token, stripDispatchedPhase1Name, \
     makeDispatchedCandName, stripDispatchToken, SOLVER_VERSION_FILE, MIN_SOLVER_VERSION_FILE, \
     VERSION_NOTICE_FILE, OfficialCommitChecker, noticeKey
 from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION
@@ -981,6 +981,9 @@ def testVerboseUploadBadConfigStopFileAndRecall(tmp_path, caplog, monkeypatch):
         '20261201000000_ab12c', token='cafebabe1234')
     assert extractPhase1TrajId(d_ph1_tok) == '20261201000000_ab12c'
     assert extractPhase1TrajId(d_ph1_tok + '-node2') == '20261201000000_ab12c'
+    assert extractPhase1Token(d_ph1_tok) == 'cafebabe1234'
+    assert extractPhase1Token(d_ph1_tok + '-node2') == 'cafebabe1234'
+    assert extractPhase1Token(d_ph1) is None
     assert stripDispatchedPhase1Name(d_ph1_tok) == '20261201_000000.000_CA_trajectory.pickle'
     d_cand = makeDispatchedCandName('20261201_000000_000000_CA_12345678_c.pickle', token='deadbeef')
     assert stripDispatchToken(d_cand) == '20261201_000000_000000_CA_12345678_c.pickle'
@@ -3847,6 +3850,155 @@ def testActivePollingRefreshesHeartbeatAndPreventsReclamation(tmp_path, monkeypa
     dh.checkAndRedistribCands(wait_time=6)
     assert os.path.isfile(inprog_file)
     assert dh.trajectory_db.getClaimToken('T_LONGMC') == ('node2', tok)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testStaleReturnedPhase1InputDoesNotClearNewerClaimOrOverwriteSuperset(tmp_path):
+    """ Codex P2 on ae731d5a: stopping an older node holding a leftover phase1 input must not clear a newer
+        claim/token on another node or overwrite a richer local same-ID payload.
+    """
+
+    base = str(tmp_path)
+    home_a = _makeNodeHome(base, 'nodeA')
+    home_b = _makeNodeHome(base, 'nodeB')
+    dh = _makeParent(base, [('nodeA', home_a, 200, 2), ('nodeB', home_b, 200, 2)])
+
+    jdt = 2461009.5
+    longname = '20261209_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    obs_ab = ['o1', 'o2']
+    obs_abc = ['o1', 'o2', 'o3']
+
+    # Trajectory is now augmented (A/B/C) and claimed by nodeB with token tok_b
+    _addTrajRow(dh, 'T_STALE_RET', jdt, status=2, phase_1_only=1, obs_ids=obs_abc, \
+        claim_owner='nodeB', claim_token='tok_b')
+
+    # Leftover A/B input with old token tok_a still sits in nodeA's inprogress folder
+    old_traj = _fakeTraj('T_STALE_RET', longname, jdt_ref=jdt, obs_ids=obs_ab)
+    old_traj.assignment_token = 'tok_a'
+    old_disp = makeDispatchedPhase1Name(name, 'T_STALE_RET', token='tok_a')
+    inprog_a = os.path.join(home_a, 'files', 'phase1', 'inprogress')
+    savePickle(old_traj, inprog_a, old_disp)
+
+    # Stop nodeA and run redistribution: old input is discarded and nodeB's claim/token stay intact
+    open(os.path.join(home_a, 'files', 'stop'), 'w').close()
+    dh.checkAndRedistribCands()
+    assert not os.path.exists(os.path.join(inprog_a, old_disp))
+    assert not os.path.exists(os.path.join(dh.phase1_dir, name))
+    assert dh.trajectory_db.getClaimToken('T_STALE_RET') == ('nodeB', 'tok_b')
+    assert dh.trajectory_db.getTrajStatus('T_STALE_RET') == 2
+
+    # Even if an older subset input returns while a richer same-ID payload sits locally, keep the richer one
+    dh.trajectory_db.dbhandle.execute( \
+        "update trajectories set status=1, claim_owner=NULL, claim_token=NULL where traj_id='T_STALE_RET'")
+    dh.trajectory_db.dbhandle.commit()
+    new_traj = _fakeTraj('T_STALE_RET', longname, jdt_ref=jdt, obs_ids=obs_abc)
+    savePickle(new_traj, dh.phase1_dir, name)
+    savePickle(old_traj, inprog_a, old_disp)
+    dh.returnPhase1Input(inprog_a, old_disp, node_name='nodeA')
+    assert not os.path.exists(os.path.join(inprog_a, old_disp))
+    assert set(loadPickle(dh.phase1_dir, name).obs_ids) == set(obs_abc)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testUnreadableReceiptMustMatchOwnerAndTokenBeforeReleasingClaim(tmp_path):
+    """ Codex P2 on ae731d5a: an unreadable receipt from an older node or token must be quarantined without
+        clearing the current owner's claim/token, while one matching owner and token still releases it.
+    """
+
+    base = str(tmp_path)
+    home_old = _makeNodeHome(base, 'oldnode')
+    home_new = _makeNodeHome(base, 'newnode')
+    dh = _makeParent(base, [('oldnode', home_old, 200, 2), ('newnode', home_new, 200, 2)])
+
+    jdt = 2461010.5
+    name = '20261210_010000.000_CA_trajectory.pickle'
+    _addTrajRow(dh, 'T_BADREC', jdt, status=2, phase_1_only=1, obs_ids=['o1', 'o2'], \
+        claim_owner='newnode', claim_token='current')
+
+    # Corrupt receipt on oldnode (wrong owner & old token) must NOT touch newnode's live claim
+    old_rec = makeDispatchedPhase1Name(name, 'T_BADREC', token='oldtok')
+    old_rec_path = os.path.join(home_old, 'files', 'phase1', 'processed', old_rec)
+    with open(old_rec_path, 'wb') as f:
+        f.write(b'not a pickle')
+
+    # Corrupt receipt on newnode with wrong token also must NOT touch newnode's live claim
+    wrong_tok_rec = makeDispatchedPhase1Name(name, 'T_BADREC', token='wrongtok')
+    wrong_tok_path = os.path.join(home_new, 'files', 'phase1', 'processed', wrong_tok_rec)
+    with open(wrong_tok_path, 'wb') as f:
+        f.write(b'not a pickle')
+
+    dh.moveUploadedData()
+    assert not os.path.exists(old_rec_path)
+    assert not os.path.exists(wrong_tok_path)
+    assert dh.trajectory_db.getClaimToken('T_BADREC') == ('newnode', 'current')
+    assert dh.trajectory_db.getTrajStatus('T_BADREC') == 2
+
+    # Corrupt receipt on newnode matching the current token releases the claim and is quarantined
+    cur_rec = makeDispatchedPhase1Name(name, 'T_BADREC', token='current')
+    cur_rec_path = os.path.join(home_new, 'files', 'phase1', 'processed', cur_rec)
+    with open(cur_rec_path, 'wb') as f:
+        f.write(b'not a pickle')
+
+    dh.moveUploadedData()
+    assert not os.path.exists(cur_rec_path)
+    assert dh.trajectory_db.getTrajStatus('T_BADREC') == 1
+    assert dh.trajectory_db.getClaimToken('T_BADREC') == (None, None)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testAugmentedSameIdRequeuesDespiteOlderSubsetReceipt(tmp_path):
+    """ Codex P2 on ae731d5a: an older A/B completion receipt sharing the same traj_id must not suppress
+        requeueMissingPhase1Inputs() for an augmented A/B/C trajectory whose phase1 input was never queued.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+
+    jdt = 2461011.5
+    longname = '20261211_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', longname, \
+        '20261211_010000_trajectory.pickle')
+    obs_ab = ['o1', 'o2']
+    obs_abc = ['o1', 'o2', 'o3']
+
+    # Install an old A/B receipt in phase1/processed/ for T_AUG
+    proc_dir = os.path.join(dh.phase1_dir, 'processed')
+    os.makedirs(proc_dir, exist_ok=True)
+    old_rec_name = makeDispatchedPhase1Name(name, 'T_AUG', token='tok1') + '-node2'
+    savePickle(_fakeTraj('T_AUG', longname, jdt_ref=jdt, obs_ids=obs_ab), proc_dir, old_rec_name)
+
+    # Save augmented A/B/C trajectory on disk and record status=1, phase_1_only=1 with no queued input
+    out_dir = os.path.join(dh.output_dir, os.path.dirname(rel))
+    savePickle(_fakeTraj('T_AUG', longname, jdt_ref=jdt, obs_ids=obs_abc), out_dir, os.path.basename(rel))
+    old_mtime = time.time() - 3600
+    os.utime(os.path.join(out_dir, os.path.basename(rel)), (old_mtime, old_mtime))
+    _addTrajRow(dh, 'T_AUG', jdt, status=1, phase_1_only=1, rel_path=rel, obs_ids=obs_abc)
+
+    # Requeue must recognize that the installed receipt only covers A/B and queue A/B/C
+    dh.requeueMissingPhase1Inputs([jdt - 0.5, jdt + 0.5], min_age_s=60)
+    assert os.path.isfile(os.path.join(dh.phase1_dir, name))
+    assert set(loadPickle(dh.phase1_dir, name).obs_ids) == set(obs_abc)
+
+    # Once a receipt covering A/B/C is installed, requeue must NOT queue T_AUG again
+    os.remove(os.path.join(dh.phase1_dir, name))
+    new_rec_name = makeDispatchedPhase1Name(name, 'T_AUG', token='tok2') + '-node2'
+    savePickle(_fakeTraj('T_AUG', longname, jdt_ref=jdt, obs_ids=obs_abc), proc_dir, new_rec_name)
+    dh.requeueMissingPhase1Inputs([jdt - 0.5, jdt + 0.5], min_age_s=60)
+    assert not os.path.exists(os.path.join(dh.phase1_dir, name))
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

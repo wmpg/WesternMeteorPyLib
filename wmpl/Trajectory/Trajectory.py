@@ -6464,7 +6464,10 @@ class Trajectory(object):
             l_bfgs_b_cutoff: [int] Number of stations from which the legacy timing fit uses the L-BFGS-B
                 method. 5 by default.
             parentlogger: [logging.Logger] Logger of the caller to log to. None by default, in which case
-                this module's logger is used.
+                this module's logger is used with a single stdout handler attached once. Only the logger name
+                is stored on the instance (resolved via the self.log property) so the logger itself stays out
+                of the instance dictionary for JSON serialization and deep copying, and without rebinding the
+                module global.
             meteor_refraction: [bool] Raise the measurements, which had the refraction of a star removed, to
                 the refraction of a meteor at its distance, which the first line of the least squares
                 line-of-sight fit gives (see meteorRefraction). The astrometry of a star-calibrated camera
@@ -6476,21 +6479,14 @@ class Trajectory(object):
 
         """
 
-        # Use the caller's logger if one was given, otherwise this module's own. Only its name is
-        #   stored, and self.log resolves it (see the property below): the logger itself must not go
-        #   into the instance dictionary, because it is neither JSON-serialisable nor deep-copyable,
-        #   and toJson() converts that dictionary wholesale. Storing the name rather than rebinding
-        #   the module global also means one Trajectory cannot redirect the logging of every other
-        #   Trajectory in the process
+        # Store only the logger name, using the caller's logger if given or this module's logger otherwise
         if parentlogger:
             self.logger_name = parentlogger.name
 
         else:
             self.logger_name = log.name
 
-            # Without a parent logger, log to the console. The handler is attached only once: adding
-            #   one per construction would repeat every line as many times as there are Trajectory
-            #   objects
+            # Attach a single console handler when logging with this module's logger
             if not log.handlers:
                 console_handler = logging.StreamHandler(sys.stdout)
                 log_formatter = logging.Formatter()
