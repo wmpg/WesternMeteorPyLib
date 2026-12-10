@@ -158,9 +158,9 @@ The parent takes work back from a child in these cases:
 A child may still finish and upload work which was taken back. To avoid wasting time on reclaimed
 work, a child checks over SFTP that its input is still in `inprogress/` on the parent before
 starting each item, between Monte Carlo batches (at most every 30 s), and before saving a finished
-Monte Carlo solution. If the parent has removed the file from `inprogress/`, the child drops the
-local input without writing results or a receipt. Brief connection failures do not cancel active
-work.
+Monte Carlo solution, refreshing the child's `heartbeat` whenever the input is still active. If the
+parent has removed the file, the child drops the local input without writing results or a receipt.
+Brief connection failures do not cancel active work.
 
 If a child still finishes and uploads work which was taken back (for example, during a network
 outage), the parent tells such results apart with a random token given to every simple solution it

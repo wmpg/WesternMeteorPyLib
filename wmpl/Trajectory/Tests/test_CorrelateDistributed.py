@@ -627,7 +627,8 @@ def testStaleReceiptDoesNotDeleteNewerVersionOrBlockRequeue(tmp_path, monkeypatc
     # Dispatch A to node2 and let child download A (moves to inprogress/)
     _addTrajRow(dh, 'A', 2461000.5)
     dh.saveCandOrTraj(_fakeTraj('A', longname), name, 'phase1')
-    disp_a = makeDispatchedPhase1Name(name, 'A')
+    _, tok_a = dh.trajectory_db.getClaimToken('A')
+    disp_a = makeDispatchedPhase1Name(name, 'A', token=tok_a)
     assert os.path.isfile(os.path.join(node_q, disp_a))
 
     rh, cout = _makeChild(base, 'node2', home)
@@ -646,7 +647,8 @@ def testStaleReceiptDoesNotDeleteNewerVersionOrBlockRequeue(tmp_path, monkeypatc
     dh.trajectory_db.dbhandle.execute("update trajectories set status=0, jdt_ref=jdt_ref-1 where traj_id='A'")
     _addTrajRow(dh, 'B', 2461000.5)
     dh.saveCandOrTraj(_fakeTraj('B', longname), name, 'phase1')
-    disp_b = makeDispatchedPhase1Name(name, 'B')
+    _, tok_b = dh.trajectory_db.getClaimToken('B')
+    disp_b = makeDispatchedPhase1Name(name, 'B', token=tok_b)
     assert os.path.isfile(os.path.join(node_q, disp_b))
     assert dh.trajectory_db.getTrajStatus('B') == 2
 
@@ -671,7 +673,9 @@ def testStaleReceiptDoesNotDeleteNewerVersionOrBlockRequeue(tmp_path, monkeypatc
         '20261201_000000_trajectory.pickle'),))
     dh.trajectory_db.dbhandle.commit()
     dh.requeueMissingPhase1Inputs([2461000.0, 2461001.0])
-    assert os.path.isfile(os.path.join(node_q, disp_b)) or os.path.isfile(os.path.join(dh.phase1_dir, name))
+    _, tok_b2 = dh.trajectory_db.getClaimToken('B')
+    disp_b2 = makeDispatchedPhase1Name(name, 'B', token=tok_b2)
+    assert os.path.isfile(os.path.join(node_q, disp_b2)) or os.path.isfile(os.path.join(dh.phase1_dir, name))
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
@@ -733,7 +737,8 @@ def testReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
     long_a = name_a[:-18]
     _addTrajRow(dh, 'A', 2461000.5)
     dh.saveCandOrTraj(_fakeTraj('A', long_a), name_a, 'phase1')
-    disp_a = makeDispatchedPhase1Name(name_a, 'A')
+    _, tok_a = dh.trajectory_db.getClaimToken('A')
+    disp_a = makeDispatchedPhase1Name(name_a, 'A', token=tok_a)
 
     # Local mode-2 restart clears local claims only, NOT node2's claim
     _addTrajRow(dh, 'LOC', 2461000.4, status=2, claim_owner='local')
@@ -765,10 +770,11 @@ def testReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
     _addTrajRow(dh, 'C', 2461000.7)
     dh.saveCandOrTraj(_fakeTraj('C', '20261201_010000.000_CA', 2461000.7), \
         '20261201_010000.000_CA_trajectory.pickle', 'phase1')
+    _, tok_c = dh.trajectory_db.getClaimToken('C')
     rh.collectRemoteData('phase1', cout)
     receipts = open(os.path.join(cout, 'processed_phase1.txt')).read().split()
     assert disp_a in receipts
-    assert makeDispatchedPhase1Name('20261201_010000.000_CA_trajectory.pickle', 'C') in receipts
+    assert makeDispatchedPhase1Name('20261201_010000.000_CA_trajectory.pickle', 'C', token=tok_c) in receipts
     assert disp_a not in os.listdir(os.path.join(cout, 'phase1'))
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
@@ -788,7 +794,8 @@ def testReceiptIsSavedBeforeTheRemoteInputIsMoved(tmp_path, monkeypatch):
     name_a = '20261201_000000.000_CA_trajectory.pickle'
     _addTrajRow(dh, 'A', 2461000.5)
     dh.saveCandOrTraj(_fakeTraj('A', name_a[:-18]), name_a, 'phase1')
-    disp_a = makeDispatchedPhase1Name(name_a, 'A')
+    _, tok_a = dh.trajectory_db.getClaimToken('A')
+    disp_a = makeDispatchedPhase1Name(name_a, 'A', token=tok_a)
 
     # The child stops right after the remote input is moved
     rename = FakeSFTP.rename
@@ -970,6 +977,11 @@ def testVerboseUploadBadConfigStopFileAndRecall(tmp_path, caplog, monkeypatch):
     assert extractPhase1TrajId(d_ph1) == '20261201000000_ab12c'
     assert extractPhase1TrajId(d_ph1 + '-node2') == '20261201000000_ab12c'
     assert stripDispatchedPhase1Name(d_ph1) == '20261201_000000.000_CA_trajectory.pickle'
+    d_ph1_tok = makeDispatchedPhase1Name('20261201_000000.000_CA_trajectory.pickle', \
+        '20261201000000_ab12c', token='cafebabe1234')
+    assert extractPhase1TrajId(d_ph1_tok) == '20261201000000_ab12c'
+    assert extractPhase1TrajId(d_ph1_tok + '-node2') == '20261201000000_ab12c'
+    assert stripDispatchedPhase1Name(d_ph1_tok) == '20261201_000000.000_CA_trajectory.pickle'
     d_cand = makeDispatchedCandName('20261201_000000_000000_CA_12345678_c.pickle', token='deadbeef')
     assert stripDispatchToken(d_cand) == '20261201_000000_000000_CA_12345678_c.pickle'
     assert stripDispatchToken(d_cand + '-node1') == '20261201_000000_000000_CA_12345678_c.pickle'
@@ -1959,7 +1971,8 @@ def testIdleChildReceivesLastQueuedItem(tmp_path):
     dh.checkAndRedistribCands()
 
     node_q = os.path.join(home2, 'files', 'phase1')
-    assert os.path.isfile(os.path.join(node_q, makeDispatchedPhase1Name(name, 'TR_LAST')))
+    _, tok_last = dh.trajectory_db.getClaimToken('TR_LAST')
+    assert os.path.isfile(os.path.join(node_q, makeDispatchedPhase1Name(name, 'TR_LAST', token=tok_last)))
     assert not os.path.isfile(os.path.join(dh.phase1_dir, name))
     assert dh.trajectory_db.getTrajStatus('TR_LAST') == 2
 
@@ -3640,3 +3653,201 @@ def testChildCancellationBeforeInputAndDuringMC(tmp_path, monkeypatch):
     assert tc_run.run(mcmode=MCMODE_PHASE1) == 0
     assert not os.path.exists(local_cand)
     assert os.listdir(os.path.join(dh.candidate_dir, 'processed')) == []
+
+
+
+def testRedispatchedPhase1GetsUniqueFilenameOnSameChild(tmp_path, monkeypatch):
+    """ Codex P2 on 0e1775f0: recalling a phase1 input and re-dispatching the same traj_id to the same child
+        while the old local copy remains must use an assignment-unique filename so download, cancellation,
+        and stale upload cleanup never collide.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    rh, cout = _makeChild(base, 'node2', home)
+    files_dir = os.path.join(home, 'files')
+
+    jdt = 2461006.5
+    longname = '20261206_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    _addTrajRow(dh, 'T_REASSIGN', jdt, status=1, phase_1_only=1, obs_ids=['o1', 'o2'])
+
+    # First dispatch and download onto node2
+    dh.saveCandOrTraj(_fakeTraj('T_REASSIGN', longname, jdt_ref=jdt, obs_ids=['o1', 'o2']), name, 'phase1')
+    _, tok1 = dh.trajectory_db.getClaimToken('T_REASSIGN')
+    disp1 = makeDispatchedPhase1Name(name, 'T_REASSIGN', token=tok1)
+    assert rh.collectRemoteData('phase1', cout) is True
+    assert os.path.isfile(os.path.join(cout, 'phase1', disp1))
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', 'inprogress', disp1))
+
+    # Recall via stale timeout while old local copy remains on node2, then re-dispatch to node2
+    old = time.time() - 7*3600
+    os.utime(os.path.join(files_dir, 'phase1', 'inprogress', disp1), (old, old))
+    os.utime(os.path.join(files_dir, HEARTBEAT_FILE), (old, old))
+    dh.checkAndRedistribCands(wait_time=6)
+    dh.checkAndRedistribCands(wait_time=6)
+
+    _, tok2 = dh.trajectory_db.getClaimToken('T_REASSIGN')
+    assert tok2 and (tok2 != tok1)
+    disp2 = makeDispatchedPhase1Name(name, 'T_REASSIGN', token=tok2)
+    assert disp2 != disp1
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', disp2))
+
+    # Cancellation check distinguishes the old assignment from the new one
+    assert rh.isInputStillInProgress('phase1', disp1) is False
+    assert rh.isInputStillInProgress('phase1', disp2) is True
+
+    # Child downloads the replacement without skipping it as already_local
+    assert rh.collectRemoteData('phase1', cout) is True
+    assert os.path.isfile(os.path.join(cout, 'phase1', disp2))
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', 'inprogress', disp2))
+
+    # Even if the old copy finishes and uploads its stale receipt, the new remote input survives intact
+    old_local = os.path.join(cout, 'phase1', disp1)
+    os.rename(old_local, os.path.join(cout, 'phase1', 'processed', disp1))
+    rh.uploadToRemote(cout, db_names=())
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', 'inprogress', disp2))
+
+    dh.moveUploadedData()
+    assert dh.trajectory_db.getClaimToken('T_REASSIGN') == ('node2', tok2)
+    assert os.path.isfile(os.path.join(files_dir, 'rejected', 'stale', disp1))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testDatabaseErrorDuringMCUpdateRetainsUploadAndRecovers(tmp_path, monkeypatch):
+    """ Codex P2 on 0e1775f0: a transient SQLite failure in updateTrajectoryAfterMC() must retain the
+        installed trajectory, uploaded folder, claim/token, and pending receipt so the next pass recovers.
+    """
+
+    import wmpl.Trajectory.CorrelateDB as cdb_mod
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(cdb_mod, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    dh.remote_data_handler.nodes[-1].capacity = 0
+    files_dir = os.path.join(home, 'files')
+
+    jdt = 2461007.5
+    longname = '20261207_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    rel = os.path.join('trajectories', '2026', '202612', '20261207', longname, \
+        '20261207_010000_trajectory.pickle')
+    _addTrajRow(dh, 'T_DBERR', jdt, status=1, phase_1_only=1, rel_path=rel, obs_ids=['o1', 'o2'])
+
+    dh.saveCandOrTraj(_fakeTraj('T_DBERR', longname, jdt_ref=jdt, obs_ids=['o1', 'o2']), name, 'phase1')
+    _, tok = dh.trajectory_db.getClaimToken('T_DBERR')
+    disp_name = makeDispatchedPhase1Name(name, 'T_DBERR', token=tok)
+
+    mc_traj = _fakeTraj('T_DBERR', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=False)
+    mc_traj.assignment_token = tok
+    mc_traj.state_vect_mini = np.array([0.0, 0.0, 6471000.0])
+    mc_traj.radiant_eci_mini = np.array([0.0, 0.0, 1.0])
+    mc_traj.v_init = 30000.0
+    mc_traj.v_avg = 29000.0
+    mc_traj.rbeg_lat = 0.7
+    mc_traj.rbeg_lon = -1.4
+    mc_traj.rbeg_ele = 100000.0
+    mc_traj.rbeg_jd = jdt
+    mc_traj.rend_lat = 0.7
+    mc_traj.rend_lon = -1.4
+    mc_traj.rend_ele = 85000.0
+    mc_traj.rend_jd = jdt + 0.5/86400.0
+    mc_traj.gravity_factor = 0.0
+    mc_traj.v0z = -20000.0
+
+    up_dir = os.path.join(files_dir, 'trajectories', longname)
+    os.makedirs(up_dir, exist_ok=True)
+    savePickle(mc_traj, up_dir, '20261207_010000_trajectory.pickle')
+    open(os.path.join(up_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    rec_traj = _fakeTraj('T_DBERR', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
+    rec_traj.assignment_token = tok
+    savePickle(rec_traj, os.path.join(files_dir, 'phase1', 'processed'), disp_name)
+
+    # Pass 1: simulate a transient SQLite lock error exhausting retries during updateTrajectoryAfterMC
+    orig_con = dh.trajectory_db.dbhandle
+
+    class _LockedDB(object):
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().lower().startswith('update trajectories set jdt_ref='):
+                raise sqlite3.OperationalError('database is locked')
+            return orig_con.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(orig_con, name)
+
+    dh.trajectory_db.dbhandle = _LockedDB()
+    dh.moveUploadedData(verbose=False)
+    dh.trajectory_db.dbhandle = orig_con
+
+    assert dh.trajectory_db.last_mc_update_error is True
+    assert os.path.isdir(up_dir)
+    assert os.path.isfile(os.path.join(dh.output_dir, rel))
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', 'processed', disp_name))
+    assert dh.trajectory_db.getClaimToken('T_DBERR') == ('node2', tok)
+    assert dh.trajectory_db.getTrajStatus('T_DBERR') == 2
+
+    # Pass 2: database healthy again -> commits cleanly and finalizes the receipt
+    dh.moveUploadedData(verbose=False)
+
+    assert not os.path.exists(up_dir)
+    assert os.path.isfile(os.path.join(dh.output_dir, rel))
+    assert len(os.listdir(os.path.join(dh.phase1_dir, 'processed'))) == 1
+    assert dh.trajectory_db.getClaimToken('T_DBERR') == (None, None)
+    row = dh.trajectory_db.dbhandle.execute( \
+        "select status, phase_1_only from trajectories where traj_id='T_DBERR'").fetchone()
+    assert row == (1, 0)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testActivePollingRefreshesHeartbeatAndPreventsReclamation(tmp_path, monkeypatch):
+    """ Codex P2 on 0e1775f0: successful active-input polling over SFTP refreshes the child heartbeat so a
+        long Monte Carlo run exceeding wait_time is not reclaimed while actively polling.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    rh, cout = _makeChild(base, 'node2', home)
+    files_dir = os.path.join(home, 'files')
+
+    jdt = 2461008.5
+    longname = '20261208_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    _addTrajRow(dh, 'T_LONGMC', jdt, status=1, phase_1_only=1, obs_ids=['o1', 'o2'])
+    dh.saveCandOrTraj(_fakeTraj('T_LONGMC', longname, jdt_ref=jdt, obs_ids=['o1', 'o2']), name, 'phase1')
+    _, tok = dh.trajectory_db.getClaimToken('T_LONGMC')
+    disp_name = makeDispatchedPhase1Name(name, 'T_LONGMC', token=tok)
+
+    assert rh.collectRemoteData('phase1', cout) is True
+    inprog_file = os.path.join(files_dir, 'phase1', 'inprogress', disp_name)
+    hb_file = os.path.join(files_dir, HEARTBEAT_FILE)
+
+    # Backdate both the inprogress file and heartbeat past the 6-hour reclamation timeout
+    old = time.time() - 7*3600
+    os.utime(inprog_file, (old, old))
+    os.utime(hb_file, (old, old))
+
+    # Active poll confirms the file and refreshes the heartbeat so reclamation leaves the job untouched
+    assert rh.isInputStillInProgress('phase1', disp_name) is True
+    assert os.stat(hb_file).st_mtime > (time.time() - 60)
+    dh.checkAndRedistribCands(wait_time=6)
+    assert os.path.isfile(inprog_file)
+    assert dh.trajectory_db.getClaimToken('T_LONGMC') == ('node2', tok)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

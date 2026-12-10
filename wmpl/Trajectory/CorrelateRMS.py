@@ -1401,6 +1401,14 @@ class RMSDataHandle(object):
     def _updateTrajectoryDatabase(self, dt_range=None, verbose=False):
         """ Match the trajectory database to the disk, see updateTrajectoryDatabase().
 
+        The paths returned by getTrajBasics() already have output_dir joined onto them and must be used
+        directly (re-joining a relative output_dir would double the prefix and delete every row). Next,
+        the method removes duplicate trajectories and resolves overlapping observation sets arising from
+        distributed runs (excluding legacy rows with integer observation IDs, keeping the trajectory with
+        more observations, and unpairing non-shared observations so the next pass can merge or re-pair
+        them). Finally, it scans YYYY/YYYYMM/YYYYMMDD folders on disk for trajectories not yet in the
+        database, such as distributed or phase-2 results whose reference time shifted.
+
         Keyword arguments:
             dt_range: [list] Range of (beg, end) datetime objects to check. None by default.
             verbose: [bool] Log added trajectories. False by default.
@@ -1458,9 +1466,7 @@ class RMSDataHandle(object):
                 ph1_path = os.path.join(self.phase1_dir, '{}_trajectory.pickle'.format( \
                     os.path.split(ph1_path)[1]))
 
-                # GetTrajBasics has already joined output_dir onto the stored path, so use it as it is.
-                #   Joining output_dir again is harmless for an absolute output_dir but doubles a relative
-                #   one (data/data/trajectories/...), so every trajectory looks missing and is deleted
+                # Use the path already joined with output_dir by getTrajBasics()
                 traj_path = traj['traj_file_path']
                 if not os.path.isfile(traj_path) and not os.path.isfile(ph1_path):
 
@@ -1481,12 +1487,7 @@ class RMSDataHandle(object):
         progress.finish()
         log.info('  removed {} deleted trajectories'.format(i))
 
-        #
-        # Now look for duplicate trajectories and ones with shared observations. In theory these should not
-        #   exist but its possible for them to arise because during distributed calculations, candidates may
-        #   be found before the last solver run has completed
-        #
-        # Lambda to use to find traj with common obs
+        # Helper to detect trajectories sharing at least one string observation ID
         def atleastOneObs(obs_ids, next_obs_ids):
             if obs_ids is None or next_obs_ids is None:
                 return False
@@ -1498,9 +1499,7 @@ class RMSDataHandle(object):
 
         log.info("  Looking for duplicate trajectories...")
 
-        # Create a dataframe and sort it by date. Duplicates will almost always have very similar dates
-        #   refresh the traj_list first to avoid operating on already-removed trajectories
-
+        # Refresh the trajectory list before checking duplicates so already-removed rows are skipped
         traj_list = self.trajectory_db.getTrajBasics(self.output_dir, jdt_range)
         traj_df = pd.DataFrame(traj_list)
 
@@ -1512,11 +1511,7 @@ class RMSDataHandle(object):
             # Sort by date
             traj_df.sort_values(by='jdt_ref', inplace=True, ignore_index=True)
 
-            # During candidate finding, the solver attempts to add new observations to existing trajectories.
-            #   If the target is a legacy trajectory without obs_ids, the solver assigns simple numerical IDs
-            #   rather than true observation ids, which are strings. We can't process these legacy values
-            #   safely here so exclude them
-
+            # Exclude legacy rows whose observation IDs are integers rather than string IDs
             traj_df['validrow'] = traj_df.apply(lambda row: len(row.obs_ids) > 0 \
                 and not isinstance(row.obs_ids[0], int), axis=1)
             traj_df = traj_df[traj_df.validrow]
@@ -1544,9 +1539,7 @@ class RMSDataHandle(object):
             traj_df['traj_path_next'] = second_df.traj_file_path
             removed_ids = set()
 
-            # Get a list of any trajectories with exactly the same observations.
-            #   Then remove whichever one isn't on disk
-
+            # Remove duplicate trajectories that have identical observation sets
             log.info('  - looking for exact matches by observation id')
             same_obs = traj_df.query('obs_ids == obs_ids_next')
             for idx, rw in same_obs.iterrows():
@@ -1556,8 +1549,7 @@ class RMSDataHandle(object):
                     traj_df.drop(idx, inplace=True)
                     continue
 
-                # First check that both trajectories exist on disk. If either traj doesn't exist on disk
-                #   remove it from the database and move onto the next row
+                # Remove any trajectory in the pair that no longer exists on disk
                 if not os.path.isfile(rw.traj_file_path):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id))
                     self.trajectory_db.removeTrajectoryById(rw.traj_id)
@@ -1574,9 +1566,7 @@ class RMSDataHandle(object):
                 # If we get here, both trajectories exist on disk
 
                 if rw.traj_file_path == rw.traj_path_next:
-                    # If the locations are the same, then one trajectory overwrote the other.
-                    #   So, load the trajectory from disk, check its traj_id and remove the other
-                    #   one from the database
+                    # Keep the trajectory ID stored on disk when both rows point to the same file
                     traj1 = loadPickle(*os.path.split(rw.traj_file_path))
                     if traj1.traj_id == rw.traj_id:
                         remove_id = rw.traj_id_next
@@ -1604,11 +1594,7 @@ class RMSDataHandle(object):
                 traj_df.drop(idx, inplace=True)
 
             if not traj_df.empty:
-                # If we still have some data, look for trajectories which share at least one observation.
-                #   These are candidates for being merged. So we keep the trajectory with most observations,
-                #   and unpair the non-shared ones in the other before deleting it. In theory, the next pass
-                #   will identify the unpaired obs as possibly to add to the remaining trajectory. At worst it
-                #   will identify the unpaired obs as a potential new candidate
+                # Resolve trajectories sharing observations by keeping the larger one and unpairing the rest
                 tmpdf = traj_df.apply(lambda row: atleastOneObs(row.obs_ids, row.obs_ids_next), axis=1)
                 if tmpdf.empty or len(tmpdf.shape) > 1:
                     log.info('  - no mergeable events to analyse')
@@ -1658,10 +1644,7 @@ class RMSDataHandle(object):
                             self.removePhase1Input(remove_path)
 
 
-        # Finally, scan the disk for trajectories that need to be added to the database.
-        #   These can arise during distributed processing or phase2 analysis if the jdt_ref changes
-        #   significantly
-
+        # Scan the disk for trajectories that are not yet recorded in the database
         log.info("  Adding found trajectories from: " + traj_dir_path)
         counter = 0
 
@@ -1679,8 +1662,7 @@ class RMSDataHandle(object):
         #   holds a single trajectory pickle
         known_dirs = set(rel_path.rsplit('/', 1)[0] for rel_path in known_paths)
 
-        # Construct a list of all directory paths to visit. The trajectory directories are sorted in
-        #   YYYY/YYYYMM/YYYYMMDD, so visit them in that order to check if they are in the datetime range
+        # Track visited trajectory directories within the scan range
         dir_paths = set()
 
         start_time = datetime.datetime.now()
@@ -2454,7 +2436,9 @@ class RMSDataHandle(object):
     def updateTrajectoryAfterMC(self, traj, verbose=False):
         """ Point the database row of a trajectory at its Monte Carlo solution, whose folder may have a new
             name if the run shifted the reference time. The update is atomic on status in (1, 2) so a
-            trajectory removed concurrently is never resurrected; otherwise the solution is discarded.
+            trajectory removed concurrently is never resurrected; a genuinely superseded solution is
+            discarded while a transient database error leaves the files on disk and sets
+            self.last_mc_update_error to True for retry.
 
         Arguments:
             traj: [Trajectory object] Monte Carlo solution, already saved.
@@ -2463,6 +2447,7 @@ class RMSDataHandle(object):
             [bool] True if the solution was kept.
         """
 
+        self.last_mc_update_error = False
         if self.trajectory_db is None:
             return True
 
@@ -2472,8 +2457,14 @@ class RMSDataHandle(object):
         if self.trajectory_db.updateTrajectoryAfterMC(traj_reduced, verbose=verbose):
             return True
 
-        # A superseded solution is discarded. Its folder is removed only if it still holds this trajectory,
-        #   as a rebuilt trajectory may use the same folder
+        # Preserve installed files when the update failed due to a database error rather than supersession
+        if getattr(self.trajectory_db, 'last_mc_update_error', False):
+            self.last_mc_update_error = True
+            log.warning("{:s} could not be updated in the database after MC, keeping files for " \
+                "retry".format(str(traj.traj_id)))
+            return False
+
+        # Remove a superseded solution folder only if it still holds this trajectory ID
         traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
         log.info("{:s} was removed during the Monte Carlo run, discarding it".format(str(traj.traj_id)))
         traj_file = os.path.join(traj_dir, traj.file_name + '_trajectory.pickle')
@@ -3720,7 +3711,16 @@ class RMSDataHandle(object):
                     #   remotely imported phase1 row now that its files are installed on disk
                     if not is_ph1:
                         uploaded_traj.traj_file_path = os.path.join(targ_path, pickle_names[0])
-                        self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
+                        mc_updated = self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
+                        if (not mc_updated) and getattr(self, 'last_mc_update_error', False):
+                            log.warning("unable to commit {:s} to the database, will retry later".format( \
+                                traj))
+                            deferred_mc_tids.add(uploaded_traj.traj_id)
+                            try:
+                                os.rename(claim_path, src_path)
+                            except OSError:
+                                pass
+                            continue
                     else:
                         self.trajectory_db.activateImportedTrajectory(uploaded_traj.traj_id)
 
@@ -4190,7 +4190,7 @@ class RMSDataHandle(object):
                             tmp_traj.traj_id, owner=node.nodename, token=token)):
                             continue
                         tmp_traj.assignment_token = token
-                        disp_name = makeDispatchedPhase1Name(src_name, tmp_traj.traj_id)
+                        disp_name = makeDispatchedPhase1Name(src_name, tmp_traj.traj_id, token=token)
                         log.info('moving {} to {} as {}'.format(full_name, node.nodename, disp_name))
                         try:
                             savePickle(tmp_traj, targ_dir, disp_name)
@@ -4550,13 +4550,15 @@ class RMSDataHandle(object):
                         token=token):
                         claimed = True
                         traj.assignment_token = token
-                        out_file_name = makeDispatchedPhase1Name(file_name, traj.traj_id)
+                        out_file_name = makeDispatchedPhase1Name(file_name, traj.traj_id, token=token)
                         self.last_dispatch_node = chosen_node.nodename
                     else:
                         save_dir = self.phase1_dir
                         chosen_node = None
                 else:
-                    out_file_name = makeDispatchedPhase1Name(file_name, getattr(traj, 'traj_id', None))
+                    disp_token = getattr(traj, 'assignment_token', None) or uuid.uuid4().hex
+                    out_file_name = makeDispatchedPhase1Name(file_name, getattr(traj, 'traj_id', None), \
+                        token=disp_token)
                     self.last_dispatch_node = chosen_node.nodename
             else:
                 out_file_name = makeDispatchedCandName(file_name)

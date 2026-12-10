@@ -59,6 +59,7 @@ KNOWN_NODES_FILE = 'known_remote_nodes.json'
 
 # Delimiters used in unique remote dispatch file names
 PHASE1_TID_TAG = '__tid_'
+PHASE1_TOKEN_TAG = '__tok_'
 CAND_DISP_TAG = '__disp_'
 
 # Default cap for unlimited (-1) remote child queues
@@ -234,27 +235,39 @@ class OfficialCommitChecker(object):
 
 
 
-def makeDispatchedPhase1Name(file_name, traj_id):
-    """ Embed the trajectory ID into a phase1 pickle name for unique remote dispatch.
+def makeDispatchedPhase1Name(file_name, traj_id, token=None):
+    """ Embed the trajectory ID and optional assignment token into a phase1 pickle name for unique remote
+        dispatch.
 
     Arguments:
         file_name: [str] Base phase1 pickle file name.
         traj_id: [str] Trajectory identifier.
 
+    Keyword arguments:
+        token: [str] Assignment-unique token so a recalled and re-dispatched trajectory receives a distinct
+            file name on the same child. None by default.
+
     Return:
-        [str] Dispatched file name containing the trajectory ID.
+        [str] Dispatched file name containing the trajectory ID and token when provided.
     """
 
-    if (not traj_id) or (PHASE1_TID_TAG in file_name):
+    base = stripDispatchedPhase1Name(file_name)
+    tag = ''
+    if traj_id:
+        safe_tid = re.sub(r'[^A-Za-z0-9_.-]', '_', str(traj_id))
+        tag += '{}{}'.format(PHASE1_TID_TAG, safe_tid)
+    if token:
+        safe_tok = re.sub(r'[^A-Za-z0-9_.-]', '_', str(token))
+        tag += '{}{}'.format(PHASE1_TOKEN_TAG, safe_tok)
+    if not tag:
         return file_name
 
-    safe_tid = re.sub(r'[^A-Za-z0-9_.-]', '_', str(traj_id))
     suffix = '_trajectory.pickle'
-    if file_name.endswith(suffix):
-        return '{}{}{}{}'.format(file_name[:-len(suffix)], PHASE1_TID_TAG, safe_tid, suffix)
-    if file_name.endswith('.pickle'):
-        return '{}{}{}.pickle'.format(file_name[:-7], PHASE1_TID_TAG, safe_tid)
-    return '{}{}{}'.format(file_name, PHASE1_TID_TAG, safe_tid)
+    if base.endswith(suffix):
+        return '{}{}{}'.format(base[:-len(suffix)], tag, suffix)
+    if base.endswith('.pickle'):
+        return '{}{}.pickle'.format(base[:-7], tag)
+    return '{}{}'.format(base, tag)
 
 
 
@@ -275,6 +288,8 @@ def extractPhase1TrajId(file_name):
         return None
 
     after = base.split(PHASE1_TID_TAG, 1)[1]
+    if PHASE1_TOKEN_TAG in after:
+        after = after.split(PHASE1_TOKEN_TAG, 1)[0]
     suffix = '_trajectory.pickle'
     if after.endswith(suffix):
         return after[:-len(suffix)] or None
@@ -285,22 +300,25 @@ def extractPhase1TrajId(file_name):
 
 
 def stripDispatchedPhase1Name(file_name):
-    """ Strip any embedded trajectory ID tag from a dispatched phase1 pickle file name.
+    """ Strip any embedded trajectory ID and assignment token tags from a dispatched phase1 file name.
 
     Arguments:
         file_name: [str] Dispatched or plain phase1 file name.
 
     Return:
-        [str] Base phase1 file name without the trajectory ID tag.
+        [str] Base phase1 file name without the trajectory ID or token tags.
     """
 
     base = os.path.basename(file_name)
     if '.pickle-' in base:
         base = base.split('.pickle-', 1)[0] + '.pickle'
-    if PHASE1_TID_TAG not in base:
+    if PHASE1_TID_TAG in base:
+        prefix, after = base.split(PHASE1_TID_TAG, 1)
+    elif PHASE1_TOKEN_TAG in base:
+        prefix, after = base.split(PHASE1_TOKEN_TAG, 1)
+    else:
         return base
 
-    prefix, after = base.split(PHASE1_TID_TAG, 1)
     suffix = '_trajectory.pickle'
     if after.endswith(suffix):
         return prefix + suffix
@@ -934,12 +952,14 @@ class RemoteDataHandler(object):
 
 
 
-    def isInputStillInProgress(self, datatype, file_name, verbose=False):
+    def isInputStillInProgress(self, datatype, file_name, verbose=False, refresh_heartbeat=True):
         """ Check over SFTP whether an assigned input file is still in inprogress/ (or queued) on the parent.
 
         Returns True conservatively on transient connection or SFTP errors so a brief network outage does
         not abort active work; returns False only when the parent reports that the file no longer exists
-        in either inprogress/ or the queue folder.
+        in either inprogress/ or the queue folder. When the input is still active and refresh_heartbeat is
+        True, refreshes the child heartbeat on the same SFTP session so long-running jobs are not reclaimed
+        while actively polling.
 
         Arguments:
             datatype: [str] Queue folder name ('candidates' or 'phase1').
@@ -947,6 +967,8 @@ class RemoteDataHandler(object):
 
         Keyword arguments:
             verbose: [bool] Log connection steps. False by default.
+            refresh_heartbeat: [bool] Touch the remote heartbeat file when the input is confirmed active.
+                True by default.
 
         Return:
             [bool] True if the file is still assigned on the parent (or status could not be checked), False
@@ -962,6 +984,8 @@ class RemoteDataHandler(object):
                     'files/{}/{}'.format(datatype, file_name)):
                 try:
                     self.sftp_client.stat(rem_path)
+                    if refresh_heartbeat:
+                        self._touchHeartbeatOpen()
                     return True
                 except FileNotFoundError:
                     continue

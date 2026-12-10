@@ -974,7 +974,8 @@ class TrajectoryDatabase(object):
 
     def updateTrajectoryAfterMC(self, traj_reduced, verbose=False):
         """ Atomically update an active or claimed trajectory row with its Monte Carlo solution so a
-            trajectory removed concurrently is never resurrected.
+            trajectory removed concurrently is never resurrected. Sets self.last_mc_update_error to True if
+            the update failed because of a database error rather than a missing, removed, or superseded row.
 
         Arguments:
             traj_reduced: [TrajectoryReduced object] Monte Carlo trajectory to store.
@@ -983,8 +984,10 @@ class TrajectoryDatabase(object):
             verbose: [bool] Log the update. False by default.
 
         Return:
-            [bool] True if an active or claimed row was updated, False if the row was removed or missing.
+            [bool] True if an active or claimed row was updated, False otherwise.
         """
+
+        self.last_mc_update_error = False
 
         try:
             vals = self._prepareTrajValues(traj_reduced, failed=False, stsflag=1)
@@ -1035,15 +1038,23 @@ class TrajectoryDatabase(object):
                 self.dbhandle.rollback()
                 return False
             except sqlite3.OperationalError as e:
-                self.dbhandle.rollback()
+                try:
+                    self.dbhandle.rollback()
+                except Exception:
+                    pass
                 log.warning('failed to update {} after MC, try {}/10'.format(vals['traj_id'], retry + 1))
                 log.warning('reason: {}'.format(e))
                 sleep(1)
             except Exception as e:
-                self.dbhandle.rollback()
+                try:
+                    self.dbhandle.rollback()
+                except Exception:
+                    pass
+                self.last_mc_update_error = True
                 log.warning('unable to update {} after MC'.format(vals['traj_id']))
                 log.warning('reason: {}'.format(e))
                 return False
+        self.last_mc_update_error = True
         return False
 
 
