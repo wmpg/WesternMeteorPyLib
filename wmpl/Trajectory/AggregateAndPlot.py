@@ -169,6 +169,24 @@ def checkMeteorFOVBegEnd(traj):
 
 
 
+def temporaryPath(file_path):
+    """ Path of a temporary file to write before it replaces the given file. It is a hidden file in the same
+        folder with the same extension, named after the process, so two processes never write the same
+        temporary file and the names of the summary files are not matched.
+
+    Arguments:
+        file_path: [str] Path to the file.
+
+    Return:
+        [str] Path to the temporary file.
+    """
+
+    dir_path, file_name = os.path.split(file_path)
+
+    return os.path.join(dir_path, ".{:d}.{:s}".format(os.getpid(), file_name))
+
+
+
 def writeOrbitSummaryFile(dir_path, traj_list, traj_summary_file_name=TRAJ_SUMMARY_FILE, P_0m=1210):
     """ Given a list of trajectory files, generate CSV file with the orbit summary. """
 
@@ -390,10 +408,13 @@ def writeOrbitSummaryFile(dir_path, traj_list, traj_summary_file_name=TRAJ_SUMMA
         out_str += delimiter.join(line_info) + "\n\r"
 
 
-    # Save the file to a trajectory summary
+    # Save the file to a trajectory summary through a temporary file, so another process never reads it half
+    #   written
     traj_summary_path = os.path.join(dir_path, traj_summary_file_name)
-    with open(traj_summary_path, 'w') as f:
+    tmp_path = temporaryPath(traj_summary_path)
+    with open(tmp_path, 'w') as f:
         f.write(out_str)
+    os.replace(tmp_path, traj_summary_path)
 
     print("Trajectory summary saved to:", traj_summary_path)
 
@@ -690,8 +711,11 @@ def plotSCE(x_data, y_data, color_data, plot_title, colorbar_title, output_dir,
         # Manually adjust the plot
         plt.subplots_adjust(left=0.01, right=0.99, top=0.99, bottom=0.01)
 
-    plt.savefig(os.path.join(output_dir, file_name), dpi=100, facecolor=fig.get_facecolor(), 
-        edgecolor='none')
+    # Save the plot through a temporary file, so another process never reads it half written
+    plot_path = os.path.join(output_dir, file_name)
+    tmp_path = temporaryPath(plot_path)
+    plt.savefig(tmp_path, dpi=100, facecolor=fig.get_facecolor(), edgecolor='none')
+    os.replace(tmp_path, plot_path)
 
     plt.close()
 
@@ -1510,7 +1534,7 @@ class TrajectoryCache(object):
         cache_dir = os.path.dirname(os.path.abspath(cache_path))
         mkdirP(cache_dir)
 
-        self.dbhandle = sqlite3.connect(cache_path)
+        self.dbhandle = sqlite3.connect(cache_path, timeout=60)
         self.dbhandle.execute("create table if not exists meta (key VARCHAR PRIMARY KEY, value VARCHAR)")
         self.dbhandle.execute("create table if not exists trajectories (path VARCHAR PRIMARY KEY, " \
             "mtime_ns INTEGER, size INTEGER, data BLOB)")
@@ -1659,7 +1683,29 @@ def finishTrajectoryCache(traj_cache):
 
 
 
-def loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=None):
+def trajectoryPickleName(dir_name):
+    """ Name of the trajectory pickle file which the trajectory solver writes into a trajectory folder of
+        CorrelateRMS. The folder is named YYYYMMDD_HHMMSS.fff_CODES and the file
+        YYYYMMDD_HHMMSS_trajectory.pickle after the same reference time, which can differ by a second when
+        the reference time moved after the file was named.
+
+    Arguments:
+        dir_name: [str] Name of the trajectory folder.
+
+    Return:
+        [str] Name of the pickle file, or None if the folder name does not start with the time.
+    """
+
+    time_str = dir_name[:15]
+    if (len(time_str) < 15) or (time_str[8] != "_") or (not time_str[:8].isdigit()) \
+        or (not time_str[9:].isdigit()):
+        return None
+
+    return time_str + "_trajectory.pickle"
+
+
+
+def loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=None, file_stat=None):
     """ Load a trajectory pickle file and strip it, or take it from the cache if the file did not change.
 
     Arguments:
@@ -1669,6 +1715,8 @@ def loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=None):
     Keyword arguments:
         traj_cache: [TrajectoryCache object] Cache of the stripped trajectories. None by default, in which
             case the pickle file is always read.
+        file_stat: [os.stat_result] Status of the pickle file if it is already known, so it is not read from
+            the disk again. None by default.
 
     Return:
         [Trajectory object] Stripped trajectory.
@@ -1679,7 +1727,8 @@ def loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=None):
 
     file_path = os.path.abspath(os.path.join(traj_dir_path, file_name))
     traj_cache.seen_paths.add(file_path)
-    file_stat = os.stat(file_path)
+    if file_stat is None:
+        file_stat = os.stat(file_path)
 
     # Take the trajectory from the cache if the file did not change
     traj = traj_cache.getTrajectory(file_path, file_stat.st_mtime_ns, file_stat.st_size)
@@ -1736,6 +1785,7 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
 
     # Limit the walking depth for the standard directory structure generated by CorrelateRMS, for speed
     walk_list = []
+    file_stats = {}
     if walk_rms_traj_dirs:
 
         # Load all directories if they haven't been given
@@ -1754,6 +1804,19 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
                     if checkTrajDirInTimeRange(dir_name, time_beg, time_end):
 
                         dir_full_path = os.path.join(os.path.join(traj_dir_path, dir_name))
+
+                        # With the cache, check only the pickle file named after the folder, which is one
+                        #   file operation instead of listing the folder, and list it only if that file is
+                        #   not there
+                        pickle_name = trajectoryPickleName(dir_name)
+                        if (traj_cache is not None) and (pickle_name is not None):
+                            try:
+                                file_stats[(dir_full_path, pickle_name)] = \
+                                    os.stat(os.path.join(dir_full_path, pickle_name))
+                                walk_list.append([dir_full_path, [], [pickle_name]])
+                                continue
+                            except OSError:
+                                pass
 
                         if os.path.exists(dir_full_path):
                             try:
@@ -1837,7 +1900,8 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
 
                 # Load the pickle file, or take the trajectory from the cache if the file did not change
                 try:
-                    traj = loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=traj_cache)
+                    traj = loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=traj_cache, \
+                        file_stat=file_stats.get((traj_dir_path, file_name)))
 
                 except:
                     print("Error opening trajectory file: {:s}".format(os.path.join(traj_dir_path, file_name)))
@@ -2151,7 +2215,9 @@ def refreshTrajectoryDays(walk_dirs_all, dir_path, time_beg, time_end):
 
 
 def copyLatestFiles(copy_list, suffix_list):
-    """ Copy the newest plots or summary files to the names the website links to.
+    """ Copy the newest plots or summary files to the names the website links to. A published file is
+        replaced only by a file which was built later, so a slow cycle never replaces the files published by
+        a faster one in the meantime (see --latestonly). The copy keeps the time the file was built.
 
     Arguments:
         copy_list: [list] For each file a list with its folder, the name of the file to copy (or None to skip
@@ -2165,14 +2231,29 @@ def copyLatestFiles(copy_list, suffix_list):
             continue
 
         for suffix in suffix_list:
-            shutil.copy2(os.path.join(file_dir, copy_name + suffix), \
-                os.path.join(file_dir, latest_name + suffix))
+
+            source_path = os.path.join(file_dir, copy_name + suffix)
+            latest_path = os.path.join(file_dir, latest_name + suffix)
+
+            # Keep the published file if it was built at the same time or later
+            if os.path.isfile(latest_path) \
+                and (os.stat(latest_path).st_mtime_ns >= os.stat(source_path).st_mtime_ns):
+
+                print("Keeping {:s}, which was built at the same time as {:s} or later".format( \
+                    latest_name + suffix, copy_name + suffix))
+                continue
+
+            # Copy through a temporary file, so the website never serves a half copied file
+            tmp_path = temporaryPath(latest_path)
+            shutil.copy2(source_path, tmp_path)
+            os.replace(tmp_path, latest_path)
 
 
 
 def generateAutoPlotsAndReports(
         dir_path, traj_quality_params, 
-        prev_sols=10, sol_window=1, output_dir=None, skip_plots=False, traj_cache=None, time_now=None):
+        prev_sols=10, sol_window=1, output_dir=None, skip_plots=False, traj_cache=None, time_now=None, \
+        latest_only=False):
     """ Auto generate plots per degree of solar longitude and put them in the AUTO_OUTPUT_DATA_DIR that is 
         in the parent directory of dir_path. 
     
@@ -2188,6 +2269,9 @@ def generateAutoPlotsAndReports(
         traj_cache: [TrajectoryCache object] Cache of the stripped trajectories, so unchanged pickle files
             are not read again. None by default.
         time_now: [datetime] Time of the cycle (UTC). The current time if None. None by default.
+        latest_only: [bool] Build and publish only the two newest daily bins with trajectories, the ones the
+            website shows as the latest and yesterday's, and skip the other daily bins and the monthly and
+            yearly steps. Meant for a second process which refreshes them often. False by default.
     """
 
     if output_dir is None:
@@ -2226,11 +2310,14 @@ def generateAutoPlotsAndReports(
     sol_lon_next = np.ceil(sol_lon_now)
 
     # List the trajectory folders of the days of this cycle once, from the beginning of the month of the
-    #   earliest daily bin (the monthly bins start there)
-    print("Listing the trajectory folders...")
-    list_beg = time_now - datetime.timedelta(days=(prev_sols + sol_window + 2)*365.25/360.0)
-    list_beg = datetime.datetime(list_beg.year, list_beg.month, 1)
-    walk_dirs_all = listTrajectoryDays(dir_path, list_beg, time_now)
+    #   earliest daily bin where the monthly bins start, except with latest_only, where each of the newest
+    #   bins lists its own days
+    walk_dirs_all = []
+    if not latest_only:
+        print("Listing the trajectory folders...")
+        list_beg = time_now - datetime.timedelta(days=(prev_sols + sol_window + 2)*365.25/360.0)
+        list_beg = datetime.datetime(list_beg.year, list_beg.month, 1)
+        walk_dirs_all = listTrajectoryDays(dir_path, list_beg, time_now)
 
     # Generate plots for every day
     most_recent_plot_file = None
@@ -2238,6 +2325,10 @@ def generateAutoPlotsAndReports(
     most_recent_summary_file = None
     yesterday_summary_file = None
     for sol_decrement in range(prev_sols):
+
+        # Stop at the two newest bins with trajectories with latest_only
+        if latest_only and (most_recent_summary_file is not None) and (yesterday_summary_file is not None):
+            break
 
         sol_lon_end = (sol_lon_next - sol_decrement) % 360
         sol_lon_beg = (sol_lon_end - sol_window) % 360
@@ -2251,7 +2342,7 @@ def generateAutoPlotsAndReports(
             np.radians(sol_lon_beg)), dt_obj=True)
 
         # List the folders of the two newest bins again, as trajectories are written during the cycle
-        if sol_decrement < 2:
+        if (sol_decrement < 2) or latest_only:
             walk_dirs_all = refreshTrajectoryDays(walk_dirs_all, dir_path, time_beg, time_end)
 
 
@@ -2312,6 +2403,10 @@ def generateAutoPlotsAndReports(
     copyLatestFiles([
         [summary_daily_dir, most_recent_summary_file, "traj_summary_latest_daily.txt"],
         [summary_daily_dir, yesterday_summary_file,   "traj_summary_yesterday.txt"]], [""]) # noqa: E241
+
+    # Leave the monthly and yearly steps to the full cycle
+    if latest_only:
+        return
 
 
     ### ###
@@ -2577,6 +2672,9 @@ if __name__ == "__main__":
     arg_parser.add_argument('--autofreq', '--autofreq', type=int, default=360,
         help="Minutes to wait between runs in auto-mode. 360 by default. With --cache, a cycle needs to read only the changed trajectories, so 60 is recommended.")
 
+    arg_parser.add_argument('--latestonly', action="store_true",
+        help="Auto mode only. Build and publish only the newest daily summaries and plots, the ones the website shows as the latest and yesterday's, and nothing else. Run it as a second process next to the full auto mode, with --autofreq 30, so the newest data are published within about half an hour while the full cycle takes hours. A published file is replaced only by a newer one, so the two processes do not undo each other. If --cache is used, give this process its own cache file, as each process removes from its cache what it did not load in its last cycle.")
+
     arg_parser.add_argument('--cache', metavar='CACHE_PATH', type=str,
         help="Auto mode only. Path to a local SQLite file which keeps the trajectories loaded in the last cycle, so a pickle file is read again only when it changes. At the end of each cycle the trajectories which were not loaded in it are removed, so the file holds at most the time range of one cycle. Put it on a local disk. Not used by default.")
     
@@ -2693,7 +2791,8 @@ if __name__ == "__main__":
 
             # Generate the latest plots
             generateAutoPlotsAndReports(cml_args.dir_path, traj_quality_params, prev_sols=prev_sols, 
-                output_dir=cml_args.output, skip_plots=cml_args.skipplots, traj_cache=traj_cache)
+                output_dir=cml_args.output, skip_plots=cml_args.skipplots, traj_cache=traj_cache, \
+                latest_only=cml_args.latestonly)
 
             # Keep only the trajectories loaded in this cycle in the cache
             if traj_cache is not None:

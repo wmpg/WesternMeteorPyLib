@@ -18,7 +18,7 @@ import wmpl.Trajectory.AggregateAndPlot as aggregate
 from wmpl.Trajectory.AggregateAndPlot import generateAutoPlotsAndReports, listTrajectoryDays, \
     loadTrajectoryPickles
 from wmpl.Trajectory.Tests.AggregateTestArchive import N_TRAJS, TRAJ_STEP_MIN, QualityParams, \
-    solvedTrajectory, summaryLines, trajectoryDirName, writeArchive
+    cycleTime, latestDailyRows, solvedTrajectory, summaryLines, trajectoryDirName, writeArchive
 from wmpl.Utils.OSTools import walkDirsToDepth
 from wmpl.Utils.Pickling import savePickle
 from wmpl.Utils.TrajConversions import jd2Date
@@ -26,59 +26,6 @@ from wmpl.Utils.TrajConversions import jd2Date
 
 # Number of daily bins of the test cycles
 PREV_SOLS = 3
-
-
-
-def cycleTime(traj):
-    """ Time of a test cycle, an hour after the last trajectory of the test archive.
-
-    Arguments:
-        traj: [Trajectory object] Trajectory the test archive was made from.
-
-    Return:
-        [datetime] Time of the cycle (UTC).
-    """
-
-    last_dt = jd2Date(traj.jdt_ref + (N_TRAJS - 1)*TRAJ_STEP_MIN/1440.0, dt_obj=True)
-
-    return last_dt.replace(tzinfo=datetime.timezone.utc) + datetime.timedelta(hours=1)
-
-
-
-def summaryRows(file_path):
-    """ Count the trajectories in a summary file.
-
-    Arguments:
-        file_path: [str] Path to the summary file.
-
-    Return:
-        [int] Number of trajectories.
-    """
-
-    with open(file_path) as f:
-        return len([line for line in f if line.strip() and (not line.startswith("#"))])
-
-
-
-def latestDailyRows(output_dir):
-    """ Count the trajectories in the two newest daily summaries the website links to.
-
-    Arguments:
-        output_dir: [str] Output folder of the auto mode.
-
-    Return:
-        [int] Number of trajectories in traj_summary_latest_daily.txt and traj_summary_yesterday.txt.
-    """
-
-    daily_dir = os.path.join(output_dir, aggregate.AUTO_OUTPUT_SUMMARY_DIR, aggregate.AUTO_OUTPUT_DAILY_DIR)
-
-    n_rows = 0
-    for file_name in ["traj_summary_latest_daily.txt", "traj_summary_yesterday.txt"]:
-        file_path = os.path.join(daily_dir, file_name)
-        if os.path.isfile(file_path):
-            n_rows += summaryRows(file_path)
-
-    return n_rows
 
 
 
