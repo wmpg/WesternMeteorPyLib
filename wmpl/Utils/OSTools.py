@@ -240,6 +240,24 @@ def mkdirP(path):
             raise
 
 
+def temporaryPath(file_path):
+    """ Path of a temporary file to write before it replaces the given file. It is a hidden file in the same
+        folder with the same extension, named after the process, so two processes never write the same
+        temporary file and a pattern matching the file's name does not match it.
+
+    Arguments:
+        file_path: [str] Path to the file.
+
+    Return:
+        [str] Path to the temporary file.
+    """
+
+    dir_path, file_name = os.path.split(file_path)
+
+    return os.path.join(dir_path, ".{:d}.{:s}".format(os.getpid(), file_name))
+
+
+
 def walkDirsToDepth(dir_path, depth=-1):
     """ Mimic os.walk, but define the maximum depth. 
     
