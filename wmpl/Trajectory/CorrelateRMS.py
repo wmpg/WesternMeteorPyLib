@@ -3844,9 +3844,10 @@ class RMSDataHandle(object):
             if moved_trajs > 0:
                 log.info('moved {} trajectories'.format(moved_trajs))
 
-            # If the node was in mode 1 then move any uploaded phase1 solutions
+            # Move uploaded phase1 solutions from mode-1 nodes (and drain-mode nodes, skipping dispatched
+            #   mode-2 inputs that carry a dispatch tag or belong to a claim on this node)
             remote_ph1dir = os.path.join(files_dir, 'phase1')
-            if os.path.isdir(remote_ph1dir) and node.mode == MCMODE_PHASE1:
+            if os.path.isdir(remote_ph1dir) and node.mode in (MCMODE_PHASE1, 0):
                 self._recoverStaleImports(remote_ph1dir)
                 log.info('checking for uploaded phase1 in {}'.format(remote_ph1dir))
                 os.makedirs(self.phase1_dir, exist_ok=True)
@@ -3857,6 +3858,8 @@ class RMSDataHandle(object):
                 except OSError:
                     ph1_entries = []
                 for fil in ph1_entries:
+                    if (node.mode == 0) and (extractPhase1TrajId(fil) is not None):
+                        continue
                     src_file = os.path.join(remote_ph1dir, fil)
                     claim_fil = self._makeImportClaimName(fil)
                     claim_file = os.path.join(remote_ph1dir, claim_fil)
@@ -3876,6 +3879,16 @@ class RMSDataHandle(object):
                         if fil.endswith('_trajectory.pickle'):
                             self._retireQuarantinedImport(files_dir, fil[:-len('_trajectory.pickle')])
                         continue
+
+                    # On a drain node, leave any input currently claimed by this node for returnPhase1Input()
+                    if (node.mode == 0) and (self.trajectory_db is not None):
+                        cur_owner, _ = self.trajectory_db.getClaimToken(ph1_traj.traj_id)
+                        if cur_owner == node.nodename:
+                            try:
+                                os.rename(claim_file, src_file)
+                            except OSError:
+                                pass
+                            continue
 
                     installed_file = None
                     try:

@@ -2003,6 +2003,16 @@ class TrajectoryDatabase(object):
                     if not (child_obs and (child_obs <= parent_obs)):
                         return True
 
+        if (traj_id is not None) and (traj_id != orig_traj_id):
+            rws = self.dbhandle.execute( \
+                "select status, claim_owner, obs_ids, ign_obs_ids from trajectories " \
+                "where traj_id=? and status=2 and (claim_owner is NULL or claim_owner<>'importing')", \
+                (traj_id,)).fetchall()
+            for _, _, row_obs_json, row_ign_json in rws:
+                parent_obs = set(json.loads(row_obs_json or '[]') + json.loads(row_ign_json or '[]'))
+                if child_obs and (not (child_obs <= parent_obs)):
+                    return True
+
         if jdt_ref is not None:
             if traj_id is not None:
                 rws = self.dbhandle.execute( \
@@ -2197,14 +2207,15 @@ class TrajectoryDatabase(object):
                 src_ids = set(rw[0] for rw in self.dbhandle.execute( \
                     'select traj_id from sourcedb.trajectories').fetchall() if rw[0] is not None)
 
-                # A child trajectory held back only by a live processing claim on another solution at the same
-                #   reference time which lacks some of its observations (e.g. Monte Carlo running on A/B when
-                #   A/B/C arrives) is deferred, not rejected, so it can be merged once the claim ends
+                # A child trajectory held back only by a live processing claim on an older solution (same ID
+                #   or same reference time) which lacks some of its observations (e.g. Monte Carlo running on
+                #   A/B when A/B/C arrives) is deferred, not rejected, so it merges once the claim ends
                 self.deferred_traj_ids = set()
                 rws = self.dbhandle.execute( \
                     "select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids " \
-                    "from sourcedb.trajectories s join trajectories t on s.jdt_ref = t.jdt_ref " \
-                    "where s.traj_id <> t.traj_id and ifnull(s.status, 1) <> 0 and t.status = 2 and " \
+                    "from sourcedb.trajectories s join trajectories t " \
+                    "on (s.traj_id = t.traj_id or s.jdt_ref = t.jdt_ref) " \
+                    "where ifnull(s.status, 1) <> 0 and t.status = 2 and " \
                     "(t.claim_owner is NULL or t.claim_owner <> 'importing')").fetchall()
                 for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
                     if (traj_id in accepted_ids) or (traj_id in superseded_ids):

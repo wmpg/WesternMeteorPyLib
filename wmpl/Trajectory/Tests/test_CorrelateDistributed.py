@@ -4586,3 +4586,140 @@ def testShiftedTrajectoryRebuildOwnedAcrossBinEdge(monkeypatch):
     tc2.run(event_time_range=bin1, bin_time_range=bin1, mcmode=MCMODE_SIMPLE)
     assert ('solved', ['CA0001', 'CA0002', 'CA0003']) in dh2.log
     assert 'TR_POST' not in dh2.trajs
+
+
+
+def testDrainModeNodeImportsCompletedPhase1AndPreservesDispatchedInputs(tmp_path):
+    """ Codex P2 on 8bc5a6c5: a drain-mode (stage 0) node must still have its completed mode-1 phase1
+        outputs imported and queued while leaving any dispatched mode-2 inputs untouched for return.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'drain1')
+    dh = _makeParent(base, [('drain1', home, 200, 0)])
+    files_dir = os.path.join(home, 'files')
+
+    # Completed mode-1 upload: snapshot + trajectory folder + phase1 pickle (no dispatch tag)
+    jdt = 2461020.5
+    ln1 = '20261220_010000.000_CA'
+    ph1_name = ln1 + '_trajectory.pickle'
+    rel1 = os.path.join('trajectories', '2026', '202612', '20261220', ln1, \
+        '20261220_010000_trajectory.pickle')
+
+    cdir = os.path.join(base, 'child_db_drain')
+    os.makedirs(cdir)
+    cdb = TrajectoryDatabase(cdir)
+    cdb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+        (jdt, 'T_DRAIN_PH1', rel1, 1, json.dumps(['o1', 'o2']), json.dumps([]), 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(files_dir, 'trajectories-r.db'))
+
+    tr1 = _fakeTraj('T_DRAIN_PH1', ln1, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
+    up_dir = os.path.join(files_dir, 'trajectories', ln1)
+    os.makedirs(up_dir, exist_ok=True)
+    savePickle(tr1, up_dir, '20261220_010000_trajectory.pickle')
+    open(os.path.join(up_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(tr1, os.path.join(files_dir, 'phase1'), ph1_name)
+
+    # Dispatched mode-2 input sitting in the same drain node's phase1/ must NOT be imported as a mode-1 output
+    jdt2 = 2461020.6
+    ln2 = '20261220_020000.000_CA'
+    disp2 = makeDispatchedPhase1Name(ln2 + '_trajectory.pickle', 'T_DRAIN_MC', token='tok_mc')
+    _addTrajRow(dh, 'T_DRAIN_MC', jdt2, status=2, phase_1_only=1, obs_ids=['o3', 'o4'], \
+        claim_owner='drain1', claim_token='tok_mc')
+    savePickle(_fakeTraj('T_DRAIN_MC', ln2, jdt_ref=jdt2, obs_ids=['o3', 'o4']), \
+        os.path.join(files_dir, 'phase1'), disp2)
+
+    dh.moveUploadedData()
+
+    assert os.path.isfile(os.path.join(dh.phase1_dir, ph1_name))
+    assert not os.path.exists(os.path.join(files_dir, 'phase1', ph1_name))
+    assert dh.trajectory_db.getTrajStatus('T_DRAIN_PH1') == 1
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', disp2))
+    assert dh.trajectory_db.getClaimToken('T_DRAIN_MC') == ('drain1', 'tok_mc')
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testSameIdSupersetUploadDeferredDuringLiveClaimAndReplayedAfterRelease(tmp_path):
+    """ Codex P2 on 8bc5a6c5: when a mode-1 A/B/C upload retains the traj_id of an A/B row under a live MC
+        claim, mergeTrajDatabase() and _importUploadedData() must defer the snapshot, files, and phase1 input
+        until the live claim ends, then replay the merge and pair C.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    home2 = _makeNodeHome(base, 'mcnode')
+    dh = _makeParent(base, [('node1', home1, 200, 1), ('mcnode', home2, 200, 2)])
+    files1 = os.path.join(home1, 'files')
+
+    jdt = 2461021.5
+    ln_ab = '20261221_010000.000_CA'
+    ln_abc = '20261221_010000.200_CA_US'
+    rel_ab = os.path.join('trajectories', '2026', '202612', '20261221', ln_ab, \
+        '20261221_010000_trajectory.pickle')
+    rel_abc = os.path.join('trajectories', '2026', '202612', '20261221', ln_abc, \
+        '20261221_010000_trajectory.pickle')
+
+    # Parent holds A/B under a live MC claim on mcnode
+    _addTrajRow(dh, 'T_SAME_DEF', jdt, status=2, phase_1_only=1, rel_path=rel_ab, obs_ids=['oA', 'oB'], \
+        claim_owner='mcnode', claim_token='tok_ab')
+    dh.observations_db.addPairedObservations(['oA', 'oB'], [jdt, jdt])
+
+    # Mode-1 child uploads A/B/C with the SAME traj_id
+    cdir = os.path.join(base, 'child_db_sameid')
+    os.makedirs(cdir)
+    cdb = TrajectoryDatabase(cdir)
+    cdb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+        (jdt, 'T_SAME_DEF', rel_abc, 1, json.dumps(['oA', 'oB', 'oC']), json.dumps([]), 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    snap_path = os.path.join(files1, 'trajectories-r.db')
+    os.rename(os.path.join(cdir, 'trajectories.db'), snap_path)
+
+    tr_abc = _fakeTraj('T_SAME_DEF', ln_abc, jdt_ref=jdt, obs_ids=['oA', 'oB', 'oC'], phase_1_only=True)
+    up_dir = os.path.join(files1, 'trajectories', ln_abc)
+    os.makedirs(up_dir, exist_ok=True)
+    savePickle(tr_abc, up_dir, '20261221_010000_trajectory.pickle')
+    open(os.path.join(up_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    ph1_name = ln_abc + '_trajectory.pickle'
+    savePickle(tr_abc, os.path.join(files1, 'phase1'), ph1_name)
+
+    # Pass 1 while live claim is active: snapshot, folder, and phase1 input stay deferred
+    dh.moveUploadedData()
+    assert os.path.isfile(snap_path)
+    assert os.path.isdir(up_dir)
+    assert os.path.isfile(os.path.join(files1, 'phase1', ph1_name))
+    assert dh.trajectory_db.getClaimToken('T_SAME_DEF') == ('mcnode', 'tok_ab')
+    assert dh.checkIfObsPaired('oC') is False
+
+    # Live MC claim finishes on A/B (even completing MC with phase_1_only=0)
+    dh.trajectory_db.dbhandle.execute( \
+        "update trajectories set status=1, phase_1_only=0, claim_owner=NULL, claim_token=NULL " \
+        "where traj_id='T_SAME_DEF'")
+    dh.trajectory_db.dbhandle.commit()
+
+    # Pass 2 replays the kept snapshot, updates the row to A/B/C, pairs C, and queues phase1
+    dh.moveUploadedData()
+    assert not os.path.exists(snap_path)
+    assert not os.path.exists(up_dir)
+    assert os.path.isfile(os.path.join(dh.output_dir, rel_abc))
+    assert os.path.isfile(os.path.join(dh.phase1_dir, ph1_name))
+    row = dh.trajectory_db.dbhandle.execute( \
+        "select status, phase_1_only, obs_ids from trajectories where traj_id='T_SAME_DEF'").fetchone()
+    assert row[0] == 1
+    assert row[1] == 1
+    assert set(json.loads(row[2])) == set(['oA', 'oB', 'oC'])
+    assert dh.checkIfObsPaired('oC') is True
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
