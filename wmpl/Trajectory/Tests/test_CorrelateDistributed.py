@@ -4221,3 +4221,185 @@ def testSnapshotReplaceUnpairsDroppedIgnoredObservations(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testPhase1LoaderLocksAndSkipsSupersededSameIdInput(tmp_path, monkeypatch):
+    """ Codex P2 on 5450504b: loadPhase1Trajectories() must hold lockPublication() across loading,
+        observation validation, and claiming so an obsolete same-ID A/B pickle is retired without claiming an
+        augmented A/B/C database row.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    monkeypatch.setattr(crms, 'Trajectory', types.SimpleNamespace)
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE2)
+    os.makedirs(os.path.join(dh.phase1_dir, 'processed'), exist_ok=True)
+
+    jdt = 2461015.5
+    longname = '20261215_010000.000_CA'
+    pick_name = longname + '_trajectory.pickle'
+    obs_ab = ['o1', 'o2']
+    obs_abc = ['o1', 'o2', 'o3']
+
+    monkeypatch.setattr(dh, 'generateTrajOutputDirectoryPath', \
+        lambda traj, make_dirs=False: os.path.join(dh.output_dir, 'trajectories', longname))
+
+    # Parent DB already holds augmented A/B/C row, while phase1_dir has an obsolete A/B pickle for the same ID
+    _addTrajRow(dh, 'T_SAMEID', jdt, status=1, phase_1_only=1, obs_ids=obs_abc)
+    savePickle(_fakeTraj('T_SAMEID', longname, jdt_ref=jdt, obs_ids=obs_ab), dh.phase1_dir, pick_name)
+
+    lock_events = []
+    orig_lock = dh.lockPublication
+    orig_unlock = dh.unlockPublication
+
+    def _trackLock():
+        res = orig_lock()
+        lock_events.append('lock')
+        return res
+
+    def _trackUnlock(lf):
+        lock_events.append('unlock')
+        return orig_unlock(lf)
+
+    dh.lockPublication = _trackLock
+    dh.unlockPublication = _trackUnlock
+
+    dh.loadPhase1Trajectories()
+    assert lock_events == ['lock', 'unlock']
+    assert dh.phase1Trajectories == []
+    assert dh.trajectory_db.getTrajStatus('T_SAMEID') == 1
+    assert not os.path.exists(os.path.join(dh.phase1_dir, pick_name))
+    assert os.path.isfile(os.path.join(dh.phase1_dir, 'processed', pick_name))
+
+    # A current A/B/C pickle for the same ID loads and claims the row cleanly under the publication lock
+    savePickle(_fakeTraj('T_SAMEID', longname, jdt_ref=jdt, obs_ids=obs_abc), dh.phase1_dir, pick_name)
+    dh.loadPhase1Trajectories()
+    assert lock_events == ['lock', 'unlock', 'lock', 'unlock']
+    assert len(dh.phase1Trajectories) == 1
+    assert dh.phase1Trajectories[0].traj_id == 'T_SAMEID'
+    assert dh.trajectory_db.getTrajStatus('T_SAMEID') == 2
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testInstalledReceiptRecoveryChecksAssignmentToken(tmp_path):
+    """ Codex P2 on 5450504b: releaseClaimsOfInstalledReceipts() must require a matching assignment_token
+        before releasing a live claim on the same node, so an older receipt cannot clear a newer assignment.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    proc_dir = os.path.join(dh.phase1_dir, 'processed')
+    os.makedirs(proc_dir, exist_ok=True)
+
+    jdt = 2461016.5
+    longname = '20261216_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    _addTrajRow(dh, 'T_RECTOK', jdt, status=2, phase_1_only=1, obs_ids=['o1', 'o2'], \
+        claim_owner='node2', claim_token='tok_new')
+
+    # Older receipt on the same node with a stale token must leave the newer claim intact
+    old_rec = _fakeTraj('T_RECTOK', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'])
+    old_rec.assignment_token = 'tok_old'
+    old_name = makeDispatchedPhase1Name(name, 'T_RECTOK', token='tok_old') + '-node2'
+    savePickle(old_rec, proc_dir, old_name)
+
+    dh.releaseClaimsOfInstalledReceipts()
+    assert dh.trajectory_db.getTrajStatus('T_RECTOK') == 2
+    assert dh.trajectory_db.getClaimToken('T_RECTOK') == ('node2', 'tok_new')
+
+    # Receipt matching the live token releases the claim
+    new_rec = _fakeTraj('T_RECTOK', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'])
+    new_rec.assignment_token = 'tok_new'
+    new_name = makeDispatchedPhase1Name(name, 'T_RECTOK', token='tok_new') + '-node2'
+    savePickle(new_rec, proc_dir, new_name)
+
+    dh.releaseClaimsOfInstalledReceipts()
+    assert dh.trajectory_db.getTrajStatus('T_RECTOK') == 1
+    assert dh.trajectory_db.getClaimToken('T_RECTOK') == (None, None)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testFailedInprogressRenameRetriedOnCollectAndPoll(tmp_path, monkeypatch):
+    """ Codex P2 on 5450504b: transient SFTP rename failures moving a downloaded input into inprogress/ must
+        be retried during collectRemoteData() and during isInputStillInProgress() polling so active jobs gain
+        inprogress/ heartbeat protection.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    rh, cout = _makeChild(base, 'node2', home)
+    files_dir = os.path.join(home, 'files')
+
+    # Part A: one transient rename failure during collectRemoteData() is retried and succeeds
+    jdt1 = 2461017.5
+    ln1 = '20261217_010000.000_CA'
+    name1 = ln1 + '_trajectory.pickle'
+    _addTrajRow(dh, 'T_REN1', jdt1, status=1, phase_1_only=1, obs_ids=['o1', 'o2'])
+    dh.saveCandOrTraj(_fakeTraj('T_REN1', ln1, jdt_ref=jdt1, obs_ids=['o1', 'o2']), name1, 'phase1')
+    _, tok1 = dh.trajectory_db.getClaimToken('T_REN1')
+    disp1 = makeDispatchedPhase1Name(name1, 'T_REN1', token=tok1)
+
+    orig_rename = FakeSFTP.rename
+    fail_budget = {'n': 1}
+
+    def _flakyRename(self, src, dst):
+        if ('/inprogress/' in dst) and (fail_budget['n'] > 0):
+            fail_budget['n'] -= 1
+            raise OSError('transient SFTP rename error')
+        return orig_rename(self, src, dst)
+
+    monkeypatch.setattr(FakeSFTP, 'rename', _flakyRename)
+    assert rh.collectRemoteData('phase1', cout) is True
+    assert fail_budget['n'] == 0
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', 'inprogress', disp1))
+    assert not os.path.exists(os.path.join(files_dir, 'phase1', disp1))
+
+    # Part B: all collect retries fail, leaving the file in top-level queue; active polling promotes it and
+    #   protects it against reclamation
+    jdt2 = 2461017.6
+    ln2 = '20261217_020000.000_CA'
+    name2 = ln2 + '_trajectory.pickle'
+    _addTrajRow(dh, 'T_REN2', jdt2, status=1, phase_1_only=1, obs_ids=['o3', 'o4'])
+    dh.saveCandOrTraj(_fakeTraj('T_REN2', ln2, jdt_ref=jdt2, obs_ids=['o3', 'o4']), name2, 'phase1')
+    _, tok2 = dh.trajectory_db.getClaimToken('T_REN2')
+    disp2 = makeDispatchedPhase1Name(name2, 'T_REN2', token=tok2)
+
+    fail_budget['n'] = 5
+    assert rh.collectRemoteData('phase1', cout) is True
+    top_file = os.path.join(files_dir, 'phase1', disp2)
+    inprog_file = os.path.join(files_dir, 'phase1', 'inprogress', disp2)
+    assert os.path.isfile(top_file)
+    assert not os.path.exists(inprog_file)
+
+    # Clear fault and backdate file + heartbeat; active child polling promotes it and refreshes heartbeat
+    fail_budget['n'] = 0
+    old = time.time() - 7*3600
+    os.utime(top_file, (old, old))
+    os.utime(os.path.join(files_dir, HEARTBEAT_FILE), (old, old))
+
+    dh_child = RMSDataHandle.__new__(RMSDataHandle)
+    dh_child.remote_data_handler = rh
+    assert dh_child.isRemoteInputActive('phase1', disp2) is True
+    assert os.path.isfile(inprog_file)
+    assert not os.path.exists(top_file)
+    dh.checkAndRedistribCands(wait_time=6)
+    assert os.path.isfile(inprog_file)
+    assert dh.trajectory_db.getClaimToken('T_REN2') == ('node2', tok2)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

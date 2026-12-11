@@ -2207,8 +2207,8 @@ class RMSDataHandle(object):
             # Only trajectories claimed by remote nodes can have a receipt, so the folder is not read
             #   without them
             remote_rows = self.trajectory_db.dbhandle.execute( \
-                "select traj_id, claim_owner from trajectories where status=2 and claim_owner is not NULL " \
-                "and claim_owner not in ('', 'local', 'importing')").fetchall()
+                "select traj_id, claim_owner, claim_token from trajectories where status=2 and " \
+                "claim_owner is not NULL and claim_owner not in ('', 'local', 'importing')").fetchall()
             if not remote_rows:
                 return
 
@@ -2223,7 +2223,7 @@ class RMSDataHandle(object):
             except OSError:
                 return
 
-            for traj_id, owner in remote_rows:
+            for traj_id, owner, claim_token in remote_rows:
                 for fname in receipts_by_id.get(traj_id, []):
                     if not fname.endswith('.pickle-{}'.format(owner)):
                         continue
@@ -2232,6 +2232,13 @@ class RMSDataHandle(object):
                         receipt_traj = loadPickle(processed_dir, fname)
                     except Exception:
                         continue
+
+                    # A receipt from an earlier assignment on the same node must not clear a newer token
+                    if claim_token is not None:
+                        rec_tok = getattr(receipt_traj, 'assignment_token', None) \
+                            or extractPhase1Token(fname)
+                        if rec_tok != claim_token:
+                            continue
 
                     # A receipt for an obsolete subset of an augmented trajectory with the same ID keeps the
                     #   claim
@@ -2671,7 +2678,7 @@ class RMSDataHandle(object):
 
 
 
-    def _recoverUnclaimedPhase1Input(self, pick, traj):
+    def _recoverUnclaimedPhase1Input(self, pick, traj, locked=False):
         """ Handle a queued phase 1 input whose trajectory could not be claimed: retire the input of a removed
             or replaced trajectory, re-insert and claim a trajectory whose row is missing, or skip it.
 
@@ -2679,13 +2686,18 @@ class RMSDataHandle(object):
             pick: [str] File name of the input in the phase 1 folder.
             traj: [Trajectory object] Trajectory loaded from the input.
 
+        Keyword arguments:
+            locked: [bool] True if the caller already holds lockPublication(). False by default.
+
         Return:
             [bool] True if the trajectory was re-inserted and claimed, False otherwise.
         """
 
         # Hold the publication lock, so a solution published at the same time is neither replaced by the
         #   re-inserted row nor retired with the old input
-        _, lock_file = self.lockPublication()
+        lock_file = None
+        if not locked:
+            _, lock_file = self.lockPublication()
         try:
 
             row_status = self.trajectory_db.getTrajStatus(traj.traj_id)
@@ -2717,7 +2729,8 @@ class RMSDataHandle(object):
                 return False
 
         finally:
-            self.unlockPublication(lock_file)
+            if lock_file is not None:
+                self.unlockPublication(lock_file)
 
         return True
 
@@ -2740,19 +2753,24 @@ class RMSDataHandle(object):
             '%Y%m%d_%H%M%S').replace(tzinfo=datetime.timezone.utc)
         dt_end = datetime.datetime.strptime(pickles[-1][:15], \
             '%Y%m%d_%H%M%S').replace(tzinfo=datetime.timezone.utc)
+        use_pub_lock = (not self.isRemoteChild()) and (self.trajectory_db is not None)
         for pick in pickles:
 
             # Stop at max_trajs accepted inputs in auto mode, the rest are picked up on the next pass
             if self.auto_mode and (len(self.phase1Trajectories) >= self.max_trajs):
                 break
 
-            # Try loading a full trajectory
+            # Hold the publication lock across loading, observation validation, and claiming on the parent
+            lock_file = None
             try:
+                if use_pub_lock:
+                    _, lock_file = self.lockPublication()
+
                 traj = loadPickle(self.phase1_dir, pick)
                 if not isinstance(traj, Trajectory):
                     continue
 
-                if self.trajectory_db.isBeingProcessed(traj.traj_id):
+                if (self.trajectory_db is not None) and self.trajectory_db.isBeingProcessed(traj.traj_id):
                     continue
 
                 traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
@@ -2774,10 +2792,24 @@ class RMSDataHandle(object):
                 if not hasattr(traj, 'fixed_time_offsets'):
                     traj.fixed_time_offsets = {}
 
+                # Verify observation identity before claiming so an obsolete same-ID input never claims an
+                #   augmented row, while missing or removed rows still flow through recovery
+                if use_pub_lock:
+                    row_status = self.trajectory_db.getTrajStatus(traj.traj_id)
+                    if row_status in (1, 2):
+                        traj_obs = set((getattr(traj, 'obs_ids', None) or []) \
+                            + (getattr(traj, 'ign_obs_ids', None) or [])) or None
+                        if (traj_obs is not None) and self.isSupersededTrajectory(traj.traj_id, \
+                            obs_ids=traj_obs):
+                            log.info('{} input is superseded by a newer solution, retiring'.format( \
+                                traj.traj_id))
+                            self._retirePhase1Input(pick, traj.traj_id)
+                            continue
+
                 # Take only the work which this process could claim, e.g. not an input which another worker
                 #   has claimed (a child node has no rows to claim)
-                if (not self.trajectory_db.markBeingProcessed(traj.traj_id)) and (not self.isRemoteChild()):
-                    if not self._recoverUnclaimedPhase1Input(pick, traj):
+                if use_pub_lock and (not self.trajectory_db.markBeingProcessed(traj.traj_id)):
+                    if not self._recoverUnclaimedPhase1Input(pick, traj, locked=True):
                         continue
 
                 # Remember the exact queued input name so remote receipts match the dispatched file name
@@ -2789,6 +2821,9 @@ class RMSDataHandle(object):
                 # If the file couldn't be read, then skip it for now - we'll get it in the next pass
                 log.info('File {} skipped for now'.format(pick))
                 log.info(e)
+            finally:
+                if lock_file is not None:
+                    self.unlockPublication(lock_file)
         return dt_beg, dt_end
 
 
@@ -4391,7 +4426,7 @@ class RMSDataHandle(object):
 
         if (not self.isRemoteChild()) or (not file_name):
             return True
-        return self.remote_data_handler.isInputStillInProgress(datatype, file_name)
+        return self.remote_data_handler.isInputStillInProgress(datatype, file_name, promote_if_queued=True)
 
 
 

@@ -978,12 +978,60 @@ class RemoteDataHandler(object):
 
 
 
-    def isInputStillInProgress(self, datatype, file_name, verbose=False, refresh_heartbeat=True):
+    def _moveRemoteToInprogressOpen(self, datatype, file_name, retries=3):
+        """ Move a downloaded remote input from files/<datatype>/ to files/<datatype>/inprogress/ on the
+            currently open SFTP session, retrying transient failures.
+
+        Arguments:
+            datatype: [str] Queue folder name ('candidates' or 'phase1').
+            file_name: [str] Remote file name.
+
+        Keyword arguments:
+            retries: [int] Number of rename attempts. 3 by default.
+
+        Return:
+            [bool] True if the file is now in inprogress/, False otherwise.
+        """
+
+        if not self.sftp_client:
+            return False
+        rem_src = 'files/{}/{}'.format(datatype, file_name)
+        rem_dst = 'files/{}/inprogress/{}'.format(datatype, file_name)
+        for attempt in range(max(1, retries)):
+            try:
+                self.sftp_client.rename(rem_src, rem_dst)
+                return True
+            except FileNotFoundError:
+                try:
+                    self.sftp_client.stat(rem_dst)
+                    return True
+                except Exception:
+                    return False
+            except OSError as e:
+                if getattr(e, 'errno', None) == errno.ENOENT:
+                    try:
+                        self.sftp_client.stat(rem_dst)
+                        return True
+                    except Exception:
+                        return False
+                if attempt + 1 < retries:
+                    time.sleep(1)
+            except Exception:
+                if attempt + 1 < retries:
+                    time.sleep(1)
+        return False
+
+
+
+    def isInputStillInProgress(self, datatype, file_name, verbose=False, refresh_heartbeat=True, \
+            promote_if_queued=False):
         """ Check over SFTP whether an assigned input file is still in inprogress/ (or queued) on the parent.
 
         Returns True conservatively on transient connection or SFTP errors so a brief network outage does
         not abort active work; returns False only when the parent reports that the file no longer exists
-        in either inprogress/ or the queue folder. When the input is still active and refresh_heartbeat is
+        in either inprogress/ or the queue folder. When promote_if_queued is True and the file is still in the
+        top-level queue folder because an earlier rename failed after download, retries promoting it into
+        inprogress/ so heartbeat protection applies. When the input is still active and refresh_heartbeat is
         True, refreshes the child heartbeat on the same SFTP session so long-running jobs are not reclaimed
         while actively polling.
 
@@ -995,6 +1043,8 @@ class RemoteDataHandler(object):
             verbose: [bool] Log connection steps. False by default.
             refresh_heartbeat: [bool] Touch the remote heartbeat file when the input is confirmed active.
                 True by default.
+            promote_if_queued: [bool] Promote a top-level queued file into inprogress/ when confirmed active;
+                set True only after the child already holds the local copy. False by default.
 
         Return:
             [bool] True if the file is still assigned on the parent (or status could not be checked), False
@@ -1006,10 +1056,13 @@ class RemoteDataHandler(object):
         if not self.getSFTPConnection(verbose=verbose):
             return True
         try:
-            for rem_path in ('files/{}/inprogress/{}'.format(datatype, file_name), \
-                    'files/{}/{}'.format(datatype, file_name)):
+            inprog_path = 'files/{}/inprogress/{}'.format(datatype, file_name)
+            top_path = 'files/{}/{}'.format(datatype, file_name)
+            for idx, rem_path in enumerate((inprog_path, top_path)):
                 try:
                     self.sftp_client.stat(rem_path)
+                    if (idx == 1) and promote_if_queued:
+                        self._moveRemoteToInprogressOpen(datatype, file_name, retries=1)
                     if refresh_heartbeat:
                         self._touchHeartbeatOpen()
                     return True
@@ -1173,7 +1226,6 @@ class RemoteDataHandler(object):
         num_received = 0
         try:
             rem_dir = 'files/{}'.format(datatype)
-            rem_inprog = 'files/{}/inprogress'.format(datatype)
             files = self.sftp_client.listdir(rem_dir)
             files = [f for f in files if f.endswith('.pickle')]
             if len(files) == 0:
@@ -1189,11 +1241,12 @@ class RemoteDataHandler(object):
                         receipt_set.add(trajfile)
                     continue
 
-                # Skip files already downloaded locally on an earlier pass
+                # Skip files already downloaded locally on an earlier pass, retrying inprogress promotion
                 if trajfile in already_local:
                     if trajfile not in receipt_set:
                         receipt_list.append(trajfile)
                         receipt_set.add(trajfile)
+                    self._moveRemoteToInprogressOpen(datatype, trajfile, retries=2)
                     continue
 
                 fullname = '{}/{}'.format(rem_dir, trajfile)
@@ -1212,11 +1265,7 @@ class RemoteDataHandler(object):
                         f.write(trajfile + '\n')
 
                     # Move the downloaded input into remote inprogress/ so the parent distinguishes active work
-                    if self.sftp_client is not None:
-                        try:
-                            self.sftp_client.rename(fullname, '{}/{}'.format(rem_inprog, trajfile))
-                        except Exception:
-                            pass
+                    self._moveRemoteToInprogressOpen(datatype, trajfile, retries=3)
 
             # Replace the receipt file atomically, so an interruption never leaves it truncated
             if receipt_list:
