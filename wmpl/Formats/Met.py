@@ -8,7 +8,6 @@ import sys
 from collections import OrderedDict
 
 import numpy as np
-import scipy.stats
 import matplotlib.pyplot as plt
 
 from wmpl.Formats.GenericFunctions import addSolverOptions
@@ -16,6 +15,10 @@ from wmpl.Formats.Plates import AffPlate, AstPlate, plateExactMap, plateScaleMap
 from wmpl.Trajectory.Trajectory import Trajectory
 from wmpl.Trajectory.GuralTrajectory import GuralTrajectory
 from wmpl.Utils.TrajConversions import unixTime2JD
+
+
+# First george mirfit build which saved the picks in the same frame as the later mirfit builds (era B)
+GEORGE_ERA_B_FIRST_BUILD = 2805
 
 
 class Star(object):
@@ -117,43 +120,42 @@ class MetStruct(object):
 
 
     def pairFrame2MirPos(self):
-        """ Pairs frames to their respective mirror positions. """
+        """ Pairs frames to their respective mirror positions. The mirror position of each pick is
+            interpolated between the recorded positions. Picks outside the time span of the recorded positions
+            are removed, as their mirror positions are not known.
+        """
 
         # Do this for both sites
         for site in self.sites:
 
-            # Extract time data and encoder positions
-            time_data = np.array(self.mirror_pos[site])[:, 0]
-            hx_data = np.array(self.mirror_pos[site])[:, 1]
-            hy_data = np.array(self.mirror_pos[site])[:, 2]
-
-            # Linear regression: time vs. hx
-            hx_slope, hx_intercept, _, _, _ = scipy.stats.linregress(time_data, hx_data)
-
-            # Linear regression: time vs. hy
-            hy_slope, hy_intercept, _, _, _ = scipy.stats.linregress(time_data, hy_data)
-
-            # print 'SITE: ', site
+            # Extract time data and encoder positions, sorted by time
+            mirror_pos = np.array(self.mirror_pos[site])
+            mirror_pos = mirror_pos[np.argsort(mirror_pos[:, 0], kind='stable')]
+            time_data = mirror_pos[:, 0]
+            hx_data = mirror_pos[:, 1]
+            hy_data = mirror_pos[:, 2]
 
             # Go through all picks
+            picks_inside = []
             for pick in self.picks[site]:
-
-                # Extract frame number
-                # frame = pick['fr']
 
                 # Get pick frame time
                 ts, tu = pick['ts'], pick['tu']
                 frame_time = ts + tu/(10**6)
 
-                # Calculate mirror positions
-                hx = hx_slope*frame_time + hx_intercept
-                hy = hy_slope*frame_time + hy_intercept
+                # Skip the pick if it is outside the recorded mirror positions
+                if (frame_time < time_data[0]) or (frame_time > time_data[-1]):
+                    print("WARNING! Site {:s}, frame {:d} is outside the time span of the mirror positions, " \
+                        "skipping it!".format(site, int(pick['fr'])))
+                    continue
 
-                # print 'fr', frame, 'frtime, {:f}'.format(frame_time), 'hx', hx, 'hy', hy
+                # Interpolate mirror positions
+                pick['hx'] = np.interp(frame_time, time_data, hx_data)
+                pick['hy'] = np.interp(frame_time, time_data, hy_data)
 
-                # Append mirror positions to the pick
-                pick['hx'] = hx
-                pick['hy'] = hy
+                picks_inside.append(pick)
+
+            self.picks[site] = picks_inside
 
 
 
@@ -233,7 +235,7 @@ def extractPicks(met, mirfit=False, photom_dict=None):
     """ Extracts picks from the list and convert them to pick objects. """
 
     # Go though all sites
-    for site in met.sites:
+    for site in list(met.sites):
 
         # If there are no picks for this site, skip it and remove from the list of sites
         if not met.picks[site]:
@@ -309,7 +311,12 @@ def extractPicks(met, mirfit=False, photom_dict=None):
                 pick.mag = None
                 if photom_dict is not None:
                     if site in photom_dict:
-                        pick.mag = pick.lsp + photom_dict[site]
+
+                        # An lsp of 0, nan or inf is written for a pick with no photometry
+                        if np.isfinite(pick.lsp) and (pick.lsp != 0):
+                            pick.mag = pick.lsp + photom_dict[site]
+                        else:
+                            pick.mag = np.nan
 
                 # Add the pick to the list of all picks
                 met.picks_objs[site].append(pick)
@@ -366,6 +373,38 @@ def extractPicks(met, mirfit=False, photom_dict=None):
 
 
     return met
+
+
+
+def checkGeorgeBuild(header_line):
+    """ Raise an error if the header of a george mirfit file names a build which saved era A files. Their
+        picks are in a different frame and cannot be read like those of later mirfit files.
+
+    Arguments:
+        header_line: [str] First line of the .met file.
+    """
+
+    build_match = re.search(r" ver '20110807-(\d+)-g[0-9a-f]+'", header_line)
+
+    if build_match and (int(build_match.group(1)) < GEORGE_ERA_B_FIRST_BUILD):
+        raise ValueError("The .met file is an era A (george) mirfit file from build 20110807-{:s}, which " \
+            "cannot be read! Builds before 20110807-{:d} saved the picks in a different " \
+            "frame.".format(build_match.group(1), GEORGE_ERA_B_FIRST_BUILD))
+
+
+
+def isGeorgeEraALine(line):
+    """ Check if a line of a george mirfit file is in the era A format, which has METAL-style meteor marks
+        and milig lines without a space before the semicolon.
+
+    Arguments:
+        line: [str] Line of the .met file.
+
+    Return:
+        [bool] True if the line is in the era A format.
+    """
+
+    return (line.lstrip().startswith('mark ;') and (' rx ' in line)) or line.startswith('milig;')
 
 
 
@@ -448,11 +487,24 @@ def loadMet(dir_path, file_name, photom_dict=None):
 
         # Find all participating sites that are in the .met file
         mirfit = False
+        george = False
         for i, line in enumerate(f):
+
+            # Refuse the oldest george files, which have METAL-style picks
+            if george and isGeorgeEraALine(line):
+                raise ValueError("The .met file is an era A (george) mirfit file, which cannot be read! " \
+                    "Line {:d}: {:s}".format(i + 1, line.strip()))
 
             # The first line determines if it's a METAL or mirfit .met file
             if i == 0:
                 if line.startswith('mirfit'):
+                    mirfit = True
+                    met.mirfit = True
+
+                # Mirfit builds from 2011 to 2014 used the header word george
+                if line.startswith('george'):
+                    checkGeorgeBuild(line)
+                    george = True
                     mirfit = True
                     met.mirfit = True
 
@@ -513,8 +565,8 @@ def loadMet(dir_path, file_name, photom_dict=None):
             # Scale plate prefix
             scale_prefix = "scale ; site " + str(site) + " type 'AFF'"
 
-            # Video file prefix
-            vid_prefix = "video ; site " + str(site)
+            # Video file prefix, ending with a space so that site 1 does not match site 12
+            vid_prefix = "video ; site " + str(site) + " "
             vid_prefix_nosite = "video ; site "
 
             # Mirror positions prefix
@@ -621,7 +673,13 @@ def loadMet(dir_path, file_name, photom_dict=None):
                         # Mirfit-style pick
 
                         # Extract pick data
-                        met.picks[site].append(parseMetalLine(line.replace(pick_prefix, '')))
+                        pick_data = parseMetalLine(line.replace(pick_prefix, ''))
+
+                        # Skip picks rejected by the user
+                        if pick_data.get('reject', 0):
+                            continue
+
+                        met.picks[site].append(pick_data)
 
                     else:
 
@@ -682,7 +740,7 @@ def loadMet(dir_path, file_name, photom_dict=None):
     met = extractPicks(met, mirfit=mirfit, photom_dict=photom_dict)
 
     # Remove sites with no picks
-    for site in met.sites:
+    for site in list(met.sites):
         if not site in met.picks_objs:
             print()
             print("WARNING! No picks found for site {:s}, removing it from the list of sites!".format(site))
@@ -790,7 +848,8 @@ def solveTrajectoryMet(met, solver='original', velmodel=3, **kwargs):
             time_picks = time_data[site]
             mag_picks = mag_data[site]
 
-            if not np.any(mag_picks):
+            # Don't pass the magnitudes if none of them are known
+            if not np.any(np.isfinite(np.array(mag_picks, dtype=np.float64))):
                 mag_picks = None
 
             lat = met.lat[site]
