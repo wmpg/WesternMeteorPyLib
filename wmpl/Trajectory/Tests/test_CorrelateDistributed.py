@@ -4403,3 +4403,186 @@ def testFailedInprogressRenameRetriedOnCollectAndPoll(tmp_path, monkeypatch):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testRemoteDispatchSkipsAndRetiresSupersededSameIdInput(tmp_path):
+    """ Codex P2 on f0d90b64: remote MC dispatch must check observation identity before claiming, retiring an
+        earlier-named obsolete same-ID A/B pickle and dispatching the augmented A/B/C pickle instead.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    os.makedirs(os.path.join(dh.phase1_dir, 'processed'), exist_ok=True)
+    node_ph1 = os.path.join(home, 'files', 'phase1')
+
+    jdt = 2461018.5
+    ln_ab = '20261218_010000.000_CA'
+    ln_abc = '20261218_010000.500_CA'
+    pick_ab = ln_ab + '_trajectory.pickle'
+    pick_abc = ln_abc + '_trajectory.pickle'
+    obs_ab = ['o1', 'o2']
+    obs_abc = ['o1', 'o2', 'o3']
+
+    # Parent DB holds augmented A/B/C while local phase1/ has both obsolete A/B and newer A/B/C
+    _addTrajRow(dh, 'T_REM_AUG', jdt, status=1, phase_1_only=1, obs_ids=obs_abc)
+    savePickle(_fakeTraj('T_REM_AUG', ln_ab, jdt_ref=jdt, obs_ids=obs_ab), dh.phase1_dir, pick_ab)
+    savePickle(_fakeTraj('T_REM_AUG', ln_abc, jdt_ref=jdt, obs_ids=obs_abc), dh.phase1_dir, pick_abc)
+
+    dh.checkAndRedistribCands()
+
+    # Obsolete A/B input must be retired locally; augmented A/B/C must be dispatched and claimed
+    assert not os.path.exists(os.path.join(dh.phase1_dir, pick_ab))
+    assert os.path.isfile(os.path.join(dh.phase1_dir, 'processed', pick_ab))
+    assert not os.path.exists(os.path.join(dh.phase1_dir, pick_abc))
+    dispatched = [f for f in os.listdir(node_ph1) if f.endswith('.pickle')]
+    assert len(dispatched) == 1
+    sent_traj = loadPickle(node_ph1, dispatched[0])
+    assert set(sent_traj.obs_ids) == set(obs_abc)
+    owner, tok = dh.trajectory_db.getClaimToken('T_REM_AUG')
+    assert owner == 'node2'
+    assert tok and (sent_traj.assignment_token == tok)
+
+    # Direct saveCandOrTraj() must also refuse to claim or dispatch a superseded same-ID subset
+    dh.trajectory_db.unmarkBeingProcessed('T_REM_AUG')
+    os.remove(os.path.join(node_ph1, dispatched[0]))
+    assert dh.saveCandOrTraj(_fakeTraj('T_REM_AUG', ln_ab, jdt_ref=jdt, obs_ids=obs_ab), pick_ab, \
+        'phase1') is False
+    assert dh.trajectory_db.getTrajStatus('T_REM_AUG') == 1
+    assert [f for f in os.listdir(node_ph1) if f.endswith('.pickle')] == []
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testRequeuePreservesRemoteClaimOnInprogressListdirError(tmp_path, monkeypatch):
+    """ Codex P2 on f0d90b64: an OSError listing a remote node's phase1/inprogress directory during
+        requeueMissingPhase1Inputs() must defer orphan reclamation and keep the live claim and token intact.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms_mod
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+
+    jdt = 2461019.5
+    longname = '20261219_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    rel = os.path.join('trajectories', '2026', '202612', '20261219', longname, \
+        '20261219_010000_trajectory.pickle')
+    out_dir = os.path.join(dh.output_dir, os.path.dirname(rel))
+    savePickle(_fakeTraj('T_IOERR', longname, jdt_ref=jdt, obs_ids=['o1', 'o2']), out_dir, \
+        os.path.basename(rel))
+    old_mtime = time.time() - 3600
+    os.utime(os.path.join(out_dir, os.path.basename(rel)), (old_mtime, old_mtime))
+
+    _addTrajRow(dh, 'T_IOERR', jdt, status=2, phase_1_only=1, rel_path=rel, obs_ids=['o1', 'o2'], \
+        claim_owner='node2', claim_token='tok_live')
+    inprog_dir = os.path.join(home, 'files', 'phase1', 'inprogress')
+    disp_name = makeDispatchedPhase1Name(name, 'T_IOERR', token='tok_live')
+    savePickle(_fakeTraj('T_IOERR', longname, jdt_ref=jdt, obs_ids=['o1', 'o2']), inprog_dir, disp_name)
+
+    orig_listdir = crms_mod.os.listdir
+
+    def _failInprogListdir(path):
+        if os.path.normpath(str(path)) == os.path.normpath(inprog_dir):
+            raise PermissionError('transient NFS permission/IO error')
+        return orig_listdir(path)
+
+    monkeypatch.setattr(crms_mod.os, 'listdir', _failInprogListdir)
+    dh.requeueMissingPhase1Inputs([jdt - 0.5, jdt + 0.5], min_age_s=60)
+
+    # Live claim and token must stay untouched when directory inspection failed
+    assert dh.trajectory_db.getTrajStatus('T_IOERR') == 2
+    assert dh.trajectory_db.getClaimToken('T_IOERR') == ('node2', 'tok_live')
+    assert not os.path.exists(os.path.join(dh.phase1_dir, name))
+
+    # Once inspection succeeds and the remote file is gone, the orphan claim is released and re-dispatched
+    monkeypatch.setattr(crms_mod.os, 'listdir', orig_listdir)
+    os.remove(os.path.join(inprog_dir, disp_name))
+    dh.requeueMissingPhase1Inputs([jdt - 0.5, jdt + 0.5], min_age_s=60)
+    new_owner, new_tok = dh.trajectory_db.getClaimToken('T_IOERR')
+    assert new_owner == 'node2'
+    assert new_tok and (new_tok != 'tok_live')
+    requeued = [f for f in os.listdir(os.path.join(home, 'files', 'phase1')) if f.endswith('.pickle')]
+    assert len(requeued) == 1
+    assert new_tok in requeued[0]
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testShiftedTrajectoryRebuildOwnedAcrossBinEdge(monkeypatch):
+    """ Codex P2 on f0d90b64: when timing estimation shifts an existing trajectory's jdt_ref across a bin
+        edge from its raw detections, both the lookup window and rebuild ownership checks must agree so the
+        owning bin rebuilds A/B/C instead of both bins rejecting it.
+    """
+
+    from wmpl.Trajectory.CorrelateEngine import MCMODE_SIMPLE
+    from wmpl.Trajectory.Tests.test_CorrelateLocalPipeline import REF_DT, _MetObs, _TrajReduced, _FakeDH, \
+        _PI, _makeCorrelator
+    import wmpl.Trajectory.CorrelateEngine as ce_mod
+
+    monkeypatch.setattr(ce_mod, 'PlaneIntersection', lambda o1, o2: _PI(30.0, 20.0, 12.0))
+    pair_table = {
+        frozenset(['CA0001', 'CA0002']): _PI(30.0, 20.0, 12.0),
+        frozenset(['CA0001', 'CA0003']): _PI(30.0, 20.0, 12.0),
+        frozenset(['CA0002', 'CA0003']): _PI(30.0, 20.0, 12.0),
+    }
+
+    bin1 = [REF_DT - datetime.timedelta(hours=1), REF_DT]
+    bin2 = [REF_DT, REF_DT + datetime.timedelta(hours=1)]
+
+    # Case A: raw A/B (+0.2s, +0.25s) and new C (+0.3s) are in bin2, while timing shifted jdt_ref to -0.3s
+    a = _MetObs('CA0001', 0.2)
+    b = _MetObs('CA0002', 0.25)
+    c = _MetObs('CA0003', 0.3)
+    tr_pre = _TrajReduced('TR_PRE', [a, b])
+    tr_pre.jdt_ref = datetime2JD(REF_DT - datetime.timedelta(seconds=0.3))
+    tr_pre.rbeg_jd = tr_pre.jdt_ref
+    tr_pre.rend_jd = tr_pre.jdt_ref + 0.5/86400.0
+
+    dh = _FakeDH([a, b, c], {tr_pre.traj_id: tr_pre}, [a.id, b.id])
+    dh.getComputedTrajectories = lambda jd_beg, jd_end, inc_processing=False: [ \
+        tr for tr in dh.trajs.values() if jd_beg <= tr.jdt_ref <= jd_end]
+    dh.unpaired_observations = [c]
+    tc = _makeCorrelator(dh, pair_table)
+
+    # Bin 1 must leave TR_PRE intact and keep A/B paired
+    tc.run(event_time_range=bin1, bin_time_range=bin1, mcmode=MCMODE_SIMPLE)
+    assert 'TR_PRE' in dh.trajs
+    assert dh.checkIfObsPaired(a.id) is True
+    assert dh.checkIfObsPaired(b.id) is True
+    assert dh.checkIfObsPaired(c.id) is False
+
+    # Bin 2 must retrieve TR_PRE via the edge margin and rebuild A/B/C
+    c.held_back = False
+    c.processed = False
+    tc.run(event_time_range=bin2, bin_time_range=bin2, mcmode=MCMODE_SIMPLE)
+    assert ('solved', ['CA0001', 'CA0002', 'CA0003']) in dh.log
+    assert 'TR_PRE' not in dh.trajs
+
+    # Case B: raw A/B (-0.3s, -0.25s) in bin1 while timing shifted jdt_ref to +0.3s in bin2; bin1 owns it
+    a2 = _MetObs('CA0001', -0.3)
+    b2 = _MetObs('CA0002', -0.25)
+    c2 = _MetObs('CA0003', 0.4)
+    tr_post = _TrajReduced('TR_POST', [a2, b2])
+    tr_post.jdt_ref = datetime2JD(REF_DT + datetime.timedelta(seconds=0.3))
+    tr_post.rbeg_jd = tr_post.jdt_ref
+    tr_post.rend_jd = tr_post.jdt_ref + 0.5/86400.0
+
+    dh2 = _FakeDH([a2, b2, c2], {tr_post.traj_id: tr_post}, [a2.id, b2.id])
+    dh2.getComputedTrajectories = lambda jd_beg, jd_end, inc_processing=False: [ \
+        tr for tr in dh2.trajs.values() if jd_beg <= tr.jdt_ref <= jd_end]
+    dh2.unpaired_observations = [c2]
+    tc2 = _makeCorrelator(dh2, pair_table)
+
+    tc2.run(event_time_range=bin1, bin_time_range=bin1, mcmode=MCMODE_SIMPLE)
+    assert ('solved', ['CA0001', 'CA0002', 'CA0003']) in dh2.log
+    assert 'TR_POST' not in dh2.trajs

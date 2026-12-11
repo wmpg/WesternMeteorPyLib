@@ -1872,6 +1872,12 @@ class TrajectoryCorrelator(object):
                         if (met_obs.reference_dt >= bin_beg - bin_margin) \
                         and (met_obs.reference_dt <= bin_end + bin_margin)]
 
+                    # Release observations only held back for ownership in an earlier bin of this run
+                    for met_obs in unpaired_observations:
+                        if getattr(met_obs, 'held_back', False):
+                            met_obs.held_back = False
+                            met_obs.processed = False
+
                     # Keep only candidates beginning in this run's interval while margin obs complete them
                     own_beg, own_end = bin_beg, bin_end
                     if bin_time_range:
@@ -1901,19 +1907,20 @@ class TrajectoryCorrelator(object):
                         #   Reduced trajectory objects are returned
 
                         if bin_time_range:
-                            # Restrict checks to the bin range supplied to run() plus a day to allow for
-                            #   data upload times
+                            # Restrict checks to the bin range supplied to run() with an edge margin and a
+                            #   trailing day to allow for timing shifts and data upload times
                             log.info('Getting computed trajectories for bin {} to {}'.format( \
                                 str(bin_time_range[0]), str(bin_time_range[1])))
                             computed_traj_list = self.dh.getComputedTrajectories( \
-                                datetime2JD(bin_time_range[0]), datetime2JD(bin_time_range[1]) + 1, \
-                                inc_processing=True)
+                                datetime2JD(bin_time_range[0] - bin_margin), \
+                                datetime2JD(bin_time_range[1]) + 1, inc_processing=True)
                         else:
-                            # Use the current bin
+                            # Use the current bin with an edge margin for timing-shifted trajectories
                             log.info('Getting computed trajectories for {} to {}'.format(str(bin_beg), \
                                 str(bin_end)))
                             computed_traj_list = self.dh.getComputedTrajectories( \
-                                datetime2JD(bin_beg), datetime2JD(bin_end), inc_processing=True)
+                                datetime2JD(bin_beg - bin_margin), datetime2JD(bin_end + bin_margin), \
+                                inc_processing=True)
 
                         # Find all unpaired observations that match already existing trajectories
                         for traj_reduced in computed_traj_list:
@@ -2033,14 +2040,28 @@ class TrajectoryCorrelator(object):
                                 and all(met_obs.id in rejected_ids for _, met_obs in candidate_observations):
                                 continue
 
+                            # Check whether the trajectory can be rebuilt from raw observations, whose true
+                            #   first detection may sit across a bin edge from the timing-shifted jdt_ref
+                            can_rebuild = False
+                            unpair_ids = []
+                            if candidate_observations and hasattr(traj_reduced, 'obs_ids') \
+                                and hasattr(traj_reduced, 'ign_obs_ids') \
+                                and hasattr(traj_reduced, 'cand_id') and traj_reduced.cand_id is not None:
+                                unpair_ids = traj_reduced.obs_ids + traj_reduced.ign_obs_ids
+                                unusable = [x for x in unpair_ids if isinstance(x, int) or len(x) < 4]
+                                can_rebuild = (len(unusable) == 0) and (len(unpair_ids) > 0)
+
                             # A trajectory whose rebuilt candidate would begin outside the part of the bin
-                            #   this run keeps is left to the run which keeps it, so it is not removed without
-                            #   a replacement
+                            #   this run keeps is left to the run which keeps it, using an edge margin before
+                            #   reload so timing-shifted rebuilds are judged by their raw detection times
+                            approx_beg = None
                             if candidate_observations:
-                                rebuilt_beg = min([jd2Date(traj_reduced.jdt_ref, dt_obj=True, \
+                                approx_beg = min([jd2Date(traj_reduced.jdt_ref, dt_obj=True, \
                                     tzinfo=datetime.timezone.utc)] + [met_obs.reference_dt \
                                     for _, met_obs in candidate_observations])
-                                if not (own_beg <= rebuilt_beg < own_end):
+                                check_beg = (own_beg - bin_margin) if can_rebuild else own_beg
+                                check_end = (own_end + bin_margin) if can_rebuild else own_end
+                                if not (check_beg <= approx_beg < check_end):
                                     log.info("Trajectory {:s} begins outside this run, leaving it".format( \
                                         str(traj_reduced.traj_id)))
                                     for _, met_obs in candidate_observations:
@@ -2060,78 +2081,80 @@ class TrajectoryCorrelator(object):
 
                             # Rebuild solutions that carry observation IDs from their raw inputs so all
                             #   observations are paired equally, or augment legacy solutions below
-                            if candidate_observations and hasattr(traj_reduced, 'obs_ids') \
-                                and hasattr(traj_reduced, 'ign_obs_ids') \
-                                and hasattr(traj_reduced, 'cand_id') and traj_reduced.cand_id is not None:
+                            if can_rebuild:
+                                log.info('Potential new obs:')
+                                for obs_new, _ in candidate_observations:
+                                    log.info('  {}'.format(obs_new.obs_id))
 
-                                unpair_ids = traj_reduced.obs_ids + traj_reduced.ign_obs_ids
+                                log.info('  unpairing {}'.format(unpair_ids))
+                                self.dh.observations_db.unpairObs(unpair_ids)
 
-                                # Some older trajectories may have simple numeric Obs IDs - we can't use these
-                                unusable = [x for x in unpair_ids if isinstance(x, int) or len(x) < 4]
-                                if len(unusable) == 0 and len(unpair_ids) > 0:
-                                    log.info('Potential new obs:')
-                                    for obs_new, _ in candidate_observations:
-                                        log.info('  {}'.format(obs_new.obs_id))
+                                # A failed reload leaves no observations, so they are paired again below
+                                try:
+                                    tmp_processing_list, \
+                                        tmp_dt_range = self.dh.dummyProcessingList(unpair_ids)
+                                    new_unpaired = self.dh.loadUnpairedObservations(tmp_processing_list, \
+                                        dt_range=tmp_dt_range, verbose=False)
+                                except Exception as e:
+                                    log.warning('  unable to reload the observations of {}: {}'.format( \
+                                        traj_reduced.traj_id, e))
+                                    new_unpaired = []
 
-                                    log.info('  unpairing {}'.format(unpair_ids))
-                                    self.dh.observations_db.unpairObs(unpair_ids)
+                                # Rebuild only if all observations used by the solution could be reloaded,
+                                #   otherwise pair them again and extend the solution below
+                                reloaded_ids = set(obs.id for obs in new_unpaired)
+                                if not set(traj_reduced.obs_ids) <= reloaded_ids:
+                                    log.info('  the observations of {} could not be reloaded, ' \
+                                        'extending it instead'.format(traj_reduced.traj_id))
+                                    self.dh.observations_db.addPairedObservations(unpair_ids, \
+                                        [traj_reduced.jdt_ref]*len(unpair_ids))
 
-                                    # A failed reload leaves no observations, so they are paired again below
-                                    try:
-                                        tmp_processing_list, \
-                                            tmp_dt_range = self.dh.dummyProcessingList(unpair_ids)
-                                        new_unpaired = self.dh.loadUnpairedObservations(tmp_processing_list, \
-                                            dt_range=tmp_dt_range, verbose=False)
-                                    except Exception as e:
-                                        log.warning('  unable to reload the observations of {}: {}'.format( \
-                                            traj_reduced.traj_id, e))
-                                        new_unpaired = []
+                                else:
 
-                                    # Rebuild only if all observations used by the solution could be
-                                    #   reloaded, otherwise pair them again and extend the solution below
-                                    reloaded_ids = set(obs.id for obs in new_unpaired)
-                                    if not set(traj_reduced.obs_ids) <= reloaded_ids:
-                                        log.info('  the observations of {} could not be reloaded, ' \
-                                            'extending it instead'.format(traj_reduced.traj_id))
+                                    # Normalize the reloaded observations as the others, so the candidate is
+                                    #   kept by the bin of its first detection
+                                    for obs in new_unpaired:
+                                        normalizeObservationTimes(obs)
+
+                                    # Re-check bin ownership using only the original trajectory's reloaded
+                                    #   observations and the proposed additions
+                                    orig_id_set = set(unpair_ids)
+                                    reloaded_orig = [obs for obs in new_unpaired if obs.id in orig_id_set]
+                                    rebuilt_beg = min(obs.reference_dt for obs in reloaded_orig \
+                                        + [met_obs for _, met_obs in candidate_observations])
+                                    if not (own_beg <= rebuilt_beg < own_end):
+                                        log.info("Trajectory {:s} begins outside this run after " \
+                                            "reload, leaving it".format(str(traj_reduced.traj_id)))
                                         self.dh.observations_db.addPairedObservations(unpair_ids, \
                                             [traj_reduced.jdt_ref]*len(unpair_ids))
-
-                                    else:
-
-                                        # Normalize the reloaded observations as the others, so the
-                                        #   candidate is kept by the bin of its first detection
-                                        for obs in new_unpaired:
-                                            normalizeObservationTimes(obs)
-
-                                        # Re-check bin ownership using only the original trajectory's reloaded
-                                        #   observations and the proposed additions
-                                        orig_id_set = set(unpair_ids)
-                                        reloaded_orig = [obs for obs in new_unpaired if obs.id in orig_id_set]
-                                        rebuilt_beg = min(obs.reference_dt for obs in reloaded_orig \
-                                            + [met_obs for _, met_obs in candidate_observations])
-                                        if not (own_beg <= rebuilt_beg < own_end):
-                                            log.info("Trajectory {:s} begins outside this run after " \
-                                                "reload, leaving it".format(str(traj_reduced.traj_id)))
-                                            self.dh.observations_db.addPairedObservations(unpair_ids, \
-                                                [traj_reduced.jdt_ref]*len(unpair_ids))
-                                            for _, met_obs in candidate_observations:
-                                                met_obs.held_back = True
-                                                met_obs.processed = True
-                                            continue
-
-                                        unpaired_observations.extend(reloaded_orig)
-
-                                        # Defer removing the existing trajectory and candidate until a
-                                        #   replacement is formed and solved, so a failure never loses it
-                                        new_obs_ids = set(met_obs.id for _, met_obs in candidate_observations)
-                                        pending_rebuilds.append({ \
-                                            'traj_reduced': traj_reduced, \
-                                            'unpair_ids': list(unpair_ids), \
-                                            'old_active_ids': set(traj_reduced.obs_ids), \
-                                            'old_all_ids': set(unpair_ids), \
-                                            'new_obs_ids': new_obs_ids, \
-                                            'replaced': False})
+                                        for _, met_obs in candidate_observations:
+                                            met_obs.held_back = True
+                                            met_obs.processed = True
                                         continue
+
+                                    unpaired_observations.extend(reloaded_orig)
+
+                                    # Defer removing the existing trajectory and candidate until a
+                                    #   replacement is formed and solved, so a failure never loses it
+                                    new_obs_ids = set(met_obs.id for _, met_obs in candidate_observations)
+                                    pending_rebuilds.append({ \
+                                        'traj_reduced': traj_reduced, \
+                                        'unpair_ids': list(unpair_ids), \
+                                        'old_active_ids': set(traj_reduced.obs_ids), \
+                                        'old_all_ids': set(unpair_ids), \
+                                        'new_obs_ids': new_obs_ids, \
+                                        'replaced': False})
+                                    continue
+
+                            # Enforce strict bin ownership before falling back to in-place augmentation
+                            if candidate_observations and (approx_beg is not None) \
+                                and (not (own_beg <= approx_beg < own_end)):
+                                log.info("Trajectory {:s} begins outside this run, leaving it".format( \
+                                    str(traj_reduced.traj_id)))
+                                for _, met_obs in candidate_observations:
+                                    met_obs.held_back = True
+                                    met_obs.processed = True
+                                continue
 
                             # Okay, if we get to here, we have a legacy style trajectory without usable obs
                             #   ids so we have to check if we can augment the old solution
@@ -2301,9 +2324,16 @@ class TrajectoryCorrelator(object):
                             num_obs_paired = self.mergeBrokenCandidates(candidate_trajectories)
                         candidate_trajectories = merged_candidate_trajectories
 
-                        # Keep only the candidates which begin in this part of the bin
-                        candidate_trajectories = [traj_cand for traj_cand in candidate_trajectories \
-                            if own_beg <= min(entry[1].reference_dt for entry in traj_cand) < own_end]
+                        # Keep only the candidates which begin in this part of the bin, freeing observations
+                        #   of out-of-bin candidates for the bin that owns them
+                        owned_candidates = []
+                        for traj_cand in candidate_trajectories:
+                            if own_beg <= min(entry[1].reference_dt for entry in traj_cand) < own_end:
+                                owned_candidates.append(traj_cand)
+                            else:
+                                for entry in traj_cand:
+                                    entry[1].processed = False
+                        candidate_trajectories = owned_candidates
 
                         # Reconcile merged candidates against deferred step 1b rebuilds
                         if pending_rebuilds:
