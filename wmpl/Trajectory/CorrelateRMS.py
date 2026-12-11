@@ -502,8 +502,7 @@ class RMSDataHandle(object):
 
         self.dir_path = dir_path
 
-        # Create the data directory. Of course, if the folder doesnt exist there is nothing to process
-        #   but by creating it we avoid an Exception later. And we can always copy data in
+        # Ensure the data directory exists so later operations do not fail on a fresh workspace
         mkdirP(dir_path)
 
         self.dt_range = dt_range
@@ -565,7 +564,7 @@ class RMSDataHandle(object):
         # Create an empty processing list
         self.processing_list = []
 
-        # Maximum number of candidates or trajectories to load in one go. Should improve performance
+        # Maximum number of candidates or trajectories to load per pass
         self.max_trajs = max_trajs
 
         log.info("")
@@ -625,9 +624,7 @@ class RMSDataHandle(object):
 
 
             if mcmode & MCMODE_CANDS:
-                # Only archive data in cand mode, otherwise we run the risk of one instance archiving and
-                #   another restoring data again. This can arise if candmode and phase1 are run with different
-                #   auto lookbacks
+                # Archive old records only in candidate mode to avoid conflicts across lookback windows
                 self.archiveOldRecords(older_than=archivemonths)
 
                 # Load the list of stations
@@ -1554,12 +1551,14 @@ class RMSDataHandle(object):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id))
                     self.trajectory_db.removeTrajectoryById(rw.traj_id)
                     removed_ids.add(rw.traj_id)
+                    self.releaseUnusedObservations((rw.obs_ids or []) + (rw.ign_obs_ids or []))
                     traj_df.drop(idx, inplace=True)
                     continue
                 if not os.path.isfile(rw.traj_path_next):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id_next))
                     self.trajectory_db.removeTrajectoryById(rw.traj_id_next)
                     removed_ids.add(rw.traj_id_next)
+                    self.releaseUnusedObservations((rw.obs_ids_next or []) + (rw.ign_obs_ids_next or []))
                     traj_df.drop(idx, inplace=True)
                     continue
 
@@ -1571,12 +1570,15 @@ class RMSDataHandle(object):
                     if traj1.traj_id == rw.traj_id:
                         remove_id = rw.traj_id_next
                         remove_path = rw.traj_path_next
+                        removed_obs = (rw.obs_ids_next or []) + (rw.ign_obs_ids_next or [])
                     else:
                         remove_id = rw.traj_id
                         remove_path = rw.traj_file_path
+                        removed_obs = (rw.obs_ids or []) + (rw.ign_obs_ids or [])
                     log.info('   - removing duplicate trajectory {} from database'.format(remove_id))
                     self.trajectory_db.removeTrajectoryById(remove_id)
                     removed_ids.add(remove_id)
+                    self.releaseUnusedObservations(removed_obs)
                 else:
                     # If the locations are different, remove the first one
                     remove_id = rw.traj_id
@@ -1584,6 +1586,7 @@ class RMSDataHandle(object):
                     log.info('   - removing duplicate trajectory {} from database'.format(remove_id))
                     self.trajectory_db.removeTrajectoryById(remove_id)
                     removed_ids.add(remove_id)
+                    self.releaseUnusedObservations((rw.obs_ids or []) + (rw.ign_obs_ids or []))
                     log.info('    - and removing files from {}'.format(remove_path))
                     shutil.rmtree(os.path.split(remove_path)[0], ignore_errors=True)
                     if os.path.isfile(remove_path):
@@ -1973,12 +1976,11 @@ class RMSDataHandle(object):
         traj.saveReport(output_dir, traj.file_name + '_report.txt', uncertainties=traj.uncertainties, \
             verbose=False)
 
-        # Add the trajectory foldername to the saved traj. We may need this later, for example
-        # if additional observations are found then the refdt or country list may change quite a bit
+        # Store the trajectory folder name so later updates can locate or replace it
         traj.longname = os.path.split(output_dir)[-1]
 
         if self.mc_mode & MCMODE_PHASE1:
-            # The MC phase may change the refdt so save a copy of the the original name.
+            # Save the pre-MC folder name in case Monte Carlo shifts the reference time
             traj.pre_mc_longname = traj.longname
 
             # keep track of when we originally saved a solution, so we can check how long its taking
@@ -2498,8 +2500,7 @@ class RMSDataHandle(object):
     def removeTrajectory(self, traj_reduced, remove_phase1=False):
         """ Remove the trajectory from the database and disk. """
 
-        # In mcmode 2 the database isn't loaded but we still need to delete updated trajectories. When all
-        #   phases run in one process, the trajectory must also be removed from the database below
+        # Delete on-disk folders in mcmode 2 (without a DB) while combined modes also remove the DB row below
         if self.mc_mode == MCMODE_PHASE2:
             if os.path.isfile(traj_reduced.traj_file_path):
                 traj_dir = os.path.dirname(traj_reduced.traj_file_path)
@@ -3603,10 +3604,16 @@ class RMSDataHandle(object):
                     targ_path = os.path.join(self.output_dir, 'trajectories', traj[:4], traj[:6], \
                         traj[:8], traj)
 
-                    # Load the trajectory pickle, quarantining any corrupt or incompatible upload
+                    # Load the trajectory pickle, restoring the folder name on transient listing errors
                     try:
                         pickle_names = [x for x in os.listdir(claim_path) if x.endswith('_trajectory.pickle')]
                     except OSError:
+                        log.warning('unable to list claimed trajectory folder {}, retrying later'.format( \
+                            traj))
+                        try:
+                            os.rename(claim_path, src_path)
+                        except OSError:
+                            pass
                         continue
 
                     if not pickle_names:
@@ -4520,8 +4527,7 @@ class RMSDataHandle(object):
                 tzinfo=datetime.timezone.utc)
             obs_ids = [met_obs.id for _, met_obs, _ in matched_observations]
 
-            # Check if the candidate was already found and added to the database. The pickle is written before
-            #   the database records it, so a failed or interrupted save is retried on the next pass
+            # Write the candidate pickle before recording it in the DB so an interrupted save is retried
             if self.candidate_db.candidateNeedsSaving(cand_id, obs_ids):
                 picklename = '{}.pickle'.format(cand_id)
 
@@ -4574,8 +4580,7 @@ class RMSDataHandle(object):
         if self.remote_data_handler and self.remote_data_handler.initialised \
             and self.remote_data_handler.mode == 'parent':
 
-            # Try the buckets in a random order, and save the pickle in the first one which is not full.
-            #   Fallback/default is to use the local dir
+            # Try nodes in a random order and save into the first non-full one, falling back to local dir
             bucket_list = self.remote_data_handler.nodes
             bucket_list[-1].dirpath = save_dir
 
@@ -4926,8 +4931,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         log.info("Auto running trajectory estimation every {:.1f} hours using the last {:.1f} days of " \
             "data...".format(AUTO_RUN_FREQUENCY, cml_args.auto))
 
-    # Set max stations to use in a solution, minimum 2.
-    # The best N will be chosen. -1 means use all.
+    # Set maximum stations per solution (minimum 2, or -1 for all)
     if cml_args.maxstations is not None:
         if cml_args.maxstations == -1:
             # Set to large number, so we can easily test later
@@ -5082,10 +5086,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                 os.remove(pid_file)
             sys.exit(1)
 
-        # On the first pass, the status flags on candidates and trajectories are cleared when the data handle
-        #   is initialised, before any work is loaded. This ensures that if a process crashes, any left-behind
-        #   data will get picked up. We do run a small risk of double-processing, but any
-        #   successfully-processed pickles are moved to the processed folders, so the number should be small
+        # Stale local status flags are cleared during data-handle initialization before any work is loaded
 
         # If there is nothing to process and we're in Candidate mode, stop
         if not dh.processing_list and (mcmode & MCMODE_CANDS):
@@ -5122,8 +5123,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                 proc_dir_dt_beg = min(proc_dir_dts)
                 proc_dir_dt_end = max(proc_dir_dts) + datetime.timedelta(days=1)
 
-                # In candidate-only mode, we want to write data out frequently so that the solvers can get to
-                #   work. Hence set the bin-size to 6 hours
+                # Use 6-hour bins in candidate-only mode so solvers receive work more frequently
                 bin_length = 0.25 if mcmode == MCMODE_CANDS else 1.0
 
                 # Split the processing into daily chunks

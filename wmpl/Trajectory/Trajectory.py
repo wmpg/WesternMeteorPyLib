@@ -69,8 +69,7 @@ from wmpl.Utils.PyDomainParallelizer import parallelComputeGenerator
 # Text size of image legends
 LEGEND_TEXT_SIZE = 6
 
-# Create or attach to a logger. This gets overridden in Trajectory.__init__
-#   if the calling function passes a parent logger
+# Create or attach to the module logger (overridden per instance when Trajectory receives parentlogger)
 log = logging.getLogger("wmpl_logger")
 
 

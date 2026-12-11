@@ -4003,3 +4003,132 @@ def testAugmentedSameIdRequeuesDespiteOlderSubsetReceipt(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testClaimedTrajFolderRestoredAfterListdirError(tmp_path, monkeypatch):
+    """ Codex P2 on 54a16b8d: a transient OSError while listing a claimed trajectory upload folder must
+        restore its original upload name so a long-running parent retries and installs it on the next pass.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms_mod
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    dh.remote_data_handler.nodes[-1].capacity = 0
+    files_dir = os.path.join(home, 'files')
+
+    jdt = 2461012.5
+    longname = '20261212_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    rel = os.path.join('trajectories', '2026', '202612', '20261212', longname, \
+        '20261212_010000_trajectory.pickle')
+    _addTrajRow(dh, 'T_LISTERR', jdt, status=1, phase_1_only=1, rel_path=rel, obs_ids=['o1', 'o2'])
+
+    dh.saveCandOrTraj(_fakeTraj('T_LISTERR', longname, jdt_ref=jdt, obs_ids=['o1', 'o2']), name, 'phase1')
+    _, tok = dh.trajectory_db.getClaimToken('T_LISTERR')
+    disp_name = makeDispatchedPhase1Name(name, 'T_LISTERR', token=tok)
+
+    mc_traj = _fakeTraj('T_LISTERR', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=False)
+    mc_traj.assignment_token = tok
+    mc_traj.state_vect_mini = np.array([0.0, 0.0, 6471000.0])
+    mc_traj.radiant_eci_mini = np.array([0.0, 0.0, 1.0])
+    mc_traj.v_init = 30000.0
+    mc_traj.v_avg = 29000.0
+    mc_traj.rbeg_lat = 0.7
+    mc_traj.rbeg_lon = -1.4
+    mc_traj.rbeg_ele = 100000.0
+    mc_traj.rbeg_jd = jdt
+    mc_traj.rend_lat = 0.7
+    mc_traj.rend_lon = -1.4
+    mc_traj.rend_ele = 85000.0
+    mc_traj.rend_jd = jdt + 0.5/86400.0
+    mc_traj.gravity_factor = 0.0
+    mc_traj.v0z = -20000.0
+
+    up_dir = os.path.join(files_dir, 'trajectories', longname)
+    os.makedirs(up_dir, exist_ok=True)
+    savePickle(mc_traj, up_dir, '20261212_010000_trajectory.pickle')
+    open(os.path.join(up_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+
+    rec_traj = _fakeTraj('T_LISTERR', longname, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
+    rec_traj.assignment_token = tok
+    savePickle(rec_traj, os.path.join(files_dir, 'phase1', 'processed'), disp_name)
+
+    # Pass 1: fail os.listdir on the claimed upload folder once
+    orig_listdir = crms_mod.os.listdir
+    fail_once = {'active': True}
+
+    def _flakyListdir(path):
+        if fail_once['active'] and ('.importing_' in str(path)) and (longname in str(path)):
+            fail_once['active'] = False
+            raise OSError('transient NFS error')
+        return orig_listdir(path)
+
+    monkeypatch.setattr(crms_mod.os, 'listdir', _flakyListdir)
+    dh.moveUploadedData(verbose=False)
+
+    # Folder must be restored to its original name with claim and receipt preserved
+    assert os.path.isdir(up_dir)
+    assert os.path.isfile(os.path.join(files_dir, 'phase1', 'processed', disp_name))
+    assert dh.trajectory_db.getClaimToken('T_LISTERR') == ('node2', tok)
+
+    # Pass 2: healthy pass installs the trajectory and finalizes the receipt
+    dh.moveUploadedData(verbose=False)
+    assert not os.path.exists(up_dir)
+    assert os.path.isfile(os.path.join(dh.output_dir, rel))
+    assert dh.trajectory_db.getClaimToken('T_LISTERR') == (None, None)
+    row = dh.trajectory_db.dbhandle.execute( \
+        "select status, phase_1_only from trajectories where traj_id='T_LISTERR'").fetchone()
+    assert row == (1, 0)
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testExactDuplicateRemovalReleasesUnusedIgnoredObservations(tmp_path):
+    """ Codex P2 on 54a16b8d: removing an exact-obs_ids duplicate must unpair ignored observations that
+        are no longer referenced by any remaining active or claimed trajectory.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+
+    dt_ref = datetime.datetime(2026, 12, 12, 2, 0, 0, tzinfo=datetime.timezone.utc)
+    jdt1 = datetime2JD(dt_ref)
+    jdt2 = jdt1 + 1.0/86400.0
+    ln1 = '20261212_020000.000_CA'
+    ln2 = '20261212_020001.000_CA'
+    rel1 = os.path.join('trajectories', '2026', '202612', '20261212', ln1, \
+        '20261212_020000_trajectory.pickle')
+    rel2 = os.path.join('trajectories', '2026', '202612', '20261212', ln2, \
+        '20261212_020001_trajectory.pickle')
+
+    savePickle(_fakeTraj('T_DUP1', ln1, jdt_ref=jdt1, obs_ids=['oA', 'oB']), \
+        os.path.join(dh.output_dir, os.path.dirname(rel1)), os.path.basename(rel1))
+    savePickle(_fakeTraj('T_DUP2', ln2, jdt_ref=jdt2, obs_ids=['oA', 'oB']), \
+        os.path.join(dh.output_dir, os.path.dirname(rel2)), os.path.basename(rel2))
+
+    _addTrajRow(dh, 'T_DUP1', jdt1, status=1, phase_1_only=0, rel_path=rel1, obs_ids=['oA', 'oB'], \
+        ign_obs_ids=['oC'])
+    _addTrajRow(dh, 'T_DUP2', jdt2, status=1, phase_1_only=0, rel_path=rel2, obs_ids=['oA', 'oB'], \
+        ign_obs_ids=['oD'])
+    dh.observations_db.addPairedObservations(['oA', 'oB', 'oC', 'oD'], [jdt1, jdt1, jdt1, jdt2])
+
+    dh.updateTrajectoryDatabase(dt_range=[dt_ref - datetime.timedelta(hours=1), \
+        dt_ref + datetime.timedelta(hours=1)])
+
+    assert dh.trajectory_db.getTrajStatus('T_DUP1') == 0
+    assert dh.trajectory_db.getTrajStatus('T_DUP2') == 1
+    assert dh.checkIfObsPaired('oA') is True
+    assert dh.checkIfObsPaired('oB') is True
+    assert dh.checkIfObsPaired('oD') is True
+    assert dh.checkIfObsPaired('oC') is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

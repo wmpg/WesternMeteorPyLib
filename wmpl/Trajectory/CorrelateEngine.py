@@ -30,9 +30,7 @@ MCMODE_SIMPLE = MCMODE_CANDS + MCMODE_PHASE1
 MCMODE_BOTH = MCMODE_PHASE1 + MCMODE_PHASE2
 MCMODE_ALL = MCMODE_CANDS + MCMODE_PHASE1 + MCMODE_PHASE2
 
-# Observations from this far beyond the edges of a time bin are loaded with it, so a meteor whose stations
-#   have FF files starting on both sides of the edge is paired. Candidates are kept by the bin in which they
-#   begin (s)
+# Margin in seconds beyond each time-bin edge loaded for pairing across bin boundaries
 BIN_EDGE_MARGIN = 60.0
 
 
@@ -1049,8 +1047,7 @@ class TrajectoryCorrelator(object):
 
             return 'error', None
 
-        # Reject bad observations until a stable set is found, but only if there are more than 2
-        #   stations. Only one station will be rejected at one point in time
+        # Reject bad observations one station at a time until a stable set is found (when > 2 stations)
         skip_trajectory = False
         traj_best = None
         ignored_station_dict = {}
@@ -1199,9 +1196,7 @@ class TrajectoryCorrelator(object):
                 # Disable Monte Carlo runs until an initial stable set of observations is found
                 traj.monte_carlo = False
 
-                # Reinitialize the observations. Note we *include* the ignored obs as they're internally
-                #   marked ignored and so will be skipped, but to avoid confusion in the logs we only print
-                #   the names of the non-ignored ones
+                # Reinitialize all observations (including ignored ones) while logging only active station IDs
                 for obs in traj_status.observations:
                     traj.infillWithObs(obs)
                     if not obs.ignore_station:
@@ -1780,6 +1775,10 @@ class TrajectoryCorrelator(object):
     def run(self, event_time_range=None, bin_time_range=None, mcmode=MCMODE_ALL, verbose=False):
         """ Run meteor correlation using available data.
 
+        Observations within BIN_EDGE_MARGIN seconds of each time-bin boundary are loaded with the bin so
+        meteors straddling a boundary are paired, while each bin keeps only the candidates that begin inside
+        its own interval.
+
         Keyword arguments:
             event_time_range: [list] A list of two datetime objects. These are times between which
                 events should be used. None by default, which uses all available events.
@@ -1873,9 +1872,7 @@ class TrajectoryCorrelator(object):
                         if (met_obs.reference_dt >= bin_beg - bin_margin) \
                         and (met_obs.reference_dt <= bin_end + bin_margin)]
 
-                    # This run keeps the candidates which begin in its part of the bin. The observations from
-                    #   the margins only complete them, the candidates beginning outside are kept by another
-                    #   run
+                    # Keep only candidates beginning in this run's interval while margin obs complete them
                     own_beg, own_end = bin_beg, bin_end
                     if bin_time_range:
                         own_beg = max(own_beg, bin_time_range[0])
@@ -2051,9 +2048,7 @@ class TrajectoryCorrelator(object):
                                         met_obs.processed = True
                                     continue
 
-                            # A trajectory which is being processed by a Monte Carlo run cannot be rebuilt
-                            #   now. Hold back its new observations so they do not form a second trajectory of
-                            #   the same meteor, and add them on a later pass, when the run is done
+                            # Hold back new observations of a trajectory currently in Monte Carlo for later
                             if candidate_observations and getattr(traj_reduced, 'being_processed', False):
                                 log.info("Trajectory {:s} is being processed, holding back:".format( \
                                     str(traj_reduced.traj_id)))
@@ -2295,9 +2290,7 @@ class TrajectoryCorrelator(object):
                             for _, met_obs_temp, _ in matched_observations:
                                 met_obs_temp.processed = True
 
-                            # Store the candidate trajectory group. This includes groups which already
-                            #   failed on previous runs, which are excluded later, as new data may merge the
-                            #   group with another one into a solvable set
+                            # Store every candidate group, keeping failed ones for potential merging
                             log.info("")
                             ref_dt = min([met_obs.reference_dt for _, met_obs, _ in matched_observations])
                             log.info(" --- ADDING CANDIDATE at {} ---".format(ref_dt.isoformat()))
