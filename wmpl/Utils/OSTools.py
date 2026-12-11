@@ -2,10 +2,14 @@
 
 from __future__ import print_function, absolute_import, division
 
+import datetime
 import os
 import sys
 import errno
-
+import time
+import uuid
+import shutil
+import subprocess
 
 # not used here but required to force-load Cartopy before basemap. Otherwise
 # loadBaseMap() crashes on Windows 10
@@ -13,6 +17,294 @@ try:
     import cartopy.io.img_tiles as cimgt 
 except:
     pass
+
+
+
+def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
+    """ Safely copy or move a file between locations using a temporary name so another solver instance
+        does not read a partially copied file.
+    """
+
+    os.makedirs(targ_path, exist_ok=True)
+    full_src_name = os.path.join(src_path, src_name)
+    if not os.path.isfile(full_src_name):
+        return False
+    full_targ_name = os.path.join(targ_path, targ_name) if targ_name else os.path.join(targ_path, src_name)
+    tmp_name = os.path.join(targ_path, '{}.{}'.format(src_name.replace(".", "_"), str(uuid.uuid4())))
+    try:
+        shutil.copyfile(full_src_name, tmp_name)
+
+        # Replace the destination atomically, so readers never see it missing
+        os.replace(tmp_name, full_targ_name)
+        if move:
+            os.remove(full_src_name)
+        return True
+    except Exception:
+
+        # Remove a partial copy
+        if os.path.isfile(tmp_name):
+            try:
+                os.remove(tmp_name)
+            except OSError:
+                pass
+
+        return False
+
+
+def writeTextAtomic(file_path, text):
+    """ Write a text file through a temporary file which then replaces it, so an interruption never leaves
+        the file truncated.
+
+    Arguments:
+        file_path: [str] Path to the file.
+        text: [str] Text to write.
+    """
+
+    tmp_path = file_path + '.tmp'
+    with open(tmp_path, 'w') as f:
+        f.write(text)
+    os.replace(tmp_path, file_path)
+
+
+
+def lockFile(lock_path, wait=False):
+    """ Take an exclusive lock on a file, so that only one process at a time runs a section of code. The lock
+        is released when the returned file is closed or the process ends.
+
+    Arguments:
+        lock_path: [str] Path to the lock file, which is created if it does not exist.
+
+    Keyword arguments:
+        wait: [bool] Wait until the lock is free if True, otherwise return at once. False by default.
+
+    Return:
+        (locked, lock_file):
+            - locked: [bool] False if another process holds the lock, True otherwise (also if file locking is
+                not available on the system).
+            - lock_file: [file] Open lock file to pass to unlockFile(), or None.
+    """
+
+    try:
+        import fcntl
+    except ImportError:
+        return True, None
+
+    lock_file = open(lock_path, 'a')
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB))
+    except OSError:
+        lock_file.close()
+        return False, None
+
+    return True, lock_file
+
+
+
+def unlockFile(lock_file):
+    """ Release a lock taken with lockFile().
+
+    Arguments:
+        lock_file: [file] Open lock file returned by lockFile(), or None.
+    """
+
+    if lock_file is None:
+        return
+
+    try:
+        import fcntl
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_file.close()
+
+
+
+class ProgressPrinter(object):
+    def __init__(self, label, total=None, unit="", stream=None):
+        """ Print the progress of a long loop to the terminal, so it can be seen that the program is working.
+            In a terminal one line is rewritten at most every 2 s, otherwise a line is printed at most every
+            60 s. Nothing is written to the log.
+
+        Arguments:
+            label: [str] What the loop does, e.g. "Finding unprocessed data".
+
+        Keyword arguments:
+            total: [int] Number of items in the loop, or None if not known. None by default.
+            unit: [str] Name of the items, e.g. "stations". Empty by default.
+            stream: [file] Where to print, sys.stdout if None. None by default.
+        """
+
+        self.label = label
+        self.total = total
+        self.unit = unit
+        self.stream = sys.stdout if stream is None else stream
+
+        # Rewrite one line in a terminal, otherwise print a line now and then
+        isatty = getattr(self.stream, 'isatty', None)
+        self.is_terminal = bool(isatty()) if isatty is not None else False
+        self.interval = 2.0 if self.is_terminal else 60.0
+
+        self.count = 0
+        self.start_time = time.time()
+        self.last_print = self.start_time
+        self.printed = False
+
+
+
+    def update(self, count=None, detail=""):
+        """ Count one more item, or set the count, and print the progress if enough time passed.
+
+        Keyword arguments:
+            count: [int] Number of items done, or None to count one more. None by default.
+            detail: [str] What is being done now, e.g. the station code. Empty by default.
+        """
+
+        self.count = self.count + 1 if count is None else count
+
+        now = time.time()
+        if now - self.last_print >= self.interval:
+            self.last_print = now
+            self.write(detail)
+
+
+
+    def write(self, detail=""):
+        """ Print the progress now.
+
+        Keyword arguments:
+            detail: [str] What is being done now. Empty by default.
+        """
+
+        text = "{:s}: {:d}".format(self.label, self.count)
+        if self.total:
+            text += "/{:d}".format(self.total)
+        if self.unit:
+            text += " {:s}".format(self.unit)
+        if self.total:
+            text += " ({:.0f}%)".format(100.0*self.count/self.total)
+        text += ", {:.0f} s".format(time.time() - self.start_time)
+        if detail:
+            text += ", {:s}".format(detail)
+
+        if self.is_terminal:
+            self.stream.write("\r" + text[:100].ljust(100))
+        else:
+            self.stream.write(text + "\n")
+        self.stream.flush()
+        self.printed = True
+
+
+
+    def finish(self):
+        """ End the progress line in a terminal, so the next output starts on a new line. """
+
+        if self.printed and self.is_terminal:
+            self.write()
+            self.stream.write("\n")
+            self.stream.flush()
+
+
+
+# Git information of the installed WMPL, read once per process by wmplGitInfo()
+_WMPL_GIT_INFO = None
+
+
+
+def runGit(repo_dir, args, timeout=120):
+    """ Run a git command in a repository.
+
+    Arguments:
+        repo_dir: [str] Folder in the repository.
+        args: [list] Arguments of the git command, e.g. ['rev-parse', 'HEAD'].
+
+    Keyword arguments:
+        timeout: [float] Time limit of the command (s). 120 by default.
+
+    Return:
+        (returncode, output):
+            - returncode: [int] Exit code of git, or None if git could not be run.
+            - output: [str] Standard output with the surrounding white space removed.
+    """
+
+    try:
+        result = subprocess.run(['git', '-C', repo_dir] + list(args), stdout=subprocess.PIPE, \
+            stderr=subprocess.PIPE, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+
+    return result.returncode, result.stdout.decode('utf-8', 'replace').strip()
+
+
+
+def wmplGitInfo():
+    """ Return the git information of the installed WMPL, found from the location of the package and not
+        from the current working directory.
+
+    Return:
+        [dict] With the keys 'commit' (hash, or None), 'branch' (name, or None), 'origin' (URL of the origin
+            remote, or None) and 'dirty' (True if tracked files under wmpl/ have uncommitted changes, or None
+            if this is not known).
+    """
+
+    global _WMPL_GIT_INFO
+
+    if _WMPL_GIT_INFO is None:
+
+        import wmpl
+
+        pkg_dir = os.path.dirname(os.path.abspath(wmpl.__file__))
+        info = {'commit': None, 'branch': None, 'origin': None, 'dirty': None}
+
+        code, out = runGit(pkg_dir, ['rev-parse', 'HEAD'])
+        if (code == 0) and out:
+            info['commit'] = out
+
+            code, out = runGit(pkg_dir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+            if code == 0:
+                info['branch'] = out
+
+            code, out = runGit(pkg_dir, ['config', '--get', 'remote.origin.url'])
+            if code == 0:
+                info['origin'] = out
+
+            # Uncommitted changes to the tracked files of the package
+            code, out = runGit(pkg_dir, ['status', '--porcelain', '--untracked-files=no', '--', pkg_dir])
+            if code == 0:
+                info['dirty'] = bool(out)
+
+        _WMPL_GIT_INFO = info
+
+    return dict(_WMPL_GIT_INFO)
+
+
+
+def wmplGitCommit():
+    """ Return the git commit of the installed WMPL, see wmplGitInfo().
+
+    Return:
+        [str] Hash of the commit, or "unknown" if git is not available or WMPL is not in a git repository.
+    """
+
+    return wmplGitInfo()['commit'] or "unknown"
+
+
+
+def fileNameTime(file_name):
+    """ Return the UTC time at the start of a file name.
+
+    Arguments:
+        file_name: [str] File name which starts with the time as YYYYMMDD_HHMMSS.
+
+    Return:
+        [float] Unix time of the name, or None if the name does not start with a time.
+    """
+
+    try:
+        dt = datetime.datetime.strptime(file_name[:15], '%Y%m%d_%H%M%S')
+    except ValueError:
+        return None
+
+    return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+
 
 
 def mkdirP(path):
