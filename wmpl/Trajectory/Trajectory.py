@@ -1161,9 +1161,14 @@ def calcSpatialResidual(jdt_ref, jd, state_vect, radiant_eci, stat, meas, gravit
     azimy = (azimx - np.pi/2.0)%(2*np.pi)
     elevy = 0.0            
 
-    # If looking towards the radiant, azim z is behind you   
+    # If looking towards the radiant, azim z is behind you
     azimz = (azimx + np.pi)%(2*np.pi)
     elevz = (np.pi/2.0) - elevx
+
+    # Normalize the z axis back into [-pi/2, pi/2] when an ascending radiant drops below the horizon
+    if elevz > np.pi/2.0:
+        elevz = np.pi - elevz
+        azimz = (azimz + np.pi)%(2*np.pi)
 
     # Find RA and Dec points in the sky that the 3 axes point towards.        
     rax,decx = altAz2RADec_vect(azimx, elevx, jd, lat, lon)
