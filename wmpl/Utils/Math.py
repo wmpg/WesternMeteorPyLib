@@ -996,6 +996,36 @@ def integratedAutocorrTime(data, max_lag=None):
 
 
 
+def jackknifeInterval(estimate, estimates_without, ci=95.0):
+    """ Jackknife interval of an estimate from its values with every sample left out in turn, the estimate
+        +/- t*sigma, with sigma = sqrt((n - 1)/n*sum((x_i - x_mean)**2)) the jackknife standard error of the n
+        values x_i and t the quantile of Student's t distribution with n - 1 degrees of freedom. For the mean
+        of a sample it is the Student's t interval of the mean.
+
+    Arguments:
+        estimate: [float] Estimate from all samples.
+        estimates_without: [ndarray] Estimate without every sample in turn.
+
+    Keyword arguments:
+        ci: [float] Confidence level of the interval (percent). 95 by default.
+
+    Return:
+        (lower, upper): [tuple of floats] Limits of the interval, NaN with fewer than two values.
+    """
+
+    estimates_without = np.asarray(estimates_without, dtype=np.float64)
+    n = len(estimates_without)
+
+    if n < 2:
+        return np.nan, np.nan
+
+    sigma = np.sqrt((n - 1)/n*np.sum((estimates_without - np.mean(estimates_without))**2))
+    half_width = scipy.stats.t.ppf(0.5 + ci/200.0, n - 1)*sigma
+
+    return estimate - half_width, estimate + half_width
+
+
+
 def mergeClosePoints(x_array, y_array, delta, x_datetime=False, method="avg"):
     """Finds if points have similar sample values on the independent axis x (if they are within delta) and
         averages all y values.
