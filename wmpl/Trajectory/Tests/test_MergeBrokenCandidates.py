@@ -147,8 +147,7 @@ def testDistantCandidatesAreNotMerged():
     merged = mergeCandidates([makeCandidate([b, a]), makeCandidate([d, c])])
     assert merged == [['a', 'b'], ['c', 'd']]
 
-    # A shared observation, but reference observations more than the maximum time offset apart. The shared
-    #   observation stays in one candidate
+    # A shared observation with reference observations beyond max_toffset stays in one candidate
     f, g = FakeObs('f', 'F', 31.0), FakeObs('g', 'G', 31.5)
     merged = mergeCandidates([makeCandidate([b, a]), makeCandidate([a, g, f])])
     assert merged == [['a', 'f', 'g']]

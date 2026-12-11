@@ -494,6 +494,7 @@ class RemoteDataHandler(object):
         self.nodenames = []
         self.nodes = []
         self.drain_nodes = []
+        self.unavailable_nodes = {}
         self.capacity = None
 
         self.host = None
@@ -588,10 +589,15 @@ class RemoteDataHandler(object):
 
             active_nodes = []
             drain_nodes = []
+            unavailable_nodes = {}
             updated_known = {}
             for node, files_ok in configured_nodes:
                 if files_ok:
                     updated_known[node.nodename] = {'dirpath': node.dirpath, 'mode': node.mode}
+                else:
+                    unavailable_nodes[node.nodename] = node.dirpath
+                    if node.nodename in known_map:
+                        updated_known[node.nodename] = known_map[node.nodename]
                 if (node.capacity != 0) and (node.mode != 0) and files_ok:
                     active_nodes.append(node)
                 elif files_ok:
@@ -620,6 +626,7 @@ class RemoteDataHandler(object):
             self.nodenames = [n.nodename for n in active_nodes if n.nodename != 'localhost']
             self.nodes = active_nodes
             self.drain_nodes = drain_nodes
+            self.unavailable_nodes = unavailable_nodes
             self.mode = 'parent'
             activenodes = [n.nodename for n in self.nodes]
             log.info(' using nodes {}'.format(activenodes))

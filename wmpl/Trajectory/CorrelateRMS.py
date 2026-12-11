@@ -2349,11 +2349,13 @@ class RMSDataHandle(object):
             (jdt_range[0], jdt_range[1])).fetchall()
         if remote_rows:
             remote_node_map = {}
+            unavailable_nodes = set()
             if self.remote_data_handler and self.remote_data_handler.initialised:
                 for rnode in list(getattr(self.remote_data_handler, 'nodes', [])) \
                     + list(getattr(self.remote_data_handler, 'drain_nodes', [])):
                     if rnode.nodename != 'localhost':
                         remote_node_map[rnode.nodename] = rnode.dirpath
+                unavailable_nodes = set(getattr(self.remote_data_handler, 'unavailable_nodes', {}).keys())
 
             node_cache = {}
             for traj_id, rel_path, owner, obs_json, ign_json in remote_rows:
@@ -2371,26 +2373,37 @@ class RMSDataHandle(object):
                     seen_ids = set()
                     seen_names = set()
                     scan_ok = True
-                    node_dir = remote_node_map.get(owner)
-                    if node_dir is not None:
-                        for sub in ['phase1', os.path.join('phase1', 'inprogress'), \
-                            os.path.join('phase1', 'processed')]:
-                            sdir = os.path.join(node_dir, 'files', sub)
-                            try:
-                                for fname in os.listdir(sdir):
-                                    seen_names.add(fname)
-                                    tid = extractPhase1TrajId(fname)
-                                    if tid is not None:
-                                        seen_ids.add(tid)
-                            except FileNotFoundError:
-                                continue
-                            except OSError as e:
-                                if getattr(e, 'errno', None) == errno.ENOENT:
-                                    continue
-                                log.warning('unable to inspect {} for orphan check, keeping claims on ' \
-                                    '{}: {}'.format(sdir, owner, e))
+                    if owner in unavailable_nodes:
+                        log.warning('node {} files directory is inaccessible, keeping its claims'.format( \
+                            owner))
+                        scan_ok = False
+                    else:
+                        node_dir = remote_node_map.get(owner)
+                        if node_dir is not None:
+                            files_root = os.path.join(node_dir, 'files')
+                            if not os.path.isdir(files_root):
+                                log.warning('node {} files directory {} is inaccessible, keeping its ' \
+                                    'claims'.format(owner, files_root))
                                 scan_ok = False
-                                break
+                            else:
+                                for sub in ['phase1', os.path.join('phase1', 'inprogress'), \
+                                    os.path.join('phase1', 'processed')]:
+                                    sdir = os.path.join(files_root, sub)
+                                    try:
+                                        for fname in os.listdir(sdir):
+                                            seen_names.add(fname)
+                                            tid = extractPhase1TrajId(fname)
+                                            if tid is not None:
+                                                seen_ids.add(tid)
+                                    except FileNotFoundError:
+                                        continue
+                                    except OSError as e:
+                                        if getattr(e, 'errno', None) == errno.ENOENT:
+                                            continue
+                                        log.warning('unable to inspect {} for orphan check, keeping claims ' \
+                                            'on {}: {}'.format(sdir, owner, e))
+                                        scan_ok = False
+                                        break
                     node_cache[owner] = (scan_ok, seen_ids, seen_names)
 
                 scan_ok, seen_ids, seen_names = node_cache[owner]

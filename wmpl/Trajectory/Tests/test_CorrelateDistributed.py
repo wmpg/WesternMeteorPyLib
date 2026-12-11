@@ -4723,3 +4723,168 @@ def testSameIdSupersetUploadDeferredDuringLiveClaimAndReplayedAfterRelease(tmp_p
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testLocalMCDatabaseErrorKeepsPhase1InputAndPairedObs(tmp_path, monkeypatch):
+    """ Codex P2 on 948b945f: when local MC updateTrajectoryAfterMC() exhausts SQLite retries,
+        CorrelateEngine must not retire the phase1 input, so disk sync never tombstones the row or unpairs
+        its observations before retry.
+    """
+
+    import copy
+    import wmpl.Trajectory.CorrelateDB as cdb_mod
+    from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, MCMODE_PHASE2
+
+    monkeypatch.setattr(cdb_mod, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE2)
+    os.makedirs(os.path.join(dh.phase1_dir, 'processed'), exist_ok=True)
+
+    dt_ref = datetime.datetime(2026, 12, 22, 1, 0, 0, tzinfo=datetime.timezone.utc)
+    jdt = datetime2JD(dt_ref)
+    ln_old = '20261222_010000.000_CA'
+    ln_new = '20261222_010000.500_CA'
+    pick_name = ln_old + '_trajectory.pickle'
+    rel_old = os.path.join('trajectories', '2026', '202612', '20261222', ln_old, \
+        '20261222_010000_trajectory.pickle')
+
+    # Save initial phase1 folder, queued phase1 input, DB row (claimed), and paired observations
+    tr_old = _fakeTraj('T_LOCDB', ln_old, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
+    tr_old.traj_file_path = os.path.join(dh.output_dir, rel_old)
+    tr_old.phase1_input_name = pick_name
+    tr_old.cand_id = None
+    tr_old.orbit = types.SimpleNamespace(ra_g=1.0, dec_g=0.5, v_g=25000.0, v_avg=26000.0)
+    tr_old.intersection_list = [types.SimpleNamespace(conv_angle=np.radians(25.0))]
+    tr_old.observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=False, obs_id='o1')]
+    savePickle(tr_old, os.path.join(dh.output_dir, os.path.dirname(rel_old)), os.path.basename(rel_old))
+    savePickle(tr_old, dh.phase1_dir, pick_name)
+
+    _addTrajRow(dh, 'T_LOCDB', jdt, status=2, phase_1_only=1, rel_path=rel_old, obs_ids=['o1', 'o2'], \
+        claim_owner='local')
+    dh.observations_db.addPairedObservations(['o1', 'o2'], [jdt, jdt])
+
+    # Build MC result whose jdt_ref shifts into a new folder name
+    jdt_new = jdt + 0.5/86400.0
+    tr_mc = _fakeTraj('T_LOCDB', ln_new, jdt_ref=jdt_new, obs_ids=['o1', 'o2'], phase_1_only=False)
+    tr_mc.state_vect_mini = np.array([0.0, 0.0, 6471000.0])
+    tr_mc.radiant_eci_mini = np.array([0.0, 0.0, 1.0])
+    tr_mc.v_init = 30000.0
+    tr_mc.v_avg = 29000.0
+    tr_mc.rbeg_lat = 0.7
+    tr_mc.rbeg_lon = -1.4
+    tr_mc.rbeg_ele = 100000.0
+    tr_mc.rbeg_jd = jdt_new
+    tr_mc.rend_lat = 0.7
+    tr_mc.rend_lon = -1.4
+    tr_mc.rend_ele = 85000.0
+    tr_mc.rend_jd = jdt_new + 0.5/86400.0
+    tr_mc.gravity_factor = 0.0
+    tr_mc.v0z = -20000.0
+    tr_mc.orbit = types.SimpleNamespace(ra_g=1.0, dec_g=0.5, v_g=25000.0, v_avg=26000.0, e=0.5, \
+        la_sun=1.0, L_g=1.0, B_g=0.2)
+    tr_mc.observations = [types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, \
+        ignore_list=[0, 0], ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, \
+        length=[0.0, 10000.0], time_data=np.array([0.0, 0.5])) \
+        for st, oid in [('CA0001', 'o1'), ('CA0002', 'o2')]]
+    tr_mc.generateFileName = lambda: None
+    tr_mc.uncertainties = None
+    tr_mc.jacchia_fit = None
+    tr_mc.best_conv_inter = types.SimpleNamespace(conv_angle=np.radians(25.0))
+    tr_mc.max_qc = np.radians(25.0)
+    tr_mc.v_init_ht = 100000.0
+    tr_mc.rbeg_ele_err = 10.0
+
+    class _FakeMCTraj(object):
+        def __init__(self):
+            self.monte_carlo = True
+
+        def infillWithObs(self, obs):
+            pass
+
+        def run(self, mc_cancel_check=None):
+            return tr_mc
+
+    def _saveMC(traj, save_plots, save_phase1=False, publish_phase1=True, verbose=False):
+        out_dir = dh.generateTrajOutputDirectoryPath(traj, make_dirs=True)
+        # Strip unpickleable lambda before saving
+        traj_copy = copy.copy(traj)
+        del traj_copy.generateFileName
+        savePickle(traj_copy, out_dir, traj.file_name + '_trajectory.pickle')
+
+    dh.saveTrajectoryResults = _saveMC
+    dh.dt_range = (dt_ref - datetime.timedelta(hours=1), dt_ref + datetime.timedelta(hours=1))
+    dh.phase1Trajectories = [tr_old]
+
+    orig_con = dh.trajectory_db.dbhandle
+
+    class _LockedUpdateDB(object):
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().lower().startswith('update trajectories set jdt_ref='):
+                raise sqlite3.OperationalError('database is locked')
+            return orig_con.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(orig_con, name)
+
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    tc.initTrajectory = lambda jdt_ref, mc_runs, verbose=False: _FakeMCTraj()
+
+    dh.trajectory_db.dbhandle = _LockedUpdateDB()
+    assert tc.run(mcmode=MCMODE_PHASE2) == 0
+    dh.trajectory_db.dbhandle = orig_con
+
+    # Phase1 input stays queued and claim is released for retry
+    assert os.path.isfile(os.path.join(dh.phase1_dir, pick_name))
+    assert os.listdir(os.path.join(dh.phase1_dir, 'processed')) == []
+    assert dh.trajectory_db.getTrajStatus('T_LOCDB') == 1
+
+    # Disk sync must not tombstone T_LOCDB or unpair its observations while phase1 input stays queued
+    dh.updateTrajectoryDatabase(dt_range=[dt_ref - datetime.timedelta(hours=1), \
+        dt_ref + datetime.timedelta(hours=1)])
+    assert dh.trajectory_db.getTrajStatus('T_LOCDB') == 1
+    assert dh.checkIfObsPaired('o1') is True
+    assert dh.checkIfObsPaired('o2') is True
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testInaccessibleConfiguredNodePreservesLiveClaimDuringRequeue(tmp_path):
+    """ Codex P2 on 948b945f: when a configured node's files directory is inaccessible at startup,
+        RemoteDataHandler must record it in unavailable_nodes so requeueMissingPhase1Inputs() defers orphan
+        reclamation instead of clearing live claims on that node.
+    """
+
+    base = str(tmp_path)
+    missing_home = os.path.join(base, 'unmounted_node2')
+    dh = _makeParent(base, [('node2', missing_home, 200, 2)])
+
+    assert 'node2' in dh.remote_data_handler.unavailable_nodes
+    assert all(n.nodename != 'node2' for n in dh.remote_data_handler.nodes)
+    assert all(n.nodename != 'node2' for n in dh.remote_data_handler.drain_nodes)
+
+    jdt = 2461023.5
+    longname = '20261223_010000.000_CA'
+    name = longname + '_trajectory.pickle'
+    rel = os.path.join('trajectories', '2026', '202612', '20261223', longname, \
+        '20261223_010000_trajectory.pickle')
+    out_dir = os.path.join(dh.output_dir, os.path.dirname(rel))
+    savePickle(_fakeTraj('T_UNAVAIL', longname, jdt_ref=jdt, obs_ids=['o1', 'o2']), out_dir, \
+        os.path.basename(rel))
+    old_mtime = time.time() - 3600
+    os.utime(os.path.join(out_dir, os.path.basename(rel)), (old_mtime, old_mtime))
+
+    _addTrajRow(dh, 'T_UNAVAIL', jdt, status=2, phase_1_only=1, rel_path=rel, obs_ids=['o1', 'o2'], \
+        claim_owner='node2', claim_token='tok_live')
+
+    dh.requeueMissingPhase1Inputs([jdt - 0.5, jdt + 0.5], min_age_s=60)
+    assert dh.trajectory_db.getTrajStatus('T_UNAVAIL') == 2
+    assert dh.trajectory_db.getClaimToken('T_UNAVAIL') == ('node2', 'tok_live')
+    assert not os.path.exists(os.path.join(dh.phase1_dir, name))
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()

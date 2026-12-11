@@ -1625,7 +1625,12 @@ class TrajectoryCorrelator(object):
                 #   which updates it when the upload arrives)
                 if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()):
                     log.info('Updating database....')
-                    self.dh.updateTrajectoryAfterMC(traj, verbose=verbose)
+                    mc_updated = self.dh.updateTrajectoryAfterMC(traj, verbose=verbose)
+                    if (not mc_updated) and getattr(self.dh, 'last_mc_update_error', False):
+                        log.warning('unable to commit {} to the database, keeping input for retry'.format( \
+                            getattr(traj, 'traj_id', '')))
+                        self.last_solve_deferred = True
+                        successful_traj_fit = False
             else:
                 log.info('unable to fit trajectory')
 
@@ -2551,10 +2556,9 @@ class TrajectoryCorrelator(object):
                     if len(matched_observations) > self.traj_constraints.max_stations:
                         log.info('Selecting best {} stations'.format(self.traj_constraints.max_stations))
 
-                        # pickBestStations selects the best and marks the others "ignored". This keeps
-                        # them in the dataset without using them in the solver. Otherwise if they're not markeed as used
-                        # on the next pass through the solver they will be picked up as a different trajectory.
-                        matched_observations = pickBestStations(matched_observations, self.traj_constraints.max_stations)
+                        # Mark surplus stations ignored so they stay in the dataset without being re-paired
+                        matched_observations = pickBestStations(matched_observations, \
+                            self.traj_constraints.max_stations)
 
                     # Print info about observations which are being solved
                     log.info("")
@@ -2744,12 +2748,21 @@ class TrajectoryCorrelator(object):
                             continue
                         mc_cancel_check = self._makeRemoteCancelCheck('phase1', in_name)
 
+                    self.last_solve_deferred = False
                     solve_kwargs = {'mc_cancel_check': mc_cancel_check} if mc_cancel_check is not None else {}
                     result = self.solveTrajectory(traj, mc_runs, mcmode=mcmode, \
                         matched_obs=matched_observations, orig_traj=traj, verbose=verbose, **solve_kwargs)
                     if getattr(self, 'last_solve_cancelled', False):
                         if hasattr(self.dh, 'discardCancelledInput'):
                             self.dh.discardCancelledInput('phase1', in_name)
+                        continue
+                    if (not result) and getattr(self, 'last_solve_deferred', False):
+                        traj_db = getattr(self.dh, 'trajectory_db', None)
+                        if (not is_remote_child) and (traj_db is not None):
+                            try:
+                                traj_db.unmarkBeingProcessed(traj.traj_id)
+                            except Exception:
+                                pass
                         continue
                     traj_solved_count += int(result)
                     self.dh.markTrajAsProcessed(traj)

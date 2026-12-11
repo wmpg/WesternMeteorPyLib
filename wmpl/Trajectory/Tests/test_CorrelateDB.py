@@ -22,7 +22,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-""" Unit tests for the CorrelateDB SQLite database classes. """
+""" Unit tests for the CorrelateDB SQLite database classes.
+
+Every CandidateDatabase test below opens the fixture with keep=0 because the default keep=21 purges rows
+older than 21 days on open, which would empty the 20 July 2026 fixture once the calendar moves past it;
+purging on open is exercised explicitly in testCandDbKeepPurgesOnOpen.
+"""
 
 from __future__ import print_function, division, absolute_import
 
@@ -63,11 +68,7 @@ with ZipFile(os.path.join(dbloc, 'test_dbs.zip'), 'r') as zip_ref:
 
 ###################################################
 # Candidate database tests
-#
-# Every CandidateDatabase below is opened with keep=0. The default, keep=21, purges rows older than
-#   21 days as the database is opened, so the fixtures (recorded on 20 July 2026) would empty
-#   themselves once the calendar moved past them and every expected count here would fail. The purge
-#   on open is exercised deliberately in test_CandDbKeepPurgesOnOpen instead
+# Open fixtures with keep=0 so age-based purging on open does not empty them
 
 
 
@@ -180,8 +181,7 @@ def testCandDbKeepPurgesOnOpen():
     cdb.closeCandDatabase()
     assert n_all == 100
 
-    # A keep window shorter than the age of the data empties it. The fixture is from 20 July 2026,
-    #   so a window of a few days does this no matter when the test is run
+    # A keep window shorter than the age of the 20 July 2026 fixture empties the database
     cdb = CandidateDatabase(dbloc, 'candidates.db', keep=3)
     n_kept = cdb.dbhandle.execute('select count(*) from candidates').fetchall()[0][0]
     cdb.closeCandDatabase()
