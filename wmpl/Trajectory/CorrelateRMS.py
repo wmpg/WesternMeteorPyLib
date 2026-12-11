@@ -572,10 +572,18 @@ class RMSDataHandle(object):
         # Open the candidate database first, as importing the uploads of remote nodes uses it
         self.candidate_db = None
         if mcmode & MCMODE_CANDS or mcmode & MCMODE_PHASE1:
-            # The stages which consume candidates keep at least the requested lookback, so historical runs are
-            #   not purged before they are solved
+            # The stages which consume candidates keep at least the requested lookback, and any queued
+            #   candidate files on disk are protected from automatic retention purging
             daystokeep = daysback if mcmode == MCMODE_CANDS else max(999, daysback)
-            self.candidate_db = CandidateDatabase(db_dir, keep=daystokeep)
+            queued_cand_ids = set()
+            if os.path.isdir(self.candidate_dir):
+                try:
+                    for fname in os.listdir(self.candidate_dir):
+                        if fname.endswith('.pickle'):
+                            queued_cand_ids.add(os.path.splitext(stripDispatchToken(fname))[0])
+                except OSError:
+                    pass
+            self.candidate_db = CandidateDatabase(db_dir, keep=daystokeep, keep_ids=queued_cand_ids)
 
             # Clear the flags left by a crashed run, so its candidates are picked up again
             if clear_flags and (mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_CANDS):
@@ -2831,12 +2839,27 @@ class RMSDataHandle(object):
                     log.info('skipping {} as outside date range'.format(fil))
                     continue
 
-                # Take only the candidates which this process could claim, e.g. not one whose database
-                #   row is not written yet (a child node has no rows to claim)
-                if self.candidate_db and (not self.candidate_db.markBeingProcessed(cand_key)) \
-                    and (not self.isRemoteChild()):
-                    log.info('{} could not be claimed, skipped for now'.format(fil))
-                    continue
+                # Claim the candidate, reconstructing a missing row if retention purged an aged queued file
+                if self.candidate_db and (not self.isRemoteChild()):
+                    if not self.candidate_db.markBeingProcessed(cand_key):
+                        claimed = False
+                        cand_id_base = os.path.splitext(cand_key)[0]
+                        cand_path = os.path.join(self.candidate_dir, fil)
+                        try:
+                            file_age = time.time() - os.path.getmtime(cand_path)
+                        except OSError:
+                            file_age = 0.0
+                        now_utc = datetime.datetime.now(datetime.timezone.utc)
+                        if (not self.candidate_db.hasCandidate(cand_id_base)) \
+                            and ((file_age > 10.0) or ((now_utc - pickle_dt).total_seconds() > 86400.0)):
+                            cand_obs_ids = [getattr(entry[0], 'id', None) for entry in obs_list \
+                                if getattr(entry[0], 'id', None) is not None]
+                            if self.candidate_db.checkAndAddCand(cand_id_base, pickle_dt.timestamp(), \
+                                cand_obs_ids):
+                                claimed = self.candidate_db.markBeingProcessed(cand_key)
+                        if not claimed:
+                            log.info('{} could not be claimed, skipped for now'.format(fil))
+                            continue
                 cand_idx = len(candidate_trajectories)
                 candidate_trajectories.append(obs_list)
                 self.loaded_cand_files[cand_idx] = fil
@@ -3539,11 +3562,15 @@ class RMSDataHandle(object):
                         if acc_rel and self._installedPayloadMatches(acc_tid, acc_rel, acc_obs):
                             self.trajectory_db.activateImportedTrajectory(acc_tid)
 
-                    # Mark only the observations of accepted child trajectories as paired
+                    # Mark only the observations of accepted child trajectories as paired, and release any
+                    #   observations dropped from parent rows overwritten during the merge
                     merged_obs = getattr(self.trajectory_db, 'merged_obs', [])
                     if merged_obs and (self.observations_db is not None):
                         self.observations_db.addPairedObservations([obs_id for obs_id, _ in merged_obs], \
                             [jdt_ref for _, jdt_ref in merged_obs])
+                    replaced_obs = getattr(self.trajectory_db, 'replaced_obs_ids', None)
+                    if replaced_obs:
+                        self.releaseUnusedObservations(list(replaced_obs))
 
                     # Keep only the rows held back by a live claim in the snapshot, to merge them once the
                     #   claim ends

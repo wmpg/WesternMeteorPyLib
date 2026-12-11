@@ -2131,6 +2131,18 @@ class TrajectoryDatabase(object):
                     "traj_id not in (select traj_id from trajectories where status<>1 and not " \
                     "(status=2 and claim_owner='importing')) and jdt_ref not in (select jdt_ref from " \
                     "trajectories where status=2 and (claim_owner is NULL or claim_owner<>'importing'))")
+                # Record observations of parent rows that this replace will overwrite so dropped IDs can be
+                #   unpaired by the caller once the merge finishes
+                self.replaced_obs_ids = set()
+                overwritten_rws = self.dbhandle.execute( \
+                    'select t.obs_ids, t.ign_obs_ids from trajectories t where t.status in (1, 2) and (' \
+                    't.traj_id in (select traj_id from sourcedb.trajectories where {0}{1}) or ' \
+                    't.jdt_ref in (select jdt_ref from sourcedb.trajectories where {0}{1}))'.format( \
+                    live_claim_where, superseded_test), superseded_ids + superseded_ids).fetchall()
+                for old_obs_json, old_ign_json in overwritten_rws:
+                    self.replaced_obs_ids.update(json.loads(old_obs_json or '[]'))
+                    self.replaced_obs_ids.update(json.loads(old_ign_json or '[]'))
+
                 if pending_import and ('claim_owner' in traj_main_cols):
                     common_list = [c for c in traj_main_cols if c in traj_src_cols]
                     insert_cols = list(common_list)
@@ -2232,7 +2244,7 @@ class TrajectoryDatabase(object):
 class CandidateDatabase(object):
     """ A class to handle the sqlite candidates database transparently. """
 
-    def __init__(self, db_path, db_name='candidates.db', keep=21, verbose=False):
+    def __init__(self, db_path, db_name='candidates.db', keep=21, verbose=False, keep_ids=None):
         """ Create a candidates database instance.
 
         Arguments:
@@ -2243,6 +2255,8 @@ class CandidateDatabase(object):
             keep: [int] Number of days of data to keep, older candidates are purged when the database is
                 opened and 0 disables the purge. 21 by default.
             verbose: [bool] Log the database operations. False by default.
+            keep_ids: [iterable] Candidate IDs whose queued inputs are still pending and must be kept during
+                automatic retention purging. None by default.
         """
 
         self.db_path = db_path
@@ -2269,7 +2283,7 @@ class CandidateDatabase(object):
         if keep > 0:
             keep_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=keep)
             keep_jd = datetime2JD(keep_dt)
-            self.purgeCandDatabase(archdate_jd=keep_jd)
+            self.purgeCandDatabase(archdate_jd=keep_jd, keep_ids=keep_ids)
 
 
 
@@ -2687,12 +2701,34 @@ class CandidateDatabase(object):
 
 
 
-    def purgeCandDatabase(self, archdate_jd=None):
-        """ Purge the old candidates.
+    def hasCandidate(self, cand_id):
+        """ Check whether any row (active, claimed, or removed) exists for cand_id.
+
+        Arguments:
+            cand_id: [str] Either a pickle name or the candidate ID.
+
+        Return:
+            [bool] True if a row exists for cand_id, False otherwise.
+        """
+
+        if cand_id.endswith('.pickle'):
+            cand_id = os.path.splitext(os.path.split(cand_id)[1])[0]
+        try:
+            row = self.dbhandle.execute('select 1 from candidates where cand_id=?', (cand_id,)).fetchone()
+            return row is not None
+        except Exception:
+            return True
+
+
+
+    def purgeCandDatabase(self, archdate_jd=None, keep_ids=None):
+        """ Purge the old candidates while preserving claimed rows and any pending queued candidate IDs.
 
         Keyword arguments:
             archdate_jd: [float] Julian date before which to purge. Candidates more than 21 days old are
                 purged if None. None by default.
+            keep_ids: [iterable] Candidate IDs whose rows must be kept even if older than archdate_jd. None
+                by default.
 
         Return:
             [bool] True if the candidates were purged, False otherwise.
@@ -2703,10 +2739,28 @@ class CandidateDatabase(object):
         else:
             keep_dt = jd2Date(archdate_jd, dt_obj=True, tzinfo=datetime.timezone.utc)
 
+        protected = set()
+        if keep_ids:
+            for cid in keep_ids:
+                if cid:
+                    base = os.path.split(str(cid))[1]
+                    if base.endswith('.pickle'):
+                        base = os.path.splitext(base)[0]
+                    protected.add(base)
+
         log.info('purging candidates older than {}'.format(keep_dt.isoformat()))
         for retry in range(10):
             try:
-                self.dbhandle.execute('delete from candidates where ref_dt < ?', (keep_dt.timestamp(),))
+                if protected:
+                    old_rows = self.dbhandle.execute( \
+                        'select cand_id from candidates where ref_dt < ? and status <> 2', \
+                        (keep_dt.timestamp(),)).fetchall()
+                    del_ids = [(rw[0],) for rw in old_rows if rw[0] not in protected]
+                    if del_ids:
+                        self.dbhandle.executemany('delete from candidates where cand_id = ?', del_ids)
+                else:
+                    self.dbhandle.execute( \
+                        'delete from candidates where ref_dt < ? and status <> 2', (keep_dt.timestamp(),))
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:

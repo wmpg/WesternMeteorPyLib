@@ -4132,3 +4132,92 @@ def testExactDuplicateRemovalReleasesUnusedIgnoredObservations(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testAgedQueuedCandidateSurvivesPurgeAndLoads(tmp_path):
+    """ Codex P2 on cd980959: a queued candidate older than the candidate generator's retention window must
+        be preserved when keep_ids is passed and still load cleanly even if an external purge deleted its row.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    dh.dt_range = None
+
+    old_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)
+    old_jdt = datetime2JD(old_dt)
+    cand_id = '20261201_000000_000000_CA_12345678'
+    cand_file = cand_id + '.pickle'
+    obs_list = [ \
+        (types.SimpleNamespace(jdt_ref=old_jdt, id='CA0001_old_1'), \
+            types.SimpleNamespace(station_code='CA0001', id='CA0001_old_1'), None), \
+        (types.SimpleNamespace(jdt_ref=old_jdt, id='CA0002_old_2'), \
+            types.SimpleNamespace(station_code='CA0002', id='CA0002_old_2'), None)]
+
+    savePickle(obs_list, dh.candidate_dir, cand_file)
+    assert dh.candidate_db.checkAndAddCand(cand_id, old_dt.timestamp(), ['CA0001_old_1', 'CA0002_old_2'])
+
+    # Retention purge with keep_ids protects the queued candidate row
+    keep_jd = datetime2JD(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=6))
+    assert dh.candidate_db.purgeCandDatabase(archdate_jd=keep_jd, keep_ids=[cand_id]) is True
+    assert dh.candidate_db.hasCandidate(cand_id) is True
+
+    # Even if an external purge removed the row, loadCandidates reconstructs and claims it
+    assert dh.candidate_db.purgeCandDatabase(archdate_jd=keep_jd) is True
+    assert dh.candidate_db.hasCandidate(cand_id) is False
+
+    loaded = dh.loadCandidates()
+    assert len(loaded) == 1
+    assert dh.candidate_db.isBeingProcessed(cand_id) is True
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testSnapshotReplaceUnpairsDroppedIgnoredObservations(tmp_path):
+    """ Codex P2 on cd980959: when an accepted mode-1 snapshot replaces a parent row at the same reference
+        time and drops an old ignored observation ID, that dropped observation must be unpaired.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461390.5
+    ln_old = '20261216_000000.000_CA'
+    ln_new = '20261216_000000.000_CA_new'
+    rel_old = os.path.join('trajectories', '2026', '202612', '20261216', ln_old, \
+        '20261216_000000_trajectory.pickle')
+    rel_new = os.path.join('trajectories', '2026', '202612', '20261216', ln_new, \
+        '20261216_000000_trajectory.pickle')
+
+    # Parent holds A/B ignoring C, all marked paired
+    _addTrajRow(dh, 'T_OLD', jdt, status=1, phase_1_only=1, rel_path=rel_old, obs_ids=['oA', 'oB'], \
+        ign_obs_ids=['oC'])
+    dh.observations_db.addPairedObservations(['oA', 'oB', 'oC'], [jdt, jdt, jdt])
+
+    # Child uploads snapshot at the same jdt_ref using A/B and ignoring D (dropping C)
+    cdir = os.path.join(base, 'child_db')
+    os.makedirs(cdir)
+    cdb = TrajectoryDatabase(cdir)
+    cdb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
+        (jdt, 'T_NEW', rel_new, 1, json.dumps(['oA', 'oB']), json.dumps(['oD']), 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-r.db'))
+
+    dh.moveUploadedData()
+
+    assert dh.trajectory_db.getTrajStatus('T_NEW') == 2
+    assert dh.checkIfObsPaired('oA') is True
+    assert dh.checkIfObsPaired('oB') is True
+    assert dh.checkIfObsPaired('oD') is True
+    assert dh.checkIfObsPaired('oC') is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
