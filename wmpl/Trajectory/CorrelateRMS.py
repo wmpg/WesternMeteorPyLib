@@ -64,6 +64,10 @@ DISK_SYNC_EXACT_INTERVAL = 7*86400
 # Shortest time between two searches for solutions missing from the Monte Carlo queue by one process (s)
 REQUEUE_INTERVAL = 3*3600
 
+# minimum event and file age to force a candidate to be added to the database if missing
+MIN_CAND_EVENT_AGE_S = 300.0
+MIN_CAND_FILE_AGE_D = 10.0
+
 ### ###
 
 log = logging.getLogger("wmpl_logger")
@@ -2922,7 +2926,7 @@ class RMSDataHandle(object):
                             file_age = 0.0
                         now_utc = datetime.datetime.now(datetime.timezone.utc)
                         if (not self.candidate_db.hasCandidate(cand_id_base)) \
-                            and ((file_age > 10.0) or ((now_utc - pickle_dt).total_seconds() > 86400.0)):
+                            and ((file_age > MIN_CAND_FILE_AGE_D) or ((now_utc - pickle_dt).total_seconds() > MIN_CAND_EVENT_AGE_S)):
                             cand_obs_ids = [getattr(entry[0], 'id', None) for entry in obs_list \
                                 if getattr(entry[0], 'id', None) is not None]
                             if self.candidate_db.checkAndAddCand(cand_id_base, pickle_dt.timestamp(), \
