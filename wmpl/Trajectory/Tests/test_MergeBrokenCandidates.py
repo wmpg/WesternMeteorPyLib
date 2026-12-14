@@ -30,6 +30,7 @@ class FakeObs(object):
         """
 
         self.id = obs_id
+        self.obs_id = obs_id
         self.station_code = station_code
         self.mean_dt = REF_DT + datetime.timedelta(seconds=dt_offset)
 
@@ -231,3 +232,30 @@ def testPrunedCandidateKeepsItsStrongestRemainingPair():
     for entry in small[0]:
         assert set([entry[2].obs1.id, entry[2].obs2.id]) <= set(['a', 'b', 'c'])
     assert np.degrees(max(entry[2].conv_angle for entry in small[0])) == 4.0
+
+
+
+def testPrunedCandidateMatchesIntersectionsByObservationId():
+    """ The intersections of a pruned candidate are matched to its observations by their IDs, so a pair made
+        with another copy of an observation which is still in the candidate is kept.
+    """
+
+    a, b, c, s = FakeObs('a', 'A', 1.0), FakeObs('b', 'B', 1.5), FakeObs('c', 'C', 2.0), FakeObs('s', 'S')
+    d, e, f = FakeObs('d', 'D', 0.5), FakeObs('e', 'E', 2.5), FakeObs('f', 'F', 3.0)
+
+    # The 4 deg pair of A and B was made with another copy of A than the one in the candidate, and the 2 deg
+    #   pair of C and B with the same copies
+    a_copy = FakeObs('a', 'A', 1.0)
+    cand_big = [[obs, obs, FakeIntersection(100.0, 20.0, conv_angle=25.0)] for obs in [d, e, f, s]]
+    cand_small = [[a, a, FakeIntersection(130.0, 20.0, conv_angle=20.0, obs1=s, obs2=a)], \
+        [b, b, FakeIntersection(130.0, 20.0, conv_angle=4.0, obs1=a_copy, obs2=b)], \
+        [c, c, FakeIntersection(130.0, 20.0, conv_angle=2.0, obs1=c, obs2=b)], \
+        [s, s, FakeIntersection(130.0, 20.0, conv_angle=20.0, obs1=s, obs2=a)]]
+
+    merged = mergeCandidates([cand_big, cand_small], pair_conv_angles={('A', 'B'): 4.0, ('A', 'C'): 2.0, \
+        ('B', 'C'): 2.0}, return_candidates=True)
+
+    small = [cand for cand in merged if 's' not in [entry[1].id for entry in cand]]
+    assert len(small) == 1
+    assert np.degrees(max(entry[2].conv_angle for entry in small[0])) == 4.0
+

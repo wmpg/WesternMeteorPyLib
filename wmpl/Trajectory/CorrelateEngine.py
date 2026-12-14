@@ -1673,13 +1673,14 @@ class TrajectoryCorrelator(object):
         if len(candidate) < 2:
             return candidate
 
-        # Find the intersections which are between two of the remaining observations
-        obs_ids = set(id(entry[0]) for entry in candidate)
+        # Find the intersections which are between two of the remaining observations, matched by their
+        #   observation IDs as the same observation may be in several copies after the merging
+        obs_by_id = dict((entry[1].id, entry[0]) for entry in candidate)
 
         def _isOwn(plane_intersection):
-            obs_a = getattr(plane_intersection, 'obs1', None)
-            obs_b = getattr(plane_intersection, 'obs2', None)
-            return (id(obs_a) in obs_ids) and (id(obs_b) in obs_ids) and (obs_a is not obs_b)
+            id_a = getattr(getattr(plane_intersection, 'obs1', None), 'obs_id', None)
+            id_b = getattr(getattr(plane_intersection, 'obs2', None), 'obs_id', None)
+            return (id_a in obs_by_id) and (id_b in obs_by_id) and (id_a != id_b)
 
         own = [entry[2] for entry in candidate if _isOwn(entry[2])]
         if len(own) == len(candidate):
@@ -1687,7 +1688,7 @@ class TrajectoryCorrelator(object):
 
         # Take the reference from the strongest remaining pair, or compute all pairs if none is left
         if own:
-            ref_obs = max(own, key=lambda pi: pi.conv_angle).obs1
+            ref_obs = obs_by_id[max(own, key=lambda pi: pi.conv_angle).obs1.obs_id]
         else:
             best_pair = None
             for a in range(len(candidate)):
@@ -1702,7 +1703,7 @@ class TrajectoryCorrelator(object):
             if best_pair is None:
                 return candidate[-1:]
 
-            ref_obs = best_pair.obs1
+            ref_obs = obs_by_id.get(getattr(best_pair.obs1, 'obs_id', None), best_pair.obs1)
 
         # Compute again the intersections with removed observations, against the reference
         new_candidate = []
