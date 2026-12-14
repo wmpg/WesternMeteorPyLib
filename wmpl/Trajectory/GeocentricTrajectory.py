@@ -2154,9 +2154,12 @@ class GeocentricTrajectory(object):
             single = GeocentricFit(self.measurements, self.atmosphere, fit_offsets=self.fit_offsets).fit( \
                 pos_start, vel_start, ballistic_coeff=coeff_start)
 
-            # If the fit with a constant coefficient ends where the one from the first start did, the other
-            #   models would too, so they are not fitted again
-            same_state = (first_single is not None) and sameFittedState(first_single.params, single.params)
+            # If the fit with a constant coefficient ends where the one from the first start did, and the
+            #   other models start from the same state as there, they would end there too, so they are not
+            #   fitted again. With their own starting parameters, as from the early part of the track, they
+            #   are fitted
+            same_state = (first_single is not None) and sameFittedState(first_single.params, single.params) \
+                and ((start_params is None) or sameFittedState(first_single.params, start_params))
             if first_single is None:
                 first_single = single
 
