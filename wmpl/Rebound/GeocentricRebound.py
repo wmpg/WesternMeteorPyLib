@@ -322,7 +322,28 @@ class GeocentricPropagator(object):
         step = min(max(THIRD_BODY_STEP, (t_max - t_min)/THIRD_BODY_MAX_POINTS), THIRD_BODY_MAX_STEP)
         times = np.arange(t_min - step, t_max + 2*step, step)
         moon, sun = thirdBodyPositionsFast(self.jd_ref + times/86400.0)
-        self.third_body_table = (times, moon, sun)
+        self.third_body_table = (times, np.ascontiguousarray(moon), np.ascontiguousarray(sun))
+        self.third_body_step = step
+
+
+
+    def thirdBodyTableAt(self, t, table):
+        """ Interpolate a table of the tides linearly at one time, from the index on its regular step, which
+            is much faster than a search on a long table.
+
+        Arguments:
+            t: [float] Time (s), within the table.
+            table: [ndarray] Positions at the times of the table (km), shape (N, 3).
+
+        Return:
+            [ndarray] Position (km).
+        """
+
+        times = self.third_body_table[0]
+        i = min(max(int((t - times[0])//self.third_body_step), 0), len(times) - 2)
+        frac = (t - times[i])/(times[i + 1] - times[i])
+
+        return table[i] + frac*(table[i + 1] - table[i])
 
 
 
@@ -336,9 +357,7 @@ class GeocentricPropagator(object):
             [ndarray] Position of the Moon (km).
         """
 
-        times, moon, _ = self.third_body_table
-
-        return np.array([np.interp(t, times, moon[:, k]) for k in range(3)])
+        return self.thirdBodyTableAt(t, self.third_body_table[1])
 
 
 
@@ -353,11 +372,11 @@ class GeocentricPropagator(object):
             [ndarray] Acceleration (km/s^2).
         """
 
-        times, moon, sun = self.third_body_table
+        _, moon, sun = self.third_body_table
 
         acc = np.zeros(3)
         for gm, table in [(GM_MOON, moon), (GM_SUN, sun)]:
-            body = np.array([np.interp(t, times, table[:, k]) for k in range(3)])
+            body = self.thirdBodyTableAt(t, table)
             diff = body - pos
             acc += gm*(diff/np.linalg.norm(diff)**3 - body/np.linalg.norm(body)**3)
 
