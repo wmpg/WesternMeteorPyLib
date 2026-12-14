@@ -69,7 +69,7 @@ REQUEUE_INTERVAL = 3*3600
 #   compressed after a day (days)
 LOG_KEEP_DAYS = 7
 
-# minimum event and file age to force a candidate to be added to the database if missing
+# Minimum event and file age to force a candidate to be added to the database if missing
 MIN_CAND_EVENT_AGE_S = 300.0
 MIN_CAND_FILE_AGE_D = 10.0
 
