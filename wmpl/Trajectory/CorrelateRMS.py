@@ -35,8 +35,9 @@ from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryCons
     createFitPool, MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
-from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fileNameTime, \
-    ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, gzipRotator
+from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
+    unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
+    gzipRotator
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -71,6 +72,9 @@ DEFERRED_RETIRE_FILE = 'deferred_retirements.json'
 # Logs are deleted at startup when they were last written longer ago than this, and rotated logs are
 #   compressed after a day (days)
 LOG_KEEP_DAYS = 7
+
+# Time a new correlator waits for the previous one running the same stage on the database to exit (s)
+STAGE_LOCK_WAIT = 120.0
 
 ### ###
 
@@ -4926,6 +4930,55 @@ class RMSDataHandle(object):
 
 
 
+def lockStages(db_dir, mcmode, wait=STAGE_LOCK_WAIT):
+    """ Lock the stages of the correlator which this process runs on the database, so that a second correlator
+        does not run the same stage on it, as both would take the same work and each clears the claims of the
+        other at startup. Wait a while for a stage held by another process, so that a restart does not fail
+        while the previous process is still exiting.
+
+    Arguments:
+        db_dir: [str] Path to the database directory.
+        mcmode: [int] Stages to run, as given by --mcmode.
+
+    Keyword arguments:
+        wait: [float] Time to wait for a stage held by another process (s). STAGE_LOCK_WAIT by default.
+
+    Return:
+        stage_locks: [list] Open lock files to keep until the process ends, or None if another correlator
+            still runs one of the stages.
+    """
+
+    stage_locks = []
+    for stage_bit, stage_name in [(MCMODE_CANDS, 'cands'), (MCMODE_PHASE1, 'simple'), \
+            (MCMODE_PHASE2, 'mcphase')]:
+
+        if not (mcmode & stage_bit):
+            continue
+
+        # Wait for the previous process if the stage is held
+        lock_path = os.path.join(db_dir, '.stage_{:s}.lock'.format(stage_name))
+        locked, lock_file = lockFileProcess(lock_path)
+        if not locked:
+            print("Another correlator is running the {:s} stage on the database in {:s}, waiting up to " \
+                "{:.0f} s for it to exit...".format(stage_name, db_dir, wait))
+            locked, lock_file = lockFileProcess(lock_path, timeout=wait)
+
+        if not locked:
+            print("Another correlator is already running the {:s} stage on the database in {:s}, " \
+                "exiting".format(stage_name, db_dir))
+
+            for held_file in stage_locks:
+                unlockFileProcess(held_file)
+
+            return None
+
+        stage_locks.append(lock_file)
+
+
+    return stage_locks
+
+
+
 if __name__ == "__main__":
 
     # Set matplotlib for headless running
@@ -5077,18 +5130,10 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     mcmode = MCMODE_ALL if cml_args.mcmode == 0 else cml_args.mcmode
 
 
-    # Refuse to start a stage which another correlator already runs on this database, as both would take the
-    #   same work and each clears the claims of the other at startup
-    stage_locks = []
-    for stage_bit, stage_name in [(MCMODE_CANDS, 'cands'), (MCMODE_PHASE1, 'simple'), \
-            (MCMODE_PHASE2, 'mcphase')]:
-        if mcmode & stage_bit:
-            locked, lock_file = lockFile(os.path.join(db_dir, '.stage_{:s}.lock'.format(stage_name)))
-            if not locked:
-                print("Another correlator is already running the {:s} stage on the database in {:s}, " \
-                    "exiting".format(stage_name, db_dir))
-                sys.exit(1)
-            stage_locks.append(lock_file)
+    # Refuse to start a stage which another correlator already runs on this database
+    stage_locks = lockStages(db_dir, mcmode)
+    if stage_locks is None:
+        sys.exit(1)
 
     mcmodestr = getMcModeStr(mcmode, 1)
     pid_file = None

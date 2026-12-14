@@ -4671,40 +4671,90 @@ def testCorruptCandidateIsSkipped(tmp_path, caplog):
 
 
 
-def testSecondProcessOfTheSameStageRefusesToStart(tmp_path):
-    """ A simple-solution process does not start while another one runs on the same database, as it would
-        clear the claims of the other at startup and solve the same candidates again. A candidate process
-        still starts.
+def testStageLockRefusesASecondCorrelatorOfTheSameStage(tmp_path):
+    """ A correlator does not lock a stage which another correlator still runs on the same database, as it
+        would clear the claims of the other at startup and solve the same candidates again, and it releases
+        the stages it had already locked. The other stages can still be locked.
     """
 
-    from wmpl.Utils.OSTools import lockFile, unlockFile
+    from wmpl.Trajectory.CorrelateRMS import lockStages
+    from wmpl.Utils.OSTools import lockFileProcess, unlockFileProcess
+    from wmpl.Utils.Tests.LockTestHelpers import holdLock
+
+    db_dir = str(tmp_path)
+
+    # Another simple-solution process runs on the database
+    holder = holdLock(os.path.join(db_dir, '.stage_simple.lock'), 60.0)
+    try:
+        assert lockStages(db_dir, 5, wait=1.0) is None
+        assert lockStages(db_dir, 1, wait=1.0) is None
+
+        # The candidate stage locked before the refused simple stage was released, so another process can
+        #   take it
+        probe = holdLock(os.path.join(db_dir, '.stage_cands.lock'), 0.1)
+        probe.wait()
+
+        # The candidate and Monte Carlo stages alone can be locked
+        stage_locks = lockStages(db_dir, 4 + 2, wait=1.0)
+        assert stage_locks is not None
+        assert len(stage_locks) == 2
+        for lock_file in stage_locks:
+            unlockFileProcess(lock_file)
+
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+
+def testStageLockWaitsForThePreviousCorrelatorToExit(tmp_path):
+    """ A correlator restarted while the previous one is still exiting waits for it instead of failing, also
+        when the previous one left a forked worker running.
+    """
+
+    from wmpl.Trajectory.CorrelateRMS import lockStages
+    from wmpl.Utils.OSTools import unlockFileProcess
+    from wmpl.Utils.Tests.LockTestHelpers import holdLock
+
+    db_dir = str(tmp_path)
+
+    # The previous process exits after 2 s, leaving a forked worker running
+    holder = holdLock(os.path.join(db_dir, '.stage_simple.lock'), 2.0, fork_worker=hasattr(os, 'fork'))
+
+    t_start = time.time()
+    stage_locks = lockStages(db_dir, 5, wait=30.0)
+    assert stage_locks is not None
+    assert time.time() - t_start < 25.0
+    for lock_file in stage_locks:
+        unlockFileProcess(lock_file)
+
+    holder.wait()
+
+
+
+def testCorrelatorWaitsForThePreviousCorrelatorOfTheSameStage(tmp_path):
+    """ The correlator started while another one runs the same stage on the database says it waits, and runs
+        once the other exits.
+    """
+
+    from wmpl.Utils.Tests.LockTestHelpers import holdLock, wmplEnv
 
     data_dir = str(tmp_path/'data')
     db_dir = str(tmp_path/'db')
     os.makedirs(data_dir)
     os.makedirs(db_dir)
 
-    # The running simple-solution process holds the lock of its stage
-    locked, lock_file = lockFile(os.path.join(db_dir, '.stage_simple.lock'))
-    assert locked
+    # The previous simple-solution process exits after 20 s, longer than the correlator takes to start
+    holder = holdLock(os.path.join(db_dir, '.stage_simple.lock'), 20.0)
 
-    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname( \
-        os.path.abspath(__file__))))))
-    try:
-        for mode in [1, 5]:
-            res = subprocess.run([sys.executable, '-m', 'wmpl.Trajectory.CorrelateRMS', data_dir, '--dbdir', \
-                db_dir, '--outdir', str(tmp_path/'out'), '--logdir', str(tmp_path/'log'), '--mcmode', \
-                str(mode)], env=env, capture_output=True, text=True, timeout=300)
-            assert res.returncode == 1
-            assert "Another correlator is already running the simple stage" in res.stdout
+    res = subprocess.run([sys.executable, '-m', 'wmpl.Trajectory.CorrelateRMS', data_dir, '--dbdir', db_dir, \
+        '--outdir', str(tmp_path/'out'), '--logdir', str(tmp_path/'log'), '--mcmode', '1'], env=wmplEnv(), \
+        capture_output=True, text=True, timeout=300)
+    holder.wait()
 
-        # The candidate stage is not held
-        res = subprocess.run([sys.executable, '-m', 'wmpl.Trajectory.CorrelateRMS', data_dir, '--dbdir', \
-            db_dir, '--outdir', str(tmp_path/'out'), '--logdir', str(tmp_path/'log'), '--mcmode', '4'], \
-            env=env, capture_output=True, text=True, timeout=300)
-        assert "Another correlator is already running" not in res.stdout
-    finally:
-        unlockFile(lock_file)
+    assert "Another correlator is running the simple stage" in res.stdout
+    assert "waiting up to" in res.stdout
+    assert "Another correlator is already running" not in res.stdout
 
 
 

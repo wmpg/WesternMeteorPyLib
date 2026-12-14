@@ -472,10 +472,13 @@ during step 7.
 Each running process writes its process ID to a file in `--dbdir`, e.g. `.candsimple.pid`, and
 removes it when it exits cleanly.
 
-Only one process can run each stage on the same `--dbdir`. A second one, e.g. another `--mcmode 1`
-or a `--mcmode 5` next to a running `--mcmode 1`, prints "Another correlator is already running the
-simple stage" and exits, as it would take the same candidates. This also means that a restarted
-process exits if the old one has not stopped yet, so wait until it has.
+Only one process can run each stage on the same `--dbdir`, as a second one would take the same
+candidates. A process started while another one runs the same stage, e.g. another `--mcmode 1` or a
+`--mcmode 5` next to a running `--mcmode 1`, waits up to 2 minutes for it to exit, so that a restart
+works while the old process is still stopping. If the other one is still running after that, it
+prints "Another correlator is already running the simple stage" and exits. The lock belongs to the
+main process only, so it is released as soon as that process ends, even if some of its workers are
+still finishing. A `--mcmode 5` and a `--mcmode 2` run different stages and can run side by side.
 
 The queues can be checked with `CorrelateDB` (see below) or by counting the files waiting in
 `phase1/` and `candidates/`:

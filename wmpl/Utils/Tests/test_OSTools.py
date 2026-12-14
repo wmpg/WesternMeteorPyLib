@@ -10,8 +10,10 @@ import os
 import threading
 import time
 
-from wmpl.Utils.OSTools import lockFile, unlockFile, safeCopyOrMove, writeTextAtomic, fileNameTime, \
-    ProgressPrinter, cleanOldFiles, gzipFile, gzipNamer, gzipRotator
+import pytest
+
+from wmpl.Utils.OSTools import lockFile, unlockFile, lockFileProcess, unlockFileProcess, safeCopyOrMove, \
+    writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, gzipFile, gzipNamer, gzipRotator
 
 
 
@@ -54,6 +56,51 @@ def testLockFileWaitsForTheLock(tmp_path):
     assert locked_again
     assert time.time() - t_start >= 0.2
     unlockFile(other_file)
+
+
+
+def testLockFileProcessWaitsForTheLock(tmp_path):
+    """ A process lock held by another process is refused without waiting, and given as soon as the other
+        process ends when waiting.
+    """
+
+    from wmpl.Utils.Tests.LockTestHelpers import holdLock
+
+    lock_path = os.path.join(str(tmp_path), '.test.lock')
+    holder = holdLock(lock_path, 2.0)
+
+    # Without waiting, or waiting too briefly, the lock is not given
+    locked, lock_file = lockFileProcess(lock_path)
+    assert not locked
+    assert lock_file is None
+    locked, lock_file = lockFileProcess(lock_path, timeout=0.5)
+    assert not locked
+
+    # Waiting long enough gives the lock once the holder exits
+    t_start = time.time()
+    locked, lock_file = lockFileProcess(lock_path, timeout=30.0)
+    assert locked
+    assert time.time() - t_start < 25.0
+    unlockFileProcess(lock_file)
+    holder.wait()
+
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason="needs fork")
+def testLockFileProcessIsReleasedWhenTheOwnerExitsBeforeItsWorkers(tmp_path):
+    """ A process lock is released when its owner ends, even if a worker forked by the owner still runs. """
+
+    from wmpl.Utils.Tests.LockTestHelpers import holdLock
+
+    lock_path = os.path.join(str(tmp_path), '.test.lock')
+
+    # The owner forks a worker which runs 10 s longer than the owner holds the lock
+    holder = holdLock(lock_path, 0.5, fork_worker=True)
+    holder.wait()
+
+    locked, lock_file = lockFileProcess(lock_path, timeout=5.0)
+    assert locked
+    unlockFileProcess(lock_file)
 
 
 

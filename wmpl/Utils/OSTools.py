@@ -122,6 +122,66 @@ def unlockFile(lock_file):
 
 
 
+def lockFileProcess(lock_path, timeout=0.0):
+    """ Take an exclusive lock on a file which belongs only to this process. Unlike lockFile(), the lock is
+        not inherited by forked worker processes, so it is released as soon as this process ends, even if
+        its workers still run.
+
+    Arguments:
+        lock_path: [str] Path to the lock file, which is created if it does not exist.
+
+    Keyword arguments:
+        timeout: [float] Time to wait for the lock (s). 0 by default, which returns at once.
+
+    Return:
+        (locked, lock_file):
+            - locked: [bool] False if another process held the lock for the whole timeout, True otherwise
+                (also if file locking is not available on the system).
+            - lock_file: [file] Open lock file to pass to unlockFileProcess(), or None.
+    """
+
+    try:
+        import fcntl
+    except ImportError:
+        return True, None
+
+    lock_file = open(lock_path, 'a')
+    time_end = time.time() + timeout
+    while True:
+
+        try:
+            fcntl.lockf(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True, lock_file
+
+        except OSError:
+
+            # Give up once the timeout has passed
+            if time.time() >= time_end:
+                lock_file.close()
+                return False, None
+
+            time.sleep(0.5)
+
+
+
+def unlockFileProcess(lock_file):
+    """ Release a lock taken with lockFileProcess().
+
+    Arguments:
+        lock_file: [file] Open lock file returned by lockFileProcess(), or None.
+    """
+
+    if lock_file is None:
+        return
+
+    try:
+        import fcntl
+        fcntl.lockf(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_file.close()
+
+
+
 class ProgressPrinter(object):
     def __init__(self, label, total=None, unit="", stream=None):
         """ Print the progress of a long loop to the terminal, so it can be seen that the program is working.
