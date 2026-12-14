@@ -81,8 +81,14 @@ FIT_DIFF_STEP = 1e-5
 #   the position in km dominates, so it has to be small for the ballistic coefficient to converge
 FIT_XTOL = 1e-12
 
-# Fraction of the observed time of the early part of the track, whose fit gives a second starting state
-EARLY_TRACK_FRAC = 0.5
+# Fractions of the observed time of the early parts of the track, fitted one after the other from the
+#   straight-line state, which give a second starting state for a long curved track
+EARLY_TRACK_FRACS = [0.25, 0.5]
+
+# Largest change of the position (km) and of the velocity (km/s) of a fit from its starting state, which
+#   keeps a fit from a poor start from running away
+MAX_POS_CHANGE = 1000.0
+MAX_VEL_CHANGE = 5.0
 
 # Number of Monte Carlo runs
 MC_RUNS = 100
@@ -594,8 +600,12 @@ class GeocentricFit(object):
 
 
 
-    def bounds(self):
-        """ Bounds of the parameters: the ballistic coefficients, the time of the change and the offsets.
+    def bounds(self, params):
+        """ Bounds of the parameters: the state within MAX_POS_CHANGE and MAX_VEL_CHANGE of its starting
+            value, the ballistic coefficients, the time of the change and the offsets.
+
+        Arguments:
+            params: [ndarray] Starting parameters.
 
         Return:
             (lower, upper): [ndarray] Lower and upper bounds.
@@ -604,6 +614,11 @@ class GeocentricFit(object):
         n_params = 6 + self.n_coeff_params + (len(self.measurements.stations) - 1 if self.fit_offsets else 0)
         lower = np.full(n_params, -np.inf)
         upper = np.full(n_params, np.inf)
+
+        lower[0:3] = params[0:3] - MAX_POS_CHANGE
+        upper[0:3] = params[0:3] + MAX_POS_CHANGE
+        lower[3:6] = params[3:6] - MAX_VEL_CHANGE
+        upper[3:6] = params[3:6] + MAX_VEL_CHANGE
 
         lower[6:6 + self.n_coeff] = np.log10(K_MIN)
         upper[6:6 + self.n_coeff] = np.log10(K_MAX)
@@ -635,7 +650,7 @@ class GeocentricFit(object):
             [OptimizeResult] The result.
         """
 
-        lower, upper = self.bounds()
+        lower, upper = self.bounds(params)
         params = np.clip(params, lower + 1e-9, upper - 1e-9)
 
         # Scale of the parameters for the trust region
@@ -1195,20 +1210,32 @@ class GeocentricTrajectory(object):
 
         starts = [(pos, vel, None, None)]
 
-        # Also start from a fit to the early part of the track, where the drag is the weakest. The models with
-        #   a changing ballistic coefficient start from it directly, as a constant one fitted to the whole
-        #   track can be far off for a fragmenting object
+        # Also start from fits to growing early parts of the track, where the drag is the weakest and the path
+        #   the closest to the straight line. The models with a changing ballistic coefficient start from it
+        #   directly, as a constant one fitted to the whole track can be far off for a fragmenting object
         t_min, t_max = self.measurements.timeRange()
-        early = self.measurements.subset(t_min + EARLY_TRACK_FRAC*(t_max - t_min))
-        if len(early.stations) >= 2:
+        early_pos, early_vel, early_fit = pos, vel, None
+        for frac in EARLY_TRACK_FRACS:
+
+            early = self.measurements.subset(t_min + frac*(t_max - t_min))
+            if len(early.stations) < 2:
+                continue
+
             try:
-                early_fit = GeocentricFit(early, self.atmosphere).fit(pos, vel)
-                n_offsets = len(self.measurements.stations) - 1
-                early_params = np.concatenate([early_fit.params[:7], np.zeros(n_offsets)])
-                starts.append((early_fit.params[0:3], early_fit.params[3:6], 10**early_fit.params[6], \
-                    early_params))
+                coeff = 10**early_fit.params[6] if early_fit is not None else None
+                early_fit = GeocentricFit(early, self.atmosphere).fit(early_pos, early_vel, \
+                    ballistic_coeff=coeff)
+                early_pos, early_vel = early_fit.params[0:3], early_fit.params[3:6]
             except (ValueError, ArithmeticError, np.linalg.LinAlgError):
                 self.log("The fit of the early part of the track failed")
+                early_fit = None
+                break
+
+        if early_fit is not None:
+            n_offsets = len(self.measurements.stations) - 1
+            early_params = np.concatenate([early_fit.params[:7], np.zeros(n_offsets)])
+            starts.append((early_fit.params[0:3], early_fit.params[3:6], 10**early_fit.params[6], \
+                early_params))
 
         for i, (pos_start, vel_start, coeff_start, start_params) in enumerate(starts):
 
