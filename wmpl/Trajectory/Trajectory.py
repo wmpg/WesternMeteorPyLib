@@ -2628,133 +2628,137 @@ def calcMCUncertainties(traj_list, traj_best):
     un.htmin_ele_wgs84_ci = confidenceInterval([traj.htmin_ele_wgs84 for traj in traj_list], un.ci)
 
 
-    if traj_best.orbit is not None:
+    # Take the orbit uncertainties only from the runs with a geocentric orbit, which runs below the escape
+    #   velocity do not have
+    orb_list = [traj for traj in traj_list if (traj.orbit is not None) and (traj.orbit.ra_g is not None)]
+
+    if (traj_best.orbit is not None) and (len(orb_list) > 1):
 
         # Apparent ECI
-        un.ra = scipy.stats.circstd([traj.orbit.ra for traj in traj_list])
-        un.ra_ci = confidenceInterval([traj.orbit.ra for traj in traj_list], un.ci, angle=True)
-        un.dec = np.std([traj.orbit.dec for traj in traj_list])
-        un.dec_ci = confidenceInterval([traj.orbit.dec for traj in traj_list], un.ci)
-        un.v_avg = np.std([traj.orbit.v_avg for traj in traj_list])
-        un.v_avg_ci = confidenceInterval([traj.orbit.v_avg for traj in traj_list], un.ci)
-        un.v_inf = np.std([traj.orbit.v_inf for traj in traj_list])
-        un.v_inf_ci = confidenceInterval([traj.orbit.v_inf for traj in traj_list], un.ci)
-        un.azimuth_apparent = scipy.stats.circstd([traj.orbit.azimuth_apparent for traj in traj_list])
-        un.azimuth_apparent_ci = confidenceInterval([traj.orbit.azimuth_apparent for traj in traj_list], \
+        un.ra = scipy.stats.circstd([traj.orbit.ra for traj in orb_list])
+        un.ra_ci = confidenceInterval([traj.orbit.ra for traj in orb_list], un.ci, angle=True)
+        un.dec = np.std([traj.orbit.dec for traj in orb_list])
+        un.dec_ci = confidenceInterval([traj.orbit.dec for traj in orb_list], un.ci)
+        un.v_avg = np.std([traj.orbit.v_avg for traj in orb_list])
+        un.v_avg_ci = confidenceInterval([traj.orbit.v_avg for traj in orb_list], un.ci)
+        un.v_inf = np.std([traj.orbit.v_inf for traj in orb_list])
+        un.v_inf_ci = confidenceInterval([traj.orbit.v_inf for traj in orb_list], un.ci)
+        un.azimuth_apparent = scipy.stats.circstd([traj.orbit.azimuth_apparent for traj in orb_list])
+        un.azimuth_apparent_ci = confidenceInterval([traj.orbit.azimuth_apparent for traj in orb_list], \
             un.ci, angle=True)
-        un.elevation_apparent = np.std([traj.orbit.elevation_apparent for traj in traj_list])
-        un.elevation_apparent_ci = confidenceInterval([traj.orbit.elevation_apparent for traj in traj_list], \
+        un.elevation_apparent = np.std([traj.orbit.elevation_apparent for traj in orb_list])
+        un.elevation_apparent_ci = confidenceInterval([traj.orbit.elevation_apparent for traj in orb_list], \
             un.ci)
 
         # Apparent ground-fixed
-        un.ra_norot = scipy.stats.circstd([traj.orbit.ra_norot for traj in traj_list])
-        un.ra_norot_ci = confidenceInterval([traj.orbit.ra_norot for traj in traj_list], un.ci, angle=True)
-        un.dec_norot = np.std([traj.orbit.dec_norot for traj in traj_list])
-        un.dec_norot_ci = confidenceInterval([traj.orbit.dec_norot for traj in traj_list], un.ci)
-        un.v_avg_norot = np.std([traj.orbit.v_avg_norot for traj in traj_list])
-        un.v_avg_norot_ci = confidenceInterval([traj.orbit.v_avg_norot for traj in traj_list], un.ci)
-        un.v_init_norot = np.std([traj.orbit.v_init_norot for traj in traj_list])
-        un.v_init_norot_ci = confidenceInterval([traj.orbit.v_init_norot for traj in traj_list], un.ci)
+        un.ra_norot = scipy.stats.circstd([traj.orbit.ra_norot for traj in orb_list])
+        un.ra_norot_ci = confidenceInterval([traj.orbit.ra_norot for traj in orb_list], un.ci, angle=True)
+        un.dec_norot = np.std([traj.orbit.dec_norot for traj in orb_list])
+        un.dec_norot_ci = confidenceInterval([traj.orbit.dec_norot for traj in orb_list], un.ci)
+        un.v_avg_norot = np.std([traj.orbit.v_avg_norot for traj in orb_list])
+        un.v_avg_norot_ci = confidenceInterval([traj.orbit.v_avg_norot for traj in orb_list], un.ci)
+        un.v_init_norot = np.std([traj.orbit.v_init_norot for traj in orb_list])
+        un.v_init_norot_ci = confidenceInterval([traj.orbit.v_init_norot for traj in orb_list], un.ci)
         un.azimuth_apparent_norot = scipy.stats.circstd([traj.orbit.azimuth_apparent_norot for traj \
-            in traj_list])
+            in orb_list])
         un.azimuth_apparent_norot_ci = confidenceInterval([traj.orbit.azimuth_apparent_norot for traj \
-            in traj_list], un.ci, angle=True)
-        un.elevation_apparent_norot = np.std([traj.orbit.elevation_apparent_norot for traj in traj_list])
+            in orb_list], un.ci, angle=True)
+        un.elevation_apparent_norot = np.std([traj.orbit.elevation_apparent_norot for traj in orb_list])
         un.elevation_apparent_norot_ci = confidenceInterval([traj.orbit.elevation_apparent_norot for traj \
-            in traj_list], un.ci)
+            in orb_list], un.ci)
 
         # Reference point on the meteor trajectory
-        un.lon_ref = scipy.stats.circstd([traj.orbit.lon_ref for traj in traj_list])
-        un.lon_ref_ci = confidenceInterval([traj.orbit.lon_ref for traj in traj_list], un.ci, angle=True)
-        un.lat_ref = np.std([traj.orbit.lat_ref for traj in traj_list])
-        un.lat_ref_ci = confidenceInterval([traj.orbit.lat_ref for traj in traj_list], un.ci)
-        un.lat_geocentric = np.std([traj.orbit.lat_geocentric for traj in traj_list])
-        un.lat_geocentric_ci = confidenceInterval([traj.orbit.lat_geocentric for traj in traj_list], un.ci)
-        un.ht_ref = np.std([traj.orbit.ht_ref for traj in traj_list])
-        un.ht_ref_ci = confidenceInterval([traj.orbit.ht_ref for traj in traj_list], un.ci)
-        un.ht_ref_wgs84 = np.std([traj.orbit.ht_ref_wgs84 for traj in traj_list])
-        un.ht_ref_wgs84_ci = confidenceInterval([traj.orbit.ht_ref_wgs84 for traj in traj_list], un.ci)
+        un.lon_ref = scipy.stats.circstd([traj.orbit.lon_ref for traj in orb_list])
+        un.lon_ref_ci = confidenceInterval([traj.orbit.lon_ref for traj in orb_list], un.ci, angle=True)
+        un.lat_ref = np.std([traj.orbit.lat_ref for traj in orb_list])
+        un.lat_ref_ci = confidenceInterval([traj.orbit.lat_ref for traj in orb_list], un.ci)
+        un.lat_geocentric = np.std([traj.orbit.lat_geocentric for traj in orb_list])
+        un.lat_geocentric_ci = confidenceInterval([traj.orbit.lat_geocentric for traj in orb_list], un.ci)
+        un.ht_ref = np.std([traj.orbit.ht_ref for traj in orb_list])
+        un.ht_ref_ci = confidenceInterval([traj.orbit.ht_ref for traj in orb_list], un.ci)
+        un.ht_ref_wgs84 = np.std([traj.orbit.ht_ref_wgs84 for traj in orb_list])
+        un.ht_ref_wgs84_ci = confidenceInterval([traj.orbit.ht_ref_wgs84 for traj in orb_list], un.ci)
 
         # Geocentric
-        un.ra_g = scipy.stats.circstd([traj.orbit.ra_g for traj in traj_list])
-        un.ra_g_ci = confidenceInterval([traj.orbit.ra_g for traj in traj_list], un.ci, angle=True)
-        un.dec_g = np.std([traj.orbit.dec_g for traj in traj_list])
-        un.dec_g_ci = confidenceInterval([traj.orbit.dec_g for traj in traj_list], un.ci)
-        un.v_g = np.std([traj.orbit.v_g for traj in traj_list])
-        un.v_g_ci = confidenceInterval([traj.orbit.v_g for traj in traj_list], un.ci)
+        un.ra_g = scipy.stats.circstd([traj.orbit.ra_g for traj in orb_list])
+        un.ra_g_ci = confidenceInterval([traj.orbit.ra_g for traj in orb_list], un.ci, angle=True)
+        un.dec_g = np.std([traj.orbit.dec_g for traj in orb_list])
+        un.dec_g_ci = confidenceInterval([traj.orbit.dec_g for traj in orb_list], un.ci)
+        un.v_g = np.std([traj.orbit.v_g for traj in orb_list])
+        un.v_g_ci = confidenceInterval([traj.orbit.v_g for traj in orb_list], un.ci)
 
         # Meteor position in Sun-centred rectangular coordinates
-        meteor_pos_x = np.std([traj.orbit.meteor_pos[0] for traj in traj_list])
-        meteor_pos_x_ci = confidenceInterval([traj.orbit.meteor_pos[0] for traj in traj_list], un.ci)
-        meteor_pos_y = np.std([traj.orbit.meteor_pos[1] for traj in traj_list])
-        meteor_pos_y_ci = confidenceInterval([traj.orbit.meteor_pos[1] for traj in traj_list], un.ci)
-        meteor_pos_z = np.std([traj.orbit.meteor_pos[2] for traj in traj_list])
-        meteor_pos_z_ci = confidenceInterval([traj.orbit.meteor_pos[2] for traj in traj_list], un.ci)
+        meteor_pos_x = np.std([traj.orbit.meteor_pos[0] for traj in orb_list])
+        meteor_pos_x_ci = confidenceInterval([traj.orbit.meteor_pos[0] for traj in orb_list], un.ci)
+        meteor_pos_y = np.std([traj.orbit.meteor_pos[1] for traj in orb_list])
+        meteor_pos_y_ci = confidenceInterval([traj.orbit.meteor_pos[1] for traj in orb_list], un.ci)
+        meteor_pos_z = np.std([traj.orbit.meteor_pos[2] for traj in orb_list])
+        meteor_pos_z_ci = confidenceInterval([traj.orbit.meteor_pos[2] for traj in orb_list], un.ci)
 
         un.meteor_pos = np.array([meteor_pos_x, meteor_pos_y, meteor_pos_z])
         un.meteor_pos_ci = np.array([meteor_pos_x_ci, meteor_pos_y_ci, meteor_pos_z_ci])
 
         # Zenith angles
-        un.zc = np.std([traj.orbit.zc for traj in traj_list])
-        un.zc_ci = confidenceInterval([traj.orbit.zc for traj in traj_list], un.ci)
-        un.zg = np.std([traj.orbit.zg for traj in traj_list])
-        un.zg_ci = confidenceInterval([traj.orbit.zg for traj in traj_list], un.ci)
+        un.zc = np.std([traj.orbit.zc for traj in orb_list])
+        un.zc_ci = confidenceInterval([traj.orbit.zc for traj in orb_list], un.ci)
+        un.zg = np.std([traj.orbit.zg for traj in orb_list])
+        un.zg_ci = confidenceInterval([traj.orbit.zg for traj in orb_list], un.ci)
 
 
         # Ecliptic geocentric
-        un.L_g = scipy.stats.circstd([traj.orbit.L_g for traj in traj_list])
-        un.L_g_ci = confidenceInterval([traj.orbit.L_g for traj in traj_list], un.ci, angle=True)
-        un.B_g = np.std([traj.orbit.B_g for traj in traj_list])
-        un.B_g_ci = confidenceInterval([traj.orbit.B_g for traj in traj_list], un.ci)
-        un.v_h = np.std([traj.orbit.v_h for traj in traj_list])
-        un.v_h_ci = confidenceInterval([traj.orbit.v_h for traj in traj_list], un.ci)
+        un.L_g = scipy.stats.circstd([traj.orbit.L_g for traj in orb_list])
+        un.L_g_ci = confidenceInterval([traj.orbit.L_g for traj in orb_list], un.ci, angle=True)
+        un.B_g = np.std([traj.orbit.B_g for traj in orb_list])
+        un.B_g_ci = confidenceInterval([traj.orbit.B_g for traj in orb_list], un.ci)
+        un.v_h = np.std([traj.orbit.v_h for traj in orb_list])
+        un.v_h_ci = confidenceInterval([traj.orbit.v_h for traj in orb_list], un.ci)
 
         # Ecliptic heliocentric
-        un.L_h = scipy.stats.circstd([traj.orbit.L_h for traj in traj_list])
-        un.L_h_ci = confidenceInterval([traj.orbit.L_h for traj in traj_list], un.ci, angle=True)
-        un.B_h = np.std([traj.orbit.B_h for traj in traj_list])
-        un.B_h_ci = confidenceInterval([traj.orbit.B_h for traj in traj_list], un.ci)
-        un.v_h_x = np.std([traj.orbit.v_h_x for traj in traj_list])
-        un.v_h_x_ci = confidenceInterval([traj.orbit.v_h_x for traj in traj_list], un.ci)
-        un.v_h_y = np.std([traj.orbit.v_h_y for traj in traj_list])
-        un.v_h_y_ci = confidenceInterval([traj.orbit.v_h_y for traj in traj_list], un.ci)
-        un.v_h_z = np.std([traj.orbit.v_h_z for traj in traj_list])
-        un.v_h_z_ci = confidenceInterval([traj.orbit.v_h_z for traj in traj_list], un.ci)
+        un.L_h = scipy.stats.circstd([traj.orbit.L_h for traj in orb_list])
+        un.L_h_ci = confidenceInterval([traj.orbit.L_h for traj in orb_list], un.ci, angle=True)
+        un.B_h = np.std([traj.orbit.B_h for traj in orb_list])
+        un.B_h_ci = confidenceInterval([traj.orbit.B_h for traj in orb_list], un.ci)
+        un.v_h_x = np.std([traj.orbit.v_h_x for traj in orb_list])
+        un.v_h_x_ci = confidenceInterval([traj.orbit.v_h_x for traj in orb_list], un.ci)
+        un.v_h_y = np.std([traj.orbit.v_h_y for traj in orb_list])
+        un.v_h_y_ci = confidenceInterval([traj.orbit.v_h_y for traj in orb_list], un.ci)
+        un.v_h_z = np.std([traj.orbit.v_h_z for traj in orb_list])
+        un.v_h_z_ci = confidenceInterval([traj.orbit.v_h_z for traj in orb_list], un.ci)
 
         # Orbital elements
-        un.la_sun = scipy.stats.circstd([traj.orbit.la_sun for traj in traj_list])
-        un.la_sun_ci = confidenceInterval([traj.orbit.la_sun for traj in traj_list], un.ci, angle=True)
-        un.a = np.std([traj.orbit.a for traj in traj_list])
-        un.a_ci = confidenceInterval([traj.orbit.a for traj in traj_list], un.ci)
-        un.e = np.std([traj.orbit.e for traj in traj_list])
-        un.e_ci = confidenceInterval([traj.orbit.e for traj in traj_list], un.ci)
-        un.i = np.std([traj.orbit.i for traj in traj_list])
-        un.i_ci = confidenceInterval([traj.orbit.i for traj in traj_list], un.ci)
-        un.peri = scipy.stats.circstd([traj.orbit.peri for traj in traj_list])
-        un.peri_ci = confidenceInterval([traj.orbit.peri for traj in traj_list], un.ci, angle=True)
-        un.node = scipy.stats.circstd([traj.orbit.node for traj in traj_list])
-        un.node_ci = confidenceInterval([traj.orbit.node for traj in traj_list], un.ci, angle=True)
-        un.pi = scipy.stats.circstd([traj.orbit.pi for traj in traj_list])
-        un.pi_ci = confidenceInterval([traj.orbit.pi for traj in traj_list], un.ci, angle=True)
-        un.b = np.std([traj.orbit.b for traj in traj_list])
-        un.b_ci = confidenceInterval([traj.orbit.b for traj in traj_list], un.ci)
-        un.q = np.std([traj.orbit.q for traj in traj_list])
-        un.q_ci = confidenceInterval([traj.orbit.q for traj in traj_list], un.ci)
-        un.Q = np.std([traj.orbit.Q for traj in traj_list])
-        un.Q_ci = confidenceInterval([traj.orbit.Q for traj in traj_list], un.ci)
-        un.true_anomaly = scipy.stats.circstd([traj.orbit.true_anomaly for traj in traj_list])
-        un.true_anomaly_ci = confidenceInterval([traj.orbit.true_anomaly for traj in traj_list], un.ci, \
+        un.la_sun = scipy.stats.circstd([traj.orbit.la_sun for traj in orb_list])
+        un.la_sun_ci = confidenceInterval([traj.orbit.la_sun for traj in orb_list], un.ci, angle=True)
+        un.a = np.std([traj.orbit.a for traj in orb_list])
+        un.a_ci = confidenceInterval([traj.orbit.a for traj in orb_list], un.ci)
+        un.e = np.std([traj.orbit.e for traj in orb_list])
+        un.e_ci = confidenceInterval([traj.orbit.e for traj in orb_list], un.ci)
+        un.i = np.std([traj.orbit.i for traj in orb_list])
+        un.i_ci = confidenceInterval([traj.orbit.i for traj in orb_list], un.ci)
+        un.peri = scipy.stats.circstd([traj.orbit.peri for traj in orb_list])
+        un.peri_ci = confidenceInterval([traj.orbit.peri for traj in orb_list], un.ci, angle=True)
+        un.node = scipy.stats.circstd([traj.orbit.node for traj in orb_list])
+        un.node_ci = confidenceInterval([traj.orbit.node for traj in orb_list], un.ci, angle=True)
+        un.pi = scipy.stats.circstd([traj.orbit.pi for traj in orb_list])
+        un.pi_ci = confidenceInterval([traj.orbit.pi for traj in orb_list], un.ci, angle=True)
+        un.b = np.std([traj.orbit.b for traj in orb_list])
+        un.b_ci = confidenceInterval([traj.orbit.b for traj in orb_list], un.ci)
+        un.q = np.std([traj.orbit.q for traj in orb_list])
+        un.q_ci = confidenceInterval([traj.orbit.q for traj in orb_list], un.ci)
+        un.Q = np.std([traj.orbit.Q for traj in orb_list])
+        un.Q_ci = confidenceInterval([traj.orbit.Q for traj in orb_list], un.ci)
+        un.true_anomaly = scipy.stats.circstd([traj.orbit.true_anomaly for traj in orb_list])
+        un.true_anomaly_ci = confidenceInterval([traj.orbit.true_anomaly for traj in orb_list], un.ci, \
             angle=True)
-        un.eccentric_anomaly = scipy.stats.circstd([traj.orbit.eccentric_anomaly for traj in traj_list])
-        un.eccentric_anomaly_ci = confidenceInterval([traj.orbit.eccentric_anomaly for traj in traj_list], \
+        un.eccentric_anomaly = scipy.stats.circstd([traj.orbit.eccentric_anomaly for traj in orb_list])
+        un.eccentric_anomaly_ci = confidenceInterval([traj.orbit.eccentric_anomaly for traj in orb_list], \
             un.ci, angle=True)
-        un.mean_anomaly = scipy.stats.circstd([traj.orbit.mean_anomaly for traj in traj_list])
-        un.mean_anomaly_ci = confidenceInterval([traj.orbit.mean_anomaly for traj in traj_list], un.ci, \
+        un.mean_anomaly = scipy.stats.circstd([traj.orbit.mean_anomaly for traj in orb_list])
+        un.mean_anomaly_ci = confidenceInterval([traj.orbit.mean_anomaly for traj in orb_list], un.ci, \
             angle=True)
 
         # Last perihelion uncertainty (days)
         last_perihelion_list = [datetime2JD(traj.orbit.last_perihelion) for traj \
-            in traj_list if isinstance(traj.orbit.last_perihelion, datetime.datetime)]
+            in orb_list if isinstance(traj.orbit.last_perihelion, datetime.datetime)]
         if len(last_perihelion_list):
             un.last_perihelion = np.std(last_perihelion_list)
             un.last_perihelion_ci = confidenceInterval(last_perihelion_list, un.ci)
@@ -2764,16 +2768,16 @@ def calcMCUncertainties(traj_list, traj_best):
         
 
         # Mean motion in the orbit (rad/day)
-        un.n = np.std([traj.orbit.n for traj in traj_list])
-        un.n_ci = confidenceInterval([traj.orbit.n for traj in traj_list], un.ci)
+        un.n = np.std([traj.orbit.n for traj in orb_list])
+        un.n_ci = confidenceInterval([traj.orbit.n for traj in orb_list], un.ci)
 
         # Orbital period
-        un.T = np.std([traj.orbit.T for traj in traj_list])
-        un.T_ci = confidenceInterval([traj.orbit.T for traj in traj_list], un.ci)
+        un.T = np.std([traj.orbit.T for traj in orb_list])
+        un.T_ci = confidenceInterval([traj.orbit.T for traj in orb_list], un.ci)
 
         # Tisserand's parameter
-        un.Tj = np.std([traj.orbit.Tj for traj in traj_list])
-        un.Tj_ci = confidenceInterval([traj.orbit.Tj for traj in traj_list], un.ci)
+        un.Tj = np.std([traj.orbit.Tj for traj in orb_list])
+        un.Tj_ci = confidenceInterval([traj.orbit.Tj for traj in orb_list], un.ci)
     
 
     return un
