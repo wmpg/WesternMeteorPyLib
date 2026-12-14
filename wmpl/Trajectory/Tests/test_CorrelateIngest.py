@@ -66,6 +66,12 @@ def _processingList(data_dir):
             continue
 
         for night_name in sorted(os.listdir(station_path)):
+
+            # Skip what is not a night folder of the station, such as the output of run_correlator.sh in the
+            #   test data folder
+            if not night_name.startswith(station_name + "_"):
+                continue
+
             night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), \
                 "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
             processing_list.append([station_name, os.path.join(station_name, night_name), \
