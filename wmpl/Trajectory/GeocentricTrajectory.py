@@ -31,7 +31,8 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmospherePr
 from wmpl.Utils.Math import rotationMatrixZ
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle
-from wmpl.Utils.TrajConversions import cartesian2Geo, eciDateToJ2000, eciToEcef, geodeticHeight, jd2Date
+from wmpl.Utils.TrajConversions import cartesian2Geo, eciDateToJ2000, eciToEcef, geodeticHeight, jd2Date, \
+    jd2LST
 
 
 # Height of the entry interface, at which the speed and the orbit before the atmosphere are reported (km)
@@ -922,13 +923,18 @@ def stateQuantities(pos, vel, jd):
 
     # Velocity relative to the ground, which rotates with the Earth
     vel_ground = vel - OMEGA_EARTH*np.array([-pos[1], pos[0], 0.0])
-    r = np.linalg.norm(pos)
-
     out['speed_ground'] = float(np.linalg.norm(vel_ground))
-    out['entry_angle'] = float(np.degrees(np.arcsin(-np.dot(pos, vel)/(r*np.linalg.norm(vel)))))
-    out['entry_angle_ground'] = float(np.degrees(np.arcsin(-np.dot(pos, vel_ground)/(r*out['speed_ground']))))
 
     lat, lon, _ = cartesian2Geo(jd, *(1000.0*pos))
+
+    # The local vertical is the normal of the ellipsoid, turned to the inertial frame by the local sidereal
+    #   time
+    lst = np.radians(jd2LST(jd, np.degrees(lon))[0])
+    up = np.array([np.cos(lat)*np.cos(lst), np.cos(lat)*np.sin(lst), np.sin(lat)])
+
+    # Angles below the local horizontal
+    out['entry_angle'] = float(np.degrees(np.arcsin(-np.dot(up, vel)/np.linalg.norm(vel))))
+    out['entry_angle_ground'] = float(np.degrees(np.arcsin(-np.dot(up, vel_ground)/out['speed_ground'])))
     out['lat'] = float(np.degrees(lat))
     out['lon'] = float(np.degrees(lon))
     out['ht'] = float(geodeticHeight(pos))
@@ -1055,6 +1061,11 @@ def monteCarloRun(args):
     try:
         fit = GeocentricFit(measurements.withDirections(directions), atmosphere, n_coeff=n_coeff, \
             ablation=ablation).refit(params, station_sigma)
+
+        # A run whose fit did not converge is not used
+        if not fit.success:
+            return None
+
         return solutionQuantities(fit, find_apogee=find_apogee)
 
     except (ValueError, ArithmeticError, np.linalg.LinAlgError):

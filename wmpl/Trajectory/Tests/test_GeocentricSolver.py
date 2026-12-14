@@ -14,8 +14,9 @@ import numpy as np
 
 from wmpl.Trajectory.GeocentricForces import AtmosphereProfile
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricMeasurements, GeocentricTrajectory, \
-    geocentricElements
+    geocentricElements, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+from wmpl.Utils.TrajConversions import geo2Cartesian, jd2LST
 
 
 # Number of synthetic re-entries of the coverage test
@@ -163,3 +164,21 @@ def testDensityAlongTheTrackImprovesTheSpeed():
 
     assert errors['along_track'] < 0.5*errors['flat']
     assert errors['along_track'] < 0.002
+
+
+
+def testFlightPathAngleIsMeasuredFromTheLocalHorizontal():
+    """ A velocity along the local geodetic horizontal has a flight path angle of zero, also away from the
+        equator, where the radial direction is not the local vertical.
+    """
+
+    jd = 2460600.25
+    lat, lon = np.radians(45.0), np.radians(30.0)
+    pos = np.array(geo2Cartesian(lat, lon, 122000.0, jd))/1000.0
+
+    # Northward along the local horizontal, in the inertial frame of date
+    lst = np.radians(jd2LST(jd, np.degrees(lon))[0])
+    north = np.array([-np.sin(lat)*np.cos(lst), -np.sin(lat)*np.sin(lst), np.cos(lat)])
+    quantities = stateQuantities(pos, 7.5*north, jd)
+
+    assert abs(quantities['entry_angle']) < 1e-3
