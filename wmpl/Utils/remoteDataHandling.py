@@ -71,6 +71,10 @@ SOLVER_VERSION_FILE = 'solver_version.json'
 # File in a child's folder on the parent with the oldest solver version the parent accepts
 MIN_SOLVER_VERSION_FILE = 'min_solver_version'
 
+# Number of times the version report of a child is read while the child replaces it, 0.05 s apart, for servers
+#   where the report cannot be replaced in one step (Windows)
+NODE_REPORT_READ_TRIES = 40
+
 # Notice which the parent leaves in the folder of a child whose results it does not accept
 VERSION_NOTICE_FILE = 'VERSION_REJECTED.txt'
 
@@ -113,13 +117,31 @@ def readNodeReport(files_dir):
             if the child did not report.
     """
 
-    try:
-        with open(os.path.join(files_dir, SOLVER_VERSION_FILE)) as f:
-            report = json.load(f)
-        report['solver_version'] = int(report['solver_version'])
-        return report
-    except Exception:
-        return None
+    report_path = os.path.join(files_dir, SOLVER_VERSION_FILE)
+
+    # Try again for a moment while the child replaces the report, as on some servers it cannot be replaced in
+    #   one step, so it may be missing or locked for a moment
+    for _ in range(NODE_REPORT_READ_TRIES):
+
+        try:
+            with open(report_path) as f:
+                report = json.load(f)
+            report['solver_version'] = int(report['solver_version'])
+            return report
+
+        except FileNotFoundError:
+
+            # The child did not report, unless its new report waits to replace the old one
+            if not os.path.isfile(report_path + '.filepart'):
+                return None
+
+        except Exception:
+            pass
+
+        time.sleep(0.05)
+
+
+    return None
 
 
 

@@ -239,12 +239,14 @@ def _makeChild(base, name, home, fail_get_after=None, fail_put_substr=None, fail
 
 def _addTrajRow(dh, traj_id, jdt_ref, status=1, phase_1_only=1, rel_path="", obs_ids=None, \
         ign_obs_ids=None, claim_owner=None, claim_token=None):
-    """ Insert a trajectory row directly into the parent SQLite database. """
+    """ Insert a trajectory row directly into the parent SQLite database, with the path in forward slashes as
+        the database keeps it.
+    """
 
     dh.trajectory_db.dbhandle.execute( \
         'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
         'ign_obs_ids, status, claim_owner, claim_token) values (?,?,?,?,?,?,?,?,?)', \
-        (jdt_ref, traj_id, rel_path, phase_1_only, json.dumps(obs_ids or ['a', 'b']), \
+        (jdt_ref, traj_id, rel_path.replace('\\', '/'), phase_1_only, json.dumps(obs_ids or ['a', 'b']), \
         json.dumps(ign_obs_ids or []), status, claim_owner, claim_token))
     dh.trajectory_db.dbhandle.commit()
 
@@ -2785,14 +2787,14 @@ def testListedTrajectoryFoldersAreNotRead(tmp_path, monkeypatch):
     dh.trajectory_db.dbhandle.execute('update disk_sync set listed_at=listed_at-?', (crms.DISK_SYNC_INTERVAL,))
     dh.trajectory_db.dbhandle.commit()
     dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
-    assert not any(traj_dir in path for path in checked)
+    assert not any(os.path.normpath(traj_dir) in os.path.normpath(path) for path in checked)
 
     # Every file
     dh.trajectory_db.dbhandle.execute('update disk_sync set listed_at=0, exact_at=0')
     dh.trajectory_db.dbhandle.commit()
     assert dh.diskSyncModes(['20261211'])['20261211'] == 'exact'
     dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
-    assert any(traj_dir in path for path in checked)
+    assert any(os.path.normpath(traj_dir) in os.path.normpath(path) for path in checked)
     assert dh.trajectory_db.getTrajStatus('T1') == 1
 
     monkeypatch.setattr(crms.os.path, 'isfile', isfile_orig)
@@ -3056,6 +3058,34 @@ def testParentRejectsTheResultsOfAnOutdatedChild(tmp_path, monkeypatch):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testVersionReportIsReadWhileItIsBeingReplaced(tmp_path):
+    """ The parent waits for a moment for the version report of a child whose new report is uploaded but not
+        yet in place, as on servers which cannot replace a file in one step, and does not wait for a child
+        which did not report.
+    """
+
+    files_dir = str(tmp_path)
+    report_path = os.path.join(files_dir, SOLVER_VERSION_FILE)
+
+    # No report and none being uploaded
+    t_start = time.time()
+    assert rdh_mod.readNodeReport(files_dir) is None
+    assert time.time() - t_start < 0.5
+
+    # The new report waits under its temporary name and is put in place after the parent starts reading
+    with open(report_path + '.filepart', 'w') as f:
+        json.dump({'solver_version': SOLVER_VERSION}, f)
+    timer = threading.Timer(0.3, os.replace, args=[report_path + '.filepart', report_path])
+    timer.start()
+
+    report = rdh_mod.readNodeReport(files_dir)
+    timer.join()
+
+    assert report is not None
+    assert report['solver_version'] == SOLVER_VERSION
 
 
 
