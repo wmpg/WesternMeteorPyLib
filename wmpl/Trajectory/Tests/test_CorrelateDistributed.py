@@ -3091,6 +3091,38 @@ def testVersionReportIsReadWhileItIsBeingReplaced(tmp_path):
 
 
 
+def testVersionReportPutInPlaceJustAfterAFailedReadIsFound(tmp_path, monkeypatch):
+    """ A report which the child puts in place right after the parent failed to open it, so that the
+        temporary file is already gone, is read on the next try instead of treating the child as not
+        reported.
+    """
+
+    files_dir = str(tmp_path)
+    report_path = os.path.join(files_dir, SOLVER_VERSION_FILE)
+    with open(report_path + '.filepart', 'w') as f:
+        json.dump({'solver_version': SOLVER_VERSION}, f)
+
+    real_open = open
+    calls = []
+
+    def openAfterReplace(path, *args, **kwargs):
+
+        # The first open fails, and the child completes the rename right after it
+        calls.append(path)
+        if len(calls) == 1:
+            os.replace(report_path + '.filepart', report_path)
+            raise FileNotFoundError(path)
+
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(rdh_mod, 'open', openAfterReplace, raising=False)
+
+    report = rdh_mod.readNodeReport(files_dir)
+    assert report is not None
+    assert report['solver_version'] == SOLVER_VERSION
+
+
+
 def testVersionReportIsNeverMissingWhileRewritten(tmp_path):
     """ The parent reading the version report of a child in a loop, while the child rewrites it in a loop,
         always finds a complete report.

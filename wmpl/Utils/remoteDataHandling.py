@@ -132,8 +132,9 @@ def readNodeReport(files_dir):
 
         except FileNotFoundError:
 
-            # The child did not report, unless its new report waits to replace the old one
-            if not os.path.isfile(report_path + '.filepart'):
+            # The child did not report, unless its new report waits to replace the old one or has just
+            #   replaced it
+            if not (os.path.isfile(report_path + '.filepart') or os.path.isfile(report_path)):
                 return None
 
         except Exception:
