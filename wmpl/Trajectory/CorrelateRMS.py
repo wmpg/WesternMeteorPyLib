@@ -69,10 +69,6 @@ REQUEUE_INTERVAL = 3*3600
 #   compressed after a day (days)
 LOG_KEEP_DAYS = 7
 
-# Minimum event and file age to force a candidate to be added to the database if missing
-MIN_CAND_EVENT_AGE_S = 300.0
-MIN_CAND_FILE_AGE_D = 10.0
-
 ### ###
 
 log = logging.getLogger("wmpl_logger")
@@ -2919,24 +2915,21 @@ class RMSDataHandle(object):
                     log.info('skipping {} as outside date range'.format(fil))
                     continue
 
-                # Claim the candidate, reconstructing a missing row if retention purged an aged queued file
+                # Claim the candidate, adding its row first if the database has none, e.g. when the
+                #   candidate was found by another process or node, or the row was purged
                 if self.candidate_db and (not self.isRemoteChild()):
                     if not self.candidate_db.markBeingProcessed(cand_key):
                         claimed = False
                         cand_id_base = os.path.splitext(cand_key)[0]
-                        cand_path = os.path.join(self.candidate_dir, fil)
-                        try:
-                            file_age = time.time() - os.path.getmtime(cand_path)
-                        except OSError:
-                            file_age = 0.0
-                        now_utc = datetime.datetime.now(datetime.timezone.utc)
-                        if (not self.candidate_db.hasCandidate(cand_id_base)) \
-                            and ((file_age > MIN_CAND_FILE_AGE_D) or ((now_utc - pickle_dt).total_seconds() > MIN_CAND_EVENT_AGE_S)):
+                        if not self.candidate_db.hasCandidate(cand_id_base):
+
+                            # A row added at the same time by the candidate finder is claimed all the same,
+                            #   and the claim stays the only lock between the solvers
                             cand_obs_ids = [getattr(entry[0], 'id', None) for entry in obs_list \
                                 if getattr(entry[0], 'id', None) is not None]
-                            if self.candidate_db.checkAndAddCand(cand_id_base, pickle_dt.timestamp(), \
-                                cand_obs_ids):
-                                claimed = self.candidate_db.markBeingProcessed(cand_key)
+                            self.candidate_db.checkAndAddCand(cand_id_base, pickle_dt.timestamp(), \
+                                cand_obs_ids)
+                            claimed = self.candidate_db.markBeingProcessed(cand_key)
                         if not claimed:
                             log.info('{} could not be claimed, skipped for now'.format(fil))
                             continue

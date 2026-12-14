@@ -4176,6 +4176,111 @@ def testAgedQueuedCandidateSurvivesPurgeAndLoads(tmp_path):
 
 
 
+def _writeFreshCandidate(dh, cand_id, event_dt, station_codes):
+    """ Write a candidate pickle into the candidates folder without adding its database row, as a candidate
+        copied from another process or node.
+
+    Arguments:
+        dh: [RMSDataHandle] Data handle whose candidates folder is written to.
+        cand_id: [str] Candidate ID.
+        event_dt: [datetime] Time of the meteor.
+        station_codes: [list] Station codes of the observations.
+
+    Return:
+        obs_ids: [list] Observation IDs of the candidate.
+    """
+
+    jdt = datetime2JD(event_dt)
+    obs_ids = ['{:s}_{:s}'.format(code, cand_id) for code in station_codes]
+    obs_list = [(types.SimpleNamespace(jdt_ref=jdt, id=obs_id), \
+        types.SimpleNamespace(station_code=code, id=obs_id), None) \
+        for code, obs_id in zip(station_codes, obs_ids)]
+    savePickle(obs_list, dh.candidate_dir, cand_id + '.pickle')
+
+    return obs_ids
+
+
+
+def testFreshCandidatesAreClaimedWithAnEmptyCandidateDatabase(tmp_path):
+    """ A simple-solution process with its own empty candidate database, given candidate files written a moment
+        ago for meteors of the last minutes (as a UKMON container), loads and claims all of them.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    dh.dt_range = None
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cand_ids = ['20261212_02000{:d}_000000_CA_1234567{:d}'.format(i, i) for i in range(3)]
+    for i, cand_id in enumerate(cand_ids):
+        _writeFreshCandidate(dh, cand_id, now - datetime.timedelta(minutes=i + 1), ['CA0001', 'CA0002'])
+
+    loaded = dh.loadCandidates()
+
+    assert len(loaded) == 3
+    for cand_id in cand_ids:
+        assert dh.candidate_db.hasCandidate(cand_id) is True
+        assert dh.candidate_db.isBeingProcessed(cand_id) is True
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCandidateClaimedByAnotherProcessIsNotLoaded(tmp_path):
+    """ A candidate whose row is claimed by another process is skipped, and its claim is left alone. """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    dh.dt_range = None
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cand_id = '20261212_020000_000000_CA_12345678'
+    obs_ids = _writeFreshCandidate(dh, cand_id, now, ['CA0001', 'CA0002'])
+    assert dh.candidate_db.checkAndAddCand(cand_id, now.timestamp(), obs_ids)
+    assert dh.candidate_db.markBeingProcessed(cand_id, owner='other') is True
+
+    assert dh.loadCandidates() == []
+    row = dh.candidate_db.dbhandle.execute('select status, claim_owner from candidates where cand_id=?', \
+        (cand_id,)).fetchone()
+    assert tuple(row) == (2, 'other')
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testSolverAndCandidateFinderDoNotSolveACandidateTwice(tmp_path):
+    """ When a solver takes a candidate file before the candidate finder has written its row, the finder's
+        later row does not release the claim, and the candidate is not loaded a second time.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    dh.dt_range = None
+
+    # The finder has written the pickle, but not yet its row
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cand_id = '20261212_020000_000000_CA_12345678'
+    obs_ids = _writeFreshCandidate(dh, cand_id, now, ['CA0001', 'CA0002'])
+
+    assert len(dh.loadCandidates()) == 1
+
+    # The finder then records the candidate, which must not undo the solver's claim
+    assert dh.candidate_db.checkAndAddCand(cand_id, now.timestamp(), obs_ids) is False
+    assert dh.candidate_db.isBeingProcessed(cand_id) is True
+
+    # Another pass of a solver does not take it again
+    assert dh.loadCandidates() == []
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testSnapshotReplaceUnpairsDroppedIgnoredObservations(tmp_path):
     """ Codex P2 on cd980959: when an accepted mode-1 snapshot replaces a parent row at the same reference
         time and drops an old ignored observation ID, that dropped observation must be unpaired.
