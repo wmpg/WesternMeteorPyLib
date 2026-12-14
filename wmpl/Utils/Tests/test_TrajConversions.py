@@ -14,7 +14,7 @@ import numpy as np
 from wmpl.Utils.Earth import calcTrueObliquity
 from wmpl.Utils.TrajConversions import J2000_JD, altAz2RADec, ecliptic2RaDec, equatorialCoordPrecession, \
     geo2Cartesian, jd2LST, raDec2AltAz, raDec2ECI, raDec2Ecliptic, cartesian2Geo, geodeticHeight, \
-    geodeticHeightScalar
+    geodeticHeightScalar, eciToEcef, ecef2LatLonAlt, EARTH
 
 
 # Julian date of 2021-02-28
@@ -244,6 +244,28 @@ def testGeodeticHeightMatchesTheWMPLConversion():
         # The WMPL conversions give the height above the geoid, which is within 0.11 km of the ellipsoid
         assert abs(geodeticHeight(pos) - ht_wmpl) < 0.15
         assert abs(geodeticHeightScalar(*pos) - geodeticHeight(pos)) < 1e-9
+
+
+
+def testEciToEcefKeepsTheGroundPointAndRemovesTheRotation():
+    """ A point on the ground converted to ECI and back to the Earth-fixed frame has its latitude and
+        longitude, and the velocity of the ground has no velocity relative to the Earth.
+    """
+
+    jd = 2460600.25
+    lat, lon = np.radians(45.0), np.radians(-81.0)
+    pos = np.array(geo2Cartesian(lat, lon, 300.0, jd))
+
+    # The ground moves with the rotation of the Earth in the inertial frame
+    vel = EARTH.ROTATION_RATE*np.array([-pos[1], pos[0], 0.0])
+
+    pos_ecef, vel_ecef = eciToEcef(jd, pos, vel)
+    lat_e, lon_e, _ = ecef2LatLonAlt(*pos_ecef)
+
+    assert abs(np.degrees(lat_e - lat)) < 1e-6
+    assert abs(np.degrees(lon_e - lon)) < 1e-6
+    assert np.linalg.norm(vel_ecef) < 1e-9*np.linalg.norm(pos)
+
 
 
 

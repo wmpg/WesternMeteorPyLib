@@ -9,7 +9,9 @@ steadily over the visible part (an ablating natural object). The methods are:
        interface,
     c) as b) with two values of the ballistic coefficient and a fitted time of the change between them,
     d) as b) with the logarithm of the ballistic coefficient changing linearly over the observed part, as for
-       an object which loses mass.
+       an object which loses mass,
+    and the full solver of GeocentricTrajectory, which fits all three from two starting states and chooses
+    the drag model by the Bayesian information criterion.
 
 Run the comparison with:
     python -m wmpl.Trajectory.Tests.GeocentricSimulation <output_dir> [--cores N] [--quick]
@@ -30,7 +32,7 @@ import scipy.integrate
 
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, GeocentricFit, GeocentricMeasurements, \
-    geocentricElements
+    GeocentricTrajectory, geocentricElements
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeMeteor
 from wmpl.Utils.TrajConversions import cartesian2Geo, geo2Cartesian, geodeticHeight
 
@@ -64,7 +66,7 @@ CONVERGED_RMS = 1.5*np.sqrt(2)*MEAS_NOISE
 
 class GeocentricReentry(object):
     def __init__(self, lat, lon, azim, gamma, speed, ballistic_coeff, coeff_change=None, coeff_end=None, \
-        jd_entry=JD_ENTRY):
+        jd_entry=JD_ENTRY, atmosphere=None, density_along_track=False):
         """ Propagate an object from the entry interface under the gravity of the Earth and the drag of the
             air.
 
@@ -82,6 +84,11 @@ class GeocentricReentry(object):
             coeff_end: [float] If given, the ballistic coefficient grows linearly over the visible part to
                 this multiple of the initial one, as for an ablating object. None by default.
             jd_entry: [float] Julian date of the entry. JD_ENTRY by default.
+            atmosphere: [AtmosphereProfile] Air density profile. None by default, in which case the MSIS one
+                at the entry point is used.
+            density_along_track: [bool] Without a given profile, let the density change along the track
+                between the MSIS profiles at the beginning and end of the visible part, as the solver does.
+                False by default.
         """
 
         self.jd_entry = jd_entry
@@ -100,7 +107,10 @@ class GeocentricReentry(object):
         direction = np.cos(gamma_r)*(np.sin(azim_r)*east + np.cos(azim_r)*north) - np.sin(gamma_r)*up
         self.vel_entry = speed*direction
 
-        self.atmosphere = AtmosphereProfile(lat_r, lon_r, jd_entry)
+        self.atmosphere = atmosphere
+        if atmosphere is None:
+            self.atmosphere = AtmosphereProfile(lat_r, lon_r, jd_entry)
+
         self.ballistic_coeff = ballistic_coeff
         self.coeff_change = coeff_change
         self.coeff_end = coeff_end
@@ -109,6 +119,12 @@ class GeocentricReentry(object):
 
         self.solution = self.propagate()
         self.findVisiblePart()
+
+        # With the density changing along the track, propagate again in it
+        if (atmosphere is None) and density_along_track and (self.t_vis_end is not None):
+            self.atmosphere = self.trackAtmosphere()
+            self.solution = self.propagate()
+            self.findVisiblePart()
 
         # With a fragmentation, propagate again with the change at the middle of the visible part
         if (coeff_change is not None) and (self.t_vis_end is not None):
@@ -121,6 +137,34 @@ class GeocentricReentry(object):
             self.t_ramp = (self.t_vis_beg, self.t_vis_end)
             self.solution = self.propagate()
             self.findVisiblePart()
+
+
+
+    def groundPoint(self, t):
+        """ Latitude and longitude (rad) and Julian date of the point under the object at the given time
+            from the entry (s).
+        """
+
+        pos, _ = self.stateAtEntryTime(t)
+        jd = self.jd_entry + t/86400.0
+        lat, lon, _ = cartesian2Geo(jd, *(1000.0*pos[0]))
+
+        return lat, lon, jd
+
+
+
+    def trackAtmosphere(self):
+        """ MSIS profile at the middle of the visible part, changing along the track to the ones at its
+            beginning and end.
+
+        Return:
+            [AtmosphereProfile] The profile.
+        """
+
+        lat, lon, jd = self.groundPoint(0.5*(self.t_vis_beg + self.t_vis_end))
+
+        return AtmosphereProfile(lat, lon, jd, track=(self.groundPoint(self.t_vis_beg), \
+            self.groundPoint(self.t_vis_end)))
 
 
 
@@ -147,9 +191,12 @@ class GeocentricReentry(object):
             [OdeSolution] Dense solution of the state (km, km/s) as a function of the time from the entry (s).
         """
 
+        # Time of the entry since the Julian date of the air density profile (s)
+        atmosphere_dt = (self.jd_entry - self.atmosphere.jd)*86400.0
+
         def _derivative(t, y):
             return np.concatenate([y[3:], totalAcceleration(y[:3], y[3:], \
-                ballistic_coeff=self.ballisticCoeffAt(t), atmosphere=self.atmosphere)])
+                ballistic_coeff=self.ballisticCoeffAt(t), atmosphere=self.atmosphere, dt=t + atmosphere_dt)])
 
         def _end(t, y):
             v_rel = y[3:] - OMEGA_EARTH*np.array([-y[1], y[0], 0.0])
@@ -443,7 +490,7 @@ def runCase(case):
     lat, lon, azim = rng.uniform(-50.0, 50.0), rng.uniform(-180.0, 180.0), rng.uniform(0.0, 360.0)
 
     reentry = GeocentricReentry(lat, lon, azim, case['gamma'], case['speed'], case['ballistic_coeff'], \
-        coeff_change=case.get('coeff_change'), coeff_end=case.get('coeff_end'))
+        coeff_change=case.get('coeff_change'), coeff_end=case.get('coeff_end'), density_along_track=True)
 
     out = dict(case)
     if reentry.t_vis_beg is None:
@@ -467,7 +514,8 @@ def runCase(case):
 
     measurements = GeocentricMeasurements(copy.deepcopy(traj))
 
-    # The fit uses the air density at the middle of the observed track, which differs from the true one
+    # The curved fits b to d use one profile at the middle of the observed track, while the true density also
+    #   changes along the track
     pos_mid = reentry.eciAtTime(0.5*out['duration'])[0]
     jd_mid = reentry.jdVisibleBeg() + 0.5*out['duration']/86400.0
     lat_mid, lon_mid, _ = cartesian2Geo(jd_mid, *pos_mid)
@@ -496,6 +544,17 @@ def runCase(case):
                 out[name][key] = curved[key]
         except Exception as e:
             out[name] = {'error': repr(e)}
+
+    # The full solver, from the solved straight line
+    try:
+        geo_traj = GeocentricTrajectory(traj, mc_runs=0, find_apogee=False, verbose=False).run()
+        out['solver'] = elementErrors(geo_traj.nominal['entry'], truth)
+        out['solver']['res_rms'] = float(np.degrees(np.sqrt(np.mean(geo_traj.fit.stationResidualsRMS( \
+            geo_traj.fit.params)**2)))*3600)
+        out['solver']['runtime'] = geo_traj.runtime
+        out['solver']['model'] = geo_traj.model
+    except Exception as e:
+        out['solver'] = {'error': repr(e)}
 
     # Choose the curved model with the lowest Bayesian information criterion
     fitted = [name for name in ['b', 'd', 'c'] if 'error' not in out[name]]
@@ -568,12 +627,12 @@ def summaryTable(results):
         ('period', "period (min)"), ('runtime', "runtime (s)")]
 
     lines = ["| Quantity | a) straight line | b) curved, constant K | c) curved, two K values " \
-        + "| d) curved, K changing along the track | auto (b, c or d by BIC) |", \
-        "| :--- | ---: | ---: | ---: | ---: | ---: |"]
+        + "| d) curved, K changing along the track | auto (b, c or d by BIC) | solver |", \
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
 
     for key, label in keys:
         cells = []
-        for method in ['a', 'b', 'c', 'd', 'auto']:
+        for method in ['a', 'b', 'c', 'd', 'auto', 'solver']:
             values = [abs(res[method][key]) for res in results if (method in res) \
                 and ('error' not in res[method]) and (res[method].get(key) is not None)]
             if values:
@@ -584,7 +643,7 @@ def summaryTable(results):
 
     # Fraction of the curved fits which converged
     cells = ["-"]
-    for method in ['b', 'c', 'd', 'auto']:
+    for method in ['b', 'c', 'd', 'auto', 'solver']:
         fits = [res[method] for res in results if method in res]
         n_conv = len([fit for fit in fits if ('error' not in fit) and (fit['res_rms'] < CONVERGED_RMS)])
         cells.append("{:d}/{:d}".format(n_conv, len(fits)))
@@ -594,7 +653,7 @@ def summaryTable(results):
 
 
 
-def breakdownTable(results, group_key, method_keys=('a', 'b', 'c', 'd', 'auto')):
+def breakdownTable(results, group_key, method_keys=('a', 'auto', 'solver')):
     """ Make a markdown table of the median absolute error of the speed at the entry interface and of the
         perigee height, per value of a parameter of the cases.
 
@@ -603,7 +662,8 @@ def breakdownTable(results, group_key, method_keys=('a', 'b', 'c', 'd', 'auto'))
         group_key: [str] Key of the case to group by, e.g. 'gamma'.
 
     Keyword arguments:
-        method_keys: [tuple] Methods to show. All of them by default.
+        method_keys: [tuple] Methods to show. The straight line, the automatic choice of the curved fits and
+            the solver by default.
 
     Return:
         [str] Markdown table.

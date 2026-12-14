@@ -2,22 +2,36 @@
     a fit of a path propagated under the gravity of the Earth and the drag of the air to the lines of sight of
     the stations, and the orbit around the Earth before the atmosphere.
 
-This first version holds what the simulations of the atmospheric deceleration need: the measurements taken
-from a Trajectory object, the fit of the state, the ballistic coefficient (one or two values) and the timing
-offsets of the stations, and the osculating geocentric orbital elements.
+The fit starts from the straight-line solution of the normal solver and has three drag models: a constant
+ballistic coefficient K, two values with a change at a fitted time, and K changing along the track. The model
+with the lowest Bayesian information criterion is used. The orbit is reported at the entry interface (122 km)
+and at the previous apogee, in km and min, with formal and Monte Carlo uncertainties.
+
+Solve an object by hand with:
+    python -m wmpl.Trajectory.GeocentricTrajectory <trajectory pickle, or ECSV files>
 """
 
 from __future__ import print_function, division, absolute_import
 
+import argparse
+import copy
+import json
+import multiprocessing
+import os
 import time
 
 import numpy as np
 import scipy.optimize
+import scipy.stats
 
+from wmpl.Formats.ECSV import loadECSVs
+from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
-from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile
 from wmpl.Utils.Math import rotationMatrixZ
-from wmpl.Utils.TrajConversions import geodeticHeight
+from wmpl.Utils.OSTools import mkdirP
+from wmpl.Utils.Pickling import loadPickle
+from wmpl.Utils.TrajConversions import cartesian2Geo, eciDateToJ2000, eciToEcef, geodeticHeight, jd2Date
 
 
 # Height of the entry interface, at which the speed and the orbit before the atmosphere are reported (km)
@@ -37,11 +51,18 @@ K_SCAN = K_MAX*10**(-np.arange(0.0, 4.01, 0.5))
 #   measurements do not constrain one of them
 K_PRIOR_DEX = 1.0
 
-# Width of the smooth change between the two ballistic coefficients, as a fraction of the observed time
-SWITCH_WIDTH_FRAC = 0.02
+# Width of the smooth change between the two ballistic coefficients, as a fraction of the observed time, and
+#   the smallest width (s). The change takes about four widths, so it is close to a step, as at a
+#   fragmentation
+SWITCH_WIDTH_FRAC = 0.005
+SWITCH_WIDTH_MIN = 0.05
 
 # Starting times of the change between the two ballistic coefficients, as fractions of the observed time
 SWITCH_STARTS = [0.25, 0.5, 0.75]
+
+# Starting ratios of the second ballistic coefficient to the first one, which differ from 1 so the time of the
+#   change moves the path from the start
+SWITCH_COEFF_RATIOS = [3.0, 1.0/3]
 
 # Largest change of the ballistic coefficient over the observed time of an ablating object (dex)
 MAX_ABLATION_DEX = 2.0
@@ -51,6 +72,71 @@ MAX_OFFSET = 1.0
 
 # Largest number of evaluations of a fit
 MAX_EVALUATIONS = 500
+
+# Relative step of the finite differences of the fit, large enough that the change of the path is well above
+#   the precision of the propagation with strong drag
+FIT_DIFF_STEP = 1e-5
+
+# Tolerance of the change of the parameters which ends the fit, relative to the norm of all parameters, which
+#   the position in km dominates, so it has to be small for the ballistic coefficient to converge
+FIT_XTOL = 1e-12
+
+# Fraction of the observed time of the early part of the track, whose fit gives a second starting state
+EARLY_TRACK_FRAC = 0.5
+
+# Number of Monte Carlo runs
+MC_RUNS = 100
+
+# Longest time to propagate back to the previous apogee, in osculating periods at the entry interface
+APOGEE_SEARCH_PERIODS = 1.2
+
+# Shortest step (s) and number of steps per period of the propagation back to the previous apogee
+APOGEE_SEARCH_STEP = 10.0
+APOGEE_SEARCH_POINTS = 500
+
+# A station is rejected if its RMS residual is more than this factor times the median of the other stations,
+#   and above this residual (arcsec)
+STATION_REJECT_FACTOR = 3.0
+STATION_REJECT_MIN_RMS = 60.0
+
+# Apogee height above which a bound object is a candidate natural object captured by the Earth (km)
+CAPTURED_APOGEE_HT = 50000.0
+
+# Names of the drag models
+DRAG_MODEL_NAMES = {'constant': "constant K", 'two_values': "two K values", \
+    'along_track': "K changing along the track"}
+
+# Labels of the ballistic coefficients of each drag model
+COEFF_LABELS = {'constant': ["K"], 'two_values': ["K before the change", "K after the change"], \
+    'along_track': ["K at the beginning", "K at the end"]}
+
+# Quantities with formal uncertainties at the entry interface
+FORMAL_KEYS = ['speed', 'speed_ground', 'entry_angle', 'entry_angle_ground', 'a', 'e', 'i', 'node', 'peri', \
+    'true_anomaly', 'perigee_ht', 'apogee_ht', 'period', 'mean_motion']
+
+# Quantities with Monte Carlo uncertainties
+REPORT_KEYS = FORMAL_KEYS + ['lat', 'lon', 'ht']
+
+# Quantities which are angles in degrees, wrapped at 360
+ANGLE_KEYS = ['node', 'peri', 'true_anomaly', 'lon']
+
+# Lines of the report: key, label, unit, format
+REPORT_LINES = [
+    ('speed', "Speed (inertial)", "km/s", "{:.4f}"),
+    ('speed_ground', "Speed (relative to ground)", "km/s", "{:.4f}"),
+    ('entry_angle', "Flight path angle (inertial)", "deg", "{:.4f}"),
+    ('entry_angle_ground', "Flight path angle (ground)", "deg", "{:.4f}"),
+    ('a', "Semi-major axis a", "km", "{:.2f}"),
+    ('e', "Eccentricity e", "", "{:.6f}"),
+    ('i', "Inclination i", "deg", "{:.4f}"),
+    ('node', "Ascending node", "deg", "{:.4f}"),
+    ('peri', "Argument of perigee", "deg", "{:.4f}"),
+    ('true_anomaly', "True anomaly", "deg", "{:.4f}"),
+    ('perigee_ht', "Perigee height", "km", "{:.2f}"),
+    ('apogee_ht', "Apogee height", "km", "{:.2f}"),
+    ('period', "Period", "min", "{:.3f}"),
+    ('mean_motion', "Mean motion", "rev/day", "{:.5f}"),
+    ]
 
 
 
@@ -111,30 +197,102 @@ def geocentricElements(pos, vel):
 
 
 class GeocentricMeasurements(object):
-    def __init__(self, traj):
+    def __init__(self, traj, include_ignored=False, exclude_stations=None):
         """ Measurements of the stations taken from a Trajectory object, in the units of the geocentric fit.
 
         Arguments:
             traj: [Trajectory object] Trajectory with the observations infilled. The times are taken from the
                 Julian dates of the points, so a trajectory solved or not can be given.
+
+        Keyword arguments:
+            include_ignored: [bool] Also use the stations and points the straight-line solver ignored, which
+                may only be off its straight line. False by default.
+            exclude_stations: [list] IDs of stations not to use. None by default.
         """
 
         self.jd_ref = None
         self.stations = []
 
-        observations = [obs for obs in traj.observations if not obs.ignore_station]
-        self.jd_ref = min([np.min(obs.JD_data[obs.ignore_list == 0]) for obs in observations])
+        if exclude_stations is None:
+            exclude_stations = []
+
+        # Timing offsets the straight-line solver already added to the times of each station
+        time_diffs = getattr(traj, 'time_diffs_final', None)
+        if (time_diffs is None) or (len(time_diffs) != len(traj.observations)):
+            time_diffs = np.zeros(len(traj.observations))
+        straight_offsets = {id(obs): float(t_diff) for obs, t_diff in zip(traj.observations, time_diffs)}
+
+        observations = [obs for obs in traj.observations if (include_ignored or (not obs.ignore_station)) \
+            and (str(obs.station_id) not in exclude_stations)]
+
+        def _used(obs):
+            if include_ignored:
+                return np.ones(len(obs.JD_data), dtype=bool)
+            return obs.ignore_list == 0
+
+        self.jd_ref = min([np.min(obs.JD_data[_used(obs)]) for obs in observations if np.any(_used(obs))])
 
         for obs in observations:
 
-            used = obs.ignore_list == 0
+            used = _used(obs)
             if np.count_nonzero(used) < 2:
                 continue
 
             self.stations.append({'station_id': str(obs.station_id), \
                 'times': (obs.JD_data[used] - self.jd_ref)*86400.0, \
                 'stat_pos': obs.stat_eci_los[used]/1000.0, \
-                'meas_dir': obs.meas_eci_los[used]})
+                'meas_dir': obs.meas_eci_los[used], \
+                'lat': float(obs.lat), 'lon': float(obs.lon), 'ele': float(obs.ele), \
+                'straight_offset': straight_offsets[id(obs)]})
+
+
+
+    def subset(self, t_max):
+        """ Make a copy with only the measurements up to the given time.
+
+        Arguments:
+            t_max: [float] Latest time to keep (s from jd_ref).
+
+        Return:
+            [GeocentricMeasurements] The copy, without the stations with fewer than 3 points before t_max.
+        """
+
+        sub = copy.copy(self)
+        sub.stations = []
+        for stat in self.stations:
+            keep = stat['times'] <= t_max
+            if np.count_nonzero(keep) < 3:
+                continue
+
+            new_stat = dict(stat)
+            for key in ['times', 'stat_pos', 'meas_dir']:
+                new_stat[key] = stat[key][keep]
+
+            sub.stations.append(new_stat)
+
+        return sub
+
+
+
+    def withDirections(self, directions):
+        """ Make a copy with other measured directions, e.g. resampled ones of a Monte Carlo run.
+
+        Arguments:
+            directions: [list] Unit direction vectors of each station, shape (N, 3), in the same order and
+                frame as the measured ones.
+
+        Return:
+            [GeocentricMeasurements] The copy.
+        """
+
+        new = copy.copy(self)
+        new.stations = []
+        for stat, dirs in zip(self.stations, directions):
+            new_stat = dict(stat)
+            new_stat['meas_dir'] = dirs
+            new.stations.append(new_stat)
+
+        return new
 
 
 
@@ -183,7 +341,7 @@ class GeocentricFit(object):
 
         self.t_min, self.t_max = measurements.timeRange()
         self.t_ref = self.t_min
-        self.switch_width = max(1.0, SWITCH_WIDTH_FRAC*(self.t_max - self.t_min))
+        self.switch_width = max(SWITCH_WIDTH_MIN, SWITCH_WIDTH_FRAC*(self.t_max - self.t_min))
 
         # Number of parameters of the ballistic coefficient, one value (and its change by ablation) or two
         #   values and the time of the change
@@ -196,6 +354,7 @@ class GeocentricFit(object):
         self.station_sigma = np.full(len(measurements.stations), np.radians(1.0/3600))
 
         self.params = None
+        self.result = None
         self.n_evaluations = 0
         self.runtime = None
         self.success = False
@@ -238,11 +397,15 @@ class GeocentricFit(object):
 
 
 
-    def propagator(self, params):
+    def propagator(self, params, third_bodies=False):
         """ Make the propagator with the ballistic coefficient given by the parameters.
 
         Arguments:
             params: [ndarray] Parameters of the fit.
+
+        Keyword arguments:
+            third_bodies: [bool] Include the tides of the Moon and the Sun, for long propagations. False by
+                default.
 
         Return:
             [GeocentricPropagator] The propagator.
@@ -269,7 +432,7 @@ class GeocentricFit(object):
                 return 10**(log_coeff_1 + (log_coeff_2 - log_coeff_1)/(1.0 + np.exp(-arg)))
 
         return GeocentricPropagator(atmosphere=self.atmosphere, ballistic_coeff=ballistic_coeff, \
-            j4=self.j4)
+            j4=self.j4, third_bodies=third_bodies, jd_ref=self.measurements.jd_ref)
 
 
 
@@ -317,6 +480,39 @@ class GeocentricFit(object):
             i += n
 
         return np.concatenate(res_list)
+
+
+
+    def modelDirections(self, params):
+        """ Compute the directions from the stations to the model positions, in the frame of the measured
+            directions at the recorded times.
+
+        Arguments:
+            params: [ndarray] Parameters of the fit.
+
+        Return:
+            [list] Unit direction vectors of each station, shape (N, 3).
+        """
+
+        pos, vel, _, offsets = self.unpack(params)
+
+        true_times = [stat['times'] - off for stat, off in zip(self.measurements.stations, offsets)]
+        model_pos, _ = self.propagator(params).statesAtTimes(pos, vel, self.t_ref, np.concatenate(true_times))
+
+        directions = []
+        i = 0
+        for stat, off in zip(self.measurements.stations, offsets):
+
+            n = len(stat['times'])
+
+            # The direction at the true time, rotated forward to the recorded time as the measured ones are
+            rot = rotationMatrixZ(-OMEGA_EARTH*off)
+            model_dir = model_pos[i:i + n] - stat['stat_pos'].dot(rot)
+            model_dir /= np.linalg.norm(model_dir, axis=1)[:, None]
+            directions.append(model_dir.dot(rot.T))
+            i += n
+
+        return directions
 
 
 
@@ -451,7 +647,8 @@ class GeocentricFit(object):
         x_scale = np.array([1.0]*3 + [0.01]*3 + coeff_scale + [0.05]*(len(params) - 6 - self.n_coeff_params))
 
         return scipy.optimize.least_squares(self.residuals, params, x_scale=x_scale, loss=loss, \
-            f_scale=ROBUST_SCALE, diff_step=1e-7, max_nfev=MAX_EVALUATIONS, bounds=(lower, upper))
+            f_scale=ROBUST_SCALE, diff_step=FIT_DIFF_STEP, xtol=FIT_XTOL, max_nfev=MAX_EVALUATIONS, \
+            bounds=(lower, upper))
 
 
 
@@ -462,7 +659,7 @@ class GeocentricFit(object):
 
 
 
-    def fit(self, pos, vel, ballistic_coeff=None, offsets=None):
+    def fit(self, pos, vel, ballistic_coeff=None, offsets=None, single=None, start_params=None):
         """ Fit the path, starting from the given state.
 
         Arguments:
@@ -473,6 +670,11 @@ class GeocentricFit(object):
             ballistic_coeff: [float] Initial ballistic coefficient K (m^2/kg). None by default, in which case
                 the one of K_SCAN which fits best with the initial state is taken.
             offsets: [ndarray] Initial timing offsets of the stations (s). None by default, which means zero.
+            single: [GeocentricFit] With two ballistic coefficients or with ablation, a finished fit with a
+                constant one to start from, instead of fitting it here. None by default.
+            start_params: [ndarray] With two ballistic coefficients or with ablation, parameters of the model
+                with a constant one to start from instead of those of the single fit, which still gives the
+                noise of the stations. None by default.
 
         Return:
             self
@@ -485,16 +687,21 @@ class GeocentricFit(object):
 
         # With two ballistic coefficients or with ablation, start from the fit with a constant one
         if (self.n_coeff == 2) or self.ablation:
-            single = GeocentricFit(self.measurements, self.atmosphere, n_coeff=1, \
-                fit_offsets=self.fit_offsets, j4=self.j4).fit(pos, vel, ballistic_coeff=ballistic_coeff, \
-                offsets=offsets)
-            self.n_evaluations += single.n_evaluations
+            if single is None:
+                single = GeocentricFit(self.measurements, self.atmosphere, n_coeff=1, \
+                    fit_offsets=self.fit_offsets, j4=self.j4).fit(pos, vel, ballistic_coeff=ballistic_coeff, \
+                    offsets=offsets)
+                self.n_evaluations += single.n_evaluations
+
             self.station_sigma = single.station_sigma.copy()
 
+            if start_params is None:
+                start_params = single.params
+
             if self.ablation:
-                self.fitAblation(single.params)
+                self.fitAblation(start_params)
             else:
-                self.fitTwoCoefficients(single.params)
+                self.fitTwoCoefficients(start_params)
 
         else:
             self.fitOneCoefficient(pos, vel, ballistic_coeff, offsets)
@@ -534,6 +741,7 @@ class GeocentricFit(object):
 
         self.updateNoise(result.x)
         self.params = result.x
+        self.result = result
         self.success = result.success
 
 
@@ -554,13 +762,14 @@ class GeocentricFit(object):
 
         self.updateNoise(result.x)
         self.params = result.x
+        self.result = result
         self.success = result.success
 
 
 
     def fitTwoCoefficients(self, single_params):
-        """ Fit with two ballistic coefficients, starting from the fit with one and from several times of the
-            change, and keep the best fit.
+        """ Fit with two ballistic coefficients, starting from the fit with one, from several times of the
+            change and ratios of the two coefficients, and keep the best fit.
 
         Arguments:
             single_params: [ndarray] Parameters of the fit with one ballistic coefficient.
@@ -568,13 +777,15 @@ class GeocentricFit(object):
 
         best = None
         for frac in SWITCH_STARTS:
+            for ratio in SWITCH_COEFF_RATIOS:
 
-            t_switch = self.t_min + frac*(self.t_max - self.t_min)
-            params = np.concatenate([single_params[:7], [single_params[6], t_switch], single_params[7:]])
+                t_switch = self.t_min + frac*(self.t_max - self.t_min)
+                params = np.concatenate([single_params[:7], [single_params[6] + np.log10(ratio), t_switch], \
+                    single_params[7:]])
 
-            result = self.solve(params, 'huber')
-            if (best is None) or (result.cost < best.cost):
-                best = result
+                result = self.solve(params, 'huber')
+                if (best is None) or (result.cost < best.cost):
+                    best = result
 
         # Refit the best one with the noise from its residuals
         self.updateNoise(best.x)
@@ -582,7 +793,58 @@ class GeocentricFit(object):
 
         self.updateNoise(result.x)
         self.params = result.x
+        self.result = result
         self.success = result.success
+
+
+
+    def refit(self, params, station_sigma):
+        """ Fit again from the given parameters with the given noise of the stations, e.g. a Monte Carlo run
+            from the nominal solution.
+
+        Arguments:
+            params: [ndarray] Starting parameters, of the same model.
+            station_sigma: [ndarray] Noise of each station (rad).
+
+        Return:
+            self
+        """
+
+        t_start = time.time()
+
+        self.station_sigma = np.array(station_sigma, dtype=float)
+        result = self.solve(params, 'huber')
+
+        self.params = result.x
+        self.result = result
+        self.success = result.success
+        self.runtime = time.time() - t_start
+
+        return self
+
+
+
+    def covariance(self):
+        """ Formal covariance of the fitted parameters from the Jacobian of the weighted residuals, scaled by
+            the reduced chi-square, as each line of sight has two independent components of the noise.
+
+        Return:
+            [ndarray] Covariance matrix, in the units of the parameters, or None if it cannot be inverted.
+        """
+
+        jac = self.result.jac
+
+        try:
+            cov = np.linalg.inv(jac.T.dot(jac))
+        except np.linalg.LinAlgError:
+            return None
+
+        # Each point has two independent residual components
+        n_points = sum([len(stat['times']) for stat in self.measurements.stations])
+        dof = max(2*n_points - len(self.params), 1)
+        chi2_red = np.sum(self.losResiduals(self.params)**2)/dof
+
+        return cov*chi2_red
 
 
 
@@ -619,3 +881,814 @@ class GeocentricFit(object):
         pos, vel, _, _ = self.unpack(self.params)
 
         return self.propagator(self.params).heightCrossing(pos, vel, self.t_ref, height, self.t_ref - t_limit)
+
+
+
+def stateQuantities(pos, vel, jd):
+    """ Compute the quantities reported for a state: the osculating elements, the speeds and entry angles in
+        the inertial frame and relative to the ground, and the location.
+
+    Arguments:
+        pos: [ndarray] Position relative to the centre of the Earth (km).
+        vel: [ndarray] Inertial velocity (km/s).
+        jd: [float] Julian date of the state.
+
+    Return:
+        [dict] The elements of geocentricElements(), 'speed_ground' (km/s), 'entry_angle' and
+            'entry_angle_ground' (deg below the local horizontal), 'lat' and 'lon' (deg), 'ht' (km above the
+            ellipsoid), 'bound' (bool), the Julian date 'jd' and the state 'pos' and 'vel' (km, km/s, ECI of
+            date).
+    """
+
+    pos = np.asarray(pos, dtype=float)
+    vel = np.asarray(vel, dtype=float)
+
+    out = geocentricElements(pos, vel)
+
+    # Velocity relative to the ground, which rotates with the Earth
+    vel_ground = vel - OMEGA_EARTH*np.array([-pos[1], pos[0], 0.0])
+    r = np.linalg.norm(pos)
+
+    out['speed_ground'] = float(np.linalg.norm(vel_ground))
+    out['entry_angle'] = float(np.degrees(np.arcsin(-np.dot(pos, vel)/(r*np.linalg.norm(vel)))))
+    out['entry_angle_ground'] = float(np.degrees(np.arcsin(-np.dot(pos, vel_ground)/(r*out['speed_ground']))))
+
+    lat, lon, _ = cartesian2Geo(jd, *(1000.0*pos))
+    out['lat'] = float(np.degrees(lat))
+    out['lon'] = float(np.degrees(lon))
+    out['ht'] = float(geodeticHeight(pos))
+
+    out['bound'] = bool(out['e'] < 1)
+    out['jd'] = jd
+    out['pos'] = pos
+    out['vel'] = vel
+
+    return out
+
+
+
+def previousApogee(fit, t_entry, pos_entry, vel_entry, period):
+    """ Propagate the fitted path from the entry interface back to the previous apogee, with the tides of the
+        Moon and the Sun and the drag of the air.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        t_entry: [float] Time of the entry interface (s from the reference Julian date of the measurements).
+        pos_entry: [ndarray] Position at the entry interface (km).
+        vel_entry: [ndarray] Velocity at the entry interface (km/s).
+        period: [float] Osculating period at the entry interface (min).
+
+    Return:
+        (t, pos, vel): Time (s), position (km) and velocity (km/s) at the previous apogee, or None if it is
+            not found within APOGEE_SEARCH_PERIODS periods.
+    """
+
+    period_s = 60.0*period
+    step = max(APOGEE_SEARCH_STEP, period_s/APOGEE_SEARCH_POINTS)
+
+    return fit.propagator(fit.params, third_bodies=True).apsisCrossing(pos_entry, vel_entry, t_entry, \
+        t_entry - APOGEE_SEARCH_PERIODS*period_s, step=step)
+
+
+
+def solutionQuantities(fit, find_apogee=True):
+    """ Compute the reported quantities of a fit: at the entry interface, at the previous apogee, and the
+        ballistic coefficient.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+
+    Keyword arguments:
+        find_apogee: [bool] Propagate back to the previous apogee. True by default.
+
+    Return:
+        [dict] 'entry' and 'apogee' (None if unbound or not found) from stateQuantities(), the ballistic
+            coefficients 'coeffs' (m^2/kg), the time of their change 't_switch' (s, or None), or None if the
+            fitted path does not reach the entry interface.
+    """
+
+    jd_ref = fit.measurements.jd_ref
+
+    entry = fit.entryState()
+    if entry is None:
+        return None
+
+    t_entry, pos_entry, vel_entry = entry
+    out = {'entry': stateQuantities(pos_entry, vel_entry, jd_ref + t_entry/86400.0), 'apogee': None, \
+        'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], 't_switch': fit.switchTime(fit.params)}
+
+    if find_apogee and out['entry']['bound']:
+        apogee = previousApogee(fit, t_entry, pos_entry, vel_entry, out['entry']['period'])
+        if apogee is not None:
+            out['apogee'] = stateQuantities(apogee[1], apogee[2], jd_ref + apogee[0]/86400.0)
+
+    return out
+
+
+
+def resampleDirections(directions, station_sigma, rng):
+    """ Add Gaussian noise to unit direction vectors, in the two directions perpendicular to each one.
+
+    Arguments:
+        directions: [list] Unit direction vectors of each station, shape (N, 3).
+        station_sigma: [ndarray] RMS angular noise of each station (rad), split equally between the two
+            perpendicular directions.
+        rng: [Generator] Random number generator.
+
+    Return:
+        [list] The noisy unit direction vectors.
+    """
+
+    noisy = []
+    for dirs, sigma in zip(directions, station_sigma):
+
+        # Two unit vectors perpendicular to each direction
+        ref = np.where(np.abs(dirs[:, 2:3]) < 0.9, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
+        perp_1 = np.cross(dirs, ref)
+        perp_1 /= np.linalg.norm(perp_1, axis=1)[:, None]
+        perp_2 = np.cross(dirs, perp_1)
+
+        scale = sigma/np.sqrt(2)
+        new = dirs + rng.normal(0.0, scale, (len(dirs), 1))*perp_1 \
+            + rng.normal(0.0, scale, (len(dirs), 1))*perp_2
+        noisy.append(new/np.linalg.norm(new, axis=1)[:, None])
+
+    return noisy
+
+
+
+def monteCarloRun(args):
+    """ One Monte Carlo run: resample the measured directions around the fitted path with the noise of each
+        station, fit again from the nominal solution, and compute the reported quantities.
+
+    Arguments:
+        args: [tuple] The measurements, the air density profile, the number of ballistic coefficients, the
+            ablation flag, the nominal parameters, the noise of each station (rad), the seed of the random
+            numbers and whether to find the previous apogee.
+
+    Return:
+        [dict] Quantities from solutionQuantities(), or None if the run failed.
+    """
+
+    measurements, atmosphere, n_coeff, ablation, params, station_sigma, seed, find_apogee = args
+
+    rng = np.random.default_rng(seed)
+
+    nominal = GeocentricFit(measurements, atmosphere, n_coeff=n_coeff, ablation=ablation)
+    directions = resampleDirections(nominal.modelDirections(params), station_sigma, rng)
+
+    try:
+        fit = GeocentricFit(measurements.withDirections(directions), atmosphere, n_coeff=n_coeff, \
+            ablation=ablation).refit(params, station_sigma)
+        return solutionQuantities(fit, find_apogee=find_apogee)
+
+    except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+        return None
+
+
+
+def wrapAngleDiff(diff):
+    """ Wrap differences of angles to -180..180 deg. """
+
+    return (np.asarray(diff) + 180.0)%360.0 - 180.0
+
+
+
+def classifyOrbit(entry, apogee, unbound_fraction):
+    """ Classify the orbit before the atmosphere.
+
+    Arguments:
+        entry: [dict] Quantities at the entry interface.
+        apogee: [dict] Quantities at the previous apogee, or None.
+        unbound_fraction: [float] Fraction of the Monte Carlo runs which are not bound to the Earth, or None.
+
+    Return:
+        [str] The classification.
+    """
+
+    if not entry['bound']:
+        text = "not bound to the Earth (heliocentric solution)"
+
+    else:
+        apogee_ht = apogee['apogee_ht'] if apogee is not None else entry['apogee_ht']
+        if apogee_ht < CAPTURED_APOGEE_HT:
+            text = "bound, perigee inside the atmosphere (decaying satellite or debris)"
+        else:
+            text = "bound, long period (natural captured object candidate)"
+
+    if unbound_fraction is not None:
+        text += ", heliocentric solution possible: {:.0f}% of MC runs unbound".format(100*unbound_fraction)
+
+    return text
+
+
+
+class GeocentricTrajectory(object):
+    def __init__(self, traj, mc_runs=MC_RUNS, cores=1, find_apogee=True, atmosphere=None, \
+        exclude_stations=None, drag_models=None, density_along_track=True, verbose=True):
+        """ Solver of the trajectory of an object bound to the Earth: a path propagated under the gravity of
+            the Earth and the drag of the air is fitted to the lines of sight, starting from the straight-line
+            solution, with the drag model chosen by the Bayesian information criterion. The orbit is given at
+            the entry interface (122 km) and at the previous apogee, with the formal and the Monte Carlo
+            uncertainties.
+
+        Arguments:
+            traj: [Trajectory object] Solved straight-line trajectory of the object.
+
+        Keyword arguments:
+            mc_runs: [int] Number of Monte Carlo runs, 0 for none. MC_RUNS by default.
+            cores: [int] Number of processes of the Monte Carlo runs. 1 by default.
+            find_apogee: [bool] Propagate back to the previous apogee. True by default.
+            atmosphere: [AtmosphereProfile] Air density profile. None by default, in which case the one at the
+                middle of the observed part is used.
+            exclude_stations: [list] IDs of stations not to use. None by default.
+            drag_models: [list] Drag models to fit, of 'constant', 'two_values' and 'along_track'. None by
+                default, in which case all are fitted.
+            density_along_track: [bool] Let the air density change along the track, between the MSIS profiles
+                at the first and the last observed points. True by default.
+            verbose: [bool] Print the progress. True by default.
+        """
+
+        self.traj = traj
+        self.mc_runs = mc_runs
+        self.cores = cores
+        self.find_apogee = find_apogee
+        self.verbose = verbose
+        self.exclude_stations = list(exclude_stations) if exclude_stations is not None else []
+        self.drag_models = list(drag_models) if drag_models is not None else list(DRAG_MODEL_NAMES)
+        self.density_along_track = density_along_track
+
+        self.measurements = None
+        self.atmosphere = atmosphere
+        self.rejected_stations = []
+        self.models = {}
+        self.model = None
+        self.fit = None
+        self.nominal = None
+        self.formal_sigma = {}
+        self.mc_results = []
+        self.mc_sigma = {}
+        self.unbound_fraction = None
+        self.classification = None
+
+
+
+    def log(self, text):
+        """ Print the progress if verbose. """
+
+        if self.verbose:
+            print(text)
+
+
+
+    def initialState(self):
+        """ State of the straight-line solution at the reference time of the measurements.
+
+        Return:
+            (pos, vel): [ndarray] Position (km) and velocity (km/s).
+        """
+
+        traj = self.traj
+        vel = -traj.v_init*traj.radiant_eci_mini/1000.0
+        pos = traj.state_vect_mini/1000.0
+
+        return pos, vel
+
+
+
+    def atmosphereProfile(self, pos, vel):
+        """ Air density profile at the middle of the observed part, with its change along the track between
+            the first and the last observed points, on the straight-line solution.
+
+        Arguments:
+            pos: [ndarray] Initial position at the reference time (km).
+            vel: [ndarray] Initial velocity (km/s).
+
+        Return:
+            [AtmosphereProfile] The profile.
+        """
+
+        def _groundPoint(t):
+            jd = self.measurements.jd_ref + t/86400.0
+            lat, lon, _ = cartesian2Geo(jd, *(1000.0*(pos + vel*t)))
+            return lat, lon, jd
+
+        t_min, t_max = self.measurements.timeRange()
+        lat, lon, jd_mid = _groundPoint(0.5*(t_min + t_max))
+
+        track = None
+        if self.density_along_track:
+            track = (_groundPoint(t_min), _groundPoint(t_max))
+
+        return AtmosphereProfile(lat, lon, jd_mid, track=track)
+
+
+
+    def fitModels(self, pos, vel):
+        """ Fit all drag models from the straight-line state and from a fit of the early part of the track,
+            and choose the one with the lowest Bayesian information criterion.
+
+        Arguments:
+            pos: [ndarray] Initial position at the reference time (km).
+            vel: [ndarray] Initial velocity (km/s).
+        """
+
+        starts = [(pos, vel, None, None)]
+
+        # Also start from a fit to the early part of the track, where the drag is the weakest. The models with
+        #   a changing ballistic coefficient start from it directly, as a constant one fitted to the whole
+        #   track can be far off for a fragmenting object
+        t_min, t_max = self.measurements.timeRange()
+        early = self.measurements.subset(t_min + EARLY_TRACK_FRAC*(t_max - t_min))
+        if len(early.stations) >= 2:
+            try:
+                early_fit = GeocentricFit(early, self.atmosphere).fit(pos, vel)
+                n_offsets = len(self.measurements.stations) - 1
+                early_params = np.concatenate([early_fit.params[:7], np.zeros(n_offsets)])
+                starts.append((early_fit.params[0:3], early_fit.params[3:6], 10**early_fit.params[6], \
+                    early_params))
+            except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+                self.log("The fit of the early part of the track failed")
+
+        for i, (pos_start, vel_start, coeff_start, start_params) in enumerate(starts):
+
+            single = GeocentricFit(self.measurements, self.atmosphere).fit(pos_start, vel_start, \
+                ballistic_coeff=coeff_start)
+
+            fits = {'constant': single}
+            if 'two_values' in self.drag_models:
+                fits['two_values'] = GeocentricFit(self.measurements, self.atmosphere, \
+                    n_coeff=2).fit(pos_start, vel_start, single=single, start_params=start_params)
+            if 'along_track' in self.drag_models:
+                fits['along_track'] = GeocentricFit(self.measurements, self.atmosphere, \
+                    ablation=True).fit(pos_start, vel_start, single=single, start_params=start_params)
+
+            # The constant model is always fitted, as the others start from it
+            if 'constant' not in self.drag_models:
+                del fits['constant']
+
+            # Keep the best fit of each model over the starting states
+            for name, fit in fits.items():
+                bic = fit.bic()
+                self.log("  start {:d}, {:s}: BIC = {:.1f}, runtime {:.1f} s".format(i + 1, \
+                    DRAG_MODEL_NAMES[name], bic, fit.runtime))
+                if (name not in self.models) or (bic < self.models[name][1]):
+                    self.models[name] = (fit, bic)
+
+        self.model = min(self.models, key=lambda name: self.models[name][1])
+        self.fit = self.models[self.model][0]
+
+
+
+    def badStations(self):
+        """ Find the stations whose RMS residual is more than STATION_REJECT_FACTOR times the median of the
+            other stations and above STATION_REJECT_MIN_RMS, if at least two stations remain.
+
+        Return:
+            [list] IDs of the stations to reject.
+        """
+
+        rms = np.degrees(self.fit.stationResidualsRMS(self.fit.params))*3600
+        if len(rms) < 3:
+            return []
+
+        bad = []
+        for i, stat in enumerate(self.measurements.stations):
+            others = np.median(np.delete(rms, i))
+            if (rms[i] > STATION_REJECT_FACTOR*others) and (rms[i] > STATION_REJECT_MIN_RMS):
+                bad.append(stat['station_id'])
+
+        if len(rms) - len(bad) < 2:
+            return []
+
+        return bad
+
+
+
+    def formalUncertainties(self):
+        """ Propagate the formal covariance of the fitted parameters to the quantities at the entry interface,
+            with derivatives by finite differences.
+        """
+
+        cov = self.fit.covariance()
+        if cov is None:
+            return
+
+        n_params = 6 + self.fit.n_coeff_params
+        steps = np.array([1e-3]*3 + [1e-6]*3 + [1e-3]*self.fit.n_coeff + [1e-2]*(self.fit.n_coeff_params \
+            - self.fit.n_coeff))
+        if self.fit.ablation:
+            steps[7] = 1e-3
+
+        def _quantities(params):
+            fit = copy.copy(self.fit)
+            fit.params = params
+            entry = fit.entryState()
+            if entry is None:
+                return None
+            q = stateQuantities(entry[1], entry[2], self.measurements.jd_ref + entry[0]/86400.0)
+            return np.array([q[key] if q[key] is not None else np.nan for key in FORMAL_KEYS], dtype=float)
+
+        base = _quantities(self.fit.params)
+        if base is None:
+            return
+
+        jac = np.zeros((len(FORMAL_KEYS), n_params))
+        for k in range(n_params):
+            params = self.fit.params.copy()
+            params[k] += steps[k]
+            shifted = _quantities(params)
+            if shifted is None:
+                return
+            diff = shifted - base
+            for j, key in enumerate(FORMAL_KEYS):
+                if key in ANGLE_KEYS:
+                    diff[j] = wrapAngleDiff(diff[j])
+            jac[:, k] = diff/steps[k]
+
+        cov_q = jac.dot(cov[:n_params, :n_params]).dot(jac.T)
+        self.formal_sigma = {key: float(np.sqrt(max(cov_q[j, j], 0.0))) for j, key in enumerate(FORMAL_KEYS)}
+
+
+
+    def monteCarlo(self):
+        """ Run the Monte Carlo runs and compute the spread of the quantities. """
+
+        if self.mc_runs <= 0:
+            return
+
+        args = [(self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, self.fit.params, \
+            self.fit.station_sigma, seed, self.find_apogee) for seed in range(self.mc_runs)]
+
+        if self.cores > 1:
+            with multiprocessing.get_context('spawn').Pool(self.cores) as pool:
+                results = pool.map(monteCarloRun, args, chunksize=1)
+        else:
+            results = [monteCarloRun(arg) for arg in args]
+
+        self.mc_results = [res for res in results if res is not None]
+        self.log("Monte Carlo: {:d} of {:d} runs succeeded".format(len(self.mc_results), self.mc_runs))
+        if not self.mc_results:
+            return
+
+        self.unbound_fraction = float(np.mean([not res['entry']['bound'] for res in self.mc_results]))
+
+        # Standard deviations, circular for the angles
+        for epoch in ['entry', 'apogee']:
+            self.mc_sigma[epoch] = {}
+            runs = [res[epoch] for res in self.mc_results if res[epoch] is not None]
+            if len(runs) < 2:
+                continue
+
+            for key in REPORT_KEYS:
+                values = np.array([run[key] for run in runs if run[key] is not None], dtype=float)
+                if len(values) < 2:
+                    continue
+                if key in ANGLE_KEYS:
+                    self.mc_sigma[epoch][key] = float(np.degrees(scipy.stats.circstd(np.radians(values))))
+                else:
+                    self.mc_sigma[epoch][key] = float(np.std(values))
+
+        # Spread of the logarithm of the ballistic coefficients
+        log_coeffs = np.log10(np.array([res['coeffs'] for res in self.mc_results]))
+        self.mc_sigma['log_coeffs'] = [float(x) for x in np.std(log_coeffs, axis=0)]
+
+
+
+    def run(self):
+        """ Solve the trajectory and compute the orbit and its uncertainties.
+
+        Return:
+            self
+        """
+
+        t_start = time.time()
+
+        # All stations are used, as the straight-line solver may reject those which only see the curvature
+        self.measurements = GeocentricMeasurements(self.traj, include_ignored=True, \
+            exclude_stations=self.exclude_stations)
+        pos, vel = self.initialState()
+        if self.atmosphere is None:
+            self.atmosphere = self.atmosphereProfile(pos, vel)
+
+        self.log("Fitting the drag models...")
+        self.fitModels(pos, vel)
+
+        # Reject the stations whose residuals are far larger than those of the others, and fit again
+        bad = self.badStations()
+        if bad:
+            self.log("Rejected stations: " + ", ".join(bad))
+            self.rejected_stations = bad
+            self.measurements = GeocentricMeasurements(self.traj, include_ignored=True, \
+                exclude_stations=self.exclude_stations + bad)
+            self.models = {}
+            self.fitModels(pos, vel)
+        self.log("Chosen drag model: {:s}".format(DRAG_MODEL_NAMES[self.model]))
+
+        self.nominal = solutionQuantities(self.fit, find_apogee=self.find_apogee)
+        if self.nominal is None:
+            raise ValueError("The fitted path does not reach the entry interface")
+
+        self.formalUncertainties()
+
+        self.log("Monte Carlo runs...")
+        self.monteCarlo()
+
+        self.classification = classifyOrbit(self.nominal['entry'], self.nominal['apogee'], \
+            self.unbound_fraction)
+
+        self.runtime = time.time() - t_start
+        self.log("Done in {:.1f} s".format(self.runtime))
+
+        return self
+
+
+
+    def stationTable(self):
+        """ The fitted noise and timing offset of each station.
+
+        Return:
+            [list] Dictionaries with the station ID, location (deg, m), number of points, RMS residual
+                (arcsec) and timing offset (s), the one added to the input times of the station in total, by
+                the straight-line solver and by this fit.
+        """
+
+        rms = self.fit.stationResidualsRMS(self.fit.params)
+        offsets = self.fit.unpack(self.fit.params)[3]
+
+        table = []
+        for stat, res, off in zip(self.measurements.stations, rms, offsets):
+            table.append({'station_id': stat['station_id'], 'lat': float(np.degrees(stat['lat'])), \
+                'lon': float(np.degrees(stat['lon'])), 'ele': stat['ele'], 'n_points': len(stat['times']), \
+                'rms': float(np.degrees(res)*3600), 'offset': stat['straight_offset'] - float(off)})
+
+        return table
+
+
+
+    def observedPart(self):
+        """ Beginning and end of the observed part on the fitted path.
+
+        Return:
+            (beg, end): [dict] Quantities from stateQuantities() at the earliest and latest measurement.
+        """
+
+        jd_ref = self.measurements.jd_ref
+        t_min, t_max = self.measurements.timeRange()
+
+        states = []
+        for t in [t_min, t_max]:
+            pos, vel = self.fit.stateAt(t)
+            states.append(stateQuantities(pos, vel, jd_ref + t/86400.0))
+
+        return states[0], states[1]
+
+
+
+    def reportDict(self):
+        """ All reported values in a dictionary which can be written as JSON.
+
+        Return:
+            [dict] The values, with the ECI state vectors in J2000 and the Earth-fixed ones.
+        """
+
+        def _state(quantities):
+            if quantities is None:
+                return None
+            out = {key: (float(value) if isinstance(value, (float, np.floating)) else value) \
+                for key, value in quantities.items() if key not in ['pos', 'vel']}
+            out['utc'] = str(jd2Date(quantities['jd'], dt_obj=True))
+            out['pos_eci_j2000'] = [float(x) for x in eciDateToJ2000(quantities['jd'], quantities['pos'])]
+            out['vel_eci_j2000'] = [float(x) for x in eciDateToJ2000(quantities['jd'], quantities['vel'])]
+            pos_ecef, vel_ecef = eciToEcef(quantities['jd'], quantities['pos'], quantities['vel'])
+            out['pos_ecef'] = [float(x) for x in pos_ecef]
+            out['vel_ecef'] = [float(x) for x in vel_ecef]
+            return out
+
+        beg, end = self.observedPart()
+
+        return {
+            'classification': self.classification,
+            'drag_model': self.model,
+            'bic': {name: float(bic) for name, (_, bic) in self.models.items()},
+            'coeffs': self.nominal['coeffs'],
+            't_switch': self.nominal['t_switch'],
+            'entry': _state(self.nominal['entry']),
+            'apogee': _state(self.nominal['apogee']),
+            'formal_sigma_entry': self.formal_sigma,
+            'mc_sigma': self.mc_sigma,
+            'mc_runs': len(self.mc_results),
+            'unbound_fraction': self.unbound_fraction,
+            'observed_beg': _state(beg),
+            'observed_end': _state(end),
+            'duration': float(np.diff(self.measurements.timeRange())[0]),
+            'stations': self.stationTable(),
+            'rejected_stations': self.rejected_stations,
+            'excluded_stations': self.exclude_stations,
+            }
+
+
+
+    def reportText(self):
+        """ The report in plain text, with distances in km and times in min.
+
+        Return:
+            [str] The report.
+        """
+
+        rep = self.reportDict()
+
+        lines = []
+        lines.append("Geocentric trajectory of an object bound to the Earth")
+        lines.append("=====================================================")
+        lines.append("")
+        lines.append("Classification: {:s}".format(rep['classification']))
+        lines.append("")
+
+        # Drag model and ballistic coefficient
+        lines.append("Drag model: {:s} (dv/dt = -K*rho*v^2)".format(DRAG_MODEL_NAMES[rep['drag_model']]))
+        lines.append("    BIC: " + ", ".join(["{:s} {:.1f}".format(DRAG_MODEL_NAMES[name], bic) \
+            for name, bic in rep['bic'].items()]))
+        sigmas = rep['mc_sigma'].get('log_coeffs')
+        for i, coeff in enumerate(rep['coeffs']):
+            label = COEFF_LABELS[rep['drag_model']][i]
+            sigma_text = ""
+            if sigmas is not None:
+                sigma_text = " (+/- {:.3f} dex)".format(sigmas[i])
+            lines.append("    {:s} = {:.3e} m^2/kg{:s}".format(label, coeff, sigma_text))
+        if rep['t_switch'] is not None:
+            lines.append("    Change of K at {:.2f} s after the first point".format(rep['t_switch']))
+        lines.append("")
+
+        # Observed part
+        lines.append("Observed part: {:.2f} s".format(rep['duration']))
+        for label, state in [("Begin", rep['observed_beg']), ("End  ", rep['observed_end'])]:
+            lines.append(("    {:s}: {:s} UTC, lat {:+.4f} deg, lon {:+.4f} deg, ht {:.2f} km, " \
+                + "speed {:.3f} km/s").format(label, state['utc'], state['lat'], state['lon'], state['ht'], \
+                state['speed']))
+        lines.append("")
+
+        # Orbit at the entry interface and at the previous apogee
+        for epoch, title in [('entry', "At the entry interface ({:.0f} km)".format(ENTRY_INTERFACE_HT)), \
+            ('apogee', "At the previous apogee")]:
+
+            state = rep[epoch]
+            lines.append(title)
+            if state is None:
+                lines.append("    Not available")
+                lines.append("")
+                continue
+
+            mc = rep['mc_sigma'].get(epoch, {})
+            formal = rep['formal_sigma_entry'] if epoch == 'entry' else {}
+
+            lines.append("    Time: {:s} UTC, lat {:+.4f} deg, lon {:+.4f} deg, ht {:.2f} km".format( \
+                state['utc'], state['lat'], state['lon'], state['ht']))
+            for key, label, unit, fmt in REPORT_LINES:
+                if state.get(key) is None:
+                    continue
+                text = "    {:<28s} = {:s} {:s}".format(label, fmt.format(state[key]), unit)
+                if key in mc:
+                    text += "  +/- " + fmt.format(mc[key]) + " (MC)"
+                if key in formal:
+                    text += "  +/- " + fmt.format(formal[key]) + " (formal)"
+                lines.append(text)
+
+            lines.append("    State vector (ECI J2000): x, y, z = {:.3f}, {:.3f}, {:.3f} km".format( \
+                *state['pos_eci_j2000']))
+            lines.append("                              vx, vy, vz = {:.5f}, {:.5f}, {:.5f} km/s".format( \
+                *state['vel_eci_j2000']))
+            lines.append("    State vector (ECEF):      x, y, z = {:.3f}, {:.3f}, {:.3f} km".format( \
+                *state['pos_ecef']))
+            lines.append("                              vx, vy, vz = {:.5f}, {:.5f}, {:.5f} km/s".format( \
+                *state['vel_ecef']))
+            lines.append("")
+
+        # Uncertainties
+        lines.append("Monte Carlo runs: {:d}".format(rep['mc_runs']))
+        lines.append("The uncertainties are those of the measurement noise, the air density model is not " \
+            + "varied")
+        if rep['unbound_fraction'] is not None:
+            lines.append("Heliocentric solution possible: {:.0f}% of MC runs unbound".format( \
+                100*rep['unbound_fraction']))
+        lines.append("")
+
+        # Stations
+        if rep['rejected_stations']:
+            lines.append("Rejected stations (large residuals): " + ", ".join(rep['rejected_stations']))
+        if rep['excluded_stations']:
+            lines.append("Excluded stations: " + ", ".join(rep['excluded_stations']))
+        lines.append("Stations (the offset is added to the input times of the station):")
+        lines.append("    ID        Lat (deg)  Lon (deg)  Ele (m)  Points  RMS (arcsec)  Offset (s)")
+        for stat in rep['stations']:
+            lines.append("    {:8s} {:+10.5f} {:+10.5f} {:8.1f} {:7d} {:13.1f} {:+11.3f}".format( \
+                stat['station_id'], stat['lat'], stat['lon'], stat['ele'], stat['n_points'], stat['rms'], \
+                stat['offset']))
+
+        return "\n".join(lines) + "\n"
+
+
+
+    def saveReport(self, dir_path, file_prefix):
+        """ Write the report as text and as JSON.
+
+        Arguments:
+            dir_path: [str] Output directory.
+            file_prefix: [str] Beginning of the file names.
+
+        Return:
+            (report_path, json_path): [str] Paths of the written files.
+        """
+
+        mkdirP(dir_path)
+
+        report_path = os.path.join(dir_path, file_prefix + "_geocentric_report.txt")
+        with open(report_path, 'w') as f:
+            f.write(self.reportText())
+
+        json_path = os.path.join(dir_path, file_prefix + "_geocentric.json")
+        with open(json_path, 'w') as f:
+            json.dump(self.reportDict(), f, indent=1)
+
+        return report_path, json_path
+
+
+
+def loadStraightLineSolution(paths):
+    """ Load the straight-line solution of an object from a trajectory pickle, or solve it from ECSV files.
+
+    Arguments:
+        paths: [list] One trajectory pickle, or two or more ECSV files.
+
+    Return:
+        [Trajectory object] The solved straight-line trajectory.
+    """
+
+    if (len(paths) == 1) and paths[0].endswith('.pickle'):
+        dir_path, file_name = os.path.split(os.path.abspath(paths[0]))
+        return loadPickle(dir_path, file_name)
+
+    if all([path.lower().endswith('.ecsv') for path in paths]) and (len(paths) >= 2):
+        jdt_ref, meteor_list = loadECSVs(paths)
+        return solveTrajectoryGeneric(jdt_ref, meteor_list, os.path.dirname(os.path.abspath(paths[0])), \
+            monte_carlo=False, show_plots=False, save_results=False, verbose=False)
+
+    raise ValueError("Give one trajectory pickle, or two or more ECSV files")
+
+
+
+if __name__ == "__main__":
+
+
+    ### COMMAND LINE ARGUMENTS
+
+    # Init the command line arguments parser
+    arg_parser = argparse.ArgumentParser(description="Solve the trajectory of an object bound to the Earth (a re-entering satellite, debris or a captured natural object) with a path propagated under the gravity of the Earth and the drag of the air, and compute its orbit before the atmosphere.")
+
+    arg_parser.add_argument('input_paths', nargs='+', metavar='INPUT_PATH', type=str, \
+        help="One trajectory pickle of the straight-line solution, or two or more ECSV files.")
+
+    arg_parser.add_argument('-o', '--output', metavar='OUTPUT_DIR', type=str, \
+        help="Output directory. The directory of the first input by default.")
+
+    arg_parser.add_argument('-r', '--mcruns', metavar='MC_RUNS', type=int, default=MC_RUNS, \
+        help="Number of Monte Carlo runs. {:d} by default.".format(MC_RUNS))
+
+    arg_parser.add_argument('-c', '--cores', metavar='CORES', type=int, default=1, \
+        help="Number of processes of the Monte Carlo runs. 1 by default.")
+
+    arg_parser.add_argument('--noapogee', action='store_true', \
+        help="Do not propagate back to the previous apogee.")
+
+    arg_parser.add_argument('-x', '--exclude', metavar='STATION_ID', type=str, nargs='+', \
+        help="IDs of stations not to use.")
+
+    arg_parser.add_argument('-d', '--dragmodels', metavar='MODEL', type=str, nargs='+', \
+        choices=list(DRAG_MODEL_NAMES), \
+        help="Drag models to fit: constant, two_values, along_track. All by default, the one with the lowest BIC is used.")
+
+    # Parse the command line arguments
+    cml_args = arg_parser.parse_args()
+
+    ############################
+
+
+    # Load or solve the straight-line solution
+    traj = loadStraightLineSolution(cml_args.input_paths)
+
+    # Solve the geocentric trajectory
+    geo_traj = GeocentricTrajectory(traj, mc_runs=cml_args.mcruns, cores=cml_args.cores, \
+        find_apogee=(not cml_args.noapogee), exclude_stations=cml_args.exclude, \
+        drag_models=cml_args.dragmodels).run()
+
+    # Write the report next to the input
+    output_dir = cml_args.output
+    if output_dir is None:
+        output_dir = os.path.dirname(os.path.abspath(cml_args.input_paths[0]))
+
+    file_prefix = jd2Date(geo_traj.measurements.jd_ref, dt_obj=True).strftime("%Y%m%d_%H%M%S")
+    report_path, json_path = geo_traj.saveReport(output_dir, file_prefix)
+
+    print(geo_traj.reportText())
+    print("Report written to:", report_path)
+    print("Values written to:", json_path)

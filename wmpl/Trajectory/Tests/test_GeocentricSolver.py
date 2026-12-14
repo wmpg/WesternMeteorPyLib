@@ -1,0 +1,165 @@
+""" Tests of the solver of trajectories of objects bound to the Earth on synthetic re-entries: the recovered
+    orbit, the report, and the coverage of the uncertainties.
+
+Run with pytest:
+    python -m pytest wmpl/Trajectory/Tests/test_GeocentricSolver.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import copy
+import json
+
+import numpy as np
+
+from wmpl.Trajectory.GeocentricForces import AtmosphereProfile
+from wmpl.Trajectory.GeocentricTrajectory import GeocentricMeasurements, GeocentricTrajectory, \
+    geocentricElements
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+
+
+# Number of synthetic re-entries of the coverage test
+COVERAGE_EVENTS = 8
+
+
+
+def solveReentry(reentry, seed, **kwargs):
+    """ Observe a synthetic re-entry, solve the straight line and then the geocentric trajectory, with the
+        true air density profile.
+
+    Arguments:
+        reentry: [GeocentricReentry] The object.
+        seed: [int] Seed of the random numbers of the observations.
+        kwargs: Passed to GeocentricTrajectory.
+
+    Return:
+        (geo_traj, truth, clock_offsets): The solved GeocentricTrajectory, the true elements at the entry
+            interface, and the true clock offsets of the stations (s).
+    """
+
+    traj, _, clock_offsets = observeReentry(reentry, 3, seed)
+    traj.run()
+
+    geo_traj = GeocentricTrajectory(traj, atmosphere=reentry.atmosphere, verbose=False, **kwargs).run()
+
+    return geo_traj, geocentricElements(reentry.pos_entry, reentry.vel_entry), clock_offsets
+
+
+
+def testSolverRecoversTheOrbitOfADecayingObject(tmp_path):
+    """ The solver recovers the speed at the entry interface within 4 formal sigma and the clock offsets of
+        the stations within 10 ms, finds the previous apogee of a decaying object, classifies it, and writes
+        a report and a JSON file with all values.
+    """
+
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
+    geo_traj, truth, clock_offsets = solveReentry(reentry, 2, mc_runs=4, drag_models=['constant'])
+
+    entry = geo_traj.nominal['entry']
+    assert abs(entry['speed'] - truth['speed']) < 4*geo_traj.formal_sigma['speed']
+    assert abs(entry['perigee_ht'] - truth['perigee_ht']) < 4*geo_traj.formal_sigma['perigee_ht']
+
+    # The previous apogee is one revolution of a low orbit back
+    apogee = geo_traj.nominal['apogee']
+    assert apogee is not None
+    assert abs(apogee['ht'] - truth['apogee_ht']) < 20.0
+    assert geo_traj.classification.startswith("bound, perigee inside the atmosphere")
+    assert "heliocentric solution possible: 0% of MC runs unbound" in geo_traj.classification
+
+    report_path, json_path = geo_traj.saveReport(str(tmp_path), "test")
+    text = open(report_path).read()
+    for label in ["Mean motion", "Perigee height", "State vector (ECEF)", "State vector (ECI J2000)", \
+        "At the previous apogee", "Flight path angle (ground)", "Drag model"]:
+        assert label in text
+
+    values = json.load(open(json_path))
+    assert values['entry']['bound']
+
+    # The total offset added to the times of a station undoes its clock error, relative to the first station
+    stations = values['stations']
+    for stat in stations:
+        expected = -(clock_offsets[stat['station_id']] - clock_offsets[stations[0]['station_id']])
+        assert abs(stat['offset'] - stations[0]['offset'] - expected) < 0.01
+    assert len(values['entry']['pos_ecef']) == 3
+    assert values['mc_runs'] == 4
+
+
+
+def testStationsIgnoredByTheStraightLineAreUsed():
+    """ The geocentric measurements include the stations which the straight-line solver ignored, unless
+        asked not to.
+    """
+
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
+    traj, stations, _ = observeReentry(reentry, 3, 2)
+    traj.observations[0].ignore_station = True
+
+    used = GeocentricMeasurements(traj, include_ignored=True)
+    skipped = GeocentricMeasurements(traj)
+
+    assert len(used.stations) == len(stations)
+    assert len(skipped.stations) == len(stations) - 1
+
+
+
+def testUncertaintiesCoverTheTrueValues():
+    """ Over several synthetic re-entries with different noise, the errors of the speed and the perigee height
+        at the entry interface are of the size of the formal uncertainties, and the Monte Carlo spread agrees
+        with them.
+    """
+
+    reentry = GeocentricReentry(-20.0, 60.0, 30.0, 10.0, 7.8, 0.002)
+    truth = geocentricElements(reentry.pos_entry, reentry.vel_entry)
+
+    z_scores = []
+    mc_ratios = []
+    for seed in range(COVERAGE_EVENTS):
+
+        mc_runs = 12 if seed < 2 else 0
+        geo_traj, _, _ = solveReentry(reentry, 100 + seed, mc_runs=mc_runs, cores=4, \
+            drag_models=['constant'], find_apogee=False)
+
+        entry = geo_traj.nominal['entry']
+        for key in ['speed', 'perigee_ht']:
+            z_scores.append((entry[key] - truth[key])/geo_traj.formal_sigma[key])
+
+        if mc_runs:
+            mc_ratios.append(geo_traj.mc_sigma['entry']['speed']/geo_traj.formal_sigma['speed'])
+
+    z_scores = np.array(z_scores)
+
+    # A standard normal has 95% within 2 sigma, and the RMS is 1
+    assert np.mean(np.abs(z_scores) < 2.5) >= 0.8
+    assert 0.4 < np.sqrt(np.mean(z_scores**2)) < 2.0
+
+    for ratio in mc_ratios:
+        assert 0.4 < ratio < 2.5
+
+
+
+def testDensityAlongTheTrackImprovesTheSpeed():
+    """ With a true air density which changes along the track, the solver which models the change recovers
+        the speed at the entry interface better than with one profile for the whole track.
+    """
+
+    # A strong change of the density along the track, 0.5 dex per 1000 km at all heights
+    base = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
+    atmosphere = base.trackAtmosphere()
+    atmosphere.gradient = np.full_like(atmosphere.gradient, 5e-4)
+    atmosphere.gradient_list = [5e-4]*len(atmosphere.gradient_list)
+
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005, atmosphere=atmosphere)
+    flat = AtmosphereProfile(*reentry.groundPoint(0.5*(reentry.t_vis_beg + reentry.t_vis_end)))
+
+    traj, _, _ = observeReentry(reentry, 3, 2)
+    traj.run()
+    truth = geocentricElements(reentry.pos_entry, reentry.vel_entry)
+
+    errors = {}
+    for name, atm in [('along_track', atmosphere), ('flat', flat)]:
+        geo_traj = GeocentricTrajectory(copy.deepcopy(traj), mc_runs=0, find_apogee=False, atmosphere=atm, \
+            drag_models=['constant'], verbose=False).run()
+        errors[name] = abs(geo_traj.nominal['entry']['speed'] - truth['speed'])
+
+    assert errors['along_track'] < 0.5*errors['flat']
+    assert errors['along_track'] < 0.002

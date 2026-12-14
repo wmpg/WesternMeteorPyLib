@@ -83,7 +83,9 @@ class GeocentricPropagator(object):
             harmonics: [bool] Include the oblateness of the Earth (J2, and J4 if j4 is True). True by default.
             j4: [bool] Include the J4 term of the gravity. True by default.
             third_bodies: [bool] Include the tides of the Moon and the Sun. Needs jd_ref. False by default.
-            jd_ref: [float] Julian date of the time 0 of the propagation. None by default.
+            jd_ref: [float] Julian date of the time 0 of the propagation, needed for the tides and for the
+                change of the air density along the track. None by default, in which case the time 0 is the
+                Julian date of the air density profile.
         """
 
         self.atmosphere = atmosphere
@@ -97,6 +99,12 @@ class GeocentricPropagator(object):
             raise ValueError("The tides of the Moon and the Sun need the Julian date of the time 0")
 
         self.third_body_table = None
+
+        # Time of the time 0 of the propagation since the Julian date of the air density profile (s), which
+        #   turns the positions into the Earth-fixed frame for the change of the density along the track
+        self.atmosphere_dt = 0.0
+        if (atmosphere is not None) and (jd_ref is not None):
+            self.atmosphere_dt = (jd_ref - atmosphere.jd)*86400.0
 
 
 
@@ -178,7 +186,7 @@ class GeocentricPropagator(object):
         ballistic_coeff = self.ballisticCoeffAt(t)
         if (ballistic_coeff is not None) and (self.atmosphere is not None):
             acc = dragAccelerationScalar(pos[0], pos[1], pos[2], vel[0], vel[1], vel[2], ballistic_coeff, \
-                self.atmosphere)
+                self.atmosphere, dt=t + self.atmosphere_dt)
 
         if self.third_bodies:
             return np.array(acc) + self.thirdBodyAcceleration(t, np.asarray(pos))
@@ -343,6 +351,77 @@ class GeocentricPropagator(object):
 
 
 
+    def eventCrossing(self, pos, vel, t0, event, t_limit, step=OUTPUT_STEP):
+        """ Propagate a state until a function of the state changes its sign, forward or backward in time.
+
+        Arguments:
+            pos: [ndarray] Position relative to the centre of the Earth (km).
+            vel: [ndarray] Inertial velocity (km/s).
+            t0: [float] Time of the state (s).
+            event: [function] Function of the position and the velocity which returns a float, whose change of
+                sign is the event.
+            t_limit: [float] Time at which to stop if the event does not happen (s), before or after t0.
+
+        Keyword arguments:
+            step: [float] Step of the stored states (s), within which the event is found by bisection.
+                OUTPUT_STEP by default.
+
+        Return:
+            (t, pos, vel): Time (s), position (km) and velocity (km/s) of the event, or None if it does not
+                happen before t_limit.
+        """
+
+        if self.third_bodies:
+            self.prepareThirdBodies(min(t0, t_limit), max(t0, t_limit))
+
+        sim, _extras = self.buildSimulation(pos, vel, t0)
+        direction = 1.0 if t_limit > t0 else -1.0
+        sim.dt = direction*abs(sim.dt)
+
+        # Step until the function changes sign, so the propagation stops at the first event
+        times = [t0]
+        positions = [np.asarray(pos, dtype=float)]
+        velocities = [np.asarray(vel, dtype=float)]
+        values = [event(positions[0], velocities[0])]
+        while True:
+
+            if direction*(t_limit - times[-1]) <= 0:
+                return None
+
+            t_next = times[-1] + direction*min(step, abs(t_limit - times[-1]))
+            sim.integrate(t_next, exact_finish_time=1)
+
+            part = sim.particles[1]
+            times.append(t_next)
+            positions.append(np.array([part.x, part.y, part.z]))
+            velocities.append(np.array([part.vx, part.vy, part.vz]))
+            values.append(event(positions[-1], velocities[-1]))
+
+            if np.sign(values[-1]) != np.sign(values[-2]):
+                break
+
+        times, positions, velocities = np.array(times), np.array(positions), np.array(velocities)
+        i = len(times) - 2
+
+        # Find the time of the event on the interpolated segment by bisection
+        t_a, t_b = times[i], times[i + 1]
+        for _ in range(60):
+            t_mid = 0.5*(t_a + t_b)
+            pos_mid, vel_mid = hermiteInterpolate(times[i:i + 2], positions[i:i + 2], velocities[i:i + 2], \
+                np.array([t_mid]))
+            if np.sign(event(pos_mid[0], vel_mid[0])) == np.sign(values[i]):
+                t_a = t_mid
+            else:
+                t_b = t_mid
+
+        t_cross = 0.5*(t_a + t_b)
+        pos_c, vel_c = hermiteInterpolate(times[i:i + 2], positions[i:i + 2], velocities[i:i + 2], \
+            np.array([t_cross]))
+
+        return t_cross, pos_c[0], vel_c[0]
+
+
+
     def heightCrossing(self, pos, vel, t0, height, t_limit, step=OUTPUT_STEP):
         """ Propagate a state until the object crosses the given height, forward or backward in time.
 
@@ -361,51 +440,27 @@ class GeocentricPropagator(object):
                 is not crossed before t_limit.
         """
 
-        if self.third_bodies:
-            self.prepareThirdBodies(min(t0, t_limit), max(t0, t_limit))
+        return self.eventCrossing(pos, vel, t0, lambda p, v: float(geodeticHeight(p)) - height, t_limit, \
+            step=step)
 
-        sim, _extras = self.buildSimulation(pos, vel, t0)
-        direction = 1.0 if t_limit > t0 else -1.0
-        sim.dt = direction*abs(sim.dt)
 
-        # Step until the height difference changes sign, so the propagation stops at the first crossing
-        times = [t0]
-        positions = [np.asarray(pos, dtype=float)]
-        velocities = [np.asarray(vel, dtype=float)]
-        heights = [float(geodeticHeight(positions[0])) - height]
-        while True:
 
-            if direction*(t_limit - times[-1]) <= 0:
-                return None
+    def apsisCrossing(self, pos, vel, t0, t_limit, step=OUTPUT_STEP):
+        """ Propagate a state until the object passes an apsis (apogee or perigee), where its radial velocity
+            changes sign, forward or backward in time.
 
-            t_next = times[-1] + direction*min(step, abs(t_limit - times[-1]))
-            sim.integrate(t_next, exact_finish_time=1)
+        Arguments:
+            pos: [ndarray] Position relative to the centre of the Earth (km).
+            vel: [ndarray] Inertial velocity (km/s).
+            t0: [float] Time of the state (s).
+            t_limit: [float] Time at which to stop if no apsis is passed (s), before or after t0.
 
-            part = sim.particles[1]
-            times.append(t_next)
-            positions.append(np.array([part.x, part.y, part.z]))
-            velocities.append(np.array([part.vx, part.vy, part.vz]))
-            heights.append(float(geodeticHeight(positions[-1])) - height)
+        Keyword arguments:
+            step: [float] Step of the stored states (s). OUTPUT_STEP by default.
 
-            if np.sign(heights[-1]) != np.sign(heights[-2]):
-                break
+        Return:
+            (t, pos, vel): Time (s), position (km) and velocity (km/s) at the apsis, or None if none is passed
+                before t_limit.
+        """
 
-        times, positions, velocities = np.array(times), np.array(positions), np.array(velocities)
-        i = len(times) - 2
-
-        # Find the time of the crossing on the interpolated segment by bisection
-        t_a, t_b = times[i], times[i + 1]
-        for _ in range(60):
-            t_mid = 0.5*(t_a + t_b)
-            pos_mid, _ = hermiteInterpolate(times[i:i + 2], positions[i:i + 2], velocities[i:i + 2], \
-                np.array([t_mid]))
-            if np.sign(geodeticHeight(pos_mid[0]) - height) == np.sign(heights[i]):
-                t_a = t_mid
-            else:
-                t_b = t_mid
-
-        t_cross = 0.5*(t_a + t_b)
-        pos_c, vel_c = hermiteInterpolate(times[i:i + 2], positions[i:i + 2], velocities[i:i + 2], \
-            np.array([t_cross]))
-
-        return t_cross, pos_c[0], vel_c[0]
+        return self.eventCrossing(pos, vel, t0, lambda p, v: float(np.dot(p, v)), t_limit, step=step)
