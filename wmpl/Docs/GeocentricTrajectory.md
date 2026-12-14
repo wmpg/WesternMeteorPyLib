@@ -15,6 +15,7 @@ before the atmosphere.
 - [The drag models](#the-drag-models)
 - [Command line reference](#command-line-reference)
 - [Reading the report](#reading-the-report)
+- [Close encounters with the Moon](#close-encounters-with-the-moon)
 - [Uncertainties](#uncertainties)
 - [Using it as a library](#using-it-as-a-library)
 - [Limits](#limits)
@@ -110,6 +111,8 @@ python -m wmpl.Trajectory.GeocentricTrajectory INPUT_PATH [INPUT_PATH ...] [opti
 | `-r`, `--mcruns` | Number of Monte Carlo runs. 100 by default. |
 | `-c`, `--cores` | Number of processes of the Monte Carlo runs. 1 by default. |
 | `--noapogee` | Do not propagate back to the previous apogee. |
+| `--encounterdays` | Longest time to propagate back to search for close encounters with the Moon (days). 365 by default. |
+| `--noencounters` | Do not search for close encounters with the Moon. |
 | `-x`, `--exclude` | IDs of stations not to use. |
 | `-d`, `--dragmodels` | Drag models to fit: `constant`, `two_values`, `along_track`. All by default. |
 
@@ -146,6 +149,60 @@ use several cores for the Monte Carlo.
 
 The previous apogee is found by propagating back with the drag and the tides of the Moon and the Sun, so its
 elements are those of the orbit before the last revolution.
+
+---
+
+## Close encounters with the Moon
+
+The fitted state at the entry interface is propagated backward with the drag and the tides of the Moon and the
+Sun (DE430), past the previous apogee, to find the closest approach to the Moon. The propagation stops when the
+object leaves three Hill radii of the Earth (where it was not captured any more, Granvik et al. 2012), when the
+path goes back into the atmosphere or reaches the surface of the Moon, or after 365 days (`--encounterdays`).
+Temporarily captured objects stay bound to the Earth for about nine months on average (Granvik et al. 2012), and
+the chaos of repeated lunar encounters makes the backward path uncertain long before a year. An orbit whose
+apogee stays far below the Moon (more than three lunar Hill radii inside its perigee distance) cannot pass close
+to it, and is followed over one revolution only, which keeps decaying satellites fast.
+
+A close encounter is a passage within three Hill radii of the Moon (R_H = 61 485 km, relative to the Earth), the
+criterion of the close encounters of `wmpl.Rebound.REBOUND`. A path which reaches the surface of the Moon (1737 km
+from its centre) intersects the Moon, a possible lunar origin. The Sun is not searched, as the object stays
+about 1 AU from it, and `wmpl.Rebound.REBOUND` does not give the Sun a Hill sphere either.
+
+The report has a block with a one-line tag, which is easy to search for in many reports. This one is from a
+synthetic object which passed 19 000 km from the centre of the Moon 2.6 days before it entered the atmosphere,
+observed by four synthetic stations and solved with 20 Monte Carlo runs (see `test_GeocentricEncounters.py`):
+
+```
+Close encounters with the Moon (< 3 Hill radii), propagated back 11.87 days until the path re-entered the atmosphere
+CLOSE ENCOUNTER: Moon, 0.303 lunar Hill radii, 2.55 days before entry (MC 100%)
+    Closest approach to the Moon: 18618 km = 10.72 lunar radii = 0.303 lunar Hill radii (R_H = 61485 km)
+    At 2024-10-16 17:12:11 UTC, 2.554 days before entry, speed relative to the Moon 1.468 km/s
+    MC: closest approach 18707 km (16-84%: 17879 - 19342 km), 20 runs
+    MC: the runs stay within 1 lunar Hill radius of the nominal path for 11.75 days before entry (median, 16th percentile 11.26 days)
+```
+
+Without an encounter the tag is `CLOSE ENCOUNTER: none, closest approach to the Moon ... lunar Hill radii (MC ...%)`,
+and a path to the surface of the Moon adds `INTERSECTS THE MOON: yes, ... lunar radii (MC ...%)`. The Monte Carlo
+runs give the fraction of the runs with a close encounter and an intersection, the spread of the closest distance,
+and how long the runs stay within one lunar Hill radius of the nominal path, beyond which the backward path is not
+determined by the measurements.
+
+In the pickle, `geo_traj.encounter` has the nominal closest approach (`min_distance` in km, `min_lunar_radii`,
+`min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, `close`, `intersects`, `span_days`, `end_reason`) and
+`geo_traj.encounter_mc` the Monte Carlo statistics (`close_fraction`, `intersects_fraction`, `min_distance` as the
+16th, 50th and 84th percentiles, `coherent_days`), so a script can select the objects from many pickles:
+
+```python
+from wmpl.Utils.Pickling import loadPickle
+
+geo_traj = loadPickle(dir_path, file_name)
+if geo_traj.encounter['close'] or (geo_traj.encounter_mc and geo_traj.encounter_mc['close_fraction'] > 0.5):
+    print(file_name, geo_traj.encounter['min_lunar_hill'])
+```
+
+The backward run uses the drag and the tides in Python, as the compiled force has no tides. It takes about a second
+for a decaying satellite and a few seconds per month of propagation for an object far from the Earth, for the
+nominal solution and for each Monte Carlo run.
 
 ---
 

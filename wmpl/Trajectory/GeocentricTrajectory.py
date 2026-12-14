@@ -25,7 +25,9 @@ import scipy.stats
 
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
-from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, GeocentricPropagator
+from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, GeocentricPropagator, moonPositions, \
+    thirdBodyPositions
+from wmpl.Rebound.REBOUND import HILL_RADII_AU
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile
 from wmpl.Utils.Math import hermiteInterpolate, rotationMatrixZ
 from wmpl.Utils.OSTools import mkdirP
@@ -130,6 +132,35 @@ HILL_RADIUS_EARTH = AU_KM*(GM_EARTH/(3*GM_SUN))**(1.0/3)
 
 # Text of the flag of an object which meets the temporary capture criterion
 CAPTURE_FLAG = "possible temporarily captured object (Granvik et al. 2012)"
+
+# Mean radius of the Moon (km)
+MOON_RADIUS = 1737.4
+
+# Hill radius of the Moon relative to the Earth (km), the one of the close encounters of wmpl.Rebound.REBOUND
+LUNAR_HILL_RADIUS = HILL_RADII_AU['Luna']*AU_KM
+
+# A close encounter with the Moon is a passage within this many of its Hill radii, as in wmpl.Rebound.REBOUND
+ENCOUNTER_N_HILL = 3.0
+
+# Longest time to propagate back to search for close encounters (days). Temporarily captured objects stay
+#   bound to the Earth for about 9 months on average (Granvik et al. 2012), and the chaos of repeated lunar
+#   encounters makes the path uncertain long before a year
+ENCOUNTER_DAYS = 365.0
+
+# Distance of the Moon at its perigee (km). An orbit whose apogee stays this far minus ENCOUNTER_N_HILL lunar
+#   Hill radii from the Moon cannot pass it closely, and is searched over one revolution only
+MOON_PERIGEE_DISTANCE = 356400.0
+
+# Time over which the closest approach is found again with a fine step, around the closest point of the
+#   backward path (number of the stored steps on each side), and the number of the fine steps
+ENCOUNTER_REFINE_STEPS = 2
+ENCOUNTER_REFINE_POINTS = 400
+
+# Step of the stored backward path, against which the Monte Carlo paths are compared (days)
+ENCOUNTER_TRACK_STEP = 0.25
+
+# A Monte Carlo path stays coherent with the nominal one while it is closer to it than this (km)
+COHERENCE_LIMIT = LUNAR_HILL_RADIUS
 
 # Names of the drag models
 DRAG_MODEL_NAMES = {'constant': "constant K", 'two_values': "two K values", \
@@ -1134,13 +1165,15 @@ def monteCarloRun(args):
     Arguments:
         args: [tuple] The measurements, the air density profile, the number of ballistic coefficients, the
             ablation flag, the nominal parameters, the noise of each station (rad), the seed of the random
-            numbers and whether to find the previous apogee.
+            numbers, whether to find the previous apogee, and the days to search for close encounters with
+            the nominal backward path (or None not to search).
 
     Return:
-        [dict] Quantities from solutionQuantities(), or None if the run failed.
+        [dict] Quantities from solutionQuantities() and the closest approach to the Moon 'encounter' without
+            its path, or None if the run failed.
     """
 
-    measurements, atmosphere, n_coeff, ablation, params, station_sigma, seed, find_apogee = args
+    measurements, atmosphere, n_coeff, ablation, params, station_sigma, seed, find_apogee, encounter = args
 
     rng = np.random.default_rng(seed)
 
@@ -1155,7 +1188,17 @@ def monteCarloRun(args):
         if not fit.success:
             return None
 
-        return solutionQuantities(fit, find_apogee=find_apogee)
+        quantities = solutionQuantities(fit, find_apogee=find_apogee)
+
+        # The closest approach to the Moon, compared with the nominal backward path
+        if (quantities is not None) and (encounter is not None):
+            encounter_days, nominal_track = encounter
+            run_encounter = entryEncounter(fit, quantities['entry'], encounter_days, \
+                nominal_track=nominal_track)
+            del run_encounter['track']
+            quantities['encounter'] = run_encounter
+
+        return quantities
 
     except (ValueError, ArithmeticError, np.linalg.LinAlgError):
         return None
@@ -1202,6 +1245,177 @@ def robustCost(residuals, scale):
     rho = np.where(z <= 1, z, 2*np.sqrt(z) - 1)
 
     return 0.5*scale**2*np.sum(rho)
+
+
+
+def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_DAYS, nominal_track=None):
+    """ Find the closest approach to the Moon of the path before the atmosphere, propagated backward from the
+        entry interface with the tides of the Moon and the Sun and the drag of the air. The propagation stops
+        when the object leaves three Hill radii of the Earth, re-enters the atmosphere, reaches the surface
+        of the Moon (a possible lunar origin), or after encounter_days. An orbit whose apogee cannot come
+        within ENCOUNTER_N_HILL lunar Hill radii of the Moon is propagated over one revolution only.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        t_entry: [float] Time of the entry interface (s from the reference Julian date of the measurements).
+        pos_entry: [ndarray] Position at the entry interface (km).
+        vel_entry: [ndarray] Velocity at the entry interface (km/s).
+
+    Keyword arguments:
+        encounter_days: [float] Longest time to propagate back (days). ENCOUNTER_DAYS by default.
+        nominal_track: [tuple] Days before entry and positions (km) of the nominal backward path, for the
+            time over which this path stays coherent with it. None by default.
+
+    Return:
+        [dict] The closest approach: distance from the centre of the Moon 'min_distance' (km), in lunar radii
+            'min_lunar_radii' and lunar Hill radii 'min_lunar_hill', its Julian date 'jd' and the days before
+            the entry 'days_before_entry', the speed relative to the Moon 'rel_speed' (km/s), whether it is a
+            close encounter 'close' (within ENCOUNTER_N_HILL lunar Hill radii) and whether the path
+            intersects the Moon 'intersects'. Also the days propagated 'span_days', the reason of the stop
+            'end_reason' ('left_hill', 'atmosphere', 'moon', 'limit' or 'one_revolution'), the stored path
+            'track'
+            (days before entry, positions) and, with a nominal track, the days over which this path stays
+            within COHERENCE_LIMIT of it 'coherent_days'.
+    """
+
+    jd_ref = fit.measurements.jd_ref
+
+    # An orbit whose apogee stays far below the Moon is followed over one revolution
+    elem = geocentricElements(pos_entry, vel_entry)
+    span = encounter_days*86400.0
+    one_revolution = False
+    if (elem['e'] < 1) and (elem['a']*(1 + elem['e']) < MOON_PERIGEE_DISTANCE \
+        - ENCOUNTER_N_HILL*LUNAR_HILL_RADIUS):
+        span = min(span, 60.0*elem['period'])
+        one_revolution = True
+
+    prop = fit.propagator(fit.params, third_bodies=True)
+
+    def _stop(t, pos, vel):
+
+        if np.linalg.norm(pos) > 3*HILL_RADIUS_EARTH:
+            return 'left_hill'
+
+        if (t < t_entry - 60.0) and (float(geodeticHeight(pos)) < ENTRY_INTERFACE_HT):
+            return 'atmosphere'
+
+        # A path back to the surface of the Moon, where the point mass of the Moon is no longer valid
+        if np.linalg.norm(pos - prop.moonAt(t)) < MOON_RADIUS:
+            return 'moon'
+
+        return None
+
+    times, positions, velocities, reason = prop.propagateBackward(pos_entry, vel_entry, t_entry, \
+        t_entry - span, _stop)
+    if (reason == 'limit') and one_revolution:
+        reason = 'one_revolution'
+
+    # The closest point of the stored path
+    moon = moonPositions(jd_ref + times/86400.0)
+    dist = np.linalg.norm(positions - moon, axis=1)
+    i = int(np.argmin(dist))
+
+    # Find it again with a fine step, propagating from the stored state before it
+    i_beg = min(i + ENCOUNTER_REFINE_STEPS, len(times) - 1)
+    i_end = max(i - ENCOUNTER_REFINE_STEPS, 0)
+    out = {'min_distance': float(dist[i]), 'jd': jd_ref + times[i]/86400.0, 'rel_speed': None}
+    if i_beg > i_end:
+        fine_t = np.linspace(times[i_beg], times[i_end], ENCOUNTER_REFINE_POINTS)
+        grid = prop.stateGrid(positions[i_beg], velocities[i_beg], times[i_beg], times[i_beg], times[i_end], \
+            step=(times[i_end] - times[i_beg])/ENCOUNTER_REFINE_POINTS)
+        fine_pos, fine_vel = hermiteInterpolate(grid[0], grid[1], grid[2], fine_t)
+        fine_moon, _ = thirdBodyPositions(jd_ref + fine_t/86400.0)
+        fine_dist = np.linalg.norm(fine_pos - fine_moon, axis=1)
+        k = int(np.argmin(fine_dist))
+        if fine_dist[k] < out['min_distance']:
+            out['min_distance'] = float(fine_dist[k])
+            out['jd'] = jd_ref + fine_t[k]/86400.0
+
+        # Velocity of the Moon by differences of its positions one second apart
+        k_vel = fine_vel[k]
+    else:
+        k_vel = velocities[i]
+
+    moon_before, _ = thirdBodyPositions([out['jd'] - 1.0/86400.0])
+    moon_after, _ = thirdBodyPositions([out['jd'] + 1.0/86400.0])
+    moon_vel = (moon_after[0] - moon_before[0])/2.0
+    out['rel_speed'] = float(np.linalg.norm(k_vel - moon_vel))
+
+    out['days_before_entry'] = float(t_entry/86400.0 + jd_ref - out['jd'])
+    out['min_lunar_radii'] = out['min_distance']/MOON_RADIUS
+    out['min_lunar_hill'] = out['min_distance']/LUNAR_HILL_RADIUS
+    out['close'] = bool(out['min_lunar_hill'] < ENCOUNTER_N_HILL)
+    out['intersects'] = bool(out['min_distance'] < MOON_RADIUS)
+    out['span_days'] = float((t_entry - times[-1])/86400.0)
+    out['end_reason'] = reason
+
+    # The path at regular times before the entry
+    days_before = (t_entry - times)/86400.0
+    track_days = np.arange(0.0, days_before[-1], ENCOUNTER_TRACK_STEP)
+    track_pos = np.array([np.interp(track_days, days_before, positions[:, k]) for k in range(3)]).T
+    out['track'] = (track_days, track_pos)
+
+    # How long the path stays close to the nominal one
+    out['coherent_days'] = None
+    if nominal_track is not None:
+        n = min(len(track_days), len(nominal_track[0]))
+        out['coherent_days'] = 0.0
+        if n > 0:
+            separation = np.linalg.norm(track_pos[:n] - nominal_track[1][:n], axis=1)
+            diverged = np.where(separation > COHERENCE_LIMIT)[0]
+            out['coherent_days'] = float(track_days[diverged[0] if len(diverged) else n - 1])
+
+    return out
+
+
+
+def entryEncounter(fit, entry, encounter_days, nominal_track=None):
+    """ The closest approach to the Moon from the quantities at the entry interface.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        entry: [dict] Quantities at the entry interface, from stateQuantities().
+        encounter_days: [float] Longest time to propagate back (days).
+
+    Keyword arguments:
+        nominal_track: [tuple] The nominal backward path, see moonEncounter(). None by default.
+
+    Return:
+        [dict] The result of moonEncounter().
+    """
+
+    t_entry = (entry['jd'] - fit.measurements.jd_ref)*86400.0
+
+    return moonEncounter(fit, t_entry, entry['pos'], entry['vel'], encounter_days=encounter_days, \
+        nominal_track=nominal_track)
+
+
+
+def encounterStatistics(runs):
+    """ The close encounters of the Monte Carlo runs.
+
+    Arguments:
+        runs: [list] Results of moonEncounter() of the runs.
+
+    Return:
+        [dict] The fractions of the runs with a close encounter 'close_fraction' and which intersect the Moon
+            'intersects_fraction', the 16th, 50th and 84th percentiles of the closest distance 'min_distance'
+            (km), and the median and 16th percentile of the days over which the runs stay coherent with the
+            nominal path 'coherent_days', or None without runs.
+    """
+
+    if not runs:
+        return None
+
+    dist = np.array([run['min_distance'] for run in runs])
+    coherent = np.array([run['coherent_days'] for run in runs if run['coherent_days'] is not None])
+
+    return {'n_runs': len(runs), \
+        'close_fraction': float(np.mean([run['close'] for run in runs])), \
+        'intersects_fraction': float(np.mean([run['intersects'] for run in runs])), \
+        'min_distance': [float(x) for x in np.percentile(dist, [16, 50, 84])], \
+        'coherent_days': [float(np.median(coherent)), float(np.percentile(coherent, 16))] \
+            if len(coherent) else None}
 
 
 
@@ -1267,7 +1481,8 @@ def captureCriteria(entry, apogee):
 
 class GeocentricTrajectory(object):
     def __init__(self, traj, mc_runs=MC_RUNS, cores=1, find_apogee=True, atmosphere=None, \
-        exclude_stations=None, drag_models=None, density_along_track=True, verbose=True):
+        exclude_stations=None, drag_models=None, density_along_track=True, find_encounters=True, \
+        encounter_days=ENCOUNTER_DAYS, verbose=True):
         """ Solver of the trajectory of an object bound to the Earth: a path propagated under the gravity of
             the Earth and the drag of the air is fitted to the lines of sight, starting from the straight-line
             solution, with the drag model chosen by the Bayesian information criterion. The orbit is given at
@@ -1288,6 +1503,10 @@ class GeocentricTrajectory(object):
                 default, in which case all are fitted.
             density_along_track: [bool] Let the air density change along the track, between the MSIS profiles
                 at the first and the last observed points. True by default.
+            find_encounters: [bool] Search for close encounters with the Moon before the entry. True by
+                default.
+            encounter_days: [float] Longest time to propagate back for the close encounters (days).
+                ENCOUNTER_DAYS by default.
             verbose: [bool] Print the progress. True by default.
         """
 
@@ -1312,6 +1531,10 @@ class GeocentricTrajectory(object):
         self.mc_sigma = {}
         self.unbound_fraction = None
         self.capture = None
+        self.find_encounters = find_encounters
+        self.encounter_days = encounter_days
+        self.encounter = None
+        self.encounter_mc = None
 
 
 
@@ -1531,8 +1754,12 @@ class GeocentricTrajectory(object):
         if self.mc_runs <= 0:
             return
 
+        encounter = None
+        if self.encounter is not None:
+            encounter = (self.encounter_days, self.encounter['track'])
+
         args = [(self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, self.fit.params, \
-            self.fit.station_sigma, seed, self.find_apogee) for seed in range(self.mc_runs)]
+            self.fit.station_sigma, seed, self.find_apogee, encounter) for seed in range(self.mc_runs)]
 
         if self.cores > 1:
             with multiprocessing.get_context('spawn').Pool(self.cores) as pool:
@@ -1542,6 +1769,10 @@ class GeocentricTrajectory(object):
 
         self.mc_results = [res for res in results if res is not None]
         self.log("Monte Carlo: {:d} of {:d} runs succeeded".format(len(self.mc_results), self.mc_runs))
+
+        if self.encounter is not None:
+            self.encounter_mc = encounterStatistics([res['encounter'] for res in self.mc_results \
+                if 'encounter' in res])
         if not self.mc_results:
             return
 
@@ -1604,6 +1835,11 @@ class GeocentricTrajectory(object):
             raise ValueError("The fitted path does not reach the entry interface")
 
         self.formalUncertainties()
+
+        # The closest approach to the Moon before the entry
+        if self.find_encounters:
+            self.log("Searching for close encounters with the Moon...")
+            self.encounter = entryEncounter(self.fit, self.nominal['entry'], self.encounter_days)
 
         self.log("Monte Carlo runs...")
         self.monteCarlo()
@@ -1703,6 +1939,9 @@ class GeocentricTrajectory(object):
 
         return {
             'capture': self.capture,
+            'encounter': {key: value for key, value in self.encounter.items() if key != 'track'} \
+                if self.encounter is not None else None,
+            'encounter_mc': self.encounter_mc,
             'flag': CAPTURE_FLAG if self.capture['met'] else None,
             'drag_model': self.model,
             'bic': {name: float(bic) for name, (_, bic) in self.models.items()},
@@ -1823,6 +2062,11 @@ class GeocentricTrajectory(object):
             + "(Granvik et al. 2012; Shober et al. 2019), not done here.")
         lines.append("")
 
+        # Close encounters with the Moon
+        if rep['encounter'] is not None:
+            lines += self.encounterLines(rep['encounter'], rep['encounter_mc'])
+            lines.append("")
+
         # Uncertainties
         lines.append("Monte Carlo runs: {:d}".format(rep['mc_runs']))
         lines.append("The uncertainties are those of the measurement noise, the air density model is not " \
@@ -1842,6 +2086,67 @@ class GeocentricTrajectory(object):
                 stat['offset']))
 
         return "\n".join(lines) + "\n"
+
+
+
+    def encounterLines(self, encounter, encounter_mc):
+        """ The block of the report on the close encounters with the Moon, with a one-line tag.
+
+        Arguments:
+            encounter: [dict] The nominal closest approach, from moonEncounter().
+            encounter_mc: [dict] The statistics of the Monte Carlo runs, from encounterStatistics(), or None.
+
+        Return:
+            [list] Lines of the report.
+        """
+
+        end_reasons = {'left_hill': "until the object left 3 Earth Hill radii", \
+            'atmosphere': "until the path re-entered the atmosphere", \
+            'moon': "to the surface of the Moon (a possible lunar origin)", 'limit': "to the time limit", \
+            'one_revolution': "over one revolution, as the apogee is far below the Moon"}
+
+        mc_close = ""
+        mc_intersects = ""
+        if encounter_mc is not None:
+            mc_close = " (MC {:.0f}%)".format(100*encounter_mc['close_fraction'])
+            mc_intersects = " (MC {:.0f}%)".format(100*encounter_mc['intersects_fraction'])
+
+        lines = []
+        lines.append(("Close encounters with the Moon (< {:.0f} Hill radii), propagated back {:.2f} " \
+            + "days {:s}").format(ENCOUNTER_N_HILL, encounter['span_days'], \
+            end_reasons[encounter['end_reason']]))
+
+        # One line to find the objects by
+        if encounter['close']:
+            lines.append("CLOSE ENCOUNTER: Moon, {:.3f} lunar Hill radii, {:.2f} days before entry{:s}" \
+                .format(encounter['min_lunar_hill'], encounter['days_before_entry'], mc_close))
+        else:
+            lines.append("CLOSE ENCOUNTER: none, closest approach to the Moon {:.2f} lunar Hill radii{:s}" \
+                .format(encounter['min_lunar_hill'], mc_close))
+
+        mc_intersects_any = (encounter_mc is not None) and (encounter_mc['intersects_fraction'] > 0)
+        if encounter['intersects'] or mc_intersects_any:
+            lines.append("INTERSECTS THE MOON: {:s}, {:.3f} lunar radii{:s}".format( \
+                "yes" if encounter['intersects'] else "no", encounter['min_lunar_radii'], mc_intersects))
+
+        lines.append(("    Closest approach to the Moon: {:.0f} km = {:.2f} lunar radii = {:.3f} lunar " \
+            + "Hill radii (R_H = {:.0f} km)").format(encounter['min_distance'], \
+            encounter['min_lunar_radii'], encounter['min_lunar_hill'], LUNAR_HILL_RADIUS))
+        lines.append("    At {:s} UTC, {:.3f} days before entry, speed relative to the Moon {:.3f} km/s" \
+            .format(jd2Date(encounter['jd'], dt_obj=True).strftime("%Y-%m-%d %H:%M:%S"), \
+            encounter['days_before_entry'], \
+            encounter['rel_speed']))
+
+        if encounter_mc is not None:
+            lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} runs" \
+                .format(encounter_mc['min_distance'][1], encounter_mc['min_distance'][0], \
+                encounter_mc['min_distance'][2], encounter_mc['n_runs']))
+            if encounter_mc['coherent_days'] is not None:
+                lines.append(("    MC: the runs stay within 1 lunar Hill radius of the nominal path for " \
+                    + "{:.2f} days before entry (median, 16th percentile {:.2f} days)").format( \
+                    *encounter_mc['coherent_days']))
+
+        return lines
 
 
 
@@ -1915,6 +2220,12 @@ if __name__ == "__main__":
     arg_parser.add_argument('--noapogee', action='store_true', \
         help="Do not propagate back to the previous apogee.")
 
+    arg_parser.add_argument('--encounterdays', metavar='DAYS', type=float, default=ENCOUNTER_DAYS, \
+        help="Longest time to propagate back to search for close encounters with the Moon (days). The search also stops when the object leaves 3 Earth Hill radii. {:.0f} days by default.".format(ENCOUNTER_DAYS))
+
+    arg_parser.add_argument('--noencounters', action='store_true', \
+        help="Do not search for close encounters with the Moon.")
+
     arg_parser.add_argument('-x', '--exclude', metavar='STATION_ID', type=str, nargs='+', \
         help="IDs of stations not to use.")
 
@@ -1938,7 +2249,8 @@ if __name__ == "__main__":
     # Solve the geocentric trajectory
     geo_traj = geocentric.GeocentricTrajectory(traj, mc_runs=cml_args.mcruns, cores=cml_args.cores, \
         find_apogee=(not cml_args.noapogee), exclude_stations=cml_args.exclude, \
-        drag_models=cml_args.dragmodels).run()
+        drag_models=cml_args.dragmodels, find_encounters=(not cml_args.noencounters), \
+        encounter_days=cml_args.encounterdays).run()
 
     # Write the report next to the input
     output_dir = cml_args.output

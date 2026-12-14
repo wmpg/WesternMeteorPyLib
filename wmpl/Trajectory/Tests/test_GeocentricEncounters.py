@@ -1,0 +1,187 @@
+""" Tests of the search for close encounters with the Moon of objects bound to the Earth, on synthetic paths
+    which pass by the Moon or leave it before they enter the atmosphere.
+
+Run with pytest:
+    python -m pytest wmpl/Trajectory/Tests/test_GeocentricEncounters.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import types
+
+import numpy as np
+
+from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions
+from wmpl.Trajectory.GeocentricTrajectory import LUNAR_HILL_RADIUS, MOON_RADIUS, GeocentricTrajectory, \
+    encounterStatistics, moonEncounter
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+from wmpl.Utils.TrajConversions import geodeticHeight
+
+
+# Julian date at which the synthetic objects are by the Moon
+JD_MOON = 2460600.25
+
+# Gravitational parameter of the Moon (km^3/s^2)
+GM_MOON = 4902.8
+
+
+
+def moonState(jd):
+    """ Position and velocity of the Moon relative to the Earth (km, km/s). """
+
+    moon, _ = thirdBodyPositions([jd - 1.0/86400, jd, jd + 1.0/86400])
+
+    return moon[1], (moon[2] - moon[0])/2.0
+
+
+
+def propagatorFit(jd_ref):
+    """ A stand-in for a fit, whose propagator has the tides of the Moon and the Sun and no drag.
+
+    Arguments:
+        jd_ref: [float] Julian date of the time 0.
+
+    Return:
+        [SimpleNamespace] The stand-in, with the attributes moonEncounter() uses.
+    """
+
+    return types.SimpleNamespace(measurements=types.SimpleNamespace(jd_ref=jd_ref), params=None, \
+        propagator=lambda params, third_bodies=False: GeocentricPropagator(third_bodies=third_bodies, \
+        jd_ref=jd_ref))
+
+
+
+def flybyScenario(offset):
+    """ An object which passes the Moon at the given distance from its centre, moving perpendicular to the
+        line from it, and falls to the Earth. The velocity is aimed so that the path, bent by the Moon,
+        enters the atmosphere.
+
+    Arguments:
+        offset: [float] Distance from the centre of the Moon at the time 0 (km).
+
+    Return:
+        (prop, pos, vel): The propagator, and the position and velocity at the time 0 (km, km/s).
+    """
+
+    moon_pos, moon_vel = moonState(JD_MOON)
+    radial = moon_pos/np.linalg.norm(moon_pos)
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
+
+    # A velocity straight to the Earth, and the offset from the Moon perpendicular to the relative velocity
+    pos = moon_pos.copy()
+    for _ in range(5):
+        vel = -1.0*pos/np.linalg.norm(pos)
+        rel = vel - moon_vel
+        side = np.cross(rel, np.cross(radial, rel))
+        side /= np.linalg.norm(side)
+        pos = moon_pos + offset*side
+
+    # Aim against the pull of the Moon, so the path goes as deep into the atmosphere as it can
+    times = np.arange(0.0, 4*86400.0, 300.0)
+    best = None
+    for correction in np.linspace(0.0, 0.4, 9):
+        aimed = vel + correction*side
+        positions, _ = prop.statesAtTimes(pos, aimed, 0.0, times, step=300.0)
+        min_ht = np.min(geodeticHeight(positions))
+        if (best is None) or (min_ht < best[0]):
+            best = (min_ht, aimed)
+
+    return prop, pos, best[1]
+
+
+
+def testFlybyOfTheMoonIsAFlaggedCloseEncounter():
+    """ An object which passed 20 000 km from the centre of the Moon is flagged as a close encounter, not as
+        an intersection, with the closest approach of its forward path and the time of it.
+    """
+
+    prop, pos, vel = flybyScenario(20000.0)
+    t_entry, pos_entry, vel_entry = prop.heightCrossing(pos, vel, 0.0, 122.0, 10*86400.0, step=60.0)
+
+    # The closest approach of the forward path, sampled finely
+    times = np.linspace(-0.5*86400, 0.5*86400, 2001)
+    positions, _ = prop.statesAtTimes(pos, vel, 0.0, times, step=60.0)
+    moon, _ = thirdBodyPositions(JD_MOON + times/86400.0)
+    dist = np.linalg.norm(positions - moon, axis=1)
+    k = int(np.argmin(dist))
+
+    encounter = moonEncounter(propagatorFit(JD_MOON), t_entry, pos_entry, vel_entry, encounter_days=30.0)
+
+    assert encounter['close'] and (not encounter['intersects'])
+    assert abs(encounter['min_distance'] - dist[k]) < 0.05*dist[k]
+    assert abs(encounter['min_lunar_hill'] - encounter['min_distance']/LUNAR_HILL_RADIUS) < 1e-9
+    assert abs(encounter['days_before_entry'] - (t_entry - times[k])/86400.0) < 0.01
+    assert 1.0 < encounter['rel_speed'] < 2.0
+
+
+
+def testLunarEjectaIntersectTheMoon():
+    """ An object launched from just above the surface of the Moon toward the Earth is found to intersect the
+        Moon, with the backward path stopped at its surface at the time of the launch.
+    """
+
+    moon_pos, moon_vel = moonState(JD_MOON)
+    radial = moon_pos/np.linalg.norm(moon_pos)
+
+    # The speed far from the Moon cancels its motion around the Earth, so the object falls to the Earth
+    vel_inf = -moon_vel - 1.5*radial
+    launch_dir = vel_inf/np.linalg.norm(vel_inf)
+    launch_speed = np.sqrt(np.dot(vel_inf, vel_inf) + 2*GM_MOON/(MOON_RADIUS + 60.0))
+    pos = moon_pos + (MOON_RADIUS + 60.0)*launch_dir
+    vel = moon_vel + launch_speed*launch_dir
+
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
+    t_entry, pos_entry, vel_entry = prop.heightCrossing(pos, vel, 0.0, 122.0, 10*86400.0, step=60.0)
+
+    encounter = moonEncounter(propagatorFit(JD_MOON), t_entry, pos_entry, vel_entry, encounter_days=30.0)
+
+    assert encounter['intersects'] and encounter['close']
+    assert encounter['end_reason'] == 'moon'
+    assert abs(encounter['days_before_entry'] - t_entry/86400.0) < 0.01
+
+
+
+def testDecayingObjectHasNoCloseEncounter():
+    """ A satellite decaying from a low orbit is not flagged, in the nominal solution and in the Monte Carlo
+        runs, and its search stops after one revolution or at the atmosphere.
+    """
+
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
+    traj, _, _ = observeReentry(reentry, 3, 2)
+    traj.run()
+
+    geo_traj = GeocentricTrajectory(traj, mc_runs=4, atmosphere=reentry.atmosphere, \
+        drag_models=['constant'], verbose=False).run()
+
+    encounter = geo_traj.encounter
+    assert (not encounter['close']) and (not encounter['intersects'])
+    assert encounter['end_reason'] in ['one_revolution', 'atmosphere']
+    assert encounter['min_lunar_hill'] > 3
+
+    assert geo_traj.encounter_mc['n_runs'] == 4
+    assert geo_traj.encounter_mc['close_fraction'] == 0.0
+
+    text = geo_traj.reportText()
+    assert "CLOSE ENCOUNTER: none, closest approach to the Moon" in text
+    assert "INTERSECTS THE MOON" not in text
+
+
+
+def testEncounterStatisticsOfTheRuns():
+    """ The fractions of the Monte Carlo runs with a close encounter and an intersection, the spread of the
+        closest distance and the coherent time are computed from the runs.
+    """
+
+    runs = []
+    for i, dist in enumerate([1000.0, 20000.0, 100000.0, 300000.0]):
+        runs.append({'min_distance': dist, 'close': dist < 3*LUNAR_HILL_RADIUS, \
+            'intersects': dist < MOON_RADIUS, 'coherent_days': float(i)})
+
+    stats = encounterStatistics(runs)
+
+    assert stats['n_runs'] == 4
+    assert stats['close_fraction'] == 0.75
+    assert stats['intersects_fraction'] == 0.25
+    assert np.isclose(stats['min_distance'][1], np.median([1000.0, 20000.0, 100000.0, 300000.0]))
+    assert np.isclose(stats['coherent_days'][0], 1.5)
+    assert encounterStatistics([]) is None
