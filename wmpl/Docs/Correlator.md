@@ -439,6 +439,16 @@ with the same observations are skipped, so the two numbers can differ a lot. The
 An error which stops the correlator is written to the log with the full traceback, as a `CRITICAL`
 entry.
 
+The details of every station pair and check made while pairing (`Processing pair:`, `Candidate
+radiant`, `--- NO MATCH ---`, and so on) are logged only with `--verbose`. On a busy night they would
+otherwise fill several GB of log per day.
+
+The log is rotated at midnight, and the log of the previous day is compressed with gzip in the
+background (`correlate_rms_..._candsimple.log.2026-07-12.gz`). At startup, the correlator deletes all
+its logs in the log folder which were last written more than a week ago, also those of earlier
+processes, and compresses the rotated logs of earlier processes which are not compressed yet. A file
+written in the last day is never touched, so two processes can share the log folder.
+
 ### The terminal
 
 Some steps work through many folders without writing to the log: removing old processed files,

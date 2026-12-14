@@ -16,6 +16,7 @@ import shutil
 import time
 import signal
 import multiprocessing
+import threading
 import logging
 import logging.handlers
 import glob
@@ -34,7 +35,7 @@ from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryCons
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, fileNameTime, \
-    ProgressPrinter
+    ProgressPrinter, cleanOldFiles, gzipFiles, gzipNamer, gzipRotator
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -62,6 +63,10 @@ DISK_SYNC_EXACT_INTERVAL = 7*86400
 
 # Shortest time between two searches for solutions missing from the Monte Carlo queue by one process (s)
 REQUEUE_INTERVAL = 3*3600
+
+# Logs are deleted at startup when they were last written longer ago than this, and rotated logs are
+#   compressed after a day (days)
+LOG_KEEP_DAYS = 7
 
 ### ###
 
@@ -4495,8 +4500,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     # Create a log dir if it doesn't exist
     os.makedirs(log_dir, exist_ok=True)
 
-    # Init the logger
-    log.setLevel(logging.DEBUG)
+    # Log the details of every pair and check only in verbose mode
+    log.setLevel(logging.DEBUG if cml_args.verbose else logging.INFO)
 
     # Init the log formatter
     log_formatter = logging.Formatter( \
@@ -4516,7 +4521,18 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         if modestr:
             log_file = os.path.join(log_dir, "correlate_rms_{}_{}.log".format(timestamp, modestr))
 
-    file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when="midnight", backupCount=7)
+    # Delete the logs of all correlator processes older than a week, and list the rotated ones to compress
+    n_logs_deleted, log_bytes_freed, logs_to_compress = cleanOldFiles(log_dir, "correlate_rms_*.log*", \
+        LOG_KEEP_DAYS, compress_pattern="correlate_rms_*.log.????-??-??")
+
+    # Remove the partial files of a compression which was interrupted more than a day ago
+    cleanOldFiles(log_dir, ".correlate_rms_*.gz.part*", 1)
+
+    # Rotate the log at midnight and compress the rotated file, keeping a week of it
+    file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when="midnight", \
+        backupCount=LOG_KEEP_DAYS)
+    file_handler.namer = gzipNamer
+    file_handler.rotator = gzipRotator
     file_handler.setFormatter(log_formatter)
     log.addHandler(file_handler)
 
@@ -4524,6 +4540,12 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(log_formatter)
     log.addHandler(console_handler)
+
+    # Compress the older rotated logs in the background, so the correlator does not wait for it
+    log.info("Logs: deleted {:d} older than {:d} days ({:.1f} GB), compressing {:d}".format(n_logs_deleted, \
+        LOG_KEEP_DAYS, log_bytes_freed/1e9, len(logs_to_compress)))
+    if logs_to_compress:
+        threading.Thread(target=gzipFiles, args=(logs_to_compress,), daemon=True).start()
 
     def logUncaughtException(exc_type, exc_value, exc_traceback):
         """ Write an exception which stops the correlator to the log file.

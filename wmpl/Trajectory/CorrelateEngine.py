@@ -549,7 +549,7 @@ class TrajectoryCorrelator(object):
             return True
 
         else:
-            log.info("Distance between station and trajectory too large!")
+            log.debug("Distance between station and trajectory too large!")
             return False
 
 
@@ -593,7 +593,7 @@ class TrajectoryCorrelator(object):
             return True
 
         else:
-            log.info("Trajectory not in station FOV!")
+            log.debug("Trajectory not in station FOV!")
             return False
 
     
@@ -610,12 +610,12 @@ class TrajectoryCorrelator(object):
         dist = greatCircleDistance(np.radians(rp.lat), np.radians(rp.lon), np.radians(tp.lat), 
             np.radians(tp.lon))
 
-        log.info("Distance between {:s} and {:s} = {:.1f} km".format(rp.station_code, tp.station_code, dist))
+        log.debug("Distance between {:s} and {:s} = {:.1f} km".format(rp.station_code, tp.station_code, dist))
 
         if (dist < self.traj_constraints.min_station_dist) \
                 or (dist > self.traj_constraints.max_station_dist):
 
-            log.info("Rejecting station combination...")
+            log.debug("Rejecting station combination...")
             return False
         else:
             return True
@@ -798,7 +798,8 @@ class TrajectoryCorrelator(object):
         plane_intersection = PlaneIntersection(obs1, obs2)
 
         ra_cand, dec_cand = plane_intersection.radiant_eq
-        log.info("Candidate radiant: RA = {:.3f}, Dec = {:+.3f}".format(np.degrees(ra_cand), np.degrees(dec_cand)))
+        log.debug("Candidate radiant: RA = {:.3f}, Dec = {:+.3f}".format(np.degrees(ra_cand), \
+            np.degrees(dec_cand)))
         
 
         ### Compute meteor begin and end points
@@ -820,7 +821,7 @@ class TrajectoryCorrelator(object):
 
         # Check the end height is lower than begin height
         if (ht1_end > ht1_beg) or (ht2_end > ht2_beg):
-            log.info("Begin height lower than the end height!")
+            log.debug("Begin height lower than the end height!")
             return None
 
         # Check if begin height are within the specified range
@@ -833,9 +834,9 @@ class TrajectoryCorrelator(object):
                 or (ht2_end > self.traj_constraints.max_end_ht) \
                 or (ht2_end < self.traj_constraints.min_end_ht):
 
-            log.info("Meteor heights outside allowed range!")
-            log.info("   H1_beg: {:.2f}, H1_end: {:.2f}".format(ht1_beg, ht1_end))
-            log.info("   H2_beg: {:.2f}, H2_end: {:.2f}".format(ht2_beg, ht2_end))
+            log.debug("Meteor heights outside allowed range!")
+            log.debug("   H1_beg: {:.2f}, H1_end: {:.2f}".format(ht1_beg, ht1_end))
+            log.debug("   H2_beg: {:.2f}, H2_end: {:.2f}".format(ht2_beg, ht2_end))
 
             return None
 
@@ -1889,12 +1890,12 @@ class TrajectoryCorrelator(object):
                                 continue
 
 
-                            log.info("")
-                            log.info("Checking trajectory at {:s} in countries: {:s}".format( \
+                            log.debug("")
+                            log.debug("Checking trajectory at {:s} in countries: {:s}".format( \
                                 str(jd2Date(traj_reduced.jdt_ref, dt_obj=True, \
                                     tzinfo=datetime.timezone.utc)), \
                                 ", ".join(list(set([stat_id[:2] for stat_id in traj_reduced.participating_stations])))))
-                            log.info("--------")
+                            log.debug("--------")
 
                             # Filter out bad matches and only keep the good ones
                             candidate_observations = []
@@ -1902,7 +1903,7 @@ class TrajectoryCorrelator(object):
                             skip_traj_check = False
                             for met_obs in traj_time_pairs:
 
-                                log.info("Candidate observation: {:s}".format(met_obs.station_code))
+                                log.debug("Candidate observation: {:s}".format(met_obs.station_code))
 
                                 platepar = self.dh.getPlatepar(met_obs)
 
@@ -2163,13 +2164,13 @@ class TrajectoryCorrelator(object):
                                 self.traj_constraints.max_toffset), self.traj_constraints.max_toffset)
                             for met_pair_candidate in time_pairs:
 
-                                log.info("")
-                                log.info("Processing pair:")
-                                log.info("{:s} and {:s}".format(met_obs.station_code, \
+                                log.debug("")
+                                log.debug("Processing pair:")
+                                log.debug("{:s} and {:s}".format(met_obs.station_code, \
                                     met_pair_candidate.station_code))
-                                log.info("{:s} and {:s}".format(str(met_obs.reference_dt), \
+                                log.debug("{:s} and {:s}".format(str(met_obs.reference_dt), \
                                     str(met_pair_candidate.reference_dt)))
-                                log.info("-----------------------")
+                                log.debug("-----------------------")
 
                                 ### Check station range and overlapping fields of view ###
 
@@ -2182,8 +2183,8 @@ class TrajectoryCorrelator(object):
 
                                 # Check the FOV overlap
                                 if not self.checkFOVOverlap(reference_platepar, candidate_platepar):
-                                    log.info("Station FOV does not overlap: {:s} and {:s}".format(met_obs.station_code, \
-                                        met_pair_candidate.station_code))
+                                    log.debug("Station FOV does not overlap: {:s} and {:s}".format( \
+                                        met_obs.station_code, met_pair_candidate.station_code))
                                     continue
 
                                 ### ###
@@ -2214,8 +2215,8 @@ class TrajectoryCorrelator(object):
                             if len(matched_observations) == 0:
 
                                 if len(time_pairs) > 0:
-                                    log.info("")
-                                    log.info(" --- NO MATCH ---")
+                                    log.debug("")
+                                    log.debug(" --- NO MATCH ---")
 
                                 continue
 

@@ -3,9 +3,12 @@
 from __future__ import print_function, absolute_import, division
 
 import datetime
+import glob
+import gzip
 import os
 import sys
 import errno
+import threading
 import time
 import uuid
 import shutil
@@ -219,6 +222,151 @@ def fileNameTime(file_name):
         return None
 
     return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
+
+def gzipFile(file_path):
+    """ Compress a file with gzip into the same folder and remove the original. The compressed file keeps
+        the modification time of the original, and is written under a hidden temporary name first,
+        .<name>.gz.part<pid>, so it is never read half written.
+
+    Arguments:
+        file_path: [str] Path to the file.
+
+    Return:
+        [bool] True if the file was compressed, False if it could not be read or written.
+    """
+
+    # Write a hidden temporary file, which a logging handler does not count as a rotated log
+    gz_path = file_path + ".gz"
+    dir_path, file_name = os.path.split(gz_path)
+    tmp_path = os.path.join(dir_path, ".{:s}.part{:d}".format(file_name, os.getpid()))
+
+    try:
+        file_stat = os.stat(file_path)
+        with open(file_path, 'rb') as f_in, gzip.open(tmp_path, 'wb') as f_out:
+            shutil.copyfileobj(f_in, f_out, 1024*1024)
+
+        os.utime(tmp_path, (file_stat.st_atime, file_stat.st_mtime))
+        os.replace(tmp_path, gz_path)
+        os.remove(file_path)
+
+    except OSError:
+
+        # Leave no partial file behind, e.g. when another process compressed the same file first
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+        return False
+
+    return True
+
+
+
+def gzipFiles(file_list):
+    """ Compress the given files with gzip one after another, see gzipFile().
+
+    Arguments:
+        file_list: [list] Paths to the files.
+
+    Return:
+        [int] Number of files which were compressed.
+    """
+
+    return sum(1 for file_path in file_list if gzipFile(file_path))
+
+
+
+def gzipNamer(file_path):
+    """ Name of a rotated log file, for the namer of a logging rotating file handler, used together with
+        gzipRotator().
+
+    Arguments:
+        file_path: [str] Default name of the rotated file.
+
+    Return:
+        [str] The name with the .gz extension added.
+    """
+
+    return file_path + ".gz"
+
+
+
+def gzipRotator(source, dest):
+    """ Rotator of a logging rotating file handler which compresses the rotated file. The file is renamed
+        at once and compressed in a background thread, so logging does not wait for the compression.
+
+    Arguments:
+        source: [str] Path to the log file which is rotated.
+        dest: [str] Path to the rotated file, as given by gzipNamer().
+    """
+
+    plain_path = dest[:-len(".gz")] if dest.endswith(".gz") else dest
+    os.rename(source, plain_path)
+
+    if plain_path != dest:
+        threading.Thread(target=gzipFile, args=(plain_path,), daemon=True).start()
+
+
+
+def cleanOldFiles(dir_path, pattern, max_age_days, compress_pattern=None, compress_age_days=1.0, \
+    time_now=None):
+    """ Delete the files in a folder which are older than the given age, and list the files which should be
+        compressed. Only the modification time is used, so a file which is still written to is never
+        touched.
+
+    Arguments:
+        dir_path: [str] Path to the folder.
+        pattern: [str] Glob pattern of the file names to delete when they are too old.
+        max_age_days: [float] Files modified longer ago than this are deleted (days).
+
+    Keyword arguments:
+        compress_pattern: [str] Glob pattern of the file names to compress, None to compress nothing. None
+            by default.
+        compress_age_days: [float] Only files modified longer ago than this are listed for compression
+            (days). 1 by default.
+        time_now: [float] Unix time to compare to, the current time if None. None by default.
+
+    Return:
+        (n_deleted, bytes_freed, compress_list):
+            - n_deleted: [int] Number of deleted files.
+            - bytes_freed: [int] Size of the deleted files (bytes).
+            - compress_list: [list] Paths to the files which should be compressed, oldest first.
+    """
+
+    if time_now is None:
+        time_now = time.time()
+
+    n_deleted = 0
+    bytes_freed = 0
+    for file_path in glob.glob(os.path.join(dir_path, pattern)):
+
+        try:
+            file_stat = os.stat(file_path)
+            if time_now - file_stat.st_mtime > max_age_days*86400:
+                os.remove(file_path)
+                n_deleted += 1
+                bytes_freed += file_stat.st_size
+
+        except OSError:
+            continue
+
+    compress_list = []
+    if compress_pattern is not None:
+        for file_path in glob.glob(os.path.join(dir_path, compress_pattern)):
+
+            if file_path.endswith(".gz"):
+                continue
+
+            try:
+                file_mtime = os.stat(file_path).st_mtime
+            except OSError:
+                continue
+
+            if time_now - file_mtime > compress_age_days*86400:
+                compress_list.append((file_mtime, file_path))
+
+    return n_deleted, bytes_freed, [file_path for _, file_path in sorted(compress_list)]
 
 
 
