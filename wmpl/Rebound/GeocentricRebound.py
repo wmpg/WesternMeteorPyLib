@@ -15,9 +15,9 @@ import numpy as np
 from jplephem.spk import SPK
 
 from wmpl.Config import config
-from wmpl.Trajectory.GeocentricForces import GM_EARTH, geodeticHeight, perturbingAccelerationScalar
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, perturbingAccelerationScalar
 from wmpl.Utils.Math import hermiteInterpolate
-from wmpl.Utils.TrajConversions import eciJ2000ToDate
+from wmpl.Utils.TrajConversions import eciJ2000ToDate, geodeticHeight
 
 
 # Gravitational parameters of the Moon and the Sun (km^3/s^2), DE430
@@ -189,7 +189,8 @@ class GeocentricPropagator(object):
         try:
             import rebound
         except ImportError:
-            raise ImportError("REBOUND is needed to propagate objects bound to the Earth (pip install rebound)")
+            raise ImportError("REBOUND is needed to propagate objects bound to the Earth, install it with " \
+                "pip install rebound")
 
         sim = rebound.Simulation()
         sim.G = 1.0

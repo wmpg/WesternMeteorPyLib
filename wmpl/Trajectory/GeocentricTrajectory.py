@@ -15,8 +15,9 @@ import numpy as np
 import scipy.optimize
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
-from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, geodeticHeight
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH
 from wmpl.Utils.Math import rotationMatrixZ
+from wmpl.Utils.TrajConversions import geodeticHeight
 
 
 # Height of the entry interface, at which the speed and the orbit before the atmosphere are reported (km)

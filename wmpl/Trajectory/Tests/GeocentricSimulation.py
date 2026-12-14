@@ -28,12 +28,11 @@ import time
 import numpy as np
 import scipy.integrate
 
-from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile, geodeticHeight, \
-    totalAcceleration
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, GeocentricFit, GeocentricMeasurements, \
     geocentricElements
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeMeteor
-from wmpl.Utils.TrajConversions import cartesian2Geo, geo2Cartesian
+from wmpl.Utils.TrajConversions import cartesian2Geo, geo2Cartesian, geodeticHeight
 
 
 # Julian date of the entry of the synthetic objects

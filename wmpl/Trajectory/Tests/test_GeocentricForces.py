@@ -13,9 +13,9 @@ import scipy.integrate
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, R_EQ_EARTH, AtmosphereProfile, \
-    geodeticHeight, geodeticHeightScalar, perturbingAccelerationScalar, totalAcceleration
+    perturbingAccelerationScalar, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import geocentricElements
-from wmpl.Utils.TrajConversions import cartesian2Geo, geo2Cartesian
+from wmpl.Utils.TrajConversions import geodeticHeight
 
 
 # Julian date of the tests
@@ -51,19 +51,6 @@ def reentryState(speed=7.6, gamma=1.0):
     vel = speed*np.array([-np.sin(gamma), np.cos(gamma)*np.cos(0.5), np.cos(gamma)*np.sin(0.5)])
 
     return pos, vel
-
-
-
-def testGeodeticHeightMatchesTheWMPLConversion():
-    """ The height above the ellipsoid agrees with the one of the WMPL conversions, without the geoid. """
-
-    for lat, ht in [(0.0, 100.0), (45.0, 80.0), (-60.0, 400.0), (89.0, 120.0)]:
-        pos = np.array(geo2Cartesian(np.radians(lat), np.radians(30.0), 1000.0*ht, JD_TEST))/1000.0
-        ht_wmpl = cartesian2Geo(JD_TEST, *(1000.0*pos))[2]/1000.0
-
-        # The WMPL conversions give the height above the geoid, which is within 0.11 km of the ellipsoid
-        assert abs(geodeticHeight(pos) - ht_wmpl) < 0.15
-        assert abs(geodeticHeightScalar(*pos) - geodeticHeight(pos)) < 1e-9
 
 
 

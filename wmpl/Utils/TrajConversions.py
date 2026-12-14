@@ -1319,6 +1319,76 @@ def eclipticRectangularPrecession(start_jd, end_jd, x, y, z):
 ##################
 
 
+
+def geodeticHeight(pos):
+    """ Compute the height above the WGS84 ellipsoid of positions in an Earth-centred frame with the z axis
+        along the rotation axis of the Earth. The height does not depend on the rotation about that axis, so
+        both the Earth-fixed frame and the inertial frame of date can be used.
+
+    Arguments:
+        pos: [ndarray] Positions (km), shape (3,) or (N, 3).
+
+    Return:
+        [float or ndarray] Heights above the ellipsoid (km).
+    """
+
+    pos = np.asarray(pos, dtype=float)
+
+    # WGS84 radii (km)
+    r_eq = EARTH.EQUATORIAL_RADIUS/1000.0
+    r_pol = EARTH.POLAR_RADIUS/1000.0
+    e2 = 1.0 - (r_pol/r_eq)**2
+
+    p = np.hypot(pos[..., 0], pos[..., 1])
+    z = pos[..., 2]
+
+    # Bowring's method, accurate to well below a metre for heights up to the Moon
+    ep2 = (r_eq**2 - r_pol**2)/r_pol**2
+    theta = np.arctan2(z*r_eq, p*r_pol)
+    lat = np.arctan2(z + ep2*r_pol*np.sin(theta)**3, p - e2*r_eq*np.cos(theta)**3)
+
+    sin_lat = np.sin(lat)
+    n_rad = r_eq/np.sqrt(1.0 - e2*sin_lat**2)
+
+    # Use the polar form near the poles, where cos(lat) is close to zero
+    cos_lat = np.cos(lat)
+    near_pole = np.abs(cos_lat) < 1e-6
+
+    return np.where(near_pole, np.abs(z) - r_pol, p/np.where(near_pole, 1.0, cos_lat) - n_rad)
+
+
+
+def geodeticHeightScalar(x, y, z):
+    """ Compute the height above the WGS84 ellipsoid of one position, faster than geodeticHeight() for a
+        single position.
+
+    Arguments:
+        x: [float] X coordinate (km).
+        y: [float] Y coordinate (km).
+        z: [float] Z coordinate (km).
+
+    Return:
+        [float] Height above the ellipsoid (km).
+    """
+
+    # WGS84 radii (km)
+    r_eq = EARTH.EQUATORIAL_RADIUS/1000.0
+    r_pol = EARTH.POLAR_RADIUS/1000.0
+    e2 = 1.0 - (r_pol/r_eq)**2
+
+    p = math.hypot(x, y)
+    ep2 = (r_eq**2 - r_pol**2)/r_pol**2
+    theta = math.atan2(z*r_eq, p*r_pol)
+    lat = math.atan2(z + ep2*r_pol*math.sin(theta)**3, p - e2*r_eq*math.cos(theta)**3)
+
+    cos_lat = math.cos(lat)
+    if abs(cos_lat) < 1e-6:
+        return abs(z) - r_pol
+
+    return p/cos_lat - r_eq/math.sqrt(1.0 - e2*math.sin(lat)**2)
+
+
+
 if __name__ == "__main__":
 
     # TEST

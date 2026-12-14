@@ -15,14 +15,14 @@ import numpy as np
 
 from wmpl.Utils.AtmosphereDensity import atmDensTable, getAtmDensityTable
 from wmpl.Utils.Physics import EARTH_ROTATION_RATE
+from wmpl.Utils.TrajConversions import geodeticHeight, geodeticHeightScalar
 
 
 # Gravitational parameter of the Earth, WGS84 (km^3/s^2)
 GM_EARTH = 398600.4418
 
-# Equatorial and polar radii of the WGS84 ellipsoid (km)
+# Equatorial radius of the WGS84 ellipsoid (km)
 R_EQ_EARTH = 6378.137
-R_POL_EARTH = 6356.752314245
 
 # Zonal harmonics of the Earth's gravity field (EGM96, unnormalised)
 J2_EARTH = 1.08262668e-3
@@ -33,41 +33,6 @@ OMEGA_EARTH = EARTH_ROTATION_RATE
 
 # Height above which the air density is taken as zero (km)
 DRAG_TOP_HT = 1000.0
-
-# Squared eccentricity of the WGS84 ellipsoid
-E2_EARTH = 1.0 - (R_POL_EARTH/R_EQ_EARTH)**2
-
-
-
-def geodeticHeight(pos):
-    """ Compute the height above the WGS84 ellipsoid of positions in the Earth-centred frame. The height does
-        not depend on the rotation of the Earth about its axis, so the inertial frame of date can be used
-        directly.
-
-    Arguments:
-        pos: [ndarray] Positions (km), shape (3,) or (N, 3).
-
-    Return:
-        [float or ndarray] Heights above the ellipsoid (km).
-    """
-
-    pos = np.asarray(pos, dtype=float)
-    p = np.hypot(pos[..., 0], pos[..., 1])
-    z = pos[..., 2]
-
-    # Bowring's method, accurate to well below a metre for heights up to the Moon
-    ep2 = (R_EQ_EARTH**2 - R_POL_EARTH**2)/R_POL_EARTH**2
-    theta = np.arctan2(z*R_EQ_EARTH, p*R_POL_EARTH)
-    lat = np.arctan2(z + ep2*R_POL_EARTH*np.sin(theta)**3, p - E2_EARTH*R_EQ_EARTH*np.cos(theta)**3)
-
-    sin_lat = np.sin(lat)
-    n_rad = R_EQ_EARTH/np.sqrt(1.0 - E2_EARTH*sin_lat**2)
-
-    # Use the polar form near the poles, where cos(lat) is close to zero
-    cos_lat = np.cos(lat)
-    near_pole = np.abs(cos_lat) < 1e-6
-
-    return np.where(near_pole, np.abs(z) - R_POL_EARTH, p/np.where(near_pole, 1.0, cos_lat) - n_rad)
 
 
 
@@ -218,32 +183,6 @@ def totalAcceleration(pos, vel, beta=None, atmosphere=None, j4=True):
         acc = acc + dragAcceleration(pos, vel, beta, atmosphere)
 
     return acc
-
-
-
-def geodeticHeightScalar(x, y, z):
-    """ Compute the height above the WGS84 ellipsoid of one position, faster than geodeticHeight() for a
-        single position.
-
-    Arguments:
-        x: [float] X coordinate (km).
-        y: [float] Y coordinate (km).
-        z: [float] Z coordinate (km).
-
-    Return:
-        [float] Height above the ellipsoid (km).
-    """
-
-    p = math.hypot(x, y)
-    ep2 = (R_EQ_EARTH**2 - R_POL_EARTH**2)/R_POL_EARTH**2
-    theta = math.atan2(z*R_EQ_EARTH, p*R_POL_EARTH)
-    lat = math.atan2(z + ep2*R_POL_EARTH*math.sin(theta)**3, p - E2_EARTH*R_EQ_EARTH*math.cos(theta)**3)
-
-    cos_lat = math.cos(lat)
-    if abs(cos_lat) < 1e-6:
-        return abs(z) - R_POL_EARTH
-
-    return p/cos_lat - R_EQ_EARTH/math.sqrt(1.0 - E2_EARTH*math.sin(lat)**2)
 
 
 
