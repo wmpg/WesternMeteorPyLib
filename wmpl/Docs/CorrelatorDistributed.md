@@ -228,7 +228,9 @@ deliberate decision, taken when the solutions of older code are no longer good e
 ## Setting up a child
 
 Most of the setup is done on the parent. The commands are for Linux. A child can also run on Windows,
-directly or under WSL2.
+directly or under WSL2. On Windows, keep the data and output folders short or enable long paths, as the
+names of the files handed out to the children, with the claims added to them on import, are up to about 150
+characters, and Windows limits a full path to 260 characters unless long paths are enabled.
 
 ### Create a key on the child
 
