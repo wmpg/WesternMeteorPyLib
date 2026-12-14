@@ -14,7 +14,7 @@ import numpy as np
 from wmpl.Utils.Earth import calcTrueObliquity
 from wmpl.Utils.TrajConversions import J2000_JD, altAz2RADec, ecliptic2RaDec, equatorialCoordPrecession, \
     geo2Cartesian, jd2LST, raDec2AltAz, raDec2ECI, raDec2Ecliptic, cartesian2Geo, geodeticHeight, \
-    geodeticHeightScalar
+    geodeticHeightScalar, latLon2UnitECEF, ecef2LatLonAlt
 
 
 # Julian date of 2021-02-28
@@ -247,12 +247,26 @@ def testGeodeticHeightMatchesTheWMPLConversion():
 
 
 
+def testUnitECEFPointsToTheGroundPoint():
+    """ The Earth-fixed unit vector of a ground point has its latitude and longitude. """
+
+    for lat, lon in [(0.0, 0.0), (45.0, -81.0), (-60.0, 170.0)]:
+        unit = latLon2UnitECEF(np.radians(lat), np.radians(lon))
+        lat_e, lon_e, _ = ecef2LatLonAlt(*(6371000.0*unit))
+
+        assert abs(np.linalg.norm(unit) - 1) < 1e-12
+        assert abs(np.degrees(lon_e) - lon) < 1e-9
+        assert abs(np.degrees(lat_e) - lat) < 0.2
+
+
+
 if __name__ == "__main__":
 
     # Run all tests
     test_list = [testPrecessionKeepsTheNorthPole, testEclipticPolesKeepTheirSign, \
         testConversionsInvertEachOtherAndStayFinite, testAltAz2RADecBeyondZenithAndAtZenith, \
-        testRaDec2AltAzPolesAndRoundTrip, testCalcSpatialResidualAscendingEarthgrazer]
+        testRaDec2AltAzPolesAndRoundTrip, testCalcSpatialResidualAscendingEarthgrazer, \
+        testGeodeticHeightMatchesTheWMPLConversion, testUnitECEFPointsToTheGroundPoint]
 
     for test in test_list:
         test()

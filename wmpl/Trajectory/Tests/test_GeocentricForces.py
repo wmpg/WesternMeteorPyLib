@@ -15,10 +15,10 @@ import scipy.integrate
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, R_EQ_EARTH, AtmosphereProfile, \
-    dragAcceleration, dragAccelerationScalar, totalAcceleration, unitEcef
+    dragAcceleration, dragAccelerationScalar, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import geocentricElements
 from wmpl.Utils.Math import rotationMatrixZ
-from wmpl.Utils.TrajConversions import geodeticHeight, jd2LST
+from wmpl.Utils.TrajConversions import geodeticHeight, jd2LST, latLon2UnitECEF
 
 
 # Julian date of the tests
@@ -198,7 +198,7 @@ def testAlongTrackDistanceOfTheGroundPoints(trackAtmosphere):
     atm = trackAtmosphere
 
     def _eci(lat, lon, dt):
-        pos_ecef = 6371.0*unitEcef(np.radians(lat), np.radians(lon))
+        pos_ecef = 6371.0*latLon2UnitECEF(np.radians(lat), np.radians(lon))
         _, gst = jd2LST(atm.jd + dt/86400.0, 0)
         return rotationMatrixZ(np.radians(gst)).T.dot(pos_ecef)
 
@@ -254,3 +254,18 @@ def testDensityChangesAlongTheTrack(trackAtmosphere):
             expected = atm.densityScalar(ht)*10**(np.interp(1000.0*ht, atm.table_ht, atm.gradient)*dist)
             assert np.isclose(scalar, vector, rtol=1e-9)
             assert np.isclose(scalar, expected, rtol=1e-9)
+
+
+
+def testDensityVersionsAgreeBeyondTheTable(trackAtmosphere):
+    """ The scalar and vector densities agree also above the top of the table, where the log density and
+        its change along the track are extrapolated.
+    """
+
+    low = AtmosphereProfile(np.radians(42.0), np.radians(14.0), trackAtmosphere.jd, ht_max=100.0, \
+        track=((np.radians(40.0), np.radians(10.0), JD_TEST), (np.radians(44.0), np.radians(18.0), \
+        JD_TEST + 100.0/86400)))
+
+    for ht in [95.0, 122.0, 200.0]:
+        for dist in [-1000.0, 1000.0]:
+            assert np.isclose(low.densityScalar(ht, dist), low.density(ht, dist), rtol=1e-9)
