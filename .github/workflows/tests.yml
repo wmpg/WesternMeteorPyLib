@@ -68,4 +68,4 @@ jobs:
 
       # The Cython modules are compiled by pyximport on the first import of wmpl
       - name: Run the tests
-        run: python -m pytest -q -p no:cacheprovider wmpl
+        run: python -m pytest -v -q -p no:cacheprovider wmpl
