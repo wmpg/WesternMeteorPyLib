@@ -34,7 +34,10 @@ from __future__ import print_function, division, absolute_import
 import datetime
 import glob
 import json
+import ntpath
 import os
+import pathlib
+import posixpath
 import shutil
 import sqlite3
 import threading
@@ -107,7 +110,7 @@ def testCandDb():
 
     # Tests for setting, unsetting and checking the cand's processing status
     real_cand_ids = ['1784502166.566642_UK', '1784499242.627764_UK.pickle', \
-        '/tmp/candidates/1784499242.627764_UK.pickle']
+        os.path.join(os.sep, 'tmp', 'candidates', '1784499242.627764_UK.pickle')]
     for real_cand_id in real_cand_ids:
         assert cdb.isBeingProcessed(real_cand_id) is False
 
@@ -819,7 +822,7 @@ def testAddTrajectoryOnlyFlagsARealDuplicate(tmp_path):
     rows = trajdb.dbhandle.execute('select traj_file_path from trajectories where traj_id=? and status=1', \
         (second.traj_id,)).fetchall()
     assert len(rows) == 1
-    assert rows[0][0].split('/')[-2] == '20260712_222508.100_UK'
+    assert pathlib.PurePosixPath(rows[0][0]).parent.name == '20260712_222508.100_UK'
 
     trajdb.closeTrajDatabase()
 
@@ -1009,11 +1012,21 @@ def testSplitTrajFilePathUsesTheTrajectoriesFolder():
 
     from wmpl.Trajectory.CorrelateDB import splitTrajFilePath
 
-    rel = 'trajectories/2026/202607/20260712/20260712_222508.099_UK/' + loaded_traj_path
-    assert splitTrajFilePath('/data/science_trajectories/' + rel) == ('/data/science_trajectories/', rel)
-    assert splitTrajFilePath('/data/trajectories/' + rel) == ('/data/trajectories/', rel)
+    # The stored relative path always has forward slashes
+    rel_parts = ['trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK', loaded_traj_path]
+    rel = posixpath.join(*rel_parts)
+
+    for root in [posixpath.join(posixpath.sep, 'data', 'science_trajectories'), \
+            posixpath.join(posixpath.sep, 'data', 'trajectories')]:
+        assert splitTrajFilePath(posixpath.join(root, rel)) == (posixpath.join(root, ''), rel)
+
     assert splitTrajFilePath(rel) == ("", rel)
-    assert splitTrajFilePath('/data/out/' + loaded_traj_path) == (None, None)
+    assert splitTrajFilePath(posixpath.join(posixpath.sep, 'data', 'out', loaded_traj_path)) == (None, None)
+
+    # A path from a Windows node gives the same stored path
+    win_root = ntpath.join('C:' + ntpath.sep, 'data', 'out')
+    assert splitTrajFilePath(ntpath.join(win_root, *rel_parts)) \
+        == (posixpath.join('C:', 'data', 'out', ''), rel)
 
 
 
@@ -1264,7 +1277,8 @@ def testMergeChecksSupersetAtomically(tmp_path):
     os.makedirs(parent_dir)
     os.makedirs(child_dir)
     jdt_ref = 2461385.5400555558
-    rel_path = 'trajectories/2026/202612/20261211/20261211_005740.800_CA/20261211_005740_trajectory.pickle'
+    rel_path = posixpath.join('trajectories', '2026', '202612', '20261211', '20261211_005740.800_CA', \
+        '20261211_005740_trajectory.pickle')
     insert_sql = 'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
         'ign_obs_ids, status, claim_owner) values (?,?,?,?,?,?,?,?)'
 

@@ -5,6 +5,8 @@
 from __future__ import print_function, division, absolute_import
 
 import os
+import pathlib
+import posixpath
 import errno
 import re
 import argparse
@@ -37,7 +39,7 @@ from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
     unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
-    gzipRotator
+    gzipRotator, storedPath, localPath
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -1684,7 +1686,7 @@ class RMSDataHandle(object):
 
         # Folders of the known trajectories, which are skipped without reading them on the disk, as a folder
         #   holds a single trajectory pickle
-        known_dirs = set(rel_path.rsplit('/', 1)[0] for rel_path in known_paths)
+        known_dirs = set(posixpath.dirname(rel_path) for rel_path in known_paths)
 
         # Track visited trajectory directories within the scan range
         dir_paths = set()
@@ -1717,7 +1719,7 @@ class RMSDataHandle(object):
                     # Skip the folders of trajectories already in the database
                     full_traj_dir = os.path.join(yyyymmdd_dir_path, traj_dir)
                     _, rel_probe = splitTrajFilePath(os.path.join(full_traj_dir, traj_dir))
-                    if (rel_probe is not None) and (rel_probe.rsplit('/', 1)[0] in known_dirs):
+                    if (rel_probe is not None) and (posixpath.dirname(rel_probe) in known_dirs):
                         continue
 
                     # Add the directory to the list of directories to visit
@@ -2371,7 +2373,7 @@ class RMSDataHandle(object):
 
             node_cache = {}
             for traj_id, rel_path, owner, obs_json, ign_json in remote_rows:
-                traj_file = os.path.join(self.output_dir, rel_path)
+                traj_file = localPath(self.output_dir, rel_path)
                 phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
                 if ((phase1_name + '_processing') in queued_files) \
                     or _hasCoveringReceipt(traj_id, phase1_name, obs_json, ign_json):
@@ -2439,7 +2441,7 @@ class RMSDataHandle(object):
             progress.update()
 
             # Skip inputs that are already queued or covered by an installed receipt for this trajectory
-            traj_file = os.path.join(self.output_dir, rel_path)
+            traj_file = localPath(self.output_dir, rel_path)
             phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
             if (traj_id in queued_traj_ids) or (phase1_name in queued_files) \
                 or ((phase1_name + '_processing') in queued_files):
@@ -3263,7 +3265,7 @@ class RMSDataHandle(object):
             [bool] True if an installed file holds the trajectory with the same observations.
         """
 
-        traj_file = os.path.join(self.output_dir, traj_file_path)
+        traj_file = localPath(self.output_dir, traj_file_path)
         phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
         file_list = [traj_file] + [os.path.join(self.phase1_dir, name) for name in [phase1_name, \
             phase1_name + '_processing']]
@@ -3412,7 +3414,7 @@ class RMSDataHandle(object):
                 con = sqlite3.connect(snapshot_path, timeout=30.0)
                 rows = con.execute('select traj_id, traj_file_path from trajectories').fetchall()
                 drop_ids = [traj_id for traj_id, traj_file_path in rows if traj_file_path \
-                    and (os.path.basename(os.path.dirname(traj_file_path)) == folder_name)]
+                    and (pathlib.PurePosixPath(storedPath(traj_file_path)).parent.name == folder_name)]
                 if drop_ids:
                     con.execute('delete from trajectories where traj_id in ({})'.format( \
                         ','.join(['?']*len(drop_ids))), drop_ids)

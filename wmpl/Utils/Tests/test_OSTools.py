@@ -6,14 +6,17 @@ import datetime
 import gzip
 import logging
 import logging.handlers
+import ntpath
 import os
+import posixpath
 import threading
 import time
 
 import pytest
 
-from wmpl.Utils.OSTools import lockFile, unlockFile, lockFileProcess, unlockFileProcess, safeCopyOrMove, \
-    writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, gzipFile, gzipNamer, gzipRotator
+from wmpl.Utils.OSTools import lockFile, unlockFile, lockFileProcess, unlockFileProcess, storedPath, \
+    localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, gzipFile, \
+    gzipNamer, gzipRotator
 
 
 
@@ -101,6 +104,27 @@ def testLockFileProcessIsReleasedWhenTheOwnerExitsBeforeItsWorkers(tmp_path):
     locked, lock_file = lockFileProcess(lock_path, timeout=5.0)
     assert locked
     unlockFileProcess(lock_file)
+
+
+
+def testStoredPathsHaveForwardSlashesAndGiveTheLocalPath(tmp_path):
+    """ A stored path has forward slashes whichever system the path comes from, and turns back into the
+        local path of the file under a root.
+    """
+
+    parts = ['trajectories', '2026', '202612', '20261211', '20261211_005740_trajectory.pickle']
+    stored = posixpath.join(*parts)
+
+    assert storedPath(os.path.join(*parts)) == stored
+    assert storedPath(ntpath.join(*parts)) == stored
+    assert storedPath(stored) == stored
+    assert storedPath("") == ""
+    assert storedPath(None) is None
+
+    # The stored path gives the local path under the root
+    root = str(tmp_path)
+    assert localPath(root, stored) == os.path.join(root, *parts)
+    assert localPath(root, "") == os.path.join(root, "")
 
 
 

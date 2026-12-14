@@ -9,6 +9,7 @@ import glob
 import json
 import logging
 import os
+import posixpath
 import shutil
 import sqlite3
 import subprocess
@@ -25,6 +26,7 @@ from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, ObservationsDatabase
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, \
     MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
 from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced, DEFERRED_RETIRE_FILE
+from wmpl.Utils.OSTools import storedPath, localPath
 from wmpl.Utils.Pickling import savePickle, loadPickle
 from wmpl.Utils.TrajConversions import datetime2JD
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -47,7 +49,7 @@ class FakeSFTP(object):
 
 
     def _p(self, p):
-        return os.path.join(self.root, p)
+        return localPath(self.root, p)
 
 
     def mkdir(self, p):
@@ -153,9 +155,9 @@ def _makeNodeHome(base, name):
     """ Create a fake child home directory structure on the parent. """
 
     home = os.path.join(base, name)
-    for sub in ['candidates/processed', 'candidates/inprogress', 'phase1/processed', 'phase1/inprogress', \
-            'trajectories']:
-        os.makedirs(os.path.join(home, 'files', sub), exist_ok=True)
+    for sub in [('candidates', 'processed'), ('candidates', 'inprogress'), ('phase1', 'processed'), \
+            ('phase1', 'inprogress'), ('trajectories',)]:
+        os.makedirs(os.path.join(home, 'files', *sub), exist_ok=True)
 
     # The node has reported the current solver version and official code, as a running child does
     _reportVersion(home, SOLVER_VERSION)
@@ -231,8 +233,8 @@ def _makeChild(base, name, home, fail_get_after=None, fail_put_substr=None, fail
 
     rh.getSFTPConnection = types.MethodType(conn, rh)
     out = os.path.join(cdir, 'out')
-    for sub in ['candidates/processed', 'phase1/processed']:
-        os.makedirs(os.path.join(out, sub), exist_ok=True)
+    for sub in [('candidates', 'processed'), ('phase1', 'processed')]:
+        os.makedirs(os.path.join(out, *sub), exist_ok=True)
     return rh, out
 
 
@@ -246,7 +248,7 @@ def _addTrajRow(dh, traj_id, jdt_ref, status=1, phase_1_only=1, rel_path="", obs
     dh.trajectory_db.dbhandle.execute( \
         'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
         'ign_obs_ids, status, claim_owner, claim_token) values (?,?,?,?,?,?,?,?,?)', \
-        (jdt_ref, traj_id, rel_path.replace('\\', '/'), phase_1_only, json.dumps(obs_ids or ['a', 'b']), \
+        (jdt_ref, traj_id, storedPath(rel_path), phase_1_only, json.dumps(obs_ids or ['a', 'b']), \
         json.dumps(ign_obs_ids or []), status, claim_owner, claim_token))
     dh.trajectory_db.dbhandle.commit()
 
@@ -750,7 +752,7 @@ def testReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
     assert dh.trajectory_db.getTrajStatus('A') == 2
 
     # Child downloads A, solves A, fails trajectory upload -> receipt MUST be held back
-    rh, cout = _makeChild(base, 'node2', home, fail_put_substr='files/trajectories/')
+    rh, cout = _makeChild(base, 'node2', home, fail_put_substr=posixpath.join('files', 'trajectories', ''))
     rh.collectRemoteData('phase1', cout)
     os.rename(os.path.join(cout, 'phase1', disp_a), os.path.join(cout, 'phase1', 'processed', disp_a))
     traj_out = os.path.join(cout, 'trajectories', '2026', '202612', '20261201', long_a)
@@ -765,7 +767,7 @@ def testReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
     assert os.path.isfile(os.path.join(home, 'files', 'phase1', 'inprogress', disp_a))
 
     # Now fail only receipt upload, then receive C -> A must NOT be re-downloaded or dropped
-    rh.fake_fail_put_substr = '/processed/'
+    rh.fake_fail_put_substr = posixpath.join('', 'processed', '')
     assert rh.uploadToRemote(cout, db_names=()) is False
     assert os.path.isfile(os.path.join(home, 'files', 'trajectories', long_a, UPLOAD_COMPLETE_MARKER))
     assert os.path.isfile(os.path.join(cout, 'phase1', 'processed', disp_a))
@@ -3397,8 +3399,8 @@ def testRejectedChildSetsItsWorkAside(tmp_path):
 
     base = str(tmp_path)
     dh = _makeParent(base, [])
-    for sub in ['phase1', 'trajectories/2026/202612/20261201/X']:
-        os.makedirs(os.path.join(dh.output_dir, sub), exist_ok=True)
+    for sub in [('phase1',), ('trajectories', '2026', '202612', '20261201', 'X')]:
+        os.makedirs(os.path.join(dh.output_dir, *sub), exist_ok=True)
     open(os.path.join(dh.output_dir, 'processed_phase1.txt'), 'w').close()
     _addTrajRow(dh, 'OLD', 2461000.5)
 
@@ -4824,7 +4826,7 @@ def testVersionReportIsReplacedWithoutBeingRemoved(tmp_path):
     rh._reportSolverVersionOpen()
 
     assert os.path.isfile(report_path)
-    assert 'files/{}'.format(SOLVER_VERSION_FILE) not in rh.sftp_client.removed
+    assert posixpath.join('files', SOLVER_VERSION_FILE) not in rh.sftp_client.removed
     with open(report_path) as f:
         assert json.load(f)['solver_version'] == SOLVER_VERSION
 
@@ -5011,7 +5013,7 @@ def testFailedInprogressRenameRetriedOnCollectAndPoll(tmp_path, monkeypatch):
     fail_budget = {'n': 1}
 
     def _flakyRename(self, src, dst):
-        if ('/inprogress/' in dst) and (fail_budget['n'] > 0):
+        if (posixpath.join('', 'inprogress', '') in dst) and (fail_budget['n'] > 0):
             fail_budget['n'] -= 1
             raise OSError('transient SFTP rename error')
         return orig_rename(self, src, dst)

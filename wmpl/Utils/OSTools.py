@@ -6,6 +6,7 @@ import datetime
 import glob
 import gzip
 import os
+import pathlib
 import sys
 import errno
 import threading
@@ -68,6 +69,42 @@ def writeTextAtomic(file_path, text):
     with open(tmp_path, 'w') as f:
         f.write(text)
     os.replace(tmp_path, file_path)
+
+
+
+def storedPath(path):
+    """ Path in the form kept in the correlator databases and exchanged between nodes, with forward slashes on
+        every system. The path may come from a node on another system, so both separators are accepted.
+
+    Arguments:
+        path: [str] Path with either separator.
+
+    Return:
+        [str] The path with forward slashes, or the path itself if it is empty or None.
+    """
+
+    if not path:
+        return path
+
+    return pathlib.PureWindowsPath(path).as_posix()
+
+
+
+def localPath(root_path, stored_path):
+    """ Local path of a file whose path relative to a root is kept in the stored form, see storedPath().
+
+    Arguments:
+        root_path: [str] Local root folder.
+        stored_path: [str] Path relative to the root, with forward slashes.
+
+    Return:
+        [str] The local path.
+    """
+
+    if not stored_path:
+        return os.path.join(root_path, stored_path)
+
+    return os.path.join(root_path, str(pathlib.PurePath(stored_path)))
 
 
 

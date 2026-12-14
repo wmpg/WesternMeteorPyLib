@@ -32,6 +32,8 @@ import json
 import logging
 import logging.handlers
 import os
+import pathlib
+import posixpath
 import sqlite3
 import sys
 import time
@@ -39,6 +41,7 @@ from time import sleep
 
 import numpy as np
 
+from wmpl.Utils.OSTools import storedPath, localPath
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 
 
@@ -61,18 +64,18 @@ def splitTrajFilePath(traj_file_path):
             - rel_path: [str] Path relative to the root, with forward slashes, or None.
     """
 
-    parts = traj_file_path.replace('\\', '/').split('/')
+    parts = pathlib.PurePosixPath(storedPath(traj_file_path)).parts
     if 'trajectories' not in parts[:-1]:
         return None, None
 
     # Take the last folder named 'trajectories'
     ind = len(parts) - 2 - parts[:-1][::-1].index('trajectories')
 
-    root_path = '/'.join(parts[:ind])
-    if root_path:
-        root_path += '/'
+    root_path = ""
+    if ind > 0:
+        root_path = posixpath.join(str(pathlib.PurePosixPath(*parts[:ind])), "")
 
-    return root_path, '/'.join(parts[ind:])
+    return root_path, posixpath.join(*parts[ind:])
 
 
 
@@ -87,11 +90,11 @@ def trajPayloadExists(root_path, traj_file_path):
         [bool] True if the trajectory file or its queued phase1 input exists.
     """
 
-    if os.path.isfile(os.path.join(root_path, traj_file_path)):
+    if os.path.isfile(localPath(root_path, traj_file_path)):
         return True
 
     # The phase1 input is named after the trajectory folder
-    phase1_name = os.path.basename(os.path.dirname(traj_file_path.replace('\\', '/'))) + '_trajectory.pickle'
+    phase1_name = pathlib.PurePosixPath(storedPath(traj_file_path)).parent.name + '_trajectory.pickle'
     for name in [phase1_name, phase1_name + '_processing']:
         if os.path.isfile(os.path.join(root_path, 'phase1', name)):
             return True
@@ -892,7 +895,7 @@ class TrajectoryDatabase(object):
                 #   stored relative path back into a file path
                 root_path, new_tr_path = splitTrajFilePath(traj_reduced.traj_file_path)
                 if root_path is None:
-                    root_path, new_tr_path = "", traj_reduced.traj_file_path.replace('\\', '/')
+                    root_path, new_tr_path = "", storedPath(traj_reduced.traj_file_path)
 
                 for rw in rws:
                     db_tr_path = rw[1]
@@ -905,7 +908,7 @@ class TrajectoryDatabase(object):
                     #   Carlo run that shifted jdt_ref, without the database being updated) and this is the
                     #   only copy left, so fall through and point the row at it instead (returning -1 here
                     #   would make the caller delete the only copy)
-                    if os.path.isfile(os.path.join(root_path, db_tr_path)):
+                    if os.path.isfile(localPath(root_path, db_tr_path)):
                         return -1
 
         # A disk scan does not replace another trajectory at the same reference time which is being
@@ -919,7 +922,7 @@ class TrajectoryDatabase(object):
             if rws:
                 root_path, new_tr_path = splitTrajFilePath(traj_reduced.traj_file_path)
                 if root_path is None:
-                    root_path, new_tr_path = "", traj_reduced.traj_file_path.replace('\\', '/')
+                    root_path, new_tr_path = "", storedPath(traj_reduced.traj_file_path)
                 disk_obs = set((getattr(traj_reduced, 'obs_ids', None) or []) \
                     + (getattr(traj_reduced, 'ign_obs_ids', None) or []))
                 for other_id, other_path, other_status, other_obs_json, other_ign_json in rws:
@@ -1236,7 +1239,7 @@ class TrajectoryDatabase(object):
                 for i, x in enumerate(rw)]
             if failed:
                 json_dict = {'jdt_ref': rw[0], 'traj_id': rw[1], \
-                    'traj_file_path': os.path.join(output_dir, rw[2]), \
+                    'traj_file_path': localPath(output_dir, rw[2]), \
                     'participating_stations': json.loads(rw[3]), \
                     'ignored_stations': json.loads(rw[4]), \
                     'radiant_eci_mini': json.loads(rw[5]), \
@@ -1247,7 +1250,7 @@ class TrajectoryDatabase(object):
                     }
             else:
                 json_dict = {'jdt_ref': rw[0], 'traj_id': rw[1], \
-                    'traj_file_path': os.path.join(output_dir, rw[2]), \
+                    'traj_file_path': localPath(output_dir, rw[2]), \
                     'participating_stations': json.loads(rw[3]), \
                     'ignored_stations': json.loads(rw[4]), \
                     'radiant_eci_mini': json.loads(rw[5]), \
@@ -1300,7 +1303,7 @@ class TrajectoryDatabase(object):
         trajs = []
         for rw in rows:
             trajs.append({'jdt_ref': rw[0], 'traj_id': rw[1], \
-                'traj_file_path': os.path.join(output_dir, rw[2]), \
+                'traj_file_path': localPath(output_dir, rw[2]), \
                 'obs_ids': json.loads(rw[3]), 'ign_obs_ids': json.loads(rw[4]), 'cand_id': rw[5]})
         return trajs
 
@@ -1330,7 +1333,7 @@ class TrajectoryDatabase(object):
         trajs = []
         for rw in rows:
             trajs.append({'jdt_ref': rw[0], 'traj_id': rw[1], \
-                'traj_file_path': os.path.join(output_dir, rw[2]), \
+                'traj_file_path': localPath(output_dir, rw[2]), \
                 'obs_ids': json.loads(rw[3] or '[]'), 'ign_obs_ids': json.loads(rw[4] or '[]')})
         return trajs
 
@@ -1616,7 +1619,7 @@ class TrajectoryDatabase(object):
         imp_list = []
         for traj_id, traj_file_path, obs_json, ign_json in rws:
             if (not traj_file_path) or ((folder_name is not None) \
-                and (os.path.basename(os.path.dirname(traj_file_path)) != folder_name)):
+                and (pathlib.PurePosixPath(storedPath(traj_file_path)).parent.name != folder_name)):
                 continue
 
             obs_ids = []

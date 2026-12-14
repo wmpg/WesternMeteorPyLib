@@ -102,7 +102,7 @@ class _TrajReduced(object):
         self.ign_obs_ids = []
         self.cand_id = 'cand_' + traj_id
         self.being_processed = False
-        self.traj_file_path = '/nonexistent/{}.pickle'.format(traj_id)
+        self.traj_file_path = os.path.join(os.sep, 'nonexistent', '{}.pickle'.format(traj_id))
 
 
 

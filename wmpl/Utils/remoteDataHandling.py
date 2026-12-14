@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import shutil
 import tempfile
@@ -762,9 +763,10 @@ class RemoteDataHandler(object):
     def _ensureRemoteDirs(self):
         """ Create standard remote child directories on the parent if they do not exist yet. """
 
-        for pth in ['files', 'files/candidates', 'files/candidates/inprogress', \
-                'files/candidates/processed', 'files/phase1', 'files/phase1/inprogress', \
-                'files/phase1/processed', 'files/trajectories']:
+        rem_dirs = [('files',), ('files', 'candidates'), ('files', 'candidates', 'inprogress'), \
+            ('files', 'candidates', 'processed'), ('files', 'phase1'), ('files', 'phase1', 'inprogress'), \
+            ('files', 'phase1', 'processed'), ('files', 'trajectories')]
+        for pth in [posixpath.join(*parts) for parts in rem_dirs]:
             try:
                 self.sftp_client.mkdir(pth)
                 self.sftp_client.chmod(pth, 0o777)
@@ -796,7 +798,7 @@ class RemoteDataHandler(object):
             fd, tmp_path = tempfile.mkstemp(prefix='wmpl_ver_')
             with os.fdopen(fd, 'w') as f:
                 json.dump(report, f)
-            self.putWithRetry(tmp_path, 'files/{}'.format(SOLVER_VERSION_FILE))
+            self.putWithRetry(tmp_path, posixpath.join('files', SOLVER_VERSION_FILE))
         except Exception:
             pass
         finally:
@@ -813,7 +815,7 @@ class RemoteDataHandler(object):
         min_version = None
         official_repo, official_branch = DEFAULT_OFFICIAL_REPO, DEFAULT_OFFICIAL_BRANCH
         try:
-            with self.sftp_client.open('files/{}'.format(MIN_SOLVER_VERSION_FILE), 'r') as f:
+            with self.sftp_client.open(posixpath.join('files', MIN_SOLVER_VERSION_FILE), 'r') as f:
                 min_lines = f.read().decode('utf-8').split()
             min_version = int(min_lines[0])
             if len(min_lines) >= 3:
@@ -824,7 +826,7 @@ class RemoteDataHandler(object):
         # Read a notice of the parent, which applies only to the code this child reports now
         notice = None
         try:
-            with self.sftp_client.open('files/{}'.format(VERSION_NOTICE_FILE), 'r') as f:
+            with self.sftp_client.open(posixpath.join('files', VERSION_NOTICE_FILE), 'r') as f:
                 notice = f.read().decode('utf-8')
         except Exception:
             notice = None
@@ -977,7 +979,7 @@ class RemoteDataHandler(object):
             fd, tmp_path = tempfile.mkstemp(prefix='wmpl_hb_')
             with os.fdopen(fd, 'w') as f:
                 f.write('{:.0f}\n'.format(time.time()))
-            return self.putWithRetry(tmp_path, 'files/{}'.format(HEARTBEAT_FILE))
+            return self.putWithRetry(tmp_path, posixpath.join('files', HEARTBEAT_FILE))
         except Exception:
             return False
         finally:
@@ -1024,8 +1026,8 @@ class RemoteDataHandler(object):
 
         if not self.sftp_client:
             return False
-        rem_src = 'files/{}/{}'.format(datatype, file_name)
-        rem_dst = 'files/{}/inprogress/{}'.format(datatype, file_name)
+        rem_src = posixpath.join('files', datatype, file_name)
+        rem_dst = posixpath.join('files', datatype, 'inprogress', file_name)
         for attempt in range(max(1, retries)):
             try:
                 self.sftp_client.rename(rem_src, rem_dst)
@@ -1085,8 +1087,8 @@ class RemoteDataHandler(object):
         if not self.getSFTPConnection(verbose=verbose):
             return True
         try:
-            inprog_path = 'files/{}/inprogress/{}'.format(datatype, file_name)
-            top_path = 'files/{}/{}'.format(datatype, file_name)
+            inprog_path = posixpath.join('files', datatype, 'inprogress', file_name)
+            top_path = posixpath.join('files', datatype, file_name)
             for idx, rem_path in enumerate((inprog_path, top_path)):
                 try:
                     self.sftp_client.stat(rem_path)
@@ -1262,7 +1264,7 @@ class RemoteDataHandler(object):
 
         num_received = 0
         try:
-            rem_dir = 'files/{}'.format(datatype)
+            rem_dir = posixpath.join('files', datatype)
             files = self.sftp_client.listdir(rem_dir)
             files = [f for f in files if f.endswith('.pickle')]
             if len(files) == 0:
@@ -1286,7 +1288,7 @@ class RemoteDataHandler(object):
                     self._moveRemoteToInprogressOpen(datatype, trajfile, retries=2)
                     continue
 
-                fullname = '{}/{}'.format(rem_dir, trajfile)
+                fullname = posixpath.join(rem_dir, trajfile)
                 localname = os.path.join(local_dir, trajfile)
                 if verbose:
                     log.info('downloading {} to {}'.format(fullname, localname))
@@ -1452,7 +1454,7 @@ class RemoteDataHandler(object):
                     local_ph1_name = os.path.join(phase1_dir, fil)
                     if os.path.isdir(local_ph1_name):
                         continue
-                    rem_ph1_name = 'files/phase1/{}'.format(fil)
+                    rem_ph1_name = posixpath.join('files', 'phase1', fil)
                     if verbose:
                         log.info('uploading {} to {}'.format(local_ph1_name, rem_ph1_name))
 
@@ -1479,7 +1481,7 @@ class RemoteDataHandler(object):
                     # Flag to indicate whether this specific trajectory upload succeeded
                     traj_success_flag = True
                     traj_basename = os.path.basename(dirpath)
-                    rem_path = 'files/trajectories/{}'.format(traj_basename)
+                    rem_path = posixpath.join('files', 'trajectories', traj_basename)
                     if self.sftp_client is None:
                         self.getSFTPConnection(verbose=verbose)
                     try:
@@ -1491,7 +1493,7 @@ class RemoteDataHandler(object):
                     # Remove the completion marker of an earlier upload of the same folder, so the parent does
                     #   not take the folder while it is being overwritten
                     try:
-                        self.sftp_client.remove("{:s}/{:s}".format(rem_path, UPLOAD_COMPLETE_MARKER))
+                        self.sftp_client.remove(posixpath.join(rem_path, UPLOAD_COMPLETE_MARKER))
                     except Exception:
                         pass
 
@@ -1504,7 +1506,7 @@ class RemoteDataHandler(object):
                             continue
 
                         local_name = os.path.join(dirpath, fil)
-                        rem_file = '{}/{}'.format(rem_path, fil)
+                        rem_file = posixpath.join(rem_path, fil)
 
                         if verbose:
                             log.info('uploading {} to {}'.format(local_name, rem_file))
@@ -1519,8 +1521,8 @@ class RemoteDataHandler(object):
                     if traj_success_flag:
                         marker_name = os.path.join(dirpath, UPLOAD_COMPLETE_MARKER)
                         open(marker_name, 'w').close()
-                        if not self.putWithRetry(marker_name, "{:s}/{:s}".format(rem_path, \
-                            UPLOAD_COMPLETE_MARKER)):
+                        if not self.putWithRetry(marker_name, \
+                            posixpath.join(rem_path, UPLOAD_COMPLETE_MARKER)):
                             traj_success_flag = False
 
                     # Remove the local files if this trajectory uploaded, otherwise hold its receipt back
@@ -1545,7 +1547,7 @@ class RemoteDataHandler(object):
             local_name = os.path.join(db_dir, '{}.db'.format(fname))
 
             if os.path.isfile(local_name):
-                rem_file = 'files/{}-{}.db'.format(fname, uuid_str)
+                rem_file = posixpath.join('files', '{}-{}.db'.format(fname, uuid_str))
 
                 if verbose:
                     log.info('uploading {} to {}'.format(local_name, rem_file))
@@ -1602,7 +1604,7 @@ class RemoteDataHandler(object):
             for local_name in unique_fils:
                 local_full_name = os.path.join(data_dir, 'processed', local_name)
                 local_pending_name = os.path.join(data_dir, local_name)
-                rem_name = 'files/{}/processed/{}'.format(datatype, local_name)
+                rem_name = posixpath.join('files', datatype, 'processed', local_name)
 
                 # Keep receipts for inputs still waiting to be processed locally
                 if not os.path.isfile(local_full_name):
@@ -1624,8 +1626,8 @@ class RemoteDataHandler(object):
 
                 # Remove the remote input from inprogress/ or the top-level queue folder
                 removed_remote = False
-                for rem_src in ('files/{}/inprogress/{}'.format(datatype, local_name), \
-                        'files/{}/{}'.format(datatype, local_name)):
+                for rem_src in (posixpath.join('files', datatype, 'inprogress', local_name), \
+                        posixpath.join('files', datatype, local_name)):
                     try:
                         if self.sftp_client is not None:
                             self.sftp_client.remove(rem_src)
@@ -1676,7 +1678,7 @@ class RemoteDataHandler(object):
             fd, tmp_path = tempfile.mkstemp(prefix='wmpl_stop_')
             with os.fdopen(fd, 'w') as f:
                 f.write('stop')
-            self.sftp_client.put(tmp_path, 'files/stop')
+            self.sftp_client.put(tmp_path, posixpath.join('files', 'stop'))
         except Exception:
             log.warning('unable to set stop flag, parent will continue to assign data')
         finally:
@@ -1702,7 +1704,7 @@ class RemoteDataHandler(object):
         if not self.initialised or not self.getSFTPConnection():
             return
         try:
-            self.sftp_client.remove('files/stop')
+            self.sftp_client.remove(posixpath.join('files', 'stop'))
             log.info('removed stop flag')
         except Exception:
             pass
