@@ -15,7 +15,6 @@ from __future__ import print_function, division, absolute_import
 
 import argparse
 import copy
-import json
 import multiprocessing
 import os
 import time
@@ -26,11 +25,11 @@ import scipy.stats
 
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
-from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
+from wmpl.Rebound.GeocentricRebound import GM_SUN, GeocentricPropagator
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile
 from wmpl.Utils.Math import rotationMatrixZ
 from wmpl.Utils.OSTools import mkdirP
-from wmpl.Utils.Pickling import loadPickle
+from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import cartesian2Geo, eciDateToJ2000, eciToEcef, geodeticHeight, jd2Date, \
     jd2LST
 
@@ -110,8 +109,14 @@ APOGEE_SEARCH_POINTS = 500
 STATION_REJECT_FACTOR = 3.0
 STATION_REJECT_MIN_RMS = 60.0
 
-# Apogee height above which a bound object is a candidate natural object captured by the Earth (km)
-CAPTURED_APOGEE_HT = 50000.0
+# Astronomical unit (km)
+AU_KM = 149597870.7
+
+# Hill radius of the Earth (km), a*(m_Earth/(3*M_Sun))^(1/3) with a = 1 AU, about 0.01 AU
+HILL_RADIUS_EARTH = AU_KM*(GM_EARTH/(3*GM_SUN))**(1.0/3)
+
+# Text of the flag of an object which meets the temporary capture criterion
+CAPTURE_FLAG = "possible temporarily captured object (Granvik et al. 2012)"
 
 # Names of the drag models
 DRAG_MODEL_NAMES = {'constant': "constant K", 'two_values': "two K values", \
@@ -1086,32 +1091,63 @@ def wrapAngleDiff(diff):
 
 
 
-def classifyOrbit(entry, apogee, unbound_fraction):
-    """ Classify the orbit before the atmosphere.
+def keplerianEnergy(pos, vel):
+    """ Geocentric Keplerian energy per unit mass of a state.
 
     Arguments:
-        entry: [dict] Quantities at the entry interface.
-        apogee: [dict] Quantities at the previous apogee, or None.
-        unbound_fraction: [float] Fraction of the Monte Carlo runs which are not bound to the Earth, or None.
+        pos: [ndarray] Position relative to the centre of the Earth (km).
+        vel: [ndarray] Inertial velocity (km/s).
 
     Return:
-        [str] The classification.
+        [float] Energy (km^2/s^2), negative if bound to the Earth.
     """
 
-    if not entry['bound']:
-        text = "not bound to the Earth (heliocentric solution)"
+    return float(0.5*np.dot(vel, vel) - GM_EARTH/np.linalg.norm(pos))
 
-    else:
-        apogee_ht = apogee['apogee_ht'] if apogee is not None else entry['apogee_ht']
-        if apogee_ht < CAPTURED_APOGEE_HT:
-            text = "bound, perigee inside the atmosphere (decaying satellite or debris)"
-        else:
-            text = "bound, long period (natural captured object candidate)"
 
-    if unbound_fraction is not None:
-        text += ", heliocentric solution possible: {:.0f}% of MC runs unbound".format(100*unbound_fraction)
 
-    return text
+def captureCriteria(entry, apogee):
+    """ The quantities of the criterion of a temporary capture by the Earth of Granvik et al. (2012), after
+        Kary & Dones (1996): a negative geocentric Keplerian energy while within three Hill radii of the
+        Earth. The criterion is evaluated at the entry interface and at the previous apogee. Whether the
+        object completed a revolution after a capture from a heliocentric orbit (a temporarily captured
+        orbiter rather than a flyby, Granvik et al. 2012; Shober et al. 2019) needs a backward integration of
+        the capture, which is not done here, so the criterion is also met by an object which has long
+        orbited the Earth.
+
+    Arguments:
+        entry: [dict] Quantities at the entry interface, from stateQuantities().
+        apogee: [dict] Quantities at the previous apogee, or None.
+
+    Return:
+        [dict] The geocentric Keplerian energy at the entry interface 'energy_entry' and at the previous
+            apogee 'energy_apogee' (km^2/s^2, None without it), the distance of the previous apogee from the
+            centre of the Earth 'apogee_distance' (km, the osculating one at the entry interface without it,
+            None if unbound) and in Hill radii 'apogee_hill', whether it is within one and three Hill radii
+            'within_1_hill' and 'within_3_hill', and whether the criterion is met 'met'.
+    """
+
+    out = {'energy_entry': keplerianEnergy(entry['pos'], entry['vel']), 'energy_apogee': None, \
+        'apogee_distance': None, 'apogee_hill': None, 'within_1_hill': None, 'within_3_hill': None, \
+        'met': False}
+
+    if apogee is not None:
+        out['energy_apogee'] = keplerianEnergy(apogee['pos'], apogee['vel'])
+        out['apogee_distance'] = float(np.linalg.norm(apogee['pos']))
+
+    elif entry['e'] < 1:
+        out['apogee_distance'] = float(entry['a']*(1 + entry['e']))
+
+    if out['apogee_distance'] is not None:
+        out['apogee_hill'] = out['apogee_distance']/HILL_RADIUS_EARTH
+        out['within_1_hill'] = bool(out['apogee_hill'] < 1)
+        out['within_3_hill'] = bool(out['apogee_hill'] < 3)
+
+    # Bound at both epochs, and the whole orbit back to the previous apogee within three Hill radii
+    energies = [out['energy_entry']] + ([out['energy_apogee']] if out['energy_apogee'] is not None else [])
+    out['met'] = bool(all([energy < 0 for energy in energies]) and out['within_3_hill'])
+
+    return out
 
 
 
@@ -1161,7 +1197,7 @@ class GeocentricTrajectory(object):
         self.mc_results = []
         self.mc_sigma = {}
         self.unbound_fraction = None
-        self.classification = None
+        self.capture = None
 
 
 
@@ -1447,8 +1483,12 @@ class GeocentricTrajectory(object):
         self.log("Monte Carlo runs...")
         self.monteCarlo()
 
-        self.classification = classifyOrbit(self.nominal['entry'], self.nominal['apogee'], \
-            self.unbound_fraction)
+        # The criterion of a temporary capture, also as the fraction of the Monte Carlo runs which meet it
+        self.capture = captureCriteria(self.nominal['entry'], self.nominal['apogee'])
+        self.capture['mc_fraction'] = None
+        if self.mc_results:
+            self.capture['mc_fraction'] = float(np.mean([captureCriteria(res['entry'], res['apogee'])['met'] \
+                for res in self.mc_results]))
 
         self.runtime = time.time() - t_start
         self.log("Done in {:.1f} s".format(self.runtime))
@@ -1515,7 +1555,7 @@ class GeocentricTrajectory(object):
 
 
     def reportDict(self):
-        """ All reported values in a dictionary which can be written as JSON.
+        """ All reported values in a dictionary.
 
         Return:
             [dict] The values, with the ECI state vectors in J2000 and the Earth-fixed ones.
@@ -1537,7 +1577,8 @@ class GeocentricTrajectory(object):
         beg, end = self.observedPart()
 
         return {
-            'classification': self.classification,
+            'capture': self.capture,
+            'flag': CAPTURE_FLAG if self.capture['met'] else None,
             'drag_model': self.model,
             'bic': {name: float(bic) for name, (_, bic) in self.models.items()},
             'coeffs': self.nominal['coeffs'],
@@ -1571,7 +1612,10 @@ class GeocentricTrajectory(object):
         lines.append("Geocentric trajectory of an object bound to the Earth")
         lines.append("=====================================================")
         lines.append("")
-        lines.append("Classification: {:s}".format(rep['classification']))
+        lines.append("Flag: {:s}".format(rep['flag'] if rep['flag'] is not None else "none"))
+        if rep['unbound_fraction'] is not None:
+            lines.append("Heliocentric solution possible: {:.0f}% of MC runs unbound".format( \
+                100*rep['unbound_fraction']))
         lines.append("")
 
         # Drag model and ballistic coefficient
@@ -1633,13 +1677,31 @@ class GeocentricTrajectory(object):
                 *state['vel_ecef']))
             lines.append("")
 
+        # Temporary capture criterion of Granvik et al. (2012)
+        capture = rep['capture']
+        lines.append("Capture by the Earth (criterion of Granvik et al. 2012: E < 0 within 3 Hill radii)")
+        energy_text = "    Geocentric Keplerian energy E = {:.4f} km^2/s^2 at the entry interface".format( \
+            capture['energy_entry'])
+        if capture['energy_apogee'] is not None:
+            energy_text += ", {:.4f} km^2/s^2 at the previous apogee".format(capture['energy_apogee'])
+        lines.append(energy_text)
+        if capture['apogee_distance'] is not None:
+            lines.append("    Apogee distance = {:.0f} km = {:.4f} Earth Hill radii (R_H = {:.0f} km)" \
+                .format(capture['apogee_distance'], capture['apogee_hill'], HILL_RADIUS_EARTH))
+            lines.append("    Within 1 R_H: {:s}, within 3 R_H: {:s}".format( \
+                "yes" if capture['within_1_hill'] else "no", "yes" if capture['within_3_hill'] else "no"))
+        lines.append("    Criterion met: {:s}".format("yes" if capture['met'] else "no"))
+        if capture['mc_fraction'] is not None:
+            lines.append("    MC runs which meet the criterion: {:.0f}%".format(100*capture['mc_fraction']))
+        lines.append("    The criterion is also met by an object which has long orbited the Earth. Whether " \
+            + "it was captured from a heliocentric orbit needs a backward integration of the capture " \
+            + "(Granvik et al. 2012; Shober et al. 2019), not done here.")
+        lines.append("")
+
         # Uncertainties
         lines.append("Monte Carlo runs: {:d}".format(rep['mc_runs']))
         lines.append("The uncertainties are those of the measurement noise, the air density model is not " \
             + "varied")
-        if rep['unbound_fraction'] is not None:
-            lines.append("Heliocentric solution possible: {:.0f}% of MC runs unbound".format( \
-                100*rep['unbound_fraction']))
         lines.append("")
 
         # Stations
@@ -1659,14 +1721,14 @@ class GeocentricTrajectory(object):
 
 
     def saveReport(self, dir_path, file_prefix):
-        """ Write the report as text and as JSON.
+        """ Write the report as text, and this object as a pickle, from which the report can be made again.
 
         Arguments:
             dir_path: [str] Output directory.
-            file_prefix: [str] Beginning of the file names.
+            file_prefix: [str] Beginning of the file names, e.g. the time of the event as YYYYMMDD_hhmmss.
 
         Return:
-            (report_path, json_path): [str] Paths of the written files.
+            (report_path, pickle_path): [str] Paths of the written files.
         """
 
         mkdirP(dir_path)
@@ -1675,11 +1737,10 @@ class GeocentricTrajectory(object):
         with open(report_path, 'w') as f:
             f.write(self.reportText())
 
-        json_path = os.path.join(dir_path, file_prefix + "_geocentric.json")
-        with open(json_path, 'w') as f:
-            json.dump(self.reportDict(), f, indent=1)
+        pickle_name = file_prefix + "_geocentric_trajectory.pickle"
+        savePickle(self, dir_path, pickle_name)
 
-        return report_path, json_path
+        return report_path, os.path.join(dir_path, pickle_name)
 
 
 
@@ -1712,13 +1773,13 @@ if __name__ == "__main__":
     ### COMMAND LINE ARGUMENTS
 
     # Init the command line arguments parser
-    arg_parser = argparse.ArgumentParser(description="Solve the trajectory of an object bound to the Earth (a re-entering satellite, debris or a captured natural object) with a path propagated under the gravity of the Earth and the drag of the air, and compute its orbit before the atmosphere.")
+    arg_parser = argparse.ArgumentParser(description="Solve the trajectory of an object bound to the Earth (a re-entering satellite, debris or a captured natural object) with a path propagated under the gravity of the Earth and the drag of the air, starting from the straight-line solution, and compute its orbit before the atmosphere. A text report YYYYMMDD_hhmmss_geocentric_report.txt and the solution YYYYMMDD_hhmmss_geocentric_trajectory.pickle are written; the outputs of the straight-line solver are not changed.")
 
     arg_parser.add_argument('input_paths', nargs='+', metavar='INPUT_PATH', type=str, \
         help="One trajectory pickle of the straight-line solution, or two or more ECSV files.")
 
     arg_parser.add_argument('-o', '--output', metavar='OUTPUT_DIR', type=str, \
-        help="Output directory. The directory of the first input by default.")
+        help="Output directory of the geocentric report and pickle. The directory of the first input by default.")
 
     arg_parser.add_argument('-r', '--mcruns', metavar='MC_RUNS', type=int, default=MC_RUNS, \
         help="Number of Monte Carlo runs. {:d} by default.".format(MC_RUNS))
@@ -1756,8 +1817,8 @@ if __name__ == "__main__":
         output_dir = os.path.dirname(os.path.abspath(cml_args.input_paths[0]))
 
     file_prefix = jd2Date(geo_traj.measurements.jd_ref, dt_obj=True).strftime("%Y%m%d_%H%M%S")
-    report_path, json_path = geo_traj.saveReport(output_dir, file_prefix)
+    report_path, pickle_path = geo_traj.saveReport(output_dir, file_prefix)
 
     print(geo_traj.reportText())
     print("Report written to:", report_path)
-    print("Values written to:", json_path)
+    print("Pickle written to:", pickle_path)

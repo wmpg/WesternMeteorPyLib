@@ -8,14 +8,15 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import copy
-import json
+import os
 
 import numpy as np
 
-from wmpl.Trajectory.GeocentricForces import AtmosphereProfile
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, AtmosphereProfile
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricMeasurements, GeocentricTrajectory, \
-    geocentricElements, stateQuantities
+    captureCriteria, geocentricElements, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import geo2Cartesian, jd2LST
 
 
@@ -50,7 +51,7 @@ def solveReentry(reentry, seed, **kwargs):
 def testSolverRecoversTheOrbitOfADecayingObject(tmp_path):
     """ The solver recovers the speed at the entry interface within 4 formal sigma and the clock offsets of
         the stations within 10 ms, finds the previous apogee of a decaying object, classifies it, and writes
-        a report and a JSON file with all values.
+        a report and a pickle from which the report can be made again.
     """
 
     reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
@@ -64,25 +65,34 @@ def testSolverRecoversTheOrbitOfADecayingObject(tmp_path):
     apogee = geo_traj.nominal['apogee']
     assert apogee is not None
     assert abs(apogee['ht'] - truth['apogee_ht']) < 20.0
-    assert geo_traj.classification.startswith("bound, perigee inside the atmosphere")
-    assert "heliocentric solution possible: 0% of MC runs unbound" in geo_traj.classification
+    # A low orbit bound to the Earth meets the capture criterion, well within one Hill radius
+    assert geo_traj.capture['met']
+    assert geo_traj.capture['energy_entry'] < 0
+    assert geo_traj.capture['apogee_hill'] < 0.01
+    assert geo_traj.unbound_fraction == 0.0
 
-    report_path, json_path = geo_traj.saveReport(str(tmp_path), "test")
+    report_path, pickle_path = geo_traj.saveReport(str(tmp_path), "test")
     text = open(report_path).read()
     for label in ["Mean motion", "Perigee height", "State vector (ECEF)", "State vector (ECI J2000)", \
-        "At the previous apogee", "Flight path angle (ground)", "Drag model"]:
+        "At the previous apogee", "Flight path angle (ground)", "Drag model", "Geocentric Keplerian energy", \
+        "Hill radii", "Flag: possible temporarily captured object (Granvik et al. 2012)", \
+        "Heliocentric solution possible: 0% of MC runs unbound"]:
         assert label in text
 
-    values = json.load(open(json_path))
+    # The pickle loads back and gives the same report
+    loaded = loadPickle(*os.path.split(pickle_path))
+    assert loaded.reportText() == text
+
+    values = loaded.reportDict()
     assert values['entry']['bound']
+    assert len(values['entry']['pos_ecef']) == 3
+    assert values['mc_runs'] == 4
 
     # The total offset added to the times of a station undoes its clock error, relative to the first station
     stations = values['stations']
     for stat in stations:
         expected = -(clock_offsets[stat['station_id']] - clock_offsets[stations[0]['station_id']])
         assert abs(stat['offset'] - stations[0]['offset'] - expected) < 0.01
-    assert len(values['entry']['pos_ecef']) == 3
-    assert values['mc_runs'] == 4
 
 
 
@@ -182,3 +192,30 @@ def testFlightPathAngleIsMeasuredFromTheLocalHorizontal():
     quantities = stateQuantities(pos, 7.5*north, jd)
 
     assert abs(quantities['entry_angle']) < 1e-3
+
+
+
+def testCaptureCriterionOfGranvik():
+    """ The capture criterion of Granvik et al. (2012) is met by a bound orbit within three Hill radii, and
+        not by an unbound one or by a bound one whose apogee is beyond three Hill radii.
+    """
+
+    jd = 2460600.25
+    pos = np.array([6500.0, 0.0, 0.0])
+    v_esc = np.sqrt(2*GM_EARTH/6500.0)
+
+    def _quantities(speed):
+        return stateQuantities(pos, np.array([0.0, speed, 0.0]), jd)
+
+    # Bound, apogee well inside the Hill sphere
+    low = captureCriteria(_quantities(0.95*v_esc), None)
+    assert low['met'] and low['within_1_hill'] and (low['energy_entry'] < 0)
+
+    # Bound, but the apogee is beyond three Hill radii
+    far = captureCriteria(_quantities(0.99999*v_esc), None)
+    assert far['apogee_hill'] > 3
+    assert not far['met']
+
+    # Unbound
+    unbound = captureCriteria(_quantities(1.01*v_esc), None)
+    assert (unbound['energy_entry'] > 0) and (unbound['apogee_distance'] is None) and (not unbound['met'])

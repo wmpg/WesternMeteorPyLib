@@ -35,8 +35,9 @@ or from ECSV files, which are solved with the normal solver first:
 python -m wmpl.Trajectory.GeocentricTrajectory /path/to/*.ecsv --cores 8
 ```
 
-The report is written next to the input, as `<date>_<time>_geocentric_report.txt`, together with all
-values in `<date>_<time>_geocentric.json`.
+The report is written next to the input, as `<date>_<time>_geocentric_report.txt`, together with the
+solution as `<date>_<time>_geocentric_trajectory.pickle`. The outputs of the straight-line solver for the same
+event are not changed: the geocentric solver starts from them and does not replace them.
 
 REBOUND and REBOUNDx are needed (`pip install rebound reboundx`). They are not available on Windows and on
 aarch64 Linux.
@@ -103,7 +104,7 @@ python -m wmpl.Trajectory.GeocentricTrajectory INPUT_PATH [INPUT_PATH ...] [opti
 | Option | Meaning |
 | :--- | :--- |
 | `INPUT_PATH` | One trajectory pickle of the normal solver, or two or more ECSV files. |
-| `-o`, `--output` | Output directory. The directory of the first input by default. |
+| `-o`, `--output` | Output directory of the geocentric report and pickle. The directory of the first input by default. |
 | `-r`, `--mcruns` | Number of Monte Carlo runs. 100 by default. |
 | `-c`, `--cores` | Number of processes of the Monte Carlo runs. 1 by default. |
 | `--noapogee` | Do not propagate back to the previous apogee. |
@@ -117,14 +118,20 @@ use several cores for the Monte Carlo.
 
 ## Reading the report
 
-- **Classification.** One of:
-  - "bound, perigee inside the atmosphere (decaying satellite or debris)", if the apogee is below
-    50 000 km;
-  - "bound, long period (natural captured object candidate)", if it is higher;
-  - "not bound to the Earth (heliocentric solution)".
-
-  It is followed by "heliocentric solution possible: N% of MC runs unbound", the fraction of the Monte Carlo
-  runs which are above the escape velocity.
+- **Flag.** "possible temporarily captured object (Granvik et al. 2012)" if the capture criterion below is
+  met, otherwise "none". It is followed by "Heliocentric solution possible: N% of MC runs unbound", the
+  fraction of the Monte Carlo runs which are above the escape velocity. The solver does not decide whether an
+  object is natural or artificial.
+- **Capture by the Earth.** The numbers of the criterion of a temporary capture of Granvik et al. (2012), after
+  Kary & Dones (1996), which Shober et al. (2019) also used for a fireball: a negative geocentric Keplerian
+  energy while within three Hill radii of the Earth (R_H is about 1.5 million km, 0.01 AU). The report gives
+  the energy at the entry interface and at the previous apogee, the apogee distance in km and in Hill radii,
+  whether it is within one and within three Hill radii, and the fraction of the Monte Carlo runs which meet
+  the criterion. Any object which has long orbited the Earth also meets it, satellites included. Granvik et al.
+  (2012) call a captured object an orbiter (TCO) if it completes at least one revolution around the Earth
+  after the capture and a flyby (TCF) otherwise. Telling them apart, and telling either from an object
+  launched from the Earth, needs a backward integration of the capture over years (Shober et al. 2019),
+  which is not done here.
 - **Drag model.** The chosen model, the BIC of all models, and the fitted K values.
 - **Observed part.** The beginning and end of the fitted path, with time, location, height and speed.
 - **At the entry interface (122 km)** and **at the previous apogee.** The speed and flight path angle in the
@@ -170,7 +177,13 @@ entry = geo_traj.nominal['entry']
 print(entry['speed'], entry['perigee_ht'], entry['period'])
 ```
 
-`geo_traj.reportDict()` has all values, as written to the JSON file.
+`geo_traj.reportDict()` has all reported values. The pickle written by the command line loads back with
+`loadPickle()` and makes the same report:
+
+```python
+geo_traj = loadPickle("/path/to", "20261211_235805_geocentric_trajectory.pickle")
+print(geo_traj.reportText())
+```
 
 ---
 
@@ -184,3 +197,14 @@ print(entry['speed'], entry['perigee_ht'], entry['period'])
   applied, with distances to its straight line. Light time is not modelled.
 - The apogee of an orbit close to the escape velocity is poorly determined. The perigee, inclination and
   node are robust.
+
+---
+
+## References
+
+- Granvik, M., Vaubaillon, J., Jedicke, R. (2012). The population of natural Earth satellites. Icarus 218,
+  262-277.
+- Kary, D. M., Dones, L. (1996). Capture statistics of short-period comets: implications for comet D/Shoemaker-
+  Levy 9. Icarus 121, 207-224.
+- Shober, P. M., Jansen-Sturgeon, T., Sansom, E. K., et al. (2019). Identification of a minimoon fireball.
+  The Astronomical Journal 158, 183.
