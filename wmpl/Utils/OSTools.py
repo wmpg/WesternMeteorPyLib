@@ -71,6 +71,101 @@ def writeTextAtomic(file_path, text):
 
 
 
+def fileLockModules():
+    """ Return the modules used for file locks on this system.
+
+    Return:
+        (fcntl, msvcrt): [module or None] The fcntl module on Linux and macOS and the msvcrt module on
+            Windows, None for the one which is not available.
+    """
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    try:
+        import msvcrt
+    except ImportError:
+        msvcrt = None
+
+    return fcntl, msvcrt
+
+
+
+def tryFileLock(lock_file, process_only=False, wait=False):
+    """ Try to take an exclusive lock on an open file. On Linux and macOS this is a flock(), or a POSIX record
+        lock if process_only is True. On Windows the first byte of the file is locked with msvcrt, which is
+        released when the file is closed or the process ends, and is not held by worker processes.
+
+    Arguments:
+        lock_file: [file] Open file to lock.
+
+    Keyword arguments:
+        process_only: [bool] Take a lock which is not inherited by forked worker processes. False by default.
+        wait: [bool] Wait until the lock is free if True, otherwise return at once. False by default.
+
+    Return:
+        [bool] True if the lock was taken.
+    """
+
+    fcntl, msvcrt = fileLockModules()
+
+    if fcntl is not None:
+
+        flags = fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_function = fcntl.lockf if process_only else fcntl.flock
+
+        try:
+            lock_function(lock_file.fileno(), flags)
+            return True
+        except OSError:
+            return False
+
+    # Lock the first byte on Windows, trying again until it is free when waiting
+    while True:
+
+        try:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+
+        except OSError:
+            if not wait:
+                return False
+
+            time.sleep(0.1)
+
+
+
+def releaseFileLock(lock_file, process_only=False):
+    """ Release a lock taken with tryFileLock() and close the file.
+
+    Arguments:
+        lock_file: [file] Locked file.
+
+    Keyword arguments:
+        process_only: [bool] The lock is a process lock. False by default.
+    """
+
+    fcntl, msvcrt = fileLockModules()
+
+    try:
+        if fcntl is not None:
+            if process_only:
+                fcntl.lockf(lock_file.fileno(), fcntl.LOCK_UN)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+        else:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+
+    finally:
+        lock_file.close()
+
+
+
 def lockFile(lock_path, wait=False):
     """ Take an exclusive lock on a file, so that only one process at a time runs a section of code. The lock
         is released when the returned file is closed or the process ends.
@@ -88,15 +183,11 @@ def lockFile(lock_path, wait=False):
             - lock_file: [file] Open lock file to pass to unlockFile(), or None.
     """
 
-    try:
-        import fcntl
-    except ImportError:
+    if fileLockModules() == (None, None):
         return True, None
 
     lock_file = open(lock_path, 'a')
-    try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB))
-    except OSError:
+    if not tryFileLock(lock_file, wait=wait):
         lock_file.close()
         return False, None
 
@@ -114,11 +205,7 @@ def unlockFile(lock_file):
     if lock_file is None:
         return
 
-    try:
-        import fcntl
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-    finally:
-        lock_file.close()
+    releaseFileLock(lock_file)
 
 
 
@@ -140,27 +227,22 @@ def lockFileProcess(lock_path, timeout=0.0):
             - lock_file: [file] Open lock file to pass to unlockFileProcess(), or None.
     """
 
-    try:
-        import fcntl
-    except ImportError:
+    if fileLockModules() == (None, None):
         return True, None
 
     lock_file = open(lock_path, 'a')
     time_end = time.time() + timeout
     while True:
 
-        try:
-            fcntl.lockf(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if tryFileLock(lock_file, process_only=True):
             return True, lock_file
 
-        except OSError:
+        # Give up once the timeout has passed
+        if time.time() >= time_end:
+            lock_file.close()
+            return False, None
 
-            # Give up once the timeout has passed
-            if time.time() >= time_end:
-                lock_file.close()
-                return False, None
-
-            time.sleep(0.5)
+        time.sleep(0.5)
 
 
 
@@ -174,11 +256,7 @@ def unlockFileProcess(lock_file):
     if lock_file is None:
         return
 
-    try:
-        import fcntl
-        fcntl.lockf(lock_file.fileno(), fcntl.LOCK_UN)
-    finally:
-        lock_file.close()
+    releaseFileLock(lock_file, process_only=True)
 
 
 

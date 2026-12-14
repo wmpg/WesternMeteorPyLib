@@ -17,7 +17,6 @@ from wmpl.Utils.OSTools import lockFile, unlockFile, lockFileProcess, unlockFile
 
 
 
-@pytest.mark.skipif(not hasattr(os, 'fork'), reason="needs fork")
 def testLockFileIsExclusive(tmp_path):
     """ A lock taken with lockFile cannot be taken again until it is released. """
 
@@ -39,7 +38,6 @@ def testLockFileIsExclusive(tmp_path):
 
 
 
-@pytest.mark.skipif(not hasattr(os, 'fork'), reason="needs fork")
 def testLockFileWaitsForTheLock(tmp_path):
     """ A lock taken with waiting is given as soon as the other holder releases it. """
 
@@ -61,7 +59,6 @@ def testLockFileWaitsForTheLock(tmp_path):
 
 
 
-@pytest.mark.skipif(not hasattr(os, 'fork'), reason="needs fork")
 def testLockFileProcessWaitsForTheLock(tmp_path):
     """ A process lock held by another process is refused without waiting, and given as soon as the other
         process ends when waiting.
