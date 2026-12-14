@@ -12,8 +12,8 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 
 from wmpl.Utils.Earth import calcTrueObliquity
-from wmpl.Utils.TrajConversions import J2000_JD, ecliptic2RaDec, equatorialCoordPrecession, \
-    raDec2Ecliptic
+from wmpl.Utils.TrajConversions import J2000_JD, altAz2RADec, ecliptic2RaDec, equatorialCoordPrecession, \
+    geo2Cartesian, jd2LST, raDec2AltAz, raDec2ECI, raDec2Ecliptic
 
 
 # Julian date of 2021-02-28
@@ -128,12 +128,117 @@ def testConversionsInvertEachOtherAndStayFinite():
 
 
 
+def testAltAz2RADecBeyondZenithAndAtZenith():
+    """ Check that altAz2RADec keeps the right quadrant for elevations past zenith and stays finite at
+        zenith and nadir.
+    """
+
+    lon = np.radians(175.0)
+
+    for lat_deg in [-41.0, 0.0, 52.0]:
+        lat = np.radians(lat_deg)
+
+        # Elevations past 90 deg must match the reflected direction at (az + pi, pi - el)
+        for az_deg in [0.0, 37.0, 135.0, 260.0]:
+            az = np.radians(az_deg)
+            for el_deg in [91.0, 100.0, 125.0]:
+                el = np.radians(el_deg)
+                ra_over, dec_over = altAz2RADec(az, el, JD, lat, lon)
+                ra_ref, dec_ref = altAz2RADec((az + np.pi)%(2*np.pi), np.pi - el, JD, lat, lon)
+                assert _separationArcsec(ra_over, dec_over, ra_ref, dec_ref) < 1e-6
+
+        # Zenith and nadir must stay finite and point at (LST, lat) and (LST + pi, -lat)
+        lst = np.radians(jd2LST(JD, np.degrees(lon))[0])
+        ra_zen, dec_zen = altAz2RADec(np.radians(40.0), np.pi/2, JD, lat, lon)
+        ra_nad, dec_nad = altAz2RADec(np.radians(40.0), -np.pi/2, JD, lat, lon)
+        assert np.isfinite(ra_zen) and np.isfinite(dec_zen)
+        assert np.isfinite(ra_nad) and np.isfinite(dec_nad)
+        assert _separationArcsec(ra_zen, dec_zen, lst, lat) < 1e-6
+        assert _separationArcsec(ra_nad, dec_nad, (lst + np.pi)%(2*np.pi), -lat) < 1e-6
+
+
+
+def testRaDec2AltAzPolesAndRoundTrip():
+    """ Check that raDec2AltAz handles the celestial poles and near-zenith directions without wrapping or
+        NaNs and inverts altAz2RADec across the sky.
+    """
+
+    lon = np.radians(10.0)
+
+    for lat_deg in [-45.0, 0.0, 45.0]:
+        lat = np.radians(lat_deg)
+        lst = np.radians(jd2LST(JD, np.degrees(lon))[0])
+
+        # Exact north and south celestial poles must give elevation equal to +/-lat and due N/S azimuth
+        az_np, el_np = raDec2AltAz(0.3, np.pi/2, JD, lat, lon)
+        az_sp, el_sp = raDec2AltAz(0.3, -np.pi/2, JD, lat, lon)
+        assert np.isfinite(az_np) and np.isclose(el_np, lat, atol=1e-12)
+        assert np.isfinite(az_sp) and np.isclose(el_sp, -lat, atol=1e-12)
+        assert np.isclose(np.cos(az_np), 1.0, atol=1e-12)
+        assert np.isclose(np.cos(az_sp), -1.0, atol=1e-12)
+
+        # Exact local zenith must not wrap past +1 into -pi/2
+        az_z, el_z = raDec2AltAz(lst, lat, JD, lat, lon)
+        assert np.isfinite(az_z) and np.isclose(el_z, np.pi/2, atol=1e-7)
+
+        # Round-trip altAz -> RADec -> altAz -> RADec across all quadrants
+        for az_deg in [15.0, 110.0, 210.0, 325.0]:
+            for el_deg in [-30.0, 0.0, 25.0, 80.0]:
+                ra1, dec1 = altAz2RADec(np.radians(az_deg), np.radians(el_deg), JD, lat, lon)
+                az2, el2 = raDec2AltAz(ra1, dec1, JD, lat, lon)
+                ra2, dec2 = altAz2RADec(az2, el2, JD, lat, lon)
+                assert _separationArcsec(ra1, dec1, ra2, dec2) < 1e-6
+
+
+
+def testCalcSpatialResidualAscendingEarthgrazer():
+    """ Check that calcSpatialResidual resolves horizontal and vertical offsets into a right-handed frame
+        when an ascending Earthgrazer has a negative local radiant elevation.
+    """
+
+    from wmpl.Trajectory.Trajectory import calcSpatialResidual
+
+    lat = np.radians(-41.0)
+    lon = np.radians(175.0)
+    state_vect = np.array(geo2Cartesian(lat, lon, 95000.0, JD))
+
+    # Test ascending (el < 0), level, descending (el > 0), and vertical (el = 90 deg) radiants
+    for az_deg, el_deg in [(37.0, -5.0), (220.0, -25.0), (110.0, 0.0), (37.0, 25.0), (0.0, 90.0)]:
+        azx = np.radians(az_deg)
+        elx = np.radians(el_deg)
+        ra_x, dec_x = altAz2RADec(azx, elx, JD, lat, lon)
+        hx_eci = np.array(raDec2ECI(ra_x, dec_x))
+
+        # Construct the true right-handed (x, y, z) basis via cross product
+        azy = (azx - np.pi/2.0)%(2*np.pi)
+        ra_y, dec_y = altAz2RADec(azy, 0.0, JD, lat, lon)
+        hy_eci = np.array(raDec2ECI(ra_y, dec_y))
+        vz_eci = np.cross(hx_eci, hy_eci)
+
+        # Place a line of sight orthogonal to both hx_eci and the offset so CPA sits at +50 m H, +120 m V
+        h_true = 50.0
+        v_true = 120.0
+        obs_cpa = state_vect + h_true*hy_eci + v_true*vz_eci
+        los_dir = -v_true*hy_eci + h_true*vz_eci
+        los_dir = los_dir/np.linalg.norm(los_dir)
+        stat = obs_cpa - 100000.0*los_dir
+        meas = los_dir
+
+        hres, vres = calcSpatialResidual(JD, JD, state_vect, hx_eci, stat, meas, gravity=False)
+
+        assert np.isclose(np.hypot(hres, vres), np.hypot(h_true, v_true), atol=1e-6)
+        assert np.isclose(hres, h_true, atol=1e-6)
+        assert np.isclose(vres, v_true, atol=1e-6)
+
+
+
 
 if __name__ == "__main__":
 
     # Run all tests
     test_list = [testPrecessionKeepsTheNorthPole, testEclipticPolesKeepTheirSign, \
-        testConversionsInvertEachOtherAndStayFinite]
+        testConversionsInvertEachOtherAndStayFinite, testAltAz2RADecBeyondZenithAndAtZenith, \
+        testRaDec2AltAzPolesAndRoundTrip, testCalcSpatialResidualAscendingEarthgrazer]
 
     for test in test_list:
         test()

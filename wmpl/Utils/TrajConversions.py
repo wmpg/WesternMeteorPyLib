@@ -714,17 +714,19 @@ def altAz2RADec(azim, elev, jd, lat, lon):
             dec: [float] declination (radians)
     """
     
-    # Calculate hour angle
-    ha = np.arctan2(-np.sin(azim), np.tan(elev)*np.cos(lat) - np.cos(azim)*np.sin(lat))
+    # Calculate hour angle without dividing by cos(elev) so elevations past zenith keep the right quadrant
+    ha = np.arctan2(-np.sin(azim)*np.cos(elev), \
+        np.sin(elev)*np.cos(lat) - np.cos(elev)*np.cos(azim)*np.sin(lat))
 
     # Calculate Local Sidereal Time
     lst = np.radians(jd2LST(jd, np.degrees(lon))[0])
-    
+
     # Calculate right ascension
     ra = (lst - ha)%(2*np.pi)
 
     # Calculate declination
-    dec = np.arcsin(np.sin(lat)*np.sin(elev) + np.cos(lat)*np.cos(elev)*np.cos(azim))
+    sin_dec = np.clip(np.sin(lat)*np.sin(elev) + np.cos(lat)*np.cos(elev)*np.cos(azim), -1.0, 1.0)
+    dec = np.arcsin(sin_dec)
 
     return ra, dec
 
@@ -759,14 +761,12 @@ def raDec2AltAz(ra, dec, jd, lat, lon):
     # Constrain the hour angle to [-pi, pi] range
     ha = (ha + np.pi)%(2*np.pi) - np.pi
 
-    # Calculate the azimuth
-    azim = np.pi + np.arctan2(np.sin(ha), np.cos(ha)*np.sin(lat) - np.tan(dec)*np.cos(lat))
+    # Calculate azimuth without dividing by cos(dec) so declinations at or past the poles stay defined
+    azim = (np.pi + np.arctan2(np.sin(ha)*np.cos(dec), \
+        np.cos(ha)*np.cos(dec)*np.sin(lat) - np.sin(dec)*np.cos(lat)))%(2*np.pi)
 
-    # Calculate the sine of elevation
-    sin_elev = np.sin(lat)*np.sin(dec) + np.cos(lat)*np.cos(dec)*np.cos(ha)
-
-    # Wrap the sine of elevation in the [-1, +1] range
-    sin_elev = (sin_elev + 1)%2 - 1
+    # Calculate the sine of elevation and clamp to [-1, 1] against rounding at the zenith or nadir
+    sin_elev = np.clip(np.sin(lat)*np.sin(dec) + np.cos(lat)*np.cos(dec)*np.cos(ha), -1.0, 1.0)
 
     elev = np.arcsin(sin_elev)
 
