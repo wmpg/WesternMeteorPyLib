@@ -369,7 +369,7 @@ class ObservationsDatabase(object):
                     archdb = ObservationsDatabase(db_path, archdb_name)
                     archdb.closeObsDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
-                    self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
+                    self.dbhandle.execute("attach database ? as archdb", (archdb_fullname,))
 
                     # Check the table exists before trying to copy from it
                     res = self.dbhandle.execute("SELECT count(name) FROM archdb.sqlite_master WHERE " \
@@ -532,7 +532,7 @@ class ObservationsDatabase(object):
 
         for retry in range(10):
             try:
-                self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
+                self.dbhandle.execute("attach database ? as sourcedb", (source_db_path,))
                 rws = self.dbhandle.execute("SELECT count(name) FROM sourcedb.sqlite_master WHERE " \
                     "name='paired_obs'").fetchall()
                 if rws[0][0] == 0:
@@ -1749,7 +1749,7 @@ class TrajectoryDatabase(object):
                     archdb = TrajectoryDatabase(db_path, archdb_name)
                     archdb.closeTrajDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
-                    cur = self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
+                    cur = self.dbhandle.execute("attach database ? as archdb", (archdb_fullname,))
                     traj_where = 'jdt_ref<? and status<>2 and not (status=1 and phase_1_only=1)'
                     for table_name, where_clause in [ \
                             ('trajectories', traj_where), \
@@ -2086,7 +2086,7 @@ class TrajectoryDatabase(object):
 
         for retry in range(10):
             try:
-                self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
+                self.dbhandle.execute("attach database ? as sourcedb", (source_db_path,))
 
                 # Check and insert in one write transaction, so a concurrent merge cannot commit a newer
                 #   solution between the checks and the insertion
@@ -2704,7 +2704,7 @@ class CandidateDatabase(object):
                     archdb = CandidateDatabase(db_path, archdb_name, keep=0)
                     archdb.closeCandDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
-                    self.dbhandle.execute("attach database '{}' as archdb".format(archdb_fullname))
+                    self.dbhandle.execute("attach database ? as archdb", (archdb_fullname,))
                     main_cols = [rw[1] for rw in self.dbhandle.execute( \
                         'pragma table_info(candidates)').fetchall()]
                     arch_cols = set(rw[1] for rw in self.dbhandle.execute( \
@@ -2827,7 +2827,7 @@ class CandidateDatabase(object):
 
         for retry in range(10):
             try:
-                self.dbhandle.execute("attach database '{}' as sourcedb".format(source_db_path))
+                self.dbhandle.execute("attach database ? as sourcedb", (source_db_path,))
                 try:
                     main_cols = [rw[1] for rw in self.dbhandle.execute( \
                         'pragma table_info(candidates)').fetchall()]

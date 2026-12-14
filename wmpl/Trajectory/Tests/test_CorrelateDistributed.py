@@ -826,6 +826,112 @@ def testReceiptIsSavedBeforeTheRemoteInputIsMoved(tmp_path, monkeypatch):
 
 
 
+def _uploadSimpleSolution(base, home, traj_id, longname, jdt_ref, obs_ids):
+    """ Put a simple solution of a child into its folder on the parent as the child uploads it: the database
+        snapshot with the trajectory row, the observations snapshot, the trajectory folder and the phase1
+        input.
+
+    Arguments:
+        base: [str] Base folder of the test.
+        home: [str] Home folder of the child on the parent.
+        traj_id: [str] Trajectory ID.
+        longname: [str] Name of the trajectory folder.
+        jdt_ref: [float] Reference Julian date.
+        obs_ids: [list] Observation IDs of the trajectory.
+
+    Return:
+        [str] Path of the uploaded trajectory database snapshot.
+    """
+
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
+        '20261201_000000_trajectory.pickle')
+    traj = _fakeTraj(traj_id, longname, jdt_ref, obs_ids=obs_ids)
+
+    # The snapshots of the child databases
+    cdb_dir = os.path.join(base, 'cdb_' + traj_id)
+    os.makedirs(cdb_dir)
+    cdb = TrajectoryDatabase(cdb_dir)
+    cdb.dbhandle.execute( \
+        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
+        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt_ref, traj_id, storedPath(rel), 1, \
+        json.dumps(obs_ids), '[]', 1))
+    cdb.closeTrajDatabase()
+    snapshot_path = os.path.join(home, 'files', 'trajectories-x.db')
+    os.rename(os.path.join(cdb_dir, 'trajectories.db'), snapshot_path)
+    odb = ObservationsDatabase(cdb_dir)
+    odb.addPairedObservations(obs_ids, [jdt_ref]*len(obs_ids))
+    odb.closeObsDatabase()
+    os.rename(os.path.join(cdb_dir, 'observations.db'), os.path.join(home, 'files', 'observations-x.db'))
+
+    # The trajectory folder and the phase1 input
+    tdir = os.path.join(home, 'files', 'trajectories', longname)
+    savePickle(traj, tdir, '20261201_000000_trajectory.pickle')
+    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(traj, os.path.join(home, 'files', 'phase1'), longname + '_trajectory.pickle')
+
+    return snapshot_path
+
+
+
+def testSnapshotIsKeptWhenItsObservationsCannotBeMarkedPaired(tmp_path, monkeypatch):
+    """ If the observations of an imported simple solution cannot be marked paired, the snapshot is kept
+        and the next pass marks them, so they are not paired again into another trajectory.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home, 200, 1)])
+    snapshot_path = _uploadSimpleSolution(base, home, 'C', '20261201_000000.000_CA', 2461000.5, \
+        ['a', 'b', 'c'])
+
+    # Writing the paired observations fails once after all its retries
+    real_add = dh.observations_db.addPairedObservations
+    failures = {'n': 1}
+
+    def addPairedOnce(*args, **kwargs):
+        if failures['n'] > 0:
+            failures['n'] -= 1
+            return False
+        return real_add(*args, **kwargs)
+
+    monkeypatch.setattr(dh.observations_db, 'addPairedObservations', addPairedOnce)
+
+    dh.moveUploadedData()
+    assert os.path.isfile(snapshot_path)
+    assert dh.observations_db.checkObsPaired('c') is False
+
+    # The next pass marks them and uses up the snapshot
+    dh.moveUploadedData()
+    assert dh.observations_db.checkObsPaired('c') is True
+    assert not os.path.isfile(snapshot_path)
+    assert dh.trajectory_db.getTrajStatus('C') == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testSnapshotInAFolderWithAnApostropheIsImported(tmp_path):
+    """ A database snapshot whose path contains an apostrophe is attached and imported. """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, "o'brien")
+    dh = _makeParent(base, [("o'brien", home, 200, 1)])
+    snapshot_path = _uploadSimpleSolution(base, home, 'C', '20261201_000000.000_CA', 2461000.5, \
+        ['a', 'b', 'c'])
+
+    dh.moveUploadedData()
+    assert not os.path.isfile(snapshot_path)
+    assert dh.trajectory_db.getTrajStatus('C') == 1
+    assert dh.observations_db.checkObsPaired('c') is True
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
     """ Rejected child rows never install folders/phase1/obs, a child extension held back by a live claim
         on the older solution is imported once the claim ends, and concurrent parent importers claim

@@ -3753,12 +3753,24 @@ class RMSDataHandle(object):
                     # Mark only the observations of accepted child trajectories as paired, and release any
                     #   observations dropped from parent rows overwritten during the merge
                     merged_obs = getattr(self.trajectory_db, 'merged_obs', [])
+                    paired_ok = True
                     if merged_obs and (self.observations_db is not None):
-                        self.observations_db.addPairedObservations([obs_id for obs_id, _ in merged_obs], \
-                            [jdt_ref for _, jdt_ref in merged_obs])
+                        paired_ok = self.observations_db.addPairedObservations( \
+                            [obs_id for obs_id, _ in merged_obs], [jdt_ref for _, jdt_ref in merged_obs])
                     replaced_obs = getattr(self.trajectory_db, 'replaced_obs_ids', None)
                     if replaced_obs:
                         self.releaseUnusedObservations(list(replaced_obs))
+
+                    # Keep the whole snapshot if its observations could not be marked paired, so the next
+                    #   pass merges it again and marks them
+                    if not paired_ok:
+                        log.warning("unable to mark the observations of {:s} as paired, keeping it for the " \
+                            "next pass".format(os.path.basename(trajdb_path)))
+                        try:
+                            os.rename(claim_db, trajdb_path)
+                        except OSError:
+                            pass
+                        continue
 
                     # Keep only the rows held back by a live claim in the snapshot, to merge them once the
                     #   claim ends

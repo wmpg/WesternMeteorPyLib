@@ -771,14 +771,14 @@ def testSafeDetachDatabaseDetachesTheNameItIsGiven():
         (cdb, os.path.join(dbloc, 'test_mc.db'))]:
 
         for name in ['sourcedb', 'archdb']:
-            db.dbhandle.execute("attach database '{:s}' as {:s}".format(other, name))
+            db.dbhandle.execute("attach database ? as {:s}".format(name), (other,))
             assert name in attached(db)
 
             db.safeDetachDatabase(name)
             assert attached(db) == ['main'], '{:s} was not detached'.format(name)
 
             # The point of detaching: the same name has to be usable again
-            db.dbhandle.execute("attach database '{:s}' as {:s}".format(other, name))
+            db.dbhandle.execute("attach database ? as {:s}".format(name), (other,))
             db.safeDetachDatabase(name)
             assert attached(db) == ['main']
 
