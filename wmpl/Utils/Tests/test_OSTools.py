@@ -2,12 +2,16 @@
 
 from __future__ import print_function, division, absolute_import
 
+import datetime
+import gzip
+import logging
+import logging.handlers
 import os
 import threading
 import time
 
 from wmpl.Utils.OSTools import lockFile, unlockFile, safeCopyOrMove, writeTextAtomic, fileNameTime, \
-    ProgressPrinter
+    ProgressPrinter, cleanOldFiles, gzipFile, gzipNamer, gzipRotator
 
 
 
@@ -177,3 +181,129 @@ def testProgressPrinterPrintsLinesWhenNotATerminal():
     assert stream.text.count("\n") == 1
     assert "\r" not in stream.text
     assert stream.text.startswith("Purging: 2 files, ")
+
+
+
+def writeFileWithAge(file_path, text, age_days, time_now):
+    """ Write a text file and set its modification time to the given age.
+
+    Arguments:
+        file_path: [str] Path to the file.
+        text: [str] Content of the file.
+        age_days: [float] Age of the file (days).
+        time_now: [float] Unix time the age is counted from.
+    """
+
+    with open(file_path, 'w') as f:
+        f.write(text)
+
+    file_time = time_now - age_days*86400
+    os.utime(file_path, (file_time, file_time))
+
+
+
+def waitForFile(file_path, timeout=10.0):
+    """ Wait until a file exists.
+
+    Arguments:
+        file_path: [str] Path to the file.
+
+    Keyword arguments:
+        timeout: [float] Longest time to wait (s). 10 by default.
+
+    Return:
+        [bool] True if the file exists.
+    """
+
+    time_end = time.time() + timeout
+    while (not os.path.exists(file_path)) and (time.time() < time_end):
+        time.sleep(0.05)
+
+    return os.path.exists(file_path)
+
+
+
+def testGzipFileCompressesAndKeepsTheModificationTime(tmp_path):
+    """ The compressed file has the same content and modification time, and the original is removed. """
+
+    time_now = time.time()
+    file_path = os.path.join(str(tmp_path), "correlate_rms_x.log.2026-12-10")
+    writeFileWithAge(file_path, "line\n"*1000, 3, time_now)
+
+    assert gzipFile(file_path)
+
+    assert not os.path.exists(file_path)
+    with gzip.open(file_path + ".gz", 'rt') as f:
+        assert f.read() == "line\n"*1000
+    assert abs(os.stat(file_path + ".gz").st_mtime - (time_now - 3*86400)) < 1
+    assert os.listdir(str(tmp_path)) == ["correlate_rms_x.log.2026-12-10.gz"]
+
+    # A file which does not exist is not compressed
+    assert not gzipFile(os.path.join(str(tmp_path), "missing.log"))
+
+
+
+def testCleanOldFilesDeletesOldAndListsRotatedLogs(tmp_path):
+    """ Logs older than the limit are deleted, recent rotated logs older than a day are listed for
+        compression, and files written in the last day are not touched.
+    """
+
+    dir_path = str(tmp_path)
+    time_now = time.time()
+    ages = {
+        "correlate_rms_a.log": 10,
+        "correlate_rms_a.log.2026-12-01.gz": 9,
+        "correlate_rms_b.log.2026-12-02": 8,
+        "correlate_rms_b.log.2026-12-10": 3,
+        "correlate_rms_b.log.2026-12-11.gz": 2,
+        "correlate_rms_c.log.2026-12-13": 0.5,
+        "correlate_rms_c.log": 0.1,
+        "other.log": 30,
+        }
+    for name, age in ages.items():
+        writeFileWithAge(os.path.join(dir_path, name), "x"*100, age, time_now)
+
+    n_deleted, bytes_freed, compress_list = cleanOldFiles(dir_path, "correlate_rms_*.log*", 7, \
+        compress_pattern="correlate_rms_*.log.????-??-??", time_now=time_now)
+
+    assert n_deleted == 3
+    assert bytes_freed == 300
+    assert compress_list == [os.path.join(dir_path, "correlate_rms_b.log.2026-12-10")]
+    assert sorted(os.listdir(dir_path)) == ["correlate_rms_b.log.2026-12-10", \
+        "correlate_rms_b.log.2026-12-11.gz", "correlate_rms_c.log", "correlate_rms_c.log.2026-12-13", \
+        "other.log"]
+
+
+
+def testRotatedLogIsCompressedAndOldOnesDeleted(tmp_path):
+    """ A log handler with gzipNamer and gzipRotator writes the rotated log compressed and keeps only the
+        given number of rotated logs.
+    """
+
+    log_path = os.path.join(str(tmp_path), "correlate_rms_x.log")
+    handler = logging.handlers.TimedRotatingFileHandler(log_path, when="midnight", backupCount=2)
+    handler.namer = gzipNamer
+    handler.rotator = gzipRotator
+
+    logger = logging.getLogger("test_gzip_rotator")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+
+    try:
+        for day in range(1, 5):
+            logger.info("day {:d}".format(day))
+
+            # Roll over as at the midnight after the given day, whose date names the rotated file
+            handler.rolloverAt = datetime.datetime(2026, 12, day + 1).timestamp()
+            handler.doRollover()
+            assert waitForFile("{:s}.2026-12-0{:d}.gz".format(log_path, day))
+
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    names = sorted(os.listdir(str(tmp_path)))
+    assert names == ["correlate_rms_x.log", "correlate_rms_x.log.2026-12-03.gz", \
+        "correlate_rms_x.log.2026-12-04.gz"]
+    with gzip.open(os.path.join(str(tmp_path), "correlate_rms_x.log.2026-12-04.gz"), 'rt') as f:
+        assert f.read() == "day 4\n"
