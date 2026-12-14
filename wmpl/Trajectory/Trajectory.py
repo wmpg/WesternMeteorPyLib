@@ -3058,7 +3058,7 @@ def _MCTrajSolve(params):
 
     i, traj, observations = params
 
-    # Note: as this is in a spawned or forked child process, no logger is available
+    # NOTE: as this is in a spawned or forked child process, no logger is available
     print('Run No. {}'.format(i + 1))
 
     # Clear nominal solution fields so a failed MC run is never mistaken for a valid clone of traj
