@@ -13,7 +13,7 @@ import scipy.integrate
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, R_EQ_EARTH, AtmosphereProfile, \
-    perturbingAccelerationScalar, totalAcceleration
+    dragAcceleration, dragAccelerationScalar, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import geocentricElements
 from wmpl.Utils.TrajConversions import geodeticHeight
 
@@ -54,15 +54,14 @@ def reentryState(speed=7.6, gamma=1.0):
 
 
 
-def testScalarAccelerationMatchesTheVectorOne(atmosphere):
-    """ The fast scalar acceleration equals the vector one without the central term. """
+def testScalarDragMatchesTheVectorOne(atmosphere):
+    """ The fast scalar drag acceleration equals the vector one. """
 
     pos, vel = reentryState()
     for ht in [122.0, 90.0, 60.0]:
         pos_ht = pos*(R_EQ_EARTH + ht)/np.linalg.norm(pos)
-        expected = totalAcceleration(pos_ht, vel, beta=50.0, atmosphere=atmosphere) \
-            + GM_EARTH*pos_ht/np.linalg.norm(pos_ht)**3
-        scalar = perturbingAccelerationScalar(*pos_ht, *vel, beta=50.0, atmosphere=atmosphere)
+        expected = dragAcceleration(pos_ht, vel, 50.0, atmosphere)
+        scalar = dragAccelerationScalar(*pos_ht, *vel, 50.0, atmosphere)
 
         assert np.allclose(scalar, expected, rtol=1e-9, atol=1e-15)
 
@@ -76,10 +75,12 @@ def testReboundAgreesWithAnIndependentIntegration(atmosphere):
     pos, vel = reentryState()
     times = np.linspace(-60.0, 240.0, 301)
 
-    prop_pos, _ = GeocentricPropagator(atmosphere=atmosphere, beta=100.0).statesAtTimes(pos, vel, 0.0, times)
+    prop = GeocentricPropagator(atmosphere=atmosphere, ballistic_coeff=0.005)
+    prop_pos, _ = prop.statesAtTimes(pos, vel, 0.0, times)
 
     def _derivative(t, y):
-        return np.concatenate([y[3:], totalAcceleration(y[:3], y[3:], beta=100.0, atmosphere=atmosphere)])
+        return np.concatenate([y[3:], totalAcceleration(y[:3], y[3:], ballistic_coeff=0.005, \
+            atmosphere=atmosphere)])
 
     forward = scipy.integrate.solve_ivp(_derivative, (0.0, 240.0), np.concatenate([pos, vel]), \
         method='DOP853', rtol=1e-12, atol=1e-12, dense_output=True)
@@ -101,8 +102,7 @@ def testEnergyAndAngularMomentumAreConservedWithoutDrag():
     vel = np.array([0.0, 6.0, 4.0])
     times = np.linspace(0.0, 6000.0, 7)
 
-    prop = GeocentricPropagator()
-    prop.additionalAcceleration = lambda t, p, v: (0.0, 0.0, 0.0)
+    prop = GeocentricPropagator(harmonics=False)
     prop_pos, prop_vel = prop.statesAtTimes(pos, vel, 0.0, times, step=1000.0)
 
     energy = 0.5*np.sum(prop_vel**2, axis=1) - GM_EARTH/np.linalg.norm(prop_pos, axis=1)
@@ -143,7 +143,7 @@ def testHeightCrossingIsFoundBackward(atmosphere):
     """ Propagating backward from below the entry interface finds the crossing of 122 km. """
 
     pos, vel = reentryState()
-    prop = GeocentricPropagator(atmosphere=atmosphere, beta=100.0)
+    prop = GeocentricPropagator(atmosphere=atmosphere, ballistic_coeff=0.005)
     t_cross, pos_low, vel_low = prop.heightCrossing(pos, vel, 0.0, 100.0, 600.0)
 
     crossing = prop.heightCrossing(pos_low, vel_low, t_cross, 122.0, t_cross - 600.0)

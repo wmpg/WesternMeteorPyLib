@@ -60,14 +60,10 @@ MAX_STATION_POINTS = 750
 #   two components of the noise
 CONVERGED_RMS = 1.5*np.sqrt(2)*MEAS_NOISE
 
-# A more complex model of the ballistic coefficient is chosen only if it lowers the RMS residual by more than
-#   this fraction
-MODEL_SELECTION_GAIN = 0.02
-
 
 
 class GeocentricReentry(object):
-    def __init__(self, lat, lon, azim, gamma, speed, beta, beta_change=None, beta_end=None, \
+    def __init__(self, lat, lon, azim, gamma, speed, ballistic_coeff, coeff_change=None, coeff_end=None, \
         jd_entry=JD_ENTRY):
         """ Propagate an object from the entry interface under the gravity of the Earth and the drag of the
             air.
@@ -78,13 +74,13 @@ class GeocentricReentry(object):
             azim: [float] Azimuth of the direction of motion at the entry point, +E of due N (deg).
             gamma: [float] Angle of the motion below the local horizontal at the entry point (deg).
             speed: [float] Inertial speed at the entry point (km/s).
-            beta: [float] Ballistic coefficient (kg/m^2).
+            ballistic_coeff: [float] Ballistic coefficient K of the drag equation dv/dt = -K*rho*v^2 (m^2/kg).
 
         Keyword arguments:
-            beta_change: [float] If given, the ballistic coefficient is multiplied by this factor at the
+            coeff_change: [float] If given, the ballistic coefficient is multiplied by this factor at the
                 middle of the visible part, as after a fragmentation. None by default.
-            beta_end: [float] If given, the ballistic coefficient decreases linearly over the visible part to
-                this fraction of the initial one, as for an ablating object. None by default.
+            coeff_end: [float] If given, the ballistic coefficient grows linearly over the visible part to
+                this multiple of the initial one, as for an ablating object. None by default.
             jd_entry: [float] Julian date of the entry. JD_ENTRY by default.
         """
 
@@ -105,9 +101,9 @@ class GeocentricReentry(object):
         self.vel_entry = speed*direction
 
         self.atmosphere = AtmosphereProfile(lat_r, lon_r, jd_entry)
-        self.beta = beta
-        self.beta_change = beta_change
-        self.beta_end = beta_end
+        self.ballistic_coeff = ballistic_coeff
+        self.coeff_change = coeff_change
+        self.coeff_end = coeff_end
         self.t_change = np.inf
         self.t_ramp = None
 
@@ -115,29 +111,29 @@ class GeocentricReentry(object):
         self.findVisiblePart()
 
         # With a fragmentation, propagate again with the change at the middle of the visible part
-        if (beta_change is not None) and (self.t_vis_end is not None):
+        if (coeff_change is not None) and (self.t_vis_end is not None):
             self.t_change = 0.5*(self.t_vis_beg + self.t_vis_end)
             self.solution = self.propagate()
             self.findVisiblePart()
 
-        # With ablation, propagate again with the decrease over the visible part found without it
-        if (beta_end is not None) and (self.t_vis_end is not None):
+        # With ablation, propagate again with the growth over the visible part found without it
+        if (coeff_end is not None) and (self.t_vis_end is not None):
             self.t_ramp = (self.t_vis_beg, self.t_vis_end)
             self.solution = self.propagate()
             self.findVisiblePart()
 
 
 
-    def betaAt(self, t):
-        """ Ballistic coefficient at the given time from the entry (kg/m^2). """
+    def ballisticCoeffAt(self, t):
+        """ Ballistic coefficient K at the given time from the entry (m^2/kg). """
 
-        beta = self.beta*(self.beta_change if t >= self.t_change else 1.0)
+        ballistic_coeff = self.ballistic_coeff*(self.coeff_change if t >= self.t_change else 1.0)
 
         if self.t_ramp is not None:
             frac = np.clip((t - self.t_ramp[0])/(self.t_ramp[1] - self.t_ramp[0]), 0.0, 1.0)
-            beta *= 1.0 - frac*(1.0 - self.beta_end)
+            ballistic_coeff *= 1.0 + frac*(self.coeff_end - 1.0)
 
-        return beta
+        return ballistic_coeff
 
 
 
@@ -152,8 +148,8 @@ class GeocentricReentry(object):
         """
 
         def _derivative(t, y):
-            return np.concatenate([y[3:], totalAcceleration(y[:3], y[3:], beta=self.betaAt(t), \
-                atmosphere=self.atmosphere)])
+            return np.concatenate([y[3:], totalAcceleration(y[:3], y[3:], \
+                ballistic_coeff=self.ballisticCoeffAt(t), atmosphere=self.atmosphere)])
 
         def _end(t, y):
             v_rel = y[3:] - OMEGA_EARTH*np.array([-y[1], y[0], 0.0])
@@ -395,7 +391,7 @@ def solveStraight(traj):
 
 
 
-def solveCurved(measurements, atmosphere, init_pos, init_vel, n_beta, ablation=False):
+def solveCurved(measurements, atmosphere, init_pos, init_vel, n_coeff, ablation=False):
     """ Methods b) and c): the fit of the propagated path, extrapolated back to the entry interface.
 
     Arguments:
@@ -403,24 +399,26 @@ def solveCurved(measurements, atmosphere, init_pos, init_vel, n_beta, ablation=F
         atmosphere: [AtmosphereProfile] Air density profile of the fit.
         init_pos: [ndarray] Initial position at the earliest measurement (km).
         init_vel: [ndarray] Initial velocity (km/s).
-        n_beta: [int] Number of values of the ballistic coefficient.
+        n_coeff: [int] Number of values of the ballistic coefficient.
 
     Keyword arguments:
         ablation: [bool] Fit a ballistic coefficient which changes by ablation. False by default.
 
     Return:
-        [dict] Elements and speed at the entry interface, fitted ballistic coefficients, RMS of the residuals
-            (arcsec) and runtime (s), or None if the fitted path does not reach the entry interface.
+        [dict] Elements and speed at the entry interface, fitted ballistic coefficients (m^2/kg), RMS of the
+            residuals (arcsec), Bayesian information criterion and runtime (s), or None if the fitted path
+            does not reach the entry interface.
     """
 
-    fit = GeocentricFit(measurements, atmosphere, n_beta=n_beta, ablation=ablation).fit(init_pos, init_vel)
+    fit = GeocentricFit(measurements, atmosphere, n_coeff=n_coeff, ablation=ablation).fit(init_pos, init_vel)
     entry = fit.entryState()
     if entry is None:
         return None
 
     _, pos, vel = entry
     elem = geocentricElements(pos, vel)
-    elem['betas'] = [float(b) for b in fit.unpack(fit.params)[2]]
+    elem['coeffs'] = [float(k) for k in fit.unpack(fit.params)[2]]
+    elem['bic'] = float(fit.bic())
     elem['res_rms'] = float(np.degrees(np.sqrt(np.mean(fit.stationResidualsRMS(fit.params)**2)))*3600)
     elem['runtime'] = fit.runtime
     elem['n_evaluations'] = fit.n_evaluations
@@ -434,8 +432,8 @@ def runCase(case):
     """ Simulate one re-entry and solve it with all methods.
 
     Arguments:
-        case: [dict] Parameters of the case: speed (km/s), gamma (deg), beta (kg/m^2), beta_change, n_stations
-            and seed.
+        case: [dict] Parameters of the case: speed (km/s), gamma (deg), ballistic coefficient K
+            'ballistic_coeff' (m^2/kg), 'coeff_change' or 'coeff_end', n_stations and seed.
 
     Return:
         [dict] The case, the true elements and the errors of each method, or a reason why it was skipped.
@@ -444,8 +442,8 @@ def runCase(case):
     rng = np.random.default_rng(case['seed'])
     lat, lon, azim = rng.uniform(-50.0, 50.0), rng.uniform(-180.0, 180.0), rng.uniform(0.0, 360.0)
 
-    reentry = GeocentricReentry(lat, lon, azim, case['gamma'], case['speed'], case['beta'], \
-        beta_change=case.get('beta_change'), beta_end=case.get('beta_end'))
+    reentry = GeocentricReentry(lat, lon, azim, case['gamma'], case['speed'], case['ballistic_coeff'], \
+        coeff_change=case.get('coeff_change'), coeff_end=case.get('coeff_end'))
 
     out = dict(case)
     if reentry.t_vis_beg is None:
@@ -487,23 +485,22 @@ def runCase(case):
         out['skipped'] = "straight-line solver failed, no initial state for the curved fit"
         return out
 
-    for name, n_beta, ablation in [('b', 1, False), ('c', 2, False), ('d', 1, True)]:
+    for name, n_coeff, ablation in [('b', 1, False), ('c', 2, False), ('d', 1, True)]:
         try:
-            curved = solveCurved(measurements, atmosphere, init_pos, init_vel, n_beta, ablation=ablation)
+            curved = solveCurved(measurements, atmosphere, init_pos, init_vel, n_coeff, ablation=ablation)
             if curved is None:
                 out[name] = {'error': "the fitted path does not reach the entry interface"}
                 continue
             out[name] = elementErrors(curved, truth)
-            for key in ['betas', 'res_rms', 'runtime', 'n_evaluations', 't_switch']:
+            for key in ['coeffs', 'res_rms', 'bic', 'runtime', 'n_evaluations', 't_switch']:
                 out[name][key] = curved[key]
         except Exception as e:
             out[name] = {'error': repr(e)}
 
-    # Choose the simplest curved model whose residuals are not clearly worse than those of the best one
+    # Choose the curved model with the lowest Bayesian information criterion
     fitted = [name for name in ['b', 'd', 'c'] if 'error' not in out[name]]
     if fitted:
-        best_rms = min([out[name]['res_rms'] for name in fitted])
-        chosen = [name for name in fitted if out[name]['res_rms'] <= (1 + MODEL_SELECTION_GAIN)*best_rms][0]
+        chosen = min(fitted, key=lambda name: out[name]['bic'])
         out['auto'] = dict(out[chosen])
         out['auto']['model'] = chosen
 
@@ -523,32 +520,33 @@ def caseGrid(quick=False):
 
     speeds = [7.6, 9.5, 10.8]
     gammas = [0.5, 3.0, 15.0, 30.0]
-    betas = [10.0, 100.0, 1000.0]
+    coeffs = [0.05, 0.005, 0.0005]
 
     if quick:
-        speeds, gammas, betas = [7.6], [3.0, 30.0], [100.0]
+        speeds, gammas, coeffs = [7.6], [3.0, 30.0], [0.005]
 
     cases = []
     seed = 1
-    for speed, gamma, beta in itertools.product(speeds, gammas, betas):
+    for speed, gamma, ballistic_coeff in itertools.product(speeds, gammas, coeffs):
         n_stations = 2 + seed%5
-        cases.append({'speed': speed, 'gamma': gamma, 'beta': beta, 'beta_change': None, \
+        cases.append({'speed': speed, 'gamma': gamma, 'ballistic_coeff': ballistic_coeff, \
             'n_stations': n_stations, 'seed': seed})
         seed += 1
 
-    # Objects which fragment in the middle of the visible part, and ablating objects which lose 70% of their
-    #   ballistic coefficient over the visible part
+    # Objects which fragment in the middle of the visible part, so the ballistic coefficient triples, and
+    #   ablating objects whose ballistic coefficient grows to three times the initial one over the visible
+    #   part
     if not quick:
-        for speed, gamma, beta in itertools.product(speeds, [3.0, 15.0], betas):
+        for speed, gamma, ballistic_coeff in itertools.product(speeds, [3.0, 15.0], coeffs):
             n_stations = 2 + seed%5
-            cases.append({'speed': speed, 'gamma': gamma, 'beta': beta, 'beta_change': 0.3, \
-                'n_stations': n_stations, 'seed': seed})
+            cases.append({'speed': speed, 'gamma': gamma, 'ballistic_coeff': ballistic_coeff, \
+                'coeff_change': 3.0, 'n_stations': n_stations, 'seed': seed})
             seed += 1
 
-        for speed, gamma, beta in itertools.product(speeds, [3.0, 15.0], [10.0, 100.0]):
+        for speed, gamma, ballistic_coeff in itertools.product(speeds, [3.0, 15.0], [0.05, 0.005]):
             n_stations = 2 + seed%5
-            cases.append({'speed': speed, 'gamma': gamma, 'beta': beta, 'beta_end': 0.3, \
-                'n_stations': n_stations, 'seed': seed})
+            cases.append({'speed': speed, 'gamma': gamma, 'ballistic_coeff': ballistic_coeff, \
+                'coeff_end': 3.0, 'n_stations': n_stations, 'seed': seed})
             seed += 1
 
     return cases
@@ -569,8 +567,9 @@ def summaryTable(results):
         ('apogee_ht', "apogee height (km)"), ('i', "inclination (deg)"), ('node', "node (deg)"), \
         ('period', "period (min)"), ('runtime', "runtime (s)")]
 
-    lines = ["| Quantity | a) straight line | b) curved, constant beta | c) curved, two betas " \
-        + "| d) curved, ablating beta | auto (b, d or c) |", "| :--- | ---: | ---: | ---: | ---: | ---: |"]
+    lines = ["| Quantity | a) straight line | b) curved, constant K | c) curved, two K values " \
+        + "| d) curved, K changing along the track | auto (b, c or d by BIC) |", \
+        "| :--- | ---: | ---: | ---: | ---: | ---: |"]
 
     for key, label in keys:
         cells = []
@@ -631,10 +630,10 @@ def breakdownTable(results, group_key, method_keys=('a', 'b', 'c', 'd', 'auto'))
 def caseType(res):
     """ Name of the type of a simulated object: 'constant', 'fragmenting' or 'ablating'. """
 
-    if res.get('beta_change') is not None:
+    if res.get('coeff_change') is not None:
         return 'fragmenting'
 
-    if res.get('beta_end') is not None:
+    if res.get('coeff_end') is not None:
         return 'ablating'
 
     return 'constant'
@@ -675,7 +674,7 @@ compare the methods which recover their speed and orbit before the atmosphere.")
     print()
     print(breakdownTable(solved, 'speed'))
     print()
-    print(breakdownTable(solved, 'beta'))
+    print(breakdownTable(solved, 'ballistic_coeff'))
     print()
     print(breakdownTable(solved, 'type'))
     print()

@@ -130,13 +130,15 @@ class AtmosphereProfile(object):
 
 
 
-def dragAcceleration(pos, vel, beta, atmosphere):
-    """ Compute the acceleration by the drag of the air, which rotates with the Earth.
+def dragAcceleration(pos, vel, ballistic_coeff, atmosphere):
+    """ Compute the acceleration by the drag of the air, which rotates with the Earth, from the drag equation
+        dv/dt = -K*rho*v^2 with the ballistic coefficient K = C_d*A/(2*m) (as in wmpl.Utils.Physics and
+        Docs/DragFit.md).
 
     Arguments:
         pos: [ndarray] Positions relative to the centre of the Earth (km), shape (3,) or (N, 3).
         vel: [ndarray] Inertial velocities (km/s), same shape.
-        beta: [float or ndarray] Ballistic coefficient m/(C_d A) (kg/m^2).
+        ballistic_coeff: [float or ndarray] Ballistic coefficient K (m^2/kg).
         atmosphere: [AtmosphereProfile] Air density profile.
 
     Return:
@@ -153,15 +155,15 @@ def dragAcceleration(pos, vel, beta, atmosphere):
 
     rho = atmosphere.density(geodeticHeight(pos))
 
-    # The density is in kg/m^3, the ballistic coefficient in kg/m^2 and the speed in km/s, so the factor 1000
+    # The density is in kg/m^3, the ballistic coefficient in m^2/kg and the speed in km/s, so the factor 1000
     #   converts the acceleration from m/s^2 per (km/s)^2 to km/s^2
-    factor = -0.5*1000.0*rho/np.asarray(beta, dtype=float)
+    factor = -1000.0*rho*np.asarray(ballistic_coeff, dtype=float)
 
     return (factor*v_rel_mag)[..., None]*v_rel
 
 
 
-def totalAcceleration(pos, vel, beta=None, atmosphere=None, j4=True):
+def totalAcceleration(pos, vel, ballistic_coeff=None, atmosphere=None, j4=True):
     """ Compute the acceleration by the gravity of the Earth and the drag of the air.
 
     Arguments:
@@ -169,7 +171,7 @@ def totalAcceleration(pos, vel, beta=None, atmosphere=None, j4=True):
         vel: [ndarray] Inertial velocities (km/s).
 
     Keyword arguments:
-        beta: [float] Ballistic coefficient (kg/m^2). None by default, which means no drag.
+        ballistic_coeff: [float] Ballistic coefficient K (m^2/kg). None by default, which means no drag.
         atmosphere: [AtmosphereProfile] Air density profile. None by default, which means no drag.
         j4: [bool] Include the J4 term of the gravity. True by default.
 
@@ -179,60 +181,35 @@ def totalAcceleration(pos, vel, beta=None, atmosphere=None, j4=True):
 
     acc = gravityAcceleration(pos, j4=j4)
 
-    if (beta is not None) and (atmosphere is not None):
-        acc = acc + dragAcceleration(pos, vel, beta, atmosphere)
+    if (ballistic_coeff is not None) and (atmosphere is not None):
+        acc = acc + dragAcceleration(pos, vel, ballistic_coeff, atmosphere)
 
     return acc
 
 
 
-def perturbingAccelerationScalar(x, y, z, vx, vy, vz, beta=None, atmosphere=None, j4=True):
-    """ Compute the acceleration by the oblateness of the Earth (J2, optionally J4) and the drag of the air on
-        one body, without the central gravity, in plain floats for speed. It gives the same result as
-        totalAcceleration() minus the central term.
+def dragAccelerationScalar(x, y, z, vx, vy, vz, ballistic_coeff, atmosphere):
+    """ Compute the acceleration by the drag of the rotating air on one body, in plain floats for speed. It
+        gives the same result as dragAcceleration().
 
     Arguments:
         x, y, z: [float] Position relative to the centre of the Earth (km).
         vx, vy, vz: [float] Inertial velocity (km/s).
-
-    Keyword arguments:
-        beta: [float] Ballistic coefficient (kg/m^2). None by default, which means no drag.
-        atmosphere: [AtmosphereProfile] Air density profile. None by default, which means no drag.
-        j4: [bool] Include the J4 term of the gravity. True by default.
+        ballistic_coeff: [float] Ballistic coefficient K (m^2/kg).
+        atmosphere: [AtmosphereProfile] Air density profile.
 
     Return:
         (ax, ay, az): [float] Acceleration (km/s^2).
     """
 
-    r2 = x*x + y*y + z*z
-    r = math.sqrt(r2)
-    zr2 = z*z/r2
+    rho = atmosphere.densityScalar(geodeticHeightScalar(x, y, z))
+    if rho <= 0.0:
+        return 0.0, 0.0, 0.0
 
-    # J2 term
-    f2 = 1.5*J2_EARTH*GM_EARTH*R_EQ_EARTH**2/(r2*r2*r)
-    ax = f2*x*(5*zr2 - 1)
-    ay = f2*y*(5*zr2 - 1)
-    az = f2*z*(5*zr2 - 3)
+    # Velocity relative to the air, which rotates with the ground
+    vrx = vx + OMEGA_EARTH*y
+    vry = vy - OMEGA_EARTH*x
+    vrz = vz
+    factor = -1000.0*rho*ballistic_coeff*math.sqrt(vrx*vrx + vry*vry + vrz*vrz)
 
-    # J4 term
-    if j4:
-        f4 = 0.625*J4_EARTH*GM_EARTH*R_EQ_EARTH**4/(r2*r2*r2*r)
-        c_xy = 3 - 42*zr2 + 63*zr2*zr2
-        c_z = 15 - 70*zr2 + 63*zr2*zr2
-        ax += f4*x*c_xy
-        ay += f4*y*c_xy
-        az += f4*z*c_z
-
-    # Drag against the air, which rotates with the ground
-    if (beta is not None) and (atmosphere is not None):
-        rho = atmosphere.densityScalar(geodeticHeightScalar(x, y, z))
-        if rho > 0.0:
-            vrx = vx + OMEGA_EARTH*y
-            vry = vy - OMEGA_EARTH*x
-            vrz = vz
-            factor = -0.5*1000.0*rho/beta*math.sqrt(vrx*vrx + vry*vry + vrz*vrz)
-            ax += factor*vrx
-            ay += factor*vry
-            az += factor*vrz
-
-    return ax, ay, az
+    return factor*vrx, factor*vry, factor*vrz

@@ -26,16 +26,16 @@ ENTRY_INTERFACE_HT = 122.0
 # Scale of the residuals of the robust fit, in units of the noise of a station
 ROBUST_SCALE = 3.0
 
-# Range of the fitted ballistic coefficient (kg/m^2)
-BETA_MIN = 1.0
-BETA_MAX = 1e5
+# Range of the fitted ballistic coefficient K of the drag equation dv/dt = -K*rho*v^2 (m^2/kg)
+K_MIN = 5e-6
+K_MAX = 0.5
 
-# Ballistic coefficients tried for the starting value of the fit (kg/m^2)
-BETA_SCAN = 10**np.arange(0.0, 4.01, 0.5)
+# Ballistic coefficients tried for the starting value of the fit (m^2/kg)
+K_SCAN = K_MAX*10**(-np.arange(0.0, 4.01, 0.5))
 
 # Width of the prior which ties the two ballistic coefficients together (dex), which only matters when the
 #   measurements do not constrain one of them
-BETA_PRIOR_DEX = 1.0
+K_PRIOR_DEX = 1.0
 
 # Width of the smooth change between the two ballistic coefficients, as a fraction of the observed time
 SWITCH_WIDTH_FRAC = 0.02
@@ -152,7 +152,7 @@ class GeocentricMeasurements(object):
 
 
 class GeocentricFit(object):
-    def __init__(self, measurements, atmosphere, n_beta=1, ablation=False, fit_offsets=True, j4=True):
+    def __init__(self, measurements, atmosphere, n_coeff=1, ablation=False, fit_offsets=True, j4=True):
         """ Fit of a path propagated under the gravity of the Earth and the drag of the air to the measured
             lines of sight.
 
@@ -161,7 +161,7 @@ class GeocentricFit(object):
             atmosphere: [AtmosphereProfile] Air density profile.
 
         Keyword arguments:
-            n_beta: [int] Number of values of the ballistic coefficient, 1 for a constant one, or 2 for one
+            n_coeff: [int] Number of values of the ballistic coefficient, 1 for a constant one, or 2 for one
                 which changes smoothly at a fitted time, as after a fragmentation. 1 by default.
             ablation: [bool] With one value, let the logarithm of the ballistic coefficient change linearly
                 over the observed time, as for an object which loses mass. It is constant before the observed
@@ -173,10 +173,10 @@ class GeocentricFit(object):
 
         self.measurements = measurements
         self.atmosphere = atmosphere
-        if ablation and (n_beta != 1):
+        if ablation and (n_coeff != 1):
             raise ValueError("The ablation is only fitted with one ballistic coefficient")
 
-        self.n_beta = n_beta
+        self.n_coeff = n_coeff
         self.ablation = ablation
         self.fit_offsets = fit_offsets
         self.j4 = j4
@@ -187,10 +187,10 @@ class GeocentricFit(object):
 
         # Number of parameters of the ballistic coefficient, one value (and its change by ablation) or two
         #   values and the time of the change
-        if n_beta == 1:
-            self.n_beta_params = 2 if ablation else 1
+        if n_coeff == 1:
+            self.n_coeff_params = 2 if ablation else 1
         else:
-            self.n_beta_params = 3
+            self.n_coeff_params = 3
 
         # Noise of each station (rad), updated from the residuals
         self.station_sigma = np.full(len(measurements.stations), np.radians(1.0/3600))
@@ -209,29 +209,29 @@ class GeocentricFit(object):
             params: [ndarray] Parameters of the fit.
 
         Return:
-            (pos, vel, betas, offsets): State at t_ref (km, km/s), ballistic coefficients (kg/m^2) and timing
-                offsets of the stations (s), the first one being 0. With ablation, the ballistic coefficients
-                are the ones at the beginning and at the end of the observed part.
+            (pos, vel, coeffs, offsets): State at t_ref (km, km/s), ballistic coefficients K (m^2/kg) and
+                timing offsets of the stations (s), the first one being 0. With ablation, the ballistic
+                coefficients are the ones at the beginning and at the end of the observed part.
         """
 
         pos = params[0:3]
         vel = params[3:6]
-        betas = 10**params[6:6 + self.n_beta]
+        coeffs = 10**params[6:6 + self.n_coeff]
         if self.ablation:
-            betas = np.array([10**params[6], 10**(params[6] + params[7])])
+            coeffs = np.array([10**params[6], 10**(params[6] + params[7])])
 
         offsets = np.zeros(len(self.measurements.stations))
         if self.fit_offsets:
-            offsets[1:] = params[6 + self.n_beta_params:]
+            offsets[1:] = params[6 + self.n_coeff_params:]
 
-        return pos, vel, betas, offsets
+        return pos, vel, coeffs, offsets
 
 
 
     def switchTime(self, params):
         """ Time of the change between the two ballistic coefficients (s), or None for a constant one. """
 
-        if self.n_beta == 1:
+        if self.n_coeff == 1:
             return None
 
         return params[8]
@@ -251,24 +251,25 @@ class GeocentricFit(object):
         if self.ablation:
 
             # Change the logarithm of the coefficient linearly over the observed time only
-            log_beta, slope, t_ref, duration = params[6], params[7], self.t_ref, self.t_max - self.t_min
+            log_coeff, slope, t_ref, duration = params[6], params[7], self.t_ref, self.t_max - self.t_min
 
-            def beta(t):
-                return 10**(log_beta + slope*min(max((t - t_ref)/duration, 0.0), 1.0))
+            def ballistic_coeff(t):
+                return 10**(log_coeff + slope*min(max((t - t_ref)/duration, 0.0), 1.0))
 
-        elif self.n_beta == 1:
-            beta = 10**params[6]
+        elif self.n_coeff == 1:
+            ballistic_coeff = 10**params[6]
 
         else:
 
             # Change the logarithm of the coefficient smoothly, so the fit can move the time of the change
-            log_beta_1, log_beta_2, t_switch, width = params[6], params[7], params[8], self.switch_width
+            log_coeff_1, log_coeff_2, t_switch, width = params[6], params[7], params[8], self.switch_width
 
-            def beta(t):
+            def ballistic_coeff(t):
                 arg = np.clip((t - t_switch)/width, -50.0, 50.0)
-                return 10**(log_beta_1 + (log_beta_2 - log_beta_1)/(1.0 + np.exp(-arg)))
+                return 10**(log_coeff_1 + (log_coeff_2 - log_coeff_1)/(1.0 + np.exp(-arg)))
 
-        return GeocentricPropagator(atmosphere=self.atmosphere, beta=beta, j4=self.j4)
+        return GeocentricPropagator(atmosphere=self.atmosphere, ballistic_coeff=ballistic_coeff, \
+            j4=self.j4)
 
 
 
@@ -332,8 +333,8 @@ class GeocentricFit(object):
 
         res = self.losResiduals(params)
 
-        if self.n_beta == 2:
-            res = np.append(res, (params[6] - params[7])/BETA_PRIOR_DEX)
+        if self.n_coeff == 2:
+            res = np.append(res, (params[6] - params[7])/K_PRIOR_DEX)
 
         return res
 
@@ -362,6 +363,41 @@ class GeocentricFit(object):
 
 
 
+    def bic(self, params=None):
+        """ Compute the Bayesian information criterion of the fit, with a Gaussian noise of the lines of sight
+            whose variance is unknown and different for each station. Of several models fitted to the same
+            measurements, the one with the lowest value is preferred.
+
+        Keyword arguments:
+            params: [ndarray] Parameters of the fit. None by default, in which case the fitted ones are used.
+
+        Return:
+            [float] The criterion.
+        """
+
+        if params is None:
+            params = self.params
+
+        res = self.losResiduals(params, weighted=False)
+
+        # Each line of sight has two independent components perpendicular to it
+        bic = 0.0
+        n_total = 0
+        i = 0
+        for stat in self.measurements.stations:
+            n = 2*len(stat['times'])
+            rss = np.sum(res[i:i + 3*len(stat['times'])]**2)
+            bic += n*np.log(rss/n)
+            n_total += n
+            i += 3*len(stat['times'])
+
+        # The fitted parameters and the noise of each station
+        n_params = len(params) + len(self.measurements.stations)
+
+        return bic + n_params*np.log(n_total)
+
+
+
     def bounds(self):
         """ Bounds of the parameters: the ballistic coefficients, the time of the change and the offsets.
 
@@ -369,24 +405,24 @@ class GeocentricFit(object):
             (lower, upper): [ndarray] Lower and upper bounds.
         """
 
-        n_params = 6 + self.n_beta_params + (len(self.measurements.stations) - 1 if self.fit_offsets else 0)
+        n_params = 6 + self.n_coeff_params + (len(self.measurements.stations) - 1 if self.fit_offsets else 0)
         lower = np.full(n_params, -np.inf)
         upper = np.full(n_params, np.inf)
 
-        lower[6:6 + self.n_beta] = np.log10(BETA_MIN)
-        upper[6:6 + self.n_beta] = np.log10(BETA_MAX)
+        lower[6:6 + self.n_coeff] = np.log10(K_MIN)
+        upper[6:6 + self.n_coeff] = np.log10(K_MAX)
 
         if self.ablation:
             lower[7] = -MAX_ABLATION_DEX
             upper[7] = MAX_ABLATION_DEX
 
-        if self.n_beta == 2:
+        if self.n_coeff == 2:
             margin = 0.1*(self.t_max - self.t_min)
             lower[8] = self.t_min + margin
             upper[8] = self.t_max - margin
 
-        lower[6 + self.n_beta_params:] = -MAX_OFFSET
-        upper[6 + self.n_beta_params:] = MAX_OFFSET
+        lower[6 + self.n_coeff_params:] = -MAX_OFFSET
+        upper[6 + self.n_coeff_params:] = MAX_OFFSET
 
         return lower, upper
 
@@ -407,12 +443,12 @@ class GeocentricFit(object):
         params = np.clip(params, lower + 1e-9, upper - 1e-9)
 
         # Scale of the parameters for the trust region
-        if self.n_beta == 2:
-            beta_scale = [0.3, 0.3, 1.0]
+        if self.n_coeff == 2:
+            coeff_scale = [0.3, 0.3, 1.0]
         else:
-            beta_scale = [0.3]*self.n_beta_params
+            coeff_scale = [0.3]*self.n_coeff_params
 
-        x_scale = np.array([1.0]*3 + [0.01]*3 + beta_scale + [0.05]*(len(params) - 6 - self.n_beta_params))
+        x_scale = np.array([1.0]*3 + [0.01]*3 + coeff_scale + [0.05]*(len(params) - 6 - self.n_coeff_params))
 
         return scipy.optimize.least_squares(self.residuals, params, x_scale=x_scale, loss=loss, \
             f_scale=ROBUST_SCALE, diff_step=1e-7, max_nfev=MAX_EVALUATIONS, bounds=(lower, upper))
@@ -426,7 +462,7 @@ class GeocentricFit(object):
 
 
 
-    def fit(self, pos, vel, beta=None, offsets=None):
+    def fit(self, pos, vel, ballistic_coeff=None, offsets=None):
         """ Fit the path, starting from the given state.
 
         Arguments:
@@ -434,8 +470,8 @@ class GeocentricFit(object):
             vel: [ndarray] Initial velocity at t_ref (km/s).
 
         Keyword arguments:
-            beta: [float] Initial ballistic coefficient (kg/m^2). None by default, in which case the one of
-                BETA_SCAN which fits best with the initial state is taken.
+            ballistic_coeff: [float] Initial ballistic coefficient K (m^2/kg). None by default, in which case
+                the one of K_SCAN which fits best with the initial state is taken.
             offsets: [ndarray] Initial timing offsets of the stations (s). None by default, which means zero.
 
         Return:
@@ -448,9 +484,10 @@ class GeocentricFit(object):
             offsets = np.zeros(len(self.measurements.stations))
 
         # With two ballistic coefficients or with ablation, start from the fit with a constant one
-        if (self.n_beta == 2) or self.ablation:
-            single = GeocentricFit(self.measurements, self.atmosphere, n_beta=1, \
-                fit_offsets=self.fit_offsets, j4=self.j4).fit(pos, vel, beta=beta, offsets=offsets)
+        if (self.n_coeff == 2) or self.ablation:
+            single = GeocentricFit(self.measurements, self.atmosphere, n_coeff=1, \
+                fit_offsets=self.fit_offsets, j4=self.j4).fit(pos, vel, ballistic_coeff=ballistic_coeff, \
+                offsets=offsets)
             self.n_evaluations += single.n_evaluations
             self.station_sigma = single.station_sigma.copy()
 
@@ -460,7 +497,7 @@ class GeocentricFit(object):
                 self.fitTwoCoefficients(single.params)
 
         else:
-            self.fitOneCoefficient(pos, vel, beta, offsets)
+            self.fitOneCoefficient(pos, vel, ballistic_coeff, offsets)
 
         self.runtime = time.time() - t_start
 
@@ -468,29 +505,29 @@ class GeocentricFit(object):
 
 
 
-    def fitOneCoefficient(self, pos, vel, beta, offsets):
+    def fitOneCoefficient(self, pos, vel, ballistic_coeff, offsets):
         """ Fit with a constant ballistic coefficient: a least squares fit with equal weights from the
             starting state, then a robust fit with the noise of each station taken from the residuals.
 
         Arguments:
             pos: [ndarray] Initial position at t_ref (km).
             vel: [ndarray] Initial velocity at t_ref (km/s).
-            beta: [float] Initial ballistic coefficient (kg/m^2), or None to scan BETA_SCAN.
+            ballistic_coeff: [float] Initial ballistic coefficient K (m^2/kg), or None to scan K_SCAN.
             offsets: [ndarray] Initial timing offsets of the stations (s).
         """
 
-        def _params(beta_start):
-            params = list(pos) + list(vel) + [np.log10(beta_start)]
+        def _params(coeff_start):
+            params = list(pos) + list(vel) + [np.log10(coeff_start)]
             if self.fit_offsets:
                 params += list(offsets[1:])
             return np.array(params, dtype=float)
 
         # Take the ballistic coefficient which fits best with the initial state
-        if beta is None:
-            costs = [np.sum(self.residuals(_params(beta_scan))**2) for beta_scan in BETA_SCAN]
-            beta = BETA_SCAN[int(np.argmin(costs))]
+        if ballistic_coeff is None:
+            costs = [np.sum(self.residuals(_params(coeff_scan))**2) for coeff_scan in K_SCAN]
+            ballistic_coeff = K_SCAN[int(np.argmin(costs))]
 
-        result = self.solve(_params(beta), 'linear')
+        result = self.solve(_params(ballistic_coeff), 'linear')
 
         self.updateNoise(result.x)
         result = self.solve(result.x, 'huber')

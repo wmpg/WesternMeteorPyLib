@@ -1,12 +1,13 @@
-""" Propagation of objects bound to the Earth with REBOUND, in an Earth-centred frame: the central gravity of
-    the Earth is integrated by REBOUND (IAS15), and the oblateness of the Earth (J2, J4), the drag of the
-    rotating air and optionally the tides of the Moon and the Sun are added as additional forces.
+""" Propagation of objects bound to the Earth with REBOUND, in an Earth-centred frame: REBOUND (IAS15)
+    integrates the central gravity of the Earth, REBOUNDx adds its oblateness (the J2 and J4 gravitational
+    harmonics), and one REBOUNDx custom force adds the drag of the rotating air and optionally the tides of
+    the Moon and the Sun. The drag fades out with height, so one simulation covers both the observed part in
+    the air and the orbit above it.
 
 The frame is the Earth-centred inertial frame of date of WMPL (see wmpl.Trajectory.GeocentricForces), the
 units are km, km/s and s, and the masses are gravitational parameters (G = 1).
 
-REBOUNDx is not used here: it owns the additional forces of the simulation, so its gravitational harmonics
-cannot be combined with the drag, and the J2 and J4 terms are added with the drag instead.
+REBOUND and REBOUNDx are optional dependencies of WMPL, imported only when a propagation is made.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -15,7 +16,7 @@ import numpy as np
 from jplephem.spk import SPK
 
 from wmpl.Config import config
-from wmpl.Trajectory.GeocentricForces import GM_EARTH, perturbingAccelerationScalar
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, J4_EARTH, R_EQ_EARTH, dragAccelerationScalar
 from wmpl.Utils.Math import hermiteInterpolate
 from wmpl.Utils.TrajConversions import eciJ2000ToDate, geodeticHeight
 
@@ -70,20 +71,24 @@ def thirdBodyPositions(jd_arr):
 
 
 class GeocentricPropagator(object):
-    def __init__(self, atmosphere=None, beta=None, j4=True, third_bodies=False, jd_ref=None):
+    def __init__(self, atmosphere=None, ballistic_coeff=None, harmonics=True, j4=True, third_bodies=False, \
+        jd_ref=None):
         """ Propagator of an object near the Earth.
 
         Keyword arguments:
             atmosphere: [AtmosphereProfile] Air density profile. None by default, which means no drag.
-            beta: [float or function] Ballistic coefficient (kg/m^2), or a function of the time (s) which
-                returns it. None by default, which means no drag.
+            ballistic_coeff: [float or function] Ballistic coefficient K (m^2/kg) of the drag equation
+                dv/dt = -K*rho*v^2, or a function of the time (s) which returns it. None by default, which
+                means no drag.
+            harmonics: [bool] Include the oblateness of the Earth (J2, and J4 if j4 is True). True by default.
             j4: [bool] Include the J4 term of the gravity. True by default.
             third_bodies: [bool] Include the tides of the Moon and the Sun. Needs jd_ref. False by default.
             jd_ref: [float] Julian date of the time 0 of the propagation. None by default.
         """
 
         self.atmosphere = atmosphere
-        self.beta = beta
+        self.ballistic_coeff = ballistic_coeff
+        self.harmonics = harmonics
         self.j4 = j4
         self.third_bodies = third_bodies
         self.jd_ref = jd_ref
@@ -95,20 +100,20 @@ class GeocentricPropagator(object):
 
 
 
-    def betaAt(self, t):
+    def ballisticCoeffAt(self, t):
         """ Ballistic coefficient at the given time.
 
         Arguments:
             t: [float] Time (s).
 
         Return:
-            [float] Ballistic coefficient (kg/m^2), or None if there is no drag.
+            [float] Ballistic coefficient K (m^2/kg), or None if there is no drag.
         """
 
-        if callable(self.beta):
-            return self.beta(t)
+        if callable(self.ballistic_coeff):
+            return self.ballistic_coeff(t)
 
-        return self.beta
+        return self.ballistic_coeff
 
 
 
@@ -149,8 +154,15 @@ class GeocentricPropagator(object):
 
 
 
-    def additionalAcceleration(self, t, pos, vel):
-        """ Compute the acceleration other than the central gravity of the Earth.
+    def hasCustomForce(self):
+        """ Whether the drag or the tides are included, which REBOUNDx adds as a custom force. """
+
+        return ((self.ballistic_coeff is not None) and (self.atmosphere is not None)) or self.third_bodies
+
+
+
+    def customAcceleration(self, t, pos, vel):
+        """ Compute the acceleration by the drag and the tides, which the custom force adds.
 
         Arguments:
             t: [float] Time (s).
@@ -161,9 +173,12 @@ class GeocentricPropagator(object):
             [tuple or ndarray] Acceleration (km/s^2).
         """
 
-        # The oblateness and drag terms only, as REBOUND integrates the central term
-        acc = perturbingAccelerationScalar(pos[0], pos[1], pos[2], vel[0], vel[1], vel[2], \
-            beta=self.betaAt(t), atmosphere=self.atmosphere, j4=self.j4)
+        acc = (0.0, 0.0, 0.0)
+
+        ballistic_coeff = self.ballisticCoeffAt(t)
+        if (ballistic_coeff is not None) and (self.atmosphere is not None):
+            acc = dragAccelerationScalar(pos[0], pos[1], pos[2], vel[0], vel[1], vel[2], ballistic_coeff, \
+                self.atmosphere)
 
         if self.third_bodies:
             return np.array(acc) + self.thirdBodyAcceleration(t, np.asarray(pos))
@@ -181,16 +196,18 @@ class GeocentricPropagator(object):
             t0: [float] Time of the state (s).
 
         Return:
-            (sim, forces): The REBOUND simulation, and the function of the additional forces, which the caller
-                must keep while the simulation is used, as REBOUND does not hold a reference to it.
+            (sim, extras): The REBOUND simulation, and the REBOUNDx objects (the extras, the forces and the
+                function of the custom force), which the caller must keep while the simulation is used, as the
+                C library does not hold Python references to them.
         """
 
-        # REBOUND is an optional dependency, imported only when a propagation is made
+        # REBOUND and REBOUNDx are optional dependencies, imported only when a propagation is made
         try:
             import rebound
+            import reboundx
         except ImportError:
-            raise ImportError("REBOUND is needed to propagate objects bound to the Earth, install it with " \
-                "pip install rebound")
+            raise ImportError("REBOUND and REBOUNDx are needed to propagate objects bound to the Earth, " \
+                "install them with pip install rebound reboundx")
 
         sim = rebound.Simulation()
         sim.G = 1.0
@@ -205,20 +222,38 @@ class GeocentricPropagator(object):
         sim.add(m=0.0, x=pos[0], y=pos[1], z=pos[2], vx=vel[0], vy=vel[1], vz=vel[2])
         sim.N_active = 1
 
-        # Keep the Earth at the origin, as the object has no mass
-        def _forces(sim_pointer):
+        rebx = reboundx.Extras(sim)
+        harmonics = None
+        custom = None
 
-            sim_c = sim_pointer.contents
-            part = sim_c.particles[1]
-            acc = self.additionalAcceleration(sim_c.t, (part.x, part.y, part.z), (part.vx, part.vy, part.vz))
-            part.ax += acc[0]
-            part.ay += acc[1]
-            part.az += acc[2]
+        # The oblateness of the Earth, about the z axis of the frame
+        if self.harmonics:
+            harmonics = rebx.load_force('gravitational_harmonics')
+            rebx.add_force(harmonics)
+            sim.particles[0].params['R_eq'] = R_EQ_EARTH
+            sim.particles[0].params['J2'] = J2_EARTH
+            if self.j4:
+                sim.particles[0].params['J4'] = J4_EARTH
 
-        sim.additional_forces = _forces
-        sim.force_is_velocity_dependent = 1
+        _custom = None
+        if self.hasCustomForce():
 
-        return sim, _forces
+            # Drag and tides on the object, which depend on its velocity
+            def _custom(sim_pointer, force, particles, n_particles):
+
+                part = particles[1]
+                acc = self.customAcceleration(sim_pointer.contents.t, (part.x, part.y, part.z), \
+                    (part.vx, part.vy, part.vz))
+                part.ax += acc[0]
+                part.ay += acc[1]
+                part.az += acc[2]
+
+            custom = rebx.create_force('wmpl_drag')
+            custom.force_type = 'vel'
+            custom.update_accelerations = _custom
+            rebx.add_force(custom)
+
+        return sim, (rebx, harmonics, custom, _custom)
 
 
 
@@ -247,7 +282,7 @@ class GeocentricPropagator(object):
         n_steps = max(1, int(np.ceil(abs(t_end - t0)/step)))
         times = np.linspace(t0, t_end, n_steps + 1)
 
-        sim, _forces = self.buildSimulation(pos, vel, t0)
+        sim, _extras = self.buildSimulation(pos, vel, t0)
         if t_end < t0:
             sim.dt = -abs(sim.dt)
 
@@ -329,7 +364,7 @@ class GeocentricPropagator(object):
         if self.third_bodies:
             self.prepareThirdBodies(min(t0, t_limit), max(t0, t_limit))
 
-        sim, _forces = self.buildSimulation(pos, vel, t0)
+        sim, _extras = self.buildSimulation(pos, vel, t0)
         direction = 1.0 if t_limit > t0 else -1.0
         sim.dt = direction*abs(sim.dt)
 

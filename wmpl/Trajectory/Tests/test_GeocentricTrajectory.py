@@ -17,12 +17,12 @@ from wmpl.Utils.TrajConversions import cartesian2Geo
 
 
 
-def fitReentry(reentry, n_beta, ablation=False, seed=2):
+def fitReentry(reentry, n_coeff, ablation=False, seed=2):
     """ Observe a synthetic re-entry and fit it, starting from the straight-line solution.
 
     Arguments:
         reentry: [GeocentricReentry] The object.
-        n_beta: [int] Number of values of the ballistic coefficient.
+        n_coeff: [int] Number of values of the ballistic coefficient.
 
     Keyword arguments:
         ablation: [bool] Fit a ballistic coefficient which changes by ablation. False by default.
@@ -41,7 +41,8 @@ def fitReentry(reentry, n_beta, ablation=False, seed=2):
     jd_mid = reentry.jdVisibleBeg()
     lat, lon, _ = cartesian2Geo(jd_mid, *pos_mid)
 
-    fit = GeocentricFit(measurements, AtmosphereProfile(lat, lon, jd_mid), n_beta=n_beta, ablation=ablation)
+    fit = GeocentricFit(measurements, AtmosphereProfile(lat, lon, jd_mid), n_coeff=n_coeff, \
+        ablation=ablation)
     fit.fit(straight['init'][0], straight['init'][1])
 
     return fit, fit.entryState(), clock_offsets
@@ -54,16 +55,16 @@ def testConstantBallisticCoefficientIsRecovered():
         to the first one within 10 ms.
     """
 
-    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 100.0)
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
     fit, entry, clock_offsets = fitReentry(reentry, 1)
 
     assert entry is not None
 
     truth = geocentricElements(reentry.pos_entry, reentry.vel_entry)
     elem = geocentricElements(entry[1], entry[2])
-    beta = fit.unpack(fit.params)[2][0]
+    ballistic_coeff = fit.unpack(fit.params)[2][0]
 
-    assert abs(beta/100.0 - 1) < 0.05
+    assert abs(ballistic_coeff/0.005 - 1) < 0.05
     assert abs(elem['speed'] - truth['speed']) < 0.005
     assert abs(elem['perigee_ht'] - truth['perigee_ht']) < 5.0
 
@@ -79,7 +80,7 @@ def testConstantBallisticCoefficientIsRecovered():
 def testStateAtTheReferenceTimeIsTheFittedOne():
     """ The state of the fitted path at the reference time is the fitted state itself. """
 
-    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 100.0)
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
     fit, _, _ = fitReentry(reentry, 1)
 
     pos, vel = fit.stateAt(fit.t_ref)
@@ -90,36 +91,36 @@ def testStateAtTheReferenceTimeIsTheFittedOne():
 
 def testFragmentationIsFollowedByTwoCoefficients():
     """ With a fragmentation in the middle of the track, the fit with two ballistic coefficients finds the
-        drop and recovers the speed at the entry interface within 10 m/s.
+        rise of the coefficient and recovers the speed at the entry interface within 10 m/s.
     """
 
-    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 100.0, beta_change=0.3)
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005, coeff_change=3.0)
     fit, entry, _ = fitReentry(reentry, 2)
 
     assert entry is not None
 
     truth = geocentricElements(reentry.pos_entry, reentry.vel_entry)
     elem = geocentricElements(entry[1], entry[2])
-    beta_1, beta_2 = fit.unpack(fit.params)[2]
+    coeff_1, coeff_2 = fit.unpack(fit.params)[2]
 
-    assert beta_2 < 0.6*beta_1
+    assert coeff_2 > 1.6*coeff_1
     assert abs(elem['speed'] - truth['speed']) < 0.01
 
 
 
 def testAblationIsFollowedByAChangingCoefficient():
-    """ With a ballistic coefficient which decreases over the track, the fit with ablation finds the decrease
-        and recovers the speed at the entry interface within 10 m/s.
+    """ With a ballistic coefficient which grows over the track, the fit with ablation finds the growth and
+        recovers the speed at the entry interface within 10 m/s.
     """
 
-    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 100.0, beta_end=0.3)
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005, coeff_end=3.0)
     fit, entry, _ = fitReentry(reentry, 1, ablation=True)
 
     assert entry is not None
 
     truth = geocentricElements(reentry.pos_entry, reentry.vel_entry)
     elem = geocentricElements(entry[1], entry[2])
-    beta_beg, beta_end = fit.unpack(fit.params)[2]
+    coeff_beg, coeff_end = fit.unpack(fit.params)[2]
 
-    assert beta_end < 0.6*beta_beg
+    assert coeff_end > 1.6*coeff_beg
     assert abs(elem['speed'] - truth['speed']) < 0.01
