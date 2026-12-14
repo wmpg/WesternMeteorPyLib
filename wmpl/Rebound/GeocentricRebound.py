@@ -122,6 +122,31 @@ def compiledForce():
 
 
 
+class CompiledSlot(object):
+    def __init__(self, module, slot):
+        """ The slot of the parameters of one simulation in the compiled force, freed when this object is
+            deleted with the other objects the simulation needs.
+
+        Arguments:
+            module: [module] The compiled module.
+            slot: [int] The slot.
+        """
+
+        self.module = module
+        self.slot = slot
+
+
+
+    def __del__(self):
+        """ Free the slot. """
+
+        try:
+            self.module.releaseSlot(self.slot)
+        except Exception:
+            pass
+
+
+
 class BallisticCoeffModel(object):
     def __init__(self, model, log_coeff_1, log_coeff_2=0.0, t_switch=0.0, width=1.0, slope=0.0, t_ref=0.0, \
         duration=1.0):
@@ -349,16 +374,16 @@ class GeocentricPropagator(object):
         if self.hasCustomForce():
 
             # The compiled drag force reads its parameters from a slot, whose number is kept in the radius of
-            #   the object
+            #   the object, and which is freed with the objects returned with the simulation
             slot = self.compiledSlot()
             if slot is not None:
-                sim.particles[1].r = float(slot)
+                sim.particles[1].r = float(slot.slot)
                 custom = rebx.create_force('wmpl_drag')
                 custom.force_type = 'vel'
                 custom.update_accelerations = compiledForce().forceAddress()
                 rebx.add_force(custom)
 
-                return sim, (rebx, harmonics, custom, None)
+                return sim, (rebx, harmonics, custom, slot)
 
             # Drag and tides on the object, which depend on its velocity
             def _custom(sim_pointer, force, particles, n_particles):
@@ -383,17 +408,18 @@ class GeocentricPropagator(object):
         """ Store the parameters of the drag in the compiled force, if it can be used for this propagation.
 
         Return:
-            [int] The slot of the parameters, or None if the drag is computed in Python.
+            [CompiledSlot] The slot of the parameters, or None if the drag is computed in Python.
         """
 
         if (not self.compiled) or self.third_bodies or (self.atmosphere is None) \
             or (self.ballistic_coeff is None):
             return None
 
+        # A coefficient which is not positive, as zero for no drag, is left to the force in Python
         coeff = self.ballistic_coeff
         if isinstance(coeff, BallisticCoeffModel):
             model = coeff
-        elif isinstance(coeff, (int, float, np.floating)):
+        elif isinstance(coeff, (int, float, np.floating)) and (coeff > 0) and np.isfinite(coeff):
             model = BallisticCoeffModel('constant', math.log10(coeff))
         else:
             return None
@@ -418,7 +444,7 @@ class GeocentricPropagator(object):
         if slot < 0:
             return None
 
-        return slot
+        return CompiledSlot(module, slot)
 
 
 

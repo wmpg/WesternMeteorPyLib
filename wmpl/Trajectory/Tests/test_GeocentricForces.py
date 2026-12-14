@@ -304,3 +304,45 @@ def testCompiledDragForceMatchesThePythonOne(trackAtmosphere):
         assert np.linalg.norm(paths[0][1][-1]) < 3.0
         assert np.max(np.linalg.norm(paths[0][0] - paths[1][0], axis=1)) < 1e-9
         assert np.max(np.linalg.norm(paths[0][1] - paths[1][1], axis=1)) < 1e-9
+
+
+
+def testZeroBallisticCoefficientGivesTheGravityOnlyPath(atmosphere):
+    """ A ballistic coefficient of zero with an air density profile gives the same path as no drag. """
+
+    pos, vel = reentryState()
+    times = np.linspace(0.0, 120.0, 13)
+
+    zero, _ = GeocentricPropagator(atmosphere=atmosphere, ballistic_coeff=0.0).statesAtTimes(pos, vel, 0.0, \
+        times)
+    none, _ = GeocentricPropagator().statesAtTimes(pos, vel, 0.0, times)
+
+    assert np.max(np.linalg.norm(zero - none, axis=1)) < 1e-9
+
+
+
+def testCompiledSlotsOfLiveSimulationsAreKept(trackAtmosphere):
+    """ The slot of the parameters of a simulation which is still used is not given to other simulations,
+        however many are built after it, and it is freed when the simulation is no longer used.
+    """
+
+    module = compiledForce()
+    if module is None:
+        pytest.skip("The compiled drag force is not available")
+
+    pos, vel = reentryState()
+    prop = GeocentricPropagator(atmosphere=trackAtmosphere, ballistic_coeff=0.005, jd_ref=JD_TEST)
+    sim, extras = prop.buildSimulation(pos, vel, 0.0)
+    kept = extras[3].slot
+
+    # Build and drop many more simulations than there are slots
+    for _ in range(300):
+        other = GeocentricPropagator(atmosphere=trackAtmosphere, ballistic_coeff=0.05, jd_ref=JD_TEST)
+        _, other_extras = other.buildSimulation(pos, vel, 0.0)
+        assert other_extras[3].slot != kept
+        del other_extras
+
+    # The kept simulation still integrates with its own drag, as a new one with the same parameters
+    sim.integrate(30.0, exact_finish_time=1)
+    fresh, _ = prop.statesAtTimes(pos, vel, 0.0, np.array([30.0]))
+    assert np.linalg.norm(np.array(sim.particles[1].xyz) - fresh[0]) < 1e-6

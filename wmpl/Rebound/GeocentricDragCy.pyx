@@ -52,6 +52,7 @@ cdef struct DragParams:
 
 
 cdef DragParams slots[MAX_SLOTS]
+cdef int slot_used[MAX_SLOTS]
 cdef int next_slot = 0
 
 # Constants of the Earth and of the density model, set from Python
@@ -288,20 +289,31 @@ def registerParams(double[:] table_ht, double[:] table_log10_rho, gradient, e1, 
         duration: [float] Observed time (s).
 
     Return:
-        [int] The slot, or -1 if the table is too long.
+        [int] The slot, or -1 if the table is too long or all slots are used by live simulations.
     """
 
     global next_slot
 
     cdef int n = table_ht.shape[0]
-    cdef int slot, i
+    cdef int slot, i, k
     cdef DragParams* par
 
     if (n < 2) or (n > MAX_TABLE):
         return -1
 
-    slot = next_slot
-    next_slot = (next_slot + 1)%MAX_SLOTS
+    # Take the next free slot, the ones of live simulations are kept until they are released
+    slot = -1
+    for k in range(MAX_SLOTS):
+        i = (next_slot + k)%MAX_SLOTS
+        if not slot_used[i]:
+            slot = i
+            break
+
+    if slot < 0:
+        return -1
+
+    slot_used[slot] = 1
+    next_slot = (slot + 1)%MAX_SLOTS
     par = &slots[slot]
 
     par.n_table = n
@@ -333,6 +345,18 @@ def registerParams(double[:] table_ht, double[:] table_log10_rho, gradient, e1, 
     par.duration = duration
 
     return slot
+
+
+
+def releaseSlot(int slot):
+    """ Free the slot of a simulation which is no longer used.
+
+    Arguments:
+        slot: [int] The slot.
+    """
+
+    if (slot >= 0) and (slot < MAX_SLOTS):
+        slot_used[slot] = 0
 
 
 
