@@ -269,7 +269,7 @@ class GeocentricFit(object):
                 return 10**(log_coeff_1 + (log_coeff_2 - log_coeff_1)/(1.0 + np.exp(-arg)))
 
         return GeocentricPropagator(atmosphere=self.atmosphere, ballistic_coeff=ballistic_coeff, \
-            j4=self.j4)
+            j4=self.j4, jd_ref=self.measurements.jd_ref)
 
 
 

@@ -64,7 +64,7 @@ CONVERGED_RMS = 1.5*np.sqrt(2)*MEAS_NOISE
 
 class GeocentricReentry(object):
     def __init__(self, lat, lon, azim, gamma, speed, ballistic_coeff, coeff_change=None, coeff_end=None, \
-        jd_entry=JD_ENTRY):
+        jd_entry=JD_ENTRY, atmosphere=None, density_along_track=False):
         """ Propagate an object from the entry interface under the gravity of the Earth and the drag of the
             air.
 
@@ -82,6 +82,11 @@ class GeocentricReentry(object):
             coeff_end: [float] If given, the ballistic coefficient grows linearly over the visible part to
                 this multiple of the initial one, as for an ablating object. None by default.
             jd_entry: [float] Julian date of the entry. JD_ENTRY by default.
+            atmosphere: [AtmosphereProfile] Air density profile. None by default, in which case the MSIS one
+                at the entry point is used.
+            density_along_track: [bool] Without a given profile, let the density change along the track
+                between the MSIS profiles at the beginning and end of the visible part, as the solver does.
+                False by default.
         """
 
         self.jd_entry = jd_entry
@@ -100,7 +105,10 @@ class GeocentricReentry(object):
         direction = np.cos(gamma_r)*(np.sin(azim_r)*east + np.cos(azim_r)*north) - np.sin(gamma_r)*up
         self.vel_entry = speed*direction
 
-        self.atmosphere = AtmosphereProfile(lat_r, lon_r, jd_entry)
+        self.atmosphere = atmosphere
+        if atmosphere is None:
+            self.atmosphere = AtmosphereProfile(lat_r, lon_r, jd_entry)
+
         self.ballistic_coeff = ballistic_coeff
         self.coeff_change = coeff_change
         self.coeff_end = coeff_end
@@ -109,6 +117,12 @@ class GeocentricReentry(object):
 
         self.solution = self.propagate()
         self.findVisiblePart()
+
+        # With the density changing along the track, propagate again in it
+        if (atmosphere is None) and density_along_track and (self.t_vis_end is not None):
+            self.atmosphere = self.trackAtmosphere()
+            self.solution = self.propagate()
+            self.findVisiblePart()
 
         # With a fragmentation, propagate again with the change at the middle of the visible part
         if (coeff_change is not None) and (self.t_vis_end is not None):
@@ -121,6 +135,34 @@ class GeocentricReentry(object):
             self.t_ramp = (self.t_vis_beg, self.t_vis_end)
             self.solution = self.propagate()
             self.findVisiblePart()
+
+
+
+    def groundPoint(self, t):
+        """ Latitude and longitude (rad) and Julian date of the point under the object at the given time
+            from the entry (s).
+        """
+
+        pos, _ = self.stateAtEntryTime(t)
+        jd = self.jd_entry + t/86400.0
+        lat, lon, _ = cartesian2Geo(jd, *(1000.0*pos[0]))
+
+        return lat, lon, jd
+
+
+
+    def trackAtmosphere(self):
+        """ MSIS profile at the middle of the visible part, changing along the track to the ones at its
+            beginning and end.
+
+        Return:
+            [AtmosphereProfile] The profile.
+        """
+
+        lat, lon, jd = self.groundPoint(0.5*(self.t_vis_beg + self.t_vis_end))
+
+        return AtmosphereProfile(lat, lon, jd, track=(self.groundPoint(self.t_vis_beg), \
+            self.groundPoint(self.t_vis_end)))
 
 
 
@@ -147,9 +189,12 @@ class GeocentricReentry(object):
             [OdeSolution] Dense solution of the state (km, km/s) as a function of the time from the entry (s).
         """
 
+        # Time of the entry since the Julian date of the air density profile (s)
+        atmosphere_dt = (self.jd_entry - self.atmosphere.jd)*86400.0
+
         def _derivative(t, y):
             return np.concatenate([y[3:], totalAcceleration(y[:3], y[3:], \
-                ballistic_coeff=self.ballisticCoeffAt(t), atmosphere=self.atmosphere)])
+                ballistic_coeff=self.ballisticCoeffAt(t), atmosphere=self.atmosphere, dt=t + atmosphere_dt)])
 
         def _end(t, y):
             v_rel = y[3:] - OMEGA_EARTH*np.array([-y[1], y[0], 0.0])

@@ -7,15 +7,18 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import copy
+
 import numpy as np
 import pytest
 import scipy.integrate
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, R_EQ_EARTH, AtmosphereProfile, \
-    dragAcceleration, dragAccelerationScalar, totalAcceleration
+    dragAcceleration, dragAccelerationScalar, totalAcceleration, unitEcef
 from wmpl.Trajectory.GeocentricTrajectory import geocentricElements
-from wmpl.Utils.TrajConversions import geodeticHeight
+from wmpl.Utils.Math import rotationMatrixZ
+from wmpl.Utils.TrajConversions import geodeticHeight, jd2LST
 
 
 # Julian date of the tests
@@ -169,3 +172,85 @@ def testElementsOfACircularOrbit():
     assert abs(elem['period'] - 2*np.pi*np.sqrt(radius**3/GM_EARTH)/60.0) < 1e-9
     assert abs(elem['perigee_ht'] - 400.0) < 1e-6
     assert abs(elem['apogee_ht'] - 400.0) < 1e-6
+
+
+
+@pytest.fixture(scope="module")
+def trackAtmosphere():
+    """ Air density profile which changes along a track from (40, 10) to (44, 18) deg.
+
+    Return:
+        [AtmosphereProfile] The profile.
+    """
+
+    track = ((np.radians(40.0), np.radians(10.0), JD_TEST), (np.radians(44.0), np.radians(18.0), \
+        JD_TEST + 100.0/86400))
+
+    return AtmosphereProfile(np.radians(42.0), np.radians(14.0), JD_TEST + 50.0/86400, track=track)
+
+
+
+def testAlongTrackDistanceOfTheGroundPoints(trackAtmosphere):
+    """ The distance along the track is zero at its middle, grows towards its end, and the scalar and vector
+        versions agree, also for an ECI position at another time.
+    """
+
+    atm = trackAtmosphere
+
+    def _eci(lat, lon, dt):
+        pos_ecef = 6371.0*unitEcef(np.radians(lat), np.radians(lon))
+        _, gst = jd2LST(atm.jd + dt/86400.0, 0)
+        return rotationMatrixZ(np.radians(gst)).T.dot(pos_ecef)
+
+    for dt in [0.0, 300.0]:
+        dist_mid = atm.alongTrackScalar(*_eci(42.0, 14.0, dt), dt)
+        dist_end = atm.alongTrackScalar(*_eci(44.0, 18.0, dt), dt)
+        dist_beg = atm.alongTrackScalar(*_eci(40.0, 10.0, dt), dt)
+
+        assert abs(dist_mid) < 10.0
+        assert 300.0 < dist_end < 450.0
+        assert -450.0 < dist_beg < -300.0
+
+        pos = np.array([_eci(40.0, 10.0, dt), _eci(44.0, 18.0, dt)])
+        assert np.allclose(atm.alongTrack(pos, dt), [dist_beg, dist_end], atol=1e-6)
+
+
+
+def testFlatAtmosphereAlongTheTrackGivesTheSamePath(trackAtmosphere):
+    """ With no change of the density along the track, the profile with a track gives the same density and
+        the same propagated path as the profile without one.
+    """
+
+    flat = AtmosphereProfile(np.radians(42.0), np.radians(14.0), trackAtmosphere.jd)
+    zero = copy.deepcopy(trackAtmosphere)
+    zero.gradient = np.zeros_like(zero.gradient)
+    zero.gradient_list = [0.0]*len(zero.gradient_list)
+
+    for ht in [60.0, 90.0, 121.0]:
+        assert zero.densityScalar(ht, 500.0) == flat.densityScalar(ht)
+        assert np.isclose(zero.density(ht, 500.0), flat.density(ht), rtol=1e-12)
+
+    pos, vel = reentryState()
+    times = np.linspace(0.0, 200.0, 21)
+    pos_flat, _ = GeocentricPropagator(atmosphere=flat, ballistic_coeff=0.005).statesAtTimes(pos, vel, 0.0, \
+        times)
+    pos_zero, _ = GeocentricPropagator(atmosphere=zero, ballistic_coeff=0.005).statesAtTimes(pos, vel, 0.0, \
+        times)
+
+    assert np.max(np.linalg.norm(pos_flat - pos_zero, axis=1)) < 1e-9
+
+
+
+def testDensityChangesAlongTheTrack(trackAtmosphere):
+    """ The density at a height changes along the track by the tabulated gradient of its logarithm, and the
+        scalar and vector versions agree.
+    """
+
+    atm = trackAtmosphere
+    for ht in [70.0, 100.0]:
+        for dist in [-400.0, 0.0, 400.0]:
+            scalar = atm.densityScalar(ht, dist)
+            vector = atm.density(ht, dist)
+            expected = atm.densityScalar(ht)*10**(np.interp(1000.0*ht, atm.table_ht, atm.gradient)*dist)
+            assert np.isclose(scalar, vector, rtol=1e-9)
+            assert np.isclose(scalar, expected, rtol=1e-9)

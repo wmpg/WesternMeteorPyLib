@@ -83,7 +83,9 @@ class GeocentricPropagator(object):
             harmonics: [bool] Include the oblateness of the Earth (J2, and J4 if j4 is True). True by default.
             j4: [bool] Include the J4 term of the gravity. True by default.
             third_bodies: [bool] Include the tides of the Moon and the Sun. Needs jd_ref. False by default.
-            jd_ref: [float] Julian date of the time 0 of the propagation. None by default.
+            jd_ref: [float] Julian date of the time 0 of the propagation, needed for the tides and for the
+                change of the air density along the track. None by default, in which case the time 0 is the
+                Julian date of the air density profile.
         """
 
         self.atmosphere = atmosphere
@@ -97,6 +99,12 @@ class GeocentricPropagator(object):
             raise ValueError("The tides of the Moon and the Sun need the Julian date of the time 0")
 
         self.third_body_table = None
+
+        # Time of the time 0 of the propagation since the Julian date of the air density profile (s), which
+        #   turns the positions into the Earth-fixed frame for the change of the density along the track
+        self.atmosphere_dt = 0.0
+        if (atmosphere is not None) and (jd_ref is not None):
+            self.atmosphere_dt = (jd_ref - atmosphere.jd)*86400.0
 
 
 
@@ -178,7 +186,7 @@ class GeocentricPropagator(object):
         ballistic_coeff = self.ballisticCoeffAt(t)
         if (ballistic_coeff is not None) and (self.atmosphere is not None):
             acc = dragAccelerationScalar(pos[0], pos[1], pos[2], vel[0], vel[1], vel[2], ballistic_coeff, \
-                self.atmosphere)
+                self.atmosphere, dt=t + self.atmosphere_dt)
 
         if self.third_bodies:
             return np.array(acc) + self.thirdBodyAcceleration(t, np.asarray(pos))
