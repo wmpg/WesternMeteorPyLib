@@ -3058,6 +3058,42 @@ def testParentRejectsTheResultsOfAnOutdatedChild(tmp_path, monkeypatch):
 
 
 
+def testVersionReportIsNeverMissingWhileRewritten(tmp_path):
+    """ The parent reading the version report of a child in a loop, while the child rewrites it in a loop,
+        always finds a complete report.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node1')
+    rh, _ = _makeChild(base, 'node1', home)
+    rh.sftp_client = PosixRenameSFTP(home)
+    files_dir = os.path.join(home, 'files')
+
+    stop = threading.Event()
+    bad_reads = []
+    n_reads = [0]
+
+    def readLoop():
+        while not stop.is_set():
+            report = rdh_mod.readNodeReport(files_dir)
+            n_reads[0] += 1
+            if (report is None) or (report.get('solver_version') != SOLVER_VERSION):
+                bad_reads.append(report)
+
+    reader = threading.Thread(target=readLoop)
+    reader.start()
+    try:
+        for i in range(300):
+            rh._reportSolverVersionOpen()
+    finally:
+        stop.set()
+        reader.join()
+
+    assert n_reads[0] > 0
+    assert bad_reads == []
+
+
+
 def _addPendingImport(dh, home, traj_id, folder_name, obs_ids, jdt):
     """ Record a simple solution of a node whose database snapshot has merged but whose payload still waits in
         the phase1 folder of the node.
@@ -4279,7 +4315,11 @@ def testFreshCandidatesAreClaimedWithAnEmptyCandidateDatabase(tmp_path):
     now = datetime.datetime.now(datetime.timezone.utc)
     cand_ids = ['20261212_02000{:d}_000000_CA_1234567{:d}'.format(i, i) for i in range(3)]
     for i, cand_id in enumerate(cand_ids):
-        _writeFreshCandidate(dh, cand_id, now - datetime.timedelta(minutes=i + 1), ['CA0001', 'CA0002'])
+        _writeFreshCandidate(dh, cand_id, now - datetime.timedelta(seconds=i), ['CA0001', 'CA0002'])
+
+    # The files are younger than a second when they are loaded
+    for cand_id in cand_ids:
+        assert time.time() - os.path.getmtime(os.path.join(dh.candidate_dir, cand_id + '.pickle')) < 1.0
 
     loaded = dh.loadCandidates()
 
@@ -4340,6 +4380,126 @@ def testSolverAndCandidateFinderDoNotSolveACandidateTwice(tmp_path):
 
     # Another pass of a solver does not take it again
     assert dh.loadCandidates() == []
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testSecondPassSkipsSolvedCandidates(tmp_path):
+    """ A second pass on the same database loads nothing: claimed candidates are skipped, and solved ones have
+        been moved to the processed folder.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    dh.dt_range = None
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cand_ids = ['20261212_02000{:d}_000000_CA_1234567{:d}'.format(i, i) for i in range(2)]
+    for cand_id in cand_ids:
+        _writeFreshCandidate(dh, cand_id, now, ['CA0001', 'CA0002'])
+
+    assert len(dh.loadCandidates()) == 2
+
+    # While the first pass still holds the claims
+    assert dh.loadCandidates() == []
+
+    # After the first pass has solved them
+    for cand_id in cand_ids:
+        dh.markCandAsProcessed(cand_id)
+    assert glob.glob(os.path.join(dh.candidate_dir, '*.pickle')) == []
+    assert len(glob.glob(os.path.join(dh.candidate_dir, 'processed', '*.pickle'))) == 2
+    assert dh.loadCandidates() == []
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCandidateBeingWrittenIsNotLoaded(tmp_path):
+    """ A candidate file still being written by the candidate finder has a temporary name, so it is not
+        loaded or claimed until it is complete.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    dh.dt_range = None
+
+    # A partly written temporary file, as savePickle leaves while writing
+    with open(os.path.join(dh.candidate_dir, '_tmp_' + 'a'*32), 'wb') as f:
+        f.write(b'\x80\x02]q\x00')
+
+    assert dh.loadCandidates() == []
+    assert dh.candidate_db.dbhandle.execute('select count(*) from candidates').fetchone()[0] == 0
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testStaleLocalClaimIsReleasedOnlyAtStartup(tmp_path):
+    """ A candidate claimed by a process which died is skipped until a simple-solution process starts and
+        clears the local claims, while a claim of a remote node is kept.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    dh.dt_range = None
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    local_id = '20261212_020000_000000_CA_12345678'
+    remote_id = '20261212_020001_000000_CA_12345679'
+    for cand_id, owner in [(local_id, 'local'), (remote_id, 'node1')]:
+        obs_ids = _writeFreshCandidate(dh, cand_id, now, ['CA0001', 'CA0002'])
+        assert dh.candidate_db.checkAndAddCand(cand_id, now.timestamp(), obs_ids)
+        assert dh.candidate_db.markBeingProcessed(cand_id, owner=owner) is True
+
+    assert dh.loadCandidates() == []
+
+    # The startup of a simple-solution process releases the local claim only
+    dh.candidate_db.clearProcessingFlag()
+    loaded = dh.loadCandidates()
+    assert len(loaded) == 1
+    assert dh.loaded_cand_files[0] == local_id + '.pickle'
+    assert dh.candidate_db.getClaimOwner(remote_id) == 'node1'
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testCorruptCandidateIsSkipped(tmp_path, caplog):
+    """ A truncated candidate pickle is logged and skipped, no row is added for it, and the other candidates
+        are loaded.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    dh.dt_range = None
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    good_id = '20261212_020001_000000_CA_12345679'
+    _writeFreshCandidate(dh, good_id, now, ['CA0001', 'CA0002'])
+
+    # Truncate a copy of a valid candidate
+    bad_id = '20261212_020000_000000_CA_12345678'
+    with open(os.path.join(dh.candidate_dir, good_id + '.pickle'), 'rb') as f:
+        data = f.read()
+    with open(os.path.join(dh.candidate_dir, bad_id + '.pickle'), 'wb') as f:
+        f.write(data[:len(data)//2])
+
+    with caplog.at_level(logging.INFO):
+        loaded = dh.loadCandidates()
+
+    assert len(loaded) == 1
+    assert dh.loaded_cand_files[0] == good_id + '.pickle'
+    assert dh.candidate_db.hasCandidate(bad_id) is False
+    assert 'Candidate {}.pickle unable to be loaded'.format(bad_id) in caplog.text
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
