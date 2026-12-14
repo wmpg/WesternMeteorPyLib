@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import scipy.integrate
 
-from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
+from wmpl.Rebound.GeocentricRebound import BallisticCoeffModel, GeocentricPropagator, compiledForce
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, R_EQ_EARTH, AtmosphereProfile, \
     dragAcceleration, dragAccelerationScalar, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import geocentricElements
@@ -269,3 +269,38 @@ def testDensityVersionsAgreeBeyondTheTable(trackAtmosphere):
     for ht in [95.0, 122.0, 200.0]:
         for dist in [-1000.0, 1000.0]:
             assert np.isclose(low.densityScalar(ht, dist), low.density(ht, dist), rtol=1e-9)
+
+
+
+def testCompiledDragForceMatchesThePythonOne(trackAtmosphere):
+    """ The compiled drag force gives the same path as the force in Python, to better than a micrometre, on a
+        descending track with strong drag, for the three models of the ballistic coefficient.
+    """
+
+    if compiledForce() is None:
+        pytest.skip("The compiled drag force is not available")
+
+    # Enter at 5 deg below the horizontal, eastward
+    up = np.array(trackAtmosphere.e1)
+    pos = up*(R_EQ_EARTH + 122.0)
+    east = np.cross([0.0, 0.0, 1.0], up)
+    east /= np.linalg.norm(east)
+    gamma = np.radians(5.0)
+    vel = 7.6*(np.cos(gamma)*east - np.sin(gamma)*up)
+    times = np.linspace(-30.0, 150.0, 181)
+
+    models = [0.005, BallisticCoeffModel('switch', np.log10(0.005), log_coeff_2=np.log10(0.015), \
+        t_switch=40.0, width=0.5), BallisticCoeffModel('linear', np.log10(0.005), slope=0.4, t_ref=0.0, \
+        duration=150.0)]
+
+    for model in models:
+        paths = []
+        for compiled in [True, False]:
+            prop = GeocentricPropagator(atmosphere=trackAtmosphere, ballistic_coeff=model, jd_ref=JD_TEST, \
+                compiled=compiled)
+            paths.append(prop.statesAtTimes(pos, vel, 0.0, times))
+
+        # The drag slows the object well below orbital speed
+        assert np.linalg.norm(paths[0][1][-1]) < 3.0
+        assert np.max(np.linalg.norm(paths[0][0] - paths[1][0], axis=1)) < 1e-9
+        assert np.max(np.linalg.norm(paths[0][1] - paths[1][1], axis=1)) < 1e-9

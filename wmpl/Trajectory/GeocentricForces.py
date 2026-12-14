@@ -223,6 +223,30 @@ class AtmosphereProfile(object):
 
 
 
+    def densityAtPosition(self, x, y, z, dt):
+        """ Air density at one position, with the height, the distance along the track and the density in one
+            call, for the drag in Python.
+
+        Arguments:
+            x, y, z: [float] Position in the ECI frame of date (km).
+            dt: [float] Time of the position since the Julian date of the profile (s).
+
+        Return:
+            [float] Air density (kg/m^3), zero above DRAG_TOP_HT.
+        """
+
+        ht = geodeticHeightScalar(x, y, z)
+        if ht > DRAG_TOP_HT:
+            return 0.0
+
+        dist = 0.0
+        if self.gradient_list is not None:
+            dist = self.alongTrackScalar(x, y, z, dt)
+
+        return self.densityScalar(ht, dist)
+
+
+
     def density(self, ht, dist=0.0):
         """ Compute the air density.
 
@@ -366,7 +390,7 @@ def dragAccelerationScalar(x, y, z, vx, vy, vz, ballistic_coeff, atmosphere, dt=
         (ax, ay, az): [float] Acceleration (km/s^2).
     """
 
-    rho = atmosphere.densityScalar(geodeticHeightScalar(x, y, z), atmosphere.alongTrackScalar(x, y, z, dt))
+    rho = atmosphere.densityAtPosition(x, y, z, dt)
     if rho <= 0.0:
         return 0.0, 0.0, 0.0
 

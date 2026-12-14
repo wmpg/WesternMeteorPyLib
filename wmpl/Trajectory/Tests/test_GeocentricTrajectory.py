@@ -154,3 +154,29 @@ def testDensityAlongTheTrackImprovesTheSpeed():
 
     assert errors['along_track'] < 0.5*errors['flat']
     assert errors['along_track'] < 0.002
+
+
+
+def testKeptPathGivesTheResidualsOfOtherTimingOffsets():
+    """ The residuals with other timing offsets, which the fit takes from the path it kept, are the same as
+        those of a new fit which propagates the path again.
+    """
+
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
+    traj, _, _ = observeReentry(reentry, 3, 2)
+    measurements = GeocentricMeasurements(copy.deepcopy(traj))
+    straight = solveStraight(traj)
+
+    fit = GeocentricFit(measurements, reentry.atmosphere)
+    params = np.concatenate([straight['init'][0], straight['init'][1], [np.log10(0.005)], \
+        np.zeros(len(measurements.stations) - 1)])
+    fit.residuals(params)
+
+    shifted = params.copy()
+    shifted[7:] = [0.3, -0.4][:len(shifted) - 7]
+
+    kept = fit.residuals(shifted)
+    fresh = GeocentricFit(measurements, reentry.atmosphere).residuals(shifted)
+
+    assert len(fit.grid_cache) == 1
+    assert np.allclose(kept, fresh, rtol=0, atol=1e-12)

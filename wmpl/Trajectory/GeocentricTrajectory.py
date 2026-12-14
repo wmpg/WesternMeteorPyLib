@@ -25,9 +25,9 @@ import scipy.stats
 
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
-from wmpl.Rebound.GeocentricRebound import GM_SUN, GeocentricPropagator
+from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, GeocentricPropagator
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile
-from wmpl.Utils.Math import rotationMatrixZ
+from wmpl.Utils.Math import hermiteInterpolate, rotationMatrixZ
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import cartesian2Geo, eciDateToJ2000, eciToEcef, geodeticHeight, jd2Date, \
@@ -64,11 +64,24 @@ SWITCH_STARTS = [0.25, 0.5, 0.75]
 #   change moves the path from the start
 SWITCH_COEFF_RATIOS = [3.0, 1.0/3]
 
+# The second best start of the two coefficients is also fitted if its cost is below this factor times the best
+SWITCH_SCORE_CLOSE = 1.1
+
+# Two fits with a constant ballistic coefficient end at the same state if their positions (km), velocities
+#   (km/s) and log10 of the coefficients differ by less than these
+SAME_STATE_POS = 0.01
+SAME_STATE_VEL = 1e-5
+SAME_STATE_LOG_COEFF = 0.01
+
 # Largest change of the ballistic coefficient over the observed time of an ablating object (dex)
 MAX_ABLATION_DEX = 2.0
 
 # Largest timing offset of a station (s)
 MAX_OFFSET = 1.0
+
+# Number of propagated paths kept by a fit, more than the parameters other than the timing offsets, so the
+#   path of the unchanged parameters is still kept when the finite differences reach the timing offsets
+GRID_CACHE_SIZE = 16
 
 # Largest number of evaluations of a fit
 MAX_EVALUATIONS = 500
@@ -371,6 +384,7 @@ class GeocentricFit(object):
 
         self.params = None
         self.result = None
+        self.grid_cache = {}
         self.n_evaluations = 0
         self.runtime = None
         self.success = False
@@ -430,25 +444,79 @@ class GeocentricFit(object):
         if self.ablation:
 
             # Change the logarithm of the coefficient linearly over the observed time only
-            log_coeff, slope, t_ref, duration = params[6], params[7], self.t_ref, self.t_max - self.t_min
-
-            def ballistic_coeff(t):
-                return 10**(log_coeff + slope*min(max((t - t_ref)/duration, 0.0), 1.0))
+            ballistic_coeff = BallisticCoeffModel('linear', params[6], slope=params[7], t_ref=self.t_ref, \
+                duration=self.t_max - self.t_min)
 
         elif self.n_coeff == 1:
-            ballistic_coeff = 10**params[6]
+            ballistic_coeff = BallisticCoeffModel('constant', params[6])
 
         else:
 
             # Change the logarithm of the coefficient smoothly, so the fit can move the time of the change
-            log_coeff_1, log_coeff_2, t_switch, width = params[6], params[7], params[8], self.switch_width
-
-            def ballistic_coeff(t):
-                arg = np.clip((t - t_switch)/width, -50.0, 50.0)
-                return 10**(log_coeff_1 + (log_coeff_2 - log_coeff_1)/(1.0 + np.exp(-arg)))
+            ballistic_coeff = BallisticCoeffModel('switch', params[6], log_coeff_2=params[7], \
+                t_switch=params[8], width=self.switch_width)
 
         return GeocentricPropagator(atmosphere=self.atmosphere, ballistic_coeff=ballistic_coeff, \
             j4=self.j4, third_bodies=third_bodies, jd_ref=self.measurements.jd_ref)
+
+
+
+    def modelGrid(self, params):
+        """ Propagate the path of the parameters over the observed time, widened by the largest timing offset,
+            and keep it for the parameters which differ only in the timing offsets. The changes of the timing
+            offsets in the finite differences of the fit are then a shift of the times along the same
+            propagated path.
+
+        Arguments:
+            params: [ndarray] Parameters of the fit.
+
+        Return:
+            (grid_t, grid_pos, grid_vel): [ndarray] Times (s), positions (km) and velocities (km/s) of the
+                path.
+        """
+
+        key = np.asarray(params[:6 + self.n_coeff_params], dtype=np.float64).tobytes()
+        if key in self.grid_cache:
+            return self.grid_cache[key]
+
+        pos, vel, _, _ = self.unpack(params)
+        grid = self.propagator(params).stateGrid(pos, vel, self.t_ref, self.t_min - MAX_OFFSET, \
+            self.t_max + MAX_OFFSET)
+
+        # Keep only the latest paths
+        if len(self.grid_cache) >= GRID_CACHE_SIZE:
+            self.grid_cache.pop(next(iter(self.grid_cache)))
+
+        self.grid_cache[key] = grid
+
+        return grid
+
+
+
+    def modelPositions(self, params, times):
+        """ Positions of the path of the parameters at the given times.
+
+        Arguments:
+            params: [ndarray] Parameters of the fit.
+            times: [ndarray] Times within the observed time widened by MAX_OFFSET (s).
+
+        Return:
+            [ndarray] Positions (km), shape (N, 3).
+        """
+
+        grid_t, grid_pos, grid_vel = self.modelGrid(params)
+
+        return hermiteInterpolate(grid_t, grid_pos, grid_vel, times)[0]
+
+
+
+    def __getstate__(self):
+        """ Leave the kept paths out of a pickle. """
+
+        state = dict(self.__dict__)
+        state['grid_cache'] = {}
+
+        return state
 
 
 
@@ -468,13 +536,11 @@ class GeocentricFit(object):
 
         self.n_evaluations += 1
 
-        pos, vel, _, offsets = self.unpack(params)
+        _, _, _, offsets = self.unpack(params)
 
         # A station whose clock is ahead measured the object at an earlier time
         true_times = [stat['times'] - off for stat, off in zip(self.measurements.stations, offsets)]
-        all_times = np.concatenate(true_times)
-
-        model_pos, _ = self.propagator(params).statesAtTimes(pos, vel, self.t_ref, all_times)
+        model_pos = self.modelPositions(params, np.concatenate(true_times))
 
         res_list = []
         i = 0
@@ -510,10 +576,10 @@ class GeocentricFit(object):
             [list] Unit direction vectors of each station, shape (N, 3).
         """
 
-        pos, vel, _, offsets = self.unpack(params)
+        _, _, _, offsets = self.unpack(params)
 
         true_times = [stat['times'] - off for stat, off in zip(self.measurements.stations, offsets)]
-        model_pos, _ = self.propagator(params).statesAtTimes(pos, vel, self.t_ref, np.concatenate(true_times))
+        model_pos = self.modelPositions(params, np.concatenate(true_times))
 
         directions = []
         i = 0
@@ -793,24 +859,36 @@ class GeocentricFit(object):
 
 
     def fitTwoCoefficients(self, single_params):
-        """ Fit with two ballistic coefficients, starting from the fit with one, from several times of the
-            change and ratios of the two coefficients, and keep the best fit.
+        """ Fit with two ballistic coefficients, starting from the fit with one. The starting times of the
+            change and ratios of the two coefficients are scored by the robust cost of their residuals, and
+            only the best one is fitted, or the best two if their costs are close, keeping the better fit.
 
         Arguments:
             single_params: [ndarray] Parameters of the fit with one ballistic coefficient.
         """
 
-        best = None
+        # Score the starting points with one evaluation each
+        starts = []
         for frac in SWITCH_STARTS:
             for ratio in SWITCH_COEFF_RATIOS:
 
                 t_switch = self.t_min + frac*(self.t_max - self.t_min)
                 params = np.concatenate([single_params[:7], [single_params[6] + np.log10(ratio), t_switch], \
                     single_params[7:]])
+                lower, upper = self.bounds(params)
+                params = np.clip(params, lower + 1e-9, upper - 1e-9)
+                starts.append((robustCost(self.residuals(params), ROBUST_SCALE), params))
 
-                result = self.solve(params, 'huber')
-                if (best is None) or (result.cost < best.cost):
-                    best = result
+        starts.sort(key=lambda start: start[0])
+        chosen = [starts[0]]
+        if starts[1][0] < SWITCH_SCORE_CLOSE*starts[0][0]:
+            chosen.append(starts[1])
+
+        best = None
+        for _, params in chosen:
+            result = self.solve(params, 'huber')
+            if (best is None) or (result.cost < best.cost):
+                best = result
 
         # Refit the best one with the noise from its residuals
         self.updateNoise(best.x)
@@ -1091,6 +1169,42 @@ def wrapAngleDiff(diff):
 
 
 
+def sameFittedState(params_1, params_2):
+    """ Whether two fits with a constant ballistic coefficient ended at the same state.
+
+    Arguments:
+        params_1: [ndarray] Parameters of the first fit.
+        params_2: [ndarray] Parameters of the second fit.
+
+    Return:
+        [bool] True if the positions, velocities and log10 of the coefficients differ by less than
+            SAME_STATE_POS, SAME_STATE_VEL and SAME_STATE_LOG_COEFF.
+    """
+
+    return (np.linalg.norm(params_1[0:3] - params_2[0:3]) < SAME_STATE_POS) \
+        and (np.linalg.norm(params_1[3:6] - params_2[3:6]) < SAME_STATE_VEL) \
+        and (abs(params_1[6] - params_2[6]) < SAME_STATE_LOG_COEFF)
+
+
+
+def robustCost(residuals, scale):
+    """ The Huber cost of residuals, as scipy.optimize.least_squares minimises it with the 'huber' loss.
+
+    Arguments:
+        residuals: [ndarray] Weighted residuals.
+        scale: [float] Scale of the residuals above which the loss grows linearly.
+
+    Return:
+        [float] The cost.
+    """
+
+    z = (np.asarray(residuals)/scale)**2
+    rho = np.where(z <= 1, z, 2*np.sqrt(z) - 1)
+
+    return 0.5*scale**2*np.sum(rho)
+
+
+
 def keplerianEnergy(pos, vel):
     """ Geocentric Keplerian energy per unit mass of a state.
 
@@ -1290,16 +1404,27 @@ class GeocentricTrajectory(object):
             starts.append((early_fit.params[0:3], early_fit.params[3:6], 10**early_fit.params[6], \
                 early_params))
 
+        first_single = None
         for i, (pos_start, vel_start, coeff_start, start_params) in enumerate(starts):
 
             single = GeocentricFit(self.measurements, self.atmosphere).fit(pos_start, vel_start, \
                 ballistic_coeff=coeff_start)
 
+            # If the fit with a constant coefficient ends where the one from the first start did, the other
+            #   models would too, so they are not fitted again
+            same_state = (first_single is not None) and sameFittedState(first_single.params, single.params)
+            if first_single is None:
+                first_single = single
+
             fits = {'constant': single}
-            if 'two_values' in self.drag_models:
+            if same_state:
+                self.log("  start {:d}: the same state as the first start, the other models are not fitted " \
+                    "again".format(i + 1))
+
+            elif 'two_values' in self.drag_models:
                 fits['two_values'] = GeocentricFit(self.measurements, self.atmosphere, \
                     n_coeff=2).fit(pos_start, vel_start, single=single, start_params=start_params)
-            if 'along_track' in self.drag_models:
+            if ('along_track' in self.drag_models) and (not same_state):
                 fits['along_track'] = GeocentricFit(self.measurements, self.atmosphere, \
                     ablation=True).fit(pos_start, vel_start, single=single, start_params=start_params)
 

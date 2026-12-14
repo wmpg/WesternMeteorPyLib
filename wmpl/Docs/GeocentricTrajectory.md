@@ -60,7 +60,9 @@ NRLMSISE model at the middle of the observed part. A re-entry can cross many deg
 logarithm of the density also changes linearly with the distance along the ground track, between the MSIS
 profiles at the first and the last observed points, and this change is extrapolated before and after the track
 (up to 3000 km from its middle). The drag fades out with height, so the same propagation gives both the observed
-part and the orbit above the atmosphere.
+part and the orbit above the atmosphere. The drag is computed by a compiled force (Cython,
+`wmpl/Rebound/GeocentricDragCy.pyx`), which is built on the first use like the other Cython modules of WMPL. If
+it cannot be built, the same force in Python is used, which is about five times slower.
 
 The fit minimises the angles between the measured lines of sight and the directions to the propagated path, with
 a robust loss, and with the noise of each station estimated from its residuals. All stations are used, including
