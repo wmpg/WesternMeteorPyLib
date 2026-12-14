@@ -89,7 +89,7 @@ def thirdBodyPositions(jd_arr):
 
 
 # Codes of the models of the ballistic coefficient in the compiled force
-COEFF_MODEL_CODES = {'constant': 0, 'switch': 1, 'linear': 2}
+COEFF_MODEL_CODES = {'constant': 0, 'switch': 1, 'linear': 2, 'ramp': 3}
 
 # The compiled drag force, loaded when it is first needed
 _COMPILED_FORCE = {'module': None, 'tried': False}
@@ -209,17 +209,18 @@ class BallisticCoeffModel(object):
             drag force can use it, and callable for the force in Python.
 
         Arguments:
-            model: [str] 'constant', 'switch' (two values with a smooth change at t_switch) or 'linear' (the
-                log10 changes by slope over the time from t_ref to t_ref + duration, constant outside).
+            model: [str] 'constant', 'switch' (two values with a smooth change at t_switch), 'linear' (the
+                log10 changes by slope over the time from t_ref to t_ref + duration, constant outside) or
+                'ramp' (K itself changes linearly over that time, by a factor of 10**slope).
             log_coeff_1: [float] Log10 of K (m^2/kg), the first one or the one at t_ref.
 
         Keyword arguments:
             log_coeff_2: [float] Log10 of the second K, for 'switch'. 0 by default.
             t_switch: [float] Time of the change (s), for 'switch'. 0 by default.
             width: [float] Width of the change (s), for 'switch'. 1 by default.
-            slope: [float] Change of the log10 over the duration, for 'linear'. 0 by default.
-            t_ref: [float] Beginning of the change (s), for 'linear'. 0 by default.
-            duration: [float] Duration of the change (s), for 'linear'. 1 by default.
+            slope: [float] Change of the log10 over the duration, for 'linear' and 'ramp'. 0 by default.
+            t_ref: [float] Beginning of the change (s), for 'linear' and 'ramp'. 0 by default.
+            duration: [float] Duration of the change (s), for 'linear' and 'ramp'. 1 by default.
         """
 
         self.model = model
@@ -243,6 +244,10 @@ class BallisticCoeffModel(object):
         if self.model == 'linear':
             frac = min(max((t - self.t_ref)/self.duration, 0.0), 1.0)
             return 10**(self.log_coeff_1 + self.slope*frac)
+
+        if self.model == 'ramp':
+            frac = min(max((t - self.t_ref)/self.duration, 0.0), 1.0)
+            return 10**self.log_coeff_1*(1.0 + (10**self.slope - 1.0)*frac)
 
         return 10**self.log_coeff_1
 
@@ -500,17 +505,26 @@ class GeocentricPropagator(object):
             return None
 
         atm = self.atmosphere
-        has_track = atm.gradient is not None
-        gradient = np.ascontiguousarray(atm.gradient, dtype=np.float64) if has_track else None
+        has_track = atm.hasTrack()
+        gradient = None
+        if atm.gradient is not None:
+            gradient = np.ascontiguousarray(atm.gradient, dtype=np.float64)
         e1 = atm.e1 if has_track else (1.0, 0.0, 0.0)
         e2 = atm.e2 if has_track else (0.0, 1.0, 0.0)
         s_mid = atm.s_mid if has_track else 0.0
         gst = atm.gst if has_track else 0.0
 
+        # The profiles at points along the track of a long track
+        node_s, node_log10_rho = None, None
+        if atm.node_s is not None:
+            node_s = np.ascontiguousarray(atm.node_s, dtype=np.float64)
+            node_log10_rho = np.ascontiguousarray(atm.node_log10_rho, dtype=np.float64)
+
         slot = module.registerParams(np.ascontiguousarray(atm.table_ht, dtype=np.float64), \
             np.ascontiguousarray(atm.table_log10_rho, dtype=np.float64), gradient, e1, e2, s_mid, gst, \
             self.atmosphere_dt, COEFF_MODEL_CODES[model.model], model.log_coeff_1, model.log_coeff_2, \
-            model.t_switch, model.width, model.slope, model.t_ref, model.duration)
+            model.t_switch, model.width, model.slope, model.t_ref, model.duration, node_s=node_s, \
+            node_log10_rho=node_log10_rho)
 
         if slot < 0:
             return None
