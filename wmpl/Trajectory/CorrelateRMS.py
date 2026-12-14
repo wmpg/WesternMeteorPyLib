@@ -1826,6 +1826,9 @@ class RMSDataHandle(object):
 
         Keyword arguments:
             verbose: [bool] Print details. False by default.
+
+        Return:
+            [bool] True if the observations were recorded as paired, False otherwise.
         """
 
         if len(matched_obs[0]) == 3:
@@ -1834,9 +1837,7 @@ class RMSDataHandle(object):
             obs_ids = [met_obs.id for _, met_obs in matched_obs]
         jdt_refs = [jdt_ref]*len(obs_ids)
 
-        self.observations_db.addPairedObservations(obs_ids, jdt_refs, verbose=verbose)
-
-        return
+        return self.observations_db.addPairedObservations(obs_ids, jdt_refs, verbose=verbose)
 
 
 
@@ -2559,6 +2560,21 @@ class RMSDataHandle(object):
         except Exception:
             pass
         return False
+
+
+
+    def withdrawTrajectory(self, traj):
+        """ Remove a solution which was just saved and recorded, but could not be completed, from the disk,
+            the phase1 folder and the database.
+
+        Arguments:
+            traj: [Trajectory] The trajectory to withdraw.
+        """
+
+        traj_file_path = os.path.join(traj.output_dir, traj.file_name + "_trajectory.pickle")
+        traj_reduced = TrajectoryReduced(None, json_dict={'traj_id': traj.traj_id, 'jdt_ref': traj.jdt_ref, \
+            'traj_file_path': traj_file_path})
+        self.removeTrajectory(traj_reduced, remove_phase1=True)
 
 
 

@@ -7,8 +7,11 @@ class must not redirect the logging of its own module, and must not accumulate h
 
 from __future__ import print_function, division, absolute_import
 
+import copy
 import io
+import json
 import logging
+import pickle
 
 import pytest
 
@@ -106,9 +109,6 @@ def testTheLoggerIsNotStoredOnTheInstance():
     trajectory. Only the name is stored.
     """
 
-    import copy
-    import json
-
     traj = Trajectory(**TRAJ_KWARGS)
 
     assert "log" not in traj.__dict__, "the logger object is in the instance dictionary"
@@ -121,7 +121,6 @@ def testTheLoggerIsNotStoredOnTheInstance():
 
     assert copy.deepcopy(traj).log is traj.log
 
-    import pickle
     assert pickle.loads(pickle.dumps(traj, protocol=2)).log is traj.log
 
 

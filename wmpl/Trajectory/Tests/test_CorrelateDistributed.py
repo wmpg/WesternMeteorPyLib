@@ -1960,6 +1960,100 @@ def testClaimBlockedRebuildDeferredWithoutRetiringOrBlacklisting(tmp_path):
 
 
 
+def testFailedPairingWithdrawsTheSolutionAndKeepsTheCandidate(tmp_path):
+    """ If the observations of a new local solution cannot be recorded as paired, the solution is withdrawn
+        from the disk, the phase1 queue and the database, and the candidate is kept for the next pass, so the
+        observations are not left unpaired behind an active trajectory.
+    """
+
+    from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, MCMODE_PHASE1
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    jdt = 2461004.5
+    longname = '20261203_050000.000_CA_US'
+    rel = os.path.join('trajectories', '2026', '202612', '20261203', longname, \
+        '20261203_050000_trajectory.pickle')
+    obs_ids = ['p1', 'p2', 'p3']
+
+    # The candidate being solved
+    cand_id = '20261203_050000_CA_feedbeef'
+    cand_pickle = cand_id + '.pickle'
+    open(os.path.join(dh.candidate_dir, cand_pickle), 'w').close()
+    dh.candidate_db.checkAndAddCand(cand_id, jdt, obs_ids)
+    assert dh.candidate_db.markBeingProcessed(cand_id) is True
+
+    # A solution which passes the checks of the correlator
+    traj = _fakeTraj('TR_P', longname, jdt_ref=jdt, obs_ids=obs_ids, phase_1_only=True)
+    traj.observations = [ \
+        types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, ignore_list=[0, 0], \
+            ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, length=[0.0, 10000.0], \
+            time_data=[0.0, 0.2], jdt_ref=jdt) \
+        for st, oid in (('CA0001', 'p1'), ('CA0002', 'p2'), ('US0001', 'p3'))]
+    traj.orbit = types.SimpleNamespace(v_avg=30000.0, ra_g=1.0, dec_g=0.5, v_g=28000.0, \
+        v_init=31000.0, la_sun=4.0, L_g=1.0, B_g=0.1, q=0.8, e=0.6, i=0.2, peri=1.0, node=1.0, a=2.0)
+    traj.jacchia_fit = [1.0, 1.0]
+    traj.timing_res = 0.0
+    traj.rbeg_ele = 100000.0
+    traj.rend_ele = 90000.0
+    traj.v_init = 31000.0
+    traj.v_avg = 30000.0
+    traj.radiant_eci_mini = [0.0, 0.0, 1.0]
+    traj.state_vect_mini = [0.0, 0.0, 6471000.0]
+    traj.gravity_factor = 1.0
+    traj.intersection_list = [types.SimpleNamespace(conv_angle=0.5)]
+    traj.run = lambda: traj
+    traj.generateFileName = lambda: None
+    traj.cand_id = cand_id
+    traj.file_name = '20261203_050000'
+
+    # Saving writes the trajectory folder and the phase1 input, and recording adds the row
+    traj_dir = os.path.dirname(os.path.join(dh.output_dir, rel))
+    phase1_name = longname + '_trajectory.pickle'
+
+    def saveTrajectoryResults(traj_obj, save_plots, save_phase1=False, publish_phase1=True, verbose=False):
+        os.makedirs(traj_dir, exist_ok=True)
+        saved = _fakeTraj('TR_P', longname, jdt_ref=jdt, obs_ids=obs_ids, phase_1_only=True)
+        savePickle(saved, traj_dir, os.path.basename(rel))
+        if save_phase1:
+            savePickle(saved, dh.phase1_dir, phase1_name)
+        traj_obj.output_dir = traj_dir
+
+    published = []
+    dh.saveTrajectoryResults = saveTrajectoryResults
+    dh.addTrajectory = lambda traj_obj, verbose=False: _addTrajRow(dh, 'TR_P', jdt, status=1, \
+        phase_1_only=1, rel_path=rel, obs_ids=obs_ids)
+    dh.publishPhase1Input = lambda *args, **kwargs: published.append(args)
+
+    # Recording the paired observations fails after its retries
+    dh.observations_db.addPairedObservations = lambda *args, **kwargs: False
+
+    matched = [(types.SimpleNamespace(obs_id=oid), types.SimpleNamespace(id=oid, station_code=st), \
+        types.SimpleNamespace(conv_angle=0.5)) for st, oid in (('CA0001', 'p1'), ('CA0002', 'p2'), \
+        ('US0001', 'p3'))]
+    cand_job = {'traj': traj, 'mc_runs': 10, 'matched_observations': matched, 'orig_traj': None, \
+        'matched_rebuild': None, 'cand_id': cand_id, 'cand_pickle_name': cand_pickle}
+
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    assert tc.publishCandidate(cand_job, MCMODE_PHASE1) == 0
+    assert tc.last_solve_deferred is True
+
+    # The solution is withdrawn (its row marked removed) and never queued for the Monte Carlo stage
+    assert dh.trajectory_db.getTrajStatus('TR_P') == 0
+    assert not os.path.isdir(traj_dir)
+    assert not os.path.isfile(os.path.join(dh.phase1_dir, phase1_name))
+    assert published == []
+
+    # The candidate is kept for the next pass
+    assert os.path.isfile(os.path.join(dh.candidate_dir, cand_pickle))
+    assert dh.candidate_db.isBeingProcessed(cand_id) is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testConcurrentFirstUseSchemaInitialization(tmp_path):
     """ Multiple concurrent stages opening fresh SQLite databases simultaneously must
         all initialize cleanly without raising OperationalError.
