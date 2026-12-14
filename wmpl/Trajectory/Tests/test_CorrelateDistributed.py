@@ -3234,6 +3234,59 @@ def testRejectedNodeKeepsImportsWhileAnotherNodeCannotBeSearched(tmp_path, monke
 
 
 
+def testRejectedNodeKeepsImportsWhileANodeIsUnavailable(tmp_path, monkeypatch):
+    """ A pending import is kept while a configured node, which may hold its payload, was unavailable when the
+        configuration was read.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE1)])
+    _addPendingImport(dh, home1, 'T_ONLY', '20261201_000000.000_CA', ['oA', 'oB'], 2461000.5)
+
+    _reportVersion(home1, MIN_REMOTE_SOLVER_VERSION - 1)
+    files1 = os.path.join(home1, 'files')
+    reason, report = dh.remote_data_handler.updateNodeNotices(files1)
+    node1 = dh.remote_data_handler.getAllRemoteNodes()[0]
+    dh.remote_data_handler.unavailable_nodes = {'node2': os.path.join(base, 'node2')}
+    dh._rejectOutdatedNode(node1, files1, reason, report)
+
+    assert dh.trajectory_db.getTrajStatus('T_ONLY') == 2
+    assert dh.checkIfObsPaired('oA') is True
+
+    # Retired once every node can be inspected
+    dh.remote_data_handler.unavailable_nodes = {}
+    dh._retryDeferredRetirements()
+    assert dh.trajectory_db.getTrajStatus('T_ONLY') == 0
+    assert dh.checkIfObsPaired('oA') is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testDiscardedUploadDoesNotRetireANewerPendingSolution(tmp_path):
+    """ Discarding an older upload of a meteor does not retire a pending imported row of a newer solution with
+        the same trajectory ID and other observations.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    _addTrajRow(dh, 'T_ABC', 2461000.5, status=2, obs_ids=['oA', 'oB', 'oC'], claim_owner='importing')
+
+    assert dh.trajectory_db.retireImportedTrajectory('T_ABC', obs_ids=['oA', 'oB']) is False
+    assert dh.trajectory_db.getTrajStatus('T_ABC') == 2
+    assert dh.trajectory_db.retireImportedTrajectory('T_ABC', obs_ids=['oC', 'oB', 'oA']) is True
+    assert dh.trajectory_db.getTrajStatus('T_ABC') == 0
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testRejectedNodeRetiresAnInterruptedImport(tmp_path, monkeypatch):
     """ The last payload of a pending import which a stopped parent had claimed (renamed with an import
         claim) is quarantined with its node, and the pending row is retired.

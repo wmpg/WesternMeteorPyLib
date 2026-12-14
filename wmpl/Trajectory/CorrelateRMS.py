@@ -3205,6 +3205,11 @@ class RMSDataHandle(object):
         pending_names = [folder_name, folder_name + '_trajectory.pickle']
         node_dirs = [files_dir]
         if self.remote_data_handler is not None:
+
+            # The folders of a node which was unavailable when the configuration was read are not known
+            if getattr(self.remote_data_handler, 'unavailable_nodes', None):
+                return False
+
             node_dirs += [os.path.join(node.dirpath, 'files') for node in \
                 self.remote_data_handler.getAllRemoteNodes()]
         pending_dirs = []
@@ -3898,9 +3903,11 @@ class RMSDataHandle(object):
                         shutil.rmtree(claim_path, ignore_errors=True)
 
                         # Retire a pending imported row of the discarded upload and free its observations
-                        if self.trajectory_db.retireImportedTrajectory(uploaded_traj.traj_id):
-                            self.releaseUnusedObservations(list(getattr(uploaded_traj, 'obs_ids', None) \
-                                or []) + list(getattr(uploaded_traj, 'ign_obs_ids', None) or []))
+                        upload_obs = list(getattr(uploaded_traj, 'obs_ids', None) or []) \
+                            + list(getattr(uploaded_traj, 'ign_obs_ids', None) or [])
+                        if self.trajectory_db.retireImportedTrajectory(uploaded_traj.traj_id, \
+                            obs_ids=upload_obs):
+                            self.releaseUnusedObservations(upload_obs)
                         continue
 
                     # Keep unknown non-rejected mode-1 folders pending until their database snapshot arrives
@@ -4039,9 +4046,10 @@ class RMSDataHandle(object):
                             pass
 
                         # Retire a pending imported row of the discarded upload and free its observations
-                        if self.trajectory_db.retireImportedTrajectory(ph1_traj.traj_id):
-                            self.releaseUnusedObservations(list(getattr(ph1_traj, 'obs_ids', None) or []) \
-                                + list(getattr(ph1_traj, 'ign_obs_ids', None) or []))
+                        upload_obs = list(getattr(ph1_traj, 'obs_ids', None) or []) \
+                            + list(getattr(ph1_traj, 'ign_obs_ids', None) or [])
+                        if self.trajectory_db.retireImportedTrajectory(ph1_traj.traj_id, obs_ids=upload_obs):
+                            self.releaseUnusedObservations(upload_obs)
                         continue
 
                     # Keep unknown non-rejected phase1 inputs pending until their database snapshot arrives

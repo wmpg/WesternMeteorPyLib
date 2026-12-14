@@ -1540,12 +1540,17 @@ class TrajectoryDatabase(object):
 
 
 
-    def retireImportedTrajectory(self, traj_id):
+    def retireImportedTrajectory(self, traj_id, obs_ids=None):
         """ Mark a pending remotely imported trajectory row (status=2, claim_owner='importing') removed when
             its uploaded files are discarded.
 
         Arguments:
             traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            obs_ids: [list] Used and ignored observation IDs of the discarded upload. If given, the row is
+                retired only if it has the same observations, so a newer solution of the same meteor waiting
+                to be imported is kept. None by default.
 
         Return:
             [bool] True if a pending row was retired, False otherwise.
@@ -1556,6 +1561,22 @@ class TrajectoryDatabase(object):
 
         for retry in range(10):
             try:
+
+                # Keep a pending row of a different solution than the discarded one
+                if obs_ids is not None:
+                    row = self.dbhandle.execute("select obs_ids, ign_obs_ids from trajectories where " \
+                        "traj_id=? and status=2 and claim_owner='importing'", (traj_id,)).fetchone()
+                    if row is None:
+                        return False
+                    row_obs = set()
+                    for obs_str in row:
+                        try:
+                            row_obs.update(json.loads(obs_str) if obs_str else [])
+                        except ValueError:
+                            pass
+                    if row_obs != set(obs_ids):
+                        return False
+
                 cur = self.dbhandle.execute( \
                     "update trajectories set status=0, claim_owner=NULL, claim_token=NULL where traj_id=? " \
                     "and status=2 " \

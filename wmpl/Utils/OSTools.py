@@ -54,6 +54,7 @@ def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
         return False
 
 
+
 def writeTextAtomic(file_path, text):
     """ Write a text file through a temporary file which then replaces it, so an interruption never leaves
         the file truncated.
