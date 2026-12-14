@@ -269,3 +269,68 @@ def testDensityVersionsAgreeBeyondTheTable(trackAtmosphere):
     for ht in [95.0, 122.0, 200.0]:
         for dist in [-1000.0, 1000.0]:
             assert np.isclose(low.densityScalar(ht, dist), low.density(ht, dist), rtol=1e-9)
+
+
+
+@pytest.fixture(scope="module")
+def nodeAtmosphere():
+    """ Air density profile tabulated at four points along a track from (30, 0) to (45, 30) deg, over about
+        3000 km.
+
+    Return:
+        [AtmosphereProfile] The profile.
+    """
+
+    points = [(30.0, 0.0), (35.0, 10.0), (40.0, 20.0), (45.0, 30.0)]
+    track = [(np.radians(lat), np.radians(lon), JD_TEST + 100.0*i/86400) \
+        for i, (lat, lon) in enumerate(points)]
+
+    return AtmosphereProfile(np.radians(37.5), np.radians(15.0), JD_TEST + 150.0/86400, track=track)
+
+
+
+def testDensityBetweenProfilesAlongTheTrack(nodeAtmosphere):
+    """ With profiles at points along the track, the density at each point is the one of its MSIS profile,
+        it is interpolated in log between them, constant beyond the first and the last, and the scalar and
+        vector versions agree.
+    """
+
+    atm = nodeAtmosphere
+    assert len(atm.node_s) == 4
+    assert np.all(np.diff(atm.node_s) > 500.0)
+
+    for ht in [60.0, 90.0, 121.0, 250.0]:
+
+        # At the points along the track
+        for k, dist in enumerate(atm.node_s):
+            table = 10**np.interp(1000.0*ht, atm.table_ht, atm.node_log10_rho[k])
+            if ht < 200.0:
+                assert np.isclose(atm.densityScalar(ht, dist), table, rtol=1e-9)
+
+        # Halfway between two points, and beyond the ends
+        mid = 0.5*(atm.node_s[1] + atm.node_s[2])
+        expected = np.sqrt(atm.densityScalar(ht, atm.node_s[1])*atm.densityScalar(ht, atm.node_s[2]))
+        assert np.isclose(atm.densityScalar(ht, mid), expected, rtol=1e-9)
+        assert atm.densityScalar(ht, atm.node_s[0] - 500.0) == atm.densityScalar(ht, atm.node_s[0])
+        assert atm.densityScalar(ht, atm.node_s[-1] + 500.0) == atm.densityScalar(ht, atm.node_s[-1])
+
+        for dist in [atm.node_s[0] - 100.0, mid, 123.0, atm.node_s[-1] + 100.0]:
+            assert np.isclose(atm.densityScalar(ht, dist), atm.density(ht, dist), rtol=1e-9)
+
+
+
+def testShapeErrorChangesTheScaleHeight(nodeAtmosphere, trackAtmosphere):
+    """ An error of the shape of the density profile leaves the density at the reference height unchanged
+        and changes it by the given factor per 20 km of height, everywhere along the track.
+    """
+
+    for atm in [nodeAtmosphere, trackAtmosphere]:
+        changed = atm.withShapeError(0.15, 90.0)
+        for dist in [-300.0, 0.0, 300.0]:
+            assert np.isclose(changed.densityScalar(90.0, dist), atm.densityScalar(90.0, dist), rtol=1e-9)
+            assert np.isclose(changed.densityScalar(110.0, dist)/atm.densityScalar(110.0, dist), \
+                np.exp(0.15), rtol=1e-9)
+            assert np.isclose(changed.density(70.0, dist)/atm.density(70.0, dist), np.exp(-0.15), rtol=1e-9)
+
+        # The original profile is not changed
+        assert atm.withShapeError(0.0, 90.0).densityScalar(100.0) == atm.densityScalar(100.0)
