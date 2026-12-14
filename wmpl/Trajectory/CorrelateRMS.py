@@ -65,6 +65,9 @@ DISK_SYNC_EXACT_INTERVAL = 7*86400
 # Shortest time between two searches for solutions missing from the Monte Carlo queue by one process (s)
 REQUEUE_INTERVAL = 3*3600
 
+# File in the database folder listing the retirements of quarantined imports to try again
+DEFERRED_RETIRE_FILE = 'deferred_retirements.json'
+
 # Logs are deleted at startup when they were last written longer ago than this, and rotated logs are
 #   compressed after a day (days)
 LOG_KEEP_DAYS = 7
@@ -3124,6 +3127,79 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return
 
+        if not self._scanAndRetireImport(files_dir, folder_name):
+
+            # Try again on the next import pass, also after a restart
+            self._setDeferredRetirement(files_dir, folder_name, True)
+            return
+
+        self._setDeferredRetirement(files_dir, folder_name, False)
+
+
+
+    def _setDeferredRetirement(self, files_dir, folder_name, deferred):
+        """ Add or remove a trajectory folder in the list of retirements to try again, kept in a file in the
+            database folder.
+
+        Arguments:
+            files_dir: [str] Upload folder of the node.
+            folder_name: [str] Name of the trajectory folder.
+            deferred: [bool] Add the folder if True, remove it if False.
+        """
+
+        list_path = os.path.join(self.db_dir, DEFERRED_RETIRE_FILE)
+        entries = self._loadDeferredRetirements()
+        entry = [files_dir, folder_name]
+        if deferred and (entry not in entries):
+            entries.append(entry)
+        elif (not deferred) and (entry in entries):
+            entries.remove(entry)
+        else:
+            return
+
+        try:
+            writeTextAtomic(list_path, json.dumps(entries))
+        except OSError as e:
+            log.warning('unable to write {}: {}'.format(list_path, e))
+
+
+
+    def _loadDeferredRetirements(self):
+        """ Load the list of retirements of quarantined imports to try again.
+
+        Return:
+            [list] A list of [files_dir, folder_name] entries.
+        """
+
+        try:
+            with open(os.path.join(self.db_dir, DEFERRED_RETIRE_FILE)) as f:
+                return [list(entry) for entry in json.load(f)]
+        except (OSError, ValueError, TypeError):
+            return []
+
+
+
+    def _retryDeferredRetirements(self):
+        """ Try again the retirements of quarantined imports which were put off because a node folder could
+            not be read.
+        """
+
+        for files_dir, folder_name in self._loadDeferredRetirements():
+            self._retireQuarantinedImport(files_dir, folder_name)
+
+
+
+    def _scanAndRetireImport(self, files_dir, folder_name):
+        """ Retire the pending imported rows of a trajectory if no payload of it is left on any node.
+
+        Arguments:
+            files_dir: [str] Upload folder of the node.
+            folder_name: [str] Name of the trajectory folder.
+
+        Return:
+            [bool] False if a node folder could not be read and the rows were kept, True otherwise.
+        """
+
         # Keep the rows while another payload of the same trajectory waits to be imported, from this node or
         #   from any other one
         pending_names = [folder_name, folder_name + '_trajectory.pickle']
@@ -3142,11 +3218,11 @@ class RMSDataHandle(object):
             try:
                 entries = os.listdir(pending_dir)
             except OSError:
-                return
+                return False
 
             for entry in entries:
                 if any((entry == name) or entry.startswith(name + '.importing_') for name in pending_names):
-                    return
+                    return True
 
         # Drop the trajectory from the snapshots kept for a later merge, as nothing of it is left to install
         self._dropFromSnapshots(files_dir, folder_name)
@@ -3160,6 +3236,8 @@ class RMSDataHandle(object):
             if self.trajectory_db.retireImportedTrajectory(traj_id):
                 log.info("{:s} has no usable upload left, retiring it".format(str(traj_id)))
                 self.releaseUnusedObservations(obs_ids)
+
+        return True
 
 
 
@@ -3610,6 +3688,7 @@ class RMSDataHandle(object):
         """
 
         log.info('merging in any remotely processed data')
+        self._retryDeferredRetirements()
         for node in self.remote_data_handler.getAllRemoteNodes():
             files_dir = os.path.join(node.dirpath, 'files')
 

@@ -24,7 +24,7 @@ import wmpl.Utils.remoteDataHandling as rdh_mod
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, ObservationsDatabase, CandidateDatabase
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, \
     MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
-from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced
+from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced, DEFERRED_RETIRE_FILE
 from wmpl.Utils.Pickling import savePickle, loadPickle
 from wmpl.Utils.TrajConversions import datetime2JD
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -3172,6 +3172,19 @@ def testRejectedSimpleSolutionNodeFreesItsPendingImports(tmp_path, monkeypatch):
     assert glob.glob(os.path.join(home1, 'files', 'phase1', '*.pickle')) == []
     assert dh.trajectory_db.getTrajStatus('T_UNREAD') == 2
     assert dh.checkIfObsPaired('oE') is True
+
+    # The next import pass, with the folder readable again, retires it
+    with open(os.path.join(dh.db_dir, DEFERRED_RETIRE_FILE)) as f:
+        assert [os.path.join(home1, 'files'), '20261201_000200.000_CA'] in json.load(f)
+    dh._importUploadedData()
+    assert dh.trajectory_db.getTrajStatus('T_UNREAD') == 0
+    assert dh.checkIfObsPaired('oE') is False
+    with open(os.path.join(dh.db_dir, DEFERRED_RETIRE_FILE)) as f:
+        assert json.load(f) == []
+
+    # The payload of the other node is installed
+    assert dh.trajectory_db.getTrajStatus('T_BOTH') == 1
+    assert dh.checkIfObsPaired('oC') is True
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
