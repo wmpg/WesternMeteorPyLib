@@ -34,7 +34,9 @@ def safeCopyOrMove(src_name, src_path, targ_path, targ_name=None, move=False):
     if not os.path.isfile(full_src_name):
         return False
     full_targ_name = os.path.join(targ_path, targ_name) if targ_name else os.path.join(targ_path, src_name)
-    tmp_name = os.path.join(targ_path, '{}.{}'.format(src_name.replace(".", "_"), str(uuid.uuid4())))
+    # Keep the temporary name short, as a long source name with a long suffix can go over the 260 character
+    #   path limit of Windows systems without long paths
+    tmp_name = os.path.join(targ_path, '.{}.tmp'.format(uuid.uuid4().hex[:16]))
     try:
         shutil.copyfile(full_src_name, tmp_name)
 

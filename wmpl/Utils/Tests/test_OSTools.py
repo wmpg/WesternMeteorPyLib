@@ -149,6 +149,35 @@ def testSafeCopyLeavesNoPartialFile(tmp_path, monkeypatch):
 
 
 
+def testSafeCopyKeepsTheTemporaryNameShort(tmp_path, monkeypatch):
+    """ The temporary copy has a short name whatever the length of the source name, so a long name does not
+        go over the path limit of Windows systems without long paths.
+    """
+
+    import shutil
+
+    src_dir = os.path.join(str(tmp_path), 'src')
+    targ_dir = os.path.join(str(tmp_path), 'targ')
+    os.makedirs(src_dir)
+    long_name = 'x'*150 + '.pickle'
+    with open(os.path.join(src_dir, long_name), 'wb') as f:
+        f.write(b'data')
+
+    copied_to = []
+    real_copy = shutil.copyfile
+
+    def recordCopy(src, dst):
+        copied_to.append(dst)
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(shutil, 'copyfile', recordCopy)
+
+    assert safeCopyOrMove(long_name, src_dir, targ_dir)
+    assert len(os.path.basename(copied_to[0])) <= 30
+    assert os.listdir(targ_dir) == [long_name]
+
+
+
 def testWriteTextAtomicKeepsTheOldFileOnFailure(tmp_path, monkeypatch):
     """ An interrupted atomic write leaves the old content of the file in place. """
 
