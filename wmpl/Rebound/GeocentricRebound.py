@@ -12,11 +12,11 @@ cannot be combined with the drag, and the J2 and J4 terms are added with the dra
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
-import rebound
 from jplephem.spk import SPK
 
 from wmpl.Config import config
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, geodeticHeight, perturbingAccelerationScalar
+from wmpl.Utils.Math import hermiteInterpolate
 from wmpl.Utils.TrajConversions import eciJ2000ToDate
 
 
@@ -181,13 +181,24 @@ class GeocentricPropagator(object):
             t0: [float] Time of the state (s).
 
         Return:
-            [rebound.Simulation] The simulation.
+            (sim, forces): The REBOUND simulation, and the function of the additional forces, which the caller
+                must keep while the simulation is used, as REBOUND does not hold a reference to it.
         """
+
+        # REBOUND is an optional dependency, imported only when a propagation is made
+        try:
+            import rebound
+        except ImportError:
+            raise ImportError("REBOUND is needed to propagate objects bound to the Earth (pip install rebound)")
 
         sim = rebound.Simulation()
         sim.G = 1.0
         sim.integrator = "ias15"
-        sim.ri_ias15.min_dt = MIN_STEP
+
+        # The smallest step can only be set in REBOUND 4
+        if hasattr(sim, 'ri_ias15'):
+            sim.ri_ias15.min_dt = MIN_STEP
+
         sim.t = t0
         sim.add(m=GM_EARTH)
         sim.add(m=0.0, x=pos[0], y=pos[1], z=pos[2], vx=vel[0], vy=vel[1], vz=vel[2])
@@ -206,10 +217,7 @@ class GeocentricPropagator(object):
         sim.additional_forces = _forces
         sim.force_is_velocity_dependent = 1
 
-        # Keep a reference to the callback, which REBOUND does not hold
-        sim._wmpl_forces = _forces
-
-        return sim
+        return sim, _forces
 
 
 
@@ -238,7 +246,7 @@ class GeocentricPropagator(object):
         n_steps = max(1, int(np.ceil(abs(t_end - t0)/step)))
         times = np.linspace(t0, t_end, n_steps + 1)
 
-        sim = self.buildSimulation(pos, vel, t0)
+        sim, _forces = self.buildSimulation(pos, vel, t0)
         if t_end < t0:
             sim.dt = -abs(sim.dt)
 
@@ -320,7 +328,7 @@ class GeocentricPropagator(object):
         if self.third_bodies:
             self.prepareThirdBodies(min(t0, t_limit), max(t0, t_limit))
 
-        sim = self.buildSimulation(pos, vel, t0)
+        sim, _forces = self.buildSimulation(pos, vel, t0)
         direction = 1.0 if t_limit > t0 else -1.0
         sim.dt = direction*abs(sim.dt)
 
@@ -365,47 +373,3 @@ class GeocentricPropagator(object):
             np.array([t_cross]))
 
         return t_cross, pos_c[0], vel_c[0]
-
-
-
-def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
-    """ Interpolate states between stored ones with cubic Hermite polynomials, which use the positions and the
-        velocities at both ends of an interval.
-
-    Arguments:
-        grid_t: [ndarray] Times of the stored states (s), monotonic.
-        grid_pos: [ndarray] Positions of the stored states (km), shape (M, 3).
-        grid_vel: [ndarray] Velocities of the stored states (km/s), shape (M, 3).
-        times: [ndarray] Times to interpolate at (s), within the stored ones.
-
-    Return:
-        (positions, velocities): [ndarray] Interpolated positions (km) and velocities (km/s), shape (N, 3).
-    """
-
-    # Sort the grid by time, as a backward propagation stores it in reverse
-    order = np.argsort(grid_t)
-    grid_t, grid_pos, grid_vel = grid_t[order], grid_pos[order], grid_vel[order]
-
-    i = np.clip(np.searchsorted(grid_t, times, side='right') - 1, 0, len(grid_t) - 2)
-    h = (grid_t[i + 1] - grid_t[i])[:, None]
-    s = ((times - grid_t[i])[:, None])/h
-
-    p0, p1 = grid_pos[i], grid_pos[i + 1]
-    m0, m1 = grid_vel[i]*h, grid_vel[i + 1]*h
-
-    h00 = 2*s**3 - 3*s**2 + 1
-    h10 = s**3 - 2*s**2 + s
-    h01 = -2*s**3 + 3*s**2
-    h11 = s**3 - s**2
-
-    positions = h00*p0 + h10*m0 + h01*p1 + h11*m1
-
-    # Derivatives of the basis functions give the velocities
-    d00 = 6*s**2 - 6*s
-    d10 = 3*s**2 - 4*s + 1
-    d01 = -6*s**2 + 6*s
-    d11 = 3*s**2 - 2*s
-
-    velocities = (d00*p0 + d10*m0 + d01*p1 + d11*m1)/h
-
-    return positions, velocities
