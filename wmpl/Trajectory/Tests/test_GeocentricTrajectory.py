@@ -124,3 +124,33 @@ def testAblationIsFollowedByAChangingCoefficient():
 
     assert coeff_end > 1.6*coeff_beg
     assert abs(elem['speed'] - truth['speed']) < 0.01
+
+
+
+def testDensityAlongTheTrackImprovesTheSpeed():
+    """ With a true air density which changes along the track, the fit with the change modelled recovers the
+        speed at the entry interface better than with one profile for the whole track.
+    """
+
+    # A strong change of the density along the track, 0.5 dex per 1000 km at all heights
+    base = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
+    atmosphere = base.trackAtmosphere()
+    atmosphere.gradient = np.full_like(atmosphere.gradient, 5e-4)
+    atmosphere.gradient_list = [5e-4]*len(atmosphere.gradient_list)
+
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005, atmosphere=atmosphere)
+    flat = AtmosphereProfile(*reentry.groundPoint(0.5*(reentry.t_vis_beg + reentry.t_vis_end)))
+
+    traj, _, _ = observeReentry(reentry, 3, 2)
+    measurements = GeocentricMeasurements(copy.deepcopy(traj))
+    straight = solveStraight(traj)
+    truth = geocentricElements(reentry.pos_entry, reentry.vel_entry)
+
+    errors = {}
+    for name, atm in [('along_track', atmosphere), ('flat', flat)]:
+        fit = GeocentricFit(measurements, atm).fit(straight['init'][0], straight['init'][1])
+        entry = fit.entryState()
+        errors[name] = abs(np.linalg.norm(entry[2]) - truth['speed'])
+
+    assert errors['along_track'] < 0.5*errors['flat']
+    assert errors['along_track'] < 0.002

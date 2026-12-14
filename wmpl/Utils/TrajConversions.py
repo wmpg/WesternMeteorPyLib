@@ -1355,6 +1355,23 @@ def eciToEcef(julian_date, pos, vel=None):
 
 
 
+def latLon2UnitECEF(lat, lon):
+    """ Unit vector of a point on the WGS84 ellipsoid in the Earth-fixed frame.
+
+    Arguments:
+        lat: [float] Latitude (rad).
+        lon: [float] Longitude (rad).
+
+    Return:
+        [ndarray] Unit vector.
+    """
+
+    pos = np.array(latLonAlt2ECEF(lat, lon, 0.0))
+
+    return pos/np.linalg.norm(pos)
+
+
+
 def geodeticHeight(pos):
     """ Compute the height above the WGS84 ellipsoid of positions in an Earth-centred frame with the z axis
         along the rotation axis of the Earth. The height does not depend on the rotation about that axis, so

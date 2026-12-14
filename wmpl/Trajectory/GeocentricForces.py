@@ -15,7 +15,7 @@ import numpy as np
 
 from wmpl.Utils.AtmosphereDensity import atmDensTable, getAtmDensityTable
 from wmpl.Utils.Physics import EARTH_ROTATION_RATE
-from wmpl.Utils.TrajConversions import geodeticHeight, geodeticHeightScalar, jd2LST, latLonAlt2ECEF
+from wmpl.Utils.TrajConversions import geodeticHeight, geodeticHeightScalar, jd2LST, latLon2UnitECEF
 
 
 # Gravitational parameter of the Earth, WGS84 (km^3/s^2)
@@ -142,9 +142,9 @@ class AtmosphereProfile(object):
 
         # Two orthonormal vectors in the plane of the track through the centre of the Earth, from the
         #   Earth-fixed directions of the first and last ground points
-        u_beg = unitEcef(lat_beg, lon_beg)
-        u_end = unitEcef(lat_end, lon_end)
-        u_mid = unitEcef(lat, lon)
+        u_beg = latLon2UnitECEF(lat_beg, lon_beg)
+        u_end = latLon2UnitECEF(lat_end, lon_end)
+        u_mid = latLon2UnitECEF(lat, lon)
         e2 = u_end - np.dot(u_end, u_beg)*u_beg
         if np.linalg.norm(e2) < 1e-9:
             raise ValueError("The first and last ground points of the track are the same")
@@ -239,9 +239,12 @@ class AtmosphereProfile(object):
         ht_m = 1000.0*np.asarray(ht, dtype=float)
         rho = atmDensTable(ht_m, self.table_ht, self.table_log10_rho)
 
-        # Change of the log density along the track, extrapolated linearly in height as the table is
+        # Change of the log density along the track, extrapolated linearly in height beyond the table, as in
+        #   densityScalar()
         if self.gradient is not None:
-            gradient = np.interp(ht_m, self.table_ht, self.gradient)
+            i = np.clip(np.searchsorted(self.table_ht, ht_m, side='right') - 1, 0, len(self.table_ht) - 2)
+            frac = (ht_m - self.table_ht[i])/(self.table_ht[i + 1] - self.table_ht[i])
+            gradient = self.gradient[i] + frac*(self.gradient[i + 1] - self.gradient[i])
             rho = rho*10**(gradient*np.asarray(dist, dtype=float))
 
         return np.where(np.asarray(ht) > DRAG_TOP_HT, 0.0, rho)
@@ -278,23 +281,6 @@ class AtmosphereProfile(object):
             log_rho += (gradient[i] + frac*(gradient[i + 1] - gradient[i]))*dist
 
         return 10**log_rho
-
-
-
-def unitEcef(lat, lon):
-    """ Unit vector of a point on the ellipsoid in the Earth-fixed frame.
-
-    Arguments:
-        lat: [float] Latitude (rad).
-        lon: [float] Longitude (rad).
-
-    Return:
-        [ndarray] Unit vector.
-    """
-
-    pos = np.array(latLonAlt2ECEF(lat, lon, 0.0))
-
-    return pos/np.linalg.norm(pos)
 
 
 
