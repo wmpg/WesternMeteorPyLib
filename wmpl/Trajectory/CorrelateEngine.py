@@ -1627,8 +1627,9 @@ class TrajectoryCorrelator(object):
                         paired_ok = self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
 
                     if paired_ok is False:
-                        log.warning('unable to record the paired observations of {}, withdrawing the ' \
-                            'solution and keeping the candidate for retry'.format(getattr(traj, 'traj_id', '')))
+                        log.warning("unable to record the paired observations of {}, withdrawing the " \
+                            "solution and keeping the candidate for retry".format( \
+                            getattr(traj, 'traj_id', "")))
                         self.dh.withdrawTrajectory(traj)
                         self.last_solve_deferred = True
                         return False
@@ -1657,42 +1658,79 @@ class TrajectoryCorrelator(object):
 
 
     def reintersectCandidate(self, candidate):
-        """ Compute the plane intersections of a candidate again, between its last observation and each of the
-            others, after observations were removed from it. An observation whose pair with the last one fails
-            the quick solution is left out.
+        """ Make the plane intersections of a candidate use only its own observations, after observations
+            were removed from it. Intersections between two of the remaining observations are kept, and the
+            others are computed again against the observation of the strongest remaining pair. An observation
+            whose new pair fails the quick solution is left out.
 
         Arguments:
             candidate: [list] Candidate entries [obs, met_obs, plane_intersection].
 
         Return:
-            [list] Candidate entries with the new plane intersections, the last one being the reference.
+            [list] Candidate entries whose plane intersections are all between their own observations.
         """
 
         if len(candidate) < 2:
             return candidate
 
-        # Pair every observation with the last one, which becomes the reference
-        ref_entry = candidate[-1]
-        new_candidate = []
-        best_intersection = None
-        for obs, met_obs, _ in candidate[:-1]:
+        # Find the intersections which are between two of the remaining observations
+        obs_ids = set(id(entry[0]) for entry in candidate)
 
-            plane_intersection = self.quickTrajectorySolution(ref_entry[0], obs)
+        def _isOwn(plane_intersection):
+            obs_a = getattr(plane_intersection, 'obs1', None)
+            obs_b = getattr(plane_intersection, 'obs2', None)
+            return (id(obs_a) in obs_ids) and (id(obs_b) in obs_ids) and (obs_a is not obs_b)
+
+        own = [entry[2] for entry in candidate if _isOwn(entry[2])]
+        if len(own) == len(candidate):
+            return candidate
+
+        # Take the reference from the strongest remaining pair, or compute all pairs if none is left
+        if own:
+            ref_obs = max(own, key=lambda pi: pi.conv_angle).obs1
+        else:
+            best_pair = None
+            for a in range(len(candidate)):
+                for b in range(a + 1, len(candidate)):
+                    plane_intersection = self.quickTrajectorySolution(candidate[a][0], candidate[b][0])
+                    if plane_intersection is None:
+                        continue
+                    if (best_pair is None) or (plane_intersection.conv_angle > best_pair.conv_angle):
+                        best_pair = plane_intersection
+
+            # Without any valid pair, the candidate is dropped for having one station
+            if best_pair is None:
+                return candidate[-1:]
+
+            ref_obs = best_pair.obs1
+
+        # Compute again the intersections with removed observations, against the reference
+        new_candidate = []
+        for obs, met_obs, plane_intersection in candidate:
+
+            if _isOwn(plane_intersection):
+                new_candidate.append([obs, met_obs, plane_intersection])
+                continue
+
+            # The reference itself takes its strongest intersection with the others
+            if obs is ref_obs:
+                plane_intersection = None
+                for other_obs, _, _ in candidate:
+                    if other_obs is obs:
+                        continue
+                    pair = self.quickTrajectorySolution(ref_obs, other_obs)
+                    if (pair is not None) and ((plane_intersection is None) \
+                            or (pair.conv_angle > plane_intersection.conv_angle)):
+                        plane_intersection = pair
+            else:
+                plane_intersection = self.quickTrajectorySolution(ref_obs, obs)
+
             if plane_intersection is None:
-                log.info("Observation {:s} left out, its pair with {:s} failed the quick solution".format( \
-                    str(met_obs.id), str(ref_entry[1].id)))
+                log.info("Observation {:s} left out, no valid pair with the observations left".format( \
+                    str(met_obs.id)))
                 continue
 
             new_candidate.append([obs, met_obs, plane_intersection])
-
-            if (best_intersection is None) or (plane_intersection.conv_angle > best_intersection.conv_angle):
-                best_intersection = plane_intersection
-
-        # Without any valid pair only the reference is left, and the candidate is dropped for having one station
-        if best_intersection is None:
-            return [ref_entry]
-
-        new_candidate.append([ref_entry[0], ref_entry[1], best_intersection])
 
 
         return new_candidate
@@ -1821,7 +1859,7 @@ class TrajectoryCorrelator(object):
                     log.info("Observation {:s} kept only in one candidate".format(str(obs_id)))
 
         # The plane intersections of a group which lost an observation may be with that observation, so they
-        #   are computed again from the observations which are left
+        #   are made to use only the observations which are left
         for g in sorted(pruned_groups):
             group_candidates[g] = self.reintersectCandidate(group_candidates[g])
 

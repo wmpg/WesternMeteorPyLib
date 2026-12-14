@@ -36,8 +36,8 @@ class FakeObs(object):
 
 
 class FakeIntersection(object):
-    def __init__(self, ra, dec, conv_angle=10.0):
-        """ Plane intersection with only the radiant and the convergence angle.
+    def __init__(self, ra, dec, conv_angle=10.0, obs1=None, obs2=None):
+        """ Plane intersection with only the radiant, the convergence angle and the pair of observations.
 
         Arguments:
             ra: [float] Right ascension of the radiant (deg).
@@ -45,10 +45,14 @@ class FakeIntersection(object):
 
         Keyword arguments:
             conv_angle: [float] Convergence angle (deg). 10 by default.
+            obs1: [FakeObs] First observation of the pair. None by default.
+            obs2: [FakeObs] Second observation of the pair. None by default.
         """
 
         self.radiant_eq = (np.radians(ra), np.radians(dec))
         self.conv_angle = np.radians(conv_angle)
+        self.obs1 = obs1
+        self.obs2 = obs2
 
 
 
@@ -94,7 +98,7 @@ def mergeCandidates(candidate_trajectories, pair_conv_angles=None, return_candid
     # Quick solution of a pair which only gives the convergence angle of the two stations
     def quickTrajectorySolution(obs1, obs2):
         conv_angle = pair_conv_angles.get(tuple(sorted([obs1.station_code, obs2.station_code])), 10.0)
-        return FakeIntersection(100.0, 20.0, conv_angle=conv_angle)
+        return FakeIntersection(100.0, 20.0, conv_angle=conv_angle, obs1=obs1, obs2=obs2)
 
     correlator.quickTrajectorySolution = quickTrajectorySolution
 
@@ -184,8 +188,8 @@ def testPrunedCandidateUsesOnlyItsOwnIntersections():
     a, b, s = FakeObs('a', 'A', 1.0), FakeObs('b', 'B', 1.5), FakeObs('s', 'S')
     c, d, e = FakeObs('c', 'C', 0.5), FakeObs('d', 'D', 2.0), FakeObs('e', 'E', 2.5)
 
-    # The second candidate has S as its reference, with large angles to A and B, but A and B converge at only
-    #   1 deg. S goes to the larger first candidate, and the radiants are too far apart to merge them
+    # The second candidate has S as its reference with large angles to A and B, which converge at only 1 deg,
+    #   and S goes to the larger first candidate as the radiants are too far apart to merge them
     cand_big = [[obs, obs, FakeIntersection(100.0, 20.0, conv_angle=25.0)] for obs in [c, d, e, s]]
     cand_small = [[obs, obs, FakeIntersection(130.0, 20.0, conv_angle=20.0)] for obs in [a, b, s]]
 
@@ -199,3 +203,31 @@ def testPrunedCandidateUsesOnlyItsOwnIntersections():
     # The largest convergence angle of what is left is the one between A and B
     assert np.degrees(max(entry[2].conv_angle for entry in small[0])) == 1.0
 
+
+
+def testPrunedCandidateKeepsItsStrongestRemainingPair():
+    """ A candidate which loses a shared observation keeps the intersections between the observations which
+        are left, so its strongest remaining pair still passes the convergence angle check.
+    """
+
+    a, b, c, s = FakeObs('a', 'A', 1.0), FakeObs('b', 'B', 1.5), FakeObs('c', 'C', 2.0), FakeObs('s', 'S')
+    d, e, f = FakeObs('d', 'D', 0.5), FakeObs('e', 'E', 2.5), FakeObs('f', 'F', 3.0)
+
+    # A and B converge at 4 deg, C converges at 2 deg with both, and S is the reference of the other entries
+    cand_big = [[obs, obs, FakeIntersection(100.0, 20.0, conv_angle=25.0)] for obs in [d, e, f, s]]
+    cand_small = [[a, a, FakeIntersection(130.0, 20.0, conv_angle=20.0, obs1=s, obs2=a)], \
+        [b, b, FakeIntersection(130.0, 20.0, conv_angle=4.0, obs1=a, obs2=b)], \
+        [c, c, FakeIntersection(130.0, 20.0, conv_angle=20.0, obs1=s, obs2=c)], \
+        [s, s, FakeIntersection(130.0, 20.0, conv_angle=20.0, obs1=s, obs2=a)]]
+
+    merged = mergeCandidates([cand_big, cand_small], pair_conv_angles={('A', 'B'): 4.0, ('A', 'C'): 2.0, \
+        ('B', 'C'): 2.0}, return_candidates=True)
+
+    small = [cand for cand in merged if 's' not in [entry[1].id for entry in cand]]
+    assert len(small) == 1
+    assert sorted(entry[1].id for entry in small[0]) == ['a', 'b', 'c']
+
+    # Every intersection is between the observations left, and the strongest is the 4 deg pair of A and B
+    for entry in small[0]:
+        assert set([entry[2].obs1.id, entry[2].obs2.id]) <= set(['a', 'b', 'c'])
+    assert np.degrees(max(entry[2].conv_angle for entry in small[0])) == 4.0

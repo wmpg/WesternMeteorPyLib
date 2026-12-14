@@ -2038,8 +2038,8 @@ def testFailedPairingWithdrawsTheSolutionAndKeepsTheCandidate(tmp_path):
     assert tc.publishCandidate(cand_job, MCMODE_PHASE1) == 0
     assert tc.last_solve_deferred is True
 
-    # The solution is withdrawn (its row marked removed) and never queued for the Monte Carlo stage
-    assert dh.trajectory_db.getTrajStatus('TR_P') == 0
+    # The solution is withdrawn and never queued for the Monte Carlo stage
+    assert dh.trajectory_db.getTrajStatus('TR_P') is None
     assert not os.path.isdir(traj_dir)
     assert not os.path.isfile(os.path.join(dh.phase1_dir, phase1_name))
     assert published == []
@@ -2047,6 +2047,14 @@ def testFailedPairingWithdrawsTheSolutionAndKeepsTheCandidate(tmp_path):
     # The candidate is kept for the next pass
     assert os.path.isfile(os.path.join(dh.candidate_dir, cand_pickle))
     assert dh.candidate_db.isBeingProcessed(cand_id) is False
+
+    # Once the pairing works again, the next pass publishes the same solution
+    del dh.observations_db.addPairedObservations
+    assert dh.candidate_db.markBeingProcessed(cand_id) is True
+    assert tc.publishCandidate(cand_job, MCMODE_PHASE1) == 1
+    assert dh.trajectory_db.getTrajStatus('TR_P') == 1
+    assert len(published) == 1
+    assert all(dh.observations_db.checkObsPaired(oid) for oid in obs_ids)
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

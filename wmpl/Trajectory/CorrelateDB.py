@@ -1169,6 +1169,40 @@ class TrajectoryDatabase(object):
 
 
 
+    def deleteTrajectoryById(self, traj_id):
+        """ Delete the row of a trajectory, so that the same solution is not taken for a removed one when it
+            is published again, e.g. after its publication was rolled back.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [bool] True if the row was deleted or did not exist, False otherwise.
+        """
+
+        if traj_id is None:
+            return False
+
+        for retry in range(10):
+            try:
+                self.dbhandle.execute("delete from trajectories where traj_id=?", (traj_id,))
+                self.dbhandle.execute("delete from rejected_obs where traj_id=?", (traj_id,))
+                self.dbhandle.commit()
+                return True
+            except sqlite3.OperationalError as e:
+                log.warning("failed to delete {}, try {}/10".format(traj_id, retry + 1))
+                log.warning("reason: {}".format(e))
+                sleep(1)
+            except Exception as e:
+                log.warning("failed to delete {}".format(traj_id))
+                log.warning(e)
+                return False
+
+        # If we got this far, the retries failed
+        return False
+
+
+
     def getTrajectories(self, output_dir, jdt_range, failed=False, inc_deleted=False, inc_processing=False, \
             verbose=False):
         """ Get a list of trajectories between two julian dates.

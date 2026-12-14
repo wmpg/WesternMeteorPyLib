@@ -2565,16 +2565,19 @@ class RMSDataHandle(object):
 
     def withdrawTrajectory(self, traj):
         """ Remove a solution which was just saved and recorded, but could not be completed, from the disk,
-            the phase1 folder and the database.
+            the phase1 folder and the database, so that it can be published again later.
 
         Arguments:
             traj: [Trajectory] The trajectory to withdraw.
         """
 
-        traj_file_path = os.path.join(traj.output_dir, traj.file_name + "_trajectory.pickle")
+        traj_file_path = os.path.join(traj.output_dir, traj.file_name + '_trajectory.pickle')
         traj_reduced = TrajectoryReduced(None, json_dict={'traj_id': traj.traj_id, 'jdt_ref': traj.jdt_ref, \
             'traj_file_path': traj_file_path})
         self.removeTrajectory(traj_reduced, remove_phase1=True)
+
+        # Delete the row instead of leaving it marked removed, so the next attempt is not rejected as stale
+        self.trajectory_db.deleteTrajectoryById(traj.traj_id)
 
 
 
