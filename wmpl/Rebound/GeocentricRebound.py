@@ -275,6 +275,11 @@ class GeocentricPropagator(object):
 
         times = np.atleast_1d(np.asarray(times, dtype=float))
 
+        # At the time of the state itself there is nothing to propagate
+        if np.all(times == t0):
+            return np.tile(np.asarray(pos, dtype=float), (len(times), 1)), \
+                np.tile(np.asarray(vel, dtype=float), (len(times), 1))
+
         grid_t, grid_pos, grid_vel = [t0], [np.asarray(pos, dtype=float)], [np.asarray(vel, dtype=float)]
 
         # Propagate backward and forward from the time of the state as far as needed

@@ -298,14 +298,14 @@ def observeReentry(reentry, n_stations, seed, noise=MEAS_NOISE, clock_sigma=0.05
             (s). 0.05 by default.
 
     Return:
-        (traj, stations): The unsolved Trajectory object, or None if fewer than two stations see the object,
-            and the stations.
+        (traj, stations, clock_offsets): The unsolved Trajectory object, or None if fewer than two stations
+            see the object, the stations, and the seconds by which the clock of each station is ahead.
     """
 
     rng = np.random.default_rng(seed)
     stations = placeStations(reentry, n_stations, rng)
     if len(stations) < 2:
-        return None, stations
+        return None, stations, {}
 
     # Lower the frame rate of long tracks to keep the number of points manageable
     duration = reentry.t_vis_end - reentry.t_vis_beg
@@ -318,7 +318,7 @@ def observeReentry(reentry, n_stations, seed, noise=MEAS_NOISE, clock_sigma=0.05
         clock_offsets=clock_offsets, jdt_ref=reentry.jdVisibleBeg(), gravity_correction=True, \
         drag_fit_timing=True, pre_atm_correction=True)
 
-    return traj, stations
+    return traj, stations, clock_offsets
 
 
 
@@ -459,7 +459,7 @@ def runCase(case):
     out['length'] = float(np.linalg.norm(pos_end[0] - pos_beg[0]))
     out['end_ht'] = float(geodeticHeight(pos_end[0]))
 
-    traj, stations = observeReentry(reentry, case['n_stations'], case['seed'])
+    traj, stations, _ = observeReentry(reentry, case['n_stations'], case['seed'])
     if traj is None:
         out['skipped'] = "fewer than two stations see it"
         return out

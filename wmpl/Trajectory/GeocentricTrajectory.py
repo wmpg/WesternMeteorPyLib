@@ -108,6 +108,24 @@ def geocentricElements(pos, vel):
 
 
 
+def rotateAboutZ(vectors, angle):
+    """ Rotate vectors about the z axis.
+
+    Arguments:
+        vectors: [ndarray] Vectors, shape (N, 3).
+        angle: [float] Angle of the rotation, counterclockwise seen from +z (rad).
+
+    Return:
+        [ndarray] Rotated vectors, shape (N, 3).
+    """
+
+    cos_a, sin_a = np.cos(angle), np.sin(angle)
+
+    return np.column_stack([cos_a*vectors[:, 0] - sin_a*vectors[:, 1], sin_a*vectors[:, 0] \
+        + cos_a*vectors[:, 1], vectors[:, 2]])
+
+
+
 class GeocentricMeasurements(object):
     def __init__(self, traj):
         """ Measurements of the stations taken from a Trajectory object, in the units of the geocentric fit.
@@ -300,16 +318,14 @@ class GeocentricFit(object):
 
             n = len(stat['times'])
 
-            # Rotate the station back to its position at the true time of the measurements
+            # Rotate the station and the measured directions, which were computed from the local horizontal
+            #   coordinates at the recorded time, back to the true time of the measurements
             angle = -OMEGA_EARTH*off
-            cos_a, sin_a = np.cos(angle), np.sin(angle)
-            stat_pos = stat['stat_pos']
-            stat_pos = np.column_stack([cos_a*stat_pos[:, 0] - sin_a*stat_pos[:, 1], \
-                sin_a*stat_pos[:, 0] + cos_a*stat_pos[:, 1], stat_pos[:, 2]])
+            stat_pos = rotateAboutZ(stat['stat_pos'], angle)
+            meas = rotateAboutZ(stat['meas_dir'], angle)
 
             model_dir = model_pos[i:i + n] - stat_pos
             model_dir /= np.linalg.norm(model_dir, axis=1)[:, None]
-            meas = stat['meas_dir']
             perp = model_dir - np.sum(model_dir*meas, axis=1)[:, None]*meas
 
             res_list.append((perp/sigma if weighted else perp).ravel())
