@@ -27,9 +27,9 @@ jobs:
       PYTHONPATH: ${{ github.workspace }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
@@ -55,7 +55,7 @@ jobs:
       # The JPL DE430 ephemeris is 114 MB, so it is downloaded once and kept in the cache
       - name: Restore the DE430 ephemeris
         id: de430
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: wmpl/share/de430.bsp
           key: de430-v1
