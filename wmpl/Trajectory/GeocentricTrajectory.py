@@ -25,8 +25,8 @@ import scipy.stats
 
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
-from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, GeocentricPropagator, moonPositions, \
-    thirdBodyPositions
+from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, GeocentricPropagator, \
+    thirdBodyPositions, thirdBodyPositionsFast
 from wmpl.Rebound.REBOUND import HILL_RADII_AU
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile
 from wmpl.Utils.Math import hermiteInterpolate, rotationMatrixZ
@@ -1311,7 +1311,7 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
         reason = 'one_revolution'
 
     # The closest point of the stored path
-    moon = moonPositions(jd_ref + times/86400.0)
+    moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0)
     dist = np.linalg.norm(positions - moon, axis=1)
     i = int(np.argmin(dist))
 
@@ -1327,9 +1327,8 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
         fine_moon, _ = thirdBodyPositions(jd_ref + fine_t/86400.0)
         fine_dist = np.linalg.norm(fine_pos - fine_moon, axis=1)
         k = int(np.argmin(fine_dist))
-        if fine_dist[k] < out['min_distance']:
-            out['min_distance'] = float(fine_dist[k])
-            out['jd'] = jd_ref + fine_t[k]/86400.0
+        out['min_distance'] = float(fine_dist[k])
+        out['jd'] = jd_ref + fine_t[k]/86400.0
 
         # Velocity of the Moon by differences of its positions one second apart
         k_vel = fine_vel[k]

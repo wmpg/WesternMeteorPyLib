@@ -29,10 +29,12 @@ from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight
 GM_MOON = 4902.800066
 GM_SUN = 1.32712440041939e11
 
-# Shortest step of the table of the positions of the Moon and the Sun (s), and the largest number of entries,
-#   which sets a longer step for long propagations
+# Shortest step of the table of the positions of the Moon and the Sun (s), the number of entries above which
+#   the step grows for long propagations, and the longest step, at which the linear interpolation moves the
+#   Moon by about 20 m
 THIRD_BODY_STEP = 60.0
 THIRD_BODY_MAX_POINTS = 5000
+THIRD_BODY_MAX_STEP = 120.0
 
 # Default step of the stored states, between which the states are interpolated (s)
 OUTPUT_STEP = 1.0
@@ -43,8 +45,9 @@ BACKWARD_STEP_FRAC = 0.01
 BACKWARD_STEP_MIN = 2.0
 BACKWARD_STEP_MAX = 600.0
 
-# Interval of the rotations from J2000 to the frame of date of a long series of Moon positions (days)
-MOON_ROTATION_INTERVAL = 5.0
+# Interval of the rotations from J2000 to the frame of date of a long series of positions of the Moon and the
+#   Sun, between which the rotation is interpolated (days)
+THIRD_BODY_ROTATION_INTERVAL = 1.0
 
 # Smallest step of IAS15 (s), which keeps a stiff propagation deep in the air from stalling
 MIN_STEP = 1e-3
@@ -131,37 +134,46 @@ def compiledForce():
 
 
 
-def moonPositions(jd_arr):
-    """ Compute the positions of the Moon relative to the Earth from the DE430 ephemeris, in the
+def thirdBodyPositionsFast(jd_arr):
+    """ Compute the positions of the Moon and the Sun relative to the Earth from the DE430 ephemeris, in the
         Earth-centred inertial frame of date, for a long series of Julian dates. The rotation from J2000 to
-        the frame of date is taken every MOON_ROTATION_INTERVAL days, which moves the Moon by about a
-        kilometre.
+        the frame of date is computed every THIRD_BODY_ROTATION_INTERVAL days and interpolated linearly
+        between, which moves the Moon by about 10 m.
 
     Arguments:
         jd_arr: [ndarray] Julian dates (TDB is taken as UTC).
 
     Return:
-        [ndarray] Positions of the Moon (km), shape (N, 3).
+        (moon, sun):
+            - moon: [ndarray] Positions of the Moon (km), shape (N, 3).
+            - sun: [ndarray] Positions of the Sun (km), shape (N, 3).
     """
 
     jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
 
     jpl_ephem_data = SPK.open(config.jpl_ephem_file)
-    moon_j2000 = (jpl_ephem_data[3, 301].compute(jd_arr) - jpl_ephem_data[3, 399].compute(jd_arr)).T
+    earth = jpl_ephem_data[3, 399].compute(jd_arr)
+    moon_j2000 = np.atleast_2d((jpl_ephem_data[3, 301].compute(jd_arr) - earth).T)
+    sun_j2000 = np.atleast_2d((jpl_ephem_data[0, 10].compute(jd_arr) - jpl_ephem_data[0, 3].compute(jd_arr) \
+        - earth).T)
     jpl_ephem_data.close()
 
-    moon_j2000 = np.atleast_2d(moon_j2000)
+    # Rotations at regular dates which cover the series
+    jd_beg = np.min(jd_arr)
+    n_nodes = int(np.floor((np.max(jd_arr) - jd_beg)/THIRD_BODY_ROTATION_INTERVAL)) + 2
+    jd_nodes = jd_beg + THIRD_BODY_ROTATION_INTERVAL*np.arange(n_nodes)
+    rot_nodes = np.array([np.array([eciJ2000ToDate(jd, axis) for axis in np.eye(3)]).T for jd in jd_nodes])
 
-    # Rotate each block of dates with the rotation of the date in its middle
-    moon = np.zeros_like(moon_j2000)
-    blocks = np.floor((jd_arr - np.min(jd_arr))/MOON_ROTATION_INTERVAL).astype(int)
-    for block in np.unique(blocks):
-        mask = blocks == block
-        jd_mid = np.min(jd_arr) + (block + 0.5)*MOON_ROTATION_INTERVAL
-        rot = np.array([eciJ2000ToDate(jd_mid, axis) for axis in np.eye(3)]).T
-        moon[mask] = moon_j2000[mask].dot(rot.T)
+    # Interpolate the rotation linearly between the two nearest dates
+    pos = (jd_arr - jd_beg)/THIRD_BODY_ROTATION_INTERVAL
+    idx = np.clip(np.floor(pos).astype(int), 0, n_nodes - 2)
+    weight = (pos - idx)[:, None, None]
+    rot = (1.0 - weight)*rot_nodes[idx] + weight*rot_nodes[idx + 1]
 
-    return moon
+    moon = np.einsum('nij,nj->ni', rot, moon_j2000)
+    sun = np.einsum('nij,nj->ni', rot, sun_j2000)
+
+    return moon, sun
 
 
 
@@ -302,9 +314,9 @@ class GeocentricPropagator(object):
             t_max: [float] Latest time (s).
         """
 
-        step = max(THIRD_BODY_STEP, (t_max - t_min)/THIRD_BODY_MAX_POINTS)
+        step = min(max(THIRD_BODY_STEP, (t_max - t_min)/THIRD_BODY_MAX_POINTS), THIRD_BODY_MAX_STEP)
         times = np.arange(t_min - step, t_max + 2*step, step)
-        moon, sun = thirdBodyPositions(self.jd_ref + times/86400.0)
+        moon, sun = thirdBodyPositionsFast(self.jd_ref + times/86400.0)
         self.third_body_table = (times, moon, sun)
 
 

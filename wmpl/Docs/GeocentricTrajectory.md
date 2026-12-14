@@ -175,9 +175,9 @@ observed by four synthetic stations and solved with 20 Monte Carlo runs (see `te
 ```
 Close encounters with the Moon (< 3 Hill radii), propagated back 11.87 days until the path re-entered the atmosphere
 CLOSE ENCOUNTER: Moon, 0.303 lunar Hill radii, 2.55 days before entry (MC 100%)
-    Closest approach to the Moon: 18618 km = 10.72 lunar radii = 0.303 lunar Hill radii (R_H = 61485 km)
+    Closest approach to the Moon: 18617 km = 10.72 lunar radii = 0.303 lunar Hill radii (R_H = 61485 km)
     At 2024-10-16 17:12:11 UTC, 2.554 days before entry, speed relative to the Moon 1.468 km/s
-    MC: closest approach 18707 km (16-84%: 17879 - 19342 km), 20 runs
+    MC: closest approach 18704 km (16-84%: 17871 - 19341 km), 20 runs
     MC: the runs stay within 1 lunar Hill radius of the nominal path for 11.75 days before entry (median, 16th percentile 11.26 days)
 ```
 

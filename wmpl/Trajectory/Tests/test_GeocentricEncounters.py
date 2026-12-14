@@ -90,6 +90,21 @@ def flybyScenario(offset):
 
 
 
+def testTableOfTheMoonStaysAccurateOverAYear():
+    """ The table of the Moon over a year long backward search keeps the Moon within 50 m of the ephemeris. """
+
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
+    prop.prepareThirdBodies(-365*86400.0, 0.0)
+
+    # Compare with the ephemeris at random times between the entries of the table
+    t_check = -np.random.default_rng(1).uniform(0.0, 364*86400.0, 50)
+    moon, _ = thirdBodyPositions(JD_MOON + t_check/86400.0)
+    errors = [np.linalg.norm(prop.moonAt(t) - pos) for t, pos in zip(t_check, moon)]
+
+    assert max(errors) < 0.05
+
+
+
 def testFlybyOfTheMoonIsAFlaggedCloseEncounter():
     """ An object which passed 20 000 km from the centre of the Moon is flagged as a close encounter, not as
         an intersection, with the closest approach of its forward path and the time of it.
