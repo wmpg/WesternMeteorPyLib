@@ -91,7 +91,7 @@ def flybyScenario(offset):
 
 
 def testTableOfTheMoonStaysAccurateOverAYear():
-    """ The table of the Moon over a year long backward search keeps the Moon within 50 m of the ephemeris. """
+    """ The table of the Moon over a year long search keeps the Moon within 50 m of the ephemeris. """
 
     prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
     prop.prepareThirdBodies(-365*86400.0, 0.0)
