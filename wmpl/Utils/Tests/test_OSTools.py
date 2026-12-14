@@ -275,13 +275,13 @@ def testCleanOldFilesDeletesOldAndListsRotatedLogs(tmp_path):
 
 
 
-def testRotatedLogIsCompressedAndOldOnesDeleted(tmp_path):
-    """ A log handler with gzipNamer and gzipRotator writes the rotated log compressed and keeps only the
-        given number of rotated logs.
+def testRotatedLogIsCompressed(tmp_path):
+    """ A log handler with gzipNamer and gzipRotator writes every rotated log compressed, named after its
+        day.
     """
 
     log_path = os.path.join(str(tmp_path), "correlate_rms_x.log")
-    handler = logging.handlers.TimedRotatingFileHandler(log_path, when="midnight", backupCount=2)
+    handler = logging.handlers.TimedRotatingFileHandler(log_path, when="midnight")
     handler.namer = gzipNamer
     handler.rotator = gzipRotator
 
@@ -290,7 +290,7 @@ def testRotatedLogIsCompressedAndOldOnesDeleted(tmp_path):
     logger.addHandler(handler)
 
     try:
-        for day in range(1, 5):
+        for day in range(1, 4):
             logger.info("day {:d}".format(day))
 
             # Roll over as at the midnight after the given day, whose date names the rotated file
@@ -302,8 +302,12 @@ def testRotatedLogIsCompressedAndOldOnesDeleted(tmp_path):
         logger.removeHandler(handler)
         handler.close()
 
-    names = sorted(os.listdir(str(tmp_path)))
-    assert names == ["correlate_rms_x.log", "correlate_rms_x.log.2026-12-03.gz", \
-        "correlate_rms_x.log.2026-12-04.gz"]
-    with gzip.open(os.path.join(str(tmp_path), "correlate_rms_x.log.2026-12-04.gz"), 'rt') as f:
-        assert f.read() == "day 4\n"
+    # Wait until the last compression removed its plain file
+    time_end = time.time() + 10
+    while (len(os.listdir(str(tmp_path))) > 4) and (time.time() < time_end):
+        time.sleep(0.05)
+
+    assert sorted(os.listdir(str(tmp_path))) == ["correlate_rms_x.log", "correlate_rms_x.log.2026-12-01.gz", \
+        "correlate_rms_x.log.2026-12-02.gz", "correlate_rms_x.log.2026-12-03.gz"]
+    with gzip.open(os.path.join(str(tmp_path), "correlate_rms_x.log.2026-12-03.gz"), 'rt') as f:
+        assert f.read() == "day 3\n"

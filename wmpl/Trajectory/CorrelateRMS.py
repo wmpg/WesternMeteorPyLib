@@ -4528,11 +4528,22 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     # Remove the partial files of a compression which was interrupted more than a day ago
     cleanOldFiles(log_dir, ".correlate_rms_*.gz.part*", 1)
 
-    # Rotate the log at midnight and compress the rotated file, keeping a week of it
-    file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when="midnight", \
-        backupCount=LOG_KEEP_DAYS)
+    def rotateLog(source, dest):
+        """ Compress the rotated log and delete the logs older than a week, by the time they were last
+            written, as the logging handler counts a rotated log only once it is compressed.
+
+        Arguments:
+            source: [str] Path to the log file which is rotated.
+            dest: [str] Path to the compressed rotated log.
+        """
+
+        gzipRotator(source, dest)
+        cleanOldFiles(log_dir, "correlate_rms_*.log*", LOG_KEEP_DAYS)
+
+    # Rotate the log at midnight and compress the rotated file
+    file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when="midnight")
     file_handler.namer = gzipNamer
-    file_handler.rotator = gzipRotator
+    file_handler.rotator = rotateLog
     file_handler.setFormatter(log_formatter)
     log.addHandler(file_handler)
 
