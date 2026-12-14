@@ -1112,7 +1112,15 @@ class RemoteDataHandler(object):
                 # Put the file under the temporary name and then rename it, retrying if this fails
                 self.sftp_client.put(local_name, temp_rem_name)
 
-                # Remove any existing file with the final name and rename the file to it, returning
+                # Replace a file with the final name in one step where the server supports it, so a reader on
+                #   the parent never finds it missing
+                try:
+                    self.sftp_client.posix_rename(temp_rem_name, rem_name)
+                    return True
+                except Exception:
+                    pass
+
+                # Otherwise remove any existing file with the final name and rename the file to it, returning
                 #   immediately on success (a failed remove() shows up as a failed rename())
                 try:
                     self.sftp_client.remove(rem_name)

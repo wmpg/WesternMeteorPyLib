@@ -3058,6 +3058,72 @@ def testParentRejectsTheResultsOfAnOutdatedChild(tmp_path, monkeypatch):
 
 
 
+def _addPendingImport(dh, home, traj_id, folder_name, obs_ids, jdt):
+    """ Record a simple solution of a node whose database snapshot has merged but whose payload still waits in
+        the phase1 folder of the node.
+
+    Arguments:
+        dh: [RMSDataHandle] Parent data handle.
+        home: [str] Home folder of the node on the parent.
+        traj_id: [str] Trajectory ID.
+        folder_name: [str] Name of the trajectory folder.
+        obs_ids: [list] Observation IDs of the trajectory.
+        jdt: [float] Reference Julian date of the trajectory.
+    """
+
+    rel = os.path.join('trajectories', '2026', '202612', '20261201', folder_name, \
+        '20261201_000000_trajectory.pickle')
+    _addTrajRow(dh, traj_id, jdt, status=2, phase_1_only=1, rel_path=rel, obs_ids=obs_ids, \
+        claim_owner='importing')
+    dh.observations_db.addPairedObservations(obs_ids, [jdt]*len(obs_ids))
+    savePickle(_fakeTraj(traj_id, folder_name, jdt_ref=jdt, obs_ids=obs_ids), \
+        os.path.join(home, 'files', 'phase1'), folder_name + '_trajectory.pickle')
+
+
+
+def testRejectedSimpleSolutionNodeFreesItsPendingImports(tmp_path, monkeypatch):
+    """ When the parent quarantines the last payload of a simple solution of a rejected node, the pending
+        imported row is retired and its observations are freed, unless another node holds a payload of the
+        same trajectory.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE1), ('node2', home2, 200, MCMODE_PHASE1)])
+
+    # A trajectory whose only payload is on the rejected node, and one which the other node also holds
+    _addPendingImport(dh, home1, 'T_ONLY', '20261201_000000.000_CA', ['oA', 'oB'], 2461000.5)
+    _addPendingImport(dh, home1, 'T_BOTH', '20261201_000100.000_CA', ['oC', 'oD'], 2461000.6)
+    savePickle(_fakeTraj('T_BOTH', '20261201_000100.000_CA', jdt_ref=2461000.6, obs_ids=['oC', 'oD']), \
+        os.path.join(home2, 'files', 'phase1'), '20261201_000100.000_CA_trajectory.pickle')
+
+    # Reject the node directly, as an import pass would, without installing the payloads of the other one
+    _reportVersion(home1, MIN_REMOTE_SOLVER_VERSION - 1)
+    reason, report = dh.remote_data_handler.updateNodeNotices(os.path.join(home1, 'files'))
+    assert reason is not None
+    node1 = [node for node in dh.remote_data_handler.getAllRemoteNodes() if node.nodename == 'node1'][0]
+    dh._rejectOutdatedNode(node1, os.path.join(home1, 'files'), reason, report)
+
+    # Both payloads of the rejected node are quarantined
+    assert glob.glob(os.path.join(home1, 'files', 'phase1', '*.pickle')) == []
+
+    # The trajectory with no payload left is retired and its observations freed
+    assert dh.trajectory_db.getTrajStatus('T_ONLY') == 0
+    assert dh.checkIfObsPaired('oA') is False
+    assert dh.checkIfObsPaired('oB') is False
+
+    # The one still held by the other node is kept for its import
+    assert dh.trajectory_db.getTrajStatus('T_BOTH') == 2
+    assert dh.checkIfObsPaired('oC') is True
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testChildWithAnOldVersionTakesNoWork(tmp_path, monkeypatch):
     """ A child older than the version the parent publishes reports its version, downloads and uploads
         nothing, and takes work again once it is updated.
@@ -4278,6 +4344,46 @@ def testSolverAndCandidateFinderDoNotSolveACandidateTwice(tmp_path):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+class PosixRenameSFTP(FakeSFTP):
+    """ FakeSFTP whose server supports the atomic posix-rename extension, recording every removed file. """
+
+    def __init__(self, root):
+        FakeSFTP.__init__(self, root)
+        self.removed = []
+
+
+    def posix_rename(self, a, b):
+        os.replace(self._p(a), self._p(b))
+
+
+    def remove(self, p):
+        self.removed.append(p)
+        FakeSFTP.remove(self, p)
+
+
+
+def testVersionReportIsReplacedWithoutBeingRemoved(tmp_path):
+    """ A child refreshing its solver version report replaces the file in one step, so the parent never finds
+        it missing in between.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node1')
+    rh, _ = _makeChild(base, 'node1', home)
+    rh.sftp_client = PosixRenameSFTP(home)
+
+    report_path = os.path.join(home, 'files', SOLVER_VERSION_FILE)
+    assert os.path.isfile(report_path)
+
+    rh._reportSolverVersionOpen()
+
+    assert os.path.isfile(report_path)
+    assert 'files/{}'.format(SOLVER_VERSION_FILE) not in rh.sftp_client.removed
+    with open(report_path) as f:
+        assert json.load(f)['solver_version'] == SOLVER_VERSION
 
 
 

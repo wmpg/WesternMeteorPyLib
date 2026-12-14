@@ -3124,9 +3124,17 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return
 
-        # Keep the rows while another payload of the same trajectory waits to be imported
+        # Keep the rows while another payload of the same trajectory waits to be imported, from this node or
+        #   from any other one
         pending_names = [folder_name, folder_name + '_trajectory.pickle']
-        for pending_dir in [os.path.join(files_dir, 'trajectories'), os.path.join(files_dir, 'phase1')]:
+        node_dirs = [files_dir]
+        if self.remote_data_handler is not None:
+            node_dirs += [os.path.join(node.dirpath, 'files') for node in \
+                self.remote_data_handler.getAllRemoteNodes()]
+        pending_dirs = []
+        for node_dir in node_dirs:
+            pending_dirs += [os.path.join(node_dir, 'trajectories'), os.path.join(node_dir, 'phase1')]
+        for pending_dir in pending_dirs:
             try:
                 entries = os.listdir(pending_dir)
             except OSError:
@@ -3564,9 +3572,20 @@ class RMSDataHandle(object):
         if node.mode == MCMODE_PHASE1:
             upload_paths += glob.glob(os.path.join(files_dir, 'phase1', '*.pickle'))
 
+        quarantined_folders = set()
         for path in upload_paths:
             sub_dir = os.path.relpath(os.path.dirname(path), files_dir)
             self._quarantineBadUpload(path, os.path.join(version_dir, sub_dir))
+            if not os.path.exists(path):
+                name = os.path.basename(path)
+                if sub_dir == 'trajectories':
+                    quarantined_folders.add(name)
+                elif name.endswith('_trajectory.pickle'):
+                    quarantined_folders.add(stripDispatchedPhase1Name(name)[:-len('_trajectory.pickle')])
+
+        # Retire the pending imported rows whose last payload was quarantined, freeing their observations
+        for folder_name in sorted(quarantined_folders):
+            self._retireQuarantinedImport(files_dir, folder_name)
 
         # Take back the candidates the node finished, which are its unchanged inputs, so they are solved again
         if node.mode in (MCMODE_PHASE1, 0):
