@@ -871,5 +871,5 @@ def testFitInAWorkerProcessEqualsTheFitInTheMainProcess():
     assert main_status == worker_status == 'ok'
     assert np.allclose(worker_traj.state_vect_mini, main_traj.state_vect_mini, rtol=0, atol=1e-6)
     assert np.allclose(worker_traj.radiant_eci_mini, main_traj.radiant_eci_mini, rtol=0, atol=1e-12)
-    assert abs(worker_traj.v_init - main_traj.v_init) < 1e-6
+    assert np.close(worker_traj.v_init, main_traj.v_init, rtol=0, atol=1e-6)
     assert any('max stations allowed to be rejected' in record['msg'] for record in log_records)
