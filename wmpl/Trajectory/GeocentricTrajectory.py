@@ -16,6 +16,7 @@ import scipy.optimize
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, geodeticHeight
+from wmpl.Utils.Math import rotationMatrixZ
 
 
 # Height of the entry interface, at which the speed and the orbit before the atmosphere are reported (km)
@@ -105,24 +106,6 @@ def geocentricElements(pos, vel):
     return {'a': a, 'e': e, 'i': incl, 'node': node, 'peri': peri, 'true_anomaly': true_anomaly, \
         'perigee_ht': perigee_ht, 'apogee_ht': apogee_ht, 'period': period, 'mean_motion': mean_motion, \
         'speed': v}
-
-
-
-def rotateAboutZ(vectors, angle):
-    """ Rotate vectors about the z axis.
-
-    Arguments:
-        vectors: [ndarray] Vectors, shape (N, 3).
-        angle: [float] Angle of the rotation, counterclockwise seen from +z (rad).
-
-    Return:
-        [ndarray] Rotated vectors, shape (N, 3).
-    """
-
-    cos_a, sin_a = np.cos(angle), np.sin(angle)
-
-    return np.column_stack([cos_a*vectors[:, 0] - sin_a*vectors[:, 1], sin_a*vectors[:, 0] \
-        + cos_a*vectors[:, 1], vectors[:, 2]])
 
 
 
@@ -320,9 +303,9 @@ class GeocentricFit(object):
 
             # Rotate the station and the measured directions, which were computed from the local horizontal
             #   coordinates at the recorded time, back to the true time of the measurements
-            angle = -OMEGA_EARTH*off
-            stat_pos = rotateAboutZ(stat['stat_pos'], angle)
-            meas = rotateAboutZ(stat['meas_dir'], angle)
+            rot = rotationMatrixZ(-OMEGA_EARTH*off)
+            stat_pos = stat['stat_pos'].dot(rot)
+            meas = stat['meas_dir'].dot(rot)
 
             model_dir = model_pos[i:i + n] - stat_pos
             model_dir /= np.linalg.norm(model_dir, axis=1)[:, None]
