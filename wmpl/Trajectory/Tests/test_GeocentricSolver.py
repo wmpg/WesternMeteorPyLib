@@ -16,8 +16,8 @@ import sys
 import numpy as np
 
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, AtmosphereProfile
-from wmpl.Trajectory.GeocentricTrajectory import GeocentricMeasurements, GeocentricTrajectory, \
-    captureCriteria, geocentricElements, stateQuantities
+from wmpl.Trajectory.GeocentricTrajectory import LONG_TRACK_DURATION, GeocentricMeasurements, \
+    GeocentricTrajectory, captureCriteria, geocentricElements, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import geo2Cartesian, jd2LST
@@ -61,8 +61,19 @@ def testSolverRecoversTheOrbitOfADecayingObject(tmp_path):
     geo_traj, truth, clock_offsets = solveReentry(reentry, 2, mc_runs=4, drag_models=['constant'])
 
     entry = geo_traj.nominal['entry']
-    assert abs(entry['speed'] - truth['speed']) < 4*geo_traj.formal_sigma['speed']
-    assert abs(entry['perigee_ht'] - truth['perigee_ht']) < 4*geo_traj.formal_sigma['perigee_ht']
+    assert abs(entry['speed'] - truth['speed']) < 4*geo_traj.formal_sigma['entry']['speed']
+    assert abs(entry['perigee_ht'] - truth['perigee_ht']) < 4*geo_traj.formal_sigma['entry']['perigee_ht']
+
+    # The state at the first observed point is on the true path
+    first = geo_traj.nominal['first']
+    t_first = reentry.t_vis_beg + (first['jd'] - reentry.jdVisibleBeg())*86400.0
+    pos_true, vel_true = reentry.stateAtEntryTime(t_first)
+    assert np.linalg.norm(first['pos'] - pos_true[0]) < 0.5
+    assert abs(first['speed'] - np.linalg.norm(vel_true[0])) < 4*geo_traj.formal_sigma['first']['speed']
+
+    # A short extrapolation, so the object is routed by the Monte Carlo runs at the entry interface
+    assert geo_traj.routing['geocentric']
+    assert geo_traj.routing['reason'] == "bound at the entry interface"
 
     # The previous apogee is one revolution of a low orbit back
     apogee = geo_traj.nominal['apogee']
@@ -79,7 +90,8 @@ def testSolverRecoversTheOrbitOfADecayingObject(tmp_path):
     for label in ["Mean motion", "Perigee height", "State vector (ECEF)", "State vector (ECI J2000)", \
         "At the previous apogee", "Flight path angle (ground)", "Drag model", "Geocentric Keplerian energy", \
         "Hill radii", "Flag: possible temporarily captured object (Granvik et al. 2012)", \
-        "Heliocentric solution possible: 0% of MC runs unbound"]:
+        "Solution: geocentric (bound at the entry interface)", "At the first observed point", \
+        "MC runs unbound: 0% at the first observed point, 0% at the entry interface", "Extrapolation:"]:
         assert label in text
 
     # The pickle loads back and gives the same report
@@ -114,6 +126,25 @@ def testStationsIgnoredByTheStraightLineAreUsed():
     assert len(used.stations) == len(stations)
     assert len(skipped.stations) == len(stations) - 1
 
+    # By default they are used on a track longer than LONG_TRACK_DURATION, as this one
+    geo_traj = GeocentricTrajectory(traj, verbose=False)
+    assert len(geo_traj.makeMeasurements([]).stations) == len(stations)
+
+
+
+def testStationsIgnoredByTheStraightLineAreLeftOutOfAShortTrack():
+    """ On a track shorter than LONG_TRACK_DURATION, the stations the straight-line solver ignored are left
+        out by default, as a straight line describes such a track well.
+    """
+
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 60.0, 10.8, 0.05)
+    traj, stations, _ = observeReentry(reentry, 4, 3)
+    traj.observations[0].ignore_station = True
+
+    measurements = GeocentricTrajectory(traj, verbose=False).makeMeasurements([])
+    assert np.diff(measurements.timeRange())[0] < LONG_TRACK_DURATION
+    assert len(measurements.stations) == len(stations) - 1
+
 
 
 def testUncertaintiesCoverTheTrueValues():
@@ -129,16 +160,18 @@ def testUncertaintiesCoverTheTrueValues():
     mc_ratios = []
     for seed in range(COVERAGE_EVENTS):
 
+        # Without the change of the density shape in the Monte Carlo runs, which the formal uncertainties do
+        #   not have
         mc_runs = 12 if seed < 2 else 0
         geo_traj, _, _ = solveReentry(reentry, 100 + seed, mc_runs=mc_runs, cores=4, \
-            drag_models=['constant'], find_apogee=False)
+            drag_models=['constant'], find_apogee=False, density_shape_mc=False)
 
         entry = geo_traj.nominal['entry']
         for key in ['speed', 'perigee_ht']:
-            z_scores.append((entry[key] - truth[key])/geo_traj.formal_sigma[key])
+            z_scores.append((entry[key] - truth[key])/geo_traj.formal_sigma['entry'][key])
 
         if mc_runs:
-            mc_ratios.append(geo_traj.mc_sigma['entry']['speed']/geo_traj.formal_sigma['speed'])
+            mc_ratios.append(geo_traj.mc_sigma['entry']['speed']/geo_traj.formal_sigma['entry']['speed'])
 
     z_scores = np.array(z_scores)
 

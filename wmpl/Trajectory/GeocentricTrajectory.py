@@ -26,7 +26,7 @@ import scipy.stats
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
 from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, GeocentricPropagator
-from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH, AtmosphereProfile
 from wmpl.Utils.Math import hermiteInterpolate, rotationMatrixZ
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -37,15 +37,20 @@ from wmpl.Utils.TrajConversions import cartesian2Geo, eciDateToJ2000, eciToEcef,
 # Height of the entry interface, at which the speed and the orbit before the atmosphere are reported (km)
 ENTRY_INTERFACE_HT = 122.0
 
+# Longest time to propagate back from the observed part to the entry interface (s), more than a revolution, as
+#   a decaying satellite can stay below the entry interface for one
+ENTRY_SEARCH_TIME = 3*3600.0
+
 # Scale of the residuals of the robust fit, in units of the noise of a station
 ROBUST_SCALE = 3.0
 
-# Range of the fitted ballistic coefficient K of the drag equation dv/dt = -K*rho*v^2 (m^2/kg)
+# Range of the fitted ballistic coefficient K of the drag equation dv/dt = -K*rho*v^2 (m^2/kg). The upper
+#   limit is above the K of the small meteoroids which decelerate the most, so it does not limit the fit
 K_MIN = 5e-6
-K_MAX = 0.5
+K_MAX = 20.0
 
 # Ballistic coefficients tried for the starting value of the fit (m^2/kg)
-K_SCAN = K_MAX*10**(-np.arange(0.0, 4.01, 0.5))
+K_SCAN = 10**np.arange(np.log10(K_MAX), np.log10(K_MIN), -0.5)
 
 # Width of the prior which ties the two ballistic coefficients together (dex), which only matters when the
 #   measurements do not constrain one of them
@@ -79,6 +84,14 @@ MAX_ABLATION_DEX = 2.0
 # Largest timing offset of a station (s)
 MAX_OFFSET = 1.0
 
+# Standard deviation of the prior of the timing offset of a station from the times given to the fit (s),
+#   which already include the offsets of the straight-line solver
+CLOCK_SIGMA = 0.1
+
+# Observed duration (s) above which the stations and points the straight-line solver ignored are also used,
+#   as on a long track a station may look bad on a straight line only because it sees the curvature of the
+#   path. On a shorter track the straight line is good and the ignored points are left out
+LONG_TRACK_DURATION = 10.0
 # Number of propagated paths kept by a fit, more than the parameters other than the timing offsets, so the
 #   path of the unchanged parameters is still kept when the finite differences reach the timing offsets
 GRID_CACHE_SIZE = 16
@@ -103,8 +116,27 @@ EARLY_TRACK_FRACS = [0.25, 0.5]
 MAX_POS_CHANGE = 1000.0
 MAX_VEL_CHANGE = 5.0
 
+# Largest speed of a fitted state at the first observed point (km/s), above which the fit is taken as failed,
+#   and the lowest and highest height of that state (km)
+MAX_FIT_SPEED = 20.0
+MIN_FIT_HT = 10.0
+MAX_FIT_HT = 500.0
+
+# Largest speed at the entry interface (km/s), above which the propagation back from the observed part has
+#   diverged, as when a large ballistic coefficient is extrapolated through the air
+MAX_ENTRY_SPEED = 25.0
+
+# Ground length of the observed track (km) above which the air density is tabulated at points along it every
+#   DENSITY_NODE_SPACING km, instead of a linear change between the first and the last point
+DENSITY_NODE_TRACK_LENGTH = 1000.0
+DENSITY_NODE_SPACING = 200.0
+
 # Number of Monte Carlo runs
 MC_RUNS = 100
+
+# Standard deviation of the change of the air density per 20 km of height (a change of the scale height)
+#   drawn in each Monte Carlo run, the uncertainty of the shape of the MSIS profile
+DENSITY_SHAPE_SIGMA = 0.15
 
 # Longest time to propagate back to the previous apogee, in osculating periods at the entry interface
 APOGEE_SEARCH_PERIODS = 1.2
@@ -131,13 +163,36 @@ HILL_RADIUS_EARTH = AU_KM*(GM_EARTH/(3*GM_SUN))**(1.0/3)
 # Text of the flag of an object which meets the temporary capture criterion
 CAPTURE_FLAG = "possible temporarily captured object (Granvik et al. 2012)"
 
+# Fraction of the Monte Carlo runs bound at the entry interface from which the object is taken as bound
+ROUTING_BOUND_FRACTION = 0.5
+
+# Largest relative difference between the average speeds of the stations on the fitted path and on the
+#   straight-line solution, for a track short enough to be straight. A larger one means that the fit moved to
+#   another geometry, as for two stations which see the track from almost the same plane
+STRAIGHT_SPEED_TOLERANCE = 0.1
+
+# The orbit at the entry interface and at the previous apogee is flagged as uncertain if the path is
+#   extrapolated from the first observed point over more than this length (km), if the drag took off more
+#   than this speed on the way (km/s), or if the Monte Carlo spread of the speed at the entry interface is
+#   larger than this (km/s). In the review of the solver, the orbits extrapolated over 1,400 km or less with
+#   less than 60 m/s taken off by the drag were right (synthetic re-entries, Progress MS-31), and those
+#   extrapolated over 1,400-7,000 km of shallow grazing path through the air were often wrong by hundreds of
+#   m/s, even with the true air density
+EXTRAPOLATION_MAX_LENGTH = 1000.0
+EXTRAPOLATION_MAX_DRAG_DV = 0.1
+EXTRAPOLATION_MAX_SPEED_SIGMA = 0.05
+
 # Names of the drag models
 DRAG_MODEL_NAMES = {'constant': "constant K", 'two_values': "two K values", \
-    'along_track': "K changing along the track"}
+    'along_track': "K changing along the track", 'along_track_linear': "K changing linearly along the track"}
 
 # Labels of the ballistic coefficients of each drag model
 COEFF_LABELS = {'constant': ["K"], 'two_values': ["K before the change", "K after the change"], \
-    'along_track': ["K at the beginning", "K at the end"]}
+    'along_track': ["K at the beginning", "K at the end"], \
+    'along_track_linear': ["K at the beginning", "K at the end"]}
+
+# Shapes of the change of K along the track: its logarithm or K itself changes linearly with time
+ABLATION_SHAPES = {'along_track': 'log', 'along_track_linear': 'linear'}
 
 # Quantities with formal uncertainties at the entry interface
 FORMAL_KEYS = ['speed', 'speed_ground', 'entry_angle', 'entry_angle_ground', 'a', 'e', 'i', 'node', 'peri', \
@@ -225,8 +280,31 @@ def geocentricElements(pos, vel):
 
 
 
+def stationClockSigma(clock_sigma, station_id):
+    """ Standard deviation of the prior of the timing offset of a station.
+
+    Arguments:
+        clock_sigma: [float or dict] One value for all stations, a dictionary by station ID (CLOCK_SIGMA for
+            the missing ones), or None for no prior.
+        station_id: [str] ID of the station.
+
+    Return:
+        [float] The standard deviation (s), infinite for no prior.
+    """
+
+    # Stations missing from a dictionary take the default
+    if isinstance(clock_sigma, dict):
+        clock_sigma = clock_sigma.get(station_id, CLOCK_SIGMA)
+
+    if clock_sigma is None:
+        return np.inf
+
+    return float(clock_sigma)
+
+
+
 class GeocentricMeasurements(object):
-    def __init__(self, traj, include_ignored=False, exclude_stations=None):
+    def __init__(self, traj, include_ignored=False, exclude_stations=None, clock_sigma=CLOCK_SIGMA):
         """ Measurements of the stations taken from a Trajectory object, in the units of the geocentric fit.
 
         Arguments:
@@ -237,6 +315,9 @@ class GeocentricMeasurements(object):
             include_ignored: [bool] Also use the stations and points the straight-line solver ignored, which
                 may only be off its straight line. False by default.
             exclude_stations: [list] IDs of stations not to use. None by default.
+            clock_sigma: [float or dict] Standard deviation of the prior of the timing offset of each station
+                from its given times (s), one value for all stations or a dictionary by station ID. None
+                means no prior. CLOCK_SIGMA by default.
         """
 
         self.jd_ref = None
@@ -272,7 +353,8 @@ class GeocentricMeasurements(object):
                 'stat_pos': obs.stat_eci_los[used]/1000.0, \
                 'meas_dir': obs.meas_eci_los[used], \
                 'lat': float(obs.lat), 'lon': float(obs.lon), 'ele': float(obs.ele), \
-                'straight_offset': straight_offsets[id(obs)]})
+                'straight_offset': straight_offsets[id(obs)], \
+                'clock_sigma': stationClockSigma(clock_sigma, str(obs.station_id))})
 
 
 
@@ -339,7 +421,8 @@ class GeocentricMeasurements(object):
 
 
 class GeocentricFit(object):
-    def __init__(self, measurements, atmosphere, n_coeff=1, ablation=False, fit_offsets=True, j4=True):
+    def __init__(self, measurements, atmosphere, n_coeff=1, ablation=False, fit_offsets=True, j4=True, \
+        ablation_shape='log'):
         """ Fit of a path propagated under the gravity of the Earth and the drag of the air to the measured
             lines of sight.
 
@@ -350,12 +433,15 @@ class GeocentricFit(object):
         Keyword arguments:
             n_coeff: [int] Number of values of the ballistic coefficient, 1 for a constant one, or 2 for one
                 which changes smoothly at a fitted time, as after a fragmentation. 1 by default.
-            ablation: [bool] With one value, let the logarithm of the ballistic coefficient change linearly
-                over the observed time, as for an object which loses mass. It is constant before the observed
-                part. False by default.
-            fit_offsets: [bool] Fit the timing offsets of the stations other than the first one. True by
-                default.
+            ablation: [bool] With one value, let the ballistic coefficient change over the observed time, as
+                for an object which loses mass, in the shape given by ablation_shape. It is constant before
+                the observed part. False by default.
+            fit_offsets: [bool] Fit the timing offsets of the stations other than the first one, with the
+                prior of the clock of each station. True by default.
             j4: [bool] Include the J4 term of the gravity. True by default.
+            ablation_shape: [str] With ablation, 'log' for the logarithm of the ballistic coefficient changing
+                linearly over the observed time, or 'linear' for the coefficient itself. The parameters are
+                the same, the values at the beginning and at the end. 'log' by default.
         """
 
         self.measurements = measurements
@@ -365,6 +451,7 @@ class GeocentricFit(object):
 
         self.n_coeff = n_coeff
         self.ablation = ablation
+        self.ablation_shape = ablation_shape
         self.fit_offsets = fit_offsets
         self.j4 = j4
 
@@ -379,8 +466,13 @@ class GeocentricFit(object):
         else:
             self.n_coeff_params = 3
 
-        # Noise of each station (rad), updated from the residuals
-        self.station_sigma = np.full(len(measurements.stations), np.radians(1.0/3600))
+        # Noise of each station (rad) along and across the apparent motion of the object, updated from the
+        #   residuals. Along the motion it also contains the noise of the timing
+        self.station_sigma = np.full((len(measurements.stations), 2), np.radians(1.0/3600))
+
+        # Standard deviation of the prior of the timing offset of each station relative to the first one (s)
+        clock_sigma = np.array([stat.get('clock_sigma', np.inf) for stat in measurements.stations])
+        self.offset_sigma = np.sqrt(clock_sigma**2 + clock_sigma[0]**2)
 
         self.params = None
         self.result = None
@@ -443,8 +535,10 @@ class GeocentricFit(object):
 
         if self.ablation:
 
-            # Change the logarithm of the coefficient linearly over the observed time only
-            ballistic_coeff = BallisticCoeffModel('linear', params[6], slope=params[7], t_ref=self.t_ref, \
+            # Change the logarithm of the coefficient, or the coefficient itself, linearly over the observed
+            #   time only
+            model = 'ramp' if self.ablation_shape == 'linear' else 'linear'
+            ballistic_coeff = BallisticCoeffModel(model, params[6], slope=params[7], t_ref=self.t_ref, \
                 duration=self.t_max - self.t_min)
 
         elif self.n_coeff == 1:
@@ -493,20 +587,20 @@ class GeocentricFit(object):
 
 
 
-    def modelPositions(self, params, times):
-        """ Positions of the path of the parameters at the given times.
+    def modelStates(self, params, times):
+        """ Positions and velocities of the path of the parameters at the given times.
 
         Arguments:
             params: [ndarray] Parameters of the fit.
-            times: [ndarray] Times within the observed time widened by MAX_OFFSET (s).
+            times: [ndarray] Times within the observed time widened by MAX_OFFSET (s), from jd_ref.
 
         Return:
-            [ndarray] Positions (km), shape (N, 3).
+            (positions, velocities): [ndarray] Positions (km) and velocities (km/s), shape (N, 3).
         """
 
         grid_t, grid_pos, grid_vel = self.modelGrid(params)
 
-        return hermiteInterpolate(grid_t, grid_pos, grid_vel, times)[0]
+        return hermiteInterpolate(grid_t, grid_pos, grid_vel, times)
 
 
 
@@ -522,7 +616,8 @@ class GeocentricFit(object):
 
     def losResiduals(self, params, weighted=True):
         """ Compute the residuals of the lines of sight: the component of the direction to the model position
-            perpendicular to the measured direction, for every point.
+            perpendicular to the measured direction, split into the parts along and across the apparent
+            motion of the object, for every point.
 
         Arguments:
             params: [ndarray] Parameters of the fit.
@@ -531,7 +626,7 @@ class GeocentricFit(object):
             weighted: [bool] Divide by the noise of the station. True by default.
 
         Return:
-            [ndarray] Residuals (rad, or in units of the noise), three per point.
+            [ndarray] Residuals (rad, or in units of the noise), along and across the motion for each point.
         """
 
         self.n_evaluations += 1
@@ -540,7 +635,7 @@ class GeocentricFit(object):
 
         # A station whose clock is ahead measured the object at an earlier time
         true_times = [stat['times'] - off for stat, off in zip(self.measurements.stations, offsets)]
-        model_pos = self.modelPositions(params, np.concatenate(true_times))
+        model_pos, model_vel = self.modelStates(params, np.concatenate(true_times))
 
         res_list = []
         i = 0
@@ -554,11 +649,11 @@ class GeocentricFit(object):
             stat_pos = stat['stat_pos'].dot(rot)
             meas = stat['meas_dir'].dot(rot)
 
-            model_dir = model_pos[i:i + n] - stat_pos
-            model_dir /= np.linalg.norm(model_dir, axis=1)[:, None]
-            perp = model_dir - np.sum(model_dir*meas, axis=1)[:, None]*meas
+            res = losComponents(model_pos[i:i + n], model_vel[i:i + n], stat_pos, meas)
+            if weighted:
+                res = res/sigma
 
-            res_list.append((perp/sigma if weighted else perp).ravel())
+            res_list.append(res.ravel())
             i += n
 
         return np.concatenate(res_list)
@@ -566,22 +661,24 @@ class GeocentricFit(object):
 
 
     def modelDirections(self, params):
-        """ Compute the directions from the stations to the model positions, in the frame of the measured
-            directions at the recorded times.
+        """ Compute the directions from the stations to the model positions, and the directions of the
+            apparent motion, in the frame of the measured directions at the recorded times.
 
         Arguments:
             params: [ndarray] Parameters of the fit.
 
         Return:
-            [list] Unit direction vectors of each station, shape (N, 3).
+            (directions, along): [list] Unit direction vectors to the model positions, and unit vectors
+                perpendicular to them along the apparent motion, of each station, shape (N, 3).
         """
 
         _, _, _, offsets = self.unpack(params)
 
         true_times = [stat['times'] - off for stat, off in zip(self.measurements.stations, offsets)]
-        model_pos = self.modelPositions(params, np.concatenate(true_times))
+        model_pos, model_vel = self.modelStates(params, np.concatenate(true_times))
 
         directions = []
+        along_list = []
         i = 0
         for stat, off in zip(self.measurements.stations, offsets):
 
@@ -589,18 +686,21 @@ class GeocentricFit(object):
 
             # The direction at the true time, rotated forward to the recorded time as the measured ones are
             rot = rotationMatrixZ(-OMEGA_EARTH*off)
-            model_dir = model_pos[i:i + n] - stat['stat_pos'].dot(rot)
+            stat_pos = stat['stat_pos'].dot(rot)
+            model_dir = model_pos[i:i + n] - stat_pos
             model_dir /= np.linalg.norm(model_dir, axis=1)[:, None]
+            along = apparentMotion(model_vel[i:i + n], stat_pos, model_dir)
             directions.append(model_dir.dot(rot.T))
+            along_list.append(along.dot(rot.T))
             i += n
 
-        return directions
+        return directions, along_list
 
 
 
     def residuals(self, params):
-        """ Compute the weighted residuals of the fit: those of the lines of sight, and for two ballistic
-            coefficients the prior which ties them together.
+        """ Compute the weighted residuals of the fit: those of the lines of sight, the prior of the timing
+            offsets, and for two ballistic coefficients the prior which ties them together.
 
         Arguments:
             params: [ndarray] Parameters of the fit.
@@ -611,10 +711,38 @@ class GeocentricFit(object):
 
         res = self.losResiduals(params)
 
+        if self.fit_offsets:
+            offsets = self.unpack(params)[3]
+            res = np.append(res, offsets[1:]/self.offset_sigma[1:])
+
         if self.n_coeff == 2:
             res = np.append(res, (params[6] - params[7])/K_PRIOR_DEX)
 
         return res
+
+
+
+    def stationResiduals(self, params):
+        """ Compute the RMS residuals of every station along and across the apparent motion.
+
+        Arguments:
+            params: [ndarray] Parameters of the fit.
+
+        Return:
+            [ndarray] RMS residuals (rad), shape (N, 2).
+        """
+
+        res = self.losResiduals(params, weighted=False)
+
+        rms = []
+        i = 0
+        for stat in self.measurements.stations:
+            n = len(stat['times'])
+            comp = res[i:i + 2*n].reshape(n, 2)
+            rms.append(np.sqrt(np.mean(comp**2, axis=0)))
+            i += 2*n
+
+        return np.array(rms)
 
 
 
@@ -628,23 +756,15 @@ class GeocentricFit(object):
             [ndarray] RMS residuals (rad).
         """
 
-        res = self.losResiduals(params, weighted=False)
-
-        rms = []
-        i = 0
-        for stat in self.measurements.stations:
-            n = 3*len(stat['times'])
-            rms.append(np.sqrt(np.sum(res[i:i + n]**2)/len(stat['times'])))
-            i += n
-
-        return np.array(rms)
+        return np.sqrt(np.sum(self.stationResiduals(params)**2, axis=1))
 
 
 
     def bic(self, params=None):
         """ Compute the Bayesian information criterion of the fit, with a Gaussian noise of the lines of sight
-            whose variance is unknown and different for each station. Of several models fitted to the same
-            measurements, the one with the lowest value is preferred.
+            whose variance is unknown and different for each station and for the parts along and across the
+            apparent motion. Of several models fitted to the same measurements, the one with the lowest value
+            is preferred.
 
         Keyword arguments:
             params: [ndarray] Parameters of the fit. None by default, in which case the fitted ones are used.
@@ -658,19 +778,19 @@ class GeocentricFit(object):
 
         res = self.losResiduals(params, weighted=False)
 
-        # Each line of sight has two independent components perpendicular to it
         bic = 0.0
         n_total = 0
         i = 0
         for stat in self.measurements.stations:
-            n = 2*len(stat['times'])
-            rss = np.sum(res[i:i + 3*len(stat['times'])]**2)
-            bic += n*np.log(rss/n)
-            n_total += n
-            i += 3*len(stat['times'])
+            n = len(stat['times'])
+            comp = res[i:i + 2*n].reshape(n, 2)
+            for k in range(2):
+                bic += n*np.log(np.sum(comp[:, k]**2)/n)
+            n_total += 2*n
+            i += 2*n
 
-        # The fitted parameters and the noise of each station
-        n_params = len(params) + len(self.measurements.stations)
+        # The fitted parameters and the two noises of each station
+        n_params = len(params) + 2*len(self.measurements.stations)
 
         return bic + n_params*np.log(n_total)
 
@@ -744,9 +864,9 @@ class GeocentricFit(object):
 
 
     def updateNoise(self, params):
-        """ Take the RMS residual of each station as its noise. """
+        """ Take the RMS residuals of each station along and across the motion as its noise. """
 
-        self.station_sigma = np.maximum(self.stationResidualsRMS(params), np.radians(1.0/3600))
+        self.station_sigma = np.maximum(self.stationResiduals(params), np.radians(1.0/3600))
 
 
 
@@ -907,7 +1027,7 @@ class GeocentricFit(object):
 
         Arguments:
             params: [ndarray] Starting parameters, of the same model.
-            station_sigma: [ndarray] Noise of each station (rad).
+            station_sigma: [ndarray] Noise of each station along and across the motion (rad), shape (N, 2).
 
         Return:
             self
@@ -951,6 +1071,37 @@ class GeocentricFit(object):
 
 
 
+    def unphysical(self, params=None):
+        """ Check whether the fitted state is outside the physical bounds, as a diverged fit.
+
+        Keyword arguments:
+            params: [ndarray] Parameters of the fit. None by default, in which case the fitted ones are used.
+
+        Return:
+            [str] The reason why the state is not physical, or None if it is.
+        """
+
+        if params is None:
+            params = self.params
+
+        if (params is None) or (not np.all(np.isfinite(params))):
+            return "the fitted parameters are not finite"
+
+        pos, vel, _, _ = self.unpack(params)
+
+        speed = np.linalg.norm(vel)
+        if speed > MAX_FIT_SPEED:
+            return "the fitted speed {:.1f} km/s is above {:.0f} km/s".format(speed, MAX_FIT_SPEED)
+
+        height = float(geodeticHeight(pos))
+        if (height < MIN_FIT_HT) or (height > MAX_FIT_HT):
+            return "the fitted height {:.1f} km is outside {:.0f}-{:.0f} km".format(height, MIN_FIT_HT, \
+                MAX_FIT_HT)
+
+        return None
+
+
+
     def stateAt(self, t):
         """ State of the fitted path at the given time.
 
@@ -968,13 +1119,13 @@ class GeocentricFit(object):
 
 
 
-    def entryState(self, height=ENTRY_INTERFACE_HT, t_limit=3600.0):
+    def entryState(self, height=ENTRY_INTERFACE_HT, t_limit=ENTRY_SEARCH_TIME):
         """ Propagate the fitted path backward to the entry interface, with the ballistic coefficient fitted
             at the beginning of the observed part.
 
         Keyword arguments:
             height: [float] Height of the entry interface (km). ENTRY_INTERFACE_HT by default.
-            t_limit: [float] Longest time to propagate backward (s). 3600 by default.
+            t_limit: [float] Longest time to propagate backward (s). ENTRY_SEARCH_TIME by default.
 
         Return:
             (t, pos, vel): Time (s), position (km) and velocity (km/s) at the entry interface, or None if the
@@ -984,6 +1135,64 @@ class GeocentricFit(object):
         pos, vel, _, _ = self.unpack(self.params)
 
         return self.propagator(self.params).heightCrossing(pos, vel, self.t_ref, height, self.t_ref - t_limit)
+
+
+
+def apparentMotion(model_vel, stat_pos, directions):
+    """ Unit vectors of the apparent motion of the object seen from a station, perpendicular to the
+        directions to it: the part of its velocity relative to the station across the line of sight.
+
+    Arguments:
+        model_vel: [ndarray] Inertial velocities of the object (km/s), shape (N, 3).
+        stat_pos: [ndarray] Positions of the station in the inertial frame (km), shape (N, 3).
+        directions: [ndarray] Unit directions from the station to the object, shape (N, 3).
+
+    Return:
+        [ndarray] Unit vectors, shape (N, 3).
+    """
+
+    # The station moves with the rotating Earth
+    stat_vel = OMEGA_EARTH*np.column_stack([-stat_pos[:, 1], stat_pos[:, 0], np.zeros(len(stat_pos))])
+    v_rel = model_vel - stat_vel
+
+    along = v_rel - np.sum(v_rel*directions, axis=1)[:, None]*directions
+    norm = np.linalg.norm(along, axis=1)
+
+    # An object moving straight at the station has no direction of motion, take any perpendicular one
+    flat = norm < 1e-12
+    if np.any(flat):
+        ref = np.where(np.abs(directions[flat, 2:3]) < 0.9, np.array([[0.0, 0.0, 1.0]]), \
+            np.array([[1.0, 0.0, 0.0]]))
+        along[flat] = np.cross(directions[flat], ref)
+        norm[flat] = np.linalg.norm(along[flat], axis=1)
+
+    return along/norm[:, None]
+
+
+
+def losComponents(model_pos, model_vel, stat_pos, meas_dir):
+    """ Residuals of the lines of sight of a station: the component of the direction to the model position
+        perpendicular to the measured direction, along and across the apparent motion of the object. The
+        part along the motion also takes up the error of the timing, so it has a noise of its own.
+
+    Arguments:
+        model_pos: [ndarray] Model positions (km), shape (N, 3).
+        model_vel: [ndarray] Model inertial velocities (km/s), shape (N, 3).
+        stat_pos: [ndarray] Positions of the station (km), shape (N, 3).
+        meas_dir: [ndarray] Measured unit directions, shape (N, 3).
+
+    Return:
+        [ndarray] Residuals along and across the motion (rad), shape (N, 2).
+    """
+
+    model_dir = model_pos - stat_pos
+    model_dir /= np.linalg.norm(model_dir, axis=1)[:, None]
+    perp = model_dir - np.sum(model_dir*meas_dir, axis=1)[:, None]*meas_dir
+
+    along = apparentMotion(model_vel, stat_pos, meas_dir)
+    across = np.cross(meas_dir, along)
+
+    return np.column_stack([np.sum(perp*along, axis=1), np.sum(perp*across, axis=1)])
 
 
 
@@ -1061,31 +1270,88 @@ def previousApogee(fit, t_entry, pos_entry, vel_entry, period):
 
 
 
-def solutionQuantities(fit, find_apogee=True):
-    """ Compute the reported quantities of a fit: at the entry interface, at the previous apogee, and the
-        ballistic coefficient.
+def extrapolationQuantities(fit, t_entry, pos_entry, vel_entry, t_first, pos_first, vel_first):
+    """ Length and duration of the extrapolation of the fitted path from the first observed point back to
+        the entry interface, and the speed the drag took off on the way.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        t_entry: [float] Time of the entry interface (s from the reference Julian date of the measurements).
+        pos_entry: [ndarray] Position at the entry interface (km).
+        vel_entry: [ndarray] Velocity at the entry interface (km/s).
+        t_first: [float] Time of the first observed point (s).
+        pos_first: [ndarray] Position at the first observed point (km).
+        vel_first: [ndarray] Velocity at the first observed point (km/s).
+
+    Return:
+        [dict] Duration 'duration' (s) and length 'length' (km) of the path between the entry interface and
+            the first observed point, and 'drag_dv' (km/s), the speed at the entry interface minus the one
+            the first observed point has there without the drag.
+    """
+
+    pos, vel, _, _ = fit.unpack(fit.params)
+
+    # Path length from the states along the extrapolated part
+    n_points = int(min(max(np.ceil(t_first - t_entry), 10), 2000))
+    times = np.linspace(t_entry, t_first, n_points + 1)
+    path_pos, _ = fit.propagator(fit.params).statesAtTimes(pos, vel, fit.t_ref, times)
+    length = float(np.sum(np.linalg.norm(np.diff(path_pos, axis=0), axis=1)))
+
+    # Speed at the entry interface on the conic of the first observed point, without the drag
+    r_first, r_entry = np.linalg.norm(pos_first), np.linalg.norm(pos_entry)
+    speed_nodrag = np.sqrt(max(np.dot(vel_first, vel_first) + 2*GM_EARTH*(1.0/r_entry - 1.0/r_first), 0.0))
+
+    return {'duration': float(t_first - t_entry), 'length': length, \
+        'drag_dv': float(np.linalg.norm(vel_entry) - speed_nodrag)}
+
+
+
+def solutionQuantities(fit, find_apogee=True, t_first=None):
+    """ Compute the reported quantities of a fit: at the first observed point, at the entry interface, at the
+        previous apogee, and the ballistic coefficient.
 
     Arguments:
         fit: [GeocentricFit] The fit.
 
     Keyword arguments:
         find_apogee: [bool] Propagate back to the previous apogee. True by default.
+        t_first: [float] Time of the first observed point (s from the reference Julian date of the
+            measurements). None by default, in which case the time of the fitted state is used.
 
     Return:
-        [dict] 'entry' and 'apogee' (None if unbound or not found) from stateQuantities(), the ballistic
-            coefficients 'coeffs' (m^2/kg), the time of their change 't_switch' (s, or None), or None if the
-            fitted path does not reach the entry interface.
+        [dict] 'first', 'entry' and 'apogee' from stateQuantities() (the entry and the apogee are None if
+            the fitted path does not reach the entry interface, its propagation diverged, or the orbit is
+            unbound), 'extrapolation' from extrapolationQuantities() (None if the entry interface is not
+            reached),
+            'entry_status' ('ok', 'not reached' or 'diverged'), the ballistic coefficients 'coeffs'
+            (m^2/kg) and the time of their change 't_switch' (s, or None).
     """
 
     jd_ref = fit.measurements.jd_ref
+    if t_first is None:
+        t_first = fit.t_ref
+
+    pos_first, vel_first = fit.stateAt(t_first)
+    out = {'first': stateQuantities(pos_first, vel_first, jd_ref + t_first/86400.0), 'entry': None, \
+        'apogee': None, 'extrapolation': None, 'entry_status': 'not reached', \
+        'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], 't_switch': fit.switchTime(fit.params)}
 
     entry = fit.entryState()
     if entry is None:
-        return None
+        return out
 
     t_entry, pos_entry, vel_entry = entry
-    out = {'entry': stateQuantities(pos_entry, vel_entry, jd_ref + t_entry/86400.0), 'apogee': None, \
-        'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], 't_switch': fit.switchTime(fit.params)}
+    if np.all(np.isfinite(pos_entry)) and np.all(np.isfinite(vel_entry)):
+        out['extrapolation'] = extrapolationQuantities(fit, t_entry, pos_entry, vel_entry, t_first, \
+            pos_first, vel_first)
+
+    # A propagation back through the air with a large ballistic coefficient can run away
+    if (out['extrapolation'] is None) or (np.linalg.norm(vel_entry) > MAX_ENTRY_SPEED):
+        out['entry_status'] = 'diverged'
+        return out
+
+    out['entry_status'] = 'ok'
+    out['entry'] = stateQuantities(pos_entry, vel_entry, jd_ref + t_entry/86400.0)
 
     if find_apogee and out['entry']['bound']:
         apogee = previousApogee(fit, t_entry, pos_entry, vel_entry, out['entry']['period'])
@@ -1096,13 +1362,14 @@ def solutionQuantities(fit, find_apogee=True):
 
 
 
-def resampleDirections(directions, station_sigma, rng):
-    """ Add Gaussian noise to unit direction vectors, in the two directions perpendicular to each one.
+def resampleDirections(directions, along_dirs, station_sigma, rng):
+    """ Add Gaussian noise to unit direction vectors, along and across the apparent motion of the object.
 
     Arguments:
         directions: [list] Unit direction vectors of each station, shape (N, 3).
-        station_sigma: [ndarray] RMS angular noise of each station (rad), split equally between the two
-            perpendicular directions.
+        along_dirs: [list] Unit vectors perpendicular to the directions along the apparent motion, of each
+            station, shape (N, 3).
+        station_sigma: [ndarray] Noise of each station along and across the motion (rad), shape (N, 2).
         rng: [Generator] Random number generator.
 
     Return:
@@ -1110,17 +1377,11 @@ def resampleDirections(directions, station_sigma, rng):
     """
 
     noisy = []
-    for dirs, sigma in zip(directions, station_sigma):
+    for dirs, along, sigma in zip(directions, along_dirs, station_sigma):
 
-        # Two unit vectors perpendicular to each direction
-        ref = np.where(np.abs(dirs[:, 2:3]) < 0.9, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
-        perp_1 = np.cross(dirs, ref)
-        perp_1 /= np.linalg.norm(perp_1, axis=1)[:, None]
-        perp_2 = np.cross(dirs, perp_1)
-
-        scale = sigma/np.sqrt(2)
-        new = dirs + rng.normal(0.0, scale, (len(dirs), 1))*perp_1 \
-            + rng.normal(0.0, scale, (len(dirs), 1))*perp_2
+        across = np.cross(dirs, along)
+        new = dirs + rng.normal(0.0, sigma[0], (len(dirs), 1))*along \
+            + rng.normal(0.0, sigma[1], (len(dirs), 1))*across
         noisy.append(new/np.linalg.norm(new, axis=1)[:, None])
 
     return noisy
@@ -1129,33 +1390,51 @@ def resampleDirections(directions, station_sigma, rng):
 
 def monteCarloRun(args):
     """ One Monte Carlo run: resample the measured directions around the fitted path with the noise of each
-        station, fit again from the nominal solution, and compute the reported quantities.
+        station, change the shape of the air density profile, fit again from the nominal solution, and
+        compute the reported quantities. With a ballistic coefficient which changes along the track, every
+        other run changes it in the other shape (log-linear or linear), as the shape is not known.
 
     Arguments:
         args: [tuple] The measurements, the air density profile, the number of ballistic coefficients, the
-            ablation flag, the nominal parameters, the noise of each station (rad), the seed of the random
-            numbers and whether to find the previous apogee.
+            ablation flag and the shape of the change of the ballistic coefficient, whether the timing
+            offsets are fitted, the nominal parameters, the noise of each
+            station (rad), the seed of the random numbers, whether to find the previous apogee, the time of
+            the first observed point (s) and the height to which the density change is referred (km).
 
     Return:
         [dict] Quantities from solutionQuantities(), or None if the run failed.
     """
 
-    measurements, atmosphere, n_coeff, ablation, params, station_sigma, seed, find_apogee = args
+    measurements, atmosphere, n_coeff, ablation, ablation_shape, fit_offsets, params, station_sigma, seed, \
+        find_apogee, t_first, shape_ref_ht = args
 
     rng = np.random.default_rng(seed)
 
-    nominal = GeocentricFit(measurements, atmosphere, n_coeff=n_coeff, ablation=ablation)
-    directions = resampleDirections(nominal.modelDirections(params), station_sigma, rng)
+    nominal = GeocentricFit(measurements, atmosphere, n_coeff=n_coeff, ablation=ablation, \
+        fit_offsets=fit_offsets, ablation_shape=ablation_shape)
+    directions, along_dirs = nominal.modelDirections(params)
+
+    # The shape of the change of the ballistic coefficient along the track is not known, so every other run
+    #   takes the other one, with the same values at the beginning and the end
+    if seed%2 == 1:
+        ablation_shape = 'linear' if ablation_shape == 'log' else 'log'
+
+    directions = resampleDirections(directions, along_dirs, station_sigma, rng)
+
+    # A random error of the scale height of the air density, which the ballistic coefficient cannot absorb
+    if shape_ref_ht is not None:
+        atmosphere = atmosphere.withShapeError(rng.normal(0.0, DENSITY_SHAPE_SIGMA), shape_ref_ht)
 
     try:
         fit = GeocentricFit(measurements.withDirections(directions), atmosphere, n_coeff=n_coeff, \
-            ablation=ablation).refit(params, station_sigma)
+            ablation=ablation, fit_offsets=fit_offsets, ablation_shape=ablation_shape).refit(params, \
+            station_sigma)
 
-        # A run whose fit did not converge is not used
-        if not fit.success:
+        # A run whose fit did not converge or left the physical bounds is not used
+        if (not fit.success) or (fit.unphysical() is not None):
             return None
 
-        return solutionQuantities(fit, find_apogee=find_apogee)
+        return solutionQuantities(fit, find_apogee=find_apogee, t_first=t_first)
 
     except (ValueError, ArithmeticError, np.linalg.LinAlgError):
         return None
@@ -1265,9 +1544,127 @@ def captureCriteria(entry, apogee):
 
 
 
+def extrapolationUncertain(nominal, mc_sigma):
+    """ Whether the orbit at the entry interface is uncertain because of its extrapolation from the observed
+        part, by the limits EXTRAPOLATION_MAX_LENGTH, EXTRAPOLATION_MAX_DRAG_DV and
+        EXTRAPOLATION_MAX_SPEED_SIGMA.
+
+    Arguments:
+        nominal: [dict] Quantities of the nominal solution, from solutionQuantities().
+        mc_sigma: [dict] Monte Carlo standard deviations by epoch.
+
+    Return:
+        [list] The reasons why it is uncertain, empty if it is not.
+    """
+
+    reasons = []
+
+    if nominal['entry_status'] == 'diverged':
+        reasons.append("the propagation back to the entry interface diverged")
+
+    extrap = nominal['extrapolation']
+    if extrap is not None:
+
+        if extrap['length'] > EXTRAPOLATION_MAX_LENGTH:
+            reasons.append("extrapolated over {:.0f} km".format(extrap['length']))
+
+        if abs(extrap['drag_dv']) > EXTRAPOLATION_MAX_DRAG_DV:
+            reasons.append("the drag before the first observed point took off {:.0f} m/s".format( \
+                1000*extrap['drag_dv']))
+
+    speed_sigma = mc_sigma.get('entry', {}).get('speed')
+    if (speed_sigma is not None) and (speed_sigma > EXTRAPOLATION_MAX_SPEED_SIGMA):
+        reasons.append("Monte Carlo spread of the speed {:.0f} m/s".format(1000*speed_sigma))
+
+    return reasons
+
+
+
+def routingDecision(geo_traj):
+    """ Decide whether an object goes to the geocentric pipeline or to the normal (heliocentric) one, from
+        the geocentric solution. The object is unbound if it is unbound at the first observed point, as the
+        drag before it only took energy away. If it is bound there, the Monte Carlo runs at the entry
+        interface decide (the nominal solution if there are none), unless the path was extrapolated over a
+        long grazing part through the air, where the orbit before the atmosphere is uncertain and the
+        object is taken as bound. A fit of a short track which departs from the straight-line solution is
+        not trusted and goes to the normal pipeline.
+
+    Arguments:
+        geo_traj: [GeocentricTrajectory] The solved trajectory.
+
+    Return:
+        [dict] 'geocentric' (bool, True for the geocentric pipeline), 'reason' (str), 'flag' (str or None,
+            the other solution which the Monte Carlo runs allow), 'bound_first' (bool), 'energy_first'
+            (km^2/s^2), 'bound_fraction_first' and 'bound_fraction_entry' (fractions of the Monte Carlo runs
+            bound at the first observed point and at the entry interface, None without them).
+    """
+
+    nominal = geo_traj.nominal
+    first = nominal['first']
+
+    out = {'geocentric': False, 'reason': "", 'flag': None, 'bound_first': bool(first['bound']), \
+        'energy_first': keplerianEnergy(first['pos'], first['vel']), 'bound_fraction_first': None, \
+        'bound_fraction_entry': None}
+
+    if geo_traj.unbound_fraction_first is not None:
+        out['bound_fraction_first'] = 1.0 - geo_traj.unbound_fraction_first
+
+    if geo_traj.unbound_fraction is not None:
+        out['bound_fraction_entry'] = 1.0 - geo_traj.unbound_fraction
+
+    # A fit which moved far from the straight-line solution of a short track is not trusted
+    check = geo_traj.straight_check
+    if (check is not None) and (not check['consistent']):
+        out['reason'] = "the fit departs from the straight-line solution (average speed {:.2f} against " \
+            "{:.2f} km/s)".format(check['v_avg_fit'], check['v_avg_straight'])
+        return out
+
+    # Unbound at the first observed point, so also before the atmosphere
+    if not first['bound']:
+        out['reason'] = "unbound at the first observed point"
+        if out['bound_fraction_first']:
+            out['flag'] = "geocentric solution possible: {:.0f}% of MC runs bound at the first observed " \
+                "point".format(100*out['bound_fraction_first'])
+        return out
+
+    # Bound at the first observed point, with a long extrapolation to the entry interface, as for a
+    #   decaying satellite on a grazing path
+    extrap = nominal['extrapolation']
+    if (nominal['entry_status'] == 'not reached') or ((extrap is not None) \
+        and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)):
+        out['geocentric'] = True
+        out['reason'] = "bound at the first observed point, the orbit before the atmosphere is uncertain " \
+            "(long extrapolation)"
+        return out
+
+    # Otherwise the Monte Carlo runs at the entry interface decide, or the nominal solution without them
+    bound_fraction = out['bound_fraction_entry']
+    if bound_fraction is None:
+        bound_fraction = 1.0 if (nominal['entry'] is not None) and nominal['entry']['bound'] else 0.0
+
+    out['geocentric'] = bool(bound_fraction >= ROUTING_BOUND_FRACTION)
+    if out['geocentric']:
+        out['reason'] = "bound at the entry interface"
+        if bound_fraction < 1:
+            out['flag'] = "heliocentric solution possible: {:.0f}% of MC runs unbound".format(100*(1 \
+                - bound_fraction))
+
+    else:
+        out['reason'] = "bound at the first observed point but unbound at the entry interface"
+        if nominal['entry_status'] == 'diverged':
+            out['reason'] = "bound at the first observed point, the propagation back to the entry " \
+                "interface diverged"
+        if bound_fraction > 0:
+            out['flag'] = "geocentric solution possible: {:.0f}% of MC runs bound".format(100*bound_fraction)
+
+    return out
+
+
+
 class GeocentricTrajectory(object):
     def __init__(self, traj, mc_runs=MC_RUNS, cores=1, find_apogee=True, atmosphere=None, \
-        exclude_stations=None, drag_models=None, density_along_track=True, verbose=True):
+        exclude_stations=None, drag_models=None, density_along_track=True, clock_sigma=CLOCK_SIGMA, \
+        fit_offsets=True, include_ignored=None, density_shape_mc=True, verbose=True):
         """ Solver of the trajectory of an object bound to the Earth: a path propagated under the gravity of
             the Earth and the drag of the air is fitted to the lines of sight, starting from the straight-line
             solution, with the drag model chosen by the Bayesian information criterion. The orbit is given at
@@ -1288,6 +1685,14 @@ class GeocentricTrajectory(object):
                 default, in which case all are fitted.
             density_along_track: [bool] Let the air density change along the track, between the MSIS profiles
                 at the first and the last observed points. True by default.
+            clock_sigma: [float or dict] Standard deviation of the prior of the timing offset of each station
+                from the times of the straight-line solution (s), one value or a dictionary by station ID.
+                None means no prior. CLOCK_SIGMA by default.
+            fit_offsets: [bool] Fit the timing offsets of the stations. True by default.
+            include_ignored: [bool] Also use the stations and points the straight-line solver ignored. None by
+                default, in which case they are used for tracks longer than LONG_TRACK_DURATION.
+            density_shape_mc: [bool] Change the shape of the air density profile in each Monte Carlo run.
+                True by default.
             verbose: [bool] Print the progress. True by default.
         """
 
@@ -1299,6 +1704,10 @@ class GeocentricTrajectory(object):
         self.exclude_stations = list(exclude_stations) if exclude_stations is not None else []
         self.drag_models = list(drag_models) if drag_models is not None else list(DRAG_MODEL_NAMES)
         self.density_along_track = density_along_track
+        self.clock_sigma = clock_sigma
+        self.fit_offsets = fit_offsets
+        self.include_ignored = include_ignored
+        self.density_shape_mc = density_shape_mc
 
         self.measurements = None
         self.atmosphere = atmosphere
@@ -1311,7 +1720,11 @@ class GeocentricTrajectory(object):
         self.mc_results = []
         self.mc_sigma = {}
         self.unbound_fraction = None
+        self.unbound_fraction_first = None
+        self.fallback_reason = None
         self.capture = None
+        self.straight_check = None
+        self.routing = None
 
 
 
@@ -1320,6 +1733,30 @@ class GeocentricTrajectory(object):
 
         if self.verbose:
             print(text)
+
+
+
+    def makeMeasurements(self, exclude_stations):
+        """ Take the measurements from the trajectory. The stations and points the straight-line solver
+            ignored are added on a long track, as set by include_ignored.
+
+        Arguments:
+            exclude_stations: [list] IDs of stations not to use.
+
+        Return:
+            [GeocentricMeasurements] The measurements.
+        """
+
+        include_ignored = self.include_ignored
+        if include_ignored is None:
+            used = GeocentricMeasurements(self.traj, include_ignored=False, \
+                exclude_stations=exclude_stations, clock_sigma=self.clock_sigma)
+            include_ignored = (len(used.stations) < 2) or (np.diff(used.timeRange())[0] > LONG_TRACK_DURATION)
+            if not include_ignored:
+                return used
+
+        return GeocentricMeasurements(self.traj, include_ignored=include_ignored, \
+            exclude_stations=exclude_stations, clock_sigma=self.clock_sigma)
 
 
 
@@ -1340,7 +1777,8 @@ class GeocentricTrajectory(object):
 
     def atmosphereProfile(self, pos, vel):
         """ Air density profile at the middle of the observed part, with its change along the track between
-            the first and the last observed points, on the straight-line solution.
+            the first and the last observed points, on the straight-line solution. On a track longer than
+            DENSITY_NODE_TRACK_LENGTH, the density is tabulated at points every DENSITY_NODE_SPACING along it.
 
         Arguments:
             pos: [ndarray] Initial position at the reference time (km).
@@ -1360,7 +1798,22 @@ class GeocentricTrajectory(object):
 
         track = None
         if self.density_along_track:
-            track = (_groundPoint(t_min), _groundPoint(t_max))
+
+            # Ground points of the observed part, and their distances along the ground
+            times = np.linspace(t_min, t_max, 101)
+            points = [_groundPoint(t) for t in times]
+            units = np.array([[np.cos(pt[0])*np.cos(pt[1]), np.cos(pt[0])*np.sin(pt[1]), np.sin(pt[0])] \
+                for pt in points])
+            dist = np.concatenate([[0.0], np.cumsum(R_MEAN_EARTH*np.arccos(np.clip(np.sum(units[1:] \
+                *units[:-1], axis=1), -1.0, 1.0)))])
+
+            track = [points[0], points[-1]]
+            if dist[-1] > DENSITY_NODE_TRACK_LENGTH:
+                n_nodes = int(np.ceil(dist[-1]/DENSITY_NODE_SPACING)) + 1
+                track = [points[int(np.argmin(np.abs(dist - d)))] for d in np.linspace(0.0, dist[-1], \
+                    n_nodes)]
+                self.log("Air density tabulated at {:d} points along the {:.0f} km track".format(n_nodes, \
+                    dist[-1]))
 
         return AtmosphereProfile(lat, lon, jd_mid, track=track)
 
@@ -1390,8 +1843,8 @@ class GeocentricTrajectory(object):
 
             try:
                 coeff = 10**early_fit.params[6] if early_fit is not None else None
-                early_fit = GeocentricFit(early, self.atmosphere).fit(early_pos, early_vel, \
-                    ballistic_coeff=coeff)
+                early_fit = GeocentricFit(early, self.atmosphere, fit_offsets=self.fit_offsets).fit( \
+                    early_pos, early_vel, ballistic_coeff=coeff)
                 early_pos, early_vel = early_fit.params[0:3], early_fit.params[3:6]
             except (ValueError, ArithmeticError, np.linalg.LinAlgError):
                 self.log("The fit of the early part of the track failed")
@@ -1399,7 +1852,7 @@ class GeocentricTrajectory(object):
                 break
 
         if early_fit is not None:
-            n_offsets = len(self.measurements.stations) - 1
+            n_offsets = len(self.measurements.stations) - 1 if self.fit_offsets else 0
             early_params = np.concatenate([early_fit.params[:7], np.zeros(n_offsets)])
             starts.append((early_fit.params[0:3], early_fit.params[3:6], 10**early_fit.params[6], \
                 early_params))
@@ -1407,8 +1860,8 @@ class GeocentricTrajectory(object):
         first_single = None
         for i, (pos_start, vel_start, coeff_start, start_params) in enumerate(starts):
 
-            single = GeocentricFit(self.measurements, self.atmosphere).fit(pos_start, vel_start, \
-                ballistic_coeff=coeff_start)
+            single = GeocentricFit(self.measurements, self.atmosphere, fit_offsets=self.fit_offsets).fit( \
+                pos_start, vel_start, ballistic_coeff=coeff_start)
 
             # If the fit with a constant coefficient ends where the one from the first start did, the other
             #   models would too, so they are not fitted again
@@ -1422,11 +1875,14 @@ class GeocentricTrajectory(object):
                     "again".format(i + 1))
 
             elif 'two_values' in self.drag_models:
-                fits['two_values'] = GeocentricFit(self.measurements, self.atmosphere, \
-                    n_coeff=2).fit(pos_start, vel_start, single=single, start_params=start_params)
-            if ('along_track' in self.drag_models) and (not same_state):
-                fits['along_track'] = GeocentricFit(self.measurements, self.atmosphere, \
-                    ablation=True).fit(pos_start, vel_start, single=single, start_params=start_params)
+                fits['two_values'] = GeocentricFit(self.measurements, self.atmosphere, n_coeff=2, \
+                    fit_offsets=self.fit_offsets).fit(pos_start, vel_start, single=single, \
+                    start_params=start_params)
+            for name in ['along_track', 'along_track_linear']:
+                if (name in self.drag_models) and (not same_state):
+                    fits[name] = GeocentricFit(self.measurements, self.atmosphere, ablation=True, \
+                        ablation_shape=ABLATION_SHAPES[name], fit_offsets=self.fit_offsets).fit(pos_start, \
+                        vel_start, single=single, start_params=start_params)
 
             # The constant model is always fitted, as the others start from it
             if 'constant' not in self.drag_models:
@@ -1440,6 +1896,12 @@ class GeocentricTrajectory(object):
                         DRAG_MODEL_NAMES[name]))
                     continue
 
+                reason = fit.unphysical()
+                if reason is not None:
+                    self.log("  start {:d}, {:s}: rejected, {:s}".format(i + 1, DRAG_MODEL_NAMES[name], \
+                        reason))
+                    continue
+
                 bic = fit.bic()
                 self.log("  start {:d}, {:s}: BIC = {:.1f}, runtime {:.1f} s".format(i + 1, \
                     DRAG_MODEL_NAMES[name], bic, fit.runtime))
@@ -1447,7 +1909,7 @@ class GeocentricTrajectory(object):
                     self.models[name] = (fit, bic)
 
         if not self.models:
-            raise ValueError("No fit of the drag models converged")
+            raise ValueError("No fit of the drag models converged within the physical bounds")
 
         self.model = min(self.models, key=lambda name: self.models[name][1])
         self.fit = self.models[self.model][0]
@@ -1475,14 +1937,27 @@ class GeocentricTrajectory(object):
         if len(rms) - len(bad) < 2:
             return []
 
+        # The stations which carry the beginning or the end of the track are kept, as without them the path
+        #   would be extrapolated over the part they saw
+        kept = [stat for stat in self.measurements.stations if stat['station_id'] not in bad]
+        t_min, t_max = self.measurements.timeRange()
+        kept_min = min([np.min(stat['times']) for stat in kept])
+        kept_max = max([np.max(stat['times']) for stat in kept])
+        if (kept_min > t_min + (t_max - t_min)/3) or (kept_max < t_max - (t_max - t_min)/3):
+            self.log("The stations with large residuals carry the beginning or the end of the track and " \
+                "are kept: " + ", ".join(bad))
+            return []
+
         return bad
 
 
 
     def formalUncertainties(self):
-        """ Propagate the formal covariance of the fitted parameters to the quantities at the entry interface,
-            with derivatives by finite differences.
+        """ Propagate the formal covariance of the fitted parameters to the quantities at the first observed
+            point and at the entry interface, with derivatives by finite differences.
         """
+
+        self.formal_sigma = {}
 
         cov = self.fit.covariance()
         if cov is None:
@@ -1494,34 +1969,63 @@ class GeocentricTrajectory(object):
         if self.fit.ablation:
             steps[7] = 1e-3
 
-        def _quantities(params):
+        t_first = self.observedTimeRange()[0]
+        jd_ref = self.measurements.jd_ref
+
+        def _quantities(params, epoch):
             fit = copy.copy(self.fit)
             fit.params = params
-            entry = fit.entryState()
-            if entry is None:
-                return None
-            q = stateQuantities(entry[1], entry[2], self.measurements.jd_ref + entry[0]/86400.0)
+            if epoch == 'first':
+                pos, vel = fit.stateAt(t_first)
+                q = stateQuantities(pos, vel, jd_ref + t_first/86400.0)
+            else:
+                entry = fit.entryState()
+                if entry is None:
+                    return None
+                q = stateQuantities(entry[1], entry[2], jd_ref + entry[0]/86400.0)
             return np.array([q[key] if q[key] is not None else np.nan for key in FORMAL_KEYS], dtype=float)
 
-        base = _quantities(self.fit.params)
-        if base is None:
-            return
+        for epoch in ['first', 'entry']:
 
-        jac = np.zeros((len(FORMAL_KEYS), n_params))
-        for k in range(n_params):
-            params = self.fit.params.copy()
-            params[k] += steps[k]
-            shifted = _quantities(params)
-            if shifted is None:
-                return
-            diff = shifted - base
-            for j, key in enumerate(FORMAL_KEYS):
-                if key in ANGLE_KEYS:
-                    diff[j] = wrapAngleDiff(diff[j])
-            jac[:, k] = diff/steps[k]
+            if (epoch == 'entry') and (self.nominal['entry'] is None):
+                continue
 
-        cov_q = jac.dot(cov[:n_params, :n_params]).dot(jac.T)
-        self.formal_sigma = {key: float(np.sqrt(max(cov_q[j, j], 0.0))) for j, key in enumerate(FORMAL_KEYS)}
+            base = _quantities(self.fit.params, epoch)
+            if base is None:
+                continue
+
+            jac = np.zeros((len(FORMAL_KEYS), n_params))
+            for k in range(n_params):
+                params = self.fit.params.copy()
+                params[k] += steps[k]
+                shifted = _quantities(params, epoch)
+                if shifted is None:
+                    jac = None
+                    break
+                diff = shifted - base
+                for j, key in enumerate(FORMAL_KEYS):
+                    if key in ANGLE_KEYS:
+                        diff[j] = wrapAngleDiff(diff[j])
+                jac[:, k] = diff/steps[k]
+
+            if jac is None:
+                continue
+
+            cov_q = jac.dot(cov[:n_params, :n_params]).dot(jac.T)
+            self.formal_sigma[epoch] = {key: float(np.sqrt(max(cov_q[j, j], 0.0))) \
+                for j, key in enumerate(FORMAL_KEYS)}
+
+
+
+    def shapeReferenceHeight(self):
+        """ Height of the middle of the observed part (km), to which the changes of the shape of the air
+            density profile in the Monte Carlo runs are referred, as the ballistic coefficient takes up a
+            change of the density there.
+        """
+
+        beg, end = self.observedPart()
+
+        return 0.5*(beg['ht'] + end['ht'])
 
 
 
@@ -1531,8 +2035,12 @@ class GeocentricTrajectory(object):
         if self.mc_runs <= 0:
             return
 
-        args = [(self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, self.fit.params, \
-            self.fit.station_sigma, seed, self.find_apogee) for seed in range(self.mc_runs)]
+        t_first = self.observedTimeRange()[0]
+        shape_ref_ht = self.shapeReferenceHeight() if self.density_shape_mc else None
+
+        args = [(self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, \
+            self.fit.ablation_shape, self.fit.fit_offsets, self.fit.params, self.fit.station_sigma, seed, \
+            self.find_apogee, t_first, shape_ref_ht) for seed in range(self.mc_runs)]
 
         if self.cores > 1:
             with multiprocessing.get_context('spawn').Pool(self.cores) as pool:
@@ -1545,10 +2053,15 @@ class GeocentricTrajectory(object):
         if not self.mc_results:
             return
 
-        self.unbound_fraction = float(np.mean([not res['entry']['bound'] for res in self.mc_results]))
+        self.unbound_fraction_first = float(np.mean([not res['first']['bound'] for res in self.mc_results]))
+
+        # Runs whose path does not reach the entry interface or diverged on the way count as unbound there,
+        #   as the propagation back through the air only adds energy
+        self.unbound_fraction = float(np.mean([(res['entry'] is None) or (not res['entry']['bound']) \
+            for res in self.mc_results]))
 
         # Standard deviations, circular for the angles
-        for epoch in ['entry', 'apogee']:
+        for epoch in ['first', 'entry', 'apogee']:
             self.mc_sigma[epoch] = {}
             runs = [res[epoch] for res in self.mc_results if res[epoch] is not None]
             if len(runs) < 2:
@@ -1578,9 +2091,7 @@ class GeocentricTrajectory(object):
 
         t_start = time.time()
 
-        # All stations are used, as the straight-line solver may reject those which only see the curvature
-        self.measurements = GeocentricMeasurements(self.traj, include_ignored=True, \
-            exclude_stations=self.exclude_stations)
+        self.measurements = self.makeMeasurements(self.exclude_stations)
         pos, vel = self.initialState()
         if self.atmosphere is None:
             self.atmosphere = self.atmosphereProfile(pos, vel)
@@ -1588,20 +2099,29 @@ class GeocentricTrajectory(object):
         self.log("Fitting the drag models...")
         self.fitModels(pos, vel)
 
-        # Reject the stations whose residuals are far larger than those of the others, and fit again
+        # Reject the stations whose residuals are far larger than those of the others, and fit again. If the
+        #   new fit fails, the one with all stations is kept
         bad = self.badStations()
         if bad:
             self.log("Rejected stations: " + ", ".join(bad))
-            self.rejected_stations = bad
-            self.measurements = GeocentricMeasurements(self.traj, include_ignored=True, \
-                exclude_stations=self.exclude_stations + bad)
+            kept = (self.measurements, self.models, self.model, self.fit)
+            self.measurements = self.makeMeasurements(self.exclude_stations + bad)
             self.models = {}
-            self.fitModels(pos, vel)
+            try:
+                self.fitModels(pos, vel)
+                self.rejected_stations = bad
+            except ValueError as e:
+                self.log("The fit without the rejected stations failed, all are kept: {:s}".format(str(e)))
+                self.fallback_reason = str(e)
+                self.measurements, self.models, self.model, self.fit = kept
+
         self.log("Chosen drag model: {:s}".format(DRAG_MODEL_NAMES[self.model]))
 
-        self.nominal = solutionQuantities(self.fit, find_apogee=self.find_apogee)
-        if self.nominal is None:
-            raise ValueError("The fitted path does not reach the entry interface")
+        self.nominal = solutionQuantities(self.fit, find_apogee=self.find_apogee, \
+            t_first=self.observedTimeRange()[0])
+        if self.nominal['entry_status'] != 'ok':
+            self.log("The fitted path does not give the state at the entry interface: {:s}".format( \
+                self.nominal['entry_status']))
 
         self.formalUncertainties()
 
@@ -1609,11 +2129,17 @@ class GeocentricTrajectory(object):
         self.monteCarlo()
 
         # The criterion of a temporary capture, also as the fraction of the Monte Carlo runs which meet it
-        self.capture = captureCriteria(self.nominal['entry'], self.nominal['apogee'])
-        self.capture['mc_fraction'] = None
-        if self.mc_results:
-            self.capture['mc_fraction'] = float(np.mean([captureCriteria(res['entry'], res['apogee'])['met'] \
-                for res in self.mc_results]))
+        self.capture = None
+        if self.nominal['entry'] is not None:
+            self.capture = captureCriteria(self.nominal['entry'], self.nominal['apogee'])
+            self.capture['mc_fraction'] = None
+            mc_entry = [res for res in self.mc_results if res['entry'] is not None]
+            if mc_entry:
+                self.capture['mc_fraction'] = float(np.mean([captureCriteria(res['entry'], \
+                    res['apogee'])['met'] for res in mc_entry]))
+
+        self.straight_check = self.straightLineConsistency()
+        self.routing = routingDecision(self)
 
         self.runtime = time.time() - t_start
         self.log("Done in {:.1f} s".format(self.runtime))
@@ -1622,23 +2148,66 @@ class GeocentricTrajectory(object):
 
 
 
+    def straightLineConsistency(self):
+        """ Compare the average speed of the stations on the fitted path with the one of the straight-line
+            solution (Trajectory.v_avg, the mean over the stations of the distance between their first and
+            last point divided by the time), for a track shorter than LONG_TRACK_DURATION which a straight
+            line describes well.
+
+        Return:
+            [dict] 'v_avg_fit' and 'v_avg_straight' (km/s), 'rel_diff' and 'consistent' (bool), or None if
+                the straight-line solution has no average speed or the track is long.
+        """
+
+        v_avg_straight = getattr(self.traj, 'v_avg', None)
+        if (v_avg_straight is None) or (not np.isfinite(v_avg_straight)) or (v_avg_straight <= 0):
+            return None
+
+        t_min, t_max = self.measurements.timeRange()
+        if t_max - t_min > LONG_TRACK_DURATION:
+            return None
+
+        offsets = self.fit.unpack(self.fit.params)[3]
+
+        speeds = []
+        for stat, off in zip(self.measurements.stations, offsets):
+            times = np.array([stat['times'][0], stat['times'][-1]]) - off
+            if times[1] <= times[0]:
+                continue
+            pos, _ = self.fit.modelStates(self.fit.params, times)
+            speeds.append(np.linalg.norm(pos[1] - pos[0])/(times[1] - times[0]))
+
+        if not speeds:
+            return None
+
+        v_avg_fit = float(np.mean(speeds))
+        v_avg_straight = float(v_avg_straight)/1000.0
+        rel_diff = (v_avg_fit - v_avg_straight)/v_avg_straight
+
+        return {'v_avg_fit': v_avg_fit, 'v_avg_straight': v_avg_straight, 'rel_diff': float(rel_diff), \
+            'consistent': bool(abs(rel_diff) <= STRAIGHT_SPEED_TOLERANCE)}
+
+
+
     def stationTable(self):
         """ The fitted noise and timing offset of each station.
 
         Return:
             [list] Dictionaries with the station ID, location (deg, m), number of points, RMS residual
-                (arcsec) and timing offset (s), the one added to the input times of the station in total, by
-                the straight-line solver and by this fit.
+                (arcsec) in total and along and across the motion, and timing offset (s), the one added to the
+                input times of the station in total, by the straight-line solver and by this fit.
         """
 
-        rms = self.fit.stationResidualsRMS(self.fit.params)
+        rms = self.fit.stationResiduals(self.fit.params)
         offsets = self.fit.unpack(self.fit.params)[3]
 
         table = []
         for stat, res, off in zip(self.measurements.stations, rms, offsets):
             table.append({'station_id': stat['station_id'], 'lat': float(np.degrees(stat['lat'])), \
                 'lon': float(np.degrees(stat['lon'])), 'ele': stat['ele'], 'n_points': len(stat['times']), \
-                'rms': float(np.degrees(res)*3600), 'offset': stat['straight_offset'] - float(off)})
+                'rms': float(np.degrees(np.sqrt(np.sum(res**2)))*3600), \
+                'rms_along': float(np.degrees(res[0])*3600), 'rms_across': float(np.degrees(res[1])*3600), \
+                'offset': stat['straight_offset'] - float(off)})
 
         return table
 
@@ -1700,20 +2269,28 @@ class GeocentricTrajectory(object):
             return out
 
         beg, end = self.observedPart()
+        capture_met = (self.capture is not None) and self.capture['met']
 
         return {
+            'routing': self.routing,
+            'straight_check': self.straight_check,
             'capture': self.capture,
-            'flag': CAPTURE_FLAG if self.capture['met'] else None,
+            'flag': CAPTURE_FLAG if capture_met else None,
             'drag_model': self.model,
             'bic': {name: float(bic) for name, (_, bic) in self.models.items()},
             'coeffs': self.nominal['coeffs'],
             't_switch': self.nominal['t_switch'],
+            'first': _state(self.nominal['first']),
             'entry': _state(self.nominal['entry']),
             'apogee': _state(self.nominal['apogee']),
-            'formal_sigma_entry': self.formal_sigma,
+            'entry_status': self.nominal['entry_status'],
+            'extrapolation': self.nominal['extrapolation'],
+            'extrapolation_uncertain': extrapolationUncertain(self.nominal, self.mc_sigma),
+            'formal_sigma': self.formal_sigma,
             'mc_sigma': self.mc_sigma,
             'mc_runs': len(self.mc_results),
             'unbound_fraction': self.unbound_fraction,
+            'unbound_fraction_first': self.unbound_fraction_first,
             'observed_beg': _state(beg),
             'observed_end': _state(end),
             'duration': float(np.diff(self.observedTimeRange())[0]),
@@ -1737,10 +2314,19 @@ class GeocentricTrajectory(object):
         lines.append("Geocentric trajectory of an object bound to the Earth")
         lines.append("=====================================================")
         lines.append("")
-        lines.append("Flag: {:s}".format(rep['flag'] if rep['flag'] is not None else "none"))
-        if rep['unbound_fraction'] is not None:
-            lines.append("Heliocentric solution possible: {:.0f}% of MC runs unbound".format( \
-                100*rep['unbound_fraction']))
+
+        # Which pipeline the object belongs to
+        routing = rep['routing']
+        lines.append("Solution: {:s} ({:s})".format("geocentric" if routing['geocentric'] else \
+            "heliocentric, for the normal pipeline", routing['reason']))
+        if routing['flag'] is not None:
+            lines.append("Flag: {:s}".format(routing['flag']))
+        if rep['flag'] is not None:
+            lines.append("Flag: {:s}".format(rep['flag']))
+        if rep['unbound_fraction_first'] is not None:
+            lines.append("MC runs unbound: {:.0f}% at the first observed point".format( \
+                100*rep['unbound_fraction_first']) + ("" if rep['unbound_fraction'] is None \
+                else ", {:.0f}% at the entry interface".format(100*rep['unbound_fraction'])))
         lines.append("")
 
         # Drag model and ballistic coefficient
@@ -1752,7 +2338,7 @@ class GeocentricTrajectory(object):
             label = COEFF_LABELS[rep['drag_model']][i]
             sigma_text = ""
             if sigmas is not None:
-                sigma_text = " (+/- {:.3f} dex)".format(sigmas[i])
+                sigma_text = " (+/- {:.1f}%)".format(100*(10**sigmas[i] - 1))
             lines.append("    {:s} = {:.3e} m^2/kg{:s}".format(label, coeff, sigma_text))
         if rep['t_switch'] is not None:
             lines.append("    Change of K at {:.2f} s after the first point".format(rep['t_switch']))
@@ -1766,19 +2352,39 @@ class GeocentricTrajectory(object):
                 state['speed']))
         lines.append("")
 
-        # Orbit at the entry interface and at the previous apogee
-        for epoch, title in [('entry', "At the entry interface ({:.0f} km)".format(ENTRY_INTERFACE_HT)), \
-            ('apogee', "At the previous apogee")]:
+        # The state at the first observed point is the main result, the orbit at the entry interface and at
+        #   the previous apogee are extrapolated from it
+        extrap = rep['extrapolation']
+        uncertain = rep['extrapolation_uncertain']
+        for epoch, title in [('first', "At the first observed point (the measured state, the main result)"), \
+            ('entry', "At the entry interface ({:.0f} km), extrapolated back from the first observed " \
+                "point".format(ENTRY_INTERFACE_HT)), ('apogee', "At the previous apogee, extrapolated back")]:
 
             state = rep[epoch]
             lines.append(title)
+
+            if epoch == 'entry':
+                if extrap is not None:
+                    lines.append(("    Extrapolation: {:.1f} s, {:.0f} km of path, the drag took off " \
+                        + "{:.0f} m/s on the way").format(extrap['duration'], extrap['length'], \
+                        1000*extrap['drag_dv']))
+                if uncertain:
+                    lines.append("    UNCERTAIN: " + "; ".join(uncertain))
+
+            if (epoch == 'apogee') and uncertain and (state is not None):
+                lines.append("    UNCERTAIN, as the orbit at the entry interface")
+
             if state is None:
-                lines.append("    Not available")
+                if epoch == 'entry':
+                    lines.append("    Not available: the fitted path {:s}".format("does not reach it" \
+                        if rep['entry_status'] == 'not reached' else "diverged on the way back"))
+                else:
+                    lines.append("    Not available")
                 lines.append("")
                 continue
 
             mc = rep['mc_sigma'].get(epoch, {})
-            formal = rep['formal_sigma_entry'] if epoch == 'entry' else {}
+            formal = rep['formal_sigma'].get(epoch, {})
 
             lines.append("    Time: {:s} UTC, lat {:+.4f} deg, lon {:+.4f} deg, ht {:.2f} km".format( \
                 state['utc'], state['lat'], state['lon'], state['ht']))
@@ -1804,29 +2410,35 @@ class GeocentricTrajectory(object):
 
         # Temporary capture criterion of Granvik et al. (2012)
         capture = rep['capture']
-        lines.append("Capture by the Earth (criterion of Granvik et al. 2012: E < 0 within 3 Hill radii)")
-        energy_text = "    Geocentric Keplerian energy E = {:.4f} km^2/s^2 at the entry interface".format( \
-            capture['energy_entry'])
-        if capture['energy_apogee'] is not None:
-            energy_text += ", {:.4f} km^2/s^2 at the previous apogee".format(capture['energy_apogee'])
-        lines.append(energy_text)
-        if capture['apogee_distance'] is not None:
-            lines.append("    Apogee distance = {:.0f} km = {:.4f} Earth Hill radii (R_H = {:.0f} km)" \
-                .format(capture['apogee_distance'], capture['apogee_hill'], HILL_RADIUS_EARTH))
-            lines.append("    Within 1 R_H: {:s}, within 3 R_H: {:s}".format( \
-                "yes" if capture['within_1_hill'] else "no", "yes" if capture['within_3_hill'] else "no"))
-        lines.append("    Criterion met: {:s}".format("yes" if capture['met'] else "no"))
-        if capture['mc_fraction'] is not None:
-            lines.append("    MC runs which meet the criterion: {:.0f}%".format(100*capture['mc_fraction']))
-        lines.append("    The criterion is also met by an object which has long orbited the Earth. Whether " \
-            + "it was captured from a heliocentric orbit needs a backward integration of the capture " \
-            + "(Granvik et al. 2012; Shober et al. 2019), not done here.")
-        lines.append("")
+        if capture is not None:
+            lines.append("Capture by the Earth (criterion of Granvik et al. 2012: E < 0 within 3 Hill radii)")
+            energy_text = "    Geocentric Keplerian energy E = {:.4f} km^2/s^2 at the entry " \
+                "interface".format(capture['energy_entry'])
+            if capture['energy_apogee'] is not None:
+                energy_text += ", {:.4f} km^2/s^2 at the previous apogee".format(capture['energy_apogee'])
+            lines.append(energy_text)
+            if capture['apogee_distance'] is not None:
+                lines.append("    Apogee distance = {:.0f} km = {:.4f} Earth Hill radii (R_H = {:.0f} km)" \
+                    .format(capture['apogee_distance'], capture['apogee_hill'], HILL_RADIUS_EARTH))
+                lines.append("    Within 1 R_H: {:s}, within 3 R_H: {:s}".format( \
+                    "yes" if capture['within_1_hill'] else "no", "yes" if capture['within_3_hill'] else "no"))
+            lines.append("    Criterion met: {:s}".format("yes" if capture['met'] else "no"))
+            if capture['mc_fraction'] is not None:
+                lines.append("    MC runs which meet the criterion: {:.0f}%".format( \
+                    100*capture['mc_fraction']))
+            lines.append("    The criterion is also met by an object which has long orbited the Earth. " \
+                + "Whether it was captured from a heliocentric orbit needs a backward integration of the " \
+                + "capture (Granvik et al. 2012; Shober et al. 2019), not done here.")
+            lines.append("")
 
         # Uncertainties
         lines.append("Monte Carlo runs: {:d}".format(rep['mc_runs']))
-        lines.append("The uncertainties are those of the measurement noise, the air density model is not " \
-            + "varied")
+        if self.density_shape_mc:
+            lines.append(("The uncertainties include the measurement noise and an error of the shape of " \
+                + "the air density profile ({:.0f}% per 20 km of height)").format(100*DENSITY_SHAPE_SIGMA))
+        else:
+            lines.append("The uncertainties are those of the measurement noise, the air density model is " \
+                + "not varied")
         lines.append("")
 
         # Stations
@@ -1834,12 +2446,14 @@ class GeocentricTrajectory(object):
             lines.append("Rejected stations (large residuals): " + ", ".join(rep['rejected_stations']))
         if rep['excluded_stations']:
             lines.append("Excluded stations: " + ", ".join(rep['excluded_stations']))
-        lines.append("Stations (the offset is added to the input times of the station):")
-        lines.append("    ID        Lat (deg)  Lon (deg)  Ele (m)  Points  RMS (arcsec)  Offset (s)")
+        lines.append("Stations (the offset is added to the input times of the station, the residuals are " \
+            + "along and across the motion):")
+        lines.append("    ID        Lat (deg)  Lon (deg)  Ele (m)  Points  RMS along, across (arcsec)  " \
+            + "Offset (s)")
         for stat in rep['stations']:
-            lines.append("    {:8s} {:+10.5f} {:+10.5f} {:8.1f} {:7d} {:13.1f} {:+11.3f}".format( \
-                stat['station_id'], stat['lat'], stat['lon'], stat['ele'], stat['n_points'], stat['rms'], \
-                stat['offset']))
+            lines.append("    {:8s} {:+10.5f} {:+10.5f} {:8.1f} {:7d} {:12.1f} {:13.1f} {:+13.3f}".format( \
+                stat['station_id'], stat['lat'], stat['lon'], stat['ele'], stat['n_points'], \
+                stat['rms_along'], stat['rms_across'], stat['offset']))
 
         return "\n".join(lines) + "\n"
 
@@ -1918,6 +2532,12 @@ if __name__ == "__main__":
     arg_parser.add_argument('-x', '--exclude', metavar='STATION_ID', type=str, nargs='+', \
         help="IDs of stations not to use.")
 
+    arg_parser.add_argument('--clocksigma', metavar='CLOCK_SIGMA', type=float, default=CLOCK_SIGMA, \
+        help="Standard deviation of the prior of the timing offset of each station from the times of the straight-line solution (s). {:.1f} by default.".format(CLOCK_SIGMA))
+
+    arg_parser.add_argument('--holdclocks', action='store_true', \
+        help="Do not fit the timing offsets of the stations, keep the times of the straight-line solution.")
+
     arg_parser.add_argument('-d', '--dragmodels', metavar='MODEL', type=str, nargs='+', \
         choices=list(DRAG_MODEL_NAMES), \
         help="Drag models to fit: constant, two_values, along_track. All by default, the one with the lowest BIC is used.")
@@ -1938,7 +2558,8 @@ if __name__ == "__main__":
     # Solve the geocentric trajectory
     geo_traj = geocentric.GeocentricTrajectory(traj, mc_runs=cml_args.mcruns, cores=cml_args.cores, \
         find_apogee=(not cml_args.noapogee), exclude_stations=cml_args.exclude, \
-        drag_models=cml_args.dragmodels).run()
+        drag_models=cml_args.dragmodels, clock_sigma=cml_args.clocksigma, \
+        fit_offsets=(not cml_args.holdclocks)).run()
 
     # Write the report next to the input
     output_dir = cml_args.output

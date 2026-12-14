@@ -13,12 +13,14 @@ layout of the particles and of the simulation is set from REBOUND at run time, a
 
 from libc.math cimport sqrt, atan2, sin, cos, exp, pow, fabs
 from libc.stdint cimport uintptr_t
+from libc.stdlib cimport malloc, free
 
 
-# Number of slots of parameters and the longest density table
+# Number of slots of parameters, the longest density table and the most profiles along the track
 cdef enum:
     MAX_SLOTS = 256
     MAX_TABLE = 1024
+    MAX_NODES = 128
 
 
 cdef struct DragParams:
@@ -31,6 +33,13 @@ cdef struct DragParams:
     int has_track
     double gradient[MAX_TABLE]
 
+    # Profiles at points along the track, between which the log density is interpolated with the distance
+    #   along it: their number (0 without them), distances from the middle of the track (km) and the log10
+    #   of the density of each, one table after the other
+    int n_nodes
+    double node_s[MAX_NODES]
+    double* node_log10_rho
+
     # Plane of the track in the Earth-fixed frame, distance of its middle (km), the sidereal angle at the
     #   Julian date of the profile (rad) and the time of the time 0 of the propagation since that date (s)
     double e1[3]
@@ -40,7 +49,7 @@ cdef struct DragParams:
     double atmosphere_dt
 
     # Model of the ballistic coefficient: 0 constant, 1 two values with a smooth change, 2 changing linearly
-    #   in log over the observed time
+    #   in log over the observed time, 3 changing linearly over the observed time
     int coeff_model
     double log_coeff_1
     double log_coeff_2
@@ -116,6 +125,45 @@ cdef inline double alongTrack(DragParams* par, double x, double y, double z, dou
 
 
 
+cdef inline double nodeLogDensity(DragParams* par, int i, double frac, double dist) noexcept nogil:
+    """ Log10 of the density between the profiles along the track, as AtmosphereProfile.densityScalar(). """
+
+    cdef int lo = 0
+    cdef int hi = par.n_nodes
+    cdef int mid, k
+    cdef double w, log_0, log_1
+    cdef double* table_0
+    cdef double* table_1
+
+    # The index of bisect_right minus one, limited to the profiles
+    while lo < hi:
+        mid = (lo + hi)//2
+        if dist < par.node_s[mid]:
+            hi = mid
+        else:
+            lo = mid + 1
+
+    k = lo - 1
+    if k < 0:
+        k = 0
+    if k > par.n_nodes - 2:
+        k = par.n_nodes - 2
+
+    w = (dist - par.node_s[k])/(par.node_s[k + 1] - par.node_s[k])
+    if w < 0.0:
+        w = 0.0
+    if w > 1.0:
+        w = 1.0
+
+    table_0 = par.node_log10_rho + k*par.n_table
+    table_1 = par.node_log10_rho + (k + 1)*par.n_table
+    log_0 = table_0[i] + frac*(table_0[i + 1] - table_0[i])
+    log_1 = table_1[i] + frac*(table_1[i + 1] - table_1[i])
+
+    return log_0 + w*(log_1 - log_0)
+
+
+
 cdef inline double density(DragParams* par, double ht, double dist) noexcept nogil:
     """ Air density (kg/m^3), as AtmosphereProfile.densityScalar(). """
 
@@ -143,6 +191,11 @@ cdef inline double density(DragParams* par, double ht, double dist) noexcept nog
         i = par.n_table - 2
 
     frac = (ht_m - par.ht[i])/(par.ht[i + 1] - par.ht[i])
+
+    # Between the profiles along the track, constant beyond the first and the last one
+    if par.n_nodes > 0:
+        return pow(10.0, nodeLogDensity(par, i, frac, dist))
+
     log_rho = par.log10_rho[i] + frac*(par.log10_rho[i + 1] - par.log10_rho[i])
 
     if par.has_track:
@@ -172,6 +225,14 @@ cdef inline double ballisticCoeff(DragParams* par, double t) noexcept nogil:
         if frac > 1.0:
             frac = 1.0
         return pow(10.0, par.log_coeff_1 + par.slope*frac)
+
+    if par.coeff_model == 3:
+        frac = (t - par.t_ref)/par.duration
+        if frac < 0.0:
+            frac = 0.0
+        if frac > 1.0:
+            frac = 1.0
+        return pow(10.0, par.log_coeff_1)*(1.0 + (pow(10.0, par.slope) - 1.0)*frac)
 
     return pow(10.0, par.log_coeff_1)
 
@@ -267,7 +328,8 @@ def setConstants(double r_eq_km, double r_pol_km, double omega, double r_mean_km
 
 def registerParams(double[:] table_ht, double[:] table_log10_rho, gradient, e1, e2, double s_mid, \
     double gst, double atmosphere_dt, int coeff_model, double log_coeff_1, double log_coeff_2, \
-    double t_switch, double width, double slope, double t_ref, double duration):
+    double t_switch, double width, double slope, double t_ref, double duration, node_s=None, \
+    node_log10_rho=None):
     """ Store the parameters of a propagation in the next free slot.
 
     Arguments:
@@ -279,7 +341,8 @@ def registerParams(double[:] table_ht, double[:] table_log10_rho, gradient, e1, 
         s_mid: [float] Distance of the middle of the track (km).
         gst: [float] Sidereal angle at the Julian date of the profile (rad).
         atmosphere_dt: [float] Time of the time 0 of the propagation since the Julian date of the profile (s).
-        coeff_model: [int] Model of the ballistic coefficient, 0 constant, 1 two values, 2 linear in log.
+        coeff_model: [int] Model of the ballistic coefficient, 0 constant, 1 two values, 2 linear in log, 3
+            linear.
         log_coeff_1: [float] Log10 of the (first) ballistic coefficient.
         log_coeff_2: [float] Log10 of the second ballistic coefficient.
         t_switch: [float] Time of the change between the two (s).
@@ -288,18 +351,32 @@ def registerParams(double[:] table_ht, double[:] table_log10_rho, gradient, e1, 
         t_ref: [float] Beginning of the observed time (s).
         duration: [float] Observed time (s).
 
+    Keyword arguments:
+        node_s: [ndarray] Distances of the profiles along the track from its middle (km), increasing. None by
+            default, without them.
+        node_log10_rho: [ndarray] Log10 of the density of each profile at the heights of the table (kg/m^3),
+            shape (len(node_s), len(table_ht)). None by default.
+
     Return:
-        [int] The slot, or -1 if the table is too long or all slots are used by live simulations.
+        [int] The slot, or -1 if a table is too long, there are too many profiles, or all slots are used by
+            live simulations.
     """
 
     global next_slot
 
     cdef int n = table_ht.shape[0]
+    cdef int n_nodes = 0
     cdef int slot, i, k
     cdef DragParams* par
+    cdef double* nodes = NULL
 
     if (n < 2) or (n > MAX_TABLE):
         return -1
+
+    if node_s is not None:
+        n_nodes = len(node_s)
+        if (n_nodes < 2) or (n_nodes > MAX_NODES):
+            return -1
 
     # Take the next free slot, the ones of live simulations are kept until they are released
     slot = -1
@@ -312,9 +389,24 @@ def registerParams(double[:] table_ht, double[:] table_log10_rho, gradient, e1, 
     if slot < 0:
         return -1
 
+    # The tables of the profiles along the track are kept until the slot is released
+    if n_nodes > 0:
+        nodes = <double*>malloc(n_nodes*n*sizeof(double))
+        if nodes == NULL:
+            return -1
+
+        for k in range(n_nodes):
+            for i in range(n):
+                nodes[k*n + i] = node_log10_rho[k][i]
+
     slot_used[slot] = 1
     next_slot = (slot + 1)%MAX_SLOTS
     par = &slots[slot]
+
+    par.n_nodes = n_nodes
+    par.node_log10_rho = nodes
+    for k in range(n_nodes):
+        par.node_s[k] = node_s[k]
 
     par.n_table = n
     for i in range(n):
@@ -322,8 +414,10 @@ def registerParams(double[:] table_ht, double[:] table_log10_rho, gradient, e1, 
         par.log10_rho[i] = table_log10_rho[i]
 
     par.has_track = 0
-    if gradient is not None:
+    if (gradient is not None) or (n_nodes > 0):
         par.has_track = 1
+
+    if gradient is not None:
         for i in range(n):
             par.gradient[i] = gradient[i]
 
@@ -356,6 +450,12 @@ def releaseSlot(int slot):
     """
 
     if (slot >= 0) and (slot < MAX_SLOTS):
+
+        if slots[slot].node_log10_rho != NULL:
+            free(slots[slot].node_log10_rho)
+            slots[slot].node_log10_rho = NULL
+
+        slots[slot].n_nodes = 0
         slot_used[slot] = 0
 
 
