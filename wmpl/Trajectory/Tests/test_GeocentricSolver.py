@@ -8,7 +8,10 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import copy
+import glob
 import os
+import subprocess
+import sys
 
 import numpy as np
 
@@ -16,7 +19,7 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH, AtmosphereProfile
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricMeasurements, GeocentricTrajectory, \
     captureCriteria, geocentricElements, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
-from wmpl.Utils.Pickling import loadPickle
+from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import geo2Cartesian, jd2LST
 
 
@@ -219,3 +222,27 @@ def testCaptureCriterionOfGranvik():
     # Unbound
     unbound = captureCriteria(_quantities(1.01*v_esc), None)
     assert (unbound['energy_entry'] > 0) and (unbound['apogee_distance'] is None) and (not unbound['met'])
+
+
+
+def testCommandLinePickleLoadsInAnotherScript(tmp_path):
+    """ The pickle which the command line writes loads in another script and makes the same report as the
+        one written next to it.
+    """
+
+    reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
+    traj, _, _ = observeReentry(reentry, 3, 2)
+    traj.run()
+    savePickle(traj, str(tmp_path), "test_trajectory.pickle")
+
+    subprocess.run([sys.executable, "-m", "wmpl.Trajectory.GeocentricTrajectory", \
+        os.path.join(str(tmp_path), "test_trajectory.pickle"), "--mcruns", "0", "--dragmodels", "constant", \
+        "--noapogee", "-o", str(tmp_path)], check=True, stdout=subprocess.DEVNULL)
+
+    pickle_paths = glob.glob(os.path.join(str(tmp_path), "*_geocentric_trajectory.pickle"))
+    report_paths = glob.glob(os.path.join(str(tmp_path), "*_geocentric_report.txt"))
+    assert (len(pickle_paths) == 1) and (len(report_paths) == 1)
+
+    loaded = loadPickle(*os.path.split(pickle_paths[0]))
+    assert type(loaded).__module__ == "wmpl.Trajectory.GeocentricTrajectory"
+    assert loaded.reportText() == open(report_paths[0]).read()

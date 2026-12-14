@@ -1803,11 +1803,15 @@ if __name__ == "__main__":
     ############################
 
 
+    # Use the classes of the imported module rather than of __main__, so the saved pickle loads in other
+    #   scripts
+    import wmpl.Trajectory.GeocentricTrajectory as geocentric
+
     # Load or solve the straight-line solution
-    traj = loadStraightLineSolution(cml_args.input_paths)
+    traj = geocentric.loadStraightLineSolution(cml_args.input_paths)
 
     # Solve the geocentric trajectory
-    geo_traj = GeocentricTrajectory(traj, mc_runs=cml_args.mcruns, cores=cml_args.cores, \
+    geo_traj = geocentric.GeocentricTrajectory(traj, mc_runs=cml_args.mcruns, cores=cml_args.cores, \
         find_apogee=(not cml_args.noapogee), exclude_stations=cml_args.exclude, \
         drag_models=cml_args.dragmodels).run()
 
