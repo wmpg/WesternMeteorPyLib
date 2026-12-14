@@ -13,7 +13,7 @@ import numpy as np
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, LUNAR_HILL_RADIUS, MOON_RADIUS, \
-    GeocentricTrajectory, backwardCapture, encounterStatistics, moonEncounter
+    GeocentricTrajectory, backwardCapture, earlierUnbound, encounterStatistics, moonEncounter
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.TrajConversions import geodeticHeight
 
@@ -235,4 +235,39 @@ def testCaptureFlagNeedsAnEarlierUnboundPath():
     # Without the criterion at the entry, or without a backward path
     assert backwardCapture({'met': False}, _path(True), [])['flag'] is None
     assert backwardCapture(met, None, []) is None
+
+
+
+def testEarlierUnboundCountsOnlyThePathAboveTheAir():
+    """ A backward path is unbound earlier if its geocentric energy turns positive above the entry interface,
+        or if it left three Hill radii, but not if the energy turns positive only where the backward path is
+        back in the air, where the drag propagated backward adds energy.
+    """
+
+    radius = 6378.137 + 200.0
+    times = -np.arange(5.0)*86400.0
+    positions = np.tile([radius, 0.0, 0.0], (5, 1))
+    bound_speed = 0.9*np.sqrt(2*398600.4418/radius)
+    velocities = np.tile([0.0, bound_speed, 0.0], (5, 1))
+
+    _, days = earlierUnbound(times, positions, velocities, 'limit', 0.0)
+    assert days is None
+
+    # Unbound three days before the entry, above the air
+    fast = velocities.copy()
+    fast[3] *= 1.2
+    _, days = earlierUnbound(times, positions, fast, 'limit', 0.0)
+    assert days == 3.0
+
+    # Unbound only at the last point, which is back in the air
+    air = positions.copy()
+    air[4] = [6378.137 + 100.0, 0.0, 0.0]
+    fast_air = velocities.copy()
+    fast_air[4] *= 1.2
+    _, days = earlierUnbound(times, air, fast_air, 'atmosphere', 0.0)
+    assert days is None
+
+    # Left three Hill radii
+    _, days = earlierUnbound(times, positions, velocities, 'left_hill', 0.0)
+    assert days == 4.0
 

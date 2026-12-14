@@ -1598,13 +1598,9 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     if (reason == 'limit') and one_revolution:
         reason = 'one_revolution'
 
-    # The geocentric Keplerian energy along the path, which tells whether the object was unbound or beyond
-    #   three Hill radii of the Earth before, the criterion of a capture of Granvik et al. (2012)
-    energies = 0.5*np.sum(velocities**2, axis=1) - GM_EARTH/np.linalg.norm(positions, axis=1)
-    earlier = np.where(energies > 0)[0]
-    earlier_index = earlier[0] if len(earlier) else None
-    if (earlier_index is None) and (reason == 'left_hill'):
-        earlier_index = len(times) - 1
+    # Whether the object was unbound or beyond three Hill radii of the Earth before, the criterion of a
+    #   capture of Granvik et al. (2012)
+    max_energy, earlier_days = earlierUnbound(times, positions, velocities, reason, t_entry)
 
     # The closest point of the stored path
     moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0)
@@ -1643,11 +1639,9 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     out['intersects'] = bool(out['min_distance'] < MOON_RADIUS)
     out['span_days'] = float((t_entry - times[-1])/86400.0)
     out['end_reason'] = reason
-    out['max_energy'] = float(np.max(energies))
-    out['earlier_unbound'] = earlier_index is not None
-    out['earlier_unbound_days'] = None
-    if earlier_index is not None:
-        out['earlier_unbound_days'] = float((t_entry - times[earlier_index])/86400.0)
+    out['max_energy'] = max_energy
+    out['earlier_unbound'] = earlier_days is not None
+    out['earlier_unbound_days'] = earlier_days
 
     # The path at regular times before the entry
     days_before = (t_entry - times)/86400.0
@@ -1666,6 +1660,43 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
             out['coherent_days'] = float(track_days[diverged[0] if len(diverged) else n - 1])
 
     return out
+
+
+
+def earlierUnbound(times, positions, velocities, end_reason, t_entry):
+    """ Find whether the path propagated back from the entry interface was unbound from the Earth (a positive
+        geocentric Keplerian energy) or left three Hill radii of the Earth. Only the points above the entry
+        interface count, as the drag propagated backward in time through the air adds energy, as when the
+        backward path re-enters the atmosphere at an earlier perigee.
+
+    Arguments:
+        times: [ndarray] Decreasing times of the path (s).
+        positions: [ndarray] Positions (km), shape (N, 3).
+        velocities: [ndarray] Velocities (km/s), shape (N, 3).
+        end_reason: [str] Why the backward propagation stopped, 'left_hill' when it left three Hill radii.
+        t_entry: [float] Time of the entry interface (s).
+
+    Return:
+        (max_energy, earlier_days):
+            - max_energy: [float] The largest energy on the path above the entry interface (km^2/s^2).
+            - earlier_days: [float] The days before the entry at which the object was last unbound or beyond
+                three Hill radii, or None if it was not.
+    """
+
+    energies = 0.5*np.sum(velocities**2, axis=1) - GM_EARTH/np.linalg.norm(positions, axis=1)
+    above = np.atleast_1d(geodeticHeight(positions)) >= ENTRY_INTERFACE_HT
+    above[0] = True
+
+    max_energy = float(np.max(energies[above]))
+
+    earlier = np.where((energies > 0) & above)[0]
+    if len(earlier):
+        return max_energy, float((t_entry - times[earlier[0]])/86400.0)
+
+    if end_reason == 'left_hill':
+        return max_energy, float((t_entry - times[-1])/86400.0)
+
+    return max_energy, None
 
 
 
