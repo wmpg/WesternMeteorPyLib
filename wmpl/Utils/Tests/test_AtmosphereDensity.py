@@ -363,7 +363,6 @@ def testAProcessStartedBySpawnUsesTheChosenAtmosphere():
 
         assert parent[0] == child[0]
         assert np.isclose(parent[1], child[1], rtol=0, atol=1e-6)
-        #assert parent == child
         assert child[0] == "00"
         assert abs(child[1]/default[1] - 1) > 1e-3
 
