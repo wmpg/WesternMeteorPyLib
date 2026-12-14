@@ -3192,6 +3192,85 @@ def testRejectedSimpleSolutionNodeFreesItsPendingImports(tmp_path, monkeypatch):
 
 
 
+def testRejectedNodeKeepsImportsWhileAnotherNodeCannotBeSearched(tmp_path, monkeypatch):
+    """ A pending import is kept while the folder of another node which may hold its payload cannot be
+        searched, and is installed from that node once it can.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE1), ('node2', home2, 200, MCMODE_PHASE1)])
+
+    folder_name = '20261201_000100.000_CA'
+    _addPendingImport(dh, home1, 'T_BOTH', folder_name, ['oC', 'oD'], 2461000.6)
+    savePickle(_fakeTraj('T_BOTH', folder_name, jdt_ref=2461000.6, obs_ids=['oC', 'oD']), \
+        os.path.join(home2, 'files', 'phase1'), folder_name + '_trajectory.pickle')
+
+    _reportVersion(home1, MIN_REMOTE_SOLVER_VERSION - 1)
+    files1 = os.path.join(home1, 'files')
+    reason, report = dh.remote_data_handler.updateNodeNotices(files1)
+    node1 = [node for node in dh.remote_data_handler.getAllRemoteNodes() if node.nodename == 'node1'][0]
+
+    # The files folder of the other node cannot be searched
+    files2 = os.path.join(home2, 'files')
+    os.chmod(files2, 0)
+    try:
+        dh._rejectOutdatedNode(node1, files1, reason, report)
+    finally:
+        os.chmod(files2, 0o755)
+
+    assert dh.trajectory_db.getTrajStatus('T_BOTH') == 2
+    assert dh.checkIfObsPaired('oC') is True
+
+    # Once it can, the payload of the other node is installed
+    dh._importUploadedData()
+    assert dh.trajectory_db.getTrajStatus('T_BOTH') == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testRejectedNodeRetiresAnInterruptedImport(tmp_path, monkeypatch):
+    """ The last payload of a pending import which a stopped parent had claimed (renamed with an import
+        claim) is quarantined with its node, and the pending row is retired.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE1)])
+
+    folder_name = '20261201_000000.000_CA'
+    _addPendingImport(dh, home1, 'T_ONLY', folder_name, ['oA', 'oB'], 2461000.5)
+
+    # The payload was claimed by a parent which stopped
+    os.remove(os.path.join(home1, 'files', 'phase1', folder_name + '_trajectory.pickle'))
+    claimed_dir = os.path.join(home1, 'files', 'trajectories', \
+        folder_name + '.importing_123_1797000000_abcd1234')
+    os.makedirs(claimed_dir)
+    savePickle(_fakeTraj('T_ONLY', folder_name, jdt_ref=2461000.5, obs_ids=['oA', 'oB']), claimed_dir, \
+        '20261201_000000_trajectory.pickle')
+
+    _reportVersion(home1, MIN_REMOTE_SOLVER_VERSION - 1)
+    files1 = os.path.join(home1, 'files')
+    reason, report = dh.remote_data_handler.updateNodeNotices(files1)
+    node1 = dh.remote_data_handler.getAllRemoteNodes()[0]
+    dh._rejectOutdatedNode(node1, files1, reason, report)
+
+    assert not os.path.isdir(claimed_dir)
+    assert dh.trajectory_db.getTrajStatus('T_ONLY') == 0
+    assert dh.checkIfObsPaired('oA') is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testChildWithAnOldVersionTakesNoWork(tmp_path, monkeypatch):
     """ A child older than the version the parent publishes reports its version, downloads and uploads
         nothing, and takes work again once it is updated.

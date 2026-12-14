@@ -3211,12 +3211,12 @@ class RMSDataHandle(object):
         for node_dir in node_dirs:
             pending_dirs += [os.path.join(node_dir, 'trajectories'), os.path.join(node_dir, 'phase1')]
         for pending_dir in pending_dirs:
-            if not os.path.isdir(pending_dir):
-                continue
 
             # Keep the rows if a folder which may hold a payload cannot be read now
             try:
                 entries = os.listdir(pending_dir)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
             except OSError:
                 return False
 
@@ -3659,7 +3659,9 @@ class RMSDataHandle(object):
             sub_dir = os.path.relpath(os.path.dirname(path), files_dir)
             self._quarantineBadUpload(path, os.path.join(version_dir, sub_dir))
             if not os.path.exists(path):
-                name = os.path.basename(path)
+
+                # Use the name of the upload without the claim of an import which was interrupted
+                name = os.path.basename(path).split('.importing_')[0]
                 if sub_dir == 'trajectories':
                     quarantined_folders.add(name)
                 elif name.endswith('_trajectory.pickle'):
