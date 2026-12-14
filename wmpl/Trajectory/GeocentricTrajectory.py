@@ -97,6 +97,10 @@ MC_RUNS = 100
 # Longest time to propagate back to the previous apogee, in osculating periods at the entry interface
 APOGEE_SEARCH_PERIODS = 1.2
 
+# Longest time to propagate back to the previous apogee (days), beyond which it is not searched for, as for an
+#   orbit close to the escape velocity
+APOGEE_SEARCH_MAX_DAYS = 10.0
+
 # Shortest step (s) and number of steps per period of the propagation back to the previous apogee
 APOGEE_SEARCH_STEP = 10.0
 APOGEE_SEARCH_POINTS = 500
@@ -961,14 +965,16 @@ def previousApogee(fit, t_entry, pos_entry, vel_entry, period):
 
     Return:
         (t, pos, vel): Time (s), position (km) and velocity (km/s) at the previous apogee, or None if it is
-            not found within APOGEE_SEARCH_PERIODS periods.
+            not found within APOGEE_SEARCH_PERIODS periods or APOGEE_SEARCH_MAX_DAYS.
     """
 
     period_s = 60.0*period
     step = max(APOGEE_SEARCH_STEP, period_s/APOGEE_SEARCH_POINTS)
 
+    search_time = min(APOGEE_SEARCH_PERIODS*period_s, 86400.0*APOGEE_SEARCH_MAX_DAYS)
+
     return fit.propagator(fit.params, third_bodies=True).apsisCrossing(pos_entry, vel_entry, t_entry, \
-        t_entry - APOGEE_SEARCH_PERIODS*period_s, step=step)
+        t_entry - search_time, step=step)
 
 
 
@@ -1265,13 +1271,22 @@ class GeocentricTrajectory(object):
             if 'constant' not in self.drag_models:
                 del fits['constant']
 
-            # Keep the best fit of each model over the starting states
+            # Keep the best converged fit of each model over the starting states
             for name, fit in fits.items():
+
+                if not fit.success:
+                    self.log("  start {:d}, {:s}: the fit did not converge".format(i + 1, \
+                        DRAG_MODEL_NAMES[name]))
+                    continue
+
                 bic = fit.bic()
                 self.log("  start {:d}, {:s}: BIC = {:.1f}, runtime {:.1f} s".format(i + 1, \
                     DRAG_MODEL_NAMES[name], bic, fit.runtime))
                 if (name not in self.models) or (bic < self.models[name][1]):
                     self.models[name] = (fit, bic)
+
+        if not self.models:
+            raise ValueError("No fit of the drag models converged")
 
         self.model = min(self.models, key=lambda name: self.models[name][1])
         self.fit = self.models[self.model][0]
@@ -1464,6 +1479,22 @@ class GeocentricTrajectory(object):
 
 
 
+    def observedTimeRange(self):
+        """ Earliest and latest true time of the measurements, with the fitted timing offsets of the stations
+            removed.
+
+        Return:
+            (t_min, t_max): [float] Times from the reference Julian date of the measurements (s).
+        """
+
+        offsets = self.fit.unpack(self.fit.params)[3]
+        times = np.concatenate([stat['times'] - off for stat, off in zip(self.measurements.stations, \
+            offsets)])
+
+        return np.min(times), np.max(times)
+
+
+
     def observedPart(self):
         """ Beginning and end of the observed part on the fitted path.
 
@@ -1472,7 +1503,7 @@ class GeocentricTrajectory(object):
         """
 
         jd_ref = self.measurements.jd_ref
-        t_min, t_max = self.measurements.timeRange()
+        t_min, t_max = self.observedTimeRange()
 
         states = []
         for t in [t_min, t_max]:
@@ -1519,7 +1550,7 @@ class GeocentricTrajectory(object):
             'unbound_fraction': self.unbound_fraction,
             'observed_beg': _state(beg),
             'observed_end': _state(end),
-            'duration': float(np.diff(self.measurements.timeRange())[0]),
+            'duration': float(np.diff(self.observedTimeRange())[0]),
             'stations': self.stationTable(),
             'rejected_stations': self.rejected_stations,
             'excluded_stations': self.exclude_stations,

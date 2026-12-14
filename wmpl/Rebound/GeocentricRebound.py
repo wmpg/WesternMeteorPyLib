@@ -25,8 +25,10 @@ from wmpl.Utils.TrajConversions import eciJ2000ToDate, geodeticHeight
 GM_MOON = 4902.800066
 GM_SUN = 1.32712440041939e11
 
-# Step of the table of the positions of the Moon and the Sun (s)
+# Shortest step of the table of the positions of the Moon and the Sun (s), and the largest number of entries,
+#   which sets a longer step for long propagations
 THIRD_BODY_STEP = 60.0
+THIRD_BODY_MAX_POINTS = 5000
 
 # Default step of the stored states, between which the states are interpolated (s)
 OUTPUT_STEP = 1.0
@@ -133,7 +135,8 @@ class GeocentricPropagator(object):
             t_max: [float] Latest time (s).
         """
 
-        times = np.arange(t_min - THIRD_BODY_STEP, t_max + 2*THIRD_BODY_STEP, THIRD_BODY_STEP)
+        step = max(THIRD_BODY_STEP, (t_max - t_min)/THIRD_BODY_MAX_POINTS)
+        times = np.arange(t_min - step, t_max + 2*step, step)
         moon, sun = thirdBodyPositions(self.jd_ref + times/86400.0)
         self.third_body_table = (times, moon, sun)
 
