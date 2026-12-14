@@ -3155,6 +3155,24 @@ def testRejectedSimpleSolutionNodeFreesItsPendingImports(tmp_path, monkeypatch):
     assert dh.trajectory_db.getTrajStatus('T_BOTH') == 2
     assert dh.checkIfObsPaired('oC') is True
 
+    # A row is also kept while the folder of another node cannot be read
+    _addPendingImport(dh, home1, 'T_UNREAD', '20261201_000200.000_CA', ['oE', 'oF'], 2461000.7)
+    real_listdir = os.listdir
+    node2_phase1 = os.path.join(home2, 'files', 'phase1')
+
+    def failingListdir(path):
+        if os.path.normpath(path) == os.path.normpath(node2_phase1):
+            raise OSError("simulated read failure")
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, 'listdir', failingListdir)
+    dh._rejectOutdatedNode(node1, os.path.join(home1, 'files'), reason, report)
+    monkeypatch.setattr(os, 'listdir', real_listdir)
+
+    assert glob.glob(os.path.join(home1, 'files', 'phase1', '*.pickle')) == []
+    assert dh.trajectory_db.getTrajStatus('T_UNREAD') == 2
+    assert dh.checkIfObsPaired('oE') is True
+
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
@@ -4553,8 +4571,10 @@ class PosixRenameSFTP(FakeSFTP):
         self.removed = []
 
 
+
     def posix_rename(self, a, b):
         os.replace(self._p(a), self._p(b))
+
 
 
     def remove(self, p):

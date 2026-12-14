@@ -3135,10 +3135,14 @@ class RMSDataHandle(object):
         for node_dir in node_dirs:
             pending_dirs += [os.path.join(node_dir, 'trajectories'), os.path.join(node_dir, 'phase1')]
         for pending_dir in pending_dirs:
+            if not os.path.isdir(pending_dir):
+                continue
+
+            # Keep the rows if a folder which may hold a payload cannot be read now
             try:
                 entries = os.listdir(pending_dir)
             except OSError:
-                continue
+                return
 
             for entry in entries:
                 if any((entry == name) or entry.startswith(name + '.importing_') for name in pending_names):
