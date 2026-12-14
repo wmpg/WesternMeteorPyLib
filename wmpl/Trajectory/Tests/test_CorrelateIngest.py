@@ -66,11 +66,13 @@ def _processingList(data_dir):
             continue
 
         for night_name in sorted(os.listdir(station_path)):
-            night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), \
-                "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
-            processing_list.append([station_name, os.path.join(station_name, night_name), \
-                os.path.join(station_path, night_name), night_dt])
-
+            try:
+                night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), \
+                    "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
+                processing_list.append([station_name, os.path.join(station_name, night_name), \
+                    os.path.join(station_path, night_name), night_dt])
+            except Exception:
+                print('skipping', night_name)
     return processing_list
 
 
