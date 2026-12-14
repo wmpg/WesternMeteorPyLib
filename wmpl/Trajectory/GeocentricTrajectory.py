@@ -162,8 +162,16 @@ AU_KM = 149597870.7
 # Hill radius of the Earth (km), a*(m_Earth/(3*M_Sun))^(1/3) with a = 1 AU, about 0.01 AU
 HILL_RADIUS_EARTH = AU_KM*(GM_EARTH/(3*GM_SUN))**(1.0/3)
 
-# Text of the flag of an object which meets the temporary capture criterion
+# Reasons of the stop of the path back from the entry, in the report
+BACKWARD_END_REASONS = {'left_hill': "when the object left 3 Earth Hill radii", \
+    'atmosphere': "when the path re-entered the atmosphere", \
+    'moon': "at the surface of the Moon", 'limit': "at the time limit", \
+    'one_revolution': "after one revolution, as the apogee is far below the Moon"}
+
+# Text of the flag of an object which meets the temporary capture criterion, and was unbound or beyond three
+#   Hill radii of the Earth on its path back from the entry, and of one which stayed bound for the whole path
 CAPTURE_FLAG = "possible temporarily captured object (Granvik et al. 2012)"
+BOUND_FLAG = "bound for the whole backward span ({:.2f} days)"
 
 # Fraction of the Monte Carlo runs bound at the entry interface from which the object is taken as bound
 ROUTING_BOUND_FRACTION = 0.5
@@ -1550,9 +1558,11 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
             the entry 'days_before_entry', the speed relative to the Moon 'rel_speed' (km/s), whether it is a
             close encounter 'close' (within ENCOUNTER_N_HILL lunar Hill radii) and whether the path
             intersects the Moon 'intersects'. Also the days propagated 'span_days', the reason of the stop
-            'end_reason' ('left_hill', 'atmosphere', 'moon', 'limit' or 'one_revolution'), the stored path
-            'track'
-            (days before entry, positions) and, with a nominal track, the days over which this path stays
+            'end_reason' ('left_hill', 'atmosphere', 'moon', 'limit' or 'one_revolution'), the largest
+            geocentric Keplerian energy on the path 'max_energy' (km^2/s^2), whether the object was unbound
+            or beyond three Hill radii of the Earth earlier 'earlier_unbound' and the days before the entry
+            when it last was 'earlier_unbound_days' (None if it was not), the stored path 'track' (days
+            before entry, positions) and, with a nominal track, the days over which this path stays
             within COHERENCE_LIMIT of it 'coherent_days'.
     """
 
@@ -1587,6 +1597,14 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
         t_entry - span, _stop)
     if (reason == 'limit') and one_revolution:
         reason = 'one_revolution'
+
+    # The geocentric Keplerian energy along the path, which tells whether the object was unbound or beyond
+    #   three Hill radii of the Earth before, the criterion of a capture of Granvik et al. (2012)
+    energies = 0.5*np.sum(velocities**2, axis=1) - GM_EARTH/np.linalg.norm(positions, axis=1)
+    earlier = np.where(energies > 0)[0]
+    earlier_index = earlier[0] if len(earlier) else None
+    if (earlier_index is None) and (reason == 'left_hill'):
+        earlier_index = len(times) - 1
 
     # The closest point of the stored path
     moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0)
@@ -1625,6 +1643,11 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     out['intersects'] = bool(out['min_distance'] < MOON_RADIUS)
     out['span_days'] = float((t_entry - times[-1])/86400.0)
     out['end_reason'] = reason
+    out['max_energy'] = float(np.max(energies))
+    out['earlier_unbound'] = earlier_index is not None
+    out['earlier_unbound_days'] = None
+    if earlier_index is not None:
+        out['earlier_unbound_days'] = float((t_entry - times[earlier_index])/86400.0)
 
     # The path at regular times before the entry
     days_before = (t_entry - times)/86400.0
@@ -1751,6 +1774,53 @@ def captureCriteria(entry, apogee):
     # Bound at both epochs, and the whole orbit back to the previous apogee within three Hill radii
     energies = [out['energy_entry']] + ([out['energy_apogee']] if out['energy_apogee'] is not None else [])
     out['met'] = bool(all([energy < 0 for energy in energies]) and out['within_3_hill'])
+
+    return out
+
+
+
+def backwardCapture(capture, encounter, encounter_runs):
+    """ Decide the flag of a temporary capture from the path propagated back from the entry interface: an
+        object bound within three Hill radii of the Earth at the entry (the criterion of Granvik et al.
+        2012) is flagged as a possible temporarily captured object only if the backward path shows that it
+        was unbound or beyond three Hill radii earlier, in the nominal solution and in at least half of the
+        Monte Carlo runs. If it stayed bound for the whole backward span in both, this is said instead. If
+        they disagree, as the backward path is chaotic after close encounters, only the numbers are given.
+
+    Arguments:
+        capture: [dict] The criterion at the entry interface, from captureCriteria().
+        encounter: [dict] The nominal backward path, from moonEncounter(), or None if not searched.
+        encounter_runs: [list] The backward paths of the Monte Carlo runs.
+
+    Return:
+        [dict] The days propagated back 'span_days' and the reason of the stop 'end_reason', whether the
+            object was unbound or beyond three Hill radii earlier 'earlier_unbound' and the days before the
+            entry 'earlier_unbound_days', the fraction of the Monte Carlo runs which show it 'mc_fraction'
+            (None without runs), and the flag 'flag' (None if there is none), or None without a backward
+            path.
+    """
+
+    if encounter is None:
+        return None
+
+    out = {'span_days': encounter['span_days'], 'end_reason': encounter['end_reason'], \
+        'earlier_unbound': encounter['earlier_unbound'], \
+        'earlier_unbound_days': encounter['earlier_unbound_days'], 'mc_fraction': None, 'flag': None}
+
+    runs = [run for run in encounter_runs if 'earlier_unbound' in run]
+    fraction = 1.0 if encounter['earlier_unbound'] else 0.0
+    if runs:
+        out['mc_fraction'] = float(np.mean([run['earlier_unbound'] for run in runs]))
+        fraction = out['mc_fraction']
+
+    if not capture['met']:
+        return out
+
+    if encounter['earlier_unbound'] and (fraction >= 0.5):
+        out['flag'] = CAPTURE_FLAG
+
+    elif (not encounter['earlier_unbound']) and (fraction < 0.5):
+        out['flag'] = BOUND_FLAG.format(encounter['span_days'])
 
     return out
 
@@ -2372,6 +2442,10 @@ class GeocentricTrajectory(object):
                 self.capture['mc_fraction'] = float(np.mean([captureCriteria(res['entry'], \
                     res['apogee'])['met'] for res in mc_entry]))
 
+            # Whether the object was unbound or beyond three Hill radii on the path back from the entry
+            self.capture['backward'] = backwardCapture(self.capture, self.encounter, \
+                [res['encounter'] for res in self.mc_results if 'encounter' in res])
+
         self.straight_check = self.straightLineConsistency()
         self.routing = routingDecision(self)
 
@@ -2503,7 +2577,9 @@ class GeocentricTrajectory(object):
             return out
 
         beg, end = self.observedPart()
-        capture_met = (self.capture is not None) and self.capture['met']
+        capture_flag = None
+        if (self.capture is not None) and (self.capture.get('backward') is not None):
+            capture_flag = self.capture['backward']['flag']
 
         return {
             'routing': self.routing,
@@ -2512,7 +2588,7 @@ class GeocentricTrajectory(object):
             'encounter': {key: value for key, value in self.encounter.items() if key != 'track'} \
                 if self.encounter is not None else None,
             'encounter_mc': self.encounter_mc,
-            'flag': CAPTURE_FLAG if capture_met else None,
+            'flag': capture_flag,
             'drag_model': self.model,
             'bic': {name: float(bic) for name, (_, bic) in self.models.items()},
             'coeffs': self.nominal['coeffs'],
@@ -2663,9 +2739,26 @@ class GeocentricTrajectory(object):
             if capture['mc_fraction'] is not None:
                 lines.append("    MC runs which meet the criterion: {:.0f}%".format( \
                     100*capture['mc_fraction']))
-            lines.append("    The criterion is also met by an object which has long orbited the Earth. " \
-                + "Whether it was captured from a heliocentric orbit needs a backward integration of the " \
-                + "capture (Granvik et al. 2012; Shober et al. 2019), not done here.")
+
+            # The path back from the entry, which tells a capture from an object which has long orbited the
+            #   Earth
+            backward = capture.get('backward')
+            if backward is None:
+                lines.append("    The path back from the entry was not propagated, so a capture cannot be " \
+                    + "told from an object which has long orbited the Earth")
+            else:
+                lines.append("    Path back from the entry: {:.2f} days, stopped {:s}".format( \
+                    backward['span_days'], BACKWARD_END_REASONS[backward['end_reason']]))
+                text = "    Unbound or beyond 3 R_H earlier: {:s}".format( \
+                    "yes" if backward['earlier_unbound'] else "no")
+                if backward['earlier_unbound_days'] is not None:
+                    text += ", {:.2f} days before the entry".format(backward['earlier_unbound_days'])
+                if backward['mc_fraction'] is not None:
+                    text += " (MC {:.0f}%)".format(100*backward['mc_fraction'])
+                lines.append(text)
+                if capture['met'] and (backward['flag'] is None):
+                    lines.append("    The nominal path and the Monte Carlo runs disagree, so no flag is " \
+                        + "given")
             lines.append("")
 
         # Close encounters with the Moon

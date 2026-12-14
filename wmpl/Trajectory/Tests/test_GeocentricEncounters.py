@@ -12,8 +12,8 @@ import types
 import numpy as np
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions
-from wmpl.Trajectory.GeocentricTrajectory import LUNAR_HILL_RADIUS, MOON_RADIUS, GeocentricTrajectory, \
-    encounterStatistics, moonEncounter
+from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, LUNAR_HILL_RADIUS, MOON_RADIUS, \
+    GeocentricTrajectory, backwardCapture, encounterStatistics, moonEncounter
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.TrajConversions import geodeticHeight
 
@@ -180,6 +180,13 @@ def testDecayingObjectHasNoCloseEncounter():
     assert "CLOSE ENCOUNTER: none, closest approach to the Moon" in text
     assert "INTERSECTS THE MOON" not in text
 
+    # It meets the capture criterion at the entry, but stayed bound for the whole backward span, so it is not
+    #   flagged as a possible temporarily captured object
+    backward = geo_traj.capture['backward']
+    assert geo_traj.capture['met'] and (not backward['earlier_unbound']) and (backward['mc_fraction'] == 0.0)
+    assert backward['flag'].startswith("bound for the whole backward span")
+    assert "possible temporarily captured object" not in text
+
 
 
 def testEncounterStatisticsOfTheRuns():
@@ -200,3 +207,32 @@ def testEncounterStatisticsOfTheRuns():
     assert np.isclose(stats['min_distance'][1], np.median([1000.0, 20000.0, 100000.0, 300000.0]))
     assert np.isclose(stats['coherent_days'][0], 1.5)
     assert encounterStatistics([]) is None
+
+
+
+def testCaptureFlagNeedsAnEarlierUnboundPath():
+    """ An object bound at the entry is flagged as a possible temporarily captured object only if its path
+        back from the entry was unbound or beyond three Hill radii earlier, in the nominal solution and in
+        most Monte Carlo runs; otherwise it is said to be bound for the whole span, or not flagged if they
+        disagree.
+    """
+
+    met = {'met': True}
+
+    def _path(earlier):
+        return {'span_days': 100.0, 'end_reason': 'left_hill' if earlier else 'limit', \
+            'earlier_unbound': earlier, 'earlier_unbound_days': 90.0 if earlier else None}
+
+    captured = backwardCapture(met, _path(True), [_path(True)]*3 + [_path(False)])
+    assert (captured['flag'] == CAPTURE_FLAG) and (captured['mc_fraction'] == 0.75)
+
+    bound = backwardCapture(met, _path(False), [_path(False)]*4)
+    assert bound['flag'] == "bound for the whole backward span (100.00 days)"
+
+    # The runs disagree with the nominal path
+    assert backwardCapture(met, _path(True), [_path(False)]*4)['flag'] is None
+
+    # Without the criterion at the entry, or without a backward path
+    assert backwardCapture({'met': False}, _path(True), [])['flag'] is None
+    assert backwardCapture(met, None, []) is None
+

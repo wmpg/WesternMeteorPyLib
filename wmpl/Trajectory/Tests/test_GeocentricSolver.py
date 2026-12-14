@@ -89,7 +89,7 @@ def testSolverRecoversTheOrbitOfADecayingObject(tmp_path):
     text = open(report_path).read()
     for label in ["Mean motion", "Perigee height", "State vector (ECEF)", "State vector (ECI J2000)", \
         "At the previous apogee", "Flight path angle (ground)", "Drag model", "Geocentric Keplerian energy", \
-        "Hill radii", "Flag: possible temporarily captured object (Granvik et al. 2012)", \
+        "Hill radii", "Flag: bound for the whole backward span", \
         "Solution: geocentric (bound at the entry interface)", "At the first observed point", \
         "MC runs unbound: 0% at the first observed point, 0% at the entry interface", "Extrapolation:"]:
         assert label in text

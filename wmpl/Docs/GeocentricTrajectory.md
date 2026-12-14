@@ -153,7 +153,12 @@ use several cores for the Monte Carlo.
   runs bound". Then the fractions of the Monte Carlo runs unbound at the first observed point and at the entry
   interface.
 - **Flag.** "possible temporarily captured object (Granvik et al. 2012)" if the capture criterion below is
-  met. The solver does not decide whether an object is natural or artificial.
+  met at the entry and the path propagated back from the entry (see the close encounters with the Moon) shows
+  that the object was unbound or beyond three Hill radii of the Earth earlier, in the nominal solution and in at
+  least half of the Monte Carlo runs. If it stayed bound for the whole backward span in both, the flag is "bound
+  for the whole backward span (N days)" instead, as for a satellite or an object which has long orbited the
+  Earth. If the nominal path and the runs disagree (the backward path is chaotic after close encounters), only
+  the numbers are given. The solver does not decide whether an object is natural or artificial.
 - **Capture by the Earth.** The numbers of the criterion of a temporary capture of Granvik et al. (2012), after
   Kary & Dones (1996), which Shober et al. (2019) also used for a fireball: a negative geocentric Keplerian
   energy while within three Hill radii of the Earth (R_H is about 1.5 million km, 0.01 AU). The report gives
@@ -161,9 +166,10 @@ use several cores for the Monte Carlo.
   whether it is within one and within three Hill radii, and the fraction of the Monte Carlo runs which meet
   the criterion. Any object which has long orbited the Earth also meets it, satellites included. Granvik et al.
   (2012) call a captured object an orbiter (TCO) if it completes at least one revolution around the Earth
-  after the capture and a flyby (TCF) otherwise. Telling them apart, and telling either from an object
-  launched from the Earth, needs a backward integration of the capture over years (Shober et al. 2019),
-  which is not done here.
+  after the capture and a flyby (TCF) otherwise. The report also gives the length of the backward path (up to a
+  year, one revolution for an apogee far below the Moon), why it stopped, whether and when the object was
+  unbound or beyond three Hill radii on it, and the fraction of the Monte Carlo runs which show it. A backward
+  path of a year cannot tell an object launched from the Earth from a natural one.
 - **Drag model.** The chosen model, the BIC of all models, and the fitted K values.
 - **Observed part.** The beginning and end of the fitted path, with time, location, height and speed.
 - **At the first observed point.** The main result: the measured state, with the speed and flight path angle in
