@@ -836,9 +836,10 @@ def calcOrbit(radiant_eci, v_init, v_avg, eci_ref, jd_ref, stations_fixed=False,
         # Calculate the Local Sidreal Time of the reference trajectory position
         lst_ref = np.radians(jd2LST(jd_ref, np.degrees(lon_ref))[0])
 
-        # Calculate the apparent zenith angle
-        zc = np.arccos(np.sin(dec_corr)*np.sin(lat_geocentric) \
-            + np.cos(dec_corr)*np.cos(lat_geocentric)*np.cos(lst_ref - ra_corr))
+        # Calculate the apparent zenith angle, keeping the cosine within [-1, 1] as rounding can take it just
+        #   past 1 for a radiant in the zenith
+        zc = np.arccos(np.clip(np.sin(dec_corr)*np.sin(lat_geocentric) \
+            + np.cos(dec_corr)*np.cos(lat_geocentric)*np.cos(lst_ref - ra_corr), -1.0, 1.0))
 
         # Calculate the zenith attraction correction
         delta_zc = 2*np.arctan2((v_init_corr - v_g)*np.tan(zc/2), v_init_corr + v_g)
