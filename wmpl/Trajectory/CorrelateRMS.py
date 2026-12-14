@@ -4984,6 +4984,19 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     mcmode = MCMODE_ALL if cml_args.mcmode == 0 else cml_args.mcmode
 
 
+    # Refuse to start a stage which another correlator already runs on this database, as both would take the
+    #   same work and each clears the claims of the other at startup
+    stage_locks = []
+    for stage_bit, stage_name in [(MCMODE_CANDS, 'cands'), (MCMODE_PHASE1, 'simple'), \
+            (MCMODE_PHASE2, 'mcphase')]:
+        if mcmode & stage_bit:
+            locked, lock_file = lockFile(os.path.join(db_dir, '.stage_{:s}.lock'.format(stage_name)))
+            if not locked:
+                print("Another correlator is already running the {:s} stage on the database in {:s}, " \
+                    "exiting".format(stage_name, db_dir))
+                sys.exit(1)
+            stage_locks.append(lock_file)
+
     mcmodestr = getMcModeStr(mcmode, 1)
     pid_file = None
     if mcmodestr:

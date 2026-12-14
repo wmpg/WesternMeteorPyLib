@@ -12,6 +12,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import types
@@ -4504,6 +4505,43 @@ def testCorruptCandidateIsSkipped(tmp_path, caplog):
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
+
+
+
+def testSecondProcessOfTheSameStageRefusesToStart(tmp_path):
+    """ A simple-solution process does not start while another one runs on the same database, as it would
+        clear the claims of the other at startup and solve the same candidates again. A candidate process
+        still starts.
+    """
+
+    from wmpl.Utils.OSTools import lockFile, unlockFile
+
+    data_dir = str(tmp_path/'data')
+    db_dir = str(tmp_path/'db')
+    os.makedirs(data_dir)
+    os.makedirs(db_dir)
+
+    # The running simple-solution process holds the lock of its stage
+    locked, lock_file = lockFile(os.path.join(db_dir, '.stage_simple.lock'))
+    assert locked
+
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname( \
+        os.path.abspath(__file__))))))
+    try:
+        for mode in [1, 5]:
+            res = subprocess.run([sys.executable, '-m', 'wmpl.Trajectory.CorrelateRMS', data_dir, '--dbdir', \
+                db_dir, '--outdir', str(tmp_path/'out'), '--logdir', str(tmp_path/'log'), '--mcmode', \
+                str(mode)], env=env, capture_output=True, text=True, timeout=300)
+            assert res.returncode == 1
+            assert "Another correlator is already running the simple stage" in res.stdout
+
+        # The candidate stage is not held
+        res = subprocess.run([sys.executable, '-m', 'wmpl.Trajectory.CorrelateRMS', data_dir, '--dbdir', \
+            db_dir, '--outdir', str(tmp_path/'out'), '--logdir', str(tmp_path/'log'), '--mcmode', '4'], \
+            env=env, capture_output=True, text=True, timeout=300)
+        assert "Another correlator is already running" not in res.stdout
+    finally:
+        unlockFile(lock_file)
 
 
 
