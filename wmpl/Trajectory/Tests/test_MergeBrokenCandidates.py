@@ -75,6 +75,34 @@ def makeCandidate(obs_list, ra=100.0, dec=20.0):
 
 
 
+def makeCorrelator(pair_conv_angles=None):
+    """ Make a correlator whose quick solution of a pair only gives the convergence angle of the stations.
+
+    Keyword arguments:
+        pair_conv_angles: [dict] Convergence angle (deg) of the quick solution of a pair of stations, keyed by
+            the sorted pair of station codes. Pairs not given get 10 deg. None by default.
+
+    Return:
+        [TrajectoryCorrelator] The correlator.
+    """
+
+    if pair_conv_angles is None:
+        pair_conv_angles = {}
+
+    correlator = TrajectoryCorrelator.__new__(TrajectoryCorrelator)
+    correlator.traj_constraints = TrajectoryConstraints()
+
+    # Quick solution of a pair which only gives the convergence angle of the two stations
+    def quickTrajectorySolution(obs1, obs2):
+        conv_angle = pair_conv_angles.get(tuple(sorted([obs1.station_code, obs2.station_code])), 10.0)
+        return FakeIntersection(100.0, 20.0, conv_angle=conv_angle, obs1=obs1, obs2=obs2)
+
+    correlator.quickTrajectorySolution = quickTrajectorySolution
+
+    return correlator
+
+
+
 def mergeCandidates(candidate_trajectories, pair_conv_angles=None, return_candidates=False):
     """ Run the merging of the correlator on the given candidates.
 
@@ -90,18 +118,7 @@ def mergeCandidates(candidate_trajectories, pair_conv_angles=None, return_candid
         [list] Merged candidates as sorted lists of observation IDs, or the merged candidates.
     """
 
-    if pair_conv_angles is None:
-        pair_conv_angles = {}
-
-    correlator = TrajectoryCorrelator.__new__(TrajectoryCorrelator)
-    correlator.traj_constraints = TrajectoryConstraints()
-
-    # Quick solution of a pair which only gives the convergence angle of the two stations
-    def quickTrajectorySolution(obs1, obs2):
-        conv_angle = pair_conv_angles.get(tuple(sorted([obs1.station_code, obs2.station_code])), 10.0)
-        return FakeIntersection(100.0, 20.0, conv_angle=conv_angle, obs1=obs1, obs2=obs2)
-
-    correlator.quickTrajectorySolution = quickTrajectorySolution
+    correlator = makeCorrelator(pair_conv_angles)
 
     merged, total_obs_used = correlator.mergeBrokenCandidates(candidate_trajectories)
     assert total_obs_used == sum(len(cand) for cand in merged)
@@ -259,3 +276,24 @@ def testPrunedCandidateMatchesIntersectionsByObservationId():
     assert len(small) == 1
     assert np.degrees(max(entry[2].conv_angle for entry in small[0])) == 4.0
 
+
+
+def testCandidateGivingObservationsBackToARebuildUsesOnlyItsOwnIntersections():
+    """ A candidate which holds part of an existing trajectory being rebuilt gives those observations back,
+        and gets its plane intersections from the observations which are left, so the convergence angle check
+        does not use a pair with an observation given back.
+    """
+
+    a, b, s = FakeObs('a', 'A', 1.0), FakeObs('b', 'B', 1.5), FakeObs('s', 'S')
+
+    # S of the existing trajectory is the reference with 10 deg to A and B, which converge at only 1 deg
+    candidate = [[obs, obs, FakeIntersection(100.0, 20.0, conv_angle=10.0, obs1=s, obs2=obs)] \
+        for obs in [a, b, s]]
+    rebuilds = [{'old_all_ids': set(['s', 't'])}]
+
+    left = makeCorrelator({('A', 'B'): 1.0}).giveBackToRebuilds(candidate, rebuilds)
+
+    assert sorted(entry[1].id for entry in left) == ['a', 'b']
+    for entry in left:
+        assert set([entry[2].obs1.id, entry[2].obs2.id]) <= set(['a', 'b'])
+    assert np.degrees(max(entry[2].conv_angle for entry in left)) == 1.0

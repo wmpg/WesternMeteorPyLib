@@ -2161,6 +2161,49 @@ def testFailedPairingOfAnExtensionKeepsTheOldSolution(tmp_path):
 
 
 
+def testUnreadableRemovedNodeIsKeptUnavailable(tmp_path, monkeypatch):
+    """ A node removed from the configuration whose folder cannot be listed does not stop the parent from
+        starting. It is kept as unavailable and remembered, and drained once its folder can be read again.
+    """
+
+    from wmpl.Utils.remoteDataHandling import KNOWN_NODES_FILE
+
+    base = str(tmp_path)
+    db_dir = os.path.join(base, 'parent_db')
+    os.makedirs(db_dir)
+    cfg = os.path.join(db_dir, 'wmpl_remote.cfg')
+    with open(cfg, 'w') as f:
+        f.write('[mode]\nmode = parent\n[children]\n')
+
+    # The removed node still has an uploaded database waiting in its folder
+    gone_dir = os.path.join(base, 'gone')
+    os.makedirs(os.path.join(gone_dir, 'files'))
+    open(os.path.join(gone_dir, 'files', 'upload.db'), 'w').close()
+    with open(os.path.join(db_dir, KNOWN_NODES_FILE), 'w') as f:
+        json.dump({'gone': {'dirpath': gone_dir, 'mode': 1}}, f)
+
+    # Listing the folder of the removed node fails
+    real_listdir = os.listdir
+
+    def listdir(path):
+        if str(path).startswith(gone_dir):
+            raise PermissionError(13, 'Permission denied', path)
+        return real_listdir(path)
+
+    monkeypatch.setattr(rdh_mod.os, 'listdir', listdir)
+    rh = RemoteDataHandler(cfg)
+    assert rh.unavailable_nodes == {'gone': gone_dir}
+    assert 'gone' not in [node.nodename for node in rh.drain_nodes]
+    with open(os.path.join(db_dir, KNOWN_NODES_FILE)) as f:
+        assert 'gone' in json.load(f)
+
+    # Once the folder can be read, the node is drained
+    monkeypatch.setattr(rdh_mod.os, 'listdir', real_listdir)
+    rh = RemoteDataHandler(cfg)
+    assert 'gone' in [node.nodename for node in rh.drain_nodes]
+
+
+
 def testConcurrentFirstUseSchemaInitialization(tmp_path):
     """ Multiple concurrent stages opening fresh SQLite databases simultaneously must
         all initialize cleanly without raising OperationalError.

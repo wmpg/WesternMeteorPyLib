@@ -1678,6 +1678,35 @@ class TrajectoryCorrelator(object):
 
 
 
+    def giveBackToRebuilds(self, candidate, pending_rebuilds):
+        """ Remove from a candidate the observations of the existing trajectories being rebuilt, which keep
+            them, and compute again the plane intersections of the observations which are left, so none of
+            them refers to an observation given back.
+
+        Arguments:
+            candidate: [list] Candidate entries [obs, met_obs, plane_intersection].
+            pending_rebuilds: [list] Rebuilds of existing trajectories, with their observation IDs in
+                'old_all_ids'.
+
+        Return:
+            [list] Candidate entries without the observations of the rebuilt trajectories.
+        """
+
+        cand_obs_ids = set(entry[1].id for entry in candidate)
+
+        gave_back = False
+        for rb in pending_rebuilds:
+            if cand_obs_ids & rb['old_all_ids']:
+                candidate = [entry for entry in candidate if entry[1].id not in rb['old_all_ids']]
+                gave_back = True
+
+        if gave_back:
+            candidate = self.reintersectCandidate(candidate)
+
+        return candidate
+
+
+
     def reintersectCandidate(self, candidate):
         """ Make the plane intersections of a candidate use only its own observations, after observations
             were removed from it. Intersections between two of the remaining observations are kept, and the
@@ -2492,10 +2521,7 @@ class TrajectoryCorrelator(object):
                                 # A candidate holding only part of an existing trajectory gives those
                                 #   observations back to it, as the trajectory is kept
                                 if matched_rb is None:
-                                    for rb in pending_rebuilds:
-                                        if cand_obs_ids & rb['old_all_ids']:
-                                            traj_cand = [entry for entry in traj_cand \
-                                                if entry[1].id not in rb['old_all_ids']]
+                                    traj_cand = self.giveBackToRebuilds(traj_cand, pending_rebuilds)
                                     if len(set(entry[1].station_code for entry in traj_cand)) < 2:
                                         continue
 

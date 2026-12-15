@@ -634,7 +634,19 @@ class RemoteDataHandler(object):
                     continue
                 dirpath = info.get('dirpath')
                 node_mode = int(info.get('mode', 0))
-                if dirpath and _nodeHasPendingFiles(dirpath):
+                if not dirpath:
+                    continue
+
+                # A removed node whose folder cannot be read is kept as unavailable, and drained later
+                try:
+                    has_pending = _nodeHasPendingFiles(dirpath)
+                except OSError as e:
+                    log.warning('unable to inspect the folder of the removed node {}: {}'.format(nn, e))
+                    unavailable_nodes[nn] = dirpath
+                    updated_known[nn] = {'dirpath': dirpath, 'mode': node_mode}
+                    continue
+
+                if has_pending:
                     drain_nodes.append(RemoteNode(nn, dirpath, 0, node_mode))
                     updated_known[nn] = {'dirpath': dirpath, 'mode': node_mode}
 
