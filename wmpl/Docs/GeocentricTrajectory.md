@@ -321,10 +321,10 @@ When the class or a flag is undetermined, `uncertaintyDiagnosis()` says why, in 
 
 - the classes the Monte Carlo runs split between, with their fractions;
 - the quantities which drive the split, ranked by the fraction of the runs which change their class and are on
-  the other side of the boundary of the quantity: the speed at 122 km against the escape speed, the apogee
-  against 30,000 km (MEO) and against the orbit of the Moon, the previous perigee against 80 km, the closest
-  approach to the Moon against 3 lunar Hill radii, and whether the extrapolation to 122 km is a long grazing
-  path. Each is given with its Monte Carlo spread and its distance from the boundary in sigma;
+  the other side of the boundary of the quantity: the energy at the first observed point against zero, the
+  speed at 122 km against the escape speed, the apogee against 30,000 km (MEO) and against the orbit of the
+  Moon, the previous perigee against 80 km, the closest approach to the Moon against 3 lunar Hill radii, and
+  whether the extrapolation to 122 km is a long grazing path. Each is given with its Monte Carlo spread and its distance from the boundary in sigma;
 - the trade-offs of the fit: drag models within 6 of BIC, a spread of K above 0.3 dex, clock offsets which
   spread by more than 10 ms, a spread of the 122 km speed more than three times the one at the first observed
   point (from the extrapolation) or than the formal one (from the error of the shape of the density profile);

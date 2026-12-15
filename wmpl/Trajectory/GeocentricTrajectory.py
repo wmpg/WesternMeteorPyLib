@@ -2562,6 +2562,11 @@ def uncertaintyDiagnosis(geo_traj, nom, runs, class_fractions):
             'text': fmt.format(nominal_value, sigma, boundary, z) + ", {:.0f}% of the runs change class " \
             "across it".format(100*moved)})
 
+    # The energy at the first observed point, which decides whether a run is bound there
+    _driver('energy_first', nominal['first']['energy'], [res['first']['energy'] for res in results], 0.0, \
+        "geocentric energy at the first observed point {:.3f} +/- {:.3f} km^2/s^2 against {:.0f} ({:.1f} " \
+        "sigma)")
+
     # The speed at the entry interface against the escape speed, which separates bound and unbound
     entry = nominal['entry']
     if entry is not None:
