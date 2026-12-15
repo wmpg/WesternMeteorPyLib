@@ -14,7 +14,9 @@ import subprocess
 import sys
 
 import numpy as np
+import pytest
 
+import wmpl.Trajectory.Trajectory as TrajectoryModule
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, AtmosphereProfile
 from wmpl.Trajectory.GeocentricTrajectory import LONG_TRACK_DURATION, GeocentricMeasurements, \
     GeocentricTrajectory, captureCriteria, geocentricElements, stateQuantities
@@ -285,3 +287,22 @@ def testCommandLinePickleLoadsInAnotherScript(tmp_path):
     loaded = loadPickle(*os.path.split(pickle_paths[0]))
     assert type(loaded).__module__ == "wmpl.Trajectory.GeocentricTrajectory"
     assert loaded.reportText() == open(report_paths[0]).read()
+
+
+
+def testReportFooterHasTheVersionFromAnyFolder(tmp_path, monkeypatch):
+    """ The footer of the reports gives the commit of this copy of WMPL also when it is called from a folder
+        outside its repository, so the summaries of the geocentric solutions can tell the version.
+    """
+
+    if not TrajectoryModule.HAS_GITPYTHON:
+        pytest.skip("GitPython is not installed")
+
+    try:
+        TrajectoryModule.git.Repo(os.path.dirname(os.path.abspath(TrajectoryModule.__file__)), \
+            search_parent_directories=True)
+    except Exception:
+        pytest.skip("WMPL is not in a git repository")
+
+    monkeypatch.chdir(str(tmp_path))
+    assert "WMPL version commit:" in TrajectoryModule.reportFooter()

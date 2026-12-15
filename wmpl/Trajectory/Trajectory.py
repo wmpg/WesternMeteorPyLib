@@ -3974,10 +3974,9 @@ def reportFooter(report_time=None):
 
     if HAS_GITPYTHON:
 
-        # In the case where WMPL wasn't called from the WMPL home directory, git.Repo() will fail, and it
-        #   might read the version of a different git repository
+        # The repository of this copy of WMPL, wherever it is called from
         try:
-            repo = git.Repo(search_parent_directories=True)
+            repo = git.Repo(os.path.dirname(os.path.abspath(__file__)), search_parent_directories=True)
             out_str += "WMPL version commit: {:s}\n".format(repo.head.object.hexsha)
             out_str += "WMPL version date: {:s}\n".format(datetime.datetime.fromtimestamp( \
                 repo.head.commit.committed_date).strftime('%Y-%m-%d %H:%M:%S'))
