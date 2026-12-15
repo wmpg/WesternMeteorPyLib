@@ -2538,12 +2538,17 @@ def interpretSolution(geo_traj):
         where = "{:,.0f} km inside the Earth".format(-survival['min_ht']) if survival['min_ht'] < 0 \
             else "at {:,.0f} km, below {:.0f} km".format(survival['min_ht'], SURVIVAL_MIN_HT)
         label = ("physically inconsistent bound orbit: the previous perigee was {:s}, and no lunar or " \
-            "solar " \
-            + "perturbation could change the orbit within the last revolution; most likely a heliocentric " \
-            + "meteor whose speed is underestimated by {:.1f}% ({:.3f} km/s below escape)").format(where, \
-            100*deficit['fraction'], deficit['below'])
+            "solar perturbation could change the orbit within the last revolution; most likely a " \
+            "heliocentric meteor whose speed is underestimated by {:.1f}% ({:.3f} km/s below " \
+            "escape)").format(where, 100*deficit['fraction'], deficit['below'])
     else:
         label = "undetermined bound object"
+
+    # A class of a geocentric object which fewer than half of the Monte Carlo runs share is not decided
+    if (cls != 'heliocentric') and (class_fraction is not None) and (class_fraction < SURVIVAL_AGREEMENT):
+        label = "undetermined bound object: the nominal solution is a {:s}, but only {:.0f}% of the MC " \
+            "runs are".format(label, 100*class_fraction)
+        cls = 'undetermined'
 
     # The deciding numbers in a few words, for the flags which do not apply
     short_survival = "no survival test"

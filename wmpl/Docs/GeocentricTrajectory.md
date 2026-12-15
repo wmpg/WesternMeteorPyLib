@@ -304,7 +304,8 @@ orientation, the speed at 122 km of each class from the vis-viva equation:
    inconsistent, as its speed differs from a slow meteor by only a few percent.
 
 The interpretation of the report is the class of the nominal solution, with the fraction of the Monte Carlo
-runs of the same class. In the pickle, `geo_traj.interpretation` has the class `'class'`, the label `'label'`,
+runs of the same class. A geocentric object whose nominal class fewer than half of the runs share is
+**undetermined**, with the nominal class and the classes of the runs. In the pickle, `geo_traj.interpretation` has the class `'class'`, the label `'label'`,
 the lines `'lines'` and `'text'`, the fractions of all classes in the runs `'class_fractions'`, and the values
 the rules used `'values'`; `geo_traj.interpretation_class` is the class alone, one of `heliocentric`,
 `artificial_reentry`, `artificial_deorbit`, `natural_capture`, `lunar_ejecta`, `inconsistent` and

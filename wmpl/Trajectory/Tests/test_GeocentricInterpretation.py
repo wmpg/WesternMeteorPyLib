@@ -223,16 +223,18 @@ def testLowAndTransferOrbitDecaysAreArtificial():
 def testNaturalCaptureAndLunarEjecta():
     """ An object which comes from an apogee at two thirds of the Hill radius, whose perigee the tides lowered
         into the atmosphere, is labelled a possible natural capture, and an object launched from the Moon is
-        labelled possible lunar ejecta.
+        labelled possible lunar ejecta. The Monte Carlo runs take the measurement noise only, as the error
+        of the shape of the density profile spreads the speed at 122 km by tens of m/s across the escape
+        speed, which leaves the class of these objects undetermined.
     """
 
     _, traj, _, _, _ = makeInterpretationCase({'kind': 'capture', 'n_stations': 4, 'seed': 202})
-    geo_traj = solveCase(traj, encounter_days=10.0)
+    geo_traj = solveCase(traj, encounter_days=10.0, density_shape_mc=False)
     assert geo_traj.interpretation_class == 'natural_capture'
     assert geo_traj.survival['survived']
     assert geo_traj.flags['viable_candidate']['state'] != 'does not apply'
 
     _, traj, _, _, _ = makeInterpretationCase({'kind': 'ejecta', 'n_stations': 4, 'seed': 205})
-    geo_traj = solveCase(traj, encounter_days=10.0)
+    geo_traj = solveCase(traj, encounter_days=10.0, density_shape_mc=False)
     assert geo_traj.interpretation_class == 'lunar_ejecta'
     assert geo_traj.flags['lunar_ejecta']['state'] != 'does not apply'

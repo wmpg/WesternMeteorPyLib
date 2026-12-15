@@ -222,4 +222,3 @@ def testPercentileSigmaOfAGaussian():
 
     assert abs(sigma - 2.0) < 0.05
     assert percentileSigma(None) is None
-
