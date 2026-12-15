@@ -1593,48 +1593,69 @@ class TrajectoryCorrelator(object):
                             getattr(traj, 'traj_id', '')))
                         return False
 
-                if orig_traj:
-                    log.info("Removing the previous solution {} ...".format( \
-                        os.path.dirname(orig_traj.traj_file_path)))
-                    remove_old_phase1 = (mcmode != MCMODE_PHASE2)
-                    orig_traj.pre_mc_longname = os.path.split( \
-                        self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
-                    self.dh.removeTrajectory(orig_traj, remove_phase1=remove_old_phase1)
-
-                    traj.pre_mc_longname = os.path.split( \
-                        self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
-
-                # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage, whereas
-                #   a solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a phase1 input
-                manage_phase1 = bool((mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2))
-
-                # A new solution is saved, then recorded in the database, and only then queued for the Monte
-                #   Carlo stage, so the clean-up never sees a row without its files and the Monte Carlo stage
-                #   (local or remote) always finds the row
-                log.info('Saving trajectory....')
-                self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, \
-                    save_phase1=manage_phase1, publish_phase1=(mcmode == MCMODE_PHASE2))
-
-                if mcmode != MCMODE_PHASE2:
-                    log.info('Updating database....')
-                    self.dh.addTrajectory(traj, verbose=verbose)
-
-                    # If the observations cannot be recorded as paired, the solution is withdrawn and the
-                    #   candidate is kept, so it is solved again in the next pass instead of leaving a
-                    #   trajectory whose observations can be paired again
-                    paired_ok = True
-                    if matched_obs is not None:
-                        paired_ok = self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
-
-                    if paired_ok is False:
-                        log.warning("unable to record the paired observations of {}, withdrawing the " \
-                            "solution and keeping the candidate for retry".format( \
-                            getattr(traj, 'traj_id', "")))
-                        self.dh.withdrawTrajectory(traj)
+                # When an existing solution is replaced, the new observations are recorded as paired before
+                #   the old solution is removed, so a failed update keeps the old solution for the next pass
+                paired_early = False
+                if orig_traj and (mcmode != MCMODE_PHASE2) and (matched_obs is not None):
+                    if self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose) is False:
+                        log.warning("unable to record the paired observations of {}, keeping the previous " \
+                            "solution {} for retry".format(getattr(traj, 'traj_id', ""), \
+                            getattr(orig_traj, 'traj_id', "")))
                         self.last_solve_deferred = True
                         return False
+                    paired_early = True
 
-                    self.dh.publishPhase1Input(traj, save_phase1=manage_phase1, verbose=verbose)
+                try:
+                    if orig_traj:
+                        log.info("Removing the previous solution {} ...".format( \
+                            os.path.dirname(orig_traj.traj_file_path)))
+                        remove_old_phase1 = (mcmode != MCMODE_PHASE2)
+                        orig_traj.pre_mc_longname = os.path.split( \
+                            self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+                        self.dh.removeTrajectory(orig_traj, remove_phase1=remove_old_phase1)
+
+                        traj.pre_mc_longname = os.path.split( \
+                            self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+
+                    # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage,
+                    #   whereas a solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a
+                    #   phase1 input
+                    manage_phase1 = bool((mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2))
+
+                    # A new solution is saved, then recorded in the database, and only then queued for the
+                    #   Monte Carlo stage, so the clean-up never sees a row without its files and the Monte
+                    #   Carlo stage (local or remote) always finds the row
+                    log.info('Saving trajectory....')
+                    self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, \
+                        save_phase1=manage_phase1, publish_phase1=(mcmode == MCMODE_PHASE2))
+
+                    if mcmode != MCMODE_PHASE2:
+                        log.info('Updating database....')
+                        self.dh.addTrajectory(traj, verbose=verbose)
+
+                        # If the observations cannot be recorded as paired, the solution is withdrawn and the
+                        #   candidate is kept, so it is solved again in the next pass instead of leaving a
+                        #   trajectory whose observations can be paired again
+                        paired_ok = True
+                        if (matched_obs is not None) and (not paired_early):
+                            paired_ok = self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose)
+
+                        if paired_ok is False:
+                            log.warning("unable to record the paired observations of {}, withdrawing the " \
+                                "solution and keeping the candidate for retry".format( \
+                                getattr(traj, 'traj_id', "")))
+                            self.dh.withdrawTrajectory(traj)
+                            self.last_solve_deferred = True
+                            return False
+
+                        self.dh.publishPhase1Input(traj, save_phase1=manage_phase1, verbose=verbose)
+
+                except Exception:
+
+                    # Release the observations paired above if the new solution could not be saved
+                    if paired_early:
+                        self.dh.observations_db.unpairObs([entry[1].id for entry in matched_obs])
+                    raise
 
                 # A Monte Carlo solution only updates the existing row (a child node leaves it to the parent,
                 #   which updates it when the upload arrives)

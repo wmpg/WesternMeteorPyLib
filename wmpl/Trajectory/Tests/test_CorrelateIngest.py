@@ -5,6 +5,7 @@ from __future__ import print_function, division, absolute_import
 import datetime
 import json
 import os
+import re
 import shutil
 import time
 
@@ -67,9 +68,10 @@ def _processingList(data_dir):
 
         for night_name in sorted(os.listdir(station_path)):
 
-            # Skip what is not a night folder of the station, such as the output of run_correlator.sh in the
-            #   test data folder
-            if not night_name.startswith(station_name + "_"):
+            # Skip what is not a night folder of the station (STATION_YYYYMMDD_HHMMSS_micro, optionally with
+            #   a suffix such as _detected), such as the output of run_correlator.sh in the test data folder
+            if re.match(r"{:s}_\d{{8}}_\d{{6}}_\d{{6}}(_\w+)?$".format(re.escape(station_name)), \
+                night_name) is None:
                 continue
 
             night_dt = datetime.datetime.strptime("_".join(night_name.split("_")[1:3]), \

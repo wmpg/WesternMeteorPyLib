@@ -2062,6 +2062,105 @@ def testFailedPairingWithdrawsTheSolutionAndKeepsTheCandidate(tmp_path):
 
 
 
+def testFailedPairingOfAnExtensionKeepsTheOldSolution(tmp_path):
+    """ If the new observations of an extended solution cannot be recorded as paired, the old solution is
+        kept on the disk and in the database and nothing new is saved, so the extension is tried again in
+        the next pass. Once the pairing works, the old solution is replaced by the new one.
+    """
+
+    from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, MCMODE_PHASE1
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+    jdt = 2461004.5
+
+    # The old solution with two observations, on the disk and in the database
+    old_longname = '20261203_050000.000_CA'
+    rel_old = os.path.join('trajectories', '2026', '202612', '20261203', old_longname, \
+        '20261203_050000_trajectory.pickle')
+    old_dir = os.path.dirname(os.path.join(dh.output_dir, rel_old))
+    os.makedirs(old_dir)
+    savePickle(_fakeTraj('TR_OLD', old_longname, jdt_ref=jdt, obs_ids=['p1', 'p2']), old_dir, \
+        os.path.basename(rel_old))
+    _addTrajRow(dh, 'TR_OLD', jdt, status=1, phase_1_only=1, rel_path=rel_old, obs_ids=['p1', 'p2'])
+    orig_tr = TrajectoryReduced(None, json_dict={'traj_id': 'TR_OLD', 'jdt_ref': jdt, \
+        'traj_file_path': rel_old, 'cand_id': None, 'obs_ids': ['p1', 'p2'], 'ign_obs_ids': [], \
+        'participating_stations': ['CA0001', 'CA0002']})
+
+    # The extended solution with a third observation
+    new_longname = '20261203_050000.000_CA_US'
+    rel_new = os.path.join('trajectories', '2026', '202612', '20261203', new_longname, \
+        '20261203_050000_trajectory.pickle')
+    new_dir = os.path.dirname(os.path.join(dh.output_dir, rel_new))
+    obs_ids = ['p1', 'p2', 'p3']
+    traj = _fakeTraj('TR_NEW', new_longname, jdt_ref=jdt, obs_ids=obs_ids, phase_1_only=True)
+    traj.observations = [ \
+        types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, ignore_list=[0, 0], \
+            ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, length=[0.0, 10000.0], \
+            time_data=[0.0, 0.2], jdt_ref=jdt) \
+        for st, oid in (('CA0001', 'p1'), ('CA0002', 'p2'), ('US0001', 'p3'))]
+    traj.orbit = types.SimpleNamespace(v_avg=30000.0, ra_g=1.0, dec_g=0.5, v_g=28000.0, \
+        v_init=31000.0, la_sun=4.0, L_g=1.0, B_g=0.1, q=0.8, e=0.6, i=0.2, peri=1.0, node=1.0, a=2.0)
+    traj.jacchia_fit = [1.0, 1.0]
+    traj.timing_res = 0.0
+    traj.rbeg_ele = 100000.0
+    traj.rend_ele = 90000.0
+    traj.v_init = 31000.0
+    traj.v_avg = 30000.0
+    traj.radiant_eci_mini = [0.0, 0.0, 1.0]
+    traj.state_vect_mini = [0.0, 0.0, 6471000.0]
+    traj.gravity_factor = 1.0
+    traj.intersection_list = [types.SimpleNamespace(conv_angle=0.5)]
+    traj.run = lambda: traj
+    traj.generateFileName = lambda: None
+    traj.cand_id = None
+    traj.file_name = '20261203_050000'
+
+    def saveTrajectoryResults(traj_obj, save_plots, save_phase1=False, publish_phase1=True, verbose=False):
+        os.makedirs(new_dir, exist_ok=True)
+        savePickle(_fakeTraj('TR_NEW', new_longname, jdt_ref=jdt, obs_ids=obs_ids), new_dir, \
+            os.path.basename(rel_new))
+        traj_obj.output_dir = new_dir
+
+    dh.saveTrajectoryResults = saveTrajectoryResults
+    dh.addTrajectory = lambda traj_obj, verbose=False: _addTrajRow(dh, 'TR_NEW', jdt + 1e-6, status=1, \
+        phase_1_only=1, rel_path=rel_new, obs_ids=obs_ids)
+    dh.publishPhase1Input = lambda *args, **kwargs: None
+
+    # Only the new observation is matched, as when a legacy solution is extended
+    matched = [(types.SimpleNamespace(obs_id='p3'), types.SimpleNamespace(id='p3', station_code='US0001'))]
+
+    # Recording the paired observations fails after its retries
+    dh.observations_db.addPairedObservations = lambda *args, **kwargs: False
+
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    tc.last_solve_deferred = False
+    assert tc.solveTrajectory(traj, 10, mcmode=MCMODE_PHASE1, matched_obs=matched, orig_traj=orig_tr) \
+        is False
+    assert tc.last_solve_deferred is True
+
+    # The old solution is kept and nothing new is saved
+    assert dh.trajectory_db.getTrajStatus('TR_OLD') == 1
+    assert os.path.isfile(os.path.join(dh.output_dir, rel_old))
+    assert dh.trajectory_db.getTrajStatus('TR_NEW') is None
+    assert not os.path.isdir(new_dir)
+
+    # Once the pairing works again, the extension replaces the old solution
+    del dh.observations_db.addPairedObservations
+    tc.last_solve_deferred = False
+    assert tc.solveTrajectory(traj, 10, mcmode=MCMODE_PHASE1, matched_obs=matched, orig_traj=orig_tr) \
+        is True
+    assert dh.trajectory_db.getTrajStatus('TR_NEW') == 1
+    assert dh.trajectory_db.getTrajStatus('TR_OLD') != 1
+    assert not os.path.isfile(os.path.join(dh.output_dir, rel_old))
+    assert dh.observations_db.checkObsPaired('p3')
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testConcurrentFirstUseSchemaInitialization(tmp_path):
     """ Multiple concurrent stages opening fresh SQLite databases simultaneously must
         all initialize cleanly without raising OperationalError.
