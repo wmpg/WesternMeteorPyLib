@@ -33,8 +33,8 @@ def solvedRoot(tmp_path_factory):
     reentry = GeocentricReentry(20.0, 30.0, 90.0, 45.0, 10.6, 0.02, density_along_track=True)
     traj, _, _ = observeReentry(reentry, 4, 7)
     traj.run()
-    geo_traj = GeocentricTrajectory(traj, mc_runs=4, drag_models=['constant'], encounter_days=10.0, \
-        verbose=False).run()
+    geo_traj = GeocentricTrajectory(traj, mc_runs=4, mc_runs_density=4, drag_models=['constant'], \
+        encounter_days=10.0, verbose=False).run()
 
     day = os.path.join(root, TRAJECTORIES_DIR, "2024", "202410", "20241020", "20241020_000000_XX")
     geo_traj.saveReport(day, "20241020_000000", plots=False)
@@ -52,6 +52,11 @@ def testSummariesCandidatesPlotsAndIndex(solvedRoot):
     rows = aggregate(solvedRoot, verbose=False)
     assert len(rows) == 1
     assert rows[0]['class'] == 'inconsistent'
+
+    # A natural object is reported from the lower bound of the speed at 122 km, with both bounds in the row
+    row = rows[0]
+    assert (row['entry_bound'] == 'lower') and (row['entry']['speed'] == row['speed_entry_lower'])
+    assert row['speed_entry_lower'] <= row['speed_entry_upper']
 
     # The day of the object
     day = rows[0]['utc'][:10].replace("-", "")
@@ -91,6 +96,7 @@ def testSummaryColumnsAreAligned(solvedRoot):
     lines = summaryText(rows*3, "test").splitlines()
 
     titles = [line for line in lines if line.startswith("# ") and ";" in line][0]
+    assert "V122 low" in titles and "V122 up" in titles
     data = [line for line in lines if not line.startswith("#")]
     assert len(data) == 3
     for line in data:

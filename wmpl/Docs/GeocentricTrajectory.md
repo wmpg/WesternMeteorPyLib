@@ -650,9 +650,10 @@ of dashes and one line per object, with `;` between the columns:
 The columns, in km, km/s, min and rev/day: the identifier, the time and the beginning point (the first observed
 point); the speed and the geocentric energy there with their Monte Carlo sigma, and the margin to the escape
 speed in km/s and in sigma; the drag model and K at the first observed point; the speed at 122 km with its sigma
-from the measurements and from the density model, the lower bound of that speed and the energy; the elements at
-122 km and at the previous apogee (a, e, i, node, argument of perigee, perigee and apogee heights, period, mean
-motion) with their sigma, and whether the 122 km state is uncertain; the lowest height of the previous perigee
+from the measurements and from the density model, the bound of the speed it is from (`lower` for a natural
+object, `upper` for an artificial one), the lower and the upper bound of that speed, and the energy; the
+elements at 122 km and at the previous apogee (a, e, i, node, argument of perigee, perigee and apogee heights,
+period, mean motion) with their sigma, and whether the 122 km state is uncertain; the lowest height of the previous perigee
 passage; the class and the fraction of the runs of that class; every flag as `A`, `U` or `N` (applies,
 undetermined, does not apply) with the percentages of the runs of the measurements and of the density model
 which meet it (`A 100/62`); the last close encounter with the Moon, or the closest approach (km, lunar Hill
@@ -672,8 +673,8 @@ stations.
   its Monte Carlo sigma) against the apogee distance, with the limits of LEO, MEO, HEO/GTO, the reach of a close
   lunar encounter, the orbit of the Moon and the Hill sphere. The margin decides whether an object is bound and
   how far its apogee goes, and the apogee separates the artificial orbits from the natural objects, which come
-  from the Moon or beyond. In sigma, it says how certain the bound orbit is. Grey segments go to the lower bound
-  of the speed.
+  from the Moon or beyond. In sigma, it says how certain the bound orbit is. The points are the reported bound of
+  the speed (the lower one for a natural object), and grey segments go to the other bound.
 - `geocentric_survival.png`: the lowest height of the previous perigee passage against the apogee distance,
   with the survival height of 80 km: real orbiters are above it, meteors with an underestimated speed thousands
   of km below.

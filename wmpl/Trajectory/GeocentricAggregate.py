@@ -34,7 +34,7 @@ from wmpl.Rebound.GeocentricRebound import thirdBodyPositionsFast
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, R_MEAN_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import ENCOUNTER_N_HILL, ENTRY_INTERFACE_HT, FLAG_TITLES, \
     GTO_APOGEE_HT, HILL_RADIUS_EARTH, LEO_APOGEE_HT, LUNAR_HILL_RADIUS, MEO_APOGEE_HT, MOON_DISTANCE, \
-    MOON_RADIUS, MOON_REACH, SURVIVAL_MIN_HT
+    MOON_RADIUS, MOON_REACH, SURVIVAL_MIN_HT, entryBoundState
 from wmpl.Utils.OSTools import importBasemap, mkdirP, temporaryPath, writeFileAtomic
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import jd2Date
@@ -60,7 +60,7 @@ CANDIDATES_FILE = "geocentric_candidates.txt"
 ROWS_CACHE_FILE = "geocentric_rows.json"
 
 # Version of the rows in the cache, changed when the rows change so the cached ones are made again
-ROWS_VERSION = 1
+ROWS_VERSION = 2
 INDEX_FILE = "index.html"
 
 # Minutes between two rebuilds in the auto mode
@@ -208,8 +208,11 @@ def objectRow(geo_traj, pickle_path, root_dir):
             row[epoch][key + '_sigma'] = mc_sigma.get(epoch, {}).get(key)
             row[epoch][key + '_sigma_density'] = density_sigma.get(epoch, {}).get(key)
 
-    lower = nominal.get('entry_lower')
+    # The bounds of the speed at the entry interface, and the one of the reported state there
+    lower, upper = nominal.get('entry_lower'), entryBoundState(nominal, 'upper')
+    row['entry_bound'] = getattr(geo_traj, 'entry_bound', 'upper')
     row['speed_entry_lower'] = lower['speed'] if lower is not None else None
+    row['speed_entry_upper'] = upper['speed'] if upper is not None else None
 
     # The interpretation and the flags, with the fractions of the runs of the measurements and of the density
     #   model
@@ -229,6 +232,7 @@ def objectRow(geo_traj, pickle_path, root_dir):
 
     row['geocentric'] = geo_traj.routing['geocentric']
     row['bound_fraction'] = geo_traj.routing['bound_fraction_entry']
+    row['bound_fraction_upper'] = geo_traj.routing.get('bound_fraction_entry_upper')
     row['bound_fraction_density'] = None
     if (density_mc is not None) and (density_mc['unbound_fraction'] is not None):
         row['bound_fraction_density'] = 1.0 - density_mc['unbound_fraction']
@@ -385,7 +389,10 @@ def summaryColumns():
         ("V{:.0f}".format(ENTRY_INTERFACE_HT), "km/s", _epoch('entry', 'speed', "{:.4f}")),
         ("+/-", "sigma", _epoch('entry', 'speed', "{:.4f}", '_sigma')),
         ("+/- density", "sigma", _epoch('entry', 'speed', "{:.4f}", '_sigma_density')),
+        ("V{:.0f}".format(ENTRY_INTERFACE_HT), "bound", lambda row: row['entry_bound']),
         ("V{:.0f} low".format(ENTRY_INTERFACE_HT), "km/s", lambda row: valueText(row['speed_entry_lower'], \
+            "{:.4f}")),
+        ("V{:.0f} up".format(ENTRY_INTERFACE_HT), "km/s", lambda row: valueText(row['speed_entry_upper'], \
             "{:.4f}")),
         ("E{:.0f}".format(ENTRY_INTERFACE_HT), "km^2/s^2", _epoch('entry', 'energy', "{:.4f}")),
         ("+/-", "sigma", _epoch('entry', 'energy', "{:.4f}", '_sigma')),
@@ -663,8 +670,9 @@ def plotSpeedApogee(rows, file_path):
         m/s and in units of its Monte Carlo spread. The margin decides whether an object is bound and how far
         its apogee goes, and the apogee separates the families of the artificial orbits from the natural
         objects, which reach the Moon or the Hill sphere. The margin in sigma says how certain it is that an
-        object is bound. The grey segments go to the lower bound of the speed, without the drag above the
-        first observed point. Unbound objects are at the top.
+        object is bound. The points are the reported bound of the speed (the lower one, without the drag above
+        the first observed point, for a natural object), and the grey segments go to the other bound. Unbound
+        objects are at the top.
     """
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 6), sharey=True)
@@ -682,9 +690,10 @@ def plotSpeedApogee(rows, file_path):
         color = classColor(row['class'])
         marker = 'o' if entry['bound'] else '^'
 
-        if row['speed_entry_lower'] is not None:
-            axes[0].plot([margin, 1000*(escape - row['speed_entry_lower'])], [apogee, apogee], color='0.75', \
-                linewidth=0.8, zorder=2)
+        other = row['speed_entry_upper'] if row['entry_bound'] == 'lower' else row['speed_entry_lower']
+        if other is not None:
+            axes[0].plot([margin, 1000*(escape - other)], [apogee, apogee], color='0.75', linewidth=0.8, \
+                zorder=2)
         axes[0].errorbar(margin, apogee, xerr=sigma, fmt=marker, markersize=4, color=color, elinewidth=0.8, \
             zorder=3)
         if sigma:
@@ -940,9 +949,9 @@ def plotSynodic(root_dir, rows, file_path):
             continue
 
         # The path is from the bound of the speed at the entry interface which the encounter is from
-        entry = geo_traj.nominal['entry']
-        if (encounter.get('bound') == 'lower') and (geo_traj.nominal.get('entry_lower') is not None):
-            entry = geo_traj.nominal['entry_lower']
+        entry = entryBoundState(geo_traj.nominal, encounter.get('bound', 'upper'))
+        if entry is None:
+            entry = geo_traj.nominal['entry']
 
         # Back to a few days before the last close encounter
         days, positions = encounter['track']
