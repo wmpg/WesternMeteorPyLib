@@ -133,6 +133,34 @@ def testEarlyDecelFromLateDragRecoversDeceleratingMeteorWithoutPhotometry():
 
 
 
+def testEarlyDecelFromLateDragCorrectsTheAirAboveTheFirstPoint():
+    """ early_decel_from_late_drag also corrects the drag above the first point with the early ballistic
+        coefficient, which brings the speed used for the orbit closer to the speed of the same meteor without
+        the air.
+    """
+
+    meteor = _makeFaintMeteor(k0=0.9, k1=1.8, v_init=28000.0, ht_beg=100.0, elev=40.0, duration=0.95)
+    traj = observeMeteor(meteor, noise=10.0, fps=25.0, stations=STATIONS, calc_orbit=True, \
+        drag_initial_velocity_method='early_decel_from_late_drag')
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj = traj.run()
+
+    assert traj is not None
+    assert traj.drag_initial_velocity_method_used == 'early_decel_from_late_drag'
+    assert traj.pre_atm_info['applied']
+    assert traj.pre_atm_info['k0'] == pytest.approx(traj.drag_k_early)
+    assert traj.dv_pre_atm > 0.0
+    assert abs(traj.orbit.v_inf - (traj.v_init + traj.dv_pre_atm)) < 1e-6
+
+    # The same meteor without drag gives the speed at the first point which the orbit needs
+    meteor_free = _makeFaintMeteor(k0=0.0, k1=0.0, v_init=28000.0, ht_beg=100.0, elev=40.0, duration=0.95)
+    i_beg = np.searchsorted(meteor.time, meteor.t_vis_beg)
+    v_free_beg = np.interp(meteor.length[i_beg], meteor_free.length, meteor_free.vel)
+    assert abs(traj.orbit.v_inf - v_free_beg) < abs(traj.v_init - v_free_beg)
+
+
+
 def testEarlyDecelFromPhotometricMassAndMissingPhotometryFallback():
     """ early_decel_from_photometric_mass uses photometric-mass K_body when magnitudes are present and
         falls back cleanly to the late-drag estimate when magnitudes are absent.

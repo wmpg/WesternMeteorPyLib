@@ -192,6 +192,14 @@ with `traj.drag_k_early` and `traj.drag_dv_early`) and printed as `Early v_init`
 the text report. Monte Carlo runs preserve the nominal method choice and propagate the early-deceleration
 reconstruction on every MC trial.
 
+The two early-deceleration methods also correct the drag in the air above the first point, as the orbit needs
+the speed the meteoroid would have at the first point without the air. The fitted `K_0` is zero over the
+prefix, so the correction integrates the NRLMSISE air column above the first point with `K_early` instead,
+starting from the back-corrected `v_beg`. It is applied to the orbit (`traj.dv_pre_atm`) when it is at most
+2 % of the speed, and the text report gives it in the pre-atmospheric correction section. On synthetic faint
+meteors first seen at 100 km, it brings the median error of the speed used for the orbit from between -17
+and -371 m/s (K = 0.05-1 m^2/kg) to between -2 and -50 m/s.
+
 ### Usage examples
 
 ```python

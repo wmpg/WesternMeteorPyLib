@@ -3911,6 +3911,10 @@ DRAG_TRAJ_PRE_ATM_MIN_DV_FRAC = 0.03
 DRAG_TRAJ_PRE_ATM_MAX_LOG_K_STD = 1.5
 DRAG_TRAJ_PRE_ATM_MAX_DV_FRAC = 0.15
 
+# Largest correction of a faint meteor fitted with the zero-early-drag prefix, from the air column above the
+#   first point and the early ballistic coefficient, which is applied to the orbit (fraction of v_beg)
+DRAG_TRAJ_PRE_ATM_FAINT_MAX_DV_FRAC = 0.02
+
 # Thresholds for reporting dark-flight initial conditions and single-body ablation to 3 km/s
 DRAG_TRAJ_DARKFLIGHT_MAX_HT = 35000.0
 DRAG_TRAJ_DARKFLIGHT_MIN_MASS = 0.01
@@ -5282,6 +5286,11 @@ class DragTimingFit(object):
         applied=True only for constrained solid-body or fireball trajectories where K_0 is well-determined
         and the extrapolated correction does not exceed DRAG_TRAJ_PRE_ATM_MAX_DV_FRAC.
 
+        A faint meteor fitted with the zero-early-drag prefix has no fitted K_0. Its correction uses the early
+        ballistic coefficient of the early-deceleration back-correction (k_early_used) and the speed at the
+        first point after that correction, and it is applied when it does not exceed
+        DRAG_TRAJ_PRE_ATM_FAINT_MAX_DV_FRAC.
+
         Keyword arguments:
             h_top: [float] Upper integration altitude (m). DRAG_TRAJ_PRE_ATM_TOP_HT by default.
             n_steps: [int] Number of integration steps along the pre-entry line. 400 by default.
@@ -5312,9 +5321,21 @@ class DragTimingFit(object):
             'reason': None,
         }
 
-        if getattr(self, 'zero_drag_frac', 0.0) > 0.0:
-            result['reason'] = "zero-early-drag prefix enabled"
-            return result
+        # A faint meteor fitted with the zero-early-drag prefix uses the early ballistic coefficient and the
+        #   back-corrected speed at the first point
+        faint = getattr(self, 'zero_drag_frac', 0.0) > 0.0
+        if faint:
+
+            k_early = getattr(self, 'k_early_used', None)
+            if (k_early is None) or (k_early <= 0.0):
+                result['reason'] = "zero-early-drag prefix without an early ballistic coefficient"
+                return result
+
+            k0 = float(k_early)
+            v_beg = float(getattr(self, 'v_init_raw', v_beg)) + float(getattr(self, 'dv_early_corr', 0.0))
+            result['v_beg'] = v_beg
+            result['v_inf'] = v_beg
+            result['k0'] = k0
 
         # Verify trajectory geometry is available and below the upper atmosphere boundary
         state_vect = getattr(self, 'state_vect', None)
@@ -5398,6 +5419,22 @@ class DragTimingFit(object):
 
 
         ### Gate orbit application to constrained solid-body trajectories ###
+
+        # Apply the correction of a faint meteor when it stays a small part of the speed
+        if faint:
+            if dv_frac*v_beg < DRAG_TRAJ_AIR_TOL:
+                result['reason'] = "no measurable drag (early K = {:.3g} m^2/kg)".format(k0)
+                return result
+
+            if dv_frac > DRAG_TRAJ_PRE_ATM_FAINT_MAX_DV_FRAC:
+                result['reason'] = ("faint-meteor dv/v_beg = {:.2f}% exceeds {:.0f}% limit " \
+                    + "(early K = {:.3g} m^2/kg)").format(100.0*dv_frac, \
+                    100.0*DRAG_TRAJ_PRE_ATM_FAINT_MAX_DV_FRAC, k0)
+                return result
+
+            result['applied'] = True
+
+            return result
 
         # Exclude high-altitude or high-K_0 faint eroding meteors
         if (ht_end >= DRAG_TRAJ_PRE_ATM_MAX_HT_END) or (k0 >= DRAG_TRAJ_PRE_ATM_MAX_K0):
