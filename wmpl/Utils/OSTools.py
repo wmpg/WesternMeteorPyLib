@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import shutil
+import stat
 import subprocess
 
 # not used here but required to force-load Cartopy before basemap. Otherwise
@@ -630,6 +631,29 @@ def cleanOldFiles(dir_path, pattern, max_age_days, compress_pattern=None, compre
                 compress_list.append((file_mtime, file_path))
 
     return n_deleted, bytes_freed, [file_path for _, file_path in sorted(compress_list)]
+
+
+
+def isDirChecked(path):
+    """ Check whether a path is a directory, telling a path which does not exist from one which cannot be
+        checked, e.g. because a parent directory cannot be searched. os.path.isdir() gives False for both.
+
+    Arguments:
+        path: [str] Path to check.
+
+    Return:
+        [bool or None] True if the path is a directory, False if it does not exist or is not a directory,
+            None if it cannot be checked.
+    """
+
+    try:
+        path_stat = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+
+    return stat.S_ISDIR(path_stat.st_mode)
 
 
 

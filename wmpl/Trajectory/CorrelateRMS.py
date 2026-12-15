@@ -39,7 +39,7 @@ from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
     unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
-    gzipRotator, storedPath, localPath
+    gzipRotator, storedPath, localPath, isDirChecked
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -3597,7 +3597,14 @@ class RMSDataHandle(object):
                 inspected due to an I/O error), False otherwise.
         """
 
-        if (traj_id is None) or (not os.path.isdir(remote_trajdir)):
+        if traj_id is None:
+            return False
+
+        # A folder which cannot be checked may still hold the upload
+        trajdir_ok = isDirChecked(remote_trajdir)
+        if trajdir_ok is None:
+            return True
+        if not trajdir_ok:
             return False
 
         # Once the database already holds the installed MC solution, the folder no longer awaits install
@@ -3621,7 +3628,10 @@ class RMSDataHandle(object):
 
         for entry in entries:
             full_dir = os.path.join(remote_trajdir, entry)
-            if not os.path.isdir(full_dir):
+            full_dir_ok = isDirChecked(full_dir)
+            if full_dir_ok is None:
+                return True
+            if not full_dir_ok:
                 continue
             base_entry = entry.split('.importing_', 1)[0]
             try:

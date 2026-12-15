@@ -2197,10 +2197,56 @@ def testUnreadableRemovedNodeIsKeptUnavailable(tmp_path, monkeypatch):
     with open(os.path.join(db_dir, KNOWN_NODES_FILE)) as f:
         assert 'gone' in json.load(f)
 
-    # Once the folder can be read, the node is drained
+    # Checking the folder of the removed node fails too, which os.path.isdir would report as no folder
     monkeypatch.setattr(rdh_mod.os, 'listdir', real_listdir)
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path).startswith(gone_dir):
+            raise PermissionError(13, 'Permission denied', path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', stat)
+    rh = RemoteDataHandler(cfg)
+    assert rh.unavailable_nodes == {'gone': gone_dir}
+    with open(os.path.join(db_dir, KNOWN_NODES_FILE)) as f:
+        assert 'gone' in json.load(f)
+
+    # Once the folder can be read, the node is drained
+    monkeypatch.setattr(os, 'stat', real_stat)
     rh = RemoteDataHandler(cfg)
     assert 'gone' in [node.nodename for node in rh.drain_nodes]
+
+
+
+def testUncheckableMonteCarloUploadIsStillPending(tmp_path, monkeypatch):
+    """ A Monte Carlo upload folder which cannot be checked counts as still waiting to be installed, so its
+        receipt is not installed before the result is imported.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [])
+    remote_trajdir = os.path.join(base, 'node', 'files', 'trajectories')
+    upload_dir = os.path.join(remote_trajdir, '20261203_050000.000_CA_US')
+    os.makedirs(upload_dir)
+
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path).startswith(upload_dir):
+            raise PermissionError(13, 'Permission denied', path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', stat)
+    assert dh._hasPendingTrajUpload(remote_trajdir, 'TR_MC') is True
+
+    # A folder which can be checked and holds no upload of the trajectory is not pending
+    monkeypatch.setattr(os, 'stat', real_stat)
+    assert dh._hasPendingTrajUpload(remote_trajdir, 'TR_MC') is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
 
 
 

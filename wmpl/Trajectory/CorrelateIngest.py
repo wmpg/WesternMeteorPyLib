@@ -18,7 +18,7 @@ from wmpl.Formats.CAMS import loadFTPDetectInfo
 
 
 # Name of the cache database in the database folder
-INGEST_DB_NAME = "ingest.db"
+INGEST_DB_NAME = 'ingest.db'
 
 # Version of the cache tables, the tables of another version are made again
 SCHEMA_VERSION = 1
@@ -27,7 +27,7 @@ SCHEMA_VERSION = 1
 PARSER_VERSION = 1
 
 # Name of the recalibrated platepars of a night folder
-PLATEPARS_NAME = "platepars_all_recalibrated.json"
+PLATEPARS_NAME = 'platepars_all_recalibrated.json'
 
 # Status of a parsed night folder
 NIGHT_OK = 1

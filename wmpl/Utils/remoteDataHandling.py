@@ -40,7 +40,7 @@ from configparser import ConfigParser
 import paramiko
 
 from wmpl.Utils.Pickling import loadPickle
-from wmpl.Utils.OSTools import writeTextAtomic, wmplGitInfo, runGit
+from wmpl.Utils.OSTools import writeTextAtomic, wmplGitInfo, runGit, isDirChecked
 from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION, formatSolverVersion
 
 
@@ -456,7 +456,10 @@ def _nodeHasPendingFiles(dirpath):
     """
 
     files_dir = os.path.join(dirpath, 'files')
-    if not os.path.isdir(files_dir):
+    files_dir_ok = isDirChecked(files_dir)
+    if files_dir_ok is None:
+        raise OSError(errno.EACCES, 'unable to check the folder', files_dir)
+    if not files_dir_ok:
         return False
 
     # Check uploaded databases
@@ -469,7 +472,10 @@ def _nodeHasPendingFiles(dirpath):
             os.path.join('candidates', 'processed'), 'phase1', os.path.join('phase1', 'inprogress'), \
             os.path.join('phase1', 'processed'), 'trajectories']:
         sub_dir = os.path.join(files_dir, rel_sub)
-        if os.path.isdir(sub_dir) and os.listdir(sub_dir):
+        sub_dir_ok = isDirChecked(sub_dir)
+        if sub_dir_ok is None:
+            raise OSError(errno.EACCES, 'unable to check the folder', sub_dir)
+        if sub_dir_ok and os.listdir(sub_dir):
             return True
 
     return False

@@ -16,7 +16,7 @@ import pytest
 
 from wmpl.Utils.OSTools import lockFile, unlockFile, lockFileProcess, unlockFileProcess, storedPath, \
     localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, gzipFile, \
-    gzipNamer, gzipRotator
+    gzipNamer, gzipRotator, isDirChecked
 
 
 
@@ -125,6 +125,34 @@ def testStoredPathsHaveForwardSlashesAndGiveTheLocalPath(tmp_path):
     root = str(tmp_path)
     assert localPath(root, stored) == os.path.join(root, *parts)
     assert localPath(root, "") == os.path.join(root, "")
+
+
+
+def testIsDirCheckedTellsAMissingPathFromOneWhichCannotBeChecked(tmp_path, monkeypatch):
+    """ A directory gives True, a missing path or a file gives False, and a path which cannot be checked gives
+        None, where os.path.isdir would give False.
+    """
+
+    dir_path = os.path.join(str(tmp_path), 'dir')
+    os.makedirs(dir_path)
+    file_path = os.path.join(str(tmp_path), 'file.txt')
+    open(file_path, 'w').close()
+
+    assert isDirChecked(dir_path) is True
+    assert isDirChecked(file_path) is False
+    assert isDirChecked(os.path.join(str(tmp_path), 'missing')) is False
+    assert isDirChecked(os.path.join(file_path, 'below_a_file')) is False
+
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path) == dir_path:
+            raise PermissionError(13, 'Permission denied', path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', stat)
+    assert isDirChecked(dir_path) is None
+    assert os.path.isdir(dir_path) is False
 
 
 
