@@ -91,10 +91,11 @@ def classified(first, entry, survival, encounter=None, geocentric=True, length=1
 
 
 def testRulesOfTheInterpretation():
-    """ A LEO or MEO orbit which did not survive its previous perigee is a possible controlled deorbit, a
-        high one is physically inconsistent, one which survived with the apogee inside the orbit of the Moon
-        is an artificial re-entry and beyond it a possible natural capture, a path back to the Moon is lunar
-        ejecta, and a solution which is not geocentric is a heliocentric meteor.
+    """ A LEO orbit which did not survive its previous perigee is a possible controlled deorbit, a MEO one an
+        artificial object with a MEO-like orbit, a high one is physically inconsistent, one which survived
+        with the apogee inside the orbit of the Moon is an artificial re-entry and beyond it a possible
+        natural capture, a path back to the Moon is lunar ejecta, and a solution which is not geocentric is
+        a heliocentric meteor.
     """
 
     def _state(apogee_ht, perigee_ht):
@@ -109,7 +110,9 @@ def testRulesOfTheInterpretation():
 
     # A medium orbit is too slow for a meteor with an underestimated speed
     meo = _state(15000.0, -3000.0)
-    assert classified(meo, meo, _survival(-3000.0))['class'] == 'artificial_deorbit'
+    result = classified(meo, meo, _survival(-3000.0))
+    assert (result['class'] == 'artificial_meo') and result['criteria']['artificial_reentry']
+    assert not result['criteria']['controlled_deorbit']
 
     high = _state(80000.0, -4000.0)
     result = classified(high, high, _survival(-4000.0))

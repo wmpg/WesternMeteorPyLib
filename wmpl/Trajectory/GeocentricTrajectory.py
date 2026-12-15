@@ -274,14 +274,33 @@ FLAG_APPLIES_FRACTION = 0.9
 FLAG_NOT_FRACTION = 0.1
 
 # Classes of the interpretation of an object, for scripts
-INTERPRETATION_CLASSES = ['heliocentric', 'artificial_reentry', 'artificial_deorbit', 'natural_capture', \
-    'lunar_ejecta', 'inconsistent', 'undetermined']
+INTERPRETATION_CLASSES = ['heliocentric', 'artificial_reentry', 'artificial_deorbit', 'artificial_meo', \
+    'natural_capture', 'lunar_ejecta', 'inconsistent', 'undetermined']
+
+# Limits of the data and of the fit which the diagnosis of an undetermined object reports: the smallest
+#   convergence angle (deg), the shortest track (s), the fewest points, the largest residual across the motion
+#   (arcsec), the largest fraction of the points of one station, the difference of the BIC below which two
+#   drag models are not told apart (Kass & Raftery 1995), the largest spread of log10 K (dex), and the largest
+#   spread of a clock offset (s)
+DIAGNOSIS_MIN_CONV_ANGLE = 15.0
+DIAGNOSIS_SHORT_TRACK = 1.0
+DIAGNOSIS_FEW_POINTS = 40
+DIAGNOSIS_LARGE_RESIDUAL = 120.0
+DIAGNOSIS_DOMINANT_FRACTION = 0.6
+DIAGNOSIS_BIC_AMBIGUOUS = 6.0
+DIAGNOSIS_LOG_K_SIGMA = 0.3
+DIAGNOSIS_CLOCK_SIGMA = 0.01
+
+# The Monte Carlo spread of the speed at the entry interface is said to come from the error of the density
+#   shape if it is larger than this factor times the formal uncertainty
+DIAGNOSIS_DENSITY_FACTOR = 3.0
 
 # Names and titles of the flags of the report, in their order there
 FLAG_TITLES = [
     ('viable_candidate', "VIABLE NATURAL GEOCENTRIC CANDIDATE"),
     ('artificial_reentry', "artificial re-entry (LEO/MEO/HEO/GTO)"),
     ('controlled_deorbit', "possible controlled deorbit"),
+    ('artificial_meo', "artificial MEO/GTO-like orbit, previous perigee in the atmosphere"),
     ('natural_capture', "possible natural capture"),
     ('temporary_capture', "possible temporarily captured object (Granvik et al. 2012)"),
     ('lunar_ejecta', "possible lunar ejecta"),
@@ -2340,8 +2359,11 @@ def classifySolution(solution, geocentric):
     elif tidalChange(survival)[0]:
         cls = 'natural_capture' if orbit['apogee_dist'] >= MOON_DISTANCE else 'undetermined'
 
-    elif orbit_class in ['LEO', 'MEO']:
+    elif orbit_class == 'LEO':
         cls = 'artificial_deorbit'
+
+    elif orbit_class == 'MEO':
+        cls = 'artificial_meo'
 
     else:
         cls = 'inconsistent'
@@ -2350,8 +2372,9 @@ def classifySolution(solution, geocentric):
     criteria = {
         'viable_candidate': (cls in ['natural_capture', 'lunar_ejecta']) and (entry is not None) \
             and entry['bound'],
-        'artificial_reentry': cls in ['artificial_reentry', 'artificial_deorbit'],
+        'artificial_reentry': cls in ['artificial_reentry', 'artificial_deorbit', 'artificial_meo'],
         'controlled_deorbit': cls == 'artificial_deorbit',
+        'artificial_meo': cls == 'artificial_meo',
         'natural_capture': cls == 'natural_capture',
         'temporary_capture': bool(captured),
         'lunar_ejecta': cls == 'lunar_ejecta',
@@ -2421,6 +2444,246 @@ def flagState(fraction):
         return 'does not apply'
 
     return 'undetermined'
+
+
+
+def boundaryDistance(nominal, values, boundary):
+    """ How far a nominal value is from a boundary of the decision, in units of its Monte Carlo spread, and
+        which runs are on the other side.
+
+    Arguments:
+        nominal: [float] The nominal value.
+        values: [list] The values of the runs, None for a run without one.
+        boundary: [float] The boundary.
+
+    Return:
+        (z, sigma, sides): The distance in sigma [float] (None without a spread), the spread [float], and
+            for each run whether it is on the other side of the boundary from the nominal value [list of bool,
+            None for a run without a value].
+    """
+
+    known = np.array([x for x in values if x is not None], dtype=float)
+    if (nominal is None) or (len(known) < 2):
+        return None, None, None
+
+    sigma = float(np.std(known))
+    sides = [None if x is None else bool(np.sign(x - boundary) != np.sign(nominal - boundary)) \
+        for x in values]
+    z = abs(nominal - boundary)/sigma if sigma > 0 else np.inf
+
+    return float(z), sigma, sides
+
+
+
+def dataLimitations(geo_traj):
+    """ The limitations of the measurements of an object: the number of stations, the convergence angle, the
+        duration of the track, the number of points, the residuals and a station which dominates.
+
+    Arguments:
+        geo_traj: [GeocentricTrajectory] The solved trajectory.
+
+    Return:
+        [dict] The values 'n_stations', 'conv_angle' (deg, None if unknown), 'duration' (s), 'n_points',
+            'rms_across' (arcsec), 'dominant_fraction' (the largest fraction of the points of one station),
+            and 'limits', a list of (name, text, remedy) of the limitations which apply.
+    """
+
+    stations = geo_traj.measurements.stations
+    n_points = [len(stat['times']) for stat in stations]
+    t_min, t_max = geo_traj.observedTimeRange()
+    res = np.degrees(geo_traj.fit.stationResiduals(geo_traj.fit.params))*3600
+
+    conv_angle = None
+    best = getattr(geo_traj.traj, 'best_conv_inter', None)
+    if best is not None:
+        conv_angle = float(np.degrees(best.conv_angle))
+
+    out = {'n_stations': len(stations), 'conv_angle': conv_angle, 'duration': float(t_max - t_min), \
+        'n_points': int(sum(n_points)), 'rms_across': float(np.sqrt(np.mean(res[:, 1]**2))), \
+        'dominant_fraction': float(max(n_points)/sum(n_points)), 'limits': []}
+
+    if out['n_stations'] <= 2:
+        out['limits'].append(('two_stations', "only {:d} stations".format(out['n_stations']), \
+            "a third station"))
+    if (conv_angle is not None) and (conv_angle < DIAGNOSIS_MIN_CONV_ANGLE):
+        out['limits'].append(('convergence', "convergence angle {:.1f} deg".format(conv_angle), \
+            "a station with a wider convergence angle"))
+    if out['duration'] < DIAGNOSIS_SHORT_TRACK:
+        out['limits'].append(('short_track', "track of {:.2f} s".format(out['duration']), \
+            "a longer track (an earlier start)"))
+    if out['n_points'] < DIAGNOSIS_FEW_POINTS:
+        out['limits'].append(('few_points', "{:d} points".format(out['n_points']), "more points per station"))
+    if out['rms_across'] > DIAGNOSIS_LARGE_RESIDUAL:
+        out['limits'].append(('residuals', "residuals of {:.0f} arcsec across the motion".format( \
+            out['rms_across']), "a better astrometric calibration"))
+    if (out['n_stations'] > 2) and (out['dominant_fraction'] > DIAGNOSIS_DOMINANT_FRACTION):
+        out['limits'].append(('dominant_station', "one station has {:.0f}% of the points".format( \
+            100*out['dominant_fraction']), "more points from the other stations"))
+
+    return out
+
+
+
+def uncertaintyDiagnosis(geo_traj, nom, runs, class_fractions):
+    """ Why the class of an object, or its flags, are not decided: which classes the Monte Carlo runs split
+        between, which quantities drive the split (ranked by the fraction of the runs which change their
+        class and are on the other side of the boundary of the quantity, with how far the nominal value is
+        from the boundary in units of its Monte Carlo spread), the trade-offs of the fit and the limitations
+        of the data behind it, and what would resolve it.
+
+    Arguments:
+        geo_traj: [GeocentricTrajectory] The solved trajectory.
+        nom: [dict] The classification of the nominal solution, from classifySolution().
+        runs: [list] The classifications of the Monte Carlo runs.
+        class_fractions: [dict] The fractions of the runs of each class.
+
+    Return:
+        [dict] 'split' (the classes with their fractions, the largest first), 'drivers' (a list of dicts with
+            'name', 'z', 'sigma', 'across', 'moved' and 'text', ranked), 'limitations' (from
+            dataLimitations()), 'resolve' (list of str), 'primary' (the name of the first driver, or None)
+            and 'text', the reason in a few lines.
+    """
+
+    nominal = geo_traj.nominal
+    results = geo_traj.mc_results
+    split = sorted([(name, frac) for name, frac in class_fractions.items() if frac > 0], key=lambda x: -x[1])
+    changed = [run['class'] != nom['class'] for run in runs]
+    drivers = []
+
+    def _driver(name, nominal_value, values, boundary, fmt):
+        z, sigma, sides = boundaryDistance(nominal_value, values, boundary)
+        if z is None:
+            return
+
+        # The runs which change their class and are on the other side of this boundary
+        moved = float(np.mean([bool(side) and flip for side, flip in zip(sides, changed)]))
+        across = float(np.mean([bool(side) for side in sides]))
+        drivers.append({'name': name, 'z': z, 'sigma': sigma, 'across': across, 'moved': moved, \
+            'text': fmt.format(nominal_value, sigma, boundary, z) + ", {:.0f}% of the runs change class " \
+            "across it".format(100*moved)})
+
+    # The speed at the entry interface against the escape speed, which separates bound and unbound
+    entry = nominal['entry']
+    if entry is not None:
+        _driver('speed_escape', entry['speed'], [res['entry']['speed'] if res['entry'] is not None else None \
+            for res in results], speedDeficit(entry)['escape'], "speed at {:.0f} km {{:.3f}} +/- {{:.3f}} " \
+            "km/s against the escape speed of {{:.3f}} km/s ({{:.1f}} sigma)".format(ENTRY_INTERFACE_HT))
+
+    # The apogee against the limit of the MEO orbits and against the orbit of the Moon
+    epoch = 'entry' if nom['entry_reliable'] else 'first'
+    orbit = nominal[epoch]
+    if (orbit is not None) and (orbit['apogee_ht'] is not None):
+        apogees = [res[epoch]['apogee_ht'] if res.get(epoch) is not None else None for res in results]
+        _driver('apogee_meo', orbit['apogee_ht'], apogees, MEO_APOGEE_HT, "apogee {:,.0f} +/- {:,.0f} km " \
+            "against the MEO limit of {:,.0f} km ({:.1f} sigma)")
+        distances = [res[epoch]['apogee_dist'] if res.get(epoch) is not None else None for res in results]
+        _driver('apogee_moon', orbit['apogee_dist'], distances, MOON_DISTANCE, "apogee distance {:,.0f} " \
+            "+/- {:,.0f} km against the orbit of the Moon at {:,.0f} km ({:.1f} sigma)")
+
+    # The previous perigee passage against the survival height
+    survival = geo_traj.survival
+    if (survival is not None) and (survival['min_ht'] is not None):
+        min_hts = [res['survival']['min_ht'] if res.get('survival') is not None else None for res in results]
+        _driver('survival', survival['min_ht'], min_hts, SURVIVAL_MIN_HT, "previous perigee {:,.0f} +/- " \
+            "{:,.0f} km against {:.0f} km ({:.1f} sigma)")
+
+    # The closest approach to the Moon against the close encounters
+    distances = []
+    for res in results:
+        if res.get('encounter') is not None:
+            distances.append(res['encounter']['min_lunar_hill'])
+        elif res.get('survival') is not None:
+            distances.append(res['survival']['moon_lunar_hill'])
+        else:
+            distances.append(None)
+    lunar = None
+    if geo_traj.encounter is not None:
+        lunar = geo_traj.encounter['min_lunar_hill']
+    elif survival is not None:
+        lunar = survival['moon_lunar_hill']
+    _driver('lunar', lunar, distances, ENCOUNTER_N_HILL, "closest approach to the Moon {:.2f} +/- {:.2f} " \
+        "lunar Hill radii against {:.0f} ({:.1f} sigma)")
+
+    # The extrapolation to the entry interface, which decides whether the state there is used
+    reliable_runs = [entryReliable(res) for res in results]
+    if 0 < np.mean(reliable_runs) < 1:
+        extrap = nominal['extrapolation']
+        extrap_text = "none"
+        if extrap is not None:
+            extrap_text = "{:,.0f} km, {:.0f} m/s of drag".format(extrap['length'], 1000*extrap['drag_dv'])
+        moved = float(np.mean([(reliable != nom['entry_reliable']) and flip for reliable, flip \
+            in zip(reliable_runs, changed)]))
+        text = "the extrapolation to {:.0f} km ({:s}) is a long grazing path in {:.0f}% of the runs, " \
+            "{:.0f}% of the runs change class with it".format(ENTRY_INTERFACE_HT, extrap_text, \
+            100*(1 - np.mean(reliable_runs)), 100*moved)
+        drivers.append({'name': 'extrapolation', 'z': 0.0, 'sigma': None, \
+            'across': float(1 - np.mean(reliable_runs)), 'moved': moved, 'text': text})
+
+    # The drivers which move the decision of the most runs first
+    drivers = [driver for driver in drivers if driver['moved'] > 0]
+    drivers = sorted(drivers, key=lambda d: (-d['moved'], d['z']))
+
+    # The trade-offs of the fit which spread the speed: the drag model and K, and the clocks
+    tradeoffs = []
+    bics = sorted([bic for _, bic in geo_traj.models.values()])
+    if len(bics) > 1 and (bics[1] - bics[0] < DIAGNOSIS_BIC_AMBIGUOUS):
+        tradeoffs.append("drag models within {:.1f} of BIC".format(bics[1] - bics[0]))
+    log_k_sigma = geo_traj.mc_sigma.get('log_coeffs')
+    if log_k_sigma and (log_k_sigma[0] > DIAGNOSIS_LOG_K_SIGMA):
+        tradeoffs.append("K spread {:.2f} dex".format(log_k_sigma[0]))
+    offset_sigma = geo_traj.mc_sigma.get('offsets')
+    if offset_sigma and (max(offset_sigma) > DIAGNOSIS_CLOCK_SIGMA):
+        tradeoffs.append("clock offsets spread {:.0f} ms ({:.1f} km along the track)".format( \
+            1000*max(offset_sigma), max(offset_sigma)*nominal['first']['speed']))
+
+    # The error of the shape of the density profile, which the formal uncertainty does not have
+    mc_speed = geo_traj.mc_sigma.get('entry', {}).get('speed')
+    formal_speed = geo_traj.formal_sigma.get('entry', {}).get('speed')
+    if geo_traj.density_shape_mc and (mc_speed is not None) and (formal_speed is not None) \
+        and (mc_speed > DIAGNOSIS_DENSITY_FACTOR*formal_speed):
+        tradeoffs.append("the MC spread of the {:.0f} km speed ({:.0f} m/s) is {:.0f} times the formal one " \
+            "({:.0f} m/s), from the error of the shape of the density profile".format(ENTRY_INTERFACE_HT, \
+            1000*mc_speed, mc_speed/formal_speed, 1000*formal_speed))
+
+    # The extrapolation from the first observed point to the entry interface, with K held
+    mc_first = geo_traj.mc_sigma.get('first', {}).get('speed')
+    if (mc_speed is not None) and (mc_first is not None) \
+        and (mc_speed > DIAGNOSIS_DENSITY_FACTOR*mc_first):
+        tradeoffs.append("the extrapolation to {:.0f} km takes the spread of the speed from {:.0f} m/s at " \
+            "the first observed point to {:.0f} m/s".format(ENTRY_INTERFACE_HT, 1000*mc_first, 1000*mc_speed))
+
+    limitations = dataLimitations(geo_traj)
+
+    # What would decide it
+    resolve = [remedy for _, _, remedy in limitations['limits']]
+    if drivers and (drivers[0]['name'] == 'speed_escape'):
+        margin = abs(entry['speed'] - speedDeficit(entry)['escape'])
+        resolve.insert(0, "a speed at {:.0f} km known to {:.0f} m/s (2 sigma from escape)".format( \
+            ENTRY_INTERFACE_HT, 1000*margin/2.0))
+    if any(['K spread' in t or 'drag models' in t for t in tradeoffs]):
+        resolve.append("the deceleration better constrained (a longer track or photometry)")
+    if any(['clock' in t for t in tradeoffs]):
+        resolve.append("better timing")
+    if any(['extrapolation' in t for t in tradeoffs]):
+        resolve.append("an earlier first point (a higher start of the track)")
+    if any(['density profile' in t for t in tradeoffs]):
+        resolve.append("a better model of the air density above the first observed point")
+
+    text = "MC runs split: " + ", ".join(["{:s} {:.0f}%".format(name, 100*frac) for name, frac in split])
+    if drivers:
+        text += "; driven by " + "; then ".join([d['text'] for d in drivers[:2]])
+    if tradeoffs:
+        text += "; fit trade-offs: " + ", ".join(tradeoffs)
+    if limitations['limits']:
+        text += "; data: " + ", ".join([t for _, t, _ in limitations['limits']])
+    else:
+        text += "; data: {:d} stations, {:.2f} s, {:d} points".format(limitations['n_stations'], \
+            limitations['duration'], limitations['n_points'])
+    if resolve:
+        text += "; would be decided by " + ", or ".join(resolve[:2])
+
+    return {'split': split, 'drivers': drivers, 'tradeoffs': tradeoffs, 'limitations': limitations, \
+        'resolve': resolve, 'primary': drivers[0]['name'] if drivers else None, 'text': text}
 
 
 
@@ -2541,6 +2804,13 @@ def interpretSolution(geo_traj):
         label = "artificial re-entry ({:s})".format(nom['orbit_class'])
     elif cls == 'artificial_deorbit':
         label = "artificial, possibly a controlled deorbit"
+    elif cls == 'artificial_meo':
+        where = "{:,.0f} km inside the Earth".format(-survival['min_ht']) if survival['min_ht'] < 0 \
+            else "at {:,.0f} km".format(survival['min_ht'])
+        label = ("artificial object with an MEO/GTO-like orbit; previous perigee in the atmosphere " \
+            "(possible deorbit, breakup or measurement problem): previous perigee {:s}, apogee {:,.0f} km, " \
+            "{:.1f}% ({:.3f} km/s) below escape").format(where, orbit['apogee_ht'], 100*deficit['fraction'], \
+            deficit['below'])
     elif cls == 'inconsistent':
         where = "{:,.0f} km inside the Earth".format(-survival['min_ht']) if survival['min_ht'] < 0 \
             else "at {:,.0f} km, below {:.0f} km".format(survival['min_ht'], SURVIVAL_MIN_HT)
@@ -2614,9 +2884,14 @@ def interpretSolution(geo_traj):
     _set('artificial_reentry', text, "{:s}; {:s}".format(short_class, short_apogee), \
         apogee_class=nom['orbit_class'], apogee_ht=orbit['apogee_ht'])
 
-    text = "{:s}; {:s} (criterion: did not survive, LEO or MEO apogee below {:,.0f} km)".format( \
-        survival_text, apogee_text, MEO_APOGEE_HT)
+    text = "{:s}; {:s} (criterion: did not survive, LEO apogee below {:,.0f} km)".format(survival_text, \
+        apogee_text, LEO_APOGEE_HT)
     _set('controlled_deorbit', text, "{:s}; {:s}".format(short_survival, short_apogee), \
+        apogee_ht=orbit['apogee_ht'])
+
+    text = "{:s}; {:s} (criterion: did not survive, MEO apogee between {:,.0f} and {:,.0f} km)".format( \
+        survival_text, apogee_text, LEO_APOGEE_HT, MEO_APOGEE_HT)
+    _set('artificial_meo', text, "{:s}; {:s}".format(short_survival, short_apogee), \
         apogee_ht=orbit['apogee_ht'])
 
     text = "{:s}; {:s} (criterion: survived or arrived from beyond 3 Earth Hill radii, apogee beyond the " \
@@ -2720,6 +2995,17 @@ def interpretSolution(geo_traj):
 
     for name in flags:
         flags[name]['applies'] = flags[name]['state'] == 'applies'
+        flags[name]['reason'] = ""
+        flags[name]['diagnosis'] = None
+
+    # Why the class or the flags are not decided
+    diagnosis = None
+    undetermined = [name for name in flags if flags[name]['state'] == 'undetermined']
+    if runs and ((cls == 'undetermined') or undetermined):
+        diagnosis = uncertaintyDiagnosis(geo_traj, nom, runs, class_fractions)
+        for name in undetermined:
+            flags[name]['reason'] = diagnosis['text']
+            flags[name]['diagnosis'] = diagnosis
 
     ### The interpretation ###
 
@@ -2755,7 +3041,7 @@ def interpretSolution(geo_traj):
             lines.append("A speed error this large is unusual for a meteor, an artificial object after an " \
                 "engine burn is also possible.")
 
-    if (class_fractions is not None) and (class_fraction < SURVIVAL_AGREEMENT):
+    if (class_fractions is not None) and (class_fraction < SURVIVAL_AGREEMENT) and (diagnosis is None):
         others = ["{:s} {:.0f}%".format(name, 100*frac) for name, frac in sorted(class_fractions.items(), \
             key=lambda x: -x[1]) if frac > 0]
         lines.append("Only {:.0f}% of the MC runs agree: {:s}.".format(100*class_fraction, ", ".join(others)))
@@ -2769,8 +3055,12 @@ def interpretSolution(geo_traj):
         'speed_deficit': deficit, 'speed_sigma': speed_sigma, 'lunar_hill': lunar_hill, \
         'lunar_hill_sigma': lunar_sigma, 'tidal_change': tidal, 'bound_fraction_entry': bound_fraction}
 
+    if (cls == 'undetermined') and (diagnosis is not None):
+        lines.append("Why: " + diagnosis['text'] + ".")
+
     interpretation = {'class': cls, 'label': label, 'class_fraction': class_fraction, \
-        'class_fractions': class_fractions, 'lines': lines, 'text': "\n".join(lines), 'values': values}
+        'class_fractions': class_fractions, 'lines': lines, 'text': "\n".join(lines), 'values': values, \
+        'diagnosis': diagnosis}
 
     return interpretation, flags
 
@@ -3873,6 +4163,12 @@ class GeocentricTrajectory(object):
                         flag['summary']))
                 else:
                     lines.append("  [ ] {:s}: no ({:s}{:s})".format(flag['title'], flag['short'], fraction))
+
+            # Why the undetermined ones are not decided, the drivers ranked by how close they are to the
+            #   boundary of the decision
+            diagnosis = rep['interpretation'].get('diagnosis')
+            if (state == 'undetermined') and names and (diagnosis is not None):
+                lines += self.diagnosisLines(diagnosis)
         lines.append("Flags apply if >= {:.0f}% of the MC runs meet the criterion, do not apply if <= " \
             "{:.0f}%, and are undetermined in between.".format(100*FLAG_APPLIES_FRACTION, \
             100*FLAG_NOT_FRACTION))
@@ -4224,6 +4520,38 @@ class GeocentricTrajectory(object):
         lines.append(reportFooter(getattr(self, 'solved_time', None)).rstrip("\n"))
 
         return "\n".join(lines) + "\n"
+
+
+
+    def diagnosisLines(self, diagnosis):
+        """ The lines of the report which say why the class or the flags are undetermined.
+
+        Arguments:
+            diagnosis: [dict] The diagnosis, from uncertaintyDiagnosis().
+
+        Return:
+            [list] Lines of the report.
+        """
+
+        lines = ["  Why undetermined:"]
+        lines.append("    MC runs split: " + ", ".join(["{:s} {:.0f}%".format(name, 100*frac) \
+            for name, frac in diagnosis['split']]))
+        for i, driver in enumerate(diagnosis['drivers'][:3]):
+            lines.append("    {:d}. {:s}".format(i + 1, driver['text']))
+        if diagnosis['tradeoffs']:
+            lines.append("    Fit trade-offs: " + ", ".join(diagnosis['tradeoffs']))
+        limits = diagnosis['limitations']
+        conv_text = "unknown" if limits['conv_angle'] is None else "{:.1f} deg".format(limits['conv_angle'])
+        text = "    Data: {:d} stations, convergence angle {:s}, {:.2f} s, {:d} points, {:.0f} arcsec " \
+            "across".format(limits['n_stations'], conv_text, limits['duration'], limits['n_points'], \
+            limits['rms_across'])
+        if limits['limits']:
+            text += " (limits: " + ", ".join([t for _, t, _ in limits['limits']]) + ")"
+        lines.append(text)
+        if diagnosis['resolve']:
+            lines.append("    Would be decided by: " + "; or ".join(diagnosis['resolve']))
+
+        return lines
 
 
 

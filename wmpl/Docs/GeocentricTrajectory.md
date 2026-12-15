@@ -294,10 +294,12 @@ orientation, the speed at 122 km of each class from the vis-viva equation:
    encounter) or through the air; otherwise a **possible natural capture**.
 7. It did not survive it: if the tides could have lifted the previous perigee within the last revolution, a
    **possible natural capture** with the apogee beyond the Moon, otherwise **undetermined**. Without such a
-   change: **artificial, possibly a controlled deorbit** if the orbit is LEO or MEO (apogee below 30,000 km), as
-   a natural object is never on such an orbit, a meteor would have to be slower than the escape speed by 9%
-   (1 km/s) or more, several times the systematic errors of the speeds of meteors, and an engine burn within
-   the last revolution lowers the perigee of a spacecraft into the air (as for Progress MS-31); otherwise a
+   change: **artificial, possibly a controlled deorbit** if the orbit is LEO, as an engine burn within the last
+   revolution lowers the perigee of a spacecraft into the air (as for Progress MS-31); **artificial object with
+   an MEO/GTO-like orbit; previous perigee in the atmosphere (possible deorbit, breakup or measurement
+   problem)** if it is MEO (apogee 2,000-30,000 km). A natural object is never on such orbits, and a meteor
+   would have to be slower than the escape speed by 9% (1 km/s) or more, several times the systematic errors of
+   the speeds of meteors. Otherwise a
    **physically inconsistent bound orbit**: "the previous perigee was N km inside the Earth, and no lunar or
    solar perturbation could change the orbit within the last revolution; most likely a heliocentric meteor
    whose speed is underestimated by X% (Y km/s below escape)", with Y the escape speed at 122 km minus the
@@ -307,10 +309,30 @@ orientation, the speed at 122 km of each class from the vis-viva equation:
 The interpretation of the report is the class of the nominal solution, with the fraction of the Monte Carlo
 runs of the same class. A geocentric object whose nominal class fewer than half of the runs share is
 **undetermined**, with the nominal class and the classes of the runs. In the pickle, `geo_traj.interpretation` has the class `'class'`, the label `'label'`,
-the lines `'lines'` and `'text'`, the fractions of all classes in the runs `'class_fractions'`, and the values
-the rules used `'values'`; `geo_traj.interpretation_class` is the class alone, one of `heliocentric`,
-`artificial_reentry`, `artificial_deorbit`, `natural_capture`, `lunar_ejecta`, `inconsistent` and
-`undetermined`.
+the lines `'lines'` and `'text'`, the fractions of all classes in the runs `'class_fractions'`, the values the
+rules used `'values'` and the diagnosis of an undetermined object `'diagnosis'` (below);
+`geo_traj.interpretation_class` is the class alone, one of `heliocentric`, `artificial_reentry`,
+`artificial_deorbit`, `artificial_meo`, `natural_capture`, `lunar_ejecta`, `inconsistent` and `undetermined`.
+
+### Why an object is undetermined
+
+When the class or a flag is undetermined, `uncertaintyDiagnosis()` says why, in the flag block of the report
+("Why undetermined") and in `geo_traj.flags[name]['reason']` and `['diagnosis']`:
+
+- the classes the Monte Carlo runs split between, with their fractions;
+- the quantities which drive the split, ranked by the fraction of the runs which change their class and are on
+  the other side of the boundary of the quantity: the speed at 122 km against the escape speed, the apogee
+  against 30,000 km (MEO) and against the orbit of the Moon, the previous perigee against 80 km, the closest
+  approach to the Moon against 3 lunar Hill radii, and whether the extrapolation to 122 km is a long grazing
+  path. Each is given with its Monte Carlo spread and its distance from the boundary in sigma;
+- the trade-offs of the fit: drag models within 6 of BIC, a spread of K above 0.3 dex, clock offsets which
+  spread by more than 10 ms, a spread of the 122 km speed more than three times the one at the first observed
+  point (from the extrapolation) or than the formal one (from the error of the shape of the density profile);
+- the limitations of the data: two stations, a convergence angle below 15 deg, a track shorter than 1 s, fewer
+  than 40 points, residuals above 120 arcsec across the motion, or one station with more than 60% of the
+  points;
+- what would decide it, e.g. "a speed at 122 km known to 36 m/s (2 sigma from escape)", "a third station",
+  "an earlier first point".
 
 ### The flags
 
@@ -326,7 +348,8 @@ departs from the straight line, stations rejected) apply or not.
 | :--- | :--- |
 | `viable_candidate` | VIABLE NATURAL GEOCENTRIC CANDIDATE: a possible natural capture or lunar ejecta, bound at 122 km |
 | `artificial_reentry` | an artificial re-entry, including a possible controlled deorbit |
-| `controlled_deorbit` | did not survive the previous perigee passage on a LEO or MEO orbit |
+| `controlled_deorbit` | did not survive the previous perigee passage on a LEO orbit |
+| `artificial_meo` | did not survive the previous perigee passage on a MEO orbit |
 | `natural_capture` | a possible natural capture |
 | `temporary_capture` | the capture criterion of Granvik et al. (2012) on the path back |
 | `lunar_ejecta` | possible lunar ejecta |
@@ -344,7 +367,8 @@ departs from the straight line, stations rejected) apply or not.
 | `stations_rejected` | stations rejected for large residuals |
 | `drag_at_limit` | K at the limit of its range |
 
-`geo_traj.flags` is a dictionary by flag name, in this order, with `'title'`, `'state'` (`'applies'`,
+`geo_traj.flags` is a dictionary by flag name, in this order, with `'reason'` and `'diagnosis'` for an
+undetermined flag (see above), `'title'`, `'state'` (`'applies'`,
 `'undetermined'` or `'does not apply'`), `'applies'`, `'mc_fraction'` (None without runs), `'summary'` (the
 criterion with the measured values, their spreads and the thresholds), `'short'` (the deciding numbers in a
 few words, as in the list of the flags which do not apply) and `'values'`, so a script can select the objects
