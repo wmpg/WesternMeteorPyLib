@@ -276,6 +276,12 @@ def testEarlierUnboundCountsOnlyThePathAboveTheAir():
     _, days = earlierUnbound(times, positions, velocities, 'left_hill', 0.0)
     assert days == 4.0
 
+    # Unbound only by the Moon three days before the entry
+    moon_dist = np.full(5, 1e6)
+    moon_dist[3] = 5000.0
+    _, days = earlierUnbound(times, positions, fast, 'limit', 0.0, moon_dist=moon_dist)
+    assert days is None
+
     # Beyond three Hill radii two days before the entry, on an excursion which came back
     far = positions.copy()
     far[2] = [3.5*HILL_RADIUS_EARTH, 0.0, 0.0]

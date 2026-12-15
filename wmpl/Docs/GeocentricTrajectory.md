@@ -373,8 +373,8 @@ departs from the straight line, stations rejected) apply or not.
 | `drag_at_limit` | K at the limit of its range |
 
 The runs of the density model are classified in the same way, and each flag of the report has a second line
-with their decision, which is not used, e.g. `with the density-model uncertainty: 62% of the runs (decision
-would be undetermined)` or `(same decision)`. The interpretation has the same line for the class, with the
+with their decision, which is not used, e.g. `with the density-model uncertainty: 62% of the runs, the decision
+would be: undetermined` or `..., the same decision`. The interpretation has the same line for the class, with the
 spread of the speed at 122 km with and without the density model.
 
 `geo_traj.flags` is a dictionary by flag name, in this order, with `'reason'` and `'diagnosis'` for an

@@ -1880,13 +1880,15 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     if (reason == 'limit') and one_revolution:
         reason = 'one_revolution'
 
-    # Whether the object was unbound or beyond three Hill radii of the Earth before, the criterion of a
-    #   capture of Granvik et al. (2012)
-    max_energy, earlier_days = earlierUnbound(times, positions, velocities, reason, t_entry)
-
-    # The closest point of the stored path, and the last close encounter
+    # The distances from the Moon along the stored path
     moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0)
     dist = np.linalg.norm(positions - moon, axis=1)
+
+    # Whether the object was unbound or beyond three Hill radii of the Earth before, the criterion of a
+    #   capture of Granvik et al. (2012)
+    max_energy, earlier_days = earlierUnbound(times, positions, velocities, reason, t_entry, moon_dist=dist)
+
+    # The closest point of the stored path, and the last close encounter
     i_closest = int(np.argmin(dist))
     closest = refineApproach(prop, jd_ref, times, positions, velocities, i_closest)
 
@@ -1905,7 +1907,7 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     out['min_lunar_radii'] = out['min_distance']/MOON_RADIUS
     out['min_lunar_hill'] = out['min_distance']/LUNAR_HILL_RADIUS
     out['close'] = bool(out['min_lunar_hill'] < ENCOUNTER_N_HILL)
-    out['n_close'] = len(state['minima'])
+    out['n_close'] = len(state['minima']) + (1 if reason == 'moon' else 0)
     out['closest_lunar_hill'] = closest[0]/LUNAR_HILL_RADIUS
     out['closest_days_before_entry'] = float(t_entry/86400.0 + jd_ref - closest[1])
     out['intersects'] = bool((closest[0] < MOON_RADIUS) or (reason == 'moon'))
@@ -1936,11 +1938,14 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
 
 
 
-def earlierUnbound(times, positions, velocities, end_reason, t_entry):
+def earlierUnbound(times, positions, velocities, end_reason, t_entry, moon_dist=None):
     """ Find whether the path propagated back from the entry interface was unbound from the Earth (a positive
         geocentric Keplerian energy) or beyond three Hill radii of the Earth. Only the points above the entry
         interface count, as the drag propagated backward in time through the air adds energy, as when the
-        backward path re-enters the atmosphere at an earlier perigee.
+        backward path re-enters the atmosphere at an earlier perigee. The energy of the points within
+        ENCOUNTER_N_HILL lunar Hill radii of the Moon does not count either, as the pull of the Moon there
+        makes the geocentric energy of an object which passes the Moon, or leaves its surface, positive for
+        a while.
 
     Arguments:
         times: [ndarray] Decreasing times of the path (s).
@@ -1948,6 +1953,10 @@ def earlierUnbound(times, positions, velocities, end_reason, t_entry):
         velocities: [ndarray] Velocities (km/s), shape (N, 3).
         end_reason: [str] Why the backward propagation stopped, 'left_hill' when it left three Hill radii.
         t_entry: [float] Time of the entry interface (s).
+
+    Keyword arguments:
+        moon_dist: [ndarray] Distances of the points from the Moon (km). None by default, in which case all
+            points count.
 
     Return:
         (max_energy, earlier_days):
@@ -1963,7 +1972,11 @@ def earlierUnbound(times, positions, velocities, end_reason, t_entry):
 
     max_energy = float(np.max(energies[above]))
 
-    earlier = np.where(((energies > 0) | (dist > 3*HILL_RADIUS_EARTH)) & above)[0]
+    unbound = energies > 0
+    if moon_dist is not None:
+        unbound &= np.asarray(moon_dist) >= ENCOUNTER_N_HILL*LUNAR_HILL_RADIUS
+
+    earlier = np.where((unbound | (dist > 3*HILL_RADIUS_EARTH)) & above)[0]
     if len(earlier):
         return max_energy, float((t_entry - times[earlier[0]])/86400.0)
 
@@ -3317,7 +3330,7 @@ def interpretSolution(geo_traj):
             text += " (the class would be decided)"
         speed = [q for q in density['quantities'] if q['name'] == 'speed_entry']
         if speed and (speed[0]['sigma'] is not None) and (speed[0]['sigma_density'] is not None):
-            text += "; the spread of the speed at {:.0f} km is {:.0f} m/s ({:.0f} m/s from the measurements " \
+            text += "; the spread of the speed at {:.0f} km is {:.1f} m/s ({:.1f} m/s from the measurements " \
                 "alone)".format(ENTRY_INTERFACE_HT, 1000*speed[0]['sigma_density'], 1000*speed[0]['sigma'])
         lines.append(text + ".")
 
@@ -3409,13 +3422,11 @@ def densitySensitivity(geo_traj, nom_class, flags):
 
         text = "with the density-model uncertainty: "
         if fraction is not None:
-            text += "{:.0f}% of the runs".format(100*fraction)
-        else:
-            text += state
+            text += "{:.0f}% of the runs, ".format(100*fraction)
         if state == flags[name]['state']:
-            text += " (same decision)"
+            text += "the same decision"
         else:
-            text += " (decision would be {:s})".format(state)
+            text += "the decision would be: {:s}".format(state)
 
         out['flags'][name] = {'mc_fraction': fraction, 'state': state, 'text': text}
 
