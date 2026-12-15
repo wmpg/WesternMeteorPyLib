@@ -22,7 +22,7 @@ from wmpl.Config import config
 from wmpl.Trajectory.GeocentricForces import DRAG_TOP_HT, GM_EARTH, J2_EARTH, J4_EARTH, MAX_ALONG_TRACK, \
     OMEGA_EARTH, R_EQ_EARTH, R_MEAN_EARTH, dragAccelerationScalar
 from wmpl.Utils.Math import hermiteInterpolate
-from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight
+from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight, jd2DynamicalTimeJDArray
 
 
 # Gravitational parameters of the Moon and the Sun (km^3/s^2), DE430
@@ -59,8 +59,8 @@ def thirdBodyPositions(jd_arr):
         Earth-centred inertial frame of date.
 
     Arguments:
-        jd_arr: [ndarray] Julian dates (TDB is taken as UTC, a difference of about a minute which is
-            negligible for the tides).
+        jd_arr: [ndarray] UTC Julian dates. The ephemeris is evaluated at the dynamical time (see
+            jd2DynamicalTimeJDArray()) and rotated to the frame of date at the UTC date.
 
     Return:
         (moon, sun):
@@ -70,14 +70,17 @@ def thirdBodyPositions(jd_arr):
 
     jpl_ephem_data = SPK.open(config.jpl_ephem_file)
 
+    jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
+    jd_dyn_arr = jd2DynamicalTimeJDArray(jd_arr)
+
     moon_list, sun_list = [], []
-    for jd in np.atleast_1d(jd_arr):
+    for jd, jd_dyn in zip(jd_arr, jd_dyn_arr):
 
         # The Earth and the Moon relative to the Earth-Moon barycentre, and the barycentre relative to the Sun
-        earth = jpl_ephem_data[3, 399].compute(jd)
-        moon = jpl_ephem_data[3, 301].compute(jd)
-        emb = jpl_ephem_data[0, 3].compute(jd)
-        sun = jpl_ephem_data[0, 10].compute(jd)
+        earth = jpl_ephem_data[3, 399].compute(jd_dyn)
+        moon = jpl_ephem_data[3, 301].compute(jd_dyn)
+        emb = jpl_ephem_data[0, 3].compute(jd_dyn)
+        sun = jpl_ephem_data[0, 10].compute(jd_dyn)
 
         moon_list.append(eciJ2000ToDate(jd, np.array(moon - earth)))
         sun_list.append(eciJ2000ToDate(jd, np.array(sun - emb - earth)))
@@ -141,7 +144,7 @@ def thirdBodyPositionsFast(jd_arr):
         between, which moves the Moon by about 10 m.
 
     Arguments:
-        jd_arr: [ndarray] Julian dates (TDB is taken as UTC).
+        jd_arr: [ndarray] UTC Julian dates, see thirdBodyPositions().
 
     Return:
         (moon, sun):
@@ -150,11 +153,12 @@ def thirdBodyPositionsFast(jd_arr):
     """
 
     jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
+    jd_dyn = jd2DynamicalTimeJDArray(jd_arr)
 
     jpl_ephem_data = SPK.open(config.jpl_ephem_file)
-    earth = jpl_ephem_data[3, 399].compute(jd_arr)
-    moon_j2000 = np.atleast_2d((jpl_ephem_data[3, 301].compute(jd_arr) - earth).T)
-    sun_j2000 = np.atleast_2d((jpl_ephem_data[0, 10].compute(jd_arr) - jpl_ephem_data[0, 3].compute(jd_arr) \
+    earth = jpl_ephem_data[3, 399].compute(jd_dyn)
+    moon_j2000 = np.atleast_2d((jpl_ephem_data[3, 301].compute(jd_dyn) - earth).T)
+    sun_j2000 = np.atleast_2d((jpl_ephem_data[0, 10].compute(jd_dyn) - jpl_ephem_data[0, 3].compute(jd_dyn) \
         - earth).T)
     jpl_ephem_data.close()
 

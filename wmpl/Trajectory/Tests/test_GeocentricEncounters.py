@@ -9,13 +9,13 @@ from __future__ import print_function, division, absolute_import
 
 import numpy as np
 
-from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions
+from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions, thirdBodyPositionsFast
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH, LUNAR_HILL_RADIUS, \
     MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, chooseEncounter, earlierUnbound, \
     encounterStatistics, moonEncounter
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, observeReentry, \
     propagatorFit
-from wmpl.Utils.TrajConversions import geodeticHeight
+from wmpl.Utils.TrajConversions import geodeticHeight, jd2DynamicalTimeJDArray
 
 
 # Julian date at which the synthetic objects are by the Moon
@@ -151,7 +151,7 @@ def testDecayingObjectHasNoCloseEncounter():
 
     # The orbit at the entry interface has its perigee inside the Earth, as after a deorbit burn, so the
     #   survival test is switched off to search for the close encounters
-    geo_traj = GeocentricTrajectory(traj, mc_runs=4, atmosphere=reentry.atmosphere, \
+    geo_traj = GeocentricTrajectory(traj, mc_runs=4, mc_runs_density=4, atmosphere=reentry.atmosphere, \
         drag_models=['constant'], find_survival=False, verbose=False).run()
 
     encounter = geo_traj.encounter
@@ -307,3 +307,21 @@ def testTheLastCloseEncounterOfEitherBoundIsChosen():
     assert chooseEncounter([_path('upper', 5.0, 4.0), _path('lower', 6.0, 12.0)])['bound'] == 'upper'
     assert chooseEncounter([_path('upper', 5.0, 4.0), _path('lower', 1.0, 12.0)])['bound'] == 'lower'
 
+
+
+
+def testTheMoonIsAtTheDynamicalTimeOfTheUtcDate():
+    """ The Moon is taken from the ephemeris at the dynamical time of a UTC date, about 69 s later in 2024,
+        which moves it by about 70 km. The fast table gives the same position.
+    """
+
+    jd_tt = jd2DynamicalTimeJDArray([JD_MOON])[0]
+    assert abs((jd_tt - JD_MOON)*86400.0 - 69.184) < 0.01
+
+    moon, _ = thirdBodyPositions([JD_MOON])
+    moon_fast, _ = thirdBodyPositionsFast([JD_MOON])
+    assert np.linalg.norm(moon[0] - moon_fast[0]) < 0.05
+
+    # Evaluated at the UTC date, the Moon would be about 70 km away
+    moon_utc, _ = thirdBodyPositions([JD_MOON - (jd_tt - JD_MOON)])
+    assert 40.0 < np.linalg.norm(moon[0] - moon_utc[0]) < 100.0

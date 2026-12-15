@@ -60,8 +60,8 @@ def testSolverRecoversTheOrbitOfADecayingObject(tmp_path):
     # The orbit at the entry interface has its perigee inside the Earth, as after a deorbit burn, so the
     #   survival test is switched off to propagate back to the previous apogee
     reentry = GeocentricReentry(10.0, 20.0, 80.0, 3.0, 7.6, 0.005)
-    geo_traj, truth, clock_offsets = solveReentry(reentry, 2, mc_runs=4, drag_models=['constant'], \
-        find_survival=False)
+    geo_traj, truth, clock_offsets = solveReentry(reentry, 2, mc_runs=4, mc_runs_density=4, \
+        drag_models=['constant'], find_survival=False)
 
     entry = geo_traj.nominal['entry']
     assert abs(entry['speed'] - truth['speed']) < 4*geo_traj.formal_sigma['entry']['speed']
