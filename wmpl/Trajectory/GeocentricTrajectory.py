@@ -2786,8 +2786,11 @@ def classifySolution(solution, geocentric, artificial=True):
     passage = (survival is not None) and (survival['survived'] is not None)
 
     # A close encounter after the arrival from beyond three Hill radii, on the path of the survival test
-    #   which ends at the arrival, or on the longer backward path
-    recent = (survival is not None) and (survival['moon_lunar_hill'] < ENCOUNTER_PRIORITY_N_HILL)
+    #   which ends at the arrival, or on the longer backward path, and more recent than the time the longer
+    #   path was last unbound
+    unbound_days = encounter.get('earlier_unbound_days') if encounter is not None else None
+    recent = (survival is not None) and (survival['moon_lunar_hill'] < ENCOUNTER_PRIORITY_N_HILL) \
+        and ((unbound_days is None) or (survival['moon_days'] < unbound_days))
     if (encounter is not None) and encounter['close'] \
         and (encounter['min_lunar_hill'] < ENCOUNTER_PRIORITY_N_HILL):
         recent = recent or (encounter['earlier_unbound_days'] is None) \
