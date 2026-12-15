@@ -22,7 +22,7 @@ from wmpl.Config import config
 from wmpl.Trajectory.GeocentricForces import DRAG_TOP_HT, GM_EARTH, J2_EARTH, J4_EARTH, MAX_ALONG_TRACK, \
     OMEGA_EARTH, R_EQ_EARTH, R_MEAN_EARTH, dragAccelerationScalar
 from wmpl.Utils.Math import hermiteInterpolate
-from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight, jd2DynamicalTimeJD
+from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight, jd2DynamicalTimeJDArray
 
 
 # Gravitational parameters of the Moon and the Sun (km^3/s^2), DE430
@@ -54,36 +54,13 @@ MIN_STEP = 1e-3
 
 
 
-def ephemerisJD(jd_arr):
-    """ The dynamical time Julian dates at which the ephemeris is evaluated, from UTC Julian dates. TT is used
-        for TDB, which differs from it by less than 2 ms. The leap seconds are those of the first and the last
-        date, or of each date if they differ.
-
-    Arguments:
-        jd_arr: [ndarray] UTC Julian dates.
-
-    Return:
-        [ndarray] Dynamical time Julian dates.
-    """
-
-    jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
-    offset_beg = jd2DynamicalTimeJD(np.min(jd_arr)) - np.min(jd_arr)
-    offset_end = jd2DynamicalTimeJD(np.max(jd_arr)) - np.max(jd_arr)
-
-    if offset_beg == offset_end:
-        return jd_arr + offset_beg
-
-    return np.array([jd2DynamicalTimeJD(jd) for jd in jd_arr])
-
-
-
 def thirdBodyPositions(jd_arr):
     """ Compute the positions of the Moon and the Sun relative to the Earth from the DE430 ephemeris, in the
         Earth-centred inertial frame of date.
 
     Arguments:
         jd_arr: [ndarray] UTC Julian dates. The ephemeris is evaluated at the dynamical time (see
-            ephemerisJD()) and rotated to the frame of date at the UTC date.
+            jd2DynamicalTimeJDArray()) and rotated to the frame of date at the UTC date.
 
     Return:
         (moon, sun):
@@ -94,7 +71,7 @@ def thirdBodyPositions(jd_arr):
     jpl_ephem_data = SPK.open(config.jpl_ephem_file)
 
     jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
-    jd_dyn_arr = ephemerisJD(jd_arr)
+    jd_dyn_arr = jd2DynamicalTimeJDArray(jd_arr)
 
     moon_list, sun_list = [], []
     for jd, jd_dyn in zip(jd_arr, jd_dyn_arr):
@@ -176,7 +153,7 @@ def thirdBodyPositionsFast(jd_arr):
     """
 
     jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
-    jd_dyn = ephemerisJD(jd_arr)
+    jd_dyn = jd2DynamicalTimeJDArray(jd_arr)
 
     jpl_ephem_data = SPK.open(config.jpl_ephem_file)
     earth = jpl_ephem_data[3, 399].compute(jd_dyn)

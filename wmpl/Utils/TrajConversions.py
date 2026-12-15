@@ -362,6 +362,29 @@ def jd2DynamicalTimeJD(jd):
 
 
 
+def jd2DynamicalTimeJDArray(jd_arr):
+    """ Converts UTC Julian dates to dynamical time (Terrestrial Time, TT) Julian dates, as
+        jd2DynamicalTimeJD() for each date. The leap seconds are those of the first and the last date, or of
+        each date if they differ, so a long series is converted at once.
+
+    Arguments:
+        jd_arr: [ndarray] Julian dates.
+
+    Return:
+        [ndarray] Dynamical time Julian dates.
+    """
+
+    jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
+    offset_beg = jd2DynamicalTimeJD(np.min(jd_arr)) - np.min(jd_arr)
+    offset_end = jd2DynamicalTimeJD(np.max(jd_arr)) - np.max(jd_arr)
+
+    if offset_beg == offset_end:
+        return jd_arr + offset_beg
+
+    return np.array([jd2DynamicalTimeJD(jd) for jd in jd_arr])
+
+
+
 def LST2LongitudeEast(julian_date, LST):
     """ Convert Julian date and Local Sidereal Time to east longitude. 
     

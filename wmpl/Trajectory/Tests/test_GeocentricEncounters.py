@@ -9,14 +9,13 @@ from __future__ import print_function, division, absolute_import
 
 import numpy as np
 
-from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, ephemerisJD, thirdBodyPositions, \
-    thirdBodyPositionsFast
+from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions, thirdBodyPositionsFast
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH, LUNAR_HILL_RADIUS, \
     MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, chooseEncounter, earlierUnbound, \
     encounterStatistics, moonEncounter
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, observeReentry, \
     propagatorFit
-from wmpl.Utils.TrajConversions import geodeticHeight
+from wmpl.Utils.TrajConversions import geodeticHeight, jd2DynamicalTimeJDArray
 
 
 # Julian date at which the synthetic objects are by the Moon
@@ -316,7 +315,7 @@ def testTheMoonIsAtTheDynamicalTimeOfTheUtcDate():
         which moves it by about 70 km. The fast table gives the same position.
     """
 
-    jd_tt = ephemerisJD([JD_MOON])[0]
+    jd_tt = jd2DynamicalTimeJDArray([JD_MOON])[0]
     assert abs((jd_tt - JD_MOON)*86400.0 - 69.184) < 0.01
 
     moon, _ = thirdBodyPositions([JD_MOON])
