@@ -2368,6 +2368,32 @@ def entryBoundState(solution, bound):
 
 
 
+def boundAtEntry(solution, bound):
+    """ Whether a solution is bound at the entry interface under one bound of the speed there. The lower bound
+        keeps the energy of the first observed point, so without its state (its path without the drag does
+        not reach the entry interface, as for a low orbit, or the fitted path is not available there) the
+        first observed point decides. Without the fitted state, the solution is unbound under the upper bound,
+        as the propagation back through the air only adds energy.
+
+    Arguments:
+        solution: [dict] Quantities of a solution, from solutionQuantities().
+        bound: [str] 'upper' or 'lower', see entryBoundState().
+
+    Return:
+        [bool] True if bound.
+    """
+
+    entry = entryBoundState(solution, bound)
+    if entry is not None:
+        return bool(entry['bound'])
+
+    if bound == 'lower':
+        return bool(solution['first']['bound'])
+
+    return False
+
+
+
 def boundView(solution, bound):
     """ A solution with the state at the entry interface and the previous apogee of one bound of the speed
         there as 'entry' and 'apogee', see entryBoundState().
@@ -2810,9 +2836,7 @@ def runGeocentric(res, bound='lower'):
         and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)):
         return True
 
-    entry = entryBoundState(res, bound)
-
-    return (entry is not None) and entry['bound']
+    return boundAtEntry(res, bound)
 
 
 
@@ -3811,8 +3835,7 @@ def routingDecision(geo_traj):
     for bound, key in [('lower', 'bound_fraction_entry'), ('upper', 'bound_fraction_entry_upper')]:
         fractions[bound] = out[key]
         if fractions[bound] is None:
-            entry = entryBoundState(nominal, bound)
-            fractions[bound] = 1.0 if (entry is not None) and entry['bound'] else 0.0
+            fractions[bound] = float(boundAtEntry(nominal, bound))
 
     out['geocentric'] = bool(fractions['lower'] >= ROUTING_BOUND_FRACTION)
     out['geocentric_upper'] = bool(fractions['upper'] >= ROUTING_BOUND_FRACTION)
@@ -3821,6 +3844,8 @@ def routingDecision(geo_traj):
         if not out['geocentric_upper']:
             out['reason'] = "bound under the lower speed bound, unbound under the upper bound at the entry " \
                 "interface"
+            if nominal['entry_status'] == 'diverged':
+                out['reason'] += " (the propagation back to it diverged)"
         if fractions['upper'] < 1:
             out['flag'] = "heliocentric solution possible: {:.0f}% of MC runs unbound under the upper speed " \
                 "bound".format(100*(1 - fractions['upper']))
@@ -3917,11 +3942,10 @@ def monteCarloStatistics(results, nominal, encounter_searched, survival_searched
 
     out['unbound_fraction_first'] = float(np.mean([not res['first']['bound'] for res in results]))
 
-    # Runs whose path does not reach the entry interface or diverged on the way count as unbound there, as the
-    #   propagation back through the air only adds energy
+    # Runs whose path does not reach the entry interface or diverged on the way count as unbound there under
+    #   the upper bound, as the propagation back through the air only adds energy (see boundAtEntry())
     for key, bound in [('unbound_fraction', 'lower'), ('unbound_fraction_upper', 'upper')]:
-        out[key] = float(np.mean([(entryBoundState(res, bound) is None) \
-            or (not entryBoundState(res, bound)['bound']) for res in results]))
+        out[key] = float(np.mean([not boundAtEntry(res, bound) for res in results]))
 
     # Standard deviations, circular for the angles, and the 95% confidence intervals around the nominal values
     sigma = out['sigma']

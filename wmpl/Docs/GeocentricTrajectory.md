@@ -561,8 +561,9 @@ decelerate strongly:
    lower bound of the speed there, without the drag above the first observed point (the nominal solution decides
    without Monte Carlo runs). This bound is nearly unbiased for ablating meteoroids, while the upper bound (K held
    at the first observed point) sent 8 of 140 synthetic near-escape lunar ejecta, bound in truth, to the normal
-   pipeline. The lower bound is bound whenever the first observed point is, so every object bound there goes to
-   the geocentric pipeline. An object bound under the lower bound and unbound under the upper bound has the reason
+   pipeline. The lower bound keeps the energy of the first observed point, which also decides when its path does
+   not reach 122 km (a low orbit) or the fitted path diverged on the way back, so every object bound at the first
+   observed point goes to the geocentric pipeline. An object bound under the lower bound and unbound under the upper bound has the reason
    "bound under the lower speed bound, unbound under the upper bound", and the flag "heliocentric solution
    possible" with the fraction of the runs unbound under the upper bound. Its class is undetermined unless it is
    physically inconsistent (see [What the object is](#what-the-object-is)).
