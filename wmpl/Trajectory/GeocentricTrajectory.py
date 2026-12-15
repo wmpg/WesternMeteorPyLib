@@ -3622,7 +3622,7 @@ class GeocentricTrajectory(object):
         args = [(self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, \
             self.fit.ablation_shape, self.fit.fit_offsets, self.fit.params, self.fit.station_sigma, seed, \
             self.find_apogee and self.propagated_back, t_first, t_last, shape_ref_ht, encounter, \
-            self.survival is not None) for seed in range(self.mc_runs)]
+            self.find_survival) for seed in range(self.mc_runs)]
 
         if self.cores > 1:
             with multiprocessing.get_context('spawn').Pool(self.cores) as pool:
@@ -3636,7 +3636,10 @@ class GeocentricTrajectory(object):
         if self.encounter is not None:
             self.encounter_mc = encounterStatistics([res['encounter'] for res in self.mc_results \
                 if 'encounter' in res])
-        if self.survival is not None:
+
+        # Each run with a bound state at the entry interface has its own survival test, also when the nominal
+        #   state is unbound
+        if self.find_survival:
             self.survival_mc = survivalStatistics([res['survival'] for res in self.mc_results \
                 if res.get('survival') is not None])
         if not self.mc_results:
