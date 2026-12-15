@@ -144,17 +144,24 @@ def testStationsCarryingTheTrackAreKept():
 
 
 
-def routedTrajectory(speed_first, speed_entry, length=100.0, bound_fraction=None, consistent=True):
+def routedTrajectory(speed_first, speed_entry, speed_lower=None, length=100.0, bound_fraction=None, \
+    bound_fraction_upper=None, consistent=True):
     """ A solved trajectory with the given speeds at the first observed point at 80 km and at the entry
         interface, for the routing.
 
     Arguments:
         speed_first: [float] Speed at the first observed point (km/s).
-        speed_entry: [float] Speed at the entry interface (km/s), or None if the propagation diverged.
+        speed_entry: [float] Speed at the entry interface, the upper bound with K held (km/s), or None if the
+            propagation diverged.
 
     Keyword arguments:
+        speed_lower: [float] The lower bound of the speed at the entry interface, without the drag above the
+            first observed point (km/s). None by default, in which case it is speed_entry.
         length: [float] Length of the extrapolation (km). 100 by default.
-        bound_fraction: [float] Fraction of the Monte Carlo runs bound at both points, None without them.
+        bound_fraction: [float] Fraction of the Monte Carlo runs bound at the first observed point and at the
+            entry interface under the lower bound, None without them.
+        bound_fraction_upper: [float] Fraction of the runs bound at the entry interface under the upper bound.
+            None by default, in which case it is bound_fraction.
         consistent: [bool] The fit agrees with the straight-line solution. True by default.
 
     Return:
@@ -167,14 +174,20 @@ def routedTrajectory(speed_first, speed_entry, length=100.0, bound_fraction=None
         pos = np.array([6378.137 + height, 0.0, 0.0])
         return stateQuantities(pos, np.array([-1.0, speed, 0.0])*speed/np.sqrt(1 + speed**2), JD_TEST)
 
-    entry = _state(speed_entry, 122.0) if speed_entry is not None else None
-    geo_traj.nominal = {'first': _state(speed_first, 80.0), 'entry': entry, \
-        'entry_status': 'ok' if entry is not None else 'diverged', \
+    entry, lower = None, None
+    if speed_entry is not None:
+        entry = _state(speed_entry, 122.0)
+        lower = _state(speed_lower if speed_lower is not None else speed_entry, 122.0)
+
+    geo_traj.nominal = {'first': _state(speed_first, 80.0), 'entry': entry, 'entry_upper': entry, \
+        'entry_lower': lower, 'entry_status': 'ok' if entry is not None else 'diverged', \
         'extrapolation': {'length': length, 'duration': 10.0, 'drag_dv': 0.05}}
 
     if bound_fraction is not None:
         geo_traj.unbound_fraction = 1.0 - bound_fraction
         geo_traj.unbound_fraction_first = 1.0 - bound_fraction
+        geo_traj.unbound_fraction_upper = 1.0 - (bound_fraction_upper if bound_fraction_upper is not None \
+            else bound_fraction)
 
     geo_traj.straight_check = {'consistent': consistent, 'v_avg_fit': speed_first, \
         'v_avg_straight': speed_first if consistent else 0.5*speed_first}
@@ -196,8 +209,8 @@ def testRoutingByTheGeocentricSolution():
 
     # Bound, most Monte Carlo runs bound at the entry interface
     bound = routedTrajectory(10.5, 10.6, bound_fraction=0.8)
-    assert bound['geocentric']
-    assert bound['flag'] == "heliocentric solution possible: 20% of MC runs unbound"
+    assert bound['geocentric'] and bound['geocentric_upper']
+    assert bound['flag'] == "heliocentric solution possible: 20% of MC runs unbound under the upper speed bound"
 
     # Bound at the first point, but most runs unbound at the entry interface
     likely = routedTrajectory(10.9, 11.2, bound_fraction=0.1)
@@ -218,6 +231,29 @@ def testRoutingByTheGeocentricSolution():
     # A fit which departs from the straight line
     departed = routedTrajectory(10.5, 10.6, bound_fraction=1.0, consistent=False)
     assert (not departed['geocentric']) and ("departs from the straight-line" in departed['reason'])
+
+
+
+def testRoutingOnTheLowerSpeedBound():
+    """ A near-escape object which is bound at the entry interface under the lower bound of the speed there
+        (no drag above the first observed point) and unbound under the upper bound (K held at the first
+        observed point) goes to the geocentric pipeline, with the decision of the upper bound reported.
+    """
+
+    # The escape speed at 122 km is about 11.07 km/s
+    split = routedTrajectory(10.95, 11.10, speed_lower=11.05, bound_fraction=1.0, bound_fraction_upper=0.2)
+    assert split['geocentric'] and (not split['geocentric_upper'])
+    assert split['reason'] == "bound under the lower speed bound, unbound under the upper bound at the entry " \
+        "interface"
+    assert split['flag'] == "heliocentric solution possible: 80% of MC runs unbound under the upper speed bound"
+    assert (split['bound_fraction_entry'] == 1.0) and (abs(split['bound_fraction_entry_upper'] - 0.2) < 1e-9)
+
+    # The same without Monte Carlo runs
+    nominal = routedTrajectory(10.95, 11.10, speed_lower=11.05)
+    assert nominal['geocentric'] and (not nominal['geocentric_upper'])
+
+    # Unbound under both bounds
+    assert not routedTrajectory(10.95, 11.20, speed_lower=11.10)['geocentric']
 
 
 

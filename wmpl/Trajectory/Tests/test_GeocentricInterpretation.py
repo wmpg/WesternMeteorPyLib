@@ -8,14 +8,19 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
-from wmpl.Trajectory.GeocentricTrajectory import FLAG_TITLES, SURVIVAL_MIN_HT, GeocentricTrajectory, \
-    apogeeClass, classifySolution, flagState, lowerBoundUsed, previousPerigee, stateQuantities
+import numpy as np
+
+from wmpl.Trajectory.GeocentricTrajectory import FLAG_TITLES, MC_RUNS_DENSITY, SURVIVAL_MIN_HT, \
+    GeocentricTrajectory, apogeeClass, boundDecisions, boundState, classifySolution, flagState, \
+    lowerBoundUsed, previousPerigee, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, makeDecay, \
     makeInterpretationCase, observeReentry, propagatorFit
 
 
 # Julian date of the tests
 JD_TEST = 2460600.25
+
+
 
 def testDecayingOrbitsSurviveThePreviousPerigee():
     """ A decaying low orbit and a decaying transfer orbit passed their previous perigee at about 110 km, so
@@ -133,11 +138,75 @@ def testFlagStatesFromTheMonteCarloFraction():
 
 
 
+def testClassUnderBothSpeedBounds():
+    """ An object bound under the lower bound of the speed at the entry interface and unbound under the upper
+        bound is classified from the lower bound, and is a heliocentric meteor under the upper bound, so the
+        two decide differently. A physically inconsistent bound orbit under the lower bound says the same as
+        the upper bound, a heliocentric meteor. A flag is undetermined when the two bounds decide it
+        differently.
+    """
+
+    def _survival(min_ht):
+        return {'end_reason': 'atmosphere', 'survived': min_ht >= SURVIVAL_MIN_HT, 'min_ht': min_ht, \
+            'perigee_change': 1.0, 'lunar_close': False, 'moon_lunar_hill': 10.0}
+
+    def _solution(apogee_ht, perigee_ht, min_ht):
+        pos, vel = entryOnOrbit(apogee_ht, perigee_ht, JD_TEST)
+        lower = stateQuantities(pos, vel, JD_TEST)
+        upper = stateQuantities(pos, 1.05*vel, JD_TEST)
+        return {'first': lower, 'entry': upper, 'entry_upper': upper, 'entry_lower': lower, \
+            'survival': _survival(min_ht), 'encounter': None, 'apogee': None, 'apogee_upper': None, \
+            'apogee_lower': None, 'extrapolation': {'length': 100.0, 'drag_dv': 0.02, 'duration': 10.0}, \
+            'coeffs': [0.05]}
+
+    # A natural capture under the lower bound, unbound under the upper bound
+    far = _solution(900000.0, 50.0, 1000.0)
+    assert far['entry_lower']['bound'] and (not far['entry_upper']['bound'])
+    lower, upper, split = boundDecisions(far, True, False)
+    assert split and (lower['class'] == 'natural_capture') and (upper['class'] == 'heliocentric')
+    assert lower['criteria']['viable_candidate'] and (not upper['criteria']['viable_candidate'])
+
+    # Both bound
+    both = dict(far, entry=far['entry_lower'], entry_upper=far['entry_lower'])
+    lower, upper, split = boundDecisions(both, True, True)
+    assert (not split) and (lower is upper) and (lower['class'] == 'natural_capture')
+
+    # Routed geocentric under the upper bound by the runs, with the nominal state unbound under it: the class is
+    #   from the lower bound, which the path back is from
+    lower, upper, split = boundDecisions(far, True, True)
+    assert (not split) and (lower['class'] == 'natural_capture')
+
+    # Physically inconsistent under the lower bound
+    high = _solution(80000.0, -4000.0, -4000.0)
+    lower, upper, split = boundDecisions(high, True, False)
+    assert split and (lower['class'] == 'inconsistent') and (upper is lower)
+
+    assert boundState(1.0, 0.0) == ('undetermined', True)
+    assert boundState(1.0, 0.95) == ('applies', False)
+    assert boundState(0.0, 0.05) == ('does not apply', False)
+
+
+
+def testDensityModelRunsAreThirtyByDefault():
+    """ The density model has 30 Monte Carlo runs by default, whatever the number of the runs of the
+        measurements, the number given otherwise, and none when it is switched off or without runs.
+    """
+
+    assert MC_RUNS_DENSITY == 30
+    assert GeocentricTrajectory(None, mc_runs=100, verbose=False).densityRuns() == 30
+    assert GeocentricTrajectory(None, mc_runs=10, verbose=False).densityRuns() == 30
+    assert GeocentricTrajectory(None, mc_runs=100, mc_runs_density=5, verbose=False).densityRuns() == 5
+    assert GeocentricTrajectory(None, mc_runs=100, density_shape_mc=False, verbose=False).densityRuns() == 0
+    assert GeocentricTrajectory(None, mc_runs=0, verbose=False).densityRuns() == 0
+
+
+
 def solveCase(traj, **kwargs):
     """ Solve a synthetic case with few Monte Carlo runs. """
 
     traj.run()
-    options = {'mc_runs': 4, 'drag_models': ['constant'], 'encounter_days': 60.0, 'verbose': False}
+    options = {'mc_runs': 4, 'mc_runs_density': 4, 'drag_models': ['constant'], 'encounter_days': 60.0, \
+        'verbose': False}
     options.update(kwargs)
 
     return GeocentricTrajectory(traj, **options).run()
@@ -211,6 +280,10 @@ def testLowAndTransferOrbitDecaysAreArtificial():
         assert geo_traj.interpretation_class == 'artificial_reentry'
         assert geo_traj.survival['survived']
 
+        # An artificial object keeps the fitted state at the entry interface, with K held
+        assert (geo_traj.entry_bound == 'upper') and (geo_traj.entry_systematic is None)
+        assert geo_traj.nominal['entry'] is geo_traj.nominal['entry_upper']
+
 
 
 def testNaturalCaptureAndLunarEjecta():
@@ -234,5 +307,54 @@ def testNaturalCaptureAndLunarEjecta():
     assert geo_traj.flags['lunar_ejecta']['state'] != 'does not apply'
 
     # The lower bound of the speed at the entry interface, from which the path back can also be analysed
-    assert geo_traj.nominal['entry_lower']['speed'] <= geo_traj.nominal['entry']['speed']
+    lower, upper = geo_traj.nominal['entry_lower'], geo_traj.nominal['entry_upper']
+    assert lower['speed'] <= upper['speed']
     assert lowerBoundUsed(geo_traj.nominal) and ('upper' in geo_traj.encounter['bounds'])
+
+    # The reported state of a natural object is the lower bound, with the difference of the upper bound as the
+    #   systematic uncertainty, and the spread of the runs is the one of the lower bound
+    assert (geo_traj.entry_bound == 'lower') and (geo_traj.nominal['entry'] is lower)
+    assert abs(geo_traj.entry_systematic['speed'] - (upper['speed'] - lower['speed'])) < 1e-12
+    speeds = [res['entry_lower']['speed'] for res in geo_traj.mc_results if res['entry_lower'] is not None]
+    assert abs(geo_traj.mc_sigma['entry']['speed'] - np.std(speeds)) < 1e-12
+    text = geo_traj.reportText()
+    assert "Nominal: the lower bound of the speed" in text
+    assert "{:.5f}".format(lower['speed']) in text
+    assert "(systematic +{:.5f})".format(upper['speed'] - lower['speed']) in text
+
+
+
+def testNearEscapeEjectaIsRoutedOnTheLowerSpeedBound():
+    """ A synthetic lunar ejecta, bound at 11.024 km/s at the entry interface, whose K grows threefold over
+        the visible track, comes out above the escape speed under the upper bound of the speed there (K held
+        at the first observed point), which sent it to the heliocentric pipeline. Under the lower bound (no
+        drag above the first observed point) it is bound, so it is routed geocentric, and as the two bounds
+        decide differently it is undetermined, with the reason.
+    """
+
+    # The state at the entry interface of the lunar ejecta of seed 607 of the fourth bench
+    reentry = GeocentricReentry(-22.877122933040948, -110.60108855242125, 100.25822395903435, \
+        5.617775431741131, 11.024384537632644, 0.05559404435373361, coeff_end=3.0, \
+        jd_entry=2460701.3549613324, density_along_track=True, visible_beg_ht=100.0, \
+        max_duration=3.354738459732825)
+    traj, _, _ = observeReentry(reentry, 6, 607)
+    geo_traj = solveCase(traj, find_encounters=False)
+
+    upper, lower = geo_traj.nominal['entry_upper'], geo_traj.nominal['entry_lower']
+    assert (not upper['bound']) and lower['bound']
+    assert abs(lower['speed'] - 11.024384537632644) < abs(upper['speed'] - 11.024384537632644)
+
+    routing = geo_traj.routing
+    assert routing['geocentric'] and (not routing['geocentric_upper'])
+    assert routing['reason'].startswith("bound under the lower speed bound, unbound under the upper bound")
+
+    assert geo_traj.interpretation_class == 'undetermined'
+    assert "bound under the lower speed bound, unbound under the upper bound" in geo_traj.interpretation['label']
+    flag = geo_traj.flags['viable_candidate']
+    assert (flag['state'] == 'undetermined') and (flag['mc_fraction'] == 1.0) and (flag['mc_fraction_upper'] == 0)
+    assert "unbound under the upper bound" in flag['bounds']
+    assert geo_traj.flags['heliocentric']['state'] == 'undetermined'
+
+    # The reported state is the lower bound, with the upper bound as the systematic uncertainty
+    assert (geo_traj.entry_bound == 'lower') and (geo_traj.entry_systematic['speed'] > 0)
+    assert "speed bounds: applies under the lower speed bound" in geo_traj.reportText()

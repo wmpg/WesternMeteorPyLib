@@ -142,6 +142,9 @@ DENSITY_NODE_SPACING = 200.0
 # Number of Monte Carlo runs
 MC_RUNS = 100
 
+# Number of the Monte Carlo runs of the density model, which are only reported
+MC_RUNS_DENSITY = 30
+
 # Standard deviation of the change of the air density per 20 km of height (a change of the scale height)
 #   drawn in each Monte Carlo run, the uncertainty of the shape of the MSIS profile
 DENSITY_SHAPE_SIGMA = 0.15
@@ -288,6 +291,10 @@ FLAG_NOT_FRACTION = 0.1
 # Classes of the interpretation of an object, for scripts
 INTERPRETATION_CLASSES = ['heliocentric', 'artificial_reentry', 'artificial_deorbit', 'artificial_meo', \
     'natural_capture', 'lunar_ejecta', 'inconsistent', 'undetermined']
+
+# The classes of the artificial objects, whose state at the entry interface is the fitted one (K held at its
+#   value at the first observed point), while the one of the other objects is the lower bound of the speed
+ARTIFICIAL_CLASSES = ['artificial_reentry', 'artificial_deorbit', 'artificial_meo']
 
 # Limits of the data and of the fit which the diagnosis of an undetermined object reports: the smallest
 #   convergence angle (deg), the shortest track (s), the fewest points, the largest residual across the motion
@@ -1520,9 +1527,11 @@ def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
     Return:
         [dict] 'first', 'entry' and 'apogee' from stateQuantities() (the entry and the apogee are None if
             the fitted path does not reach the entry interface, its propagation diverged, or the orbit is
-            unbound), 'entry_lower', the lower bound of the state at the entry interface from
-            lowerBoundEntry() (None without the entry), 'last' and 'lowest', the last and the lowest observed
-            points (None without t_last), 'extrapolation' from extrapolationQuantities() (None if the entry interface is not reached),
+            unbound), the fitted state at the entry interface 'entry_upper' (the upper bound of its speed, the
+            same as 'entry'), the lower bound from lowerBoundEntry() 'entry_lower' (None without the entry),
+            the previous apogees from each bound 'apogee_upper' and 'apogee_lower', 'last' and 'lowest', the
+            last and the lowest observed points (None without t_last), 'extrapolation' from
+            extrapolationQuantities() (None if the entry interface is not reached),
             'entry_status' ('ok', 'not reached' or 'diverged'), the ballistic coefficients 'coeffs'
             (m^2/kg), the time of their change 't_switch' (s, or None) and the fitted timing offsets of the
             stations 'offsets' (s).
@@ -1534,8 +1543,8 @@ def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
 
     pos_first, vel_first = fit.stateAt(t_first)
     out = {'first': stateQuantities(pos_first, vel_first, jd_ref + t_first/86400.0), 'entry': None, \
-        'entry_lower': None, 'apogee': None, 'last': None, 'lowest': None, 'extrapolation': None, \
-        'entry_status': 'not reached', \
+        'entry_upper': None, 'entry_lower': None, 'apogee': None, 'apogee_upper': None, 'apogee_lower': None, \
+        'last': None, 'lowest': None, 'extrapolation': None, 'entry_status': 'not reached', \
         'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], 't_switch': fit.switchTime(fit.params), \
         'offsets': [float(x) for x in fit.unpack(fit.params)[3]]}
 
@@ -1564,18 +1573,44 @@ def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
 
     out['entry_status'] = 'ok'
     out['entry'] = stateQuantities(pos_entry, vel_entry, jd_ref + t_entry/86400.0)
+    out['entry_upper'] = out['entry']
 
     # The lower bound of the speed at the entry interface, without the drag above the first observed point
     lower = lowerBoundEntry(fit, t_first, pos_first, vel_first)
     if lower is not None:
         out['entry_lower'] = stateQuantities(lower[1], lower[2], jd_ref + lower[0]/86400.0)
 
-    if find_apogee and out['entry']['bound']:
-        apogee = previousApogee(fit, t_entry, pos_entry, vel_entry, out['entry']['period'])
-        if apogee is not None:
-            out['apogee'] = stateQuantities(apogee[1], apogee[2], jd_ref + apogee[0]/86400.0)
+    # The previous apogee from each bound, as the state of a natural meteoroid is reported from the lower one
+    if find_apogee:
+        out['apogee_upper'], out['apogee_lower'] = [entryApogee(fit, out[name], jd_ref) \
+            for name in ['entry_upper', 'entry_lower']]
+        out['apogee'] = out['apogee_upper']
 
     return out
+
+
+
+def entryApogee(fit, entry, jd_ref):
+    """ The previous apogee of a state at the entry interface, see previousApogee().
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        entry: [dict] The state at the entry interface, from stateQuantities(), or None.
+        jd_ref: [float] The reference Julian date of the measurements.
+
+    Return:
+        [dict] The quantities at the previous apogee from stateQuantities(), or None if the state is None or
+            unbound or the apogee is not found.
+    """
+
+    if (entry is None) or (not entry['bound']):
+        return None
+
+    apogee = previousApogee(fit, (entry['jd'] - jd_ref)*86400.0, entry['pos'], entry['vel'], entry['period'])
+    if apogee is None:
+        return None
+
+    return stateQuantities(apogee[1], apogee[2], jd_ref + apogee[0]/86400.0)
 
 
 
@@ -2307,10 +2342,69 @@ def lowerBoundUsed(solution):
         [bool] True if the lower bound is used.
     """
 
-    entry, lower = solution['entry'], solution.get('entry_lower')
+    entry, lower = entryBoundState(solution, 'upper'), entryBoundState(solution, 'lower')
 
     return (entry is not None) and (lower is not None) and entry['bound'] and lower['bound'] \
-        and (entry['apogee_dist'] >= MOON_REACH) and entryReliable(solution)
+        and (entry['apogee_dist'] >= MOON_REACH) and entryReliable(boundView(solution, 'upper'))
+
+
+
+def entryBoundState(solution, bound):
+    """ The state at the entry interface of a solution under one bound of its speed there.
+
+    Arguments:
+        solution: [dict] Quantities of a solution, from solutionQuantities().
+        bound: [str] 'upper', the fitted state with K held at its value at the first observed point, or
+            'lower', the state without the drag above the first observed point (see lowerBoundEntry()).
+
+    Return:
+        [dict] The state from stateQuantities(), or None.
+    """
+
+    if bound == 'lower':
+        return solution.get('entry_lower')
+
+    return solution.get('entry_upper', solution['entry'])
+
+
+
+def boundView(solution, bound):
+    """ A solution with the state at the entry interface and the previous apogee of one bound of the speed
+        there as 'entry' and 'apogee', see entryBoundState().
+
+    Arguments:
+        solution: [dict] Quantities of a solution, from solutionQuantities().
+        bound: [str] 'upper' or 'lower'.
+
+    Return:
+        [dict] A shallow copy of the solution.
+    """
+
+    view = dict(solution)
+    view['entry'] = entryBoundState(solution, bound)
+    view['apogee'] = solution.get('apogee_' + bound, solution.get('apogee') if bound == 'upper' else None)
+
+    return view
+
+
+
+def analysisBound(solution):
+    """ The bound of the speed at the entry interface from which the path back of a solution is analysed: the
+        upper one if it is bound there, otherwise the lower one if it is bound (an object bound only under the
+        lower bound), otherwise the upper one.
+
+    Arguments:
+        solution: [dict] Quantities of a solution, from solutionQuantities().
+
+    Return:
+        [str] 'upper' or 'lower'.
+    """
+
+    upper, lower = entryBoundState(solution, 'upper'), entryBoundState(solution, 'lower')
+    if (upper is not None) and (not upper['bound']) and (lower is not None) and lower['bound']:
+        return 'lower'
+
+    return 'upper'
 
 
 
@@ -2334,7 +2428,8 @@ def survivalAllows(survival):
 def backwardSurvival(fit, solution, keep_track=False):
     """ The survival test of a solution, from the fitted state at the entry interface and, if it does not
         allow the path to be followed further (see survivalAllows()), from the lower bound of the speed there
-        (see lowerBoundUsed()), as a natural object is possible if either is.
+        (see lowerBoundUsed()), as a natural object is possible if either is. An object bound only under the
+        lower bound is tested from it (see analysisBound()).
 
     Arguments:
         fit: [GeocentricFit] The fit.
@@ -2348,12 +2443,13 @@ def backwardSurvival(fit, solution, keep_track=False):
             ('upper' or 'lower'), or None if the orbit at the entry interface is unbound.
     """
 
-    survival = entrySurvival(fit, solution['entry'], keep_track=keep_track)
+    bound = analysisBound(solution)
+    survival = entrySurvival(fit, entryBoundState(solution, bound), keep_track=keep_track)
     if survival is None:
         return None
 
-    survival['bound'] = 'upper'
-    if survivalAllows(survival) or (not lowerBoundUsed(solution)):
+    survival['bound'] = bound
+    if (bound == 'lower') or survivalAllows(survival) or (not lowerBoundUsed(solution)):
         return survival
 
     lower = entrySurvival(fit, solution['entry_lower'], keep_track=keep_track)
@@ -2370,7 +2466,8 @@ def backwardEncounter(fit, solution, encounter_days, nominal_track=None):
         from the lower bound of the speed there (see lowerBoundUsed()). If either has a close encounter, the
         one whose last close encounter is the most recent is taken, otherwise the one of the fitted state. The
         lower bound is searched only if it can change the class: if the path of the fitted state has no close
-        encounter, or was unbound or beyond three Hill radii of the Earth before.
+        encounter, or was unbound or beyond three Hill radii of the Earth before. An object bound only under
+        the lower bound is searched from it (see analysisBound()).
 
     Arguments:
         fit: [GeocentricFit] The fit.
@@ -2386,13 +2483,15 @@ def backwardEncounter(fit, solution, encounter_days, nominal_track=None):
             without a state at the entry interface.
     """
 
-    if solution['entry'] is None:
+    bound = analysisBound(solution)
+    entry = entryBoundState(solution, bound)
+    if entry is None:
         return None
 
-    encounters = [entryEncounter(fit, solution['entry'], encounter_days, nominal_track=nominal_track)]
-    encounters[0]['bound'] = 'upper'
+    encounters = [entryEncounter(fit, entry, encounter_days, nominal_track=nominal_track)]
+    encounters[0]['bound'] = bound
     upper = encounters[0]
-    if lowerBoundUsed(solution) and ((not (upper['close'] or upper['intersects'])) \
+    if (bound == 'upper') and lowerBoundUsed(solution) and ((not (upper['close'] or upper['intersects'])) \
         or upper['earlier_unbound']):
         encounters.append(entryEncounter(fit, solution['entry_lower'], encounter_days, \
             nominal_track=nominal_track))
@@ -2687,13 +2786,17 @@ def classifySolution(solution, geocentric):
 
 
 
-def runGeocentric(res):
+def runGeocentric(res, bound='lower'):
     """ Whether a Monte Carlo run goes to the geocentric pipeline by the rules of routingDecision(): bound at
         the first observed point, and bound at the entry interface unless it is extrapolated over a long
         path or not reached.
 
     Arguments:
         res: [dict] Quantities of the run, from solutionQuantities().
+
+    Keyword arguments:
+        bound: [str] The bound of the speed at the entry interface, see entryBoundState(). 'lower' by
+            default, the one of the routing.
 
     Return:
         [bool] True if geocentric.
@@ -2707,7 +2810,73 @@ def runGeocentric(res):
         and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)):
         return True
 
-    return (res['entry'] is not None) and res['entry']['bound']
+    entry = entryBoundState(res, bound)
+
+    return (entry is not None) and entry['bound']
+
+
+
+def boundDecisions(solution, geocentric_lower, geocentric_upper):
+    """ Classify a solution, the nominal one or a Monte Carlo run, under each bound of the speed at the entry
+        interface (see entryBoundState()). If both route it the same way, the class is the one of
+        classifySolution() with the state the path back was analysed from (see analysisBound()): the fitted
+        state, whose path back is also analysed from the lower bound (see lowerBoundUsed()), or the lower
+        bound if the fitted state is unbound. If it is bound only under the lower bound, the class under the
+        lower bound is from that bound and its path back, and the class under the upper bound is a
+        heliocentric meteor, unless the class under the lower bound is a physically inconsistent bound orbit,
+        which says the same: most likely a heliocentric meteor whose speed is underestimated.
+
+    Arguments:
+        solution: [dict] Quantities of the solution, with the survival test 'survival' and the path back
+            'encounter', see classifySolution().
+        geocentric_lower: [bool] The solution goes to the geocentric pipeline under the lower bound.
+        geocentric_upper: [bool] The same under the upper bound.
+
+    Return:
+        (lower, upper, split):
+            - lower: [dict] The classification under the lower bound, from classifySolution().
+            - upper: [dict] The classification under the upper bound.
+            - split: [bool] The two bounds route the solution differently.
+    """
+
+    # Routed the same way, the class is from the bound the path back was analysed from
+    bound = analysisBound(solution)
+    if geocentric_lower == geocentric_upper:
+        cls = classifySolution(boundView(solution, bound), geocentric_upper)
+        return cls, cls, False
+
+    # The path back of an object bound only under the lower bound is from that bound, not from the upper one
+    upper_view = boundView(solution, 'upper')
+    if bound == 'lower':
+        upper_view['survival'], upper_view['encounter'] = None, None
+
+    upper = classifySolution(upper_view, geocentric_upper)
+    lower = classifySolution(boundView(solution, 'lower'), geocentric_lower)
+    if lower['class'] == 'inconsistent':
+        upper = lower
+
+    return lower, upper, True
+
+
+
+def boundState(fraction_lower, fraction_upper):
+    """ The state of a flag decided under both bounds of the speed at the entry interface, from the
+        fractions of the solutions which meet its criterion under each (see flagState()): undetermined if
+        the two decisions differ.
+
+    Arguments:
+        fraction_lower: [float] The fraction under the lower bound.
+        fraction_upper: [float] The fraction under the upper bound.
+
+    Return:
+        (state, differ): [str] The state, and [bool] whether the decisions of the two bounds differ.
+    """
+
+    state_lower, state_upper = flagState(fraction_lower), flagState(fraction_upper)
+    if state_lower == state_upper:
+        return state_lower, False
+
+    return 'undetermined', True
 
 
 
@@ -2952,8 +3121,10 @@ def interpretSolution(geo_traj):
     """ Interpret what the object most likely is, from the nominal solution and the Monte Carlo runs, with
         the rules of classifySolution(), and set all flags of the report. Each flag is decided on the
         fraction of the solutions which meet its criterion: of the Monte Carlo runs, or the nominal one
-        without runs (see flagState()). The flags which say that another solution is possible apply when at
-        least FLAG_NOT_FRACTION of the runs allow it, and those which describe the fit apply or not.
+        without runs (see flagState()), under each bound of the speed at the entry interface (see
+        boundDecisions()). A class or a flag which the two bounds decide differently is undetermined. The
+        flags which say that another solution is possible apply when at least FLAG_NOT_FRACTION of the runs
+        allow it, and those which describe the fit apply or not.
 
     Arguments:
         geo_traj: [GeocentricTrajectory] The solved trajectory.
@@ -2962,12 +3133,16 @@ def interpretSolution(geo_traj):
         (interpretation, flags):
             - interpretation: [dict] The class 'class' of the nominal solution, its label 'label', the
                 fraction of the Monte Carlo runs of the same class 'class_fraction' (None without runs), the
-                fractions of all classes 'class_fractions', the lines of the interpretation 'lines' and as
-                one text 'text', and the values the rules used 'values'.
+                fractions of all classes 'class_fractions', the same under the upper bound of the speed at
+                the entry interface 'class_fraction_upper' and 'class_fractions_upper', why the two bounds
+                decide the class differently 'bounds' (or None), the lines of the interpretation 'lines' and
+                as one text 'text', and the values the rules used 'values'.
             - flags: [dict] By flag name in the order of FLAG_TITLES: 'title', 'state' ('applies',
-                'undetermined' or 'does not apply'), 'applies' (bool), 'mc_fraction' (the fraction of the
-                runs which meet the criterion, None without runs), 'summary' (the criterion with the measured
-                values and their uncertainties) and 'values'.
+                'undetermined' or 'does not apply'), 'applies' (bool), 'mc_fraction' and 'mc_fraction_upper'
+                (the fractions of the runs which meet the criterion under the lower and the upper bound of the
+                speed at the entry interface, None without runs), 'bounds' (why the two bounds decide
+                differently, or None), 'summary' (the criterion with the measured values and their
+                uncertainties) and 'values'.
     """
 
     routing = geo_traj.routing
@@ -2978,20 +3153,31 @@ def interpretSolution(geo_traj):
     backward = geo_traj.capture.get('backward') if geo_traj.capture is not None else None
     mc_sigma = geo_traj.mc_sigma
 
-    # The nominal solution and the runs
+    # The nominal solution and the runs, classified under each bound of the speed at the entry interface
     nominal_solution = dict(nominal)
     nominal_solution['survival'] = survival
     nominal_solution['encounter'] = encounter
-    nom = classifySolution(nominal_solution, routing['geocentric'])
-    runs = [classifySolution(res, runGeocentric(res)) for res in geo_traj.mc_results]
+    nom, nom_upper, _ = boundDecisions(nominal_solution, routing['geocentric'], \
+        routing.get('geocentric_upper', routing['geocentric']))
+    decisions = [boundDecisions(res, runGeocentric(res, 'lower'), runGeocentric(res, 'upper')) \
+        for res in geo_traj.mc_results]
+    runs = [lower for lower, _, _ in decisions]
+    runs_upper = [upper for _, upper, _ in decisions]
 
     cls = nom['class']
-    class_fractions = None
-    class_fraction = None
+    class_fractions, class_fractions_upper = None, None
+    class_fraction, class_fraction_upper = None, None
     if runs:
         class_fractions = {name: float(np.mean([run['class'] == name for run in runs])) \
             for name in INTERPRETATION_CLASSES}
+        class_fractions_upper = {name: float(np.mean([run['class'] == name for run in runs_upper])) \
+            for name in INTERPRETATION_CLASSES}
         class_fraction = class_fractions[cls]
+        class_fraction_upper = class_fractions_upper[cls]
+
+    # The runs which the two bounds of the speed classify differently, bound only under the lower bound
+    bounds_split = float(np.mean([lower['class'] != upper['class'] for lower, upper, _ in decisions])) \
+        if decisions else None
 
     reliable = nom['entry_reliable']
     orbit = entry if reliable else first
@@ -3013,8 +3199,11 @@ def interpretSolution(geo_traj):
             lunar_sigma = percentileSigma(survival_mc['moon_lunar_hill'])
 
     bound_fraction = routing['bound_fraction_entry']
+    bound_fraction_upper = routing.get('bound_fraction_entry_upper')
     bound_text = "" if bound_fraction is None else "{:.0f}% of the MC runs bound at {:.0f} km".format( \
         100*bound_fraction, ENTRY_INTERFACE_HT)
+    if (bound_fraction is not None) and (bound_fraction_upper is not None):
+        bound_text += " ({:.0f}% under the upper speed bound)".format(100*bound_fraction_upper)
 
     apogee_text = "unbound"
     if orbit['apogee_ht'] is not None:
@@ -3082,10 +3271,29 @@ def interpretSolution(geo_traj):
     else:
         label = "undetermined bound object"
 
+    # A class which the two bounds of the speed at the entry interface decide differently is not decided
+    bounds_text = None
+    if nom['class'] != nom_upper['class']:
+        bounds_text = "bound under the lower speed bound, unbound under the upper bound"
+        label = "undetermined bound object: {:s} under the lower bound of the speed at {:.0f} km, {:s} under " \
+            "the upper bound ({:s})".format(label, ENTRY_INTERFACE_HT, "a heliocentric meteor" \
+            if nom_upper['class'] == 'heliocentric' else nom_upper['class'], bounds_text)
+        cls = 'undetermined'
+
     # A class of a geocentric object which fewer than half of the Monte Carlo runs share is not decided
-    if (cls != 'heliocentric') and (class_fraction is not None) and (class_fraction < SURVIVAL_AGREEMENT):
+    elif (cls != 'heliocentric') and (class_fraction is not None) and (class_fraction < SURVIVAL_AGREEMENT):
         label = "undetermined bound object: the nominal solution is a {:s}, but only {:.0f}% of the MC " \
             "runs are".format(label, 100*class_fraction)
+        cls = 'undetermined'
+
+    # Nor one which the runs share under the lower bound but not under the upper bound
+    elif (cls != 'heliocentric') and (class_fraction_upper is not None) \
+        and (class_fraction_upper < SURVIVAL_AGREEMENT):
+        bounds_text = "bound under the lower speed bound, unbound under the upper bound in {:.0f}% of the MC " \
+            "runs".format(100*bounds_split)
+        label = "undetermined bound object: the nominal solution is a {:s}, {:.0f}% of the MC runs under the " \
+            "lower bound of the speed at {:.0f} km, but only {:.0f}% under the upper bound ({:s})".format( \
+            label, 100*class_fraction, ENTRY_INTERFACE_HT, 100*class_fraction_upper, bounds_text)
         cls = 'undetermined'
 
     # The deciding numbers in a few words, for the flags which do not apply
@@ -3104,23 +3312,38 @@ def interpretSolution(geo_traj):
 
     ### The flags ###
 
-    criteria_mc = {}
+    criteria_mc, criteria_upper = {}, {}
     for name in [name for name, _ in FLAG_TITLES]:
         if name in nom['criteria']:
             criteria_mc[name] = float(np.mean([run['criteria'][name] for run in runs])) if runs else None
+            criteria_upper[name] = float(np.mean([run['criteria'][name] for run in runs_upper])) if runs \
+                else None
 
     flags = collections.OrderedDict()
     for name, title in FLAG_TITLES:
 
-        fraction = criteria_mc.get(name)
+        fraction, fraction_upper = criteria_mc.get(name), criteria_upper.get(name)
+        bounds = None
         if name in nom['criteria']:
-            decide = fraction if fraction is not None else float(nom['criteria'][name])
-            state = flagState(decide)
+
+            # Decided under each bound of the speed at the entry interface, undetermined if they differ
+            if fraction is None:
+                decide, decide_upper = float(nom['criteria'][name]), float(nom_upper['criteria'][name])
+            else:
+                decide, decide_upper = fraction, fraction_upper
+            state, differ = boundState(decide, decide_upper)
+            if differ:
+                bounds = "{:s} under the lower speed bound ({:s}), {:s} under the upper bound ({:s}): bound " \
+                    "under the lower speed bound, unbound under the upper bound{:s}".format( \
+                    flagState(decide), "nominal" if fraction is None else "{:.0f}% of the MC runs".format( \
+                    100*decide), flagState(decide_upper), "nominal" if fraction is None \
+                    else "{:.0f}%".format(100*decide_upper), "" if bounds_split is None \
+                    else " in {:.0f}% of the MC runs".format(100*bounds_split))
         else:
             state = 'does not apply'
 
         flags[name] = {'title': title, 'state': state, 'applies': False, 'mc_fraction': fraction, \
-            'summary': "", 'short': "", 'values': {}}
+            'mc_fraction_upper': fraction_upper, 'bounds': bounds, 'summary': "", 'short': "", 'values': {}}
 
     def _set(name, summary, short, **values):
         flags[name]['summary'] = summary
@@ -3205,12 +3428,14 @@ def interpretSolution(geo_traj):
     text = "{:s} (range {:.0e} to {:.0f})".format(coeffs_text, K_MIN, K_MAX)
     _set('drag_at_limit', text, coeffs_text, coeffs=nominal['coeffs'])
 
-    # The flags of the routing, which apply when enough runs allow the other solution
-    unbound_entry = None if bound_fraction is None else 1 - bound_fraction
+    # The flags of the routing, which apply when enough runs allow the other solution, a heliocentric one
+    #   under the upper bound of the speed at the entry interface
+    unbound_entry = None if bound_fraction_upper is None else 1 - bound_fraction_upper
     possible = routing['geocentric'] and (unbound_entry is not None) and (unbound_entry > FLAG_NOT_FRACTION)
     _setState('heliocentric_possible', possible, unbound_entry if routing['geocentric'] else None)
-    text = "{:s} unbound at {:.0f} km (criterion > {:.0f}%)".format("no MC runs" if unbound_entry is None \
-        else "{:.0f}% of the MC runs".format(100*unbound_entry), ENTRY_INTERFACE_HT, 100*FLAG_NOT_FRACTION)
+    text = "{:s} unbound at {:.0f} km under the upper speed bound (criterion > {:.0f}%)".format("no MC runs" \
+        if unbound_entry is None else "{:.0f}% of the MC runs".format(100*unbound_entry), ENTRY_INTERFACE_HT, \
+        100*FLAG_NOT_FRACTION)
     _set('heliocentric_possible', text, "{:s} unbound".format("no MC runs" if unbound_entry is None \
         else "{:.0f}%".format(100*unbound_entry)) if routing['geocentric'] else "routed heliocentric", \
         unbound_fraction_entry=unbound_entry)
@@ -3259,7 +3484,7 @@ def interpretSolution(geo_traj):
 
     for name in flags:
         flags[name]['applies'] = flags[name]['state'] == 'applies'
-        flags[name]['reason'] = ""
+        flags[name]['reason'] = flags[name]['bounds'] or ""
         flags[name]['diagnosis'] = None
         flags[name]['density'] = density['flags'].get(name) if density is not None else None
 
@@ -3269,7 +3494,8 @@ def interpretSolution(geo_traj):
     if runs and ((cls == 'undetermined') or undetermined):
         diagnosis = uncertaintyDiagnosis(geo_traj, nom, runs, class_fractions)
         for name in undetermined:
-            flags[name]['reason'] = diagnosis['text']
+            flags[name]['reason'] = "; ".join([text for text in [flags[name]['bounds'], diagnosis['text']] \
+                if text])
             flags[name]['diagnosis'] = diagnosis
 
     ### The interpretation ###
@@ -3318,7 +3544,19 @@ def interpretSolution(geo_traj):
         'previous_perigee_ht_sigma': min_ht_sigma, \
         'survived_fraction': survival_mc['survived_fraction'] if survival_mc is not None else None, \
         'speed_deficit': deficit, 'speed_sigma': speed_sigma, 'lunar_hill': lunar_hill, \
-        'lunar_hill_sigma': lunar_sigma, 'tidal_change': tidal, 'bound_fraction_entry': bound_fraction}
+        'lunar_hill_sigma': lunar_sigma, 'tidal_change': tidal, 'bound_fraction_entry': bound_fraction, \
+        'bound_fraction_entry_upper': bound_fraction_upper}
+
+    # The speeds at the entry interface of the two bounds, when they decide differently
+    if bounds_text is not None:
+        lower, upper = entryBoundState(nominal, 'lower'), entryBoundState(nominal, 'upper')
+        text = "Why: " + bounds_text
+        if (lower is not None) and (upper is not None):
+            text += "; the speed at {:.0f} km is {:.3f} km/s under the lower bound (no drag above the first " \
+                "observed point) and {:.3f} km/s under the upper bound (K held at the first observed point), " \
+                "the escape speed {:.3f} km/s".format(ENTRY_INTERFACE_HT, lower['speed'], upper['speed'], \
+                speedDeficit(upper)['escape'])
+        lines.append(text + ".")
 
     if (cls == 'undetermined') and (diagnosis is not None):
         lines.append("Why: " + diagnosis['text'] + ".")
@@ -3338,8 +3576,9 @@ def interpretSolution(geo_traj):
         lines.append(text + ".")
 
     interpretation = {'class': cls, 'label': label, 'class_fraction': class_fraction, \
-        'class_fractions': class_fractions, 'lines': lines, 'text': "\n".join(lines), 'values': values, \
-        'diagnosis': diagnosis, 'density': density}
+        'class_fractions': class_fractions, 'class_fraction_upper': class_fraction_upper, \
+        'class_fractions_upper': class_fractions_upper, 'bounds': bounds_text, 'lines': lines, \
+        'text': "\n".join(lines), 'values': values, 'diagnosis': diagnosis, 'density': density}
 
     return interpretation, flags
 
@@ -3368,10 +3607,12 @@ def densitySensitivity(geo_traj, nom_class, flags):
         flags: [dict] The flags decided on the runs of the measurements, from interpretSolution().
 
     Return:
-        [dict] The number of runs 'n_runs', the fractions of the classes 'class_fractions', the fraction of
-            the nominal class 'class_fraction' and whether the class would be undetermined 'class_undetermined',
-            the fractions of the runs bound at the first observed point 'bound_fraction_first' and at the entry
-            interface 'bound_fraction_entry', the flags 'flags' (by name: 'mc_fraction', None for the flags
+        [dict] The number of runs 'n_runs', the fractions of the classes 'class_fractions' (under the lower
+            bound of the speed at the entry interface), the fraction of the nominal class under each bound
+            'class_fraction' and 'class_fraction_upper' and whether the class would be undetermined
+            'class_undetermined', the fractions of the runs bound at the first observed point
+            'bound_fraction_first' and at the entry interface under each bound 'bound_fraction_entry' and
+            'bound_fraction_entry_upper', the flags 'flags' (by name: 'mc_fraction', None for the flags
             decided otherwise, 'state' and 'text'), and the key quantities 'quantities' (a list of dicts with
             'name', 'label', 'unit', 'scale', 'sigma' and 'sigma_density'). None without runs.
     """
@@ -3383,14 +3624,22 @@ def densitySensitivity(geo_traj, nom_class, flags):
 
     routing = geo_traj.routing
     first = geo_traj.nominal['first']
-    runs = [classifySolution(res, runGeocentric(res)) for res in results]
+    decisions = [boundDecisions(res, runGeocentric(res, 'lower'), runGeocentric(res, 'upper')) \
+        for res in results]
+    runs = [lower for lower, _, _ in decisions]
+    runs_upper = [upper for _, upper, _ in decisions]
 
     out = {'n_runs': len(runs), 'class_fractions': {name: float(np.mean([run['class'] == name \
         for run in runs])) for name in INTERPRETATION_CLASSES}, \
         'bound_fraction_first': 1.0 - density['unbound_fraction_first'], \
         'bound_fraction_entry': 1.0 - density['unbound_fraction'], 'flags': {}}
     out['class_fraction'] = out['class_fractions'][nom_class]
-    out['class_undetermined'] = (nom_class != 'heliocentric') and (out['class_fraction'] < SURVIVAL_AGREEMENT)
+    out['class_fraction_upper'] = float(np.mean([run['class'] == nom_class for run in runs_upper]))
+    out['class_undetermined'] = (nom_class != 'heliocentric') and (min(out['class_fraction'], \
+        out['class_fraction_upper']) < SURVIVAL_AGREEMENT)
+    out['bound_fraction_entry_upper'] = None
+    if density.get('unbound_fraction_upper') is not None:
+        out['bound_fraction_entry_upper'] = 1.0 - density['unbound_fraction_upper']
 
     speed_sigma = density['sigma'].get('entry', {}).get('speed')
 
@@ -3399,15 +3648,16 @@ def densitySensitivity(geo_traj, nom_class, flags):
         fraction, state = None, None
         if name in runs[0]['criteria']:
             fraction = float(np.mean([run['criteria'][name] for run in runs]))
-            state = flagState(fraction)
+            state, _ = boundState(fraction, float(np.mean([run['criteria'][name] for run in runs_upper])))
 
             # The global spread of the speed also makes the extrapolation uncertain
             if (name == 'extrapolation_uncertain') and (speed_sigma is not None) \
                 and (speed_sigma > EXTRAPOLATION_MAX_SPEED_SIGMA):
                 state = 'applies'
 
-        elif (name == 'heliocentric_possible') and routing['geocentric']:
-            fraction = 1.0 - out['bound_fraction_entry']
+        elif (name == 'heliocentric_possible') and routing['geocentric'] \
+            and (out['bound_fraction_entry_upper'] is not None):
+            fraction = 1.0 - out['bound_fraction_entry_upper']
             state = densityState(fraction, applies_fraction=FLAG_NOT_FRACTION)
 
         elif (name == 'geocentric_possible') and (not routing['geocentric']):
@@ -3495,33 +3745,40 @@ def routingDecision(geo_traj):
     """ Decide whether an object goes to the geocentric pipeline or to the normal (heliocentric) one, from
         the geocentric solution. The object is unbound if it is unbound at the first observed point, as the
         drag before it only took energy away. If it is bound there, the Monte Carlo runs at the entry
-        interface decide (the nominal solution if there are none), unless the path was extrapolated over a
-        long grazing part through the air, where the orbit before the atmosphere is uncertain and the
-        object is taken as bound. A fit of a short track which departs from the straight-line solution is
-        not trusted and goes to the normal pipeline.
+        interface decide (the nominal solution if there are none), on the lower bound of the speed there
+        (no drag above the first observed point, see lowerBoundEntry()), which is nearly unbiased for
+        ablating meteoroids, unless the path was extrapolated over a long grazing part through the air, where
+        the orbit before the atmosphere is uncertain and the object is taken as bound. The decision under the
+        upper bound (K held at the first observed point) is also given. A fit of a short track which departs
+        from the straight-line solution is not trusted and goes to the normal pipeline.
 
     Arguments:
         geo_traj: [GeocentricTrajectory] The solved trajectory.
 
     Return:
-        [dict] 'geocentric' (bool, True for the geocentric pipeline), 'reason' (str), 'flag' (str or None,
-            the other solution which the Monte Carlo runs allow), 'bound_first' (bool), 'energy_first'
-            (km^2/s^2), 'bound_fraction_first' and 'bound_fraction_entry' (fractions of the Monte Carlo runs
-            bound at the first observed point and at the entry interface, None without them).
+        [dict] 'geocentric' (bool, True for the geocentric pipeline), 'geocentric_upper' (bool, the same
+            decision under the upper bound), 'reason' (str), 'flag' (str or None, the other solution which the
+            Monte Carlo runs allow), 'bound_first' (bool), 'energy_first' (km^2/s^2), 'bound_fraction_first',
+            'bound_fraction_entry' and 'bound_fraction_entry_upper' (fractions of the Monte Carlo runs bound
+            at the first observed point, and at the entry interface under the lower and the upper bound, None
+            without them).
     """
 
     nominal = geo_traj.nominal
     first = nominal['first']
 
-    out = {'geocentric': False, 'reason': "", 'flag': None, 'bound_first': bool(first['bound']), \
-        'energy_first': keplerianEnergy(first['pos'], first['vel']), 'bound_fraction_first': None, \
-        'bound_fraction_entry': None}
+    out = {'geocentric': False, 'geocentric_upper': False, 'reason': "", 'flag': None, \
+        'bound_first': bool(first['bound']), 'energy_first': keplerianEnergy(first['pos'], first['vel']), \
+        'bound_fraction_first': None, 'bound_fraction_entry': None, 'bound_fraction_entry_upper': None}
 
     if geo_traj.unbound_fraction_first is not None:
         out['bound_fraction_first'] = 1.0 - geo_traj.unbound_fraction_first
 
     if geo_traj.unbound_fraction is not None:
         out['bound_fraction_entry'] = 1.0 - geo_traj.unbound_fraction
+
+    if getattr(geo_traj, 'unbound_fraction_upper', None) is not None:
+        out['bound_fraction_entry_upper'] = 1.0 - geo_traj.unbound_fraction_upper
 
     # A fit which moved far from the straight-line solution of a short track is not trusted
     check = geo_traj.straight_check
@@ -3543,30 +3800,39 @@ def routingDecision(geo_traj):
     extrap = nominal['extrapolation']
     if (nominal['entry_status'] == 'not reached') or ((extrap is not None) \
         and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)):
-        out['geocentric'] = True
+        out['geocentric'] = out['geocentric_upper'] = True
         out['reason'] = "bound at the first observed point, the orbit before the atmosphere is uncertain " \
             "(long extrapolation)"
         return out
 
-    # Otherwise the Monte Carlo runs at the entry interface decide, or the nominal solution without them
-    bound_fraction = out['bound_fraction_entry']
-    if bound_fraction is None:
-        bound_fraction = 1.0 if (nominal['entry'] is not None) and nominal['entry']['bound'] else 0.0
+    # Otherwise the Monte Carlo runs at the entry interface decide under each bound of the speed there, or
+    #   the nominal solution without them
+    fractions = {}
+    for bound, key in [('lower', 'bound_fraction_entry'), ('upper', 'bound_fraction_entry_upper')]:
+        fractions[bound] = out[key]
+        if fractions[bound] is None:
+            entry = entryBoundState(nominal, bound)
+            fractions[bound] = 1.0 if (entry is not None) and entry['bound'] else 0.0
 
-    out['geocentric'] = bool(bound_fraction >= ROUTING_BOUND_FRACTION)
+    out['geocentric'] = bool(fractions['lower'] >= ROUTING_BOUND_FRACTION)
+    out['geocentric_upper'] = bool(fractions['upper'] >= ROUTING_BOUND_FRACTION)
     if out['geocentric']:
         out['reason'] = "bound at the entry interface"
-        if bound_fraction < 1:
-            out['flag'] = "heliocentric solution possible: {:.0f}% of MC runs unbound".format(100*(1 \
-                - bound_fraction))
+        if not out['geocentric_upper']:
+            out['reason'] = "bound under the lower speed bound, unbound under the upper bound at the entry " \
+                "interface"
+        if fractions['upper'] < 1:
+            out['flag'] = "heliocentric solution possible: {:.0f}% of MC runs unbound under the upper speed " \
+                "bound".format(100*(1 - fractions['upper']))
 
     else:
         out['reason'] = "bound at the first observed point but unbound at the entry interface"
         if nominal['entry_status'] == 'diverged':
             out['reason'] = "bound at the first observed point, the propagation back to the entry " \
                 "interface diverged"
-        if bound_fraction > 0:
-            out['flag'] = "geocentric solution possible: {:.0f}% of MC runs bound".format(100*bound_fraction)
+        if fractions['lower'] > 0:
+            out['flag'] = "geocentric solution possible: {:.0f}% of MC runs bound".format( \
+                100*fractions['lower'])
 
     return out
 
@@ -3629,13 +3895,13 @@ def monteCarloStatistics(results, nominal, encounter_searched, survival_searched
     Return:
         [dict] The standard deviations by epoch and of log10 K and the timing offsets 'sigma', the
             GeocentricUncertainties 'uncertainties' (None without runs), the fractions of the runs unbound at
-            the first observed point 'unbound_fraction_first' and at the entry interface 'unbound_fraction'
-            (None without runs), 'survival_mc' from survivalStatistics() and 'encounter_mc' from
-            encounterStatistics().
+            the first observed point 'unbound_fraction_first' and at the entry interface under the lower and
+            the upper bound of the speed there 'unbound_fraction' and 'unbound_fraction_upper' (None without
+            runs), 'survival_mc' from survivalStatistics() and 'encounter_mc' from encounterStatistics().
     """
 
     out = {'sigma': {}, 'uncertainties': None, 'unbound_fraction_first': None, 'unbound_fraction': None, \
-        'survival_mc': None, 'encounter_mc': None}
+        'unbound_fraction_upper': None, 'survival_mc': None, 'encounter_mc': None}
 
     if encounter_searched:
         out['encounter_mc'] = encounterStatistics([res['encounter'] for res in results if 'encounter' in res])
@@ -3653,8 +3919,9 @@ def monteCarloStatistics(results, nominal, encounter_searched, survival_searched
 
     # Runs whose path does not reach the entry interface or diverged on the way count as unbound there, as the
     #   propagation back through the air only adds energy
-    out['unbound_fraction'] = float(np.mean([(res['entry'] is None) or (not res['entry']['bound']) \
-        for res in results]))
+    for key, bound in [('unbound_fraction', 'lower'), ('unbound_fraction_upper', 'upper')]:
+        out[key] = float(np.mean([(entryBoundState(res, bound) is None) \
+            or (not entryBoundState(res, bound)['bound']) for res in results]))
 
     # Standard deviations, circular for the angles, and the 95% confidence intervals around the nominal values
     sigma = out['sigma']
@@ -3736,7 +4003,7 @@ class GeocentricTrajectory(object):
                 density profile, the uncertainty of the density model, reported separately from the runs of
                 the measurements, which decide the flags. True by default.
             mc_runs_density: [int] Number of the Monte Carlo runs of the density model. None by default, in
-                which case it is mc_runs.
+                which case it is MC_RUNS_DENSITY.
             find_encounters: [bool] Search for close encounters with the Moon before the entry. True by
                 default.
             encounter_days: [float] Longest time to propagate back for the close encounters (days).
@@ -3774,7 +4041,10 @@ class GeocentricTrajectory(object):
         self.density_mc = None
         self.mc_sigma = {}
         self.unbound_fraction = None
+        self.unbound_fraction_upper = None
         self.unbound_fraction_first = None
+        self.entry_bound = 'upper'
+        self.entry_systematic = None
         self.fallback_reason = None
         self.capture = None
         self.straight_check = None
@@ -4024,9 +4294,13 @@ class GeocentricTrajectory(object):
 
 
 
-    def formalUncertainties(self):
+    def formalUncertainties(self, entry_bound='upper'):
         """ Propagate the formal covariance of the fitted parameters to the quantities at the first observed
             point and at the entry interface, with derivatives by finite differences.
+
+        Keyword arguments:
+            entry_bound: [str] The bound of the speed at the entry interface of the reported state there, see
+                entryBoundState(). 'upper' by default.
         """
 
         self.formal_sigma = {}
@@ -4052,7 +4326,10 @@ class GeocentricTrajectory(object):
                 pos, vel = fit.stateAt(t_first)
                 q = stateQuantities(pos, vel, jd_ref + t_first/86400.0)
             else:
-                entry = fit.entryState()
+                if entry_bound == 'lower':
+                    entry = lowerBoundEntry(fit, t_first, *fit.stateAt(t_first))
+                else:
+                    entry = fit.entryState()
                 if entry is None:
                     return None
                 q = stateQuantities(entry[1], entry[2], jd_ref + entry[0]/86400.0)
@@ -4116,7 +4393,7 @@ class GeocentricTrajectory(object):
             return 0
 
         if self.mc_runs_density is None:
-            return self.mc_runs
+            return MC_RUNS_DENSITY
 
         return max(int(self.mc_runs_density), 0)
 
@@ -4165,11 +4442,24 @@ class GeocentricTrajectory(object):
             self.log("Monte Carlo of the density model: {:d} of {:d} runs succeeded".format( \
                 len(self.mc_results_density), n_density))
 
+        self.monteCarloSpread(n_density)
+
+
+
+    def monteCarloSpread(self, n_density):
+        """ Compute the spread of the quantities and the fractions of the runs of the measurements and of the
+            density model, around the nominal solution.
+
+        Arguments:
+            n_density: [int] The number of the runs of the density model requested.
+        """
+
         stats = monteCarloStatistics(self.mc_results, self.nominal, self.find_encounters, self.find_survival)
         self.encounter_mc = stats['encounter_mc']
         self.survival_mc = stats['survival_mc']
         self.unbound_fraction_first = stats['unbound_fraction_first']
         self.unbound_fraction = stats['unbound_fraction']
+        self.unbound_fraction_upper = stats['unbound_fraction_upper']
         self.mc_sigma = stats['sigma']
         self.uncertainties = stats['uncertainties']
 
@@ -4228,7 +4518,7 @@ class GeocentricTrajectory(object):
         # The survival test of the previous perigee passage. An object which did not survive it, with no
         #   close lunar encounter and no tidal change of the perigee which could have saved it within the last
         #   revolution, is not propagated further back
-        entry = self.nominal['entry']
+        entry = entryBoundState(self.nominal, analysisBound(self.nominal))
         self.survival = None
         self.propagated_back = True
         if self.find_survival and (entry is not None) and entry['bound']:
@@ -4240,13 +4530,12 @@ class GeocentricTrajectory(object):
                     "back" \
                     .format(self.survival['min_ht']))
 
-        # The previous apogee
-        if self.find_apogee and self.propagated_back and (entry is not None) and entry['bound']:
-            t_entry = (entry['jd'] - self.measurements.jd_ref)*86400.0
-            apogee = previousApogee(self.fit, t_entry, entry['pos'], entry['vel'], entry['period'])
-            if apogee is not None:
-                self.nominal['apogee'] = stateQuantities(apogee[1], apogee[2], self.measurements.jd_ref \
-                    + apogee[0]/86400.0)
+        # The previous apogee from each bound of the speed at the entry interface
+        if self.find_apogee and self.propagated_back:
+            for bound in ['upper', 'lower']:
+                self.nominal['apogee_' + bound] = entryApogee(self.fit, entryBoundState(self.nominal, bound), \
+                    self.measurements.jd_ref)
+            self.nominal['apogee'] = self.nominal['apogee_upper']
 
         # The closest approach to the Moon before the entry
         self.encounter = None
@@ -4256,6 +4545,12 @@ class GeocentricTrajectory(object):
 
         self.log("Monte Carlo runs...")
         self.monteCarlo()
+
+        self.straight_check = self.straightLineConsistency()
+        self.routing = routingDecision(self)
+
+        # The reported state at the entry interface, from the lower bound of its speed for a natural object
+        self.useEntryBound(self.entryBound())
 
         # The criterion of a temporary capture, also as the fraction of the Monte Carlo runs which meet it
         self.capture = None
@@ -4271,9 +4566,6 @@ class GeocentricTrajectory(object):
             self.capture['backward'] = backwardCapture(self.capture, self.encounter, \
                 [res['encounter'] for res in self.mc_results if 'encounter' in res])
 
-        self.straight_check = self.straightLineConsistency()
-        self.routing = routingDecision(self)
-
         # What the object most likely is, and the flags
         self.interpretation, self.flags = interpretSolution(self)
         self.interpretation_class = self.interpretation['class']
@@ -4284,6 +4576,66 @@ class GeocentricTrajectory(object):
         self.log("Done in {:.1f} s".format(self.runtime))
 
         return self
+
+
+
+    def entryBound(self):
+        """ The bound of the speed at the entry interface of the reported state there. An artificial object
+            keeps its K above the first observed point, so its state is the fitted one, with K held at its
+            value there (the upper bound). The K of a natural meteoroid grows as it loses mass, so the fitted
+            state is too fast, and the lower bound (no drag above the first observed point) is nearly
+            unbiased: on 140 synthetic lunar ejecta, the upper bound was too fast by 14 m/s in the median and
+            up to 112 m/s, the lower bound by 2 m/s in the median and 29 m/s at most. The object is artificial
+            if the nominal solution is of one of the ARTIFICIAL_CLASSES (see boundDecisions()), whose rules
+            use the fitted state.
+
+        Return:
+            [str] 'upper' or 'lower'.
+        """
+
+        if entryBoundState(self.nominal, 'lower') is None:
+            return 'upper'
+
+        solution = dict(self.nominal)
+        solution['survival'] = self.survival
+        solution['encounter'] = self.encounter
+        lower, _, _ = boundDecisions(solution, self.routing['geocentric'], self.routing['geocentric_upper'])
+
+        return 'upper' if lower['class'] in ARTIFICIAL_CLASSES else 'lower'
+
+
+
+    def useEntryBound(self, bound):
+        """ Report the state at the entry interface and the previous apogee from a bound of the speed there,
+            in the nominal solution and in the Monte Carlo runs, with their spreads and formal uncertainties.
+            From the lower bound, the difference of the upper bound from it is the systematic uncertainty of
+            each quantity at the entry interface.
+
+        Arguments:
+            bound: [str] 'upper' or 'lower', see entryBound().
+        """
+
+        self.entry_bound = bound
+        self.entry_systematic = None
+        if bound == 'upper':
+            return
+
+        for solution in [self.nominal] + self.mc_results + self.mc_results_density:
+            solution['entry'] = solution.get('entry_lower')
+            solution['apogee'] = solution.get('apogee_lower')
+
+        # The upper bound minus the lower one
+        upper, lower = self.nominal['entry_upper'], self.nominal['entry_lower']
+        self.entry_systematic = {}
+        for key in FORMAL_KEYS:
+            if (upper.get(key) is None) or (lower.get(key) is None):
+                continue
+            diff = upper[key] - lower[key]
+            self.entry_systematic[key] = float(wrapAngleDiff(diff) if key in ANGLE_KEYS else diff)
+
+        self.formalUncertainties(entry_bound='lower')
+        if self.mc_runs > 0:
+            self.monteCarloSpread(self.densityRuns())
 
 
 
@@ -4554,6 +4906,10 @@ class GeocentricTrajectory(object):
             't_switch': self.nominal['t_switch'],
             'first': _state(self.nominal['first']),
             'entry': _state(self.nominal['entry']),
+            'entry_bound': getattr(self, 'entry_bound', 'upper'),
+            'entry_systematic': getattr(self, 'entry_systematic', None),
+            'entry_upper': _state(entryBoundState(self.nominal, 'upper')),
+            'entry_lower': _state(self.nominal.get('entry_lower')),
             'apogee': _state(self.nominal['apogee']),
             'last': _state(self.nominal['last']),
             'lowest': _state(self.nominal['lowest']),
@@ -4567,6 +4923,7 @@ class GeocentricTrajectory(object):
             'density_mc': {key: value for key, value in self.density_mc.items() if key != 'uncertainties'} \
                 if getattr(self, 'density_mc', None) is not None else None,
             'unbound_fraction': self.unbound_fraction,
+            'unbound_fraction_upper': getattr(self, 'unbound_fraction_upper', None),
             'unbound_fraction_first': self.unbound_fraction_first,
             'observed_beg': _state(self.nominal['first']),
             'observed_end': _state(self.nominal['last']),
@@ -4608,6 +4965,11 @@ class GeocentricTrajectory(object):
             sigma = density_sigma.get(epoch, {}).get(key)
             if sigma is not None:
                 text += " (density model +/- " + unc_format.format(sigma) + ")"
+            if (epoch == 'entry') and (rep['entry_systematic'] is not None) \
+                and (rep['entry_systematic'].get(key) is not None):
+                diff = rep['entry_systematic'][key]
+                text += " (systematic " + ("+" if diff >= 0 else "-") + unc_format.format(abs(diff)).strip() \
+                    + ")"
             return text
 
         lines = []
@@ -4639,6 +5001,10 @@ class GeocentricTrajectory(object):
                         flag['summary']))
                 else:
                     lines.append("  [ ] {:s}: no ({:s}{:s})".format(flag['title'], flag['short'], fraction))
+
+                # The decisions under the two bounds of the speed at the entry interface, when they differ
+                if flag.get('bounds'):
+                    lines.append("      speed bounds: " + flag['bounds'])
 
                 # The same decision with the uncertainty of the density model
                 if flag.get('density') is not None:
@@ -4675,9 +5041,16 @@ class GeocentricTrajectory(object):
         if rep['flag'] is not None:
             lines.append("Flag: {:s}".format(rep['flag']))
         if rep['unbound_fraction_first'] is not None:
-            lines.append("MC runs unbound: {:.0f}% at the first observed point".format( \
-                100*rep['unbound_fraction_first']) + ("" if rep['unbound_fraction'] is None \
-                else ", {:.0f}% at the entry interface".format(100*rep['unbound_fraction'])))
+            text = "MC runs unbound: {:.0f}% at the first observed point".format(100*rep['unbound_fraction_first'])
+            if rep['unbound_fraction'] is not None:
+                text += ", {:.0f}% at the entry interface under the lower speed bound".format( \
+                    100*rep['unbound_fraction'])
+            if rep['unbound_fraction_upper'] is not None:
+                text += ", {:.0f}% under the upper bound".format(100*rep['unbound_fraction_upper'])
+            lines.append(text)
+            lines.append("The routing is decided under the lower bound of the speed at the entry interface (no " \
+                "drag above the first observed point), and a class or a flag which the upper bound (K held at " \
+                "the first observed point) decides otherwise is undetermined.")
         lines.append("")
 
         lines.append(measurementTypeText(traj.meastype).rstrip("\n"))
@@ -4817,8 +5190,14 @@ class GeocentricTrajectory(object):
             extra.append("  Escape speed = {:.4f} km/s, the speed is {:.4f} km/s ({:.2f}%) {:s} it".format( \
                 deficit['escape'], abs(deficit['below']), 100*abs(deficit['fraction']), "below" \
                 if deficit['below'] > 0 else "above"))
-            lower = self.nominal.get('entry_lower')
-            if lower is not None:
+            lower, upper = self.nominal.get('entry_lower'), entryBoundState(self.nominal, 'upper')
+            if rep['entry_bound'] == 'lower':
+                extra.append("  Nominal: the lower bound of the speed, without the drag above the first observed " \
+                    "point, as the K of a natural meteoroid grows as it loses mass")
+                extra.append("  Upper bound, K held at the first observed point: speed {:.4f} km/s, apogee {:s}; " \
+                    "its difference is given as the systematic uncertainty".format(upper['speed'], "unbound" \
+                    if upper['apogee_ht'] is None else "{:,.0f} km".format(upper['apogee_ht'])))
+            elif lower is not None:
                 extra.append("  Lower bound, without the drag above the first observed point: speed {:.4f} " \
                     "km/s, apogee {:s}{:s}".format(lower['speed'], "unbound" if lower['apogee_ht'] is None \
                     else "{:,.0f} km".format(lower['apogee_ht']), " (also used for the path back)" \
@@ -5434,8 +5813,9 @@ class GeocentricTrajectory(object):
         # Ground track of the observed part and of the extrapolation from the entry interface
         fig = plt.figure(figsize=(8, 7))
         track_t = model_t
-        if self.nominal['entry'] is not None:
-            t_entry = (self.nominal['entry']['jd'] - self.measurements.jd_ref)*86400.0
+        entry_upper = entryBoundState(self.nominal, 'upper')
+        if entry_upper is not None:
+            t_entry = (entry_upper['jd'] - self.measurements.jd_ref)*86400.0
             track_t = np.linspace(t_entry, t_last, 400)
         track_pos, _ = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, track_t)
         track_geo = np.array([cartesian2Geo(self.measurements.jd_ref + t/86400.0, *(1000.0*pos))[:2] \
@@ -5458,7 +5838,7 @@ class GeocentricTrajectory(object):
         # Speed against the height, with the escape speed and the Monte Carlo speeds at the entry interface
         fig, ax = plt.subplots(figsize=(7, 6))
         ht_t = model_t
-        if self.nominal['entry'] is not None:
+        if entry_upper is not None:
             ht_t = np.linspace(t_entry, t_last, 500)
         ht_pos, ht_vel = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, ht_t)
         ht = np.atleast_1d(geodeticHeight(ht_pos))
@@ -5470,7 +5850,8 @@ class GeocentricTrajectory(object):
         entry_speeds = [res['entry']['speed'] for res in self.mc_results if res['entry'] is not None]
         if entry_speeds:
             ax.scatter(entry_speeds, np.full(len(entry_speeds), ENTRY_INTERFACE_HT), s=8, color='C0', \
-                alpha=0.5, label="MC runs at {:.0f} km".format(ENTRY_INTERFACE_HT))
+                alpha=0.5, label="MC runs at {:.0f} km ({:s} speed bound)".format(ENTRY_INTERFACE_HT, \
+                getattr(self, 'entry_bound', 'upper')))
         ax.set_xlabel("Speed (km/s, inertial)")
         ax.set_ylabel("Height (km)")
         ax.set_title(title + "\nSpeed against height")
@@ -5608,7 +5989,7 @@ if __name__ == "__main__":
         help="Number of Monte Carlo runs. {:d} by default.".format(MC_RUNS))
 
     arg_parser.add_argument('--densityruns', metavar='DENSITY_RUNS', type=int, default=None, \
-        help="Number of the Monte Carlo runs of the density model, which also change the shape of the air density profile and are reported separately. As many as the Monte Carlo runs by default.")
+        help="Number of the Monte Carlo runs of the density model, which also change the shape of the air density profile and are reported separately. {:d} by default.".format(MC_RUNS_DENSITY))
 
     arg_parser.add_argument('--nodensitymc', action='store_true', \
         help="Do not make the Monte Carlo runs of the density model.")

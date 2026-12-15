@@ -151,7 +151,7 @@ def testDecayingObjectHasNoCloseEncounter():
 
     # The orbit at the entry interface has its perigee inside the Earth, as after a deorbit burn, so the
     #   survival test is switched off to search for the close encounters
-    geo_traj = GeocentricTrajectory(traj, mc_runs=4, atmosphere=reentry.atmosphere, \
+    geo_traj = GeocentricTrajectory(traj, mc_runs=4, mc_runs_density=4, atmosphere=reentry.atmosphere, \
         drag_models=['constant'], find_survival=False, verbose=False).run()
 
     encounter = geo_traj.encounter

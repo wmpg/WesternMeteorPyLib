@@ -133,7 +133,7 @@ python -m wmpl.Trajectory.GeocentricTrajectory INPUT_PATH [INPUT_PATH ...] [opti
 | `INPUT_PATH` | One trajectory pickle of the normal solver, or two or more ECSV files. |
 | `-o`, `--output` | Output directory of the geocentric report and pickle. The directory of the first input by default. |
 | `-r`, `--mcruns` | Number of Monte Carlo runs. 100 by default. |
-| `--densityruns` | Number of the Monte Carlo runs of the density model, reported separately. As many as `--mcruns` by default. |
+| `--densityruns` | Number of the Monte Carlo runs of the density model, reported separately. 30 by default. |
 | `--nodensitymc` | Do not make the Monte Carlo runs of the density model. |
 | `-c`, `--cores` | Number of processes of the Monte Carlo runs. 1 by default. |
 | `--noapogee` | Do not propagate back to the previous apogee. |
@@ -166,7 +166,8 @@ for the heliocentric report. Then:
   apogee and the speed against the escape speed, the closest approach to the Moon, and the caveats.
 - **Solution.** Geocentric, or heliocentric for the normal pipeline, with the reason (see
   [Geocentric or heliocentric](#geocentric-or-heliocentric)), the flag of the other solution and the fractions of
-  the Monte Carlo runs unbound at the first observed point and at the entry interface.
+  the Monte Carlo runs unbound at the first observed point and at the entry interface, under each bound of the
+  speed there.
 - **Input measurement type, uncertainties type, reference JD.** As in the straight-line report. The
   uncertainties are given as `value +/- sigma, 95% CI [low, high]` from the Monte Carlo runs, followed by the
   formal sigma where there is one.
@@ -182,8 +183,10 @@ for the heliocentric report. Then:
   perigee of a re-entering object is usually below the surface, as its orbit intersects the Earth.
 - **Entry interface (122 km).** The same quantities, extrapolated back from the first observed point, with
   the duration and the length of the extrapolation, the speed the drag took off on the way, and the escape
-  speed. The orbit is marked UNCERTAIN if the extrapolation is longer than 1000 km, if the drag took off more
-  than 100 m/s, or if the Monte Carlo spread of the speed at 122 km is above 50 m/s. In the review of the
+  speed. For a natural object the values are those of the lower bound of the speed, with the difference of the
+  upper bound as `(systematic +...)` after each value; for an artificial object those of the upper bound, with
+  the lower bound in one line (see [Uncertainties](#uncertainties)). The orbit is marked UNCERTAIN if the
+  extrapolation is longer than 1000 km, if the drag took off more than 100 m/s, or if the Monte Carlo spread of the speed at 122 km is above 50 m/s. In the review of the
   solver, the orbits of real re-entries seen at 80-95 km by timelapse cameras, extrapolated over 4,000-7,000 km
   of grazing path, had apogees of 1,000-400,000 km against 150-430 km from the TLEs, while those extrapolated
   over 1,400 km or less were right.
@@ -312,10 +315,21 @@ orientation, the speed at 122 km of each class from the vis-viva equation:
 
 The interpretation of the report is the class of the nominal solution, with the fraction of the Monte Carlo
 runs of the same class. A geocentric object whose nominal class fewer than half of the runs share is
-**undetermined**, with the nominal class and the classes of the runs. In the pickle, `geo_traj.interpretation` has the class `'class'`, the label `'label'`,
-the lines `'lines'` and `'text'`, the fractions of all classes in the runs `'class_fractions'`, the values the
-rules used `'values'` and the diagnosis of an undetermined object `'diagnosis'` (below);
-`geo_traj.interpretation_class` is the class alone, one of `heliocentric`, `artificial_reentry`,
+**undetermined**, with the nominal class and the classes of the runs.
+
+The class is decided under both bounds of the speed at 122 km (see [Uncertainties](#uncertainties)). An object
+bound under the lower bound and unbound under the upper bound is analysed from the lower bound, and is a
+heliocentric meteor under the upper bound. If the two classes differ, the object is **undetermined**, with the
+reason "bound under the lower speed bound, unbound under the upper bound" and the speeds of both bounds. A
+physically inconsistent bound orbit under the lower bound agrees with the upper bound, as both say that it is
+most likely a heliocentric meteor. The same holds for the Monte Carlo runs: a class which at least half of the
+runs share under the lower bound, but fewer than half under the upper bound, is undetermined.
+
+In the pickle, `geo_traj.interpretation` has the class `'class'`, the label `'label'`, the lines `'lines'` and
+`'text'`, the fractions of all classes in the runs `'class_fractions'`, the values the rules used `'values'` and
+the diagnosis of an undetermined object `'diagnosis'` (below); `'class_fraction_upper'` and
+`'class_fractions_upper'` are the same under the upper bound and `'bounds'` the reason when the two bounds decide
+differently. `geo_traj.interpretation_class` is the class alone, one of `heliocentric`, `artificial_reentry`,
 `artificial_deorbit`, `artificial_meo`, `natural_capture`, `lunar_ejecta`, `inconsistent` and `undetermined`.
 
 ### Why an object is undetermined
@@ -343,7 +357,9 @@ When the class or a flag is undetermined, `uncertaintyDiagnosis()` says why, in 
 The same rules are applied to every Monte Carlo run of the measurements (see [Uncertainties](#uncertainties)),
 and each flag is decided on the fraction of the runs which meet its criterion: it **applies** if at least 90%
 of the runs do, **does not apply** if at most 10% do, and is **undetermined** in between (without runs, the
-nominal solution decides). The runs sample the uncertainty of
+nominal solution decides). Each flag is decided under both bounds of the speed at 122 km, and it is
+undetermined if the two decisions differ, with a line `speed bounds: ...` which gives both and the fraction of
+the runs bound under the lower bound only. The runs sample the uncertainty of
 the solution, so a flag which 90% of them meet holds at about 1.3 sigma, and with 30 runs each limit allows 3
 runs on the other side. The flags of the other solution ("heliocentric solution possible", "geocentric
 solution possible") apply if more than 10% of the runs allow it, and those of the fit (poorly constrained,
@@ -364,7 +380,7 @@ departs from the straight line, stations rejected) apply or not.
 | `previous_perigee_failed` | the previous perigee passage went below 80 km |
 | `bound_backward` | bound for the whole path back |
 | `heliocentric` | a heliocentric meteor |
-| `heliocentric_possible` | more than 10% of the runs unbound at 122 km, for a geocentric object |
+| `heliocentric_possible` | more than 10% of the runs unbound at 122 km under the upper bound of the speed, for a geocentric object |
 | `geocentric_possible` | more than 10% of the runs bound, for a heliocentric one |
 | `extrapolation_uncertain` | the extrapolation to 122 km is longer than 1000 km, took off more than 100 m/s, or the spread of the speed at 122 km is above 50 m/s |
 | `poorly_constrained` | fewer than 95% of the runs bound at 122 km, or a spread of the speed there above 150 m/s |
@@ -378,9 +394,10 @@ would be: undetermined` or `..., the same decision`. The interpretation has the 
 spread of the speed at 122 km with and without the density model.
 
 `geo_traj.flags` is a dictionary by flag name, in this order, with `'reason'` and `'diagnosis'` for an
-undetermined flag (see above), `'density'` (the decision of the runs of the density model: `'mc_fraction'`,
-`'state'` and `'text'`, or None), `'title'`, `'state'` (`'applies'`,
-`'undetermined'` or `'does not apply'`), `'applies'`, `'mc_fraction'` (None without runs), `'summary'` (the
+undetermined flag (see above), `'bounds'` (why the two bounds of the speed decide differently, or None),
+`'density'` (the decision of the runs of the density model: `'mc_fraction'`, `'state'` and `'text'`, or None),
+`'title'`, `'state'` (`'applies'`, `'undetermined'` or `'does not apply'`), `'applies'`, `'mc_fraction'` and
+`'mc_fraction_upper'` (under the lower and the upper bound, None without runs), `'summary'` (the
 criterion with the measured values, their spreads and the thresholds), `'short'` (the deciding numbers in a
 few words, as in the list of the flags which do not apply) and `'values'`, so a script can select the objects
 from many pickles:
@@ -426,8 +443,10 @@ m/s at the 90th percentile and up to 112 m/s, as a constant K fitted to an ablat
 its K at the first observed point; the second was within +2 m/s in the median, +15 m/s at the 90th percentile
 and +29 to -50 m/s at the extremes. The close encounter whose last passage is the most recent is taken from
 either, and the survival test from the lower bound if the fitted state did not survive. The report gives the
-closest approach from each bound. The routing and the reported orbits stay on the upper bound, so the bias only
-moves near-escape natural objects to the heliocentric pipeline (8 of the 140 ejecta), never the other way.
+closest approach from each bound. An object bound only under the lower bound is analysed from it alone. The
+routing is decided on the lower bound (see [Geocentric or heliocentric](#geocentric-or-heliocentric)), so the
+bias of the upper bound no longer moves near-escape natural objects to the heliocentric pipeline (8 of the 140
+ejecta did with the routing on the upper bound).
 
 A close encounter is a passage within three Hill radii of the Moon (R_H = 61 485 km, relative to the Earth), the
 criterion of the close encounters of `wmpl.Rebound.REBOUND`. A path which reaches the surface of the Moon (1737 km
@@ -485,8 +504,8 @@ Two uncertainties are given:
   the noise of each station along and across the motion, for the values at all three points. With K changing
   along the track, every other run takes the other shape of the change (see the drag models). These runs give
   the `+/-` and the confidence intervals of the report, and decide the routing, the class and the flags.
-- **Monte Carlo of the density model**, a second set of runs (as many as the first by default,
-  `mc_runs_density`) which take the same resampled measurements and also change the shape of the MSIS profile:
+- **Monte Carlo of the density model**, a second set of runs (30 by default, `mc_runs_density`, or
+  `--densityruns`) which take the same resampled measurements and also change the shape of the MSIS profile:
   the density is multiplied by exp(e*(h - h_mid)/20 km), with e drawn from a normal distribution with a
   standard deviation of 0.15 (a 15% error of the scale height per 20 km), and h_mid the height of the middle of
   the observed part, where K takes up a uniform error of the density. Such an error moves the speed at 122 km
@@ -504,11 +523,25 @@ Two uncertainties are given:
 
 The Monte Carlo runs whose path diverges on the way back to the entry interface are counted as unbound there.
 
-The state at the entry interface is extrapolated from the first observed point with K held at its value there,
-which is the upper bound of the speed at 122 km, as the K of an ablating meteoroid was smaller before it lost
-mass. The lower bound is the path back without the drag above the first observed point, with the energy of the
-first observed point. Both are in the report. The routing and the orbits use the upper bound, and the path back
-of a natural candidate is analysed from both (see [Close encounters with the Moon](#close-encounters-with-the-moon)).
+The fitted state at the entry interface is extrapolated from the first observed point with K held at its value
+there, which is the upper bound of the speed at 122 km, as the K of an ablating meteoroid was smaller before it
+lost mass. The lower bound is the path back without the drag above the first observed point, with the energy of
+the first observed point. On 140 synthetic lunar ejecta the lower bound was within +2 m/s of the truth in the
+median (29 m/s at most), the upper bound too fast by 14 m/s in the median and up to 112 m/s. So:
+
+- the routing is decided on the lower bound, and a class or a flag which the upper bound decides otherwise is
+  undetermined (see [What the object is](#what-the-object-is));
+- the reported state and orbit at 122 km and the previous apogee of a natural object (any class but the
+  artificial ones, `entryBound()`) are those of the lower bound. The difference of the upper bound from it is
+  given after each value at 122 km as `(systematic +...)`, and stored in `geo_traj.entry_systematic` (upper
+  minus lower, by quantity), with `geo_traj.entry_bound` (`'lower'`). The Monte Carlo spreads and the formal
+  uncertainties are those of the lower bound;
+- an artificial object (an artificial re-entry, a possible controlled deorbit or an MEO-like object), whose K
+  does not change before the first observed point, keeps the fitted state (`geo_traj.entry_bound` is
+  `'upper'`), with the lower bound in one line of the report;
+- `geo_traj.nominal` has both, `'entry_upper'` and `'entry_lower'`, and the previous apogees from both,
+  `'apogee_upper'` and `'apogee_lower'`, as has every Monte Carlo run. The path back of a natural candidate is
+  analysed from both (see [Close encounters with the Moon](#close-encounters-with-the-moon)).
 
 ---
 
@@ -523,11 +556,20 @@ decelerate strongly:
    before the atmosphere too. Normal pipeline.
 3. Bound at the first observed point, and extrapolated over more than 1000 km to the entry interface (a decaying
    satellite on a grazing path): geocentric, with the orbit before the atmosphere marked as uncertain.
-4. Otherwise the Monte Carlo runs at the entry interface decide: geocentric if at least half are bound (the
-   nominal solution decides without Monte Carlo runs). The other solution is flagged with its fraction of runs.
+4. Otherwise the Monte Carlo runs at the entry interface decide: geocentric if at least half are bound under the
+   lower bound of the speed there, without the drag above the first observed point (the nominal solution decides
+   without Monte Carlo runs). This bound is nearly unbiased for ablating meteoroids, while the upper bound (K held
+   at the first observed point) sent 8 of 140 synthetic near-escape lunar ejecta, bound in truth, to the normal
+   pipeline. The lower bound is bound whenever the first observed point is, so every object bound there goes to
+   the geocentric pipeline. An object bound under the lower bound and unbound under the upper bound has the reason
+   "bound under the lower speed bound, unbound under the upper bound", and the flag "heliocentric solution
+   possible" with the fraction of the runs unbound under the upper bound. Its class is undetermined unless it is
+   physically inconsistent (see [What the object is](#what-the-object-is)).
 
-`routing['geocentric']` is the decision, `routing['reason']` the rule which made it and `routing['flag']` the flag
-for the other solution.
+`routing['geocentric']` is the decision, `routing['geocentric_upper']` the decision under the upper bound,
+`routing['reason']` the rule which made it, `routing['flag']` the flag for the other solution, and
+`routing['bound_fraction_entry']` and `routing['bound_fraction_entry_upper']` the fractions of the runs bound at
+122 km under each bound.
 
 ---
 
