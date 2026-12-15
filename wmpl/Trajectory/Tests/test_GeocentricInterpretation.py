@@ -8,16 +8,13 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
-import types
-
 import numpy as np
 
-from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
 from wmpl.Trajectory.GeocentricForces import GM_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, FLAG_TITLES, SURVIVAL_MIN_HT, \
     GeocentricTrajectory, apogeeClass, classifySolution, flagState, previousPerigee, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, makeDecay, \
-    makeInterpretationCase, observeReentry
+    makeInterpretationCase, observeReentry, propagatorFit
 from wmpl.Utils.TrajConversions import geo2Cartesian
 
 
@@ -26,22 +23,6 @@ JD_TEST = 2460600.25
 
 # Mean radius of the Earth used to set up the orbits (km)
 R_EARTH = 6371.0
-
-
-
-def propagatorFit(jd_ref):
-    """ A stand-in for a fit, whose propagator has the tides of the Moon and the Sun and no drag.
-
-    Arguments:
-        jd_ref: [float] Julian date of the time 0.
-
-    Return:
-        [SimpleNamespace] The stand-in, with the attributes previousPerigee() uses.
-    """
-
-    return types.SimpleNamespace(measurements=types.SimpleNamespace(jd_ref=jd_ref), params=None, \
-        propagator=lambda params, third_bodies=False: GeocentricPropagator(third_bodies=third_bodies, \
-        jd_ref=jd_ref))
 
 
 

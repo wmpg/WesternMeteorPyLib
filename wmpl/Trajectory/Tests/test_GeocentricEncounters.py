@@ -7,14 +7,12 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
-import types
-
 import numpy as np
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, LUNAR_HILL_RADIUS, MOON_RADIUS, \
     GeocentricTrajectory, backwardCapture, earlierUnbound, encounterStatistics, moonEncounter
-from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry, propagatorFit
 from wmpl.Utils.TrajConversions import geodeticHeight
 
 
@@ -32,22 +30,6 @@ def moonState(jd):
     moon, _ = thirdBodyPositions([jd - 1.0/86400, jd, jd + 1.0/86400])
 
     return moon[1], (moon[2] - moon[0])/2.0
-
-
-
-def propagatorFit(jd_ref):
-    """ A stand-in for a fit, whose propagator has the tides of the Moon and the Sun and no drag.
-
-    Arguments:
-        jd_ref: [float] Julian date of the time 0.
-
-    Return:
-        [SimpleNamespace] The stand-in, with the attributes moonEncounter() uses.
-    """
-
-    return types.SimpleNamespace(measurements=types.SimpleNamespace(jd_ref=jd_ref), params=None, \
-        propagator=lambda params, third_bodies=False: GeocentricPropagator(third_bodies=third_bodies, \
-        jd_ref=jd_ref))
 
 
 

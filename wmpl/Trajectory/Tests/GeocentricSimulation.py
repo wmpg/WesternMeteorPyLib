@@ -26,6 +26,7 @@ import json
 import multiprocessing
 import os
 import time
+import types
 
 import numpy as np
 import scipy.integrate
@@ -764,6 +765,23 @@ def makeDecay(case):
         fit_straight_timing=False)
 
     return reentry, traj, stations, clock_offsets, entry
+
+
+
+def propagatorFit(jd_ref):
+    """ A stand-in for a fit, whose propagator has the tides of the Moon and the Sun and no drag, for the
+        functions which propagate a fitted path back from the entry interface.
+
+    Arguments:
+        jd_ref: [float] Julian date of the time 0.
+
+    Return:
+        [SimpleNamespace] The stand-in, with the attributes of a fit which the backward propagations use.
+    """
+
+    return types.SimpleNamespace(measurements=types.SimpleNamespace(jd_ref=jd_ref), params=None, \
+        propagator=lambda params, third_bodies=False: GeocentricPropagator(third_bodies=third_bodies, \
+        jd_ref=jd_ref))
 
 
 

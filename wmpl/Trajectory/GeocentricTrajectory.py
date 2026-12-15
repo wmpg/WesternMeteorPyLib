@@ -3633,9 +3633,9 @@ class GeocentricTrajectory(object):
             [list] For each station a dictionary with 'station_id', 'status' ('used', 'rejected', 'excluded'
                 or 'ignored'), the location of the station 'lat', 'lon' (deg) and 'ele' (m), and arrays of
                 the points: 'used' (bool), the times from the reference Julian date with the timing offset
-                applied 'time' (s), 'jd', the measured and the fitted directions 'ra_obs', 'dec_obs',
-                'ra_model', 'dec_model', 'azim_obs', 'elev_obs', 'azim_model', 'elev_model' (deg, epoch of
-                date), the fitted position 'model_pos' (km, ECI of date), 'lat_model', 'lon_model' (deg),
+                applied 'time' (s) and as Julian dates 'jd', the measured and the fitted directions
+                'ra_obs', 'dec_obs', 'ra_model', 'dec_model', 'azim_obs', 'elev_obs', 'azim_model',
+                'elev_model' (deg, epoch of date, in the frame of the recorded times), the fitted position 'model_pos' (km, ECI of date), 'lat_model', 'lon_model' (deg),
                 'ht_model' (km, WGS84),
                 the range from the station 'range' (km), the length along the fitted path from the first
                 observed point 'length' (km) and the one measured 'length_obs' (km, from the residual along
@@ -3696,23 +3696,24 @@ class GeocentricTrajectory(object):
             model_dir = model_pos - stat_pos
             ranges = np.linalg.norm(model_dir, axis=1)
             model_dir = (model_dir/ranges[:, None]).dot(rot.T)
-            jd = jd_ref + times/86400.0
+            jd = jd_ref + true_t/86400.0
+            jd_recorded = jd_ref + times/86400.0
 
             out = {'station_id': sid, 'status': status, 'lat': float(np.degrees(stat['lat'])), \
                 'lon': float(np.degrees(stat['lon'])), 'ele': stat['ele'], 'used': point_used, \
                 'time': true_t, 'jd': jd, 'model_pos': model_pos, 'range': ranges}
 
+            # The directions are in the frame of the recorded times
             for name, dirs in [('obs', stat['meas_dir']), ('model', model_dir)]:
                 ra = np.arctan2(dirs[:, 1], dirs[:, 0])%(2*np.pi)
                 dec = np.arcsin(np.clip(dirs[:, 2], -1.0, 1.0))
-                azim, elev = raDec2AltAz_vect(ra, dec, jd, stat['lat'], stat['lon'])
+                azim, elev = raDec2AltAz_vect(ra, dec, jd_recorded, stat['lat'], stat['lon'])
                 out['ra_' + name] = np.degrees(ra)
                 out['dec_' + name] = np.degrees(dec)
                 out['azim_' + name] = np.degrees(azim)
                 out['elev_' + name] = np.degrees(elev)
 
-            geo = [cartesian2Geo(jd_pt, *(1000.0*pos)) for jd_pt, pos in zip(jd_ref + true_t/86400.0, \
-                model_pos)]
+            geo = [cartesian2Geo(jd_pt, *(1000.0*pos)) for jd_pt, pos in zip(jd, model_pos)]
             out['lat_model'] = np.degrees([g[0] for g in geo])
             out['lon_model'] = np.degrees([g[1] for g in geo])
             out['ht_model'] = np.atleast_1d(geodeticHeight(model_pos))
