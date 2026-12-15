@@ -31,9 +31,11 @@ import numpy as np
 import scipy.integrate
 import scipy.optimize
 
-from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile, totalAcceleration
-from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, GeocentricFit, GeocentricMeasurements, \
-    GeocentricTrajectory, geocentricElements
+from wmpl.Rebound.GeocentricRebound import GM_MOON, GeocentricPropagator, thirdBodyPositions
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH, AtmosphereProfile, \
+    totalAcceleration
+from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, MOON_RADIUS, GeocentricFit, \
+    GeocentricMeasurements, GeocentricTrajectory, geocentricElements
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeMeteor
 from wmpl.Utils.TrajConversions import cartesian2Geo, geo2Cartesian, geodeticHeight
 
@@ -64,9 +66,12 @@ MAX_STATION_POINTS = 750
 CONVERGED_RMS = 1.5*np.sqrt(2)*MEAS_NOISE
 
 # Realistic decays of satellites: apogee and perigee heights (km) of the orbit before the last pass, from
-#   near-circular orbits which decay over a few revolutions to a deorbit burn, ballistic coefficients
-#   (m^2/kg), and heights at which the object becomes visible (km)
-DECAY_ORBITS = [(150.0, 120.0), (160.0, 140.0), (200.0, 110.0), (250.0, 100.0), (400.0, 70.0), (400.0, 50.0)]
+#   near-circular orbits which decay over a few revolutions to a deorbit burn, and geostationary transfer and
+#   Molniya orbits whose apogee decays at a perigee of about 100 km, ballistic coefficients (m^2/kg), and
+#   heights at which the object becomes visible (km)
+DECAY_ORBITS = [(150.0, 120.0), (160.0, 140.0), (200.0, 110.0), (250.0, 100.0), (400.0, 70.0), (400.0, \
+    50.0), \
+    (36000.0, 100.0), (36000.0, 95.0), (39800.0, 105.0)]
 DECAY_COEFFS = [0.003, 0.01]
 DECAY_VISIBLE_HTS = [85.0, 95.0]
 
@@ -78,6 +83,23 @@ TIMELAPSE_NOISE = 170.0
 TIMELAPSE_CLOCK_SIGMA = 0.2
 DECAY_MAX_DURATION = 200.0
 DECAY_MAX_TIME = 30*86400.0
+
+# Natural captures: the distance of the apogee of the last revolution from the centre of the Earth (km),
+#   about two thirds of the Hill radius, which gives about 11.05 km/s at the entry interface, the height of
+#   the perigee before the tides lowered it (km), the days of the apogee before the entry, and the number of
+#   orientations of the orbit tried
+CAPTURE_APOGEE_DIST = 1.0e6
+CAPTURE_PERIGEE_HT = 1000.0
+CAPTURE_DAYS_BEFORE = 40.0
+CAPTURE_MAX_TRIES = 60
+
+# Lunar ejecta: the days of the launch from the Moon before the entry, and the speed relative to the Moon far
+#   from it, toward the Earth (km/s)
+EJECTA_DAYS_BEFORE = 5.0
+EJECTA_EXCESS_SPEED = 1.5
+
+# Ballistic coefficient of the natural captures and the lunar ejecta (m^2/kg)
+INTERPRETATION_COEFF = 0.02
 
 
 
@@ -742,6 +764,230 @@ def makeDecay(case):
         fit_straight_timing=False)
 
     return reentry, traj, stations, clock_offsets, entry
+
+
+
+def captureEntryState(rng, apogee_dist=CAPTURE_APOGEE_DIST, perigee_ht=CAPTURE_PERIGEE_HT, \
+    jd_apogee=JD_ENTRY - CAPTURE_DAYS_BEFORE, max_tries=CAPTURE_MAX_TRIES):
+    """ A natural object temporarily captured by the Earth, whose orbit reaches far into the Hill sphere: from
+        the apogee of an orbit whose perigee is above the atmosphere, the tides of the Sun and the Moon lower
+        the perigee within one revolution so that the object enters the atmosphere at the next perigee. The
+        orientation of the orbit is drawn until this happens.
+
+    Arguments:
+        rng: [Generator] Random number generator.
+
+    Keyword arguments:
+        apogee_dist: [float] Distance of the apogee from the centre of the Earth (km). CAPTURE_APOGEE_DIST by
+            default.
+        perigee_ht: [float] Height of the perigee before the last revolution (km). CAPTURE_PERIGEE_HT by
+            default.
+        jd_apogee: [float] Julian date of the apogee. JD_ENTRY - CAPTURE_DAYS_BEFORE by default.
+        max_tries: [int] Number of orientations to try. CAPTURE_MAX_TRIES by default.
+
+    Return:
+        [dict] The latitude, longitude (deg), azimuth (deg), angle below the horizontal (deg), speed (km/s)
+            and Julian date 'lat', 'lon', 'azim', 'gamma', 'speed', 'jd' at the entry interface, and the
+            elements at the apogee 'apogee', or None if no orientation enters the atmosphere.
+    """
+
+    r_p = R_MEAN_EARTH + perigee_ht
+    speed = np.sqrt(GM_EARTH*(2.0/apogee_dist - 2.0/(apogee_dist + r_p)))
+    period = 2*np.pi*np.sqrt((0.5*(apogee_dist + r_p))**3/GM_EARTH)
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=jd_apogee)
+
+    for _ in range(max_tries):
+
+        # A random direction of the apogee and of the motion perpendicular to it
+        pos = rng.normal(size=3)
+        pos *= apogee_dist/np.linalg.norm(pos)
+        side = np.cross(pos, rng.normal(size=3))
+        vel = speed*side/np.linalg.norm(side)
+
+        # Follow the revolution with a coarse step, then find the crossing of the entry interface from the
+        #   last stored state before it
+        times = np.arange(0.0, 1.2*period, 3600.0)
+        positions, velocities = prop.statesAtTimes(pos, vel, 0.0, times, step=3600.0)
+        heights = np.atleast_1d(geodeticHeight(positions))
+        low = np.where(heights < 20000.0)[0]
+        if not len(low):
+            continue
+
+        k = max(low[0] - 1, 0)
+        crossing = prop.heightCrossing(positions[k], velocities[k], times[k], ENTRY_INTERFACE_HT, \
+            times[k] + 4*3600.0, step=1.0)
+        if crossing is None:
+            continue
+
+        t_entry, pos_entry, vel_entry = crossing
+        jd_entry = jd_apogee + t_entry/86400.0
+        out = entryAngles(pos_entry, vel_entry, jd_entry)
+        out['apogee'] = geocentricElements(pos, vel)
+
+        return out
+
+    return None
+
+
+
+def ejectaEntryState(rng, jd_launch=JD_ENTRY - EJECTA_DAYS_BEFORE, excess_speed=EJECTA_EXCESS_SPEED, \
+    max_tries=CAPTURE_MAX_TRIES):
+    """ Lunar ejecta: an object launched from just above the surface of the Moon, which falls to the Earth.
+        The speed far from the Moon cancels its motion around the Earth, and the direction of the excess
+        speed is drawn until the object enters the atmosphere.
+
+    Arguments:
+        rng: [Generator] Random number generator.
+
+    Keyword arguments:
+        jd_launch: [float] Julian date of the launch. JD_ENTRY - EJECTA_DAYS_BEFORE by default.
+        excess_speed: [float] Speed relative to the Moon far from it, toward the Earth (km/s).
+            EJECTA_EXCESS_SPEED by default.
+        max_tries: [int] Number of directions to try. CAPTURE_MAX_TRIES by default.
+
+    Return:
+        [dict] As captureEntryState(), with the state at the launch 'launch_pos' and 'launch_vel' (km, km/s),
+            or None if no direction enters the atmosphere.
+    """
+
+    moon, _ = thirdBodyPositions([jd_launch - 1.0/86400, jd_launch, jd_launch + 1.0/86400])
+    moon_pos, moon_vel = moon[1], (moon[2] - moon[0])/2.0
+    radial = moon_pos/np.linalg.norm(moon_pos)
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=jd_launch)
+
+    for _ in range(max_tries):
+
+        vel_inf = -moon_vel - excess_speed*radial + 0.1*rng.normal(size=3)
+        launch_dir = vel_inf/np.linalg.norm(vel_inf)
+        launch_speed = np.sqrt(np.dot(vel_inf, vel_inf) + 2*GM_MOON/(MOON_RADIUS + 60.0))
+        pos = moon_pos + (MOON_RADIUS + 60.0)*launch_dir
+        vel = moon_vel + launch_speed*launch_dir
+
+        crossing = prop.heightCrossing(pos, vel, 0.0, ENTRY_INTERFACE_HT, 10*86400.0, step=60.0)
+        if crossing is None:
+            continue
+
+        t_entry, pos_entry, vel_entry = crossing
+        jd_entry = jd_launch + t_entry/86400.0
+        out = entryAngles(pos_entry, vel_entry, jd_entry)
+        if geocentricElements(pos_entry, vel_entry)['e'] >= 1:
+            continue
+
+        out['launch_pos'] = pos
+        out['launch_vel'] = vel
+
+        return out
+
+    return None
+
+
+
+def entryAngles(pos, vel, jd):
+    """ The location and the angles of the motion of a state at the entry interface, as GeocentricReentry
+        takes them.
+
+    Arguments:
+        pos: [ndarray] Position (km).
+        vel: [ndarray] Inertial velocity (km/s).
+        jd: [float] Julian date.
+
+    Return:
+        [dict] 'lat', 'lon', 'azim', 'gamma' (deg), 'speed' (km/s) and 'jd'.
+    """
+
+    lat, lon, _ = cartesian2Geo(jd, *(1000.0*pos))
+
+    up = pos/np.linalg.norm(pos)
+    east = np.cross([0.0, 0.0, 1.0], up)
+    east /= np.linalg.norm(east)
+    north = np.cross(up, east)
+    speed = np.linalg.norm(vel)
+    gamma = np.degrees(np.arcsin(-np.dot(vel, up)/speed))
+    azim = np.degrees(np.arctan2(np.dot(vel, east), np.dot(vel, north)))%360
+
+    return {'lat': float(np.degrees(lat)), 'lon': float(np.degrees(lon)), 'azim': float(azim), \
+        'gamma': float(gamma), 'speed': float(speed), 'jd': float(jd)}
+
+
+
+def interpretationCaseGrid():
+    """ Cases of the interpretation of bound objects: natural captures from far in the Hill sphere, lunar
+        ejecta, short meteors whose measured speed is below the escape speed, and objects on decaying high
+        orbits seen at a perigee passage.
+
+    Return:
+        [list] Cases for makeInterpretationCase(), with the kind 'kind' ('capture', 'ejecta', 'meteor' or
+            'decay'), the number of stations and the seed.
+    """
+
+    cases = []
+    seed = 201
+    for _ in range(4):
+        cases.append({'kind': 'capture', 'n_stations': 3 + seed%3, 'seed': seed})
+        seed += 1
+
+    for _ in range(3):
+        cases.append({'kind': 'ejecta', 'n_stations': 3 + seed%3, 'seed': seed})
+        seed += 1
+
+    for speed, gamma in itertools.product([10.4, 10.6, 10.8], [30.0, 60.0]):
+        cases.append({'kind': 'meteor', 'speed': speed, 'gamma': gamma, 'ballistic_coeff': 0.02, \
+            'n_stations': 3 + seed%3, 'seed': seed})
+        seed += 1
+
+    # A perigee passage of an object on a geostationary transfer orbit, before the apogee has decayed
+    for ballistic_coeff in [0.01, 0.02]:
+        cases.append({'kind': 'decay', 'apogee_ht': 36000.0, 'perigee_ht': 98.0, \
+            'ballistic_coeff': ballistic_coeff, 'visible_beg_ht': 95.0, 'n_stations': 3 + seed%4, \
+            'seed': seed})
+        seed += 1
+
+    return cases
+
+
+
+def makeInterpretationCase(case):
+    """ Simulate a case of interpretationCaseGrid() and observe it.
+
+    Arguments:
+        case: [dict] A case.
+
+    Return:
+        (reentry, traj, stations, clock_offsets, info): The GeocentricReentry from the entry interface, the
+            unsolved Trajectory object (None if fewer than two stations see it), the stations, the clock
+            offsets (s), and the state at the entry interface from captureEntryState(), ejectaEntryState()
+            or decayEntryState() (None for a meteor), or None if the object does not enter.
+    """
+
+    if case['kind'] == 'decay':
+        made = makeDecay(case)
+        if made is None:
+            return None
+        return made
+
+    rng = np.random.default_rng(case['seed'])
+    info = None
+    if case['kind'] == 'capture':
+        info = captureEntryState(rng)
+    elif case['kind'] == 'ejecta':
+        info = ejectaEntryState(rng)
+
+    if case['kind'] == 'meteor':
+        lat, lon, azim = rng.uniform(-50.0, 50.0), rng.uniform(-180.0, 180.0), rng.uniform(0.0, 360.0)
+        reentry = GeocentricReentry(lat, lon, azim, case['gamma'], case['speed'], case['ballistic_coeff'], \
+            density_along_track=True)
+    else:
+        if info is None:
+            return None
+        reentry = GeocentricReentry(info['lat'], info['lon'], info['azim'], info['gamma'], info['speed'], \
+            INTERPRETATION_COEFF, jd_entry=info['jd'], density_along_track=True)
+
+    if reentry.t_vis_beg is None:
+        return None
+
+    traj, stations, clock_offsets = observeReentry(reentry, case['n_stations'], case['seed'])
+
+    return reentry, traj, stations, clock_offsets, info
 
 
 

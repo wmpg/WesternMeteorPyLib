@@ -14,7 +14,9 @@ Solve an object by hand with:
 from __future__ import print_function, division, absolute_import
 
 import argparse
+import collections
 import copy
+import datetime
 import multiprocessing
 import os
 import time
@@ -29,11 +31,15 @@ from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, Geocentr
     thirdBodyPositions, thirdBodyPositionsFast
 from wmpl.Rebound.REBOUND import HILL_RADII_AU
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH, AtmosphereProfile
+from wmpl.Trajectory.Trajectory import measurementTypeText, reportFooter
 from wmpl.Utils.Math import hermiteInterpolate, rotationMatrixZ
+from wmpl.Utils.Misc import valueFormat
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
+from wmpl.Utils.PlotMap import GroundMap
+from wmpl.Utils.Plotting import stationColors
 from wmpl.Utils.TrajConversions import cartesian2Geo, eciDateToJ2000, eciToEcef, geodeticHeight, jd2Date, \
-    jd2LST
+    jd2LST, raDec2AltAz_vect
 
 
 # Height of the entry interface, at which the speed and the orbit before the atmosphere are reported (km)
@@ -220,6 +226,80 @@ ENCOUNTER_TRACK_STEP = 0.25
 # A Monte Carlo path stays coherent with the nominal one while it is closer to it than this (km)
 COHERENCE_LIMIT = LUNAR_HILL_RADIUS
 
+# Number of points of the observed part among which the lowest one is found
+LOWEST_POINT_SAMPLES = 200
+
+# Lowest height of the previous perigee passage which the object can have come out of (km). With the drag
+#   model of the solver, a passage from an orbit with the apogee at 36,000 or 150,000 km is the last one if it
+#   goes below 75-80 km for K = 0.003 m^2/kg, 80-85 km for K = 0.01, 90-95 km for K = 0.03 and 95-100 km for
+#   K = 0.1. So the satellites and rocket bodies (K of 0.003-0.01) survive passages down to about 80 km, and
+#   they break up at about 78 km. A decaying object passed its previous perigee at 100-200 km
+SURVIVAL_MIN_HT = 80.0
+
+# Longest time to propagate back for the previous perigee, in osculating periods at the entry interface
+SURVIVAL_SEARCH_PERIODS = 1.5
+
+# Fraction of the Monte Carlo runs which must agree with the nominal outcome of the survival test for it to be
+#   taken as the outcome, and the fraction of the runs bound at the entry interface of a viable candidate
+SURVIVAL_AGREEMENT = 0.5
+VIABLE_BOUND_FRACTION = 0.9
+
+# Upper limits of the apogee heights of orbits in low Earth orbit (LEO), medium Earth orbit (MEO), and of the
+#   geostationary transfer and Molniya orbits (HEO/GTO, apogees of 35,800-40,000 km) (km)
+LEO_APOGEE_HT = 2000.0
+MEO_APOGEE_HT = 30000.0
+GTO_APOGEE_HT = 50000.0
+
+# Mean distance of the Moon (km), between orbits inside and beyond the orbit of the Moon
+MOON_DISTANCE = 384400.0
+
+# An apogee closer to the Earth than this cannot come within ENCOUNTER_N_HILL lunar Hill radii of the Moon
+#   (km)
+MOON_REACH = MOON_PERIGEE_DISTANCE - ENCOUNTER_N_HILL*LUNAR_HILL_RADIUS
+
+# A speed below the escape speed by more than this fraction is larger than the systematic errors of the speeds
+#   of the GMN meteors, which are a few percent
+LARGE_SPEED_DEFICIT = 0.06
+
+# A bound object is poorly constrained if fewer than this fraction of the Monte Carlo runs are bound at the
+#   entry interface, or if the spread of the speed there is larger than this (km/s)
+CONSTRAINED_BOUND_FRACTION = 0.95
+CONSTRAINED_SPEED_SIGMA = 0.15
+
+# A flag applies if at least this fraction of the Monte Carlo runs meet its criterion, and does not apply if
+#   at most this one does, otherwise it is undetermined. The runs sample the uncertainty of the solution, so a
+#   flag which 90% of them meet holds at about the 1.3 sigma level of a Gaussian, and with 30 runs each limit
+#   allows 3 runs on the other side, the tail of the spread
+FLAG_APPLIES_FRACTION = 0.9
+FLAG_NOT_FRACTION = 0.1
+
+# Classes of the interpretation of an object, for scripts
+INTERPRETATION_CLASSES = ['heliocentric', 'artificial_reentry', 'artificial_deorbit', 'natural_capture', \
+    'lunar_ejecta', 'inconsistent', 'undetermined']
+
+# Names and titles of the flags of the report, in their order there
+FLAG_TITLES = [
+    ('viable_candidate', "VIABLE NATURAL GEOCENTRIC CANDIDATE"),
+    ('artificial_reentry', "artificial re-entry (LEO/MEO/HEO/GTO)"),
+    ('controlled_deorbit', "possible controlled deorbit"),
+    ('natural_capture', "possible natural capture"),
+    ('temporary_capture', "possible temporarily captured object (Granvik et al. 2012)"),
+    ('lunar_ejecta', "possible lunar ejecta"),
+    ('close_lunar_encounter', "close lunar encounter (< 3 lunar Hill radii)"),
+    ('intersects_moon', "backward path intersects the Moon"),
+    ('inconsistent', "physically inconsistent bound orbit"),
+    ('previous_perigee_failed', "did not survive the previous perigee passage"),
+    ('bound_backward', "bound for the whole backward span"),
+    ('heliocentric', "heliocentric meteor (normal pipeline)"),
+    ('heliocentric_possible', "heliocentric solution possible"),
+    ('geocentric_possible', "geocentric solution possible"),
+    ('extrapolation_uncertain', "extrapolation to 122 km uncertain"),
+    ('poorly_constrained', "poorly constrained bound orbit"),
+    ('straight_line_departure', "fit departs from the straight-line solution"),
+    ('stations_rejected', "stations rejected"),
+    ('drag_at_limit', "ballistic coefficient at the limit of its range"),
+    ]
+
 # Names of the drag models
 DRAG_MODEL_NAMES = {'constant': "constant K", 'two_values': "two K values", \
     'along_track': "K changing along the track", 'along_track_linear': "K changing linearly along the track"}
@@ -232,15 +312,19 @@ COEFF_LABELS = {'constant': ["K"], 'two_values': ["K before the change", "K afte
 # Shapes of the change of K along the track: its logarithm or K itself changes linearly with time
 ABLATION_SHAPES = {'along_track': 'log', 'along_track_linear': 'linear'}
 
-# Quantities with formal uncertainties at the entry interface
+# Quantities with formal uncertainties at the first observed point and at the entry interface
 FORMAL_KEYS = ['speed', 'speed_ground', 'entry_angle', 'entry_angle_ground', 'a', 'e', 'i', 'node', 'peri', \
-    'true_anomaly', 'perigee_ht', 'apogee_ht', 'period', 'mean_motion']
+    'true_anomaly', 'perigee_ht', 'apogee_ht', 'period', 'mean_motion', 'energy', 'ra', 'dec', 'azim', \
+    'elev', 'ra_ground', 'dec_ground', 'azim_ground', 'elev_ground', 'lat', 'lon', 'ht', 'ht_msl']
 
 # Quantities with Monte Carlo uncertainties
-REPORT_KEYS = FORMAL_KEYS + ['lat', 'lon', 'ht']
+REPORT_KEYS = FORMAL_KEYS
 
 # Quantities which are angles in degrees, wrapped at 360
-ANGLE_KEYS = ['node', 'peri', 'true_anomaly', 'lon']
+ANGLE_KEYS = ['node', 'peri', 'true_anomaly', 'lon', 'ra', 'azim', 'ra_ground', 'azim_ground']
+
+# Osculating elements of the covariance matrix of the orbit in the report
+COVARIANCE_ELEMENTS = ['a', 'e', 'i', 'node', 'peri', 'true_anomaly']
 
 # Lines of the report: key, label, unit, format
 REPORT_LINES = [
@@ -258,6 +342,31 @@ REPORT_LINES = [
     ('apogee_ht', "Apogee height", "km", "{:.2f}"),
     ('period', "Period", "min", "{:.3f}"),
     ('mean_motion', "Mean motion", "rev/day", "{:.5f}"),
+    ]
+
+# Lines of the orbit block of the report: key, label, unit, format of the value and of its uncertainty
+ORBIT_LINES = [
+    ('a', "a     ", "km", "{:>12.3f}", "{:.3f}"),
+    ('e', "e     ", "", "{:>12.6f}", "{:.6f}"),
+    ('i', "i     ", "deg", "{:>12.5f}", "{:.5f}"),
+    ('node', "node  ", "deg", "{:>12.5f}", "{:.5f}"),
+    ('peri', "peri  ", "deg", "{:>12.5f}", "{:.5f}"),
+    ('true_anomaly', "f     ", "deg", "{:>12.5f}", "{:.5f}"),
+    ('perigee_ht', "Hp    ", "km (perigee height)", "{:>12.3f}", "{:.3f}"),
+    ('apogee_ht', "Ha    ", "km (apogee height)", "{:>12.3f}", "{:.3f}"),
+    ('period', "P     ", "min", "{:>12.4f}", "{:.4f}"),
+    ('mean_motion', "n     ", "rev/day", "{:>12.6f}", "{:.6f}"),
+    ('energy', "E     ", "km^2/s^2 (geocentric Keplerian energy)", "{:>12.5f}", "{:.5f}"),
+    ]
+
+# Lines of the radiant block of the report: key, label, unit, format of the value and of its uncertainty
+RADIANT_LINES = [
+    ('ra', "R.A.      ", "deg", "{:>10.5f}", "{:.5f}"),
+    ('dec', "Dec       ", "deg", "{:>+10.5f}", "{:.5f}"),
+    ('azim', "Azimuth   ", "deg", "{:>10.5f}", "{:.5f}"),
+    ('elev', "Elevation ", "deg", "{:>+10.5f}", "{:.5f}"),
+    ('speed', "Speed     ", "km/s", "{:>10.5f}", "{:.5f}"),
+    ('entry_angle', "Entry ang.", "deg (below the horizontal)", "{:>10.5f}", "{:.5f}"),
     ]
 
 
@@ -1245,9 +1354,13 @@ def stateQuantities(pos, vel, jd):
 
     Return:
         [dict] The elements of geocentricElements(), 'speed_ground' (km/s), 'entry_angle' and
-            'entry_angle_ground' (deg below the local horizontal), 'lat' and 'lon' (deg), 'ht' (km above the
-            ellipsoid), 'bound' (bool), the Julian date 'jd' and the state 'pos' and 'vel' (km, km/s, ECI of
-            date).
+            'entry_angle_ground' (deg below the local horizontal), the apparent radiant (the direction the
+            object comes from) in the inertial frame 'ra', 'dec', 'azim' and 'elev' and relative to the ground
+            'ra_ground', 'dec_ground', 'azim_ground' and 'elev_ground' (deg, equatorial of date, azimuth +E of
+            due N), the geocentric Keplerian energy 'energy' (km^2/s^2), the distances of the perigee and the
+            apogee from the centre of the Earth 'perigee_dist' and 'apogee_dist' (km, None if unbound), 'lat'
+            and 'lon' (deg), 'ht' (km above the ellipsoid) and 'ht_msl' (km above the mean sea level),
+            'bound' (bool), the Julian date 'jd' and the state 'pos' and 'vel' (km, km/s, ECI of date).
     """
 
     pos = np.asarray(pos, dtype=float)
@@ -1259,19 +1372,34 @@ def stateQuantities(pos, vel, jd):
     vel_ground = vel - OMEGA_EARTH*np.array([-pos[1], pos[0], 0.0])
     out['speed_ground'] = float(np.linalg.norm(vel_ground))
 
-    lat, lon, _ = cartesian2Geo(jd, *(1000.0*pos))
+    lat, lon, ht_msl = cartesian2Geo(jd, *(1000.0*pos))
 
     # The local vertical is the normal of the ellipsoid, turned to the inertial frame by the local sidereal
     #   time
     lst = np.radians(jd2LST(jd, np.degrees(lon))[0])
     up = np.array([np.cos(lat)*np.cos(lst), np.cos(lat)*np.sin(lst), np.sin(lat)])
+    east = np.array([-np.sin(lst), np.cos(lst), 0.0])
+    north = np.cross(up, east)
 
     # Angles below the local horizontal
     out['entry_angle'] = float(np.degrees(np.arcsin(-np.dot(up, vel)/np.linalg.norm(vel))))
     out['entry_angle_ground'] = float(np.degrees(np.arcsin(-np.dot(up, vel_ground)/out['speed_ground'])))
+
+    # The apparent radiants, the directions from which the object comes
+    for suffix, vel_vect in [('', vel), ('_ground', vel_ground)]:
+        rad = -vel_vect/np.linalg.norm(vel_vect)
+        out['ra' + suffix] = float(np.degrees(np.arctan2(rad[1], rad[0]))%360)
+        out['dec' + suffix] = float(np.degrees(np.arcsin(np.clip(rad[2], -1.0, 1.0))))
+        out['azim' + suffix] = float(np.degrees(np.arctan2(np.dot(rad, east), np.dot(rad, north)))%360)
+        out['elev' + suffix] = float(np.degrees(np.arcsin(np.clip(np.dot(rad, up), -1.0, 1.0))))
+
+    out['energy'] = float(0.5*np.dot(vel, vel) - GM_EARTH/np.linalg.norm(pos))
+    out['perigee_dist'] = float(out['a']*(1 - out['e']))
+    out['apogee_dist'] = float(out['a']*(1 + out['e'])) if out['e'] < 1 else None
     out['lat'] = float(np.degrees(lat))
     out['lon'] = float(np.degrees(lon))
     out['ht'] = float(geodeticHeight(pos))
+    out['ht_msl'] = float(ht_msl/1000.0)
 
     out['bound'] = bool(out['e'] < 1)
     out['jd'] = jd
@@ -1344,7 +1472,7 @@ def extrapolationQuantities(fit, t_entry, pos_entry, vel_entry, t_first, pos_fir
 
 
 
-def solutionQuantities(fit, find_apogee=True, t_first=None):
+def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
     """ Compute the reported quantities of a fit: at the first observed point, at the entry interface, at the
         previous apogee, and the ballistic coefficient.
 
@@ -1355,14 +1483,17 @@ def solutionQuantities(fit, find_apogee=True, t_first=None):
         find_apogee: [bool] Propagate back to the previous apogee. True by default.
         t_first: [float] Time of the first observed point (s from the reference Julian date of the
             measurements). None by default, in which case the time of the fitted state is used.
+        t_last: [float] Time of the last observed point (s). None by default, in which case the last and the
+            lowest points are not computed.
 
     Return:
         [dict] 'first', 'entry' and 'apogee' from stateQuantities() (the entry and the apogee are None if
             the fitted path does not reach the entry interface, its propagation diverged, or the orbit is
-            unbound), 'extrapolation' from extrapolationQuantities() (None if the entry interface is not
-            reached),
+            unbound), 'last' and 'lowest', the last and the lowest observed points (None without t_last),
+            'extrapolation' from extrapolationQuantities() (None if the entry interface is not reached),
             'entry_status' ('ok', 'not reached' or 'diverged'), the ballistic coefficients 'coeffs'
-            (m^2/kg) and the time of their change 't_switch' (s, or None).
+            (m^2/kg), the time of their change 't_switch' (s, or None) and the fitted timing offsets of the
+            stations 'offsets' (s).
     """
 
     jd_ref = fit.measurements.jd_ref
@@ -1371,8 +1502,18 @@ def solutionQuantities(fit, find_apogee=True, t_first=None):
 
     pos_first, vel_first = fit.stateAt(t_first)
     out = {'first': stateQuantities(pos_first, vel_first, jd_ref + t_first/86400.0), 'entry': None, \
-        'apogee': None, 'extrapolation': None, 'entry_status': 'not reached', \
-        'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], 't_switch': fit.switchTime(fit.params)}
+        'apogee': None, 'last': None, 'lowest': None, 'extrapolation': None, 'entry_status': 'not reached', \
+        'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], 't_switch': fit.switchTime(fit.params), \
+        'offsets': [float(x) for x in fit.unpack(fit.params)[3]]}
+
+    # The last and the lowest points of the observed part
+    if t_last is not None:
+        pos, vel, _, _ = fit.unpack(fit.params)
+        times = np.linspace(t_first, t_last, LOWEST_POINT_SAMPLES)
+        path_pos, path_vel = fit.propagator(fit.params).statesAtTimes(pos, vel, fit.t_ref, times)
+        i_low = int(np.argmin(geodeticHeight(path_pos)))
+        out['last'] = stateQuantities(path_pos[-1], path_vel[-1], jd_ref + t_last/86400.0)
+        out['lowest'] = stateQuantities(path_pos[i_low], path_vel[i_low], jd_ref + times[i_low]/86400.0)
 
     entry = fit.entryState()
     if entry is None:
@@ -1436,17 +1577,18 @@ def monteCarloRun(args):
         args: [tuple] The measurements, the air density profile, the number of ballistic coefficients, the
             ablation flag and the shape of the change of the ballistic coefficient, whether the timing
             offsets are fitted, the nominal parameters, the noise of each station (rad), the seed of the
-            random numbers, whether to find the previous apogee, the time of the first observed point (s),
-            the height to which the density change is referred (km), and the days to search for close
-            encounters with the nominal backward path (or None not to search).
+            random numbers, whether to find the previous apogee, the times of the first and the last observed
+            points (s), the height to which the density change is referred (km), the days to search for close
+            encounters with the nominal backward path (or None not to search), and whether to do the survival
+            test of the previous perigee passage.
 
     Return:
-        [dict] Quantities from solutionQuantities() and the closest approach to the Moon 'encounter' without
-            its path, or None if the run failed.
+        [dict] Quantities from solutionQuantities(), the closest approach to the Moon 'encounter' without
+            its path, and the survival test 'survival', or None if the run failed.
     """
 
     measurements, atmosphere, n_coeff, ablation, ablation_shape, fit_offsets, params, station_sigma, seed, \
-        find_apogee, t_first, shape_ref_ht, encounter = args
+        find_apogee, t_first, t_last, shape_ref_ht, encounter, survival = args
 
     rng = np.random.default_rng(seed)
 
@@ -1474,7 +1616,11 @@ def monteCarloRun(args):
         if (not fit.success) or (fit.unphysical() is not None):
             return None
 
-        quantities = solutionQuantities(fit, find_apogee=find_apogee, t_first=t_first)
+        quantities = solutionQuantities(fit, find_apogee=find_apogee, t_first=t_first, t_last=t_last)
+
+        # The survival test of the previous perigee passage
+        if survival and (quantities['entry'] is not None):
+            quantities['survival'] = entrySurvival(fit, quantities['entry'])
 
         # The closest approach to the Moon, compared with the nominal backward path
         if (encounter is not None) and (quantities['entry'] is not None):
@@ -1857,6 +2003,767 @@ def backwardCapture(capture, encounter, encounter_runs):
 
 
 
+def previousPerigee(fit, t_entry, pos_entry, vel_entry, keep_track=False):
+    """ The survival test: propagate the fitted path back from the entry interface, with the drag and the
+        tides of the Moon and the Sun, through the previous perigee passage, and find how low that passage
+        went. Every bound object which enters the atmosphere has its osculating perigee inside the Earth, so
+        this alone tells nothing, but a natural object must have come out of its previous perigee passage.
+        The propagation stops when the path goes back into the air, at the previous perigee if it stays above
+        the air, when the object leaves three Hill radii of the Earth (it arrived from outside), at the
+        surface of the Moon (it came from the Moon), or after SURVIVAL_SEARCH_PERIODS periods.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        t_entry: [float] Time of the entry interface (s from the reference Julian date of the measurements).
+        pos_entry: [ndarray] Position at the entry interface (km).
+        vel_entry: [ndarray] Velocity at the entry interface (km/s).
+
+    Keyword arguments:
+        keep_track: [bool] Keep the propagated path, for the plots. False by default.
+
+    Return:
+        [dict] The reason of the stop 'end_reason' ('atmosphere', 'perigee', 'left_hill', 'moon' or
+            'limit'), whether the object survived the previous perigee passage 'survived' (None if there was
+            no passage, as for 'left_hill', 'moon' and 'limit'), the lowest height of the passage 'min_ht'
+            (km, the osculating perigee height where the path goes back into the air, as the drag below the
+            entry interface changes the path by little compared with the heights tested), the days before
+            the entry of the passage 'days_before_entry', the change of the osculating perigee distance from
+            the entry to the passage 'perigee_change' (km, from the tides and the oblateness), the farthest
+            distance from the Earth 'apogee_dist' (km), the closest approach to the Moon 'moon_distance' (km)
+            and in lunar Hill radii 'moon_lunar_hill', the days before the entry of it 'moon_days', whether
+            it was a close encounter 'lunar_close', the days propagated 'span_days', and with keep_track the
+            path 'track' (times in s, positions in km, velocities in km/s). None if the orbit at the entry is
+            unbound.
+    """
+
+    jd_ref = fit.measurements.jd_ref
+
+    elem = geocentricElements(pos_entry, vel_entry)
+    if elem['e'] >= 1:
+        return None
+
+    span = min(SURVIVAL_SEARCH_PERIODS*60.0*elem['period'], ENCOUNTER_DAYS*86400.0)
+    prop = fit.propagator(fit.params, third_bodies=True)
+
+    # Going back from the entry, the object rises to the previous apogee, where its radial velocity changes
+    #   sign, and falls to the previous perigee, where it changes sign again
+    rising = [False]
+
+    def _stop(t, pos, vel):
+
+        if np.linalg.norm(pos) > 3*HILL_RADIUS_EARTH:
+            return 'left_hill'
+
+        if np.linalg.norm(pos - prop.moonAt(t)) < MOON_RADIUS:
+            return 'moon'
+
+        radial = np.dot(pos, vel)
+        if radial > 0:
+            rising[0] = True
+
+        if (t < t_entry - 60.0) and (float(geodeticHeight(pos)) < ENTRY_INTERFACE_HT):
+            return 'atmosphere'
+
+        if rising[0] and (radial < 0):
+            return 'perigee'
+
+        return None
+
+    times, positions, velocities, reason = prop.propagateBackward(pos_entry, vel_entry, t_entry, \
+        t_entry - span, _stop)
+
+    out = {'end_reason': reason, 'survived': None, 'min_ht': None, 'days_before_entry': None, \
+        'perigee_change': None, 'apogee_dist': float(np.max(np.linalg.norm(positions, axis=1))), \
+        'span_days': float((t_entry - times[-1])/86400.0)}
+
+    # The passage, from the last point above the air or the point past the perigee
+    if reason in ['atmosphere', 'perigee']:
+
+        k = len(times) - 2 if (reason == 'atmosphere') and (len(times) > 1) else len(times) - 1
+        passage = geocentricElements(positions[k], velocities[k])
+        out['min_ht'] = passage['perigee_ht']
+        if reason == 'perigee':
+            out['min_ht'] = float(np.min(geodeticHeight(positions[-3:])))
+
+        out['survived'] = bool(out['min_ht'] >= SURVIVAL_MIN_HT)
+        out['days_before_entry'] = float((t_entry - times[k])/86400.0)
+        out['perigee_change'] = float(passage['a']*(1 - passage['e']) - elem['a']*(1 - elem['e']))
+
+    # The closest approach to the Moon on the way back
+    moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0)
+    dist = np.linalg.norm(positions - moon, axis=1)
+    i = int(np.argmin(dist))
+    out['moon_distance'] = float(dist[i])
+    out['moon_lunar_hill'] = float(dist[i]/LUNAR_HILL_RADIUS)
+    out['moon_days'] = float((t_entry - times[i])/86400.0)
+    out['lunar_close'] = bool(out['moon_lunar_hill'] < ENCOUNTER_N_HILL)
+
+    if keep_track:
+        out['track'] = (times, positions, velocities)
+
+    return out
+
+
+
+def entrySurvival(fit, entry, keep_track=False):
+    """ The survival test from the quantities at the entry interface, see previousPerigee().
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        entry: [dict] Quantities at the entry interface, from stateQuantities().
+
+    Keyword arguments:
+        keep_track: [bool] Keep the propagated path. False by default.
+
+    Return:
+        [dict] The result of previousPerigee(), or None if the orbit at the entry is unbound.
+    """
+
+    t_entry = (entry['jd'] - fit.measurements.jd_ref)*86400.0
+
+    return previousPerigee(fit, t_entry, entry['pos'], entry['vel'], keep_track=keep_track)
+
+
+
+def survivalStatistics(runs):
+    """ The survival tests of the Monte Carlo runs.
+
+    Arguments:
+        runs: [list] Results of previousPerigee() of the runs.
+
+    Return:
+        [dict] The number of runs with a perigee passage 'n_runs', the fraction of them which survived it
+            'survived_fraction', the 16th, 50th and 84th percentiles of the lowest height of the passage
+            'min_ht' (km), the largest change of the perigee distance over the last revolution
+            'perigee_change_max' (km), the fraction of all runs with a close lunar encounter on the way back
+            'lunar_close_fraction' and the percentiles of the closest approach to the Moon 'moon_lunar_hill'
+            (lunar Hill radii), or None without runs.
+    """
+
+    if not runs:
+        return None
+
+    passages = [run for run in runs if run['survived'] is not None]
+
+    out = {'n_runs': len(passages), 'survived_fraction': None, 'min_ht': None, 'perigee_change_max': None, \
+        'lunar_close_fraction': float(np.mean([run['lunar_close'] for run in runs])), \
+        'moon_lunar_hill': [float(x) for x in np.percentile([run['moon_lunar_hill'] for run in runs], \
+            [16, 50, 84])]}
+
+    if passages:
+        min_ht = np.array([run['min_ht'] for run in passages])
+        out['survived_fraction'] = float(np.mean([run['survived'] for run in passages]))
+        out['min_ht'] = [float(x) for x in np.percentile(min_ht, [16, 50, 84])]
+        out['perigee_change_max'] = float(np.max(np.abs([run['perigee_change'] for run in passages])))
+
+    return out
+
+
+
+def apogeeClass(quantities):
+    """ The class of an orbit by the height or the distance of its apogee.
+
+    Arguments:
+        quantities: [dict] Quantities of a state, from stateQuantities().
+
+    Return:
+        [str] 'LEO', 'MEO', 'HEO/GTO' (apogee up to GTO_APOGEE_HT), 'high Earth orbit' (apogee too far from
+            the Moon for a close encounter), 'cislunar' (inside the orbit of the Moon), 'beyond the Moon'
+            (within the Hill sphere of the Earth), 'beyond the Hill sphere', or 'unbound'.
+    """
+
+    if not quantities['bound']:
+        return 'unbound'
+
+    if quantities['apogee_ht'] < LEO_APOGEE_HT:
+        return 'LEO'
+
+    if quantities['apogee_ht'] < MEO_APOGEE_HT:
+        return 'MEO'
+
+    if quantities['apogee_ht'] < GTO_APOGEE_HT:
+        return 'HEO/GTO'
+
+    if quantities['apogee_dist'] < MOON_REACH:
+        return 'high Earth orbit'
+
+    if quantities['apogee_dist'] < MOON_DISTANCE:
+        return 'cislunar'
+
+    if quantities['apogee_dist'] < HILL_RADIUS_EARTH:
+        return 'beyond the Moon'
+
+    return 'beyond the Hill sphere'
+
+
+
+def speedDeficit(quantities):
+    """ How much slower than the escape speed a state is.
+
+    Arguments:
+        quantities: [dict] Quantities of a state, from stateQuantities().
+
+    Return:
+        [dict] The speed 'speed' and the escape speed at its distance 'escape' (km/s), the difference
+            'below' (km/s, positive if slower than escape) and its fraction of the escape speed 'fraction'.
+    """
+
+    escape = float(np.sqrt(2*GM_EARTH/np.linalg.norm(quantities['pos'])))
+    below = escape - quantities['speed']
+
+    return {'speed': quantities['speed'], 'escape': escape, 'below': float(below), 'fraction': below/escape}
+
+
+
+def entryReliable(nominal):
+    """ Whether the state at the entry interface can be used to interpret the object: it is reached, and it
+        was not extrapolated over a long grazing path through the air, longer than EXTRAPOLATION_MAX_LENGTH
+        with more than EXTRAPOLATION_MAX_DRAG_DV taken off by the drag. In the review of the solver, the four
+        real re-entries whose orbits before the atmosphere were wrong had both, while the one with a long but
+        steep path (1 m/s of drag) was right.
+
+    Arguments:
+        nominal: [dict] Quantities of the nominal solution, from solutionQuantities().
+
+    Return:
+        [bool] True if it can be used.
+    """
+
+    if nominal['entry'] is None:
+        return False
+
+    extrap = nominal['extrapolation']
+
+    return not ((extrap['length'] > EXTRAPOLATION_MAX_LENGTH) \
+        and (abs(extrap['drag_dv']) > EXTRAPOLATION_MAX_DRAG_DV))
+
+
+
+def tidalChange(survival):
+    """ Whether the tides of the Moon and the Sun could have lifted the previous perigee above SURVIVAL_MIN_HT
+        within the last revolution: the change of the perigee distance over the last revolution is at least
+        the change needed. The propagation includes the tides, so this is a check of their strength, whose
+        uncertainty the Monte Carlo runs give.
+
+    Arguments:
+        survival: [dict] The survival test, from previousPerigee(), with a perigee passage.
+
+    Return:
+        (possible, change, needed): [bool] Whether it is possible, and the change and the needed change (km).
+    """
+
+    change = abs(survival['perigee_change'])
+    needed = SURVIVAL_MIN_HT - survival['min_ht']
+
+    return bool(change >= needed), float(change), float(needed)
+
+
+
+def classifySolution(solution, geocentric):
+    """ Interpret what the object is from one solution, the nominal one or a Monte Carlo run, by the rules in
+        this order:
+            1. Not geocentric: a heliocentric meteor.
+            2. The path back intersects the Moon: possible lunar ejecta.
+            3. The path back was unbound or beyond three Hill radii of the Earth while the object was bound
+               within three Hill radii at the entry (the capture criterion of Granvik et al. 2012), or it
+               arrived from beyond three Hill radii within the last revolution: possible natural capture.
+            4. A close encounter with the Moon precedes the entry: possible lunar ejecta.
+            5. The state at the entry interface cannot be used (see entryReliable()), or no previous perigee
+               passage was found: an artificial re-entry if the orbit at the first observed point is LEO or
+               MEO, otherwise undetermined.
+            6. It survived the previous perigee passage: an artificial re-entry if the apogee is inside the
+               orbit of the Moon, as a natural object cannot reach such an orbit without passing close to
+               the Moon or through the air, otherwise a possible natural capture.
+            7. It did not survive it: if the tides could have lifted the previous perigee within the last
+               revolution, a possible natural capture with the apogee beyond the Moon, otherwise undetermined;
+               without such a change an artificial object, possibly a controlled deorbit, if the orbit is
+               LEO, as a natural object is never on a LEO orbit and the errors of the measurements do not slow
+               a meteor by 25%; otherwise a physically inconsistent bound orbit, most likely a heliocentric
+               meteor whose speed is underestimated.
+
+    Arguments:
+        solution: [dict] 'first', 'entry', 'apogee' and 'extrapolation' from solutionQuantities(), the
+            survival test 'survival' (from previousPerigee(), or None) and the backward path 'encounter'
+            (from moonEncounter(), or None).
+        geocentric: [bool] The solution goes to the geocentric pipeline.
+
+    Return:
+        [dict] The class 'class' (one of INTERPRETATION_CLASSES), the class of the orbit 'orbit_class' and
+            whether it is from the entry interface 'entry_reliable', and the criteria of the flags 'criteria'
+            (bool by flag name).
+    """
+
+    first, entry = solution['first'], solution['entry']
+    survival, encounter = solution.get('survival'), solution.get('encounter')
+
+    reliable = entryReliable(solution)
+    orbit = entry if reliable else first
+    orbit_class = apogeeClass(orbit)
+
+    intersects = ((encounter is not None) and encounter['intersects']) \
+        or ((survival is not None) and (survival['end_reason'] == 'moon'))
+    close = ((encounter is not None) and encounter['close']) \
+        or ((survival is not None) and survival['lunar_close'])
+    captured = (encounter is not None) and encounter['earlier_unbound'] and (entry is not None) \
+        and captureCriteria(entry, solution.get('apogee'))['met']
+    arrived = (survival is not None) and (survival['end_reason'] == 'left_hill')
+    passage = (survival is not None) and (survival['survived'] is not None)
+
+    if not geocentric:
+        cls = 'heliocentric'
+
+    elif intersects:
+        cls = 'lunar_ejecta'
+
+    elif captured or arrived:
+        cls = 'natural_capture'
+
+    elif close:
+        cls = 'lunar_ejecta'
+
+    elif (not reliable) or (not passage):
+        cls = 'artificial_reentry' if orbit_class in ['LEO', 'MEO'] else 'undetermined'
+
+    elif survival['survived']:
+        cls = 'artificial_reentry' if orbit['apogee_dist'] < MOON_DISTANCE else 'natural_capture'
+
+    elif tidalChange(survival)[0]:
+        cls = 'natural_capture' if orbit['apogee_dist'] >= MOON_DISTANCE else 'undetermined'
+
+    elif orbit_class == 'LEO':
+        cls = 'artificial_deorbit'
+
+    else:
+        cls = 'inconsistent'
+
+    extrap = solution['extrapolation']
+    criteria = {
+        'viable_candidate': (cls in ['natural_capture', 'lunar_ejecta']) and (entry is not None) \
+            and entry['bound'],
+        'artificial_reentry': cls in ['artificial_reentry', 'artificial_deorbit'],
+        'controlled_deorbit': cls == 'artificial_deorbit',
+        'natural_capture': cls == 'natural_capture',
+        'temporary_capture': bool(captured),
+        'lunar_ejecta': cls == 'lunar_ejecta',
+        'close_lunar_encounter': bool(close),
+        'intersects_moon': bool(intersects),
+        'inconsistent': cls == 'inconsistent',
+        'previous_perigee_failed': passage and (not survival['survived']),
+        'bound_backward': (encounter is not None) and (not encounter['earlier_unbound']),
+        'heliocentric': cls == 'heliocentric',
+        'extrapolation_uncertain': (entry is None) or (extrap is None) \
+            or (extrap['length'] > EXTRAPOLATION_MAX_LENGTH) \
+            or (abs(extrap['drag_dv']) > EXTRAPOLATION_MAX_DRAG_DV),
+        'drag_at_limit': any([(k <= 1.01*K_MIN) or (k >= 0.99*K_MAX) for k in solution['coeffs']]),
+        }
+
+    return {'class': cls, 'orbit_class': orbit_class, 'entry_reliable': reliable, 'criteria': criteria}
+
+
+
+def runGeocentric(res):
+    """ Whether a Monte Carlo run goes to the geocentric pipeline by the rules of routingDecision(): bound at
+        the first observed point, and bound at the entry interface unless it is extrapolated over a long
+        path or not reached.
+
+    Arguments:
+        res: [dict] Quantities of the run, from solutionQuantities().
+
+    Return:
+        [bool] True if geocentric.
+    """
+
+    if not res['first']['bound']:
+        return False
+
+    extrap = res['extrapolation']
+    if (res['entry_status'] == 'not reached') or ((extrap is not None) \
+        and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)):
+        return True
+
+    return (res['entry'] is not None) and res['entry']['bound']
+
+
+
+def spreadText(value, sigma, fmt):
+    """ A value with its Monte Carlo standard deviation, when there is one. """
+
+    if value is None:
+        return "None"
+
+    if sigma is None:
+        return fmt.format(value)
+
+    return (fmt + " +/- " + fmt).format(value, sigma)
+
+
+
+def percentileSigma(percentiles):
+    """ Half the distance between the 16th and the 84th percentile, or None. """
+
+    if percentiles is None:
+        return None
+
+    return 0.5*(percentiles[2] - percentiles[0])
+
+
+
+def flagState(fraction):
+    """ The state of a flag from the fraction of the solutions which meet its criterion: 'applies' at or
+        above FLAG_APPLIES_FRACTION, 'does not apply' at or below FLAG_NOT_FRACTION, otherwise
+        'undetermined'.
+    """
+
+    if fraction >= FLAG_APPLIES_FRACTION:
+        return 'applies'
+
+    if fraction <= FLAG_NOT_FRACTION:
+        return 'does not apply'
+
+    return 'undetermined'
+
+
+
+def interpretSolution(geo_traj):
+    """ Interpret what the object most likely is, from the nominal solution and the Monte Carlo runs, with
+        the rules of classifySolution(), and set all flags of the report. Each flag is decided on the
+        fraction of the solutions which meet its criterion: of the Monte Carlo runs, or the nominal one
+        without runs (see flagState()). The flags which say that another solution is possible apply when at
+        least FLAG_NOT_FRACTION of the runs allow it, and those which describe the fit apply or not.
+
+    Arguments:
+        geo_traj: [GeocentricTrajectory] The solved trajectory.
+
+    Return:
+        (interpretation, flags):
+            - interpretation: [dict] The class 'class' of the nominal solution, its label 'label', the
+                fraction of the Monte Carlo runs of the same class 'class_fraction' (None without runs), the
+                fractions of all classes 'class_fractions', the lines of the interpretation 'lines' and as
+                one text 'text', and the values the rules used 'values'.
+            - flags: [dict] By flag name in the order of FLAG_TITLES: 'title', 'state' ('applies',
+                'undetermined' or 'does not apply'), 'applies' (bool), 'mc_fraction' (the fraction of the
+                runs which meet the criterion, None without runs), 'summary' (the criterion with the measured
+                values and their uncertainties) and 'values'.
+    """
+
+    routing = geo_traj.routing
+    nominal = geo_traj.nominal
+    first, entry = nominal['first'], nominal['entry']
+    survival, survival_mc = geo_traj.survival, geo_traj.survival_mc
+    encounter, encounter_mc = geo_traj.encounter, geo_traj.encounter_mc
+    backward = geo_traj.capture.get('backward') if geo_traj.capture is not None else None
+    mc_sigma = geo_traj.mc_sigma
+
+    # The nominal solution and the runs
+    nominal_solution = dict(nominal)
+    nominal_solution['survival'] = survival
+    nominal_solution['encounter'] = encounter
+    nom = classifySolution(nominal_solution, routing['geocentric'])
+    runs = [classifySolution(res, runGeocentric(res)) for res in geo_traj.mc_results]
+
+    cls = nom['class']
+    class_fractions = None
+    class_fraction = None
+    if runs:
+        class_fractions = {name: float(np.mean([run['class'] == name for run in runs])) \
+            for name in INTERPRETATION_CLASSES}
+        class_fraction = class_fractions[cls]
+
+    reliable = nom['entry_reliable']
+    orbit = entry if reliable else first
+    epoch = 'entry' if reliable else 'first'
+    deficit = speedDeficit(entry) if entry is not None else None
+
+    # The values and their spreads, for the explanations
+    apogee_sigma = mc_sigma.get(epoch, {}).get('apogee_ht')
+    speed_sigma = mc_sigma.get('entry', {}).get('speed')
+    min_ht_sigma = percentileSigma(survival_mc['min_ht']) if survival_mc is not None else None
+    lunar_hill, lunar_sigma, lunar_days = None, None, None
+    if encounter is not None:
+        lunar_hill, lunar_days = encounter['min_lunar_hill'], encounter['days_before_entry']
+        if encounter_mc is not None:
+            lunar_sigma = percentileSigma(encounter_mc['min_distance'])/LUNAR_HILL_RADIUS
+    elif survival is not None:
+        lunar_hill, lunar_days = survival['moon_lunar_hill'], survival['moon_days']
+        if survival_mc is not None:
+            lunar_sigma = percentileSigma(survival_mc['moon_lunar_hill'])
+
+    bound_fraction = routing['bound_fraction_entry']
+    bound_text = "" if bound_fraction is None else "{:.0f}% of the MC runs bound at {:.0f} km".format( \
+        100*bound_fraction, ENTRY_INTERFACE_HT)
+
+    apogee_text = "unbound"
+    if orbit['apogee_ht'] is not None:
+        apogee_text = "apogee {:s} km ({:s}{:s})".format(spreadText(orbit['apogee_ht'], apogee_sigma, \
+            "{:,.0f}"), nom['orbit_class'], "" if reliable else ", at the first observed point")
+
+    moon_text = "no lunar data"
+    if lunar_hill is not None:
+        moon_text = "closest approach to the Moon {:s} lunar Hill radii {:.2f} days before the entry " \
+            "(criterion < {:.0f})".format(spreadText(lunar_hill, lunar_sigma, "{:.2f}"), lunar_days, \
+            ENCOUNTER_N_HILL)
+
+    survival_text = "no survival test"
+    tidal = None
+    if (survival is not None) and (survival['min_ht'] is not None):
+        depth = spreadText(abs(survival['min_ht']), min_ht_sigma, "{:,.0f}")
+        survival_text = "previous perigee passage {:s} km {:s} {:.2f} days before the entry (criterion: " \
+            "the passage stays above {:.0f} km)".format(depth, "inside the Earth" if survival['min_ht'] < 0 \
+            else "high", survival['days_before_entry'], SURVIVAL_MIN_HT)
+        tidal = tidalChange(survival)
+    elif survival is not None:
+        survival_text = "no previous perigee passage: the path back {:s} {:.2f} days before the " \
+            "entry".format( \
+            {'left_hill': "left 3 Earth Hill radii", 'moon': "reached the surface of the Moon"}.get( \
+            survival['end_reason'], "found none"), survival['span_days'])
+
+    deficit_text = ""
+    if deficit is not None:
+        deficit_text = "speed at {:.0f} km {:s} km/s, {:.3f} km/s ({:.1f}%) below escape".format( \
+            ENTRY_INTERFACE_HT, spreadText(deficit['speed'], speed_sigma, "{:.3f}"), deficit['below'], \
+            100*deficit['fraction'])
+
+    # The label of the nominal class
+    if cls == 'heliocentric':
+        label = "heliocentric meteor ({:s})".format(routing['reason'])
+    elif cls == 'lunar_ejecta':
+        label = "possible lunar ejecta"
+    elif cls == 'natural_capture':
+        label = "possible natural capture"
+    elif cls == 'artificial_reentry':
+        label = "artificial re-entry ({:s})".format(nom['orbit_class'])
+    elif cls == 'artificial_deorbit':
+        label = "artificial, possibly a controlled deorbit"
+    elif cls == 'inconsistent':
+        where = "{:,.0f} km inside the Earth".format(-survival['min_ht']) if survival['min_ht'] < 0 \
+            else "at {:,.0f} km, below {:.0f} km".format(survival['min_ht'], SURVIVAL_MIN_HT)
+        label = ("physically inconsistent bound orbit: the previous perigee was {:s}, and no lunar or " \
+            "solar " \
+            + "perturbation could change the orbit within the last revolution; most likely a heliocentric " \
+            + "meteor whose speed is underestimated by {:.1f}% ({:.3f} km/s below escape)").format(where, \
+            100*deficit['fraction'], deficit['below'])
+    else:
+        label = "undetermined bound object"
+
+    # The deciding numbers in a few words, for the flags which do not apply
+    short_survival = "no survival test"
+    if (survival is not None) and (survival['min_ht'] is not None):
+        short_survival = "previous perigee {:s}".format("{:,.0f} km inside the " \
+            "Earth".format(-survival['min_ht']) \
+            if survival['min_ht'] < 0 else "at {:,.0f} km".format(survival['min_ht']))
+    elif survival is not None:
+        short_survival = "no previous perigee ({:s})".format(survival['end_reason'])
+    short_apogee = apogee_text.split(" (")[0] + ("" if orbit['apogee_dist'] is None else ", {:s} the orbit " \
+        "of the Moon".format("inside" if orbit['apogee_dist'] < MOON_DISTANCE else "beyond"))
+    short_moon = "no lunar data" if lunar_hill is None else "closest {:.2f} lunar Hill " \
+        "radii".format(lunar_hill)
+    short_class = "class {:s}".format(cls)
+
+    ### The flags ###
+
+    criteria_mc = {}
+    for name in [name for name, _ in FLAG_TITLES]:
+        if name in nom['criteria']:
+            criteria_mc[name] = float(np.mean([run['criteria'][name] for run in runs])) if runs else None
+
+    flags = collections.OrderedDict()
+    for name, title in FLAG_TITLES:
+
+        fraction = criteria_mc.get(name)
+        if name in nom['criteria']:
+            decide = fraction if fraction is not None else float(nom['criteria'][name])
+            state = flagState(decide)
+        else:
+            state = 'does not apply'
+
+        flags[name] = {'title': title, 'state': state, 'applies': False, 'mc_fraction': fraction, \
+            'summary': "", 'short': "", 'values': {}}
+
+    def _set(name, summary, short, **values):
+        flags[name]['summary'] = summary
+        flags[name]['short'] = short
+        flags[name]['values'] = values
+
+    def _setState(name, applies, fraction):
+        flags[name]['mc_fraction'] = fraction
+        flags[name]['state'] = 'applies' if applies else 'does not apply'
+
+    previous_ht = survival['min_ht'] if survival is not None else None
+    extrap = nominal['extrapolation']
+    uncertain = extrapolationUncertain(nominal, mc_sigma)
+
+    text = "natural capture or lunar ejecta, bound at {:.0f} km: {:s}; {:s}; {:s}".format( \
+        ENTRY_INTERFACE_HT, bound_text or "nominal only", apogee_text, survival_text)
+    short = "{:s}; {:s}".format(short_class, short_survival if cls == 'inconsistent' else short_apogee)
+    _set('viable_candidate', text, short, bound_fraction=bound_fraction, apogee_ht=orbit['apogee_ht'])
+
+    text = "{:s}; {:s} (LEO/MEO, or survived with the apogee inside the orbit of the Moon at {:,.0f} " \
+        "km)".format(apogee_text, survival_text, MOON_DISTANCE)
+    _set('artificial_reentry', text, "{:s}; {:s}".format(short_class, short_apogee), \
+        apogee_class=nom['orbit_class'], apogee_ht=orbit['apogee_ht'])
+
+    text = "{:s}; {:s} (criterion: did not survive, LEO apogee below {:,.0f} km)".format(survival_text, \
+        apogee_text, LEO_APOGEE_HT)
+    _set('controlled_deorbit', text, "{:s}; {:s}".format(short_survival, short_apogee), \
+        apogee_ht=orbit['apogee_ht'])
+
+    text = "{:s}; {:s} (criterion: survived or arrived from beyond 3 Earth Hill radii, apogee beyond the " \
+        "Moon at {:,.0f} km)".format(survival_text, apogee_text, MOON_DISTANCE)
+    _set('natural_capture', text, "{:s}; {:s}".format(short_survival, short_apogee), \
+        apogee_ht=orbit['apogee_ht'])
+
+    text = "unbound or beyond 3 Earth Hill radii on the path back, while bound within 3 Hill radii at the " \
+        "entry"
+    if (backward is not None) and (backward['earlier_unbound_days'] is not None):
+        text += ", {:.2f} days before the entry".format(backward['earlier_unbound_days'])
+    short = "path back not propagated" if encounter is None else "bound on the path back"
+    _set('temporary_capture', text, short, backward_flag=backward['flag'] if backward is not None else None)
+
+    text = "{:s}; path back to the surface of the Moon or a close encounter".format(moon_text)
+    _set('lunar_ejecta', text, short_moon, lunar_hill=lunar_hill)
+    _set('close_lunar_encounter', moon_text, short_moon, lunar_hill=lunar_hill, days=lunar_days)
+    text = "{:s} (criterion: within {:.0f} km of the centre of the Moon)".format(moon_text, MOON_RADIUS)
+    _set('intersects_moon', text, short_moon, lunar_hill=lunar_hill)
+
+    text = "{:s}; {:s}; {:s}".format(survival_text, moon_text, deficit_text \
+        or "no state at the entry interface")
+    _set('inconsistent', text, "{:s}; {:s}".format(short_class, short_survival), \
+        previous_perigee_ht=previous_ht, speed_deficit=deficit['below'] if deficit is not None else None, \
+        speed_deficit_fraction=deficit['fraction'] if deficit is not None else None, lunar_hill=lunar_hill)
+    _set('previous_perigee_failed', survival_text, short_survival, previous_perigee_ht=previous_ht)
+
+    text = "bound on the whole path back"
+    if encounter is not None:
+        text += " ({:.2f} days)".format(encounter['span_days'])
+    short = "path back not propagated" if encounter is None else "unbound earlier on the path back"
+    _set('bound_backward', text, short, span_days=encounter['span_days'] if encounter is not None else None)
+
+    text = "{:s}; speed at the first observed point {:s} km/s, energy {:+.3f} km^2/s^2".format( \
+        routing['reason'], spreadText(first['speed'], mc_sigma.get('first', {}).get('speed'), "{:.3f}"), \
+        first['energy'])
+    short = "routed geocentric" + ("" if bound_text == "" else ", " + bound_text)
+    _set('heliocentric', text, short, energy_first=first['energy'])
+
+    extrap_text = "no path"
+    if extrap is not None:
+        extrap_text = "{:,.0f} km, {:.0f} m/s of drag".format(extrap['length'], 1000*extrap['drag_dv'])
+    text = "{:s} (criteria: longer than {:.0f} km, more than {:.0f} m/s of drag, MC spread of the speed " \
+        "above {:.0f} m/s)".format("; ".join(uncertain) or "extrapolated over " + extrap_text, \
+        EXTRAPOLATION_MAX_LENGTH, 1000*EXTRAPOLATION_MAX_DRAG_DV, 1000*EXTRAPOLATION_MAX_SPEED_SIGMA)
+    short = extrap_text + ("" if speed_sigma is None else ", sigma {:.0f} m/s".format(1000*speed_sigma))
+    _set('extrapolation_uncertain', text, short, reasons=uncertain)
+
+    coeffs_text = "K = {:s} m^2/kg".format(", ".join(["{:.2e}".format(k) for k in nominal['coeffs']]))
+    text = "{:s} (range {:.0e} to {:.0f})".format(coeffs_text, K_MIN, K_MAX)
+    _set('drag_at_limit', text, coeffs_text, coeffs=nominal['coeffs'])
+
+    # The flags of the routing, which apply when enough runs allow the other solution
+    unbound_entry = None if bound_fraction is None else 1 - bound_fraction
+    possible = routing['geocentric'] and (unbound_entry is not None) and (unbound_entry > FLAG_NOT_FRACTION)
+    _setState('heliocentric_possible', possible, unbound_entry if routing['geocentric'] else None)
+    text = "{:s} unbound at {:.0f} km (criterion > {:.0f}%)".format("no MC runs" if unbound_entry is None \
+        else "{:.0f}% of the MC runs".format(100*unbound_entry), ENTRY_INTERFACE_HT, 100*FLAG_NOT_FRACTION)
+    _set('heliocentric_possible', text, "{:s} unbound".format("no MC runs" if unbound_entry is None \
+        else "{:.0f}%".format(100*unbound_entry)) if routing['geocentric'] else "routed heliocentric", \
+        unbound_fraction_entry=unbound_entry)
+
+    bound_any = None
+    if bound_fraction is not None:
+        bound_any = max(bound_fraction, routing['bound_fraction_first'] if not first['bound'] else 0.0)
+    possible = (not routing['geocentric']) and (bound_any is not None) and (bound_any > FLAG_NOT_FRACTION)
+    _setState('geocentric_possible', possible, None if routing['geocentric'] else bound_any)
+    text = "{:s} bound (criterion > {:.0f}%)".format("no MC runs" if bound_any is None \
+        else "{:.0f}% of the MC runs".format(100*bound_any), 100*FLAG_NOT_FRACTION)
+    _set('geocentric_possible', text, "routed geocentric" if routing['geocentric'] else text, \
+        bound_fraction=bound_any)
+
+    # The global spread of the speed also makes the extrapolation uncertain
+    if (flags['extrapolation_uncertain']['state'] != 'applies') and (speed_sigma is not None) \
+        and (speed_sigma > EXTRAPOLATION_MAX_SPEED_SIGMA):
+        flags['extrapolation_uncertain']['state'] = 'applies'
+
+    # The quality of the fit
+    poorly = routing['geocentric'] and (((bound_fraction is not None) and (bound_fraction \
+        < CONSTRAINED_BOUND_FRACTION)) or ((speed_sigma is not None) and (speed_sigma \
+        > CONSTRAINED_SPEED_SIGMA)))
+    _setState('poorly_constrained', poorly, None)
+    _set('poorly_constrained', "{:s}; MC sigma of the {:.0f} km speed {:s} (criteria: >= {:.0f}% bound, " \
+        "sigma <= {:.0f} m/s)".format(bound_text or "no MC runs", ENTRY_INTERFACE_HT, "{:.0f} m/s".format( \
+        1000*speed_sigma) if speed_sigma is not None else "unknown", 100*CONSTRAINED_BOUND_FRACTION, \
+        1000*CONSTRAINED_SPEED_SIGMA), "{:s}, sigma {:s}".format("{:.0f}% bound".format(100*bound_fraction) \
+        if bound_fraction is not None else "no MC runs", "{:.0f} m/s".format(1000*speed_sigma) \
+        if speed_sigma is not None else "unknown"), bound_fraction=bound_fraction, speed_sigma=speed_sigma)
+
+    check = geo_traj.straight_check
+    _setState('straight_line_departure', (check is not None) and (not check['consistent']), None)
+    _set('straight_line_departure', "no check (track longer than {:.0f} s)".format(LONG_TRACK_DURATION) \
+        if check is None else "average speed {:.2f} against {:.2f} km/s of the straight line, {:+.1f}% " \
+        "(criterion: within {:.0f}%)".format(check['v_avg_fit'], check['v_avg_straight'], \
+        100*check['rel_diff'], 100*STRAIGHT_SPEED_TOLERANCE), "no check" if check is None \
+        else "{:+.1f}% of the straight-line speed".format(100*check['rel_diff']), check=check)
+
+    _setState('stations_rejected', bool(geo_traj.rejected_stations), None)
+    _set('stations_rejected', ", ".join(geo_traj.rejected_stations) or "none", "none rejected", \
+        stations=geo_traj.rejected_stations)
+
+    for name in flags:
+        flags[name]['applies'] = flags[name]['state'] == 'applies'
+
+    ### The interpretation ###
+
+    lines = []
+    text = "Most likely: {:s}".format(label)
+    if class_fraction is not None:
+        text += " ({:.0f}% of the MC runs)".format(100*class_fraction)
+    lines.append(text + ".")
+
+    if cls == 'heliocentric':
+        lines.append(flags['heliocentric']['summary'] + ".")
+        if routing['flag'] is not None:
+            lines.append("Flag: {:s}.".format(routing['flag']))
+    else:
+        lines.append(survival_text[0].upper() + survival_text[1:] + ".")
+        text = apogee_text[0].upper() + apogee_text[1:]
+        for part in [deficit_text, bound_text]:
+            if part:
+                text += "; " + part
+        lines.append(text + ".")
+        text = moon_text[0].upper() + moon_text[1:]
+        if tidal is not None:
+            text += "; the tides changed the perigee by {:,.0f} km over the last revolution, {:,.0f} km " \
+                "would be needed".format(tidal[1], max(tidal[2], 0.0))
+        if (backward is not None) and (backward['flag'] is not None):
+            text += "; " + backward['flag']
+        lines.append(text + ".")
+
+        if not reliable and (entry is not None):
+            lines.append("The orbit at {:.0f} km is extrapolated over a long grazing path through the air, " \
+                "so the class is from the first observed point.".format(ENTRY_INTERFACE_HT))
+        elif (cls == 'inconsistent') and (deficit['fraction'] > LARGE_SPEED_DEFICIT):
+            lines.append("A speed error this large is unusual for a meteor, an artificial object after an " \
+                "engine burn is also possible.")
+
+    if (class_fractions is not None) and (class_fraction < SURVIVAL_AGREEMENT):
+        others = ["{:s} {:.0f}%".format(name, 100*frac) for name, frac in sorted(class_fractions.items(), \
+            key=lambda x: -x[1]) if frac > 0]
+        lines.append("Only {:.0f}% of the MC runs agree: {:s}.".format(100*class_fraction, ", ".join(others)))
+
+    values = {'routing_geocentric': routing['geocentric'], 'entry_reliable': reliable, \
+        'orbit_source': epoch, 'apogee_class': nom['orbit_class'], 'apogee_ht': orbit['apogee_ht'], \
+        'apogee_ht_sigma': apogee_sigma, 'apogee_dist': orbit['apogee_dist'], \
+        'previous_perigee_ht': survival['min_ht'] if survival is not None else None, \
+        'previous_perigee_ht_sigma': min_ht_sigma, \
+        'survived_fraction': survival_mc['survived_fraction'] if survival_mc is not None else None, \
+        'speed_deficit': deficit, 'speed_sigma': speed_sigma, 'lunar_hill': lunar_hill, \
+        'lunar_hill_sigma': lunar_sigma, 'tidal_change': tidal, 'bound_fraction_entry': bound_fraction}
+
+    interpretation = {'class': cls, 'label': label, 'class_fraction': class_fraction, \
+        'class_fractions': class_fractions, 'lines': lines, 'text': "\n".join(lines), 'values': values}
+
+    return interpretation, flags
+
+
+
 def extrapolationUncertain(nominal, mc_sigma):
     """ Whether the orbit at the entry interface is uncertain because of its extrapolation from the observed
         part, by the limits EXTRAPOLATION_MAX_LENGTH, EXTRAPOLATION_MAX_DRAG_DV and
@@ -1974,11 +2881,55 @@ def routingDecision(geo_traj):
 
 
 
+class GeocentricUncertainties(object):
+    def __init__(self):
+        """ Monte Carlo uncertainties of the reported quantities, in the form wmpl.Utils.Misc.valueFormat()
+            takes them, as the MCUncertainties of the straight-line solver: the standard deviation of a
+            quantity as an attribute, and its confidence interval as the attribute with '_ci' added.
+        """
+
+        self.ci = 95
+        self.names = []
+
+
+
+    def add(self, name, values, nominal, angle):
+        """ Add the uncertainty of a quantity from its values in the Monte Carlo runs.
+
+        Arguments:
+            name: [str] Name of the quantity.
+            values: [ndarray] Values of the runs.
+            nominal: [float] The nominal value, around which the angles are unwrapped.
+            angle: [bool] The quantity is an angle in degrees, wrapped at 360.
+        """
+
+        values = np.asarray(values, dtype=float)
+        if angle:
+            values = nominal + wrapAngleDiff(values - nominal)
+
+        setattr(self, name, float(np.std(values)))
+        setattr(self, name + '_ci', [float(x) for x in np.percentile(values, [(100 - self.ci)/2.0, \
+            100 - (100 - self.ci)/2.0])])
+        self.names.append(name)
+
+
+
+    def get(self, name):
+        """ This object if it has the uncertainty of the quantity, otherwise None, as valueFormat() takes it.
+        """
+
+        if name in self.names:
+            return self
+
+        return None
+
+
+
 class GeocentricTrajectory(object):
     def __init__(self, traj, mc_runs=MC_RUNS, cores=1, find_apogee=True, atmosphere=None, \
         exclude_stations=None, drag_models=None, density_along_track=True, clock_sigma=CLOCK_SIGMA, \
         fit_offsets=True, include_ignored=None, density_shape_mc=True, find_encounters=True, \
-        encounter_days=ENCOUNTER_DAYS, verbose=True):
+        encounter_days=ENCOUNTER_DAYS, find_survival=True, verbose=True):
         """ Solver of the trajectory of an object bound to the Earth: a path propagated under the gravity of
             the Earth and the drag of the air is fitted to the lines of sight, starting from the straight-line
             solution, with the drag model chosen by the Bayesian information criterion. The orbit is given at
@@ -2011,6 +2962,9 @@ class GeocentricTrajectory(object):
                 default.
             encounter_days: [float] Longest time to propagate back for the close encounters (days).
                 ENCOUNTER_DAYS by default.
+            find_survival: [bool] Do the survival test of the previous perigee passage. If the object did not
+                survive it and nothing could have changed its orbit within the last revolution, the previous
+                apogee and the close encounters are not searched for. True by default.
             verbose: [bool] Print the progress. True by default.
         """
 
@@ -2047,6 +3001,17 @@ class GeocentricTrajectory(object):
         self.encounter_days = encounter_days
         self.encounter = None
         self.encounter_mc = None
+        self.find_survival = find_survival
+        self.survival = None
+        self.survival_mc = None
+        self.propagated_back = True
+        self.formal_cov = {}
+        self.uncertainties = None
+        self.interpretation = None
+        self.interpretation_class = None
+        self.flags = None
+        self.runtime = None
+        self.solved_time = None
 
 
 
@@ -2283,6 +3248,7 @@ class GeocentricTrajectory(object):
         """
 
         self.formal_sigma = {}
+        self.formal_cov = {}
 
         cov = self.fit.covariance()
         if cov is None:
@@ -2308,7 +3274,8 @@ class GeocentricTrajectory(object):
                 if entry is None:
                     return None
                 q = stateQuantities(entry[1], entry[2], jd_ref + entry[0]/86400.0)
-            return np.array([q[key] if q[key] is not None else np.nan for key in FORMAL_KEYS], dtype=float)
+            return np.array([q[key] if q[key] is not None else np.nan for key in FORMAL_KEYS] \
+                + list(q['pos']) + list(q['vel']), dtype=float)
 
         for epoch in ['first', 'entry']:
 
@@ -2319,7 +3286,7 @@ class GeocentricTrajectory(object):
             if base is None:
                 continue
 
-            jac = np.zeros((len(FORMAL_KEYS), n_params))
+            jac = np.zeros((len(base), n_params))
             for k in range(n_params):
                 params = self.fit.params.copy()
                 params[k] += steps[k]
@@ -2339,6 +3306,12 @@ class GeocentricTrajectory(object):
             cov_q = jac.dot(cov[:n_params, :n_params]).dot(jac.T)
             self.formal_sigma[epoch] = {key: float(np.sqrt(max(cov_q[j, j], 0.0))) \
                 for j, key in enumerate(FORMAL_KEYS)}
+
+            # The covariance matrices of the state vector and of the osculating elements
+            n_keys = len(FORMAL_KEYS)
+            elem_idx = [FORMAL_KEYS.index(key) for key in COVARIANCE_ELEMENTS]
+            self.formal_cov[epoch] = {'state': cov_q[n_keys:, n_keys:], \
+                'elements': cov_q[np.ix_(elem_idx, elem_idx)]}
 
 
 
@@ -2360,7 +3333,7 @@ class GeocentricTrajectory(object):
         if self.mc_runs <= 0:
             return
 
-        t_first = self.observedTimeRange()[0]
+        t_first, t_last = self.observedTimeRange()
         shape_ref_ht = self.shapeReferenceHeight() if self.density_shape_mc else None
 
         encounter = None
@@ -2369,7 +3342,8 @@ class GeocentricTrajectory(object):
 
         args = [(self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, \
             self.fit.ablation_shape, self.fit.fit_offsets, self.fit.params, self.fit.station_sigma, seed, \
-            self.find_apogee, t_first, shape_ref_ht, encounter) for seed in range(self.mc_runs)]
+            self.find_apogee and self.propagated_back, t_first, t_last, shape_ref_ht, encounter, \
+            self.survival is not None) for seed in range(self.mc_runs)]
 
         if self.cores > 1:
             with multiprocessing.get_context('spawn').Pool(self.cores) as pool:
@@ -2383,6 +3357,9 @@ class GeocentricTrajectory(object):
         if self.encounter is not None:
             self.encounter_mc = encounterStatistics([res['encounter'] for res in self.mc_results \
                 if 'encounter' in res])
+        if self.survival is not None:
+            self.survival_mc = survivalStatistics([res['survival'] for res in self.mc_results \
+                if res.get('survival') is not None])
         if not self.mc_results:
             return
 
@@ -2393,15 +3370,17 @@ class GeocentricTrajectory(object):
         self.unbound_fraction = float(np.mean([(res['entry'] is None) or (not res['entry']['bound']) \
             for res in self.mc_results]))
 
-        # Standard deviations, circular for the angles
-        for epoch in ['first', 'entry', 'apogee']:
+        # Standard deviations, circular for the angles, and the 95% confidence intervals around the nominal
+        #   values
+        self.uncertainties = GeocentricUncertainties()
+        for epoch in ['first', 'entry', 'apogee', 'last', 'lowest']:
             self.mc_sigma[epoch] = {}
-            runs = [res[epoch] for res in self.mc_results if res[epoch] is not None]
-            if len(runs) < 2:
+            runs = [res[epoch] for res in self.mc_results if res.get(epoch) is not None]
+            if (len(runs) < 2) or (self.nominal.get(epoch) is None):
                 continue
 
             for key in REPORT_KEYS:
-                values = np.array([run[key] for run in runs if run[key] is not None], dtype=float)
+                values = np.array([run[key] for run in runs if run.get(key) is not None], dtype=float)
                 if len(values) < 2:
                     continue
                 if key in ANGLE_KEYS:
@@ -2409,9 +3388,27 @@ class GeocentricTrajectory(object):
                 else:
                     self.mc_sigma[epoch][key] = float(np.std(values))
 
+                nominal_value = self.nominal[epoch].get(key)
+                if nominal_value is not None:
+                    self.uncertainties.add(epoch + '_' + key, values, nominal_value, key in ANGLE_KEYS)
+
+            # The state vector, in the inertial frame of date
+            for name, vect in [('pos', 'xyz'), ('vel', 'xyz')]:
+                comps = np.array([run[name] for run in runs])
+                for j, axis in enumerate(vect):
+                    unc_name = '{:s}_{:s}{:s}'.format(epoch, 'v' if name == 'vel' else '', axis)
+                    self.uncertainties.add(unc_name, comps[:, j], self.nominal[epoch][name][j], False)
+
         # Spread of the logarithm of the ballistic coefficients
         log_coeffs = np.log10(np.array([res['coeffs'] for res in self.mc_results]))
         self.mc_sigma['log_coeffs'] = [float(x) for x in np.std(log_coeffs, axis=0)]
+        for i in range(log_coeffs.shape[1]):
+            self.uncertainties.add('coeff_{:d}'.format(i), 10**log_coeffs[:, i], self.nominal['coeffs'][i], \
+                False)
+
+        # The timing offsets of the stations
+        offsets = np.array([res['offsets'] for res in self.mc_results])
+        self.mc_sigma['offsets'] = [float(x) for x in np.std(offsets, axis=0)]
 
 
 
@@ -2450,18 +3447,43 @@ class GeocentricTrajectory(object):
 
         self.log("Chosen drag model: {:s}".format(DRAG_MODEL_NAMES[self.model]))
 
-        self.nominal = solutionQuantities(self.fit, find_apogee=self.find_apogee, \
-            t_first=self.observedTimeRange()[0])
+        t_first, t_last = self.observedTimeRange()
+        self.nominal = solutionQuantities(self.fit, find_apogee=False, t_first=t_first, t_last=t_last)
         if self.nominal['entry_status'] != 'ok':
             self.log("The fitted path does not give the state at the entry interface: {:s}".format( \
                 self.nominal['entry_status']))
 
         self.formalUncertainties()
 
+        # The survival test of the previous perigee passage. An object which did not survive it, with no
+        #   close lunar encounter and no tidal change of the perigee which could have saved it within the last
+        #   revolution, is not propagated further back
+        entry = self.nominal['entry']
+        self.survival = None
+        self.propagated_back = True
+        if self.find_survival and (entry is not None) and entry['bound']:
+            self.log("Survival test of the previous perigee passage...")
+            self.survival = entrySurvival(self.fit, entry, keep_track=True)
+            if (self.survival is not None) and (self.survival['survived'] is False) \
+                and (not self.survival['lunar_close']) and (not tidalChange(self.survival)[0]):
+                self.propagated_back = False
+                self.log("  the previous perigee passage went down to {:.0f} km, not propagated further " \
+                    "back" \
+                    .format(self.survival['min_ht']))
+
+        # The previous apogee
+        if self.find_apogee and self.propagated_back and (entry is not None) and entry['bound']:
+            t_entry = (entry['jd'] - self.measurements.jd_ref)*86400.0
+            apogee = previousApogee(self.fit, t_entry, entry['pos'], entry['vel'], entry['period'])
+            if apogee is not None:
+                self.nominal['apogee'] = stateQuantities(apogee[1], apogee[2], self.measurements.jd_ref \
+                    + apogee[0]/86400.0)
+
         # The closest approach to the Moon before the entry
-        if self.find_encounters and (self.nominal['entry'] is not None):
+        self.encounter = None
+        if self.find_encounters and self.propagated_back and (entry is not None):
             self.log("Searching for close encounters with the Moon...")
-            self.encounter = entryEncounter(self.fit, self.nominal['entry'], self.encounter_days)
+            self.encounter = entryEncounter(self.fit, entry, self.encounter_days)
 
         self.log("Monte Carlo runs...")
         self.monteCarlo()
@@ -2483,7 +3505,13 @@ class GeocentricTrajectory(object):
         self.straight_check = self.straightLineConsistency()
         self.routing = routingDecision(self)
 
+        # What the object most likely is, and the flags
+        self.interpretation, self.flags = interpretSolution(self)
+        self.interpretation_class = self.interpretation['class']
+        self.log("Interpretation: " + self.interpretation['label'])
+
         self.runtime = time.time() - t_start
+        self.solved_time = datetime.datetime.now(datetime.timezone.utc)
         self.log("Done in {:.1f} s".format(self.runtime))
 
         return self
@@ -2536,20 +3564,27 @@ class GeocentricTrajectory(object):
 
         Return:
             [list] Dictionaries with the station ID, location (deg, m), number of points, RMS residual
-                (arcsec) in total and along and across the motion, and timing offset (s), the one added to the
-                input times of the station in total, by the straight-line solver and by this fit.
+                (arcsec) in total and along and across the motion, the noise of the fit along and across the
+                motion (arcsec), the timing offset (s) added to the input times of the station in total, the
+                one of the straight-line solver, its Monte Carlo spread (s, None without runs) and the
+                standard deviation of the prior of the clock (s, infinite without one).
         """
 
         rms = self.fit.stationResiduals(self.fit.params)
         offsets = self.fit.unpack(self.fit.params)[3]
+        offset_sigma = self.mc_sigma.get('offsets')
 
         table = []
-        for stat, res, off in zip(self.measurements.stations, rms, offsets):
+        for i, (stat, res, off) in enumerate(zip(self.measurements.stations, rms, offsets)):
             table.append({'station_id': stat['station_id'], 'lat': float(np.degrees(stat['lat'])), \
                 'lon': float(np.degrees(stat['lon'])), 'ele': stat['ele'], 'n_points': len(stat['times']), \
                 'rms': float(np.degrees(np.sqrt(np.sum(res**2)))*3600), \
                 'rms_along': float(np.degrees(res[0])*3600), 'rms_across': float(np.degrees(res[1])*3600), \
-                'offset': stat['straight_offset'] - float(off)})
+                'noise_along': float(np.degrees(self.fit.station_sigma[i][0])*3600), \
+                'noise_across': float(np.degrees(self.fit.station_sigma[i][1])*3600), \
+                'offset': stat['straight_offset'] - float(off), 'straight_offset': stat['straight_offset'], \
+                'offset_sigma': offset_sigma[i] if offset_sigma is not None else None, \
+                'clock_sigma': stat.get('clock_sigma', np.inf)})
 
         return table
 
@@ -2590,6 +3625,116 @@ class GeocentricTrajectory(object):
 
 
 
+    def pointTable(self):
+        """ The measured and the fitted values at every point, of the stations used in the fit and of those
+            which were not used.
+
+        Return:
+            [list] For each station a dictionary with 'station_id', 'status' ('used', 'rejected', 'excluded'
+                or 'ignored'), the location of the station 'lat', 'lon' (deg) and 'ele' (m), and arrays of
+                the points: 'used' (bool), the times from the reference Julian date with the timing offset
+                applied 'time' (s), 'jd', the measured and the fitted directions 'ra_obs', 'dec_obs',
+                'ra_model', 'dec_model', 'azim_obs', 'elev_obs', 'azim_model', 'elev_model' (deg, epoch of
+                date), the fitted position 'model_pos' (km, ECI of date), 'lat_model', 'lon_model' (deg),
+                'ht_model' (km, WGS84),
+                the range from the station 'range' (km), the length along the fitted path from the first
+                observed point 'length' (km) and the one measured 'length_obs' (km, from the residual along
+                the motion), the lag of the measured length behind the speed at the first observed point
+                'lag' (km), the speed of the fitted path 'speed' (km/s) and the residuals along and across
+                the motion and in total 'res_along', 'res_across', 'res' (arcsec).
+        """
+
+        jd_ref = self.measurements.jd_ref
+        pos0, vel0, _, offsets = self.fit.unpack(self.fit.params)
+        prop = self.fit.propagator(self.fit.params)
+
+        used = {}
+        for stat, off in zip(self.measurements.stations, offsets):
+            used[stat['station_id']] = (stat, off)
+
+        all_meas = GeocentricMeasurements(self.traj, include_ignored=True, clock_sigma=self.clock_sigma)
+        dt_ref = (all_meas.jd_ref - jd_ref)*86400.0
+
+        # The length along the fitted path from the first observed point
+        t_first = self.nominal['first']['jd']
+        t_first = (t_first - jd_ref)*86400.0
+        speed_first = self.nominal['first']['speed']
+        all_times = np.concatenate([stat['times'] + dt_ref for stat in all_meas.stations])
+        grid_t = np.linspace(min(np.min(all_times), t_first) - MAX_OFFSET, max(np.max(all_times), t_first) \
+            + MAX_OFFSET, 2000)
+        grid_pos, _ = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, grid_t)
+        grid_len = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(grid_pos, axis=0), axis=1))])
+        grid_len -= np.interp(t_first, grid_t, grid_len)
+
+        table = []
+        for stat in all_meas.stations:
+
+            sid = stat['station_id']
+            times = stat['times'] + dt_ref
+            if sid in used:
+                status = 'used'
+                fit_stat, off = used[sid]
+                point_used = np.array([np.min(np.abs(fit_stat['times'] - t)) < 1e-6 for t in times])
+            else:
+                off = 0.0
+                point_used = np.zeros(len(times), dtype=bool)
+                status = 'ignored'
+                if sid in self.rejected_stations:
+                    status = 'rejected'
+                elif sid in self.exclude_stations:
+                    status = 'excluded'
+
+            # The fitted path at the true times, and the station and the measured directions turned to them
+            true_t = times - off
+            model_pos, model_vel = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, true_t)
+            rot = rotationMatrixZ(-OMEGA_EARTH*off)
+            stat_pos = stat['stat_pos'].dot(rot)
+            meas = stat['meas_dir'].dot(rot)
+            res = losComponents(model_pos, model_vel, stat_pos, meas)
+
+            # The directions in the frame of the recorded times
+            model_dir = model_pos - stat_pos
+            ranges = np.linalg.norm(model_dir, axis=1)
+            model_dir = (model_dir/ranges[:, None]).dot(rot.T)
+            jd = jd_ref + times/86400.0
+
+            out = {'station_id': sid, 'status': status, 'lat': float(np.degrees(stat['lat'])), \
+                'lon': float(np.degrees(stat['lon'])), 'ele': stat['ele'], 'used': point_used, \
+                'time': true_t, 'jd': jd, 'model_pos': model_pos, 'range': ranges}
+
+            for name, dirs in [('obs', stat['meas_dir']), ('model', model_dir)]:
+                ra = np.arctan2(dirs[:, 1], dirs[:, 0])%(2*np.pi)
+                dec = np.arcsin(np.clip(dirs[:, 2], -1.0, 1.0))
+                azim, elev = raDec2AltAz_vect(ra, dec, jd, stat['lat'], stat['lon'])
+                out['ra_' + name] = np.degrees(ra)
+                out['dec_' + name] = np.degrees(dec)
+                out['azim_' + name] = np.degrees(azim)
+                out['elev_' + name] = np.degrees(elev)
+
+            geo = [cartesian2Geo(jd_pt, *(1000.0*pos)) for jd_pt, pos in zip(jd_ref + true_t/86400.0, \
+                model_pos)]
+            out['lat_model'] = np.degrees([g[0] for g in geo])
+            out['lon_model'] = np.degrees([g[1] for g in geo])
+            out['ht_model'] = np.atleast_1d(geodeticHeight(model_pos))
+
+            # The measured length, from the residual along the apparent motion, which is the angle between the
+            #   measured and the fitted direction seen along the path
+            speed = np.linalg.norm(model_vel, axis=1)
+            sin_angle = np.linalg.norm(np.cross(meas, model_vel/speed[:, None]), axis=1)
+            out['length'] = np.interp(true_t, grid_t, grid_len)
+            out['length_obs'] = out['length'] - res[:, 0]*ranges/np.maximum(sin_angle, 1e-3)
+            out['lag'] = out['length_obs'] - speed_first*(true_t - t_first)
+            out['speed'] = speed
+            out['res_along'] = np.degrees(res[:, 0])*3600
+            out['res_across'] = np.degrees(res[:, 1])*3600
+            out['res'] = np.hypot(out['res_along'], out['res_across'])
+
+            table.append(out)
+
+        return table
+
+
+
     def reportDict(self):
         """ All reported values in a dictionary.
 
@@ -2603,6 +3748,8 @@ class GeocentricTrajectory(object):
             out = {key: (float(value) if isinstance(value, (float, np.floating)) else value) \
                 for key, value in quantities.items() if key not in ['pos', 'vel']}
             out['utc'] = str(jd2Date(quantities['jd'], dt_obj=True))
+            out['pos_eci'] = [float(x) for x in quantities['pos']]
+            out['vel_eci'] = [float(x) for x in quantities['vel']]
             out['pos_eci_j2000'] = [float(x) for x in eciDateToJ2000(quantities['jd'], quantities['pos'])]
             out['vel_eci_j2000'] = [float(x) for x in eciDateToJ2000(quantities['jd'], quantities['vel'])]
             pos_ecef, vel_ecef = eciToEcef(quantities['jd'], quantities['pos'], quantities['vel'])
@@ -2610,18 +3757,26 @@ class GeocentricTrajectory(object):
             out['vel_ecef'] = [float(x) for x in vel_ecef]
             return out
 
-        beg, end = self.observedPart()
         capture_flag = None
         if (self.capture is not None) and (self.capture.get('backward') is not None):
             capture_flag = self.capture['backward']['flag']
 
+        survival = None
+        if self.survival is not None:
+            survival = {key: value for key, value in self.survival.items() if key != 'track'}
+
         return {
             'routing': self.routing,
+            'interpretation': self.interpretation,
+            'flags': self.flags,
             'straight_check': self.straight_check,
             'capture': self.capture,
             'encounter': {key: value for key, value in self.encounter.items() if key != 'track'} \
                 if self.encounter is not None else None,
             'encounter_mc': self.encounter_mc,
+            'survival': survival,
+            'survival_mc': self.survival_mc,
+            'propagated_back': self.propagated_back,
             'flag': capture_flag,
             'drag_model': self.model,
             'bic': {name: float(bic) for name, (_, bic) in self.models.items()},
@@ -2630,16 +3785,19 @@ class GeocentricTrajectory(object):
             'first': _state(self.nominal['first']),
             'entry': _state(self.nominal['entry']),
             'apogee': _state(self.nominal['apogee']),
+            'last': _state(self.nominal['last']),
+            'lowest': _state(self.nominal['lowest']),
             'entry_status': self.nominal['entry_status'],
             'extrapolation': self.nominal['extrapolation'],
             'extrapolation_uncertain': extrapolationUncertain(self.nominal, self.mc_sigma),
             'formal_sigma': self.formal_sigma,
             'mc_sigma': self.mc_sigma,
             'mc_runs': len(self.mc_results),
+            'mc_runs_requested': self.mc_runs,
             'unbound_fraction': self.unbound_fraction,
             'unbound_fraction_first': self.unbound_fraction_first,
-            'observed_beg': _state(beg),
-            'observed_end': _state(end),
+            'observed_beg': _state(self.nominal['first']),
+            'observed_end': _state(self.nominal['last']),
             'duration': float(np.diff(self.observedTimeRange())[0]),
             'stations': self.stationTable(),
             'rejected_stations': self.rejected_stations,
@@ -2649,20 +3807,73 @@ class GeocentricTrajectory(object):
 
 
     def reportText(self):
-        """ The report in plain text, with distances in km and times in min.
+        """ The report in plain text, in the order of the report of the straight-line solver
+            (Trajectory.saveReport()), with the geocentric quantities: distances in km, times in s and min,
+            and the orbit around the Earth in the equatorial frame of date.
 
         Return:
             [str] The report.
         """
 
         rep = self.reportDict()
+        unc = self.uncertainties
+        traj = self.traj
+
+        def _value(value_format, value, unc_format, name):
+            if value is None:
+                return "None"
+            return valueFormat(value_format, value, unc_format, unc.get(name) if unc is not None else None, \
+                name)
+
+        def _formal(epoch, key, unc_format):
+            sigma = rep['formal_sigma'].get(epoch, {}).get(key)
+            if sigma is None:
+                return ""
+            return " (formal +/- " + unc_format.format(sigma) + ")"
 
         lines = []
-        lines.append("Geocentric trajectory of an object bound to the Earth")
-        lines.append("=====================================================")
+
+        ### Header, flags and interpretation ###
+
+        title = "GEOCENTRIC TRAJECTORY SOLUTION - object bound to the Earth (v below escape)"
+        lines.append(title)
+        lines.append("="*len(title))
+        lines.append("Not the heliocentric report of the straight-line solver: the orbit is around the " \
+            "Earth, in km, s, min and rev/day, in the equatorial frame of date.")
         lines.append("")
 
-        # Which pipeline the object belongs to
+        lines.append("Status flags")
+        lines.append("------------")
+        groups = [('applies', "Applies:"), ('undetermined', "Undetermined:"), ('does not apply', \
+            "Does not apply:")]
+        for state, header in groups:
+            names = [name for name, flag in rep['flags'].items() if flag['state'] == state]
+            lines.append(header + (" none" if not names else ""))
+            for name in names:
+                flag = rep['flags'][name]
+                fraction = "" if flag['mc_fraction'] is None else ", {:.0f}% of the MC runs".format( \
+                    100*flag['mc_fraction'])
+                if state == 'applies':
+                    lines.append("  [X] {:s}{:s}: {:s}".format(flag['title'], fraction, flag['summary']))
+                elif state == 'undetermined':
+                    lines.append("  [?] {:s}: undetermined{:s} ({:s})".format(flag['title'], fraction, \
+                        flag['summary']))
+                else:
+                    lines.append("  [ ] {:s}: no ({:s}{:s})".format(flag['title'], flag['short'], fraction))
+        lines.append("Flags apply if >= {:.0f}% of the MC runs meet the criterion, do not apply if <= " \
+            "{:.0f}%, and are undetermined in between.".format(100*FLAG_APPLIES_FRACTION, \
+            100*FLAG_NOT_FRACTION))
+        lines.append("")
+
+        interp = rep['interpretation']
+        lines.append("Interpretation (class: {:s})".format(interp['class']))
+        lines.append("--------------")
+        for line in interp['lines']:
+            lines.append("  " + line)
+        lines.append("")
+
+        ### Run information ###
+
         routing = rep['routing']
         lines.append("Solution: {:s} ({:s})".format("geocentric" if routing['geocentric'] else \
             "heliocentric, for the normal pipeline", routing['reason']))
@@ -2676,155 +3887,490 @@ class GeocentricTrajectory(object):
                 else ", {:.0f}% at the entry interface".format(100*rep['unbound_fraction'])))
         lines.append("")
 
-        # Drag model and ballistic coefficient
-        lines.append("Drag model: {:s} (dv/dt = -K*rho*v^2)".format(DRAG_MODEL_NAMES[rep['drag_model']]))
-        lines.append("    BIC: " + ", ".join(["{:s} {:.1f}".format(DRAG_MODEL_NAMES[name], bic) \
-            for name, bic in rep['bic'].items()]))
-        sigmas = rep['mc_sigma'].get('log_coeffs')
-        for i, coeff in enumerate(rep['coeffs']):
-            label = COEFF_LABELS[rep['drag_model']][i]
-            sigma_text = ""
-            if sigmas is not None:
-                sigma_text = " (+/- {:.1f}%)".format(100*(10**sigmas[i] - 1))
-            lines.append("    {:s} = {:.3e} m^2/kg{:s}".format(label, coeff, sigma_text))
-        if rep['t_switch'] is not None:
-            lines.append("    Change of K at {:.2f} s after the first point".format(rep['t_switch']))
+        lines.append(measurementTypeText(traj.meastype).rstrip("\n"))
+        lines.append("")
+        lines.append("Uncertainties type:")
+        if rep['mc_runs'] > 0:
+            lines.append(" Monte Carlo, {:d} of {:d} runs, the measurements resampled with the noise of " \
+                "each station along and across the motion{:s}; the number after +/- is the 1 sigma spread " \
+                "and the brackets the {:d}% confidence interval of the runs".format(rep['mc_runs'], \
+                rep['mc_runs_requested'], ", and an error of the shape of the air density profile ({:.0f}% " \
+                "per 20 km of height)".format(100*DENSITY_SHAPE_SIGMA) if self.density_shape_mc else "", \
+                unc.ci if unc is not None else 95))
+        else:
+            lines.append(" Formal only, no Monte Carlo runs")
         lines.append("")
 
-        # Observed part
-        lines.append("Observed part: {:.2f} s".format(rep['duration']))
-        for label, state in [("Begin", rep['observed_beg']), ("End  ", rep['observed_end'])]:
-            lines.append(("    {:s}: {:s} UTC, lat {:+.4f} deg, lon {:+.4f} deg, ht {:.2f} km, " \
-                + "speed {:.3f} km/s").format(label, state['utc'], state['lat'], state['lon'], state['ht'], \
-                state['speed']))
+        jd_ref = self.measurements.jd_ref
+        lines.append("Reference JD: {:20.12f} (t = 0 for all relative times in this report)".format(jd_ref))
+        lines.append("Time: " + str(jd2Date(jd_ref, dt_obj=True)) + " UTC")
+        if any(getattr(obs, 'meteor_refraction_applied', False) for obs in traj.observations):
+            lines.append("Measurements raised from a star's refraction to the meteor's at its distance")
+        lines.append("")
         lines.append("")
 
-        # The state at the first observed point is the main result, the orbit at the entry interface and at
-        #   the previous apogee are extrapolated from it
+        ### The starting solution, in place of the plane intersections ###
+
+        lines.append("Starting solution (straight line of the normal solver)")
+        lines.append("------------------------------------------------------")
+        orbit = getattr(traj, 'orbit', None)
+        lines.append(" Vinit = {:.5f} km/s, Vavg = {:.5f} km/s".format(traj.v_init/1000.0, \
+            (traj.v_avg or 0.0)/1000.0))
+        if (orbit is not None) and (orbit.ra is not None):
+            lines.append(" Radiant (apparent in ECI, epoch of date): R.A. = {:.5f} deg, Dec = {:+.5f} " \
+                "deg".format( \
+                np.degrees(orbit.ra), np.degrees(orbit.dec)))
+        lines.append(" Begin ht = {:.3f} km, end ht = {:.3f} km (MSL)".format(traj.rbeg_ele/1000.0, \
+            traj.rend_ele/1000.0))
+        lines.append(" Stations used: {:d}, by the geocentric fit: {:d}".format(len([obs for obs in \
+            traj.observations if not obs.ignore_station]), len(self.measurements.stations)))
+        lines.append("")
+        lines.append("")
+
+        ### Least squares solution ###
+
+        first = rep['first']
+        lines.append("Least squares solution")
+        lines.append("----------------------")
+        n_points = int(sum([stat['n_points'] for stat in rep['stations']]))
+        lines.append("Fit: a path propagated under the gravity of the Earth (J2, J4) and the drag of the " \
+            "rotating air, drag model {:s}, {:d} points of {:d} stations".format( \
+            DRAG_MODEL_NAMES[rep['drag_model']], n_points, len(rep['stations'])))
+        lines.append("State vector at the first observed point (ECI, epoch of date):")
+        for axis, j, unit, fmt, unc_fmt in [('X', 0, 'km', "{:13.4f}", "{:.4f}"), ('Y', 1, 'km', "{:13.4f}", \
+            "{:.4f}"), ('Z', 2, 'km', "{:13.4f}", "{:.4f}"), ('Vx', 0, 'km/s', "{:13.6f}", "{:.6f}"), \
+            ('Vy', 1, 'km/s', "{:13.6f}", "{:.6f}"), ('Vz', 2, 'km/s', "{:13.6f}", "{:.6f}")]:
+            key = 'vel_eci' if axis.startswith('V') else 'pos_eci'
+            name = 'first_' + ('v' if axis.startswith('V') else '') + axis[-1].lower()
+            lines.append(" {:<3s}= {:s} {:s}".format(axis, _value(fmt, first[key][j], unc_fmt, name), unit))
+        lines.append("State vector (ECI J2000):  x, y, z = {:.4f}, {:.4f}, {:.4f} km".format( \
+            *first['pos_eci_j2000']))
+        lines.append("                           vx, vy, vz = {:.6f}, {:.6f}, {:.6f} km/s".format( \
+            *first['vel_eci_j2000']))
+        lines.append("State vector (ECEF):       x, y, z = {:.4f}, {:.4f}, {:.4f} " \
+            "km".format(*first['pos_ecef']))
+        lines.append("                           vx, vy, vz = {:.6f}, {:.6f}, {:.6f} km/s".format( \
+            *first['vel_ecef']))
+        lines.append("")
+
+        cov = self.formal_cov.get('first')
+        if cov is not None:
+            sig = np.sqrt(np.maximum(np.diag(cov['state']), 0.0))
+            lines.append("Formal 1 sigma of the fit, from the residuals:")
+            lines.append(" Position = {:.4f} km, velocity = {:.2f} m/s".format(np.linalg.norm(sig[:3]), \
+                1000*np.linalg.norm(sig[3:])))
+            lines.append("")
+            lines.append("State vector covariance matrix (X, Y, Z, Vx, Vy, Vz; km, km/s, formal):")
+            for row in cov['state']:
+                lines.append(", ".join(["{:+.6e}".format(x) for x in row]))
+            lines.append("")
+
+        # Timing offsets of the stations
+        prior = "held" if not self.fit_offsets else "fitted with a Gaussian prior per station"
+        lines.append("Timing offsets (added to the input times, {:s}):".format(prior))
+        for stat in rep['stations']:
+            text = "{:>14s}: {:+.6f}".format(stat['station_id'], stat['offset'])
+            if (stat is not rep['stations'][0]) and (stat['offset_sigma'] is not None):
+                text += " +/- {:.4f}".format(stat['offset_sigma'])
+            text += " s ({:s}straight line {:+.6f} s".format("reference " \
+                "station, " if stat is rep['stations'][0] \
+                else "", stat['straight_offset'])
+            if self.fit_offsets and np.isfinite(stat['clock_sigma']):
+                text += ", prior sigma {:.3f} s".format(stat['clock_sigma'])
+            lines.append(text + ")")
+        lines.append("")
+
+        ### Reference point, radiant and orbit at the first observed point ###
+
+        lines += self.epochLines(rep, 'first', "Reference point on the trajectory (the first observed " \
+            "point, epoch of the state vector, radiant and orbit):", _value, _formal)
+
+        cov = self.formal_cov.get('first')
+        if cov is not None:
+            lines.append("Orbit covariance matrix (formal):")
+            lines.append("             a (km)   ,       e      ,    i (deg)   ,   node (deg) ,   peri " \
+                "(deg) ,    f (deg)")
+            for elem_name, row in zip(["a   ", "e   ", "i   ", "node", "peri", "f   "], cov['elements']):
+                lines.append(", ".join([elem_name] + ["{:+.6e}".format(x) for x in row]))
+            lines.append("")
+
+        ### The entry interface, the survival test and the previous apogee ###
+
         extrap = rep['extrapolation']
         uncertain = rep['extrapolation_uncertain']
-        for epoch, title in [('first', "At the first observed point (the measured state, the main result)"), \
-            ('entry', "At the entry interface ({:.0f} km), extrapolated back from the first observed " \
-                "point".format(ENTRY_INTERFACE_HT)), ('apogee', "At the previous apogee, extrapolated back")]:
+        title = "Entry interface ({:.0f} km), extrapolated back from the first observed point:".format( \
+            ENTRY_INTERFACE_HT)
+        if rep['entry'] is None:
+            lines.append(title)
+            lines.append("  Not available: the fitted path {:s}".format("does not reach it" \
+                if rep['entry_status'] == 'not reached' else "diverged on the way back"))
+            lines.append("")
+        else:
+            extra = []
+            if extrap is not None:
+                extra.append(("  Extrapolation: {:.1f} s, {:.0f} km of path, the drag took off {:.0f} m/s " \
+                    "on the " \
+                    + "way").format(extrap['duration'], extrap['length'], 1000*extrap['drag_dv']))
+            if uncertain:
+                extra.append("  UNCERTAIN: " + "; ".join(uncertain))
+            deficit = speedDeficit(self.nominal['entry'])
+            extra.append("  Escape speed = {:.4f} km/s, the speed is {:.4f} km/s ({:.2f}%) {:s} it".format( \
+                deficit['escape'], abs(deficit['below']), 100*abs(deficit['fraction']), "below" \
+                if deficit['below'] > 0 else "above"))
+            lines += self.epochLines(rep, 'entry', title, _value, _formal, extra=extra)
 
+        lines += self.survivalLines(rep)
+
+        title = "Previous apogee, extrapolated back with the drag and the tides of the Moon and the Sun:"
+        if rep['apogee'] is not None:
+            extra = ["  UNCERTAIN, as the orbit at the entry interface"] if uncertain else []
+            lines += self.epochLines(rep, 'apogee', title, _value, _formal, extra=extra)
+        else:
+            lines.append(title)
+            if not rep['propagated_back']:
+                lines.append("  Not computed: the object did not survive its previous perigee passage and " \
+                    "nothing could have changed its orbit within the last revolution")
+            else:
+                lines.append("  Not available")
+            lines.append("")
+
+        ### Drag model, in place of the Jacchia fit ###
+
+        lines.append("Drag model: {:s} (dv/dt = -K*rho*v^2)".format(DRAG_MODEL_NAMES[rep['drag_model']]))
+        lines.append(" BIC: " + ", ".join(["{:s} {:.1f}".format(DRAG_MODEL_NAMES[name], bic) \
+            for name, bic in rep['bic'].items()]))
+        for i, coeff in enumerate(rep['coeffs']):
+            lines.append(" {:<20s} = {:s} m^2/kg".format(COEFF_LABELS[rep['drag_model']][i], \
+                _value("{:.4e}", coeff, "{:.4e}", 'coeff_{:d}'.format(i))))
+        if rep['t_switch'] is not None:
+            lines.append(" Change of K at {:.2f} s after the reference JD".format(rep['t_switch']))
+        lines.append(" Above the observed part K is held at its value at the first observed point")
+        lines.append("")
+
+        ### Residuals, in place of the timing residuals ###
+
+        res = self.fit.losResiduals(self.fit.params, weighted=False).reshape(-1, 2)
+        res = np.degrees(res)*3600
+        lines.append("Residuals of the lines of sight (along and across the apparent motion):")
+        lines.append("  RMS along  = {:.2f} arcsec (takes up the timing errors)".format(np.sqrt(np.mean( \
+            res[:, 0]**2))))
+        lines.append("  RMS across = {:.2f} arcsec".format(np.sqrt(np.mean(res[:, 1]**2))))
+        lines.append("  RMS total  = {:.2f} arcsec, {:d} points".format(np.sqrt(np.mean(np.sum(res**2, \
+            axis=1))), \
+            len(res)))
+        lines.append("")
+        lines.append("")
+
+        ### Begin, end and lowest points ###
+
+        for title, epoch in [("Begin point on the trajectory:", 'first'), ("End point on the trajectory:", \
+            'last'), ("Lowest point on the trajectory:", 'lowest')]:
             state = rep[epoch]
             lines.append(title)
-
-            if epoch == 'entry':
-                if extrap is not None:
-                    lines.append(("    Extrapolation: {:.1f} s, {:.0f} km of path, the drag took off " \
-                        + "{:.0f} m/s on the way").format(extrap['duration'], extrap['length'], \
-                        1000*extrap['drag_dv']))
-                if uncertain:
-                    lines.append("    UNCERTAIN: " + "; ".join(uncertain))
-
-            if (epoch == 'apogee') and uncertain and (state is not None):
-                lines.append("    UNCERTAIN, as the orbit at the entry interface")
-
-            if state is None:
-                if epoch == 'entry':
-                    lines.append("    Not available: the fitted path {:s}".format("does not reach it" \
-                        if rep['entry_status'] == 'not reached' else "diverged on the way back"))
-                else:
-                    lines.append("    Not available")
-                lines.append("")
-                continue
-
-            mc = rep['mc_sigma'].get(epoch, {})
-            formal = rep['formal_sigma'].get(epoch, {})
-
-            lines.append("    Time: {:s} UTC, lat {:+.4f} deg, lon {:+.4f} deg, ht {:.2f} km".format( \
-                state['utc'], state['lat'], state['lon'], state['ht']))
-            for key, label, unit, fmt in REPORT_LINES:
-                if state.get(key) is None:
-                    continue
-                text = "    {:<28s} = {:s} {:s}".format(label, fmt.format(state[key]), unit)
-                if key in mc:
-                    text += "  +/- " + fmt.format(mc[key]) + " (MC)"
-                if key in formal:
-                    text += "  +/- " + fmt.format(formal[key]) + " (formal)"
-                lines.append(text)
-
-            lines.append("    State vector (ECI J2000): x, y, z = {:.3f}, {:.3f}, {:.3f} km".format( \
-                *state['pos_eci_j2000']))
-            lines.append("                              vx, vy, vz = {:.5f}, {:.5f}, {:.5f} km/s".format( \
-                *state['vel_eci_j2000']))
-            lines.append("    State vector (ECEF):      x, y, z = {:.3f}, {:.3f}, {:.3f} km".format( \
-                *state['pos_ecef']))
-            lines.append("                              vx, vy, vz = {:.5f}, {:.5f}, {:.5f} km/s".format( \
-                *state['vel_ecef']))
+            lines.append("  Time     = {:s} UTC".format(state['utc']))
+            lines.append("  Lat (+N) = {:s} deg".format(_value("{:>11.6f}", state['lat'], "{:6.4f}", \
+                epoch + '_lat')))
+            lines.append("  Lon (+E) = {:s} deg".format(_value("{:>11.6f}", state['lon'], "{:6.4f}", \
+                epoch + '_lon')))
+            lines.append("  Ht MSL   = {:s} km".format(_value("{:>11.4f}", state['ht_msl'], "{:6.4f}", \
+                epoch + '_ht_msl')))
+            lines.append("  Ht WGS84 = {:s} km".format(_value("{:>11.4f}", state['ht'], "{:6.4f}", \
+                epoch + '_ht')))
+            lines.append("  Speed    = {:s} km/s".format(_value("{:>11.5f}", state['speed'], "{:.5f}", \
+                epoch + '_speed')))
             lines.append("")
 
-        # Temporary capture criterion of Granvik et al. (2012)
+        ### Capture and the Moon ###
+
         capture = rep['capture']
         if capture is not None:
-            lines.append("Capture by the Earth (criterion of Granvik et al. 2012: E < 0 within 3 Hill radii)")
-            energy_text = "    Geocentric Keplerian energy E = {:.4f} km^2/s^2 at the entry " \
-                "interface".format(capture['energy_entry'])
-            if capture['energy_apogee'] is not None:
-                energy_text += ", {:.4f} km^2/s^2 at the previous apogee".format(capture['energy_apogee'])
-            lines.append(energy_text)
-            if capture['apogee_distance'] is not None:
-                lines.append("    Apogee distance = {:.0f} km = {:.4f} Earth Hill radii (R_H = {:.0f} km)" \
-                    .format(capture['apogee_distance'], capture['apogee_hill'], HILL_RADIUS_EARTH))
-                lines.append("    Within 1 R_H: {:s}, within 3 R_H: {:s}".format( \
-                    "yes" if capture['within_1_hill'] else "no", "yes" if capture['within_3_hill'] else "no"))
-            lines.append("    Criterion met: {:s}".format("yes" if capture['met'] else "no"))
-            if capture['mc_fraction'] is not None:
-                lines.append("    MC runs which meet the criterion: {:.0f}%".format( \
-                    100*capture['mc_fraction']))
+            lines += self.captureLines(capture)
 
-            # The path back from the entry, which tells a capture from an object which has long orbited the
-            #   Earth
-            backward = capture.get('backward')
-            if backward is None:
-                lines.append("    The path back from the entry was not propagated, so a capture cannot be " \
-                    + "told from an object which has long orbited the Earth")
-            else:
-                lines.append("    Path back from the entry: {:.2f} days, stopped {:s}".format( \
-                    backward['span_days'], BACKWARD_END_REASONS[backward['end_reason']]))
-                text = "    Unbound or beyond 3 R_H earlier: {:s}".format( \
-                    "yes" if backward['earlier_unbound'] else "no")
-                if backward['earlier_unbound_days'] is not None:
-                    text += ", {:.2f} days before the entry".format(backward['earlier_unbound_days'])
-                if backward['mc_fraction'] is not None:
-                    text += " (MC {:.0f}%)".format(100*backward['mc_fraction'])
-                lines.append(text)
-                if capture['met'] and (backward['flag'] is None):
-                    lines.append("    The nominal path and the Monte Carlo runs disagree, so no flag is " \
-                        + "given")
-            lines.append("")
-
-        # Close encounters with the Moon
         if rep['encounter'] is not None:
             lines += self.encounterLines(rep['encounter'], rep['encounter_mc'])
             lines.append("")
-
-        # Uncertainties
-        lines.append("Monte Carlo runs: {:d}".format(rep['mc_runs']))
-        if self.density_shape_mc:
-            lines.append(("The uncertainties include the measurement noise and an error of the shape of " \
-                + "the air density profile ({:.0f}% per 20 km of height)").format(100*DENSITY_SHAPE_SIGMA))
         else:
-            lines.append("The uncertainties are those of the measurement noise, the air density model is " \
-                + "not varied")
+            reason = ""
+            if not rep['propagated_back']:
+                reason = " (the object did not survive its previous perigee passage; the closest approach " \
+                    "of the last revolution is in the survival test)"
+            lines.append("Close encounters with the Moon: not searched" + reason)
+            lines.append("")
+
+        ### Monte Carlo ###
+
+        lines.append("Monte Carlo runs: {:d} of {:d} succeeded".format(rep['mc_runs'], \
+            rep['mc_runs_requested']))
+        if rep['mc_runs'] > 0:
+            lines.append("  Unbound: {:.0f}% at the first observed point, {:.0f}% at the entry " \
+                "interface".format( \
+                100*rep['unbound_fraction_first'], 100*rep['unbound_fraction']))
+            if rep['survival_mc'] is not None and rep['survival_mc']['survived_fraction'] is not None:
+                lines.append("  Survived the previous perigee passage: {:.0f}% of {:d} runs".format( \
+                    100*rep['survival_mc']['survived_fraction'], rep['survival_mc']['n_runs']))
+            if interp['class_fractions'] is not None:
+                lines.append("  Classes: " + ", ".join(["{:s} {:.0f}%".format(name, 100*frac) for name, frac \
+                    in interp['class_fractions'].items() if frac > 0]))
+            if self.density_shape_mc:
+                lines.append("  The density profile shape changes by e*(h - h_mid)/20 km, e ~ N(0, " \
+                    "{:.2f}), in each run".format(DENSITY_SHAPE_SIGMA))
+            if rep['drag_model'] in ABLATION_SHAPES:
+                lines.append("  Every other run changes K along the track in the other shape (log-linear " \
+                    "or linear)")
         lines.append("")
 
-        # Stations
+        ### Stations ###
+
         if rep['rejected_stations']:
             lines.append("Rejected stations (large residuals): " + ", ".join(rep['rejected_stations']))
         if rep['excluded_stations']:
             lines.append("Excluded stations: " + ", ".join(rep['excluded_stations']))
-        lines.append("Stations (the offset is added to the input times of the station, the residuals are " \
-            + "along and across the motion):")
-        lines.append("    ID        Lat (deg)  Lon (deg)  Ele (m)  Points  RMS along, across (arcsec)  " \
-            + "Offset (s)")
-        for stat in rep['stations']:
-            lines.append("    {:8s} {:+10.5f} {:+10.5f} {:8.1f} {:7d} {:12.1f} {:13.1f} {:+13.3f}".format( \
-                stat['station_id'], stat['lat'], stat['lon'], stat['ele'], stat['n_points'], \
-                stat['rms_along'], stat['rms_across'], stat['offset']))
+        points = self.pointTable()
+        lines.append("Stations")
+        lines.append("--------")
+        lines.append("            ID,   Status, Lon +E (deg), Lat +N (deg),  Ht (m), Points, Beg Ht (km), " \
+            "End Ht (km), RMS along (asec), RMS across (asec), RMS total (asec), Noise along (asec), Noise " \
+            "across (asec), Offset (s), +/- Offset (s), Prior (s)")
+        stations = {stat['station_id']: stat for stat in rep['stations']}
+        for pts in points:
+            stat = stations.get(pts['station_id'])
+            used = pts['used'] if np.any(pts['used']) else np.ones(len(pts['used']), dtype=bool)
+            info = ["{:>14s}".format(pts['station_id']), "{:>8s}".format(pts['status']), \
+                "{:>12.6f}".format(pts['lon']), "{:>12.6f}".format(pts['lat']), \
+                "{:>7.2f}".format(pts['ele']), \
+                "{:>6d}".format(int(np.count_nonzero(pts['used']))), \
+                "{:>11.3f}".format(np.max(pts['ht_model'][used])), \
+                "{:>11.3f}".format(np.min(pts['ht_model'][used]))]
+            if stat is not None:
+                info += ["{:>16.2f}".format(stat['rms_along']), "{:>17.2f}".format(stat['rms_across']), \
+                    "{:>16.2f}".format(stat['rms']), "{:>18.2f}".format(stat['noise_along']), \
+                    "{:>19.2f}".format(stat['noise_across']), "{:>+10.4f}".format(stat['offset']), \
+                    "{:>14s}".format("None" if stat['offset_sigma'] is None else "{:.4f}".format( \
+                    stat['offset_sigma'])), "{:>9s}".format("{:.3f}".format(stat['clock_sigma']) \
+                    if np.isfinite(stat['clock_sigma']) and self.fit_offsets else "None")]
+            else:
+                info += ["{:>16s}".format("None")]*5 + ["{:>10s}".format("None"), "{:>14s}".format("None"), \
+                    "{:>9s}".format("None")]
+            lines.append(", ".join(info))
+        lines.append("")
+
+        ### Points ###
+
+        lines.append("Points")
+        lines.append("------")
+        lines.append(" No,     Station ID,  Ignore,  Time (s),                   JD, RA obs (deg), Dec obs " \
+            "(deg), RA model (deg), Dec model (deg), Azim obs (deg), Alt obs (deg), Azim model (deg), Alt " \
+            "model (deg),      X (km),      Y (km),      Z (km), Latitude (deg), Longitude (deg), Height " \
+            "(km), Range (km), Length (km), Lag (km), Speed (km/s), Res along (asec), Res across (asec), " \
+            "Res total (asec)")
+        for pts in points:
+            for i in range(len(pts['time'])):
+                info = ["{:3d}".format(i), "{:>14s}".format(pts['station_id']), \
+                    "{:>7d}".format(0 if pts['used'][i] else 1), "{:9.6f}".format(pts['time'][i]), \
+                    "{:20.12f}".format(pts['jd'][i]), "{:12.5f}".format(pts['ra_obs'][i]), \
+                    "{:+13.5f}".format(pts['dec_obs'][i]), "{:14.5f}".format(pts['ra_model'][i]), \
+                    "{:+15.5f}".format(pts['dec_model'][i]), "{:14.5f}".format(pts['azim_obs'][i]), \
+                    "{:13.5f}".format(pts['elev_obs'][i]), "{:16.5f}".format(pts['azim_model'][i]), \
+                    "{:15.5f}".format(pts['elev_model'][i])]
+                info += ["{:11.4f}".format(x) for x in pts['model_pos'][i]]
+                info += ["{:14.6f}".format(pts['lat_model'][i]), "{:+15.6f}".format(pts['lon_model'][i]), \
+                    "{:11.4f}".format(pts['ht_model'][i]), "{:10.4f}".format(pts['range'][i]), \
+                    "{:11.4f}".format(pts['length_obs'][i]), "{:8.4f}".format(pts['lag'][i]), \
+                    "{:12.5f}".format(pts['speed'][i]), "{:16.2f}".format(pts['res_along'][i]), \
+                    "{:17.2f}".format(pts['res_across'][i]), "{:16.2f}".format(pts['res'][i])]
+                lines.append(", ".join(info))
+        lines.append("")
+
+        ### Notes ###
+
+        lines.append("Notes")
+        lines.append("-----")
+        lines.append("- This is the geocentric solution. The straight-line (heliocentric) report of the " \
+            "same event is not changed.")
+        lines.append("- The main result is the state at the first observed point. The entry interface and " \
+            "the previous apogee are extrapolated back from it, with K held at its value there.")
+        lines.append("- The orbits are osculating geocentric elements in the equatorial frame of date; the " \
+            "heights of the perigee and the apogee are above the WGS84 ellipsoid, a negative perigee " \
+            "height is inside the Earth.")
+        lines.append("- The survival test propagates the path back from the entry interface through the " \
+            "previous perigee passage, which a real object must have come out of (above {:.0f} km).".format( \
+            SURVIVAL_MIN_HT))
+        lines.append("- Points that were not used in the fit have '1' in the 'Ignore' column. The times " \
+            "have the timing offsets applied to them.")
+        lines.append("- 'Length' is the measured position along the fitted path from the first observed " \
+            "point, from the residual along the motion, and 'Lag' is how far it falls behind the speed at " \
+            "the first observed point.")
+        lines.append("- The residuals are split along the apparent motion (which takes up the timing " \
+            "errors) and across it.")
+        lines.append("- Right ascensions and declinations are in the epoch of date, NOT J2000.")
+        lines.append("")
+        lines.append("")
+        lines.append(reportFooter(getattr(self, 'solved_time', None)).rstrip("\n"))
 
         return "\n".join(lines) + "\n"
+
+
+
+    def epochLines(self, rep, epoch, title, _value, _formal, extra=None):
+        """ The block of the report of one epoch: the time and the location, the apparent radiants and the
+            osculating orbit, with their uncertainties.
+
+        Arguments:
+            rep: [dict] The values, from reportDict().
+            epoch: [str] 'first', 'entry' or 'apogee'.
+            title: [str] The title of the block.
+            _value: [function] Formats a value with its Monte Carlo uncertainty.
+            _formal: [function] Formats the formal uncertainty.
+
+        Keyword arguments:
+            extra: [list] Lines after the title. None by default.
+
+        Return:
+            [list] Lines of the report.
+        """
+
+        state = rep[epoch]
+        lines = [title]
+        if extra:
+            lines += extra
+
+        lines.append("  Time: {:s} UTC (JD {:20.12f}, t = {:.6f} s from the reference " \
+            "JD)".format(state['utc'], \
+            state['jd'], 86400*(state['jd'] - self.measurements.jd_ref)))
+        lines.append("  Lat      = {:s} deg{:s}".format(_value("{:>11.6f}", state['lat'], "{:6.4f}", \
+            epoch + '_lat'), _formal(epoch, 'lat', "{:.4f}")))
+        lines.append("  Lon      = {:s} deg{:s}".format(_value("{:>11.6f}", state['lon'], "{:6.4f}", \
+            epoch + '_lon'), _formal(epoch, 'lon', "{:.4f}")))
+        lines.append("  Ht MSL   = {:s} km".format(_value("{:>11.4f}", state['ht_msl'], "{:6.4f}", \
+            epoch + '_ht_msl')))
+        lines.append("  Ht WGS84 = {:s} km{:s}".format(_value("{:>11.4f}", state['ht'], "{:6.4f}", \
+            epoch + '_ht'), \
+            _formal(epoch, 'ht', "{:.4f}")))
+        lines.append("")
+
+        for suffix, frame in [('', "apparent in ECI which includes Earth's rotation, epoch of date"), \
+            ('_ground', "apparent ground-fixed, epoch of date")]:
+            lines.append("Radiant ({:s}):".format(frame))
+            for key, label, unit, fmt, unc_fmt in RADIANT_LINES:
+                name = key + suffix
+                lines.append("  {:s}= {:s} {:s}{:s}".format(label, _value(fmt, state[name], unc_fmt, \
+                    epoch + '_' + name), unit, _formal(epoch, name, unc_fmt)))
+
+        lines.append("Orbit (geocentric osculating elements, equatorial frame of date):")
+        for key, label, unit, fmt, unc_fmt in ORBIT_LINES:
+            if state.get(key) is None:
+                lines.append("  {:s}= {:>12s} {:s}".format(label, "None", unit))
+                continue
+            lines.append("  {:s}= {:s} {:s}{:s}".format(label, _value(fmt, state[key], unc_fmt, \
+                epoch + '_' + key), \
+                unit, _formal(epoch, key, unc_fmt)).rstrip())
+        lines.append("  Class  = {:s}".format(apogeeClass(self.nominal[epoch])))
+        lines.append("")
+
+        return lines
+
+
+
+    def survivalLines(self, rep):
+        """ The block of the report on the survival test of the previous perigee passage.
+
+        Arguments:
+            rep: [dict] The values, from reportDict().
+
+        Return:
+            [list] Lines of the report.
+        """
+
+        survival, survival_mc = rep['survival'], rep['survival_mc']
+        lines = ["Previous perigee passage (survival test, the passage must stay above {:.0f} km):".format( \
+            SURVIVAL_MIN_HT)]
+
+        if survival is None:
+            lines.append("  Not done: {:s}".format("switched off" if not self.find_survival \
+                else "no bound state at the entry interface"))
+            lines.append("")
+            return lines
+
+        reasons = {'atmosphere': "when the path went back into the air", 'perigee': "past the previous " \
+            "perigee", \
+            'left_hill': "when the object left 3 Earth Hill radii (it arrived from outside)", \
+            'moon': "at the surface of the Moon", 'limit': "at the time limit"}
+        lines.append("  Propagated back {:.2f} days, stopped {:s}".format(survival['span_days'], \
+            reasons[survival['end_reason']]))
+
+        if survival['min_ht'] is not None:
+            text = "  Lowest height of the passage = {:,.1f} km".format(survival['min_ht'])
+            if (survival_mc is not None) and (survival_mc['min_ht'] is not None):
+                text += " (MC 16-84%: {:,.1f} to {:,.1f} km)".format(survival_mc['min_ht'][0], \
+                    survival_mc['min_ht'][2])
+            lines.append(text)
+            lines.append("  {:.2f} days before the entry, {:s}".format(survival['days_before_entry'], \
+                "SURVIVED" if survival['survived'] else "DID NOT SURVIVE"))
+            lines.append("  Change of the perigee distance over the last revolution (tides, oblateness) = " \
+                "{:,.1f} km".format(survival['perigee_change']))
+
+        if (survival_mc is not None) and (survival_mc['survived_fraction'] is not None):
+            lines.append("  MC runs which survive: {:.0f}% of {:d}".format( \
+                100*survival_mc['survived_fraction'], survival_mc['n_runs']))
+
+        lines.append("  Farthest distance on the way back = {:,.0f} km".format(survival['apogee_dist']))
+        lines.append("  Closest approach to the Moon = {:,.0f} km = {:.3f} lunar Hill radii, {:.2f} days " \
+            "before the entry{:s}".format(survival['moon_distance'], survival['moon_lunar_hill'], \
+            survival['moon_days'], \
+            " (CLOSE)" if survival['lunar_close'] else ""))
+        lines.append("")
+
+        return lines
+
+
+
+    def captureLines(self, capture):
+        """ The block of the report on the capture criterion of Granvik et al. (2012).
+
+        Arguments:
+            capture: [dict] The criterion, from captureCriteria(), with the backward path.
+
+        Return:
+            [list] Lines of the report.
+        """
+
+        lines = ["Capture by the Earth (criterion of Granvik et al. 2012: E < 0 within 3 Hill radii)"]
+        energy_text = "    Geocentric Keplerian energy E = {:.4f} km^2/s^2 at the entry interface".format( \
+            capture['energy_entry'])
+        if capture['energy_apogee'] is not None:
+            energy_text += ", {:.4f} km^2/s^2 at the previous apogee".format(capture['energy_apogee'])
+        lines.append(energy_text)
+        if capture['apogee_distance'] is not None:
+            lines.append("    Apogee distance = {:.0f} km = {:.4f} Earth Hill radii (R_H = {:.0f} " \
+                "km)".format( \
+                capture['apogee_distance'], capture['apogee_hill'], HILL_RADIUS_EARTH))
+            lines.append("    Within 1 R_H: {:s}, within 3 R_H: {:s}".format( \
+                "yes" if capture['within_1_hill'] else "no", "yes" if capture['within_3_hill'] else "no"))
+        lines.append("    Criterion met: {:s}".format("yes" if capture['met'] else "no"))
+        if capture['mc_fraction'] is not None:
+            lines.append("    MC runs which meet the criterion: {:.0f}%".format(100*capture['mc_fraction']))
+
+        # The path back from the entry, which tells a capture from an object which has long orbited the Earth
+        backward = capture.get('backward')
+        if backward is None:
+            lines.append("    The path back from the entry was not propagated, so a capture cannot be told " \
+                "from an object which has long orbited the Earth")
+        else:
+            lines.append("    Path back from the entry: {:.2f} days, stopped " \
+                "{:s}".format(backward['span_days'], \
+                BACKWARD_END_REASONS[backward['end_reason']]))
+            text = "    Unbound or beyond 3 R_H earlier: {:s}".format("yes" if backward['earlier_unbound'] \
+                else "no")
+            if backward['earlier_unbound_days'] is not None:
+                text += ", {:.2f} days before the entry".format(backward['earlier_unbound_days'])
+            if backward['mc_fraction'] is not None:
+                text += " (MC {:.0f}%)".format(100*backward['mc_fraction'])
+            lines.append(text)
+            if capture['met'] and (backward['flag'] is None):
+                lines.append("    The nominal path and the Monte Carlo runs disagree, so no flag is given")
+        lines.append("")
+
+        return lines
 
 
 
@@ -2889,12 +4435,216 @@ class GeocentricTrajectory(object):
 
 
 
-    def saveReport(self, dir_path, file_prefix):
-        """ Write the report as text, and this object as a pickle, from which the report can be made again.
+    def savePlots(self, dir_path, file_prefix):
+        """ Save the plots of the solution: the residuals along and across the motion of each station, the
+            lag and the speed, the ground track as the straight-line solver makes them, and the speed against
+            the height with the escape speed and the orbit with the path back through the previous perigee.
+
+        Arguments:
+            dir_path: [str] Output directory.
+            file_prefix: [str] Beginning of the file names.
+
+        Return:
+            [list] Paths of the saved plots.
+        """
+
+        import matplotlib.pyplot as plt
+
+        mkdirP(dir_path)
+        paths = []
+        title = "GEOCENTRIC solution, {:s} UTC".format(jd2Date(self.measurements.jd_ref, \
+            dt_obj=True).strftime("%Y-%m-%d %H:%M:%S"))
+
+        points = self.pointTable()
+
+        # The stations sorted by the height of their first point, coloured as in the straight-line plots
+        points = sorted(points, key=lambda pts: -np.max(pts['ht_model']))
+        colors, alpha = stationColors(len(points))
+
+        def _save(fig, name):
+            path = os.path.join(dir_path, "{:s}_geocentric_{:s}.png".format(file_prefix, name))
+            fig.savefig(path, dpi=150, bbox_inches='tight')
+            plt.close(fig)
+            paths.append(path)
+
+        t_first = (self.nominal['first']['jd'] - self.measurements.jd_ref)*86400.0
+        pos0, vel0, _, _ = self.fit.unpack(self.fit.params)
+        prop = self.fit.propagator(self.fit.params)
+        t_last = (self.nominal['last']['jd'] - self.measurements.jd_ref)*86400.0
+        model_t = np.linspace(t_first, t_last, 300)
+        model_pos, model_vel = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, model_t)
+        model_speed = np.linalg.norm(model_vel, axis=1)
+        model_len = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(model_pos, axis=0), axis=1))])
+        model_lag = model_len - self.nominal['first']['speed']*(model_t - t_first)
+
+        # Residuals along and across the motion
+        fig, axes = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
+        for pts, color in zip(points, colors):
+            for ax, key in zip(axes, ['res_along', 'res_across']):
+                ax.scatter(pts['time'][pts['used']], pts[key][pts['used']], s=6, color=color, alpha=alpha, \
+                    label=pts['station_id'])
+                ignored = ~pts['used']
+                if np.any(ignored):
+                    ax.scatter(pts['time'][ignored], pts[key][ignored], s=10, facecolors='none', \
+                        edgecolors=color, alpha=alpha)
+        axes[0].set_ylabel("Along the motion (arcsec)")
+        axes[1].set_ylabel("Across the motion (arcsec)")
+        axes[1].set_xlabel("Time (s)")
+        axes[0].set_title(title + "\nResiduals of the lines of sight (open: not used)")
+        axes[0].legend(fontsize=7, ncol=2)
+        for ax in axes:
+            ax.grid(alpha=0.3)
+        _save(fig, "all_angular_residuals")
+
+        # Lag behind the speed at the first observed point
+        fig, ax = plt.subplots(figsize=(7, 6))
+        for pts, color in zip(points, colors):
+            ax.scatter(1000*pts['lag'][pts['used']], pts['time'][pts['used']], s=6, color=color, \
+                alpha=alpha, \
+                label=pts['station_id'])
+        ax.plot(1000*model_lag, model_t, color='k', lw=1, label="Fit")
+        ax.invert_yaxis()
+        ax.set_xlabel("Lag (m)")
+        ax.set_ylabel("Time (s)")
+        ax.set_title(title + "\nLag behind the speed at the first observed point")
+        ax.legend(fontsize=7)
+        ax.grid(alpha=0.3)
+        _save(fig, "lags_all")
+
+        # Speed between the measured points against the fitted speed
+        fig, ax = plt.subplots(figsize=(7, 6))
+        for pts, color in zip(points, colors):
+            used = pts['used']
+            if np.count_nonzero(used) < 2:
+                continue
+            t_used = pts['time'][used]
+            speeds = np.diff(pts['length_obs'][used])/np.diff(t_used)
+            ax.scatter(speeds, t_used[1:], s=6, color=color, alpha=alpha, label=pts['station_id'])
+        ax.plot(model_speed, model_t, color='k', lw=1, label="Fit")
+        ax.invert_yaxis()
+        ax.set_xlim(0.8*np.min(model_speed), 1.1*np.max(model_speed))
+        ax.set_xlabel("Speed (km/s, inertial)")
+        ax.set_ylabel("Time (s)")
+        ax.set_title(title + "\nSpeeds between the measured points")
+        ax.legend(fontsize=7)
+        ax.grid(alpha=0.3)
+        _save(fig, "velocities")
+
+        # Ground track of the observed part and of the extrapolation from the entry interface
+        fig = plt.figure(figsize=(8, 7))
+        track_t = model_t
+        if self.nominal['entry'] is not None:
+            t_entry = (self.nominal['entry']['jd'] - self.measurements.jd_ref)*86400.0
+            track_t = np.linspace(t_entry, t_last, 400)
+        track_pos, _ = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, track_t)
+        track_geo = np.array([cartesian2Geo(self.measurements.jd_ref + t/86400.0, *(1000.0*pos))[:2] \
+            for t, pos in zip(track_t, track_pos)])
+        obs_geo = np.array([cartesian2Geo(self.measurements.jd_ref + t/86400.0, *(1000.0*pos))[:2] \
+            for t, pos in zip(model_t, model_pos)])
+        stat_lat = np.radians([pts['lat'] for pts in points])
+        stat_lon = np.radians([pts['lon'] for pts in points])
+        ground = GroundMap(np.concatenate([track_geo[:, 0], stat_lat]), np.concatenate([track_geo[:, 1], \
+            stat_lon]), border_size=50, color_scheme='light')
+        ground.plot(track_geo[:, 0], track_geo[:, 1], color='0.5', linestyle='--', \
+            label="From {:.0f} km".format(ENTRY_INTERFACE_HT))
+        ground.plot(obs_geo[:, 0], obs_geo[:, 1], color='r', label="Observed")
+        for pts, color, lat, lon in zip(points, colors, stat_lat, stat_lon):
+            ground.scatter([lat], [lon], s=20, color=color, label=pts['station_id'])
+        plt.legend(fontsize=7, loc='upper left')
+        plt.title(title + "\nGround track")
+        _save(fig, "ground_track")
+
+        # Speed against the height, with the escape speed and the Monte Carlo speeds at the entry interface
+        fig, ax = plt.subplots(figsize=(7, 6))
+        ht_t = model_t
+        if self.nominal['entry'] is not None:
+            ht_t = np.linspace(t_entry, t_last, 500)
+        ht_pos, ht_vel = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, ht_t)
+        ht = np.atleast_1d(geodeticHeight(ht_pos))
+        observed = ht_t >= t_first
+        ax.plot(np.linalg.norm(ht_vel, axis=1)[~observed], ht[~observed], color='0.5', linestyle='--', \
+            label="Extrapolated (K held)")
+        ax.plot(np.linalg.norm(ht_vel, axis=1)[observed], ht[observed], color='k', label="Fit, observed part")
+        ax.plot(np.sqrt(2*GM_EARTH/np.linalg.norm(ht_pos, axis=1)), ht, color='C3', label="Escape speed")
+        entry_speeds = [res['entry']['speed'] for res in self.mc_results if res['entry'] is not None]
+        if entry_speeds:
+            ax.scatter(entry_speeds, np.full(len(entry_speeds), ENTRY_INTERFACE_HT), s=8, color='C0', \
+                alpha=0.5, label="MC runs at {:.0f} km".format(ENTRY_INTERFACE_HT))
+        ax.set_xlabel("Speed (km/s, inertial)")
+        ax.set_ylabel("Height (km)")
+        ax.set_title(title + "\nSpeed against height")
+        ax.legend(fontsize=7)
+        ax.grid(alpha=0.3)
+        _save(fig, "speed_height")
+
+        # The orbit in its plane, with the path back through the previous perigee passage
+        survival = self.survival
+        if (survival is not None) and ('track' in survival):
+            entry = self.nominal['entry']
+            normal = np.cross(entry['pos'], entry['vel'])
+            normal /= np.linalg.norm(normal)
+            ex = entry['pos']/np.linalg.norm(entry['pos'])
+            ey = np.cross(normal, ex)
+            path = survival['track'][1]
+
+            # The osculating orbit at the end of the path back, through its perigee
+            pos_end, vel_end = survival['track'][1][-1], survival['track'][2][-1]
+            h_vect = np.cross(pos_end, vel_end)
+            e_vect = np.cross(vel_end, h_vect)/GM_EARTH - pos_end/np.linalg.norm(pos_end)
+            ecc = np.linalg.norm(e_vect)
+            semi_latus = np.dot(h_vect, h_vect)/GM_EARTH
+            e_dir = e_vect/ecc
+            q_dir = np.cross(h_vect/np.linalg.norm(h_vect), e_dir)
+            limit = np.arccos(-1.0/ecc) - 0.01 if ecc >= 1 else np.pi
+            anomaly = np.linspace(-limit, limit, 800)
+            radius = semi_latus/(1 + ecc*np.cos(anomaly))
+            conic = radius[:, None]*(np.cos(anomaly)[:, None]*e_dir + np.sin(anomaly)[:, None]*q_dir)
+            fig, axes = plt.subplots(1, 2, figsize=(13, 6))
+            for ax, zoom in zip(axes, [False, True]):
+                ax.add_patch(plt.Circle((0, 0), R_MEAN_EARTH, color='C0', alpha=0.3))
+                ax.add_patch(plt.Circle((0, 0), R_MEAN_EARTH + SURVIVAL_MIN_HT, fill=False, color='C0', \
+                    lw=0.5))
+                ax.plot(conic.dot(ex), conic.dot(ey), color='C3', lw=0.8, linestyle='--', \
+                    label="Osculating orbit of the previous passage")
+                ax.plot(path.dot(ex), path.dot(ey), color='k', lw=1, label="Path back from {:.0f} " \
+                    "km".format( \
+                    ENTRY_INTERFACE_HT))
+                ax.scatter([np.linalg.norm(entry['pos'])], [0.0], color='r', s=15, zorder=3, label="Entry")
+                if not zoom:
+                    angle = np.linspace(0, 2*np.pi, 400)
+                    if survival['apogee_dist'] > 0.5*MOON_DISTANCE:
+                        ax.plot(MOON_DISTANCE*np.cos(angle), MOON_DISTANCE*np.sin(angle), color='0.6', \
+                            lw=0.5, \
+                            linestyle=':', label="Distance of the Moon")
+                    ax.set_title(title + "\nPath back in the plane of the orbit at {:.0f} km".format( \
+                        ENTRY_INTERFACE_HT))
+                else:
+                    lim = 3*R_MEAN_EARTH
+                    ax.set_xlim(-lim, lim)
+                    ax.set_ylim(-lim, lim)
+                    ax.set_title("Near the Earth (circle: {:.0f} km), previous perigee {:s}".format( \
+                        SURVIVAL_MIN_HT, "{:,.0f} km".format(survival['min_ht']) if survival['min_ht'] \
+                        is not None else "not reached"))
+                ax.set_aspect('equal')
+                ax.set_xlabel("km")
+                ax.set_ylabel("km")
+                ax.legend(fontsize=7)
+            _save(fig, "orbit")
+
+        return paths
+
+
+
+    def saveReport(self, dir_path, file_prefix, plots=True):
+        """ Write the report as text, this object as a pickle, from which the report can be made again, and
+            the plots.
 
         Arguments:
             dir_path: [str] Output directory.
             file_prefix: [str] Beginning of the file names, e.g. the time of the event as YYYYMMDD_hhmmss.
+
+        Keyword arguments:
+            plots: [bool] Save the plots. True by default.
 
         Return:
             (report_path, pickle_path): [str] Paths of the written files.
@@ -2908,6 +4658,9 @@ class GeocentricTrajectory(object):
 
         pickle_name = file_prefix + "_geocentric_trajectory.pickle"
         savePickle(self, dir_path, pickle_name)
+
+        if plots:
+            self.savePlots(dir_path, file_prefix)
 
         return report_path, os.path.join(dir_path, pickle_name)
 
@@ -2965,6 +4718,12 @@ if __name__ == "__main__":
     arg_parser.add_argument('--noencounters', action='store_true', \
         help="Do not search for close encounters with the Moon.")
 
+    arg_parser.add_argument('--nosurvival', action='store_true', \
+        help="Do not do the survival test of the previous perigee passage, and always propagate back to the previous apogee and the close encounters.")
+
+    arg_parser.add_argument('--noplots', action='store_true', \
+        help="Do not save the plots.")
+
     arg_parser.add_argument('-x', '--exclude', metavar='STATION_ID', type=str, nargs='+', \
         help="IDs of stations not to use.")
 
@@ -2996,7 +4755,7 @@ if __name__ == "__main__":
         find_apogee=(not cml_args.noapogee), exclude_stations=cml_args.exclude, \
         drag_models=cml_args.dragmodels, clock_sigma=cml_args.clocksigma, \
         fit_offsets=(not cml_args.holdclocks), find_encounters=(not cml_args.noencounters), \
-        encounter_days=cml_args.encounterdays).run()
+        encounter_days=cml_args.encounterdays, find_survival=(not cml_args.nosurvival)).run()
 
     # Write the report next to the input
     output_dir = cml_args.output
@@ -3004,7 +4763,7 @@ if __name__ == "__main__":
         output_dir = os.path.dirname(os.path.abspath(cml_args.input_paths[0]))
 
     file_prefix = jd2Date(geo_traj.measurements.jd_ref, dt_obj=True).strftime("%Y%m%d_%H%M%S")
-    report_path, pickle_path = geo_traj.saveReport(output_dir, file_prefix)
+    report_path, pickle_path = geo_traj.saveReport(output_dir, file_prefix, plots=(not cml_args.noplots))
 
     print(geo_traj.reportText())
     print("Report written to:", report_path)

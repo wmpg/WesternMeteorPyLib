@@ -15,6 +15,7 @@ before the atmosphere.
 - [The drag models](#the-drag-models)
 - [Command line reference](#command-line-reference)
 - [Reading the report](#reading-the-report)
+- [What the object is](#what-the-object-is)
 - [Close encounters with the Moon](#close-encounters-with-the-moon)
 - [Uncertainties](#uncertainties)
 - [Geocentric or heliocentric](#geocentric-or-heliocentric)
@@ -38,8 +39,9 @@ python -m wmpl.Trajectory.GeocentricTrajectory /path/to/*.ecsv --cores 8
 ```
 
 The report is written next to the input, as `<date>_<time>_geocentric_report.txt`, together with the
-solution as `<date>_<time>_geocentric_trajectory.pickle`. The outputs of the straight-line solver for the same
-event are not changed: the geocentric solver starts from them and does not replace them.
+solution as `<date>_<time>_geocentric_trajectory.pickle` and the plots `<date>_<time>_geocentric_*.png`. The
+outputs of the straight-line solver for the same event are not changed: the geocentric solver starts from them
+and does not replace them.
 
 REBOUND and REBOUNDx are needed (`pip install rebound reboundx`). They are not available on Windows and on
 aarch64 Linux.
@@ -135,6 +137,8 @@ python -m wmpl.Trajectory.GeocentricTrajectory INPUT_PATH [INPUT_PATH ...] [opti
 | `--noapogee` | Do not propagate back to the previous apogee. |
 | `--encounterdays` | Longest time to propagate back to search for close encounters with the Moon (days). 365 by default. |
 | `--noencounters` | Do not search for close encounters with the Moon. |
+| `--nosurvival` | Do not do the survival test of the previous perigee passage, and always propagate back to the previous apogee and the close encounters. |
+| `--noplots` | Do not save the plots. |
 | `-x`, `--exclude` | IDs of stations not to use. |
 | `--clocksigma` | Standard deviation of the prior of the timing offset of each station from the times of the straight-line solution (s). 0.1 by default. |
 | `--holdclocks` | Do not fit the timing offsets, keep the times of the straight-line solution. |
@@ -147,49 +151,209 @@ use several cores for the Monte Carlo.
 
 ## Reading the report
 
-- **Solution.** Geocentric, or heliocentric for the normal pipeline, with the reason (see
-  [Geocentric or heliocentric](#geocentric-or-heliocentric)), and a flag when the Monte Carlo runs allow the other
-  solution: "heliocentric solution possible: N% of MC runs unbound" or "geocentric solution possible: N% of MC
-  runs bound". Then the fractions of the Monte Carlo runs unbound at the first observed point and at the entry
-  interface.
-- **Flag.** "possible temporarily captured object (Granvik et al. 2012)" if the capture criterion below is
-  met at the entry and the path propagated back from the entry (see the close encounters with the Moon) shows
-  that the object was unbound or beyond three Hill radii of the Earth earlier, in the nominal solution and in at
-  least half of the Monte Carlo runs. If it stayed bound for the whole backward span in both, the flag is "bound
-  for the whole backward span (N days)" instead, as for a satellite or an object which has long orbited the
-  Earth. If the nominal path and the runs disagree (the backward path is chaotic after close encounters), only
-  the numbers are given. The solver does not decide whether an object is natural or artificial.
-- **Capture by the Earth.** The numbers of the criterion of a temporary capture of Granvik et al. (2012), after
-  Kary & Dones (1996), which Shober et al. (2019) also used for a fireball: a negative geocentric Keplerian
-  energy while within three Hill radii of the Earth (R_H is about 1.5 million km, 0.01 AU). The report gives
-  the energy at the entry interface and at the previous apogee, the apogee distance in km and in Hill radii,
-  whether it is within one and within three Hill radii, and the fraction of the Monte Carlo runs which meet
-  the criterion. Any object which has long orbited the Earth also meets it, satellites included. Granvik et al.
-  (2012) call a captured object an orbiter (TCO) if it completes at least one revolution around the Earth
-  after the capture and a flyby (TCF) otherwise. The report also gives the length of the backward path (up to a
-  year, one revolution for an apogee far below the Moon), why it stopped, whether and when the object was
-  unbound or beyond three Hill radii on it, and the fraction of the Monte Carlo runs which show it. A backward
-  path of a year cannot tell an object launched from the Earth from a natural one.
-- **Drag model.** The chosen model, the BIC of all models, and the fitted K values.
-- **Observed part.** The beginning and end of the fitted path, with time, location, height and speed.
-- **At the first observed point.** The main result: the measured state, with the speed and flight path angle in
-  the inertial frame and relative to the ground, and its osculating elements around the Earth: the semi-major
-  axis, eccentricity, inclination, ascending node, argument of perigee, true anomaly, the perigee and apogee
-  heights above the WGS84 ellipsoid, the period and the mean motion (rev/day, as in TLEs). Then the state
-  vector in the J2000 inertial frame and in the Earth-fixed frame. The angles are in the equatorial frame of
-  date. The perigee of a re-entering object is usually below the surface, as its orbit intersects the Earth.
-- **At the entry interface (122 km)** and **at the previous apogee.** The same quantities, extrapolated back from
-  the first observed point. The report gives the duration and length of the extrapolation and the speed the drag
-  took off on the way, and marks the orbit as UNCERTAIN if the extrapolation is longer than 1000 km, if the drag
-  took off more than 100 m/s, or if the Monte Carlo spread of the speed at 122 km is above 50 m/s. In the review
-  of the solver, the orbits of real re-entries seen at 80-95 km by timelapse cameras, extrapolated over
-  4,000-7,000 km of grazing path, had apogees of 1,000-400,000 km against 150-430 km from the TLEs, while those
-  extrapolated over 1,400 km or less were right.
-- **Stations.** The location, number of points, RMS residuals along and across the motion and fitted timing
-  offset of each station.
+The report follows the order of the report of the straight-line solver (`Trajectory.saveReport()`), with the
+geocentric quantities: distances in km, times in s and min, mean motions in rev/day, and the orbit around the
+Earth in the equatorial frame of date. Its first line says `GEOCENTRIC TRAJECTORY SOLUTION`, so it is not taken
+for the heliocentric report. Then:
 
-The previous apogee is found by propagating back with the drag and the tides of the Moon and the Sun, so its
-elements are those of the orbit before the last revolution.
+- **Status flags.** All flags (see [What the object is](#what-the-object-is)), in three groups: those which apply,
+  with the criterion, the measured values with their Monte Carlo spread and the thresholds; those which are
+  undetermined, with the fraction of the Monte Carlo runs which meet the criterion; and those which do not
+  apply, one line each.
+- **Interpretation.** Two to five lines: what the object most likely is, the previous perigee passage, the
+  apogee and the speed against the escape speed, the closest approach to the Moon, and the caveats.
+- **Solution.** Geocentric, or heliocentric for the normal pipeline, with the reason (see
+  [Geocentric or heliocentric](#geocentric-or-heliocentric)), the flag of the other solution and the fractions of
+  the Monte Carlo runs unbound at the first observed point and at the entry interface.
+- **Input measurement type, uncertainties type, reference JD.** As in the straight-line report. The
+  uncertainties are given as `value +/- sigma, 95% CI [low, high]` from the Monte Carlo runs, followed by the
+  formal sigma where there is one.
+- **Starting solution.** The straight-line solution the fit starts from, in place of the plane intersections.
+- **Least squares solution.** The state vector at the first observed point (ECI of date, J2000 and ECEF), its
+  formal sigma and covariance matrix, and the timing offset of each station with its Monte Carlo spread and
+  its prior.
+- **Reference point, radiant and orbit at the first observed point.** The main result: the location, the
+  apparent radiant in the inertial frame and relative to the ground (R.A., Dec, azimuth, elevation, speed,
+  entry angle), and the osculating elements around the Earth: a, e, i, node, argument of perigee, true anomaly,
+  the perigee and apogee heights above the WGS84 ellipsoid, the period, the mean motion, the geocentric
+  Keplerian energy and the class of the orbit by its apogee. Then the covariance matrix of the elements. The
+  perigee of a re-entering object is usually below the surface, as its orbit intersects the Earth.
+- **Entry interface (122 km).** The same quantities, extrapolated back from the first observed point, with
+  the duration and the length of the extrapolation, the speed the drag took off on the way, and the escape
+  speed. The orbit is marked UNCERTAIN if the extrapolation is longer than 1000 km, if the drag took off more
+  than 100 m/s, or if the Monte Carlo spread of the speed at 122 km is above 50 m/s. In the review of the
+  solver, the orbits of real re-entries seen at 80-95 km by timelapse cameras, extrapolated over 4,000-7,000 km
+  of grazing path, had apogees of 1,000-400,000 km against 150-430 km from the TLEs, while those extrapolated
+  over 1,400 km or less were right.
+- **Previous perigee passage.** The survival test (see [What the object is](#what-the-object-is)).
+- **Previous apogee.** The same quantities, propagated back with the drag and the tides of the Moon and the Sun,
+  so they are those of the orbit before the last revolution. Not computed for an object which did not survive
+  its previous perigee passage.
+- **Drag model.** The chosen model, the BIC of all models, and the fitted K values with their spread.
+- **Residuals.** The RMS of the residuals along and across the apparent motion.
+- **Begin, end and lowest points.** Time, location, heights and speed, with their spreads.
+- **Capture by the Earth** and **close encounters with the Moon**, see below.
+- **Monte Carlo runs.** How many succeeded, the fractions unbound and surviving, and the classes of the runs.
+- **Stations** and **Points.** As in the straight-line report: the location, the number of points, the heights
+  of the first and last points, the RMS residuals along and across the motion, the noise of the fit and the
+  timing offset of each station, and for every point the measured and fitted directions, the fitted position,
+  the measured length along the path and its lag, the speed and the residuals. The points of stations which
+  were not used have `1` in the `Ignore` column.
+
+The capture criterion of Granvik et al. (2012), after Kary & Dones (1996), which Shober et al. (2019) also
+used for a fireball, is a negative geocentric Keplerian energy while within three Hill radii of the Earth (R_H
+is about 1.5 million km, 0.01 AU). The report gives the energy at the entry interface and at the previous
+apogee, the apogee distance in km and in Hill radii, and the fraction of the Monte Carlo runs which meet the
+criterion. Any object which has long orbited the Earth also meets it, satellites included. Granvik et al.
+(2012) call a captured object an orbiter (TCO) if it completes at least one revolution around the Earth after
+the capture and a flyby (TCF) otherwise. The report also gives the length of the path propagated back from the
+entry (up to a year, one revolution for an apogee far below the Moon), why it stopped, and whether and when
+the object was unbound or beyond three Hill radii on it. The flag "possible temporarily captured object
+(Granvik et al. 2012)" is set if it was, in the nominal solution and in at least half of the Monte Carlo runs,
+and "bound for the whole backward span (N days)" if it was not in both.
+
+### Plots
+
+`saveReport()` also saves the plots, as the straight-line solver makes them where they make sense, all with
+`geocentric` in the file name and `GEOCENTRIC` in the title:
+
+- `_geocentric_all_angular_residuals.png`: the residuals along and across the motion of each station against
+  time (open circles: points not used).
+- `_geocentric_lags_all.png`: the lag of the measured length behind the speed at the first observed point, with
+  the fitted path.
+- `_geocentric_velocities.png`: the speeds between the measured points, with the fitted speed.
+- `_geocentric_ground_track.png`: the observed part and the extrapolation from 122 km, and the stations.
+- `_geocentric_speed_height.png`: the speed against the height from 122 km, with the escape speed and the speeds
+  of the Monte Carlo runs at 122 km.
+- `_geocentric_orbit.png`: the path back through the previous perigee passage in the plane of the orbit, in
+  full and near the Earth.
+
+---
+
+## What the object is
+
+Every bound object which enters the atmosphere has its osculating perigee inside the Earth, re-entries
+included, so a perigee below the surface proves nothing. What tells the objects apart is whether the object
+could have come out of its previous perigee passage.
+
+### The survival test
+
+The fitted state at the entry interface is propagated back with the drag and the tides of the Moon and the Sun,
+past the previous apogee, to the previous perigee passage (`previousPerigee()`). The lowest height of that
+passage is the osculating perigee height where the path goes back into the air (the drag below 122 km changes
+it by little compared with the heights tested), or the lowest point of the path if it stays above the air.
+The object survived the passage if it stayed above **80 km** (`SURVIVAL_MIN_HT`). In the drag model of the
+solver, a passage from an orbit with the apogee at 36,000 or 150,000 km is the last one if it goes below
+75-80 km for K = 0.003 m^2/kg, 80-85 km for K = 0.01, 90-95 km for K = 0.03, and 95-100 km for K = 0.1.
+Satellites and rocket bodies (K of 0.003-0.01) therefore survive passages down to about 80 km, and they break
+up at about 78 km. A decaying LEO, HEO or GTO object passed its previous perigee at 100-200 km, as the drag
+lowered its orbit gradually, while a meteor at 10.5 km/s on a steep path had its previous perigee thousands of
+km inside the Earth. The test also stops if the object left three Hill radii of the Earth (it arrived from
+outside within the last revolution) or reached the surface of the Moon. It is done for the nominal solution
+and for every Monte Carlo run.
+
+If the object did not survive, the solver checks whether something could have changed its orbit within the
+last revolution: a close encounter with the Moon (within 3 lunar Hill radii) on the way back, or a change of
+the perigee distance by the tides over the last revolution at least as large as needed to lift the passage
+above 80 km. If neither, the object is not propagated further: the previous apogee and the long search for
+close encounters are skipped, in the nominal solution and in the Monte Carlo runs.
+
+### The classes of the orbits
+
+The orbit is classified by its apogee (`apogeeClass()`), at the entry interface, or at the first observed point
+if the entry interface was extrapolated over a long grazing path through the air (longer than 1000 km with more
+than 100 m/s of drag, as for the real re-entries whose orbits before the atmosphere were wrong). For
+orientation, the speed at 122 km of each class from the vis-viva equation:
+
+| Class | Apogee | Speed at 122 km (km/s) |
+| :--- | :--- | :--- |
+| LEO | below 2,000 km high | below about 8.3 (7.8 circular) |
+| MEO | 2,000-30,000 km high | 8.3-10.1 |
+| HEO/GTO | 30,000-50,000 km high (GTO 35,800, Molniya 39,800) | 10.1-10.4 |
+| high Earth orbit | up to 172,000 km from the centre, too far from the Moon for a close encounter | 10.4-10.85 |
+| cislunar | inside the orbit of the Moon (384,400 km) | 10.85-10.98 |
+| beyond the Moon | within the Hill sphere (1.5 million km) | 10.98-11.05 |
+| beyond the Hill sphere | | above 11.05 |
+
+### The interpretation
+
+`classifySolution()` applies these rules in order to a solution:
+
+1. Not geocentric (see [Geocentric or heliocentric](#geocentric-or-heliocentric)): a **heliocentric meteor**.
+2. The path back intersects the Moon: **possible lunar ejecta**.
+3. The path back was unbound or beyond three Hill radii while bound within three Hill radii at the entry (the
+   criterion of Granvik et al. 2012), or the object arrived from beyond three Hill radii within the last
+   revolution: **possible natural capture**.
+4. A close encounter with the Moon precedes the entry: **possible lunar ejecta**.
+5. The state at the entry interface cannot be used, or no previous perigee passage was found: an **artificial
+   re-entry** if the orbit at the first observed point is LEO or MEO, otherwise **undetermined**.
+6. It survived the previous perigee passage: an **artificial re-entry** (LEO, MEO, HEO/GTO, high Earth orbit or
+   cislunar) if the apogee is inside the orbit of the Moon, as a natural object cannot reach such an orbit
+   without passing close to the Moon (any orbit changed by the Moon still passes through the point of the
+   encounter) or through the air; otherwise a **possible natural capture**.
+7. It did not survive it: if the tides could have lifted the previous perigee within the last revolution, a
+   **possible natural capture** with the apogee beyond the Moon, otherwise **undetermined**. Without such a
+   change: **artificial, possibly a controlled deorbit** if the orbit is LEO, as a natural object is never on a
+   LEO orbit and the errors of the measurements do not slow a meteor by 25%, and an engine burn within the
+   last revolution lowers the perigee of a spacecraft into the air (as for Progress MS-31); otherwise a
+   **physically inconsistent bound orbit**: "the previous perigee was N km inside the Earth, and no lunar or
+   solar perturbation could change the orbit within the last revolution; most likely a heliocentric meteor
+   whose speed is underestimated by X% (Y km/s below escape)", with Y the escape speed at 122 km minus the
+   speed there, and X its fraction of the escape speed. A deorbit burn from a GTO would also be labelled
+   inconsistent, as its speed differs from a slow meteor by only a few percent.
+
+The interpretation of the report is the class of the nominal solution, with the fraction of the Monte Carlo
+runs of the same class. In the pickle, `geo_traj.interpretation` has the class `'class'`, the label `'label'`,
+the lines `'lines'` and `'text'`, the fractions of all classes in the runs `'class_fractions'`, and the values
+the rules used `'values'`; `geo_traj.interpretation_class` is the class alone, one of `heliocentric`,
+`artificial_reentry`, `artificial_deorbit`, `natural_capture`, `lunar_ejecta`, `inconsistent` and
+`undetermined`.
+
+### The flags
+
+The same rules are applied to every Monte Carlo run, and each flag is decided on the fraction of the runs which
+meet its criterion: it **applies** if at least 90% of the runs do, **does not apply** if at most 10% do, and is
+**undetermined** in between (without runs, the nominal solution decides). The runs sample the uncertainty of
+the solution, so a flag which 90% of them meet holds at about 1.3 sigma, and with 30 runs each limit allows 3
+runs on the other side. The flags of the other solution ("heliocentric solution possible", "geocentric
+solution possible") apply if more than 10% of the runs allow it, and those of the fit (poorly constrained,
+departs from the straight line, stations rejected) apply or not.
+
+| Flag | Criterion of a run |
+| :--- | :--- |
+| `viable_candidate` | VIABLE NATURAL GEOCENTRIC CANDIDATE: a possible natural capture or lunar ejecta, bound at 122 km |
+| `artificial_reentry` | an artificial re-entry, including a possible controlled deorbit |
+| `controlled_deorbit` | did not survive the previous perigee passage on a LEO orbit |
+| `natural_capture` | a possible natural capture |
+| `temporary_capture` | the capture criterion of Granvik et al. (2012) on the path back |
+| `lunar_ejecta` | possible lunar ejecta |
+| `close_lunar_encounter` | a passage within 3 lunar Hill radii on the way back |
+| `intersects_moon` | the path back reaches the surface of the Moon |
+| `inconsistent` | a physically inconsistent bound orbit |
+| `previous_perigee_failed` | the previous perigee passage went below 80 km |
+| `bound_backward` | bound for the whole path back |
+| `heliocentric` | a heliocentric meteor |
+| `heliocentric_possible` | more than 10% of the runs unbound at 122 km, for a geocentric object |
+| `geocentric_possible` | more than 10% of the runs bound, for a heliocentric one |
+| `extrapolation_uncertain` | the extrapolation to 122 km is longer than 1000 km, took off more than 100 m/s, or the spread of the speed at 122 km is above 50 m/s |
+| `poorly_constrained` | fewer than 95% of the runs bound at 122 km, or a spread of the speed there above 150 m/s |
+| `straight_line_departure` | a short track whose fit departs from the straight line |
+| `stations_rejected` | stations rejected for large residuals |
+| `drag_at_limit` | K at the limit of its range |
+
+`geo_traj.flags` is a dictionary by flag name, in this order, with `'title'`, `'state'` (`'applies'`,
+`'undetermined'` or `'does not apply'`), `'applies'`, `'mc_fraction'` (None without runs), `'summary'` (the
+criterion with the measured values, their spreads and the thresholds), `'short'` (the deciding numbers in a
+few words, as in the list of the flags which do not apply) and `'values'`, so a script can select the objects
+from many pickles:
+
+```python
+from wmpl.Utils.Pickling import loadPickle
+
+geo_traj = loadPickle(dir_path, file_name)
+if geo_traj.flags['viable_candidate']['state'] != 'does not apply':
+    print(file_name, geo_traj.interpretation['label'], geo_traj.flags['viable_candidate']['mc_fraction'])
+```
 
 ---
 
@@ -305,6 +469,7 @@ if entry is not None:
     print(entry['speed'], entry['perigee_ht'], entry['period'])
 
 print(geo_traj.routing['geocentric'], geo_traj.routing['reason'], geo_traj.routing['flag'])
+print(geo_traj.interpretation_class, geo_traj.interpretation['text'])
 ```
 
 `geo_traj.reportDict()` has all reported values. The pickle written by the command line loads back with

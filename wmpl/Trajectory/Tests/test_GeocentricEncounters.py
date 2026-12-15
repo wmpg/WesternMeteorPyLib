@@ -165,8 +165,10 @@ def testDecayingObjectHasNoCloseEncounter():
     traj, _, _ = observeReentry(reentry, 3, 2)
     traj.run()
 
+    # The orbit at the entry interface has its perigee inside the Earth, as after a deorbit burn, so the
+    #   survival test is switched off to search for the close encounters
     geo_traj = GeocentricTrajectory(traj, mc_runs=4, atmosphere=reentry.atmosphere, \
-        drag_models=['constant'], verbose=False).run()
+        drag_models=['constant'], find_survival=False, verbose=False).run()
 
     encounter = geo_traj.encounter
     assert (not encounter['close']) and (not encounter['intersects'])
@@ -185,7 +187,8 @@ def testDecayingObjectHasNoCloseEncounter():
     backward = geo_traj.capture['backward']
     assert geo_traj.capture['met'] and (not backward['earlier_unbound']) and (backward['mc_fraction'] == 0.0)
     assert backward['flag'].startswith("bound for the whole backward span")
-    assert "possible temporarily captured object" not in text
+    assert geo_traj.flags['temporary_capture']['state'] == 'does not apply'
+    assert "[X] possible temporarily captured object" not in text
 
 
 
