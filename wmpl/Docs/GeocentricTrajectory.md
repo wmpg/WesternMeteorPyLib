@@ -20,6 +20,7 @@ before the atmosphere.
 - [Uncertainties](#uncertainties)
 - [Geocentric or heliocentric](#geocentric-or-heliocentric)
 - [Using it as a library](#using-it-as-a-library)
+- [Data products and the private view](#data-products-and-the-private-view)
 - [Limits](#limits)
 
 ---
@@ -557,6 +558,108 @@ print(geo_traj.interpretation_class, geo_traj.interpretation['text'])
 geo_traj = loadPickle("/path/to", "20261211_235805_geocentric_trajectory.pickle")
 print(geo_traj.reportText())
 ```
+
+---
+
+## Data products and the private view
+
+The geocentric pipeline keeps its results under one root folder, which the web server does not serve
+(`/srv/meteor/rms/gmn/extracted_data/geocentric/` on the GMN server; nginx serves only
+`extracted_data/auto_output` as `/data`). Each object has a folder with its report, pickle and plots
+(`GeocentricTrajectory.saveReport()`):
+
+```
+geocentric/trajectories/YYYY/YYYYMM/YYYYMMDD/<id>/<prefix>_geocentric_report.txt
+                                                  <prefix>_geocentric_trajectory.pickle
+                                                  <prefix>_geocentric_*.png
+```
+
+`wmpl.Trajectory.GeocentricAggregate` scans that tree and writes the products to `geocentric/summary/`:
+
+```
+python -m wmpl.Trajectory.GeocentricAggregate /srv/meteor/rms/gmn/extracted_data/geocentric
+python -m wmpl.Trajectory.GeocentricAggregate /srv/meteor/rms/gmn/extracted_data/geocentric --auto --autofreq 60
+```
+
+| Option | Meaning |
+| :--- | :--- |
+| `ROOT_DIR` | Root folder of the geocentric pipeline, with the solutions in `trajectories/`. |
+| `-o`, `--output` | Output folder. `ROOT_DIR/summary` by default. |
+| `--skipplots` | Do not save the plots. |
+| `-a`, `--auto` | Rebuild periodically. |
+| `--autofreq` | Minutes between two rebuilds in the auto mode. 60 by default. |
+
+Every file is written to a temporary file and renamed, so a reader never sees it half written. The values of
+each object are kept in `summary/geocentric_rows.json` by the time and size of its pickle, so a rebuild loads
+only the new and changed pickles.
+
+**Summaries**, in the style of the `traj_summary` files of `AggregateAndPlot`: two lines of column titles, a line
+of dashes and one line per object, with `;` between the columns:
+
+- `summary/daily/geocentric_summary_daily_YYYYMMDD.txt`, `summary/monthly/geocentric_summary_monthly_YYYYMM.txt`,
+  `summary/yearly/geocentric_summary_yearly_YYYY.txt`, `summary/geocentric_summary_all.txt`;
+- `summary/geocentric_summary_latest_daily.txt` and `summary/geocentric_summary_yesterday.txt`, the two newest
+  days with objects.
+
+The columns, in km, km/s, min and rev/day: the identifier, the time and the beginning point (the first observed
+point); the speed and the geocentric energy there with their Monte Carlo sigma, and the margin to the escape
+speed in km/s and in sigma; the drag model and K at the first observed point; the speed at 122 km with its sigma
+from the measurements and from the density model, the lower bound of that speed and the energy; the elements at
+122 km and at the previous apogee (a, e, i, node, argument of perigee, perigee and apogee heights, period, mean
+motion) with their sigma, and whether the 122 km state is uncertain; the lowest height of the previous perigee
+passage; the class and the fraction of the runs of that class; every flag as `A`, `U` or `N` (applies,
+undetermined, does not apply) with the percentages of the runs of the measurements and of the density model
+which meet it (`A 100/62`); the last close encounter with the Moon, or the closest approach (km, lunar Hill
+radii, days before the entry); the stations; and the commit of WMPL which wrote the report.
+
+**Candidates**, `summary/geocentric_candidates.txt`: the number of objects of each class, in total and by month;
+the number of objects for which each flag applies or is undetermined, and those of the candidate flags by month;
+and the best candidates, one entry each with a pointer to the report. A candidate has one of the flags viable
+natural candidate, possible lunar ejecta, close lunar encounter or possible capture which applies or is
+undetermined. They are ranked by the strongest of these flags which applies (in that order), then by those which
+are undetermined, then by the fraction of the runs, of the runs of the density model, and by the number of
+stations.
+
+**Plots**, `summary/plots/`, coloured by class, in the coordinates of the orbits around the Earth:
+
+- `geocentric_speed_apogee.png`: the margin of the speed at 122 km below the escape speed (m/s, and in units of
+  its Monte Carlo sigma) against the apogee distance, with the limits of LEO, MEO, HEO/GTO, the reach of a close
+  lunar encounter, the orbit of the Moon and the Hill sphere. The margin decides whether an object is bound and
+  how far its apogee goes, and the apogee separates the artificial orbits from the natural objects, which come
+  from the Moon or beyond. In sigma, it says how certain the bound orbit is. Grey segments go to the lower bound
+  of the speed.
+- `geocentric_survival.png`: the lowest height of the previous perigee passage against the apogee distance,
+  with the survival height of 80 km: real orbiters are above it, meteors with an underestimated speed thousands
+  of km below.
+- `geocentric_inclination_apogee.png`: the inclination at 122 km against the apogee distance, with the
+  inclinations of the ISS, Molniya and sun-synchronous orbits and the range of the orbit of the Moon: artificial
+  objects cluster at the inclinations of their launch sites and missions.
+- `geocentric_synodic.png`: the paths back of the best candidates in the frame which rotates with the Moon
+  (the Earth at the origin, the Moon fixed at one distance of the Moon), from the entry to a few days before the
+  last close encounter, so a close encounter or a launch from the Moon shows as a pass by the Moon's point.
+- `geocentric_lunar_approach.png`: the last close encounter with the Moon, or the closest approach, in lunar Hill
+  radii against the days before the entry, with the limits of 3 and 1 lunar Hill radii and the surface of the
+  Moon.
+- `geocentric_counts.png`: the objects of each class by month (by day for less than two months of data).
+- `geocentric_map.png`: the beginning points on a map of the world.
+
+**The private view**, `summary/index.html`: a static page with the tally of the classes, the best candidates with
+links to their reports and folders, the links to the summaries and the candidates file, the plots, and all
+objects with links to their reports. The links are relative, so the page works from the folder over NFS
+(open `geocentric/summary/index.html` in a browser), or through an SSH tunnel from a web server started on the
+GMN server, bound to the local interface only so nothing is exposed to the network:
+
+```
+# On the GMN server, from the root folder so the links to the reports work
+cd /srv/meteor/rms/gmn/extracted_data/geocentric
+python3 -m http.server 8000 --bind 127.0.0.1
+
+# On your computer
+ssh -N -L 8000:localhost:8000 gmn@gmn.uwo.ca
+# then open http://localhost:8000/summary/index.html
+```
+
+The configuration of nginx is not changed, and the page is not on the website.
 
 ---
 

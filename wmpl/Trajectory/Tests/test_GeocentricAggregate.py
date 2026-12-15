@@ -1,0 +1,125 @@
+""" Tests of the summaries, the tally of the candidates, the plots and the index page of the geocentric
+    solutions, on a synthetic object solved and saved in the tree of the geocentric pipeline.
+
+Run with pytest:
+    python -m pytest wmpl/Trajectory/Tests/test_GeocentricAggregate.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import copy
+import os
+
+import matplotlib
+matplotlib.use('Agg')
+
+import pytest
+
+from wmpl.Trajectory.GeocentricAggregate import CANDIDATES_FILE, INDEX_FILE, PLOTS, PLOTS_DIR, ROWS_CACHE_FILE, \
+    SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, summaryText
+from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+
+
+
+@pytest.fixture(scope='module')
+def solvedRoot(tmp_path_factory):
+    """ The root of a geocentric pipeline with one solved object, a short meteor below the escape speed, saved
+        in the folder of its day.
+    """
+
+    root = str(tmp_path_factory.mktemp("geocentric"))
+
+    reentry = GeocentricReentry(20.0, 30.0, 90.0, 45.0, 10.6, 0.02, density_along_track=True)
+    traj, _, _ = observeReentry(reentry, 4, 7)
+    traj.run()
+    geo_traj = GeocentricTrajectory(traj, mc_runs=4, drag_models=['constant'], encounter_days=10.0, \
+        verbose=False).run()
+
+    day = os.path.join(root, TRAJECTORIES_DIR, "2024", "202410", "20241020", "20241020_000000_XX")
+    geo_traj.saveReport(day, "20241020_000000", plots=False)
+
+    return root
+
+
+
+def testSummariesCandidatesPlotsAndIndex(solvedRoot):
+    """ The summaries of the day, the month, the year and of all objects, the newest day, the tally of the
+        candidates, the plots and the index page are written, and the index links the report of the object.
+        A second run reads the object from the cache.
+    """
+
+    rows = aggregate(solvedRoot, verbose=False)
+    assert len(rows) == 1
+    assert rows[0]['class'] == 'inconsistent'
+
+    # The day of the object
+    day = rows[0]['utc'][:10].replace("-", "")
+
+    summary_dir = os.path.join(solvedRoot, SUMMARY_DIR)
+    for path in ["geocentric_summary_all.txt", "geocentric_summary_latest_daily.txt", \
+        os.path.join("daily", "geocentric_summary_daily_{:s}.txt".format(day)), \
+        os.path.join("monthly", "geocentric_summary_monthly_{:s}.txt".format(day[:6])), \
+        os.path.join("yearly", "geocentric_summary_yearly_{:s}.txt".format(day[:4])), CANDIDATES_FILE, \
+        INDEX_FILE, ROWS_CACHE_FILE]:
+        assert os.path.isfile(os.path.join(summary_dir, path))
+
+    for file_name, _, _ in PLOTS:
+        assert os.path.isfile(os.path.join(summary_dir, PLOTS_DIR, file_name))
+
+    # No temporary files are left behind
+    assert not [name for name in os.listdir(summary_dir) if name.startswith('.')]
+
+    with open(os.path.join(summary_dir, INDEX_FILE)) as f:
+        index = f.read()
+    assert "../" + rows[0]['report'] in index
+    assert os.path.isfile(os.path.join(solvedRoot, rows[0]['report']))
+
+    with open(os.path.join(summary_dir, CANDIDATES_FILE)) as f:
+        text = f.read()
+    assert "physically inconsistent" in text
+    assert "Best candidates (0)" in text
+
+    assert aggregate(solvedRoot, plots=False, verbose=False) == rows
+
+
+
+def testSummaryColumnsAreAligned(solvedRoot):
+    """ Every line of a summary has as many columns as its titles, with the same widths. """
+
+    rows = aggregate(solvedRoot, plots=False, verbose=False)
+    lines = summaryText(rows*3, "test").splitlines()
+
+    titles = [line for line in lines if line.startswith("# ") and ";" in line][0]
+    data = [line for line in lines if not line.startswith("#")]
+    assert len(data) == 3
+    for line in data:
+        assert [len(cell) for cell in line[2:].split("; ")] == [len(cell) for cell in titles[2:].split("; ")]
+
+
+
+def testCandidatesAreRankedByTheEvidence(solvedRoot):
+    """ A viable natural candidate comes before a close lunar encounter, a flag which applies before one which
+        is undetermined, and objects without a candidate flag are not listed.
+    """
+
+    row = aggregate(solvedRoot, plots=False, verbose=False)[0]
+
+    def _candidate(name, state, fraction):
+        candidate = copy.deepcopy(row)
+        candidate['id'] = "{:s}_{:s}".format(name, state)
+        candidate['flags'][name] = {'state': state, 'mc_fraction': fraction, 'density_fraction': None, \
+            'density_state': None}
+        return candidate
+
+    rows = [row, _candidate('close_lunar_encounter', 'applies', 0.95), \
+        _candidate('viable_candidate', 'undetermined', 0.6), _candidate('viable_candidate', 'applies', 0.9), \
+        _candidate('lunar_ejecta', 'applies', 1.0)]
+
+    ranked = [candidate['id'] for candidate in bestCandidates(rows)]
+    assert ranked == ["viable_candidate_applies", "lunar_ejecta_applies", "close_lunar_encounter_applies", \
+        "viable_candidate_undetermined"]
+
+    text = candidatesText(rows)
+    assert "Best candidates (4)" in text
+    assert "  1. " in text and "viable natural candidate A 90" in text
