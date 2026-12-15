@@ -17,6 +17,7 @@ import pytest
 
 from wmpl.Trajectory.GeocentricAggregate import CANDIDATES_FILE, INDEX_FILE, PLOTS, PLOTS_DIR, ROWS_CACHE_FILE, \
     SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, summaryText
+import wmpl.Trajectory.Trajectory as TrajectoryModule
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 
@@ -57,6 +58,10 @@ def testSummariesCandidatesPlotsAndIndex(solvedRoot):
     row = rows[0]
     assert (row['entry_bound'] == 'lower') and (row['entry']['speed'] == row['speed_entry_lower'])
     assert row['speed_entry_lower'] <= row['speed_entry_upper']
+
+    # The version of WMPL which wrote the report, when it is in a git repository
+    if TrajectoryModule.HAS_GITPYTHON:
+        assert row['version'] != "unknown"
 
     # The day of the object
     day = rows[0]['utc'][:10].replace("-", "")
