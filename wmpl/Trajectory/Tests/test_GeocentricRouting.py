@@ -221,8 +221,12 @@ def testRoutingByTheGeocentricSolution():
     assert routedTrajectory(10.5, 10.6)['geocentric']
     assert not routedTrajectory(10.9, 11.2)['geocentric']
 
-    # A diverged propagation counts as unbound at the entry interface
-    assert not routedTrajectory(10.5, None)['geocentric']
+    # A diverged propagation counts as unbound at the entry interface under the upper bound, while the lower
+    #   bound keeps the energy of the first observed point
+    diverged = routedTrajectory(10.5, None)
+    assert diverged['geocentric'] and (not diverged['geocentric_upper'])
+    assert diverged['reason'].endswith("(the propagation back to it diverged)")
+    assert not routedTrajectory(11.5, None)['geocentric']
 
     # A decaying satellite with a long extrapolation, whose orbit at the entry interface is uncertain
     satellite = routedTrajectory(7.5, 11.5, length=2*EXTRAPOLATION_MAX_LENGTH, bound_fraction=0.3)
