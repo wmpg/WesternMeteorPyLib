@@ -374,23 +374,32 @@ class ObservationsDatabase(object):
                     # Check the table exists before trying to copy from it
                     res = self.dbhandle.execute("SELECT count(name) FROM archdb.sqlite_master WHERE " \
                         "name='paired_obs'").fetchall()
+
+                    # Hold the write lock from the copy to the deletion, so no record is added in between
+                    self.dbhandle.commit()
+                    self.dbhandle.execute('begin immediate')
                     if res[0][0] > 0:
                         self.dbhandle.execute('insert or replace into archdb.paired_obs '\
                             'select obs_id, obs_dt, status from paired_obs where obs_dt < ?', \
                             (archdate_jd,))
+
+                    # Delete the copied records in the same transaction
+                    self.deleteOldObs(archdate_jd)
                     self.dbhandle.commit()
                     self.dbhandle.execute("detach database 'archdb'")
+                    return True
+
                 return self.purgeObsDatabase(archdate_jd=archdate_jd)
             except sqlite3.OperationalError as e:
                 log.warning('failed to archive observations, try {}/10'.format(retry + 1))
                 log.warning('reason: {}'.format(e))
-                self.dbhandle.commit()
+                self.dbhandle.rollback()
                 self.safeDetachDatabase('archdb')
                 sleep(1)
             except Exception as e:
                 log.warning('unable to archive observations database')
                 log.warning('reason: {}'.format(e))
-                self.dbhandle.commit()
+                self.dbhandle.rollback()
                 self.safeDetachDatabase('archdb')
                 return False
 
@@ -398,6 +407,21 @@ class ObservationsDatabase(object):
         self.dbhandle.commit()
         self.safeDetachDatabase('archdb')
         return  False
+
+
+
+    def deleteOldObs(self, archdate_jd):
+        """ Delete the paired observations from before a Julian date, without committing, so the caller can
+            do it in one transaction with copying them to the archive.
+
+        Arguments:
+            archdate_jd: [float] Julian date before which to delete.
+        """
+
+        res = self.dbhandle.execute('select count(*) from paired_obs where obs_dt < ?', \
+            (archdate_jd,)).fetchall()
+        log.info('  purging {} records from paired_obs'.format(res[0][0]))
+        self.dbhandle.execute('delete from paired_obs where obs_dt < ?', (archdate_jd,))
 
 
 
@@ -418,10 +442,7 @@ class ObservationsDatabase(object):
 
         for retry in range(10):
             try:
-                res = self.dbhandle.execute('select count(*) from paired_obs where obs_dt < ?', \
-                    (archdate_jd,)).fetchall()
-                log.info('  purging {} records from paired_obs'.format(res[0][0]))
-                self.dbhandle.execute('delete from paired_obs where obs_dt < ?', (archdate_jd,))
+                self.deleteOldObs(archdate_jd)
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
@@ -1784,6 +1805,10 @@ class TrajectoryDatabase(object):
                     archdb.closeTrajDatabase()
                     archdb_fullname = os.path.join(db_path, '{}'.format(archdb_name))
                     cur = self.dbhandle.execute("attach database ? as archdb", (archdb_fullname,))
+
+                    # Hold the write lock from the copy to the deletion, so no record is added in between
+                    self.dbhandle.commit()
+                    cur.execute('begin immediate')
                     traj_where = 'jdt_ref<? and status<>2 and not (status=1 and phase_1_only=1)'
                     for table_name, where_clause in [ \
                             ('trajectories', traj_where), \
@@ -1796,20 +1821,25 @@ class TrajectoryDatabase(object):
                         cur.execute( \
                             'insert or replace into archdb.{} ({}) select {} from {} where {}'.format( \
                             table_name, common_cols, common_cols, table_name, where_clause), (archdate_jd,))
+
+                    # Delete the copied records in the same transaction
+                    self.deleteOldTrajectories(archdate_jd)
                     self.dbhandle.commit()
                     self.dbhandle.execute("detach database 'archdb'")
+                    return True
+
                 return self.purgeTrajDatabase(archdate_jd=archdate_jd)
             except sqlite3.OperationalError as e:
                 log.warning('failed to {} trajectories, try {}/10'.format( \
                     "archive" if arch_prefix else "purge", retry + 1))
                 log.warning('reason: {}'.format(e))
-                self.dbhandle.commit()
+                self.dbhandle.rollback()
                 self.safeDetachDatabase('archdb')
                 sleep(1)
             except Exception as e:
                 log.warning('failed to {} trajectories'.format("archive" if arch_prefix else "purge"))
                 log.warning('reason: {}'.format(e))
-                self.dbhandle.commit()
+                self.dbhandle.rollback()
                 self.safeDetachDatabase('archdb')
                 return False
 
@@ -1817,6 +1847,34 @@ class TrajectoryDatabase(object):
         self.dbhandle.commit()
         self.safeDetachDatabase('archdb')
         return  False
+
+
+
+    def deleteOldTrajectories(self, archdate_jd):
+        """ Delete the trajectories and failed trajectories from before a Julian date, without committing, so
+            the caller can do it in one transaction with copying them to the archive. Claimed trajectories
+            (status=2) and active phase-1-only rows awaiting Monte Carlo are kept.
+
+        Arguments:
+            archdate_jd: [float] Julian date before which to delete.
+        """
+
+        # Both tables must be purged, otherwise archiving copies the failed trajectories and then never
+        #   deletes them, so they accumulate and are duplicated into the archive on every run
+        for table_name, where_clause in [ \
+                ('trajectories', 'jdt_ref<? and status<>2 and not (status=1 and phase_1_only=1)'), \
+                ('failed_trajectories', 'jdt_ref<?')]:
+            res = self.dbhandle.execute('select count(*) from {} where {}'.format( \
+                table_name, where_clause), (archdate_jd,)).fetchall()
+            log.info('  purging {} records from {}'.format(res[0][0], table_name))
+            self.dbhandle.execute('delete from {} where {}'.format( \
+                table_name, where_clause), (archdate_jd,))
+        self.dbhandle.execute( \
+            'delete from rejected_obs where traj_id not in (select traj_id from trajectories)')
+
+        # Match the purged days to the disk again if they are processed later
+        self.dbhandle.execute('delete from disk_sync where day<?', \
+            (jd2Date(archdate_jd, dt_obj=True).strftime('%Y%m%d'),))
 
 
 
@@ -1838,23 +1896,7 @@ class TrajectoryDatabase(object):
 
         for retry in range(10):
             try:
-                # Both tables must be purged before returning, otherwise archiving copies the failed
-                #   trajectories and then never deletes them, so they accumulate and are duplicated
-                #   into the archive on every run
-                for table_name, where_clause in [ \
-                        ('trajectories', 'jdt_ref<? and status<>2 and not (status=1 and phase_1_only=1)'), \
-                        ('failed_trajectories', 'jdt_ref<?')]:
-                    res = self.dbhandle.execute('select count(*) from {} where {}'.format( \
-                        table_name, where_clause), (archdate_jd,)).fetchall()
-                    log.info('  purging {} records from {}'.format(res[0][0], table_name))
-                    self.dbhandle.execute('delete from {} where {}'.format( \
-                        table_name, where_clause), (archdate_jd,))
-                self.dbhandle.execute( \
-                    'delete from rejected_obs where traj_id not in (select traj_id from trajectories)')
-
-                # Match the purged days to the disk again if they are processed later
-                self.dbhandle.execute('delete from disk_sync where day<?', \
-                    (jd2Date(archdate_jd, dt_obj=True).strftime('%Y%m%d'),))
+                self.deleteOldTrajectories(archdate_jd)
                 self.dbhandle.commit()
 
                 return True

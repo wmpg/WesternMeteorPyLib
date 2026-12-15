@@ -717,6 +717,49 @@ def testDatabasesAreDetachedAfterMergeAndArchive():
 
 
 
+def testArchivingLosesNoRecordAddedWhileItRuns(tmp_path):
+    """ A paired observation added by another process while the old records are archived is neither copied
+        and lost nor deleted without being copied: archiving holds the write lock from the copy to the
+        deletion, so the other process waits.
+    """
+
+    db_dir = str(tmp_path)
+    obsdb = ObservationsDatabase(db_dir, 'observations.db')
+    obsdb.addPairedObservations(['old_1', 'old_2'], [2460000.5, 2460001.5])
+
+    # Another process adds an old record just as the old records are deleted
+    added = []
+
+    def addRecordFromAnotherProcess(statement):
+        if (not added) and statement.strip().lower().startswith('delete from paired_obs'):
+            other = sqlite3.connect(os.path.join(db_dir, 'observations.db'), timeout=0.1)
+            try:
+                other.execute("insert into paired_obs values ('late', 2460002.5, 1)")
+                other.commit()
+                added.append(True)
+            except sqlite3.OperationalError:
+                added.append(False)
+            other.close()
+
+    obsdb.dbhandle.set_trace_callback(addRecordFromAnotherProcess)
+    assert obsdb.archiveObsDatabase(db_dir, 'arch', 2460010.5)
+    obsdb.dbhandle.set_trace_callback(None)
+
+    # The other process had to wait, and adds its record once the archiving is done
+    assert added == [False]
+    obsdb.addPairedObservations(['late'], [2460002.5])
+
+    archdb = sqlite3.connect(os.path.join(db_dir, 'arch_observations.db'))
+    archived = set(row[0] for row in archdb.execute('select obs_id from paired_obs'))
+    archdb.close()
+    kept = set(row[0] for row in obsdb.dbhandle.execute('select obs_id from paired_obs'))
+    obsdb.closeObsDatabase()
+
+    assert archived == set(['old_1', 'old_2'])
+    assert 'late' in (archived | kept)
+
+
+
 def testFailedMergeStillDetachesTheSource():
     """ A merge that fails must leave nothing attached, or the next merge cannot attach the name.
 

@@ -276,7 +276,7 @@ def makeDispatchedPhase1Name(file_name, traj_id, token=None):
     """
 
     base = stripDispatchedPhase1Name(file_name)
-    tag = ''
+    tag = ""
     if traj_id:
         safe_tid = re.sub(r'[^A-Za-z0-9_.-]', '_', str(traj_id))
         tag += '{}{}'.format(PHASE1_TID_TAG, safe_tid)
