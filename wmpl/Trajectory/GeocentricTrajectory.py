@@ -2510,12 +2510,17 @@ def interpretSolution(geo_traj):
         survival_text = "previous perigee passage {:s} km {:s} {:.2f} days before the entry (criterion: " \
             "the passage stays above {:.0f} km)".format(depth, "inside the Earth" if survival['min_ht'] < 0 \
             else "high", survival['days_before_entry'], SURVIVAL_MIN_HT)
-        tidal = tidalChange(survival)
+        if not survival['survived']:
+            tidal = tidalChange(survival)
     elif survival is not None:
         survival_text = "no previous perigee passage: the path back {:s} {:.2f} days before the " \
             "entry".format( \
             {'left_hill': "left 3 Earth Hill radii", 'moon': "reached the surface of the Moon"}.get( \
             survival['end_reason'], "found none"), survival['span_days'])
+
+    # The survival test from an unusable state at the entry interface is reported but not used
+    if (not reliable) and (survival is not None):
+        survival_text += ", not used as the state at {:.0f} km cannot be".format(ENTRY_INTERFACE_HT)
 
     deficit_text = ""
     if deficit is not None:
