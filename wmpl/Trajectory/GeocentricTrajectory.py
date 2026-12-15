@@ -1448,7 +1448,7 @@ def stateQuantities(pos, vel, jd):
 
 
 
-def previousApogee(fit, t_entry, pos_entry, vel_entry, period):
+def previousApogee(fit, t_entry, pos_entry, vel_entry, period, drag=True):
     """ Propagate the fitted path from the entry interface back to the previous apogee, with the tides of the
         Moon and the Sun and the drag of the air.
 
@@ -1458,6 +1458,11 @@ def previousApogee(fit, t_entry, pos_entry, vel_entry, period):
         pos_entry: [ndarray] Position at the entry interface (km).
         vel_entry: [ndarray] Velocity at the entry interface (km/s).
         period: [float] Osculating period at the entry interface (min).
+
+    Keyword arguments:
+        drag: [bool] With the drag of the fit (K held at its value at the first observed point), or without
+            the drag, as for the lower bound of the speed at the entry interface (see lowerBoundEntry()). True
+            by default.
 
     Return:
         (t, pos, vel): Time (s), position (km) and velocity (km/s) at the previous apogee, or None if it is
@@ -1469,8 +1474,9 @@ def previousApogee(fit, t_entry, pos_entry, vel_entry, period):
 
     search_time = min(APOGEE_SEARCH_PERIODS*period_s, 86400.0*APOGEE_SEARCH_MAX_DAYS)
 
-    return fit.propagator(fit.params, third_bodies=True).apsisCrossing(pos_entry, vel_entry, t_entry, \
-        t_entry - search_time, step=step)
+    prop = fit.propagator(fit.params, third_bodies=True) if drag else encounterPropagator(fit)
+
+    return prop.apsisCrossing(pos_entry, vel_entry, t_entry, t_entry - search_time, step=step)
 
 
 
@@ -1582,21 +1588,24 @@ def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
 
     # The previous apogee from each bound, as the state of a natural meteoroid is reported from the lower one
     if find_apogee:
-        out['apogee_upper'], out['apogee_lower'] = [entryApogee(fit, out[name], jd_ref) \
-            for name in ['entry_upper', 'entry_lower']]
+        out['apogee_upper'] = entryApogee(fit, out['entry_upper'], jd_ref)
+        out['apogee_lower'] = entryApogee(fit, out['entry_lower'], jd_ref, drag=False)
         out['apogee'] = out['apogee_upper']
 
     return out
 
 
 
-def entryApogee(fit, entry, jd_ref):
+def entryApogee(fit, entry, jd_ref, drag=True):
     """ The previous apogee of a state at the entry interface, see previousApogee().
 
     Arguments:
         fit: [GeocentricFit] The fit.
         entry: [dict] The state at the entry interface, from stateQuantities(), or None.
         jd_ref: [float] The reference Julian date of the measurements.
+
+    Keyword arguments:
+        drag: [bool] With the drag of the fit, see previousApogee(). True by default.
 
     Return:
         [dict] The quantities at the previous apogee from stateQuantities(), or None if the state is None or
@@ -1606,7 +1615,8 @@ def entryApogee(fit, entry, jd_ref):
     if (entry is None) or (not entry['bound']):
         return None
 
-    apogee = previousApogee(fit, (entry['jd'] - jd_ref)*86400.0, entry['pos'], entry['vel'], entry['period'])
+    apogee = previousApogee(fit, (entry['jd'] - jd_ref)*86400.0, entry['pos'], entry['vel'], entry['period'], \
+        drag=drag)
     if apogee is None:
         return None
 
@@ -2182,7 +2192,7 @@ def backwardCapture(capture, encounter, encounter_runs):
 
 
 
-def previousPerigee(fit, t_entry, pos_entry, vel_entry, keep_track=False):
+def previousPerigee(fit, t_entry, pos_entry, vel_entry, keep_track=False, drag=True):
     """ The survival test: propagate the fitted path back from the entry interface, with the drag and the
         tides of the Moon and the Sun, through the previous perigee passage, and find how low that passage
         went. Every bound object which enters the atmosphere has its osculating perigee inside the Earth, so
@@ -2199,6 +2209,9 @@ def previousPerigee(fit, t_entry, pos_entry, vel_entry, keep_track=False):
 
     Keyword arguments:
         keep_track: [bool] Keep the propagated path, for the plots. False by default.
+        drag: [bool] With the drag of the fit (K held at its value at the first observed point), or without
+            the drag, as for the lower bound of the speed at the entry interface (see lowerBoundEntry()). True
+            by default.
 
     Return:
         [dict] The reason of the stop 'end_reason' ('atmosphere', 'perigee', 'left_hill', 'moon' or
@@ -2222,7 +2235,7 @@ def previousPerigee(fit, t_entry, pos_entry, vel_entry, keep_track=False):
         return None
 
     span = min(SURVIVAL_SEARCH_PERIODS*60.0*elem['period'], ENCOUNTER_DAYS*86400.0)
-    prop = fit.propagator(fit.params, third_bodies=True)
+    prop = fit.propagator(fit.params, third_bodies=True) if drag else encounterPropagator(fit)
 
     # Going back from the entry, the object rises to the previous apogee, where its radial velocity changes
     #   sign, and falls to the previous perigee, where it changes sign again
@@ -2284,7 +2297,7 @@ def previousPerigee(fit, t_entry, pos_entry, vel_entry, keep_track=False):
 
 
 
-def entrySurvival(fit, entry, keep_track=False):
+def entrySurvival(fit, entry, keep_track=False, drag=True):
     """ The survival test from the quantities at the entry interface, see previousPerigee().
 
     Arguments:
@@ -2293,6 +2306,7 @@ def entrySurvival(fit, entry, keep_track=False):
 
     Keyword arguments:
         keep_track: [bool] Keep the propagated path. False by default.
+        drag: [bool] With the drag of the fit, see previousPerigee(). True by default.
 
     Return:
         [dict] The result of previousPerigee(), or None if the orbit at the entry is unbound.
@@ -2300,7 +2314,7 @@ def entrySurvival(fit, entry, keep_track=False):
 
     t_entry = (entry['jd'] - fit.measurements.jd_ref)*86400.0
 
-    return previousPerigee(fit, t_entry, entry['pos'], entry['vel'], keep_track=keep_track)
+    return previousPerigee(fit, t_entry, entry['pos'], entry['vel'], keep_track=keep_track, drag=drag)
 
 
 
@@ -2470,7 +2484,8 @@ def backwardSurvival(fit, solution, keep_track=False):
     """
 
     bound = analysisBound(solution)
-    survival = entrySurvival(fit, entryBoundState(solution, bound), keep_track=keep_track)
+    survival = entrySurvival(fit, entryBoundState(solution, bound), keep_track=keep_track, \
+        drag=(bound == 'upper'))
     if survival is None:
         return None
 
@@ -2478,7 +2493,7 @@ def backwardSurvival(fit, solution, keep_track=False):
     if (bound == 'lower') or survivalAllows(survival) or (not lowerBoundUsed(solution)):
         return survival
 
-    lower = entrySurvival(fit, solution['entry_lower'], keep_track=keep_track)
+    lower = entrySurvival(fit, solution['entry_lower'], keep_track=keep_track, drag=False)
     if (lower is not None) and survivalAllows(lower):
         lower['bound'] = 'lower'
         return lower
@@ -2686,7 +2701,7 @@ def tidalChange(survival):
 
 
 
-def classifySolution(solution, geocentric):
+def classifySolution(solution, geocentric, artificial=True):
     """ Interpret what the object is from one solution, the nominal one or a Monte Carlo run, by the rules in
         this order:
             1. Not geocentric: a heliocentric meteor.
@@ -2711,12 +2726,19 @@ def classifySolution(solution, geocentric):
                slower than the escape speed by 9% (1 km/s) or more, several times the systematic errors of
                the speeds of meteors; otherwise a physically inconsistent bound orbit, most likely a
                heliocentric meteor whose speed is underestimated.
+        Without the artificial classes (a state from the lower bound of the speed at the entry interface of
+        an object unbound under the upper bound, which an artificial object would keep), the rules which give
+        an artificial re-entry give undetermined, and those which give a deorbit or an MEO-like object give a
+        physically inconsistent bound orbit.
 
     Arguments:
         solution: [dict] 'first', 'entry', 'apogee' and 'extrapolation' from solutionQuantities(), the
             survival test 'survival' (from previousPerigee(), or None) and the backward path 'encounter'
             (from moonEncounter(), or None).
         geocentric: [bool] The solution goes to the geocentric pipeline.
+
+    Keyword arguments:
+        artificial: [bool] The artificial classes are possible. True by default.
 
     Return:
         [dict] The class 'class' (one of INTERPRETATION_CLASSES), the class of the orbit 'orbit_class' and
@@ -2786,6 +2808,11 @@ def classifySolution(solution, geocentric):
     else:
         cls = 'inconsistent'
 
+    # Without the artificial classes, an artificial object would be unbound
+    if not artificial:
+        cls = {'artificial_reentry': 'undetermined', 'artificial_deorbit': 'inconsistent', \
+            'artificial_meo': 'inconsistent'}.get(cls, cls)
+
     extrap = solution['extrapolation']
     criteria = {
         'viable_candidate': (cls in ['natural_capture', 'lunar_ejecta']) and (entry is not None) \
@@ -2848,7 +2875,9 @@ def boundDecisions(solution, geocentric_lower, geocentric_upper):
         bound if the fitted state is unbound. If it is bound only under the lower bound, the class under the
         lower bound is from that bound and its path back, and the class under the upper bound is a
         heliocentric meteor, unless the class under the lower bound is a physically inconsistent bound orbit,
-        which says the same: most likely a heliocentric meteor whose speed is underestimated.
+        which says the same: most likely a heliocentric meteor whose speed is underestimated. An artificial
+        object keeps its K above the first observed point, so it would be unbound, and the artificial classes
+        are not possible under the lower bound (see classifySolution()).
 
     Arguments:
         solution: [dict] Quantities of the solution, with the survival test 'survival' and the path back
@@ -2863,10 +2892,11 @@ def boundDecisions(solution, geocentric_lower, geocentric_upper):
             - split: [bool] The two bounds route the solution differently.
     """
 
-    # Routed the same way, the class is from the bound the path back was analysed from
+    # Routed the same way, the class is from the bound the path back was analysed from, without the
+    #   artificial classes if the fitted state is unbound
     bound = analysisBound(solution)
     if geocentric_lower == geocentric_upper:
-        cls = classifySolution(boundView(solution, bound), geocentric_upper)
+        cls = classifySolution(boundView(solution, bound), geocentric_upper, artificial=(bound == 'upper'))
         return cls, cls, False
 
     # The path back of an object bound only under the lower bound is from that bound, not from the upper one
@@ -2875,7 +2905,7 @@ def boundDecisions(solution, geocentric_lower, geocentric_upper):
         upper_view['survival'], upper_view['encounter'] = None, None
 
     upper = classifySolution(upper_view, geocentric_upper)
-    lower = classifySolution(boundView(solution, 'lower'), geocentric_lower)
+    lower = classifySolution(boundView(solution, 'lower'), geocentric_lower, artificial=False)
     if lower['class'] == 'inconsistent':
         upper = lower
 
@@ -4558,7 +4588,7 @@ class GeocentricTrajectory(object):
         if self.find_apogee and self.propagated_back:
             for bound in ['upper', 'lower']:
                 self.nominal['apogee_' + bound] = entryApogee(self.fit, entryBoundState(self.nominal, bound), \
-                    self.measurements.jd_ref)
+                    self.measurements.jd_ref, drag=(bound == 'upper'))
             self.nominal['apogee'] = self.nominal['apogee_upper']
 
         # The closest approach to the Moon before the entry
