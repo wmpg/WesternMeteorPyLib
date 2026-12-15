@@ -169,7 +169,7 @@ AU_KM = 149597870.7
 HILL_RADIUS_EARTH = AU_KM*(GM_EARTH/(3*GM_SUN))**(1.0/3)
 
 # Reasons of the stop of the path back from the entry, in the report
-BACKWARD_END_REASONS = {'left_hill': "when the object left 3 Earth Hill radii", \
+BACKWARD_END_REASONS = {'left_hill': "when the object went beyond 10 Earth Hill radii", \
     'atmosphere': "when the path re-entered the atmosphere", \
     'moon': "at the surface of the Moon", 'limit': "at the time limit", \
     'one_revolution': "after one revolution, as the apogee is far below the Moon"}
@@ -206,10 +206,22 @@ LUNAR_HILL_RADIUS = HILL_RADII_AU['Luna']*AU_KM
 # A close encounter with the Moon is a passage within this many of its Hill radii, as in wmpl.Rebound.REBOUND
 ENCOUNTER_N_HILL = 3.0
 
-# Longest time to propagate back to search for close encounters (days). Temporarily captured objects stay
-#   bound to the Earth for about 9 months on average (Granvik et al. 2012), and the chaos of repeated lunar
-#   encounters makes the path uncertain long before a year
+# Time to propagate back to search for close encounters (days), if one was found by then. Temporarily
+#   captured objects stay bound to the Earth for about 9 months on average (Granvik et al. 2012), and the
+#   chaos of repeated lunar encounters makes the path uncertain long before a year
 ENCOUNTER_DAYS = 365.0
+
+# Without a close encounter by ENCOUNTER_DAYS, the search goes on to this many times that, as lunar ejecta
+#   reach the Earth up to two years after the launch
+ENCOUNTER_SPAN_FACTOR = 2.0
+
+# The search for close encounters stops beyond this many Hill radii of the Earth, from where the object does
+#   not come back within the span. An excursion beyond three Hill radii which comes back is followed
+ENCOUNTER_FAR_HILL = 10.0
+
+# A close encounter within this many lunar Hill radii which is more recent than the arrival from beyond three
+#   Hill radii of the Earth makes the object a possible lunar ejecta rather than a capture
+ENCOUNTER_PRIORITY_N_HILL = 1.0
 
 # Distance of the Moon at its perigee (km). An orbit whose apogee stays this far minus ENCOUNTER_N_HILL lunar
 #   Hill radii from the Moon cannot pass it closely, and is searched over one revolution only
@@ -291,9 +303,9 @@ DIAGNOSIS_BIC_AMBIGUOUS = 6.0
 DIAGNOSIS_LOG_K_SIGMA = 0.3
 DIAGNOSIS_CLOCK_SIGMA = 0.01
 
-# The Monte Carlo spread of the speed at the entry interface is said to come from the error of the density
-#   shape if it is larger than this factor times the formal uncertainty
-DIAGNOSIS_DENSITY_FACTOR = 3.0
+# The extrapolation to the entry interface is said to spread the speed if the Monte Carlo spread there is
+#   larger than this factor times the one at the first observed point
+DIAGNOSIS_SPREAD_FACTOR = 3.0
 
 # Names and titles of the flags of the report, in their order there
 FLAG_TITLES = [
@@ -1508,8 +1520,9 @@ def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
     Return:
         [dict] 'first', 'entry' and 'apogee' from stateQuantities() (the entry and the apogee are None if
             the fitted path does not reach the entry interface, its propagation diverged, or the orbit is
-            unbound), 'last' and 'lowest', the last and the lowest observed points (None without t_last),
-            'extrapolation' from extrapolationQuantities() (None if the entry interface is not reached),
+            unbound), 'entry_lower', the lower bound of the state at the entry interface from
+            lowerBoundEntry() (None without the entry), 'last' and 'lowest', the last and the lowest observed
+            points (None without t_last), 'extrapolation' from extrapolationQuantities() (None if the entry interface is not reached),
             'entry_status' ('ok', 'not reached' or 'diverged'), the ballistic coefficients 'coeffs'
             (m^2/kg), the time of their change 't_switch' (s, or None) and the fitted timing offsets of the
             stations 'offsets' (s).
@@ -1521,7 +1534,8 @@ def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
 
     pos_first, vel_first = fit.stateAt(t_first)
     out = {'first': stateQuantities(pos_first, vel_first, jd_ref + t_first/86400.0), 'entry': None, \
-        'apogee': None, 'last': None, 'lowest': None, 'extrapolation': None, 'entry_status': 'not reached', \
+        'entry_lower': None, 'apogee': None, 'last': None, 'lowest': None, 'extrapolation': None, \
+        'entry_status': 'not reached', \
         'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], 't_switch': fit.switchTime(fit.params), \
         'offsets': [float(x) for x in fit.unpack(fit.params)[3]]}
 
@@ -1550,6 +1564,11 @@ def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
 
     out['entry_status'] = 'ok'
     out['entry'] = stateQuantities(pos_entry, vel_entry, jd_ref + t_entry/86400.0)
+
+    # The lower bound of the speed at the entry interface, without the drag above the first observed point
+    lower = lowerBoundEntry(fit, t_first, pos_first, vel_first)
+    if lower is not None:
+        out['entry_lower'] = stateQuantities(lower[1], lower[2], jd_ref + lower[0]/86400.0)
 
     if find_apogee and out['entry']['bound']:
         apogee = previousApogee(fit, t_entry, pos_entry, vel_entry, out['entry']['period'])
@@ -1639,13 +1658,12 @@ def monteCarloRun(args):
 
         # The survival test of the previous perigee passage
         if survival and (quantities['entry'] is not None):
-            quantities['survival'] = entrySurvival(fit, quantities['entry'])
+            quantities['survival'] = backwardSurvival(fit, quantities)
 
-        # The closest approach to the Moon, compared with the nominal backward path
+        # The close encounters with the Moon, compared with the nominal backward path
         if (encounter is not None) and (quantities['entry'] is not None):
             encounter_days, nominal_track = encounter
-            run_encounter = entryEncounter(fit, quantities['entry'], encounter_days, \
-                nominal_track=nominal_track)
+            run_encounter = backwardEncounter(fit, quantities, encounter_days, nominal_track=nominal_track)
             del run_encounter['track']
             quantities['encounter'] = run_encounter
 
@@ -1699,12 +1717,81 @@ def robustCost(residuals, scale):
 
 
 
+def encounterPropagator(fit):
+    """ The propagator of the search for close encounters with the Moon: the gravity of the Earth and the
+        tides of the Moon and the Sun, without the drag. Above the entry interface the drag changes the speed
+        of a meteoroid by a few m/s at most, and an earlier perigee passage through the upper air is taken as
+        an error of the path, which in truth passed above it (the survival test, with the drag, decides
+        whether the previous passage could be survived).
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+
+    Return:
+        [GeocentricPropagator] The propagator.
+    """
+
+    return GeocentricPropagator(j4=fit.j4, third_bodies=True, jd_ref=fit.measurements.jd_ref)
+
+
+
+def refineApproach(prop, jd_ref, times, positions, velocities, i):
+    """ Find the closest approach to the Moon around a stored point of a backward path again, with a fine
+        step, propagating from the stored state before it.
+
+    Arguments:
+        prop: [GeocentricPropagator] The propagator of the path.
+        jd_ref: [float] Julian date of the time 0.
+        times: [ndarray] Decreasing times of the path (s).
+        positions: [ndarray] Positions (km), shape (N, 3).
+        velocities: [ndarray] Velocities (km/s), shape (N, 3).
+        i: [int] Index of the closest stored point.
+
+    Return:
+        (distance, jd, rel_speed): The distance from the centre of the Moon (km), the Julian date and the
+            speed relative to the Moon (km/s).
+    """
+
+    moon, _ = thirdBodyPositionsFast(jd_ref + times[i:i + 1]/86400.0)
+    distance = float(np.linalg.norm(positions[i] - moon[0]))
+    jd = jd_ref + times[i]/86400.0
+    vel = velocities[i]
+
+    i_beg = min(i + ENCOUNTER_REFINE_STEPS, len(times) - 1)
+    i_end = max(i - ENCOUNTER_REFINE_STEPS, 0)
+    if i_beg > i_end:
+        fine_t = np.linspace(times[i_beg], times[i_end], ENCOUNTER_REFINE_POINTS)
+        grid = prop.stateGrid(positions[i_beg], velocities[i_beg], times[i_beg], times[i_beg], times[i_end], \
+            step=(times[i_end] - times[i_beg])/ENCOUNTER_REFINE_POINTS)
+        fine_pos, fine_vel = hermiteInterpolate(grid[0], grid[1], grid[2], fine_t)
+        fine_moon, _ = thirdBodyPositions(jd_ref + fine_t/86400.0)
+        fine_dist = np.linalg.norm(fine_pos - fine_moon, axis=1)
+        k = int(np.argmin(fine_dist))
+        if fine_dist[k] < distance:
+            distance = float(fine_dist[k])
+            jd = jd_ref + fine_t[k]/86400.0
+            vel = fine_vel[k]
+
+    # Velocity of the Moon by differences of its positions one second apart
+    moon_before, _ = thirdBodyPositions([jd - 1.0/86400.0])
+    moon_after, _ = thirdBodyPositions([jd + 1.0/86400.0])
+    moon_vel = (moon_after[0] - moon_before[0])/2.0
+
+    return distance, jd, float(np.linalg.norm(vel - moon_vel))
+
+
+
 def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_DAYS, nominal_track=None):
-    """ Find the closest approach to the Moon of the path before the atmosphere, propagated backward from the
-        entry interface with the tides of the Moon and the Sun and the drag of the air. The propagation stops
-        when the object leaves three Hill radii of the Earth, re-enters the atmosphere, reaches the surface
-        of the Moon (a possible lunar origin), or after encounter_days. An orbit whose apogee cannot come
-        within ENCOUNTER_N_HILL lunar Hill radii of the Moon is propagated over one revolution only.
+    """ Find the close encounters with the Moon of the path before the atmosphere, propagated backward from
+        the entry interface with the tides of the Moon and the Sun (see encounterPropagator()). The last close
+        encounter before the entry, the most recent one, is the one reported, as the path before it is the
+        least certain; without one, the closest approach. The propagation goes on through earlier perigee
+        passages which stay above SURVIVAL_MIN_HT and through excursions beyond three Hill radii of the Earth
+        which return, and stops when the path goes lower in the air, beyond ENCOUNTER_FAR_HILL Hill radii of
+        the Earth, at the surface of the Moon (a possible lunar origin), after encounter_days if a close
+        encounter was found by then, and otherwise after ENCOUNTER_SPAN_FACTOR times encounter_days. An orbit
+        whose apogee cannot come within ENCOUNTER_N_HILL lunar Hill radii of the Moon is propagated over one
+        revolution only.
 
     Arguments:
         fit: [GeocentricFit] The fit.
@@ -1713,48 +1800,78 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
         vel_entry: [ndarray] Velocity at the entry interface (km/s).
 
     Keyword arguments:
-        encounter_days: [float] Longest time to propagate back (days). ENCOUNTER_DAYS by default.
+        encounter_days: [float] Time to propagate back if a close encounter is found by then (days).
+            ENCOUNTER_DAYS by default.
         nominal_track: [tuple] Days before entry and positions (km) of the nominal backward path, for the
             time over which this path stays coherent with it. None by default.
 
     Return:
-        [dict] The closest approach: distance from the centre of the Moon 'min_distance' (km), in lunar radii
-            'min_lunar_radii' and lunar Hill radii 'min_lunar_hill', its Julian date 'jd' and the days before
-            the entry 'days_before_entry', the speed relative to the Moon 'rel_speed' (km/s), whether it is a
-            close encounter 'close' (within ENCOUNTER_N_HILL lunar Hill radii) and whether the path
-            intersects the Moon 'intersects'. Also the days propagated 'span_days', the reason of the stop
-            'end_reason' ('left_hill', 'atmosphere', 'moon', 'limit' or 'one_revolution'), the largest
-            geocentric Keplerian energy on the path 'max_energy' (km^2/s^2), whether the object was unbound
-            or beyond three Hill radii of the Earth earlier 'earlier_unbound' and the days before the entry
-            when it last was 'earlier_unbound_days' (None if it was not), the stored path 'track' (days
-            before entry, positions) and, with a nominal track, the days over which this path stays
-            within COHERENCE_LIMIT of it 'coherent_days'.
+        [dict] The reported approach: the distance from the centre of the Moon 'min_distance' (km), in lunar
+            radii 'min_lunar_radii' and lunar Hill radii 'min_lunar_hill', its Julian date 'jd' and the days
+            before the entry 'days_before_entry', the speed relative to the Moon 'rel_speed' (km/s), whether
+            it is a close encounter 'close' (within ENCOUNTER_N_HILL lunar Hill radii), and the number of the
+            close encounters 'n_close'. The closest approach of the whole path 'closest_lunar_hill' and
+            'closest_days_before_entry', and whether the path intersects the Moon 'intersects'. Also the days
+            propagated 'span_days', the reason of the stop 'end_reason' ('left_hill', 'atmosphere', 'moon',
+            'limit' or 'one_revolution'), the passages through the upper air which the path went through
+            'passages' (days before the entry, lowest height in km), the largest geocentric Keplerian energy
+            on the path 'max_energy' (km^2/s^2), whether the object was unbound or beyond three Hill radii of
+            the Earth earlier 'earlier_unbound' and the days before the entry when it last was
+            'earlier_unbound_days' (None if it was not), the stored path 'track' (days before entry,
+            positions) and, with a nominal track, the days over which this path stays within
+            COHERENCE_LIMIT of it 'coherent_days'.
     """
 
     jd_ref = fit.measurements.jd_ref
 
     # An orbit whose apogee stays far below the Moon is followed over one revolution
     elem = geocentricElements(pos_entry, vel_entry)
-    span = encounter_days*86400.0
+    span = ENCOUNTER_SPAN_FACTOR*encounter_days*86400.0
     one_revolution = False
-    if (elem['e'] < 1) and (elem['a']*(1 + elem['e']) < MOON_PERIGEE_DISTANCE \
-        - ENCOUNTER_N_HILL*LUNAR_HILL_RADIUS):
+    if (elem['e'] < 1) and (elem['a']*(1 + elem['e']) < MOON_REACH):
         span = min(span, 60.0*elem['period'])
         one_revolution = True
 
-    prop = fit.propagator(fit.params, third_bodies=True)
+    prop = encounterPropagator(fit)
+    close_limit = ENCOUNTER_N_HILL*LUNAR_HILL_RADIUS
+
+    # The local minima of the distance to the Moon within the close encounter limit, the last two distances,
+    #   and the passages through the upper air
+    state = {'last': [], 'minima': [], 'passage': None, 'passages': []}
 
     def _stop(t, pos, vel):
 
-        if np.linalg.norm(pos) > 3*HILL_RADIUS_EARTH:
+        if np.linalg.norm(pos) > ENCOUNTER_FAR_HILL*HILL_RADIUS_EARTH:
             return 'left_hill'
 
-        if (t < t_entry - 60.0) and (float(geodeticHeight(pos)) < ENTRY_INTERFACE_HT):
-            return 'atmosphere'
-
         # A path back to the surface of the Moon, where the point mass of the Moon is no longer valid
-        if np.linalg.norm(pos - prop.moonAt(t)) < MOON_RADIUS:
+        dist = np.linalg.norm(pos - prop.moonAt(t))
+        if dist < MOON_RADIUS:
             return 'moon'
+
+        last = state['last']
+        if (len(last) == 2) and (last[1][1] < last[0][1]) and (last[1][1] < dist) \
+            and (last[1][1] < close_limit):
+            state['minima'].append(last[1])
+        state['last'] = last[-1:] + [(t, dist)]
+
+        # A passage through the upper air is followed, one lower than the survival height ends the path
+        if t < t_entry - 60.0:
+            ht = float(geodeticHeight(pos))
+            if ht < SURVIVAL_MIN_HT:
+                return 'atmosphere'
+
+            if ht < ENTRY_INTERFACE_HT:
+                if (state['passage'] is None) or (ht < state['passage'][1]):
+                    state['passage'] = (t, ht)
+
+            elif state['passage'] is not None:
+                state['passages'].append(state['passage'])
+                state['passage'] = None
+
+        # The span is extended only if no close encounter was found
+        if (t < t_entry - encounter_days*86400.0) and state['minima']:
+            return 'limit'
 
         return None
 
@@ -1767,43 +1884,34 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     #   capture of Granvik et al. (2012)
     max_energy, earlier_days = earlierUnbound(times, positions, velocities, reason, t_entry)
 
-    # The closest point of the stored path
+    # The closest point of the stored path, and the last close encounter
     moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0)
     dist = np.linalg.norm(positions - moon, axis=1)
-    i = int(np.argmin(dist))
+    i_closest = int(np.argmin(dist))
+    closest = refineApproach(prop, jd_ref, times, positions, velocities, i_closest)
 
-    # Find it again with a fine step, propagating from the stored state before it
-    i_beg = min(i + ENCOUNTER_REFINE_STEPS, len(times) - 1)
-    i_end = max(i - ENCOUNTER_REFINE_STEPS, 0)
-    out = {'min_distance': float(dist[i]), 'jd': jd_ref + times[i]/86400.0, 'rel_speed': None}
-    if i_beg > i_end:
-        fine_t = np.linspace(times[i_beg], times[i_end], ENCOUNTER_REFINE_POINTS)
-        grid = prop.stateGrid(positions[i_beg], velocities[i_beg], times[i_beg], times[i_beg], times[i_end], \
-            step=(times[i_end] - times[i_beg])/ENCOUNTER_REFINE_POINTS)
-        fine_pos, fine_vel = hermiteInterpolate(grid[0], grid[1], grid[2], fine_t)
-        fine_moon, _ = thirdBodyPositions(jd_ref + fine_t/86400.0)
-        fine_dist = np.linalg.norm(fine_pos - fine_moon, axis=1)
-        k = int(np.argmin(fine_dist))
-        out['min_distance'] = float(fine_dist[k])
-        out['jd'] = jd_ref + fine_t[k]/86400.0
+    i_report = i_closest
+    if state['minima']:
+        i_report = int(np.argmin(np.abs(times - state['minima'][0][0])))
+    elif reason == 'moon':
+        i_report = len(times) - 1
 
-        # Velocity of the Moon by differences of its positions one second apart
-        k_vel = fine_vel[k]
-    else:
-        k_vel = velocities[i]
+    reported = closest
+    if i_report != i_closest:
+        reported = refineApproach(prop, jd_ref, times, positions, velocities, i_report)
 
-    moon_before, _ = thirdBodyPositions([out['jd'] - 1.0/86400.0])
-    moon_after, _ = thirdBodyPositions([out['jd'] + 1.0/86400.0])
-    moon_vel = (moon_after[0] - moon_before[0])/2.0
-    out['rel_speed'] = float(np.linalg.norm(k_vel - moon_vel))
-
+    out = {'min_distance': reported[0], 'jd': reported[1], 'rel_speed': reported[2]}
     out['days_before_entry'] = float(t_entry/86400.0 + jd_ref - out['jd'])
     out['min_lunar_radii'] = out['min_distance']/MOON_RADIUS
     out['min_lunar_hill'] = out['min_distance']/LUNAR_HILL_RADIUS
     out['close'] = bool(out['min_lunar_hill'] < ENCOUNTER_N_HILL)
-    out['intersects'] = bool(out['min_distance'] < MOON_RADIUS)
+    out['n_close'] = len(state['minima'])
+    out['closest_lunar_hill'] = closest[0]/LUNAR_HILL_RADIUS
+    out['closest_days_before_entry'] = float(t_entry/86400.0 + jd_ref - closest[1])
+    out['intersects'] = bool((closest[0] < MOON_RADIUS) or (reason == 'moon'))
     out['span_days'] = float((t_entry - times[-1])/86400.0)
     out['end_reason'] = reason
+    out['passages'] = [(float((t_entry - t)/86400.0), float(ht)) for t, ht in state['passages']]
     out['max_energy'] = max_energy
     out['earlier_unbound'] = earlier_days is not None
     out['earlier_unbound_days'] = earlier_days
@@ -1830,7 +1938,7 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
 
 def earlierUnbound(times, positions, velocities, end_reason, t_entry):
     """ Find whether the path propagated back from the entry interface was unbound from the Earth (a positive
-        geocentric Keplerian energy) or left three Hill radii of the Earth. Only the points above the entry
+        geocentric Keplerian energy) or beyond three Hill radii of the Earth. Only the points above the entry
         interface count, as the drag propagated backward in time through the air adds energy, as when the
         backward path re-enters the atmosphere at an earlier perigee.
 
@@ -1848,13 +1956,14 @@ def earlierUnbound(times, positions, velocities, end_reason, t_entry):
                 three Hill radii, or None if it was not.
     """
 
-    energies = 0.5*np.sum(velocities**2, axis=1) - GM_EARTH/np.linalg.norm(positions, axis=1)
+    dist = np.linalg.norm(positions, axis=1)
+    energies = 0.5*np.sum(velocities**2, axis=1) - GM_EARTH/dist
     above = np.atleast_1d(geodeticHeight(positions)) >= ENTRY_INTERFACE_HT
     above[0] = True
 
     max_energy = float(np.max(energies[above]))
 
-    earlier = np.where((energies > 0) & above)[0]
+    earlier = np.where(((energies > 0) | (dist > 3*HILL_RADIUS_EARTH)) & above)[0]
     if len(earlier):
         return max_energy, float((t_entry - times[earlier[0]])/86400.0)
 
@@ -2144,6 +2253,164 @@ def entrySurvival(fit, entry, keep_track=False):
 
 
 
+def lowerBoundEntry(fit, t_first, pos_first, vel_first):
+    """ The state at the entry interface on the path back from the first observed point without the drag, with
+        the energy of the first observed point. As the drag only took energy away, its speed is the lower
+        bound of the speed at the entry interface, and the one of the fit, with K held at its value at the
+        first observed point, is the upper bound. The K of an ablating meteoroid grows as it loses mass, so
+        the truth is between the two.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        t_first: [float] Time of the first observed point (s from the reference Julian date of the
+            measurements).
+        pos_first: [ndarray] Position at the first observed point (km).
+        vel_first: [ndarray] Velocity at the first observed point (km/s).
+
+    Return:
+        (t, pos, vel): Time (s), position (km) and velocity (km/s) at the entry interface, or None if the path
+            does not reach it.
+    """
+
+    return GeocentricPropagator(j4=fit.j4).heightCrossing(pos_first, vel_first, t_first, ENTRY_INTERFACE_HT, \
+        t_first - ENTRY_SEARCH_TIME)
+
+
+
+def lowerBoundUsed(solution):
+    """ Whether the path back is also analysed from the lower bound of the speed at the entry interface (see
+        lowerBoundEntry()): for an orbit at the entry interface whose apogee reaches the Moon, a natural
+        candidate, if the state there can be used and the lower bound is bound. The orbits of the
+        artificial objects, whose K does not change before the first observed point, are analysed from the
+        fitted state only.
+
+    Arguments:
+        solution: [dict] Quantities of a solution, from solutionQuantities().
+
+    Return:
+        [bool] True if the lower bound is used.
+    """
+
+    entry, lower = solution['entry'], solution.get('entry_lower')
+
+    return (entry is not None) and (lower is not None) and entry['bound'] and lower['bound'] \
+        and (entry['apogee_dist'] >= MOON_REACH) and entryReliable(solution)
+
+
+
+def survivalAllows(survival):
+    """ Whether the path back from the entry interface is followed further than the survival test: unless the
+        object did not survive its previous perigee passage with no close lunar encounter and no tidal change
+        of the perigee which could have saved it within the last revolution.
+
+    Arguments:
+        survival: [dict] The survival test, from previousPerigee().
+
+    Return:
+        [bool] True if it is followed further.
+    """
+
+    return not ((survival['survived'] is False) and (not survival['lunar_close']) \
+        and (not tidalChange(survival)[0]))
+
+
+
+def backwardSurvival(fit, solution, keep_track=False):
+    """ The survival test of a solution, from the fitted state at the entry interface and, if it does not
+        allow the path to be followed further (see survivalAllows()), from the lower bound of the speed there
+        (see lowerBoundUsed()), as a natural object is possible if either is.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        solution: [dict] Quantities of the solution, from solutionQuantities().
+
+    Keyword arguments:
+        keep_track: [bool] Keep the propagated path. False by default.
+
+    Return:
+        [dict] The survival test from previousPerigee(), with the bound of the speed it is from 'bound'
+            ('upper' or 'lower'), or None if the orbit at the entry interface is unbound.
+    """
+
+    survival = entrySurvival(fit, solution['entry'], keep_track=keep_track)
+    if survival is None:
+        return None
+
+    survival['bound'] = 'upper'
+    if survivalAllows(survival) or (not lowerBoundUsed(solution)):
+        return survival
+
+    lower = entrySurvival(fit, solution['entry_lower'], keep_track=keep_track)
+    if (lower is not None) and survivalAllows(lower):
+        lower['bound'] = 'lower'
+        return lower
+
+    return survival
+
+
+
+def backwardEncounter(fit, solution, encounter_days, nominal_track=None):
+    """ The close encounters with the Moon of a solution, from the fitted state at the entry interface and
+        from the lower bound of the speed there (see lowerBoundUsed()). If either has a close encounter, the
+        one whose last close encounter is the most recent is taken, otherwise the one of the fitted state. The
+        lower bound is searched only if it can change the class: if the path of the fitted state has no close
+        encounter, or was unbound or beyond three Hill radii of the Earth before.
+
+    Arguments:
+        fit: [GeocentricFit] The fit.
+        solution: [dict] Quantities of the solution, from solutionQuantities().
+        encounter_days: [float] Time to propagate back (days), see moonEncounter().
+
+    Keyword arguments:
+        nominal_track: [tuple] The nominal backward path, see moonEncounter(). None by default.
+
+    Return:
+        [dict] The result of moonEncounter(), with the bound of the speed it is from 'bound' ('upper' or
+            'lower') and the closest approach and its days before the entry from each bound 'bounds', or None
+            without a state at the entry interface.
+    """
+
+    if solution['entry'] is None:
+        return None
+
+    encounters = [entryEncounter(fit, solution['entry'], encounter_days, nominal_track=nominal_track)]
+    encounters[0]['bound'] = 'upper'
+    upper = encounters[0]
+    if lowerBoundUsed(solution) and ((not (upper['close'] or upper['intersects'])) \
+        or upper['earlier_unbound']):
+        encounters.append(entryEncounter(fit, solution['entry_lower'], encounter_days, \
+            nominal_track=nominal_track))
+        encounters[1]['bound'] = 'lower'
+
+    return chooseEncounter(encounters)
+
+
+
+def chooseEncounter(encounters):
+    """ Choose the backward path of a solution from those of the bounds of the speed at the entry interface:
+        of those with a close encounter or an intersection with the Moon, the one whose last close encounter
+        is the most recent, otherwise the first one.
+
+    Arguments:
+        encounters: [list] Results of moonEncounter(), with the bound of each 'bound', the fitted state
+            first.
+
+    Return:
+        [dict] The chosen one, with the closest approach (lunar Hill radii), its days before the entry,
+            whether it is close and the reason of the stop of each bound 'bounds'.
+    """
+
+    bounds = {enc['bound']: (enc['min_lunar_hill'], enc['days_before_entry'], enc['close'], \
+        enc['end_reason']) for enc in encounters}
+
+    close = [enc for enc in encounters if enc['close'] or enc['intersects']]
+    encounter = min(close, key=lambda enc: enc['days_before_entry']) if close else encounters[0]
+    encounter['bounds'] = bounds
+
+    return encounter
+
+
+
 def survivalStatistics(runs):
     """ The survival tests of the Monte Carlo runs.
 
@@ -2285,7 +2552,9 @@ def classifySolution(solution, geocentric):
             2. The state at the entry interface cannot be used (see entryReliable()), so neither can the path
                back from it: an artificial re-entry if the orbit at the first observed point is LEO or MEO,
                otherwise undetermined.
-            3. The path back intersects the Moon: possible lunar ejecta.
+            3. The path back intersects the Moon, or its last close encounter with the Moon is within
+               ENCOUNTER_PRIORITY_N_HILL lunar Hill radii and more recent than any time the object was
+               unbound or beyond three Hill radii of the Earth: possible lunar ejecta.
             4. The path back was unbound or beyond three Hill radii of the Earth while the object was bound
                within three Hill radii at the entry (the capture criterion of Granvik et al. 2012), or it
                arrived from beyond three Hill radii within the last revolution: possible natural capture.
@@ -2335,13 +2604,21 @@ def classifySolution(solution, geocentric):
     arrived = (survival is not None) and (survival['end_reason'] == 'left_hill')
     passage = (survival is not None) and (survival['survived'] is not None)
 
+    # A close encounter after the arrival from beyond three Hill radii, on the path of the survival test
+    #   which ends at the arrival, or on the longer backward path
+    recent = (survival is not None) and (survival['moon_lunar_hill'] < ENCOUNTER_PRIORITY_N_HILL)
+    if (encounter is not None) and encounter['close'] \
+        and (encounter['min_lunar_hill'] < ENCOUNTER_PRIORITY_N_HILL):
+        recent = recent or (encounter['earlier_unbound_days'] is None) \
+            or (encounter['days_before_entry'] < encounter['earlier_unbound_days'])
+
     if not geocentric:
         cls = 'heliocentric'
 
     elif not reliable:
         cls = 'artificial_reentry' if orbit_class in ['LEO', 'MEO'] else 'undetermined'
 
-    elif intersects:
+    elif intersects or recent:
         cls = 'lunar_ejecta'
 
     elif captured or arrived:
@@ -2613,19 +2890,12 @@ def uncertaintyDiagnosis(geo_traj, nom, runs, class_fractions):
         tradeoffs.append("clock offsets spread {:.0f} ms ({:.1f} km along the track)".format( \
             1000*max(offset_sigma), max(offset_sigma)*nominal['first']['speed']))
 
-    # The error of the shape of the density profile, which the formal uncertainty does not have
     mc_speed = geo_traj.mc_sigma.get('entry', {}).get('speed')
-    formal_speed = geo_traj.formal_sigma.get('entry', {}).get('speed')
-    if geo_traj.density_shape_mc and (mc_speed is not None) and (formal_speed is not None) \
-        and (mc_speed > DIAGNOSIS_DENSITY_FACTOR*formal_speed):
-        tradeoffs.append("the MC spread of the {:.0f} km speed ({:.0f} m/s) is {:.0f} times the formal one " \
-            "({:.0f} m/s), from the error of the shape of the density profile".format(ENTRY_INTERFACE_HT, \
-            1000*mc_speed, mc_speed/formal_speed, 1000*formal_speed))
 
     # The extrapolation from the first observed point to the entry interface, with K held
     mc_first = geo_traj.mc_sigma.get('first', {}).get('speed')
     if (mc_speed is not None) and (mc_first is not None) \
-        and (mc_speed > DIAGNOSIS_DENSITY_FACTOR*mc_first):
+        and (mc_speed > DIAGNOSIS_SPREAD_FACTOR*mc_first):
         tradeoffs.append("the extrapolation to {:.0f} km takes the spread of the speed from {:.0f} m/s at " \
             "the first observed point to {:.0f} m/s".format(ENTRY_INTERFACE_HT, 1000*mc_first, 1000*mc_speed))
 
@@ -2643,8 +2913,6 @@ def uncertaintyDiagnosis(geo_traj, nom, runs, class_fractions):
         resolve.append("better timing")
     if any(['extrapolation' in t for t in tradeoffs]):
         resolve.append("an earlier first point (a higher start of the track)")
-    if any(['density profile' in t for t in tradeoffs]):
-        resolve.append("a better model of the air density above the first observed point")
 
     text = "MC runs split: " + ", ".join(["{:s} {:.0f}%".format(name, 100*frac) for name, frac in split])
     if drivers:
@@ -2970,10 +3238,14 @@ def interpretSolution(geo_traj):
     _set('stations_rejected', ", ".join(geo_traj.rejected_stations) or "none", "none rejected", \
         stations=geo_traj.rejected_stations)
 
+    # The decisions with the uncertainty of the density model, reported next to those of the measurements
+    density = densitySensitivity(geo_traj, nom['class'], flags)
+
     for name in flags:
         flags[name]['applies'] = flags[name]['state'] == 'applies'
         flags[name]['reason'] = ""
         flags[name]['diagnosis'] = None
+        flags[name]['density'] = density['flags'].get(name) if density is not None else None
 
     # Why the class or the flags are not decided
     diagnosis = None
@@ -3035,11 +3307,137 @@ def interpretSolution(geo_traj):
     if (cls == 'undetermined') and (diagnosis is not None):
         lines.append("Why: " + diagnosis['text'] + ".")
 
+    # The same with the uncertainty of the density model, which does not decide
+    if density is not None:
+        text = "With the density-model uncertainty ({:d} runs, not used for the decisions): {:.0f}% of the " \
+            "runs are {:s}".format(density['n_runs'], 100*density['class_fraction'], nom['class'])
+        if (cls != 'undetermined') and density['class_undetermined']:
+            text += " (the class would be undetermined)"
+        elif (cls == 'undetermined') and (not density['class_undetermined']):
+            text += " (the class would be decided)"
+        speed = [q for q in density['quantities'] if q['name'] == 'speed_entry']
+        if speed and (speed[0]['sigma'] is not None) and (speed[0]['sigma_density'] is not None):
+            text += "; the spread of the speed at {:.0f} km is {:.0f} m/s ({:.0f} m/s from the measurements " \
+                "alone)".format(ENTRY_INTERFACE_HT, 1000*speed[0]['sigma_density'], 1000*speed[0]['sigma'])
+        lines.append(text + ".")
+
     interpretation = {'class': cls, 'label': label, 'class_fraction': class_fraction, \
         'class_fractions': class_fractions, 'lines': lines, 'text': "\n".join(lines), 'values': values, \
-        'diagnosis': diagnosis}
+        'diagnosis': diagnosis, 'density': density}
 
     return interpretation, flags
+
+
+
+def densityState(fraction, applies_fraction=FLAG_APPLIES_FRACTION):
+    """ The state of a flag from the fraction of the runs which meet its criterion, for a flag which applies
+        at or above applies_fraction, see flagState().
+    """
+
+    if applies_fraction == FLAG_APPLIES_FRACTION:
+        return flagState(fraction)
+
+    return 'applies' if fraction > applies_fraction else 'does not apply'
+
+
+
+def densitySensitivity(geo_traj, nom_class, flags):
+    """ The decisions of the class and of the flags with the Monte Carlo runs of the density model, which
+        also change the shape of the air density profile (see GeocentricTrajectory.monteCarlo()), next to the
+        decisions of the runs of the measurements, which are the ones used.
+
+    Arguments:
+        geo_traj: [GeocentricTrajectory] The solved trajectory.
+        nom_class: [str] The class of the nominal solution, from classifySolution().
+        flags: [dict] The flags decided on the runs of the measurements, from interpretSolution().
+
+    Return:
+        [dict] The number of runs 'n_runs', the fractions of the classes 'class_fractions', the fraction of
+            the nominal class 'class_fraction' and whether the class would be undetermined 'class_undetermined',
+            the fractions of the runs bound at the first observed point 'bound_fraction_first' and at the entry
+            interface 'bound_fraction_entry', the flags 'flags' (by name: 'mc_fraction', None for the flags
+            decided otherwise, 'state' and 'text'), and the key quantities 'quantities' (a list of dicts with
+            'name', 'label', 'unit', 'scale', 'sigma' and 'sigma_density'). None without runs.
+    """
+
+    density = geo_traj.density_mc
+    results = geo_traj.mc_results_density
+    if (density is None) or (not results):
+        return None
+
+    routing = geo_traj.routing
+    first = geo_traj.nominal['first']
+    runs = [classifySolution(res, runGeocentric(res)) for res in results]
+
+    out = {'n_runs': len(runs), 'class_fractions': {name: float(np.mean([run['class'] == name \
+        for run in runs])) for name in INTERPRETATION_CLASSES}, \
+        'bound_fraction_first': 1.0 - density['unbound_fraction_first'], \
+        'bound_fraction_entry': 1.0 - density['unbound_fraction'], 'flags': {}}
+    out['class_fraction'] = out['class_fractions'][nom_class]
+    out['class_undetermined'] = (nom_class != 'heliocentric') and (out['class_fraction'] < SURVIVAL_AGREEMENT)
+
+    speed_sigma = density['sigma'].get('entry', {}).get('speed')
+
+    for name in flags:
+
+        fraction, state = None, None
+        if name in runs[0]['criteria']:
+            fraction = float(np.mean([run['criteria'][name] for run in runs]))
+            state = flagState(fraction)
+
+            # The global spread of the speed also makes the extrapolation uncertain
+            if (name == 'extrapolation_uncertain') and (speed_sigma is not None) \
+                and (speed_sigma > EXTRAPOLATION_MAX_SPEED_SIGMA):
+                state = 'applies'
+
+        elif (name == 'heliocentric_possible') and routing['geocentric']:
+            fraction = 1.0 - out['bound_fraction_entry']
+            state = densityState(fraction, applies_fraction=FLAG_NOT_FRACTION)
+
+        elif (name == 'geocentric_possible') and (not routing['geocentric']):
+            fraction = max(out['bound_fraction_entry'], out['bound_fraction_first'] if not first['bound'] \
+                else 0.0)
+            state = densityState(fraction, applies_fraction=FLAG_NOT_FRACTION)
+
+        elif name == 'poorly_constrained':
+            state = 'applies' if routing['geocentric'] and ((out['bound_fraction_entry'] \
+                < CONSTRAINED_BOUND_FRACTION) or ((speed_sigma is not None) \
+                and (speed_sigma > CONSTRAINED_SPEED_SIGMA))) else 'does not apply'
+
+        if state is None:
+            continue
+
+        text = "with the density-model uncertainty: "
+        if fraction is not None:
+            text += "{:.0f}% of the runs".format(100*fraction)
+        else:
+            text += state
+        if state == flags[name]['state']:
+            text += " (same decision)"
+        else:
+            text += " (decision would be {:s})".format(state)
+
+        out['flags'][name] = {'mc_fraction': fraction, 'state': state, 'text': text}
+
+    # The spreads of the key quantities with and without the density model
+    out['quantities'] = []
+    for name, epoch, key, label, unit, scale in [ \
+        ('speed_entry', 'entry', 'speed', "speed at {:.0f} km".format(ENTRY_INTERFACE_HT), "m/s", 1000.0), \
+        ('energy_first', 'first', 'energy', "energy at the first observed point", "km^2/s^2", 1.0), \
+        ('energy_entry', 'entry', 'energy', "energy at {:.0f} km".format(ENTRY_INTERFACE_HT), "km^2/s^2", \
+            1.0), \
+        ('apogee_entry', 'entry', 'apogee_ht', "apogee at {:.0f} km".format(ENTRY_INTERFACE_HT), "km", 1.0), \
+        ('apogee_previous', 'apogee', 'apogee_ht', "apogee at the previous apogee", "km", 1.0)]:
+
+        sigma = geo_traj.mc_sigma.get(epoch, {}).get(key)
+        sigma_density = density['sigma'].get(epoch, {}).get(key)
+        if (sigma is None) and (sigma_density is None):
+            continue
+
+        out['quantities'].append({'name': name, 'label': label, 'unit': unit, 'scale': scale, 'sigma': sigma, \
+            'sigma_density': sigma_density})
+
+    return out
 
 
 
@@ -3204,11 +3602,96 @@ class GeocentricUncertainties(object):
 
 
 
+def monteCarloStatistics(results, nominal, encounter_searched, survival_searched):
+    """ The statistics of a set of Monte Carlo runs: the spread of the reported quantities, the fractions of
+        the runs unbound, and the survival tests and the close encounters of the runs.
+
+    Arguments:
+        results: [list] Quantities of the runs, from monteCarloRun().
+        nominal: [dict] Quantities of the nominal solution, from solutionQuantities().
+        encounter_searched: [bool] The close encounters were searched for in the runs.
+        survival_searched: [bool] The survival test was done in the runs.
+
+    Return:
+        [dict] The standard deviations by epoch and of log10 K and the timing offsets 'sigma', the
+            GeocentricUncertainties 'uncertainties' (None without runs), the fractions of the runs unbound at
+            the first observed point 'unbound_fraction_first' and at the entry interface 'unbound_fraction'
+            (None without runs), 'survival_mc' from survivalStatistics() and 'encounter_mc' from
+            encounterStatistics().
+    """
+
+    out = {'sigma': {}, 'uncertainties': None, 'unbound_fraction_first': None, 'unbound_fraction': None, \
+        'survival_mc': None, 'encounter_mc': None}
+
+    if encounter_searched:
+        out['encounter_mc'] = encounterStatistics([res['encounter'] for res in results if 'encounter' in res])
+
+    # Each run with a bound state at the entry interface has its own survival test, also when the nominal
+    #   state is unbound
+    if survival_searched:
+        out['survival_mc'] = survivalStatistics([res['survival'] for res in results \
+            if res.get('survival') is not None])
+
+    if not results:
+        return out
+
+    out['unbound_fraction_first'] = float(np.mean([not res['first']['bound'] for res in results]))
+
+    # Runs whose path does not reach the entry interface or diverged on the way count as unbound there, as the
+    #   propagation back through the air only adds energy
+    out['unbound_fraction'] = float(np.mean([(res['entry'] is None) or (not res['entry']['bound']) \
+        for res in results]))
+
+    # Standard deviations, circular for the angles, and the 95% confidence intervals around the nominal values
+    sigma = out['sigma']
+    uncertainties = GeocentricUncertainties()
+    for epoch in ['first', 'entry', 'apogee', 'last', 'lowest']:
+        sigma[epoch] = {}
+        runs = [res[epoch] for res in results if res.get(epoch) is not None]
+        if (len(runs) < 2) or (nominal.get(epoch) is None):
+            continue
+
+        for key in REPORT_KEYS:
+            values = np.array([run[key] for run in runs if run.get(key) is not None], dtype=float)
+            if len(values) < 2:
+                continue
+            if key in ANGLE_KEYS:
+                sigma[epoch][key] = float(np.degrees(scipy.stats.circstd(np.radians(values))))
+            else:
+                sigma[epoch][key] = float(np.std(values))
+
+            nominal_value = nominal[epoch].get(key)
+            if nominal_value is not None:
+                uncertainties.add(epoch + '_' + key, values, nominal_value, key in ANGLE_KEYS)
+
+        # The state vector, in the inertial frame of date
+        for name, vect in [('pos', 'xyz'), ('vel', 'xyz')]:
+            comps = np.array([run[name] for run in runs])
+            for j, axis in enumerate(vect):
+                unc_name = '{:s}_{:s}{:s}'.format(epoch, 'v' if name == 'vel' else '', axis)
+                uncertainties.add(unc_name, comps[:, j], nominal[epoch][name][j], False)
+
+    # Spread of the logarithm of the ballistic coefficients
+    log_coeffs = np.log10(np.array([res['coeffs'] for res in results]))
+    sigma['log_coeffs'] = [float(x) for x in np.std(log_coeffs, axis=0)]
+    for i in range(log_coeffs.shape[1]):
+        uncertainties.add('coeff_{:d}'.format(i), 10**log_coeffs[:, i], nominal['coeffs'][i], False)
+
+    # The timing offsets of the stations
+    offsets = np.array([res['offsets'] for res in results])
+    sigma['offsets'] = [float(x) for x in np.std(offsets, axis=0)]
+
+    out['uncertainties'] = uncertainties
+
+    return out
+
+
+
 class GeocentricTrajectory(object):
     def __init__(self, traj, mc_runs=MC_RUNS, cores=1, find_apogee=True, atmosphere=None, \
         exclude_stations=None, drag_models=None, density_along_track=True, clock_sigma=CLOCK_SIGMA, \
-        fit_offsets=True, include_ignored=None, density_shape_mc=True, find_encounters=True, \
-        encounter_days=ENCOUNTER_DAYS, find_survival=True, verbose=True):
+        fit_offsets=True, include_ignored=None, density_shape_mc=True, mc_runs_density=None, \
+        find_encounters=True, encounter_days=ENCOUNTER_DAYS, find_survival=True, verbose=True):
         """ Solver of the trajectory of an object bound to the Earth: a path propagated under the gravity of
             the Earth and the drag of the air is fitted to the lines of sight, starting from the straight-line
             solution, with the drag model chosen by the Bayesian information criterion. The orbit is given at
@@ -3235,8 +3718,11 @@ class GeocentricTrajectory(object):
             fit_offsets: [bool] Fit the timing offsets of the stations. True by default.
             include_ignored: [bool] Also use the stations and points the straight-line solver ignored. None by
                 default, in which case they are used for tracks longer than LONG_TRACK_DURATION.
-            density_shape_mc: [bool] Change the shape of the air density profile in each Monte Carlo run.
-                True by default.
+            density_shape_mc: [bool] Also make a set of Monte Carlo runs which change the shape of the air
+                density profile, the uncertainty of the density model, reported separately from the runs of
+                the measurements, which decide the flags. True by default.
+            mc_runs_density: [int] Number of the Monte Carlo runs of the density model. None by default, in
+                which case it is mc_runs.
             find_encounters: [bool] Search for close encounters with the Moon before the entry. True by
                 default.
             encounter_days: [float] Longest time to propagate back for the close encounters (days).
@@ -3268,7 +3754,10 @@ class GeocentricTrajectory(object):
         self.fit = None
         self.nominal = None
         self.formal_sigma = {}
+        self.mc_runs_density = mc_runs_density
         self.mc_results = []
+        self.mc_results_density = []
+        self.density_mc = None
         self.mc_sigma = {}
         self.unbound_fraction = None
         self.unbound_fraction_first = None
@@ -3606,23 +4095,46 @@ class GeocentricTrajectory(object):
 
 
 
+    def densityRuns(self):
+        """ The number of the Monte Carlo runs which also change the shape of the air density profile. """
+
+        if (not self.density_shape_mc) or (self.mc_runs <= 0):
+            return 0
+
+        if self.mc_runs_density is None:
+            return self.mc_runs
+
+        return max(int(self.mc_runs_density), 0)
+
+
+
     def monteCarlo(self):
-        """ Run the Monte Carlo runs and compute the spread of the quantities. """
+        """ Run the Monte Carlo runs and compute the spread of the quantities. The runs of the measurements
+            resample the directions with the noise of each station and decide the flags. The runs of the
+            density model also change the shape of the air density profile, the uncertainty of the density
+            model, and are reported separately. They take the seeds of the measurement runs, so each differs
+            from its measurement run only by the error of the density shape.
+        """
 
         if self.mc_runs <= 0:
             return
 
         t_first, t_last = self.observedTimeRange()
-        shape_ref_ht = self.shapeReferenceHeight() if self.density_shape_mc else None
+        n_density = self.densityRuns()
+        shape_ref_ht = self.shapeReferenceHeight() if n_density > 0 else None
 
         encounter = None
         if self.encounter is not None:
             encounter = (self.encounter_days, self.encounter['track'])
 
-        args = [(self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, \
-            self.fit.ablation_shape, self.fit.fit_offsets, self.fit.params, self.fit.station_sigma, seed, \
-            self.find_apogee and self.propagated_back, t_first, t_last, shape_ref_ht, encounter, \
-            self.find_survival) for seed in range(self.mc_runs)]
+        args = []
+        for seed, ref_ht in [(seed, None) for seed in range(self.mc_runs)] \
+            + [(seed, shape_ref_ht) for seed in range(n_density)]:
+
+            args.append((self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, \
+                self.fit.ablation_shape, self.fit.fit_offsets, self.fit.params, self.fit.station_sigma, seed, \
+                self.find_apogee and self.propagated_back, t_first, t_last, ref_ht, encounter, \
+                self.find_survival))
 
         if self.cores > 1:
             with multiprocessing.get_context('spawn').Pool(self.cores) as pool:
@@ -3630,67 +4142,28 @@ class GeocentricTrajectory(object):
         else:
             results = [monteCarloRun(arg) for arg in args]
 
-        self.mc_results = [res for res in results if res is not None]
+        self.mc_results = [res for res in results[:self.mc_runs] if res is not None]
+        self.mc_results_density = [res for res in results[self.mc_runs:] if res is not None]
         self.log("Monte Carlo: {:d} of {:d} runs succeeded".format(len(self.mc_results), self.mc_runs))
+        if n_density > 0:
+            self.log("Monte Carlo of the density model: {:d} of {:d} runs succeeded".format( \
+                len(self.mc_results_density), n_density))
 
-        if self.encounter is not None:
-            self.encounter_mc = encounterStatistics([res['encounter'] for res in self.mc_results \
-                if 'encounter' in res])
+        stats = monteCarloStatistics(self.mc_results, self.nominal, self.encounter is not None, \
+            self.find_survival)
+        self.encounter_mc = stats['encounter_mc']
+        self.survival_mc = stats['survival_mc']
+        self.unbound_fraction_first = stats['unbound_fraction_first']
+        self.unbound_fraction = stats['unbound_fraction']
+        self.mc_sigma = stats['sigma']
+        self.uncertainties = stats['uncertainties']
 
-        # Each run with a bound state at the entry interface has its own survival test, also when the nominal
-        #   state is unbound
-        if self.find_survival:
-            self.survival_mc = survivalStatistics([res['survival'] for res in self.mc_results \
-                if res.get('survival') is not None])
-        if not self.mc_results:
-            return
-
-        self.unbound_fraction_first = float(np.mean([not res['first']['bound'] for res in self.mc_results]))
-
-        # Runs whose path does not reach the entry interface or diverged on the way count as unbound there,
-        #   as the propagation back through the air only adds energy
-        self.unbound_fraction = float(np.mean([(res['entry'] is None) or (not res['entry']['bound']) \
-            for res in self.mc_results]))
-
-        # Standard deviations, circular for the angles, and the 95% confidence intervals around the nominal
-        #   values
-        self.uncertainties = GeocentricUncertainties()
-        for epoch in ['first', 'entry', 'apogee', 'last', 'lowest']:
-            self.mc_sigma[epoch] = {}
-            runs = [res[epoch] for res in self.mc_results if res.get(epoch) is not None]
-            if (len(runs) < 2) or (self.nominal.get(epoch) is None):
-                continue
-
-            for key in REPORT_KEYS:
-                values = np.array([run[key] for run in runs if run.get(key) is not None], dtype=float)
-                if len(values) < 2:
-                    continue
-                if key in ANGLE_KEYS:
-                    self.mc_sigma[epoch][key] = float(np.degrees(scipy.stats.circstd(np.radians(values))))
-                else:
-                    self.mc_sigma[epoch][key] = float(np.std(values))
-
-                nominal_value = self.nominal[epoch].get(key)
-                if nominal_value is not None:
-                    self.uncertainties.add(epoch + '_' + key, values, nominal_value, key in ANGLE_KEYS)
-
-            # The state vector, in the inertial frame of date
-            for name, vect in [('pos', 'xyz'), ('vel', 'xyz')]:
-                comps = np.array([run[name] for run in runs])
-                for j, axis in enumerate(vect):
-                    unc_name = '{:s}_{:s}{:s}'.format(epoch, 'v' if name == 'vel' else '', axis)
-                    self.uncertainties.add(unc_name, comps[:, j], self.nominal[epoch][name][j], False)
-
-        # Spread of the logarithm of the ballistic coefficients
-        log_coeffs = np.log10(np.array([res['coeffs'] for res in self.mc_results]))
-        self.mc_sigma['log_coeffs'] = [float(x) for x in np.std(log_coeffs, axis=0)]
-        for i in range(log_coeffs.shape[1]):
-            self.uncertainties.add('coeff_{:d}'.format(i), 10**log_coeffs[:, i], self.nominal['coeffs'][i], \
-                False)
-
-        # The timing offsets of the stations
-        offsets = np.array([res['offsets'] for res in self.mc_results])
-        self.mc_sigma['offsets'] = [float(x) for x in np.std(offsets, axis=0)]
+        self.density_mc = None
+        if n_density > 0:
+            self.density_mc = monteCarloStatistics(self.mc_results_density, self.nominal, \
+                self.encounter is not None, self.find_survival)
+            self.density_mc['n_runs'] = len(self.mc_results_density)
+            self.density_mc['n_requested'] = n_density
 
 
 
@@ -3745,9 +4218,8 @@ class GeocentricTrajectory(object):
         self.propagated_back = True
         if self.find_survival and (entry is not None) and entry['bound']:
             self.log("Survival test of the previous perigee passage...")
-            self.survival = entrySurvival(self.fit, entry, keep_track=True)
-            if (self.survival is not None) and (self.survival['survived'] is False) \
-                and (not self.survival['lunar_close']) and (not tidalChange(self.survival)[0]):
+            self.survival = backwardSurvival(self.fit, self.nominal, keep_track=True)
+            if (self.survival is not None) and (not survivalAllows(self.survival)):
                 self.propagated_back = False
                 self.log("  the previous perigee passage went down to {:.0f} km, not propagated further " \
                     "back" \
@@ -3765,7 +4237,7 @@ class GeocentricTrajectory(object):
         self.encounter = None
         if self.find_encounters and self.propagated_back and (entry is not None):
             self.log("Searching for close encounters with the Moon...")
-            self.encounter = entryEncounter(self.fit, entry, self.encounter_days)
+            self.encounter = backwardEncounter(self.fit, self.nominal, self.encounter_days)
 
         self.log("Monte Carlo runs...")
         self.monteCarlo()
@@ -4077,6 +4549,8 @@ class GeocentricTrajectory(object):
             'mc_sigma': self.mc_sigma,
             'mc_runs': len(self.mc_results),
             'mc_runs_requested': self.mc_runs,
+            'density_mc': {key: value for key, value in self.density_mc.items() if key != 'uncertainties'} \
+                if getattr(self, 'density_mc', None) is not None else None,
             'unbound_fraction': self.unbound_fraction,
             'unbound_fraction_first': self.unbound_fraction_first,
             'observed_beg': _state(self.nominal['first']),
@@ -4108,11 +4582,18 @@ class GeocentricTrajectory(object):
             return valueFormat(value_format, value, unc_format, unc.get(name) if unc is not None else None, \
                 name)
 
+        # The formal uncertainty, and the spread with the uncertainty of the density model
+        density_sigma = rep['density_mc']['sigma'] if rep['density_mc'] is not None else {}
+
         def _formal(epoch, key, unc_format):
+            text = ""
             sigma = rep['formal_sigma'].get(epoch, {}).get(key)
-            if sigma is None:
-                return ""
-            return " (formal +/- " + unc_format.format(sigma) + ")"
+            if sigma is not None:
+                text += " (formal +/- " + unc_format.format(sigma) + ")"
+            sigma = density_sigma.get(epoch, {}).get(key)
+            if sigma is not None:
+                text += " (density model +/- " + unc_format.format(sigma) + ")"
+            return text
 
         lines = []
 
@@ -4144,6 +4625,10 @@ class GeocentricTrajectory(object):
                 else:
                     lines.append("  [ ] {:s}: no ({:s}{:s})".format(flag['title'], flag['short'], fraction))
 
+                # The same decision with the uncertainty of the density model
+                if flag.get('density') is not None:
+                    lines.append("      " + flag['density']['text'])
+
             # Why the undetermined ones are not decided, the drivers ranked by how close they are to the
             #   boundary of the decision
             diagnosis = rep['interpretation'].get('diagnosis')
@@ -4152,6 +4637,10 @@ class GeocentricTrajectory(object):
         lines.append("Flags apply if >= {:.0f}% of the MC runs meet the criterion, do not apply if <= " \
             "{:.0f}%, and are undetermined in between.".format(100*FLAG_APPLIES_FRACTION, \
             100*FLAG_NOT_FRACTION))
+        if rep['density_mc'] is not None:
+            lines.append("The MC runs of the flags resample the measurements. The lines 'with the " \
+                "density-model uncertainty' give the decision of the runs which also change the shape of the " \
+                "air density profile, which is not used.")
         lines.append("")
 
         interp = rep['interpretation']
@@ -4181,11 +4670,15 @@ class GeocentricTrajectory(object):
         lines.append("Uncertainties type:")
         if rep['mc_runs'] > 0:
             lines.append(" Monte Carlo, {:d} of {:d} runs, the measurements resampled with the noise of " \
-                "each station along and across the motion{:s}; the number after +/- is the 1 sigma spread " \
+                "each station along and across the motion; the number after +/- is the 1 sigma spread " \
                 "and the brackets the {:d}% confidence interval of the runs".format(rep['mc_runs'], \
-                rep['mc_runs_requested'], ", and an error of the shape of the air density profile ({:.0f}% " \
-                "per 20 km of height)".format(100*DENSITY_SHAPE_SIGMA) if self.density_shape_mc else "", \
-                unc.ci if unc is not None else 95))
+                rep['mc_runs_requested'], unc.ci if unc is not None else 95))
+            if rep['density_mc'] is not None:
+                lines.append(" Density model: {:d} of {:d} more runs also change the shape of the air " \
+                    "density profile ({:.0f}% per 20 km of height), the uncertainty of the density model; their " \
+                    "spread is given as 'density model +/-' and their decisions separately, they do not " \
+                    "decide the flags".format(rep['density_mc']['n_runs'], rep['density_mc']['n_requested'], \
+                    100*DENSITY_SHAPE_SIGMA))
         else:
             lines.append(" Formal only, no Monte Carlo runs")
         lines.append("")
@@ -4309,6 +4802,12 @@ class GeocentricTrajectory(object):
             extra.append("  Escape speed = {:.4f} km/s, the speed is {:.4f} km/s ({:.2f}%) {:s} it".format( \
                 deficit['escape'], abs(deficit['below']), 100*abs(deficit['fraction']), "below" \
                 if deficit['below'] > 0 else "above"))
+            lower = self.nominal.get('entry_lower')
+            if lower is not None:
+                extra.append("  Lower bound, without the drag above the first observed point: speed {:.4f} " \
+                    "km/s, apogee {:s}{:s}".format(lower['speed'], "unbound" if lower['apogee_ht'] is None \
+                    else "{:,.0f} km".format(lower['apogee_ht']), " (also used for the path back)" \
+                    if lowerBoundUsed(self.nominal) else ""))
             lines += self.epochLines(rep, 'entry', title, _value, _formal, extra=extra)
 
         lines += self.survivalLines(rep)
@@ -4403,9 +4902,7 @@ class GeocentricTrajectory(object):
             if interp['class_fractions'] is not None:
                 lines.append("  Classes: " + ", ".join(["{:s} {:.0f}%".format(name, 100*frac) for name, frac \
                     in interp['class_fractions'].items() if frac > 0]))
-            if self.density_shape_mc:
-                lines.append("  The density profile shape changes by e*(h - h_mid)/20 km, e ~ N(0, " \
-                    "{:.2f}), in each run".format(DENSITY_SHAPE_SIGMA))
+            lines += self.densityLines(rep)
             if rep['drag_model'] in ABLATION_SHAPES:
                 lines.append("  Every other run changes K along the track in the other shape (log-linear " \
                     "or linear)")
@@ -4500,6 +4997,46 @@ class GeocentricTrajectory(object):
         lines.append(reportFooter(getattr(self, 'solved_time', None)).rstrip("\n"))
 
         return "\n".join(lines) + "\n"
+
+
+
+    def densityLines(self, rep):
+        """ The lines of the report on the Monte Carlo runs of the density model, which also change the shape
+            of the air density profile: the spreads of the key quantities and the fractions of the runs, next
+            to those of the runs of the measurements.
+
+        Arguments:
+            rep: [dict] The values, from reportDict().
+
+        Return:
+            [list] Lines of the report.
+        """
+
+        density = rep['density_mc']
+        if density is None:
+            return []
+
+        sensitivity = rep['interpretation'].get('density')
+        lines = ["  With the density-model uncertainty ({:d} of {:d} runs, the density profile shape changes by " \
+            "e*(h - h_mid)/20 km, e ~ N(0, {:.2f}), not used for the decisions):".format(density['n_runs'], \
+            density['n_requested'], DENSITY_SHAPE_SIGMA)]
+        if density['unbound_fraction'] is not None:
+            text = "    Unbound: {:.0f}% at the first observed point, {:.0f}% at the entry interface".format( \
+                100*density['unbound_fraction_first'], 100*density['unbound_fraction'])
+            if rep['unbound_fraction'] is not None:
+                text += " (measurements alone: {:.0f}%, {:.0f}%)".format(100*rep['unbound_fraction_first'], \
+                    100*rep['unbound_fraction'])
+            lines.append(text)
+        if sensitivity is not None:
+            for quantity in sensitivity['quantities']:
+                values = ["None" if sigma is None else "{:,.4g}".format(quantity['scale']*sigma) \
+                    for sigma in [quantity['sigma_density'], quantity['sigma']]]
+                lines.append("    Spread of the {:s}: {:s} {:s} (measurements alone: {:s})".format( \
+                    quantity['label'], values[0], quantity['unit'], values[1]))
+            lines.append("    Classes: " + ", ".join(["{:s} {:.0f}%".format(name, 100*frac) for name, frac \
+                in sensitivity['class_fractions'].items() if frac > 0]))
+
+        return lines
 
 
 
@@ -4621,6 +5158,9 @@ class GeocentricTrajectory(object):
             'moon': "at the surface of the Moon", 'limit': "at the time limit"}
         lines.append("  Propagated back {:.2f} days, stopped {:s}".format(survival['span_days'], \
             reasons[survival['end_reason']]))
+        if survival.get('bound') == 'lower':
+            lines.append("  From the lower bound of the speed at {:.0f} km (no drag above the first observed " \
+                "point), as the fitted state did not survive".format(ENTRY_INTERFACE_HT))
 
         if survival['min_ht'] is not None:
             text = "  Lowest height of the passage = {:,.1f} km".format(survival['min_ht'])
@@ -4709,8 +5249,9 @@ class GeocentricTrajectory(object):
             [list] Lines of the report.
         """
 
-        end_reasons = {'left_hill': "until the object left 3 Earth Hill radii", \
-            'atmosphere': "until the path re-entered the atmosphere", \
+        end_reasons = {'left_hill': "until the object went beyond {:.0f} Earth Hill radii".format( \
+            ENCOUNTER_FAR_HILL), \
+            'atmosphere': "until the path went below {:.0f} km at an earlier perigee".format(SURVIVAL_MIN_HT), \
             'moon': "to the surface of the Moon (a possible lunar origin)", 'limit': "to the time limit", \
             'one_revolution': "over one revolution, as the apogee is far below the Moon"}
 
@@ -4727,8 +5268,9 @@ class GeocentricTrajectory(object):
 
         # One line to find the objects by
         if encounter['close']:
-            lines.append("CLOSE ENCOUNTER: Moon, {:.3f} lunar Hill radii, {:.2f} days before entry{:s}" \
-                .format(encounter['min_lunar_hill'], encounter['days_before_entry'], mc_close))
+            lines.append("CLOSE ENCOUNTER: Moon, {:.3f} lunar Hill radii, {:.2f} days before entry (the last " \
+                "one, of {:d}){:s}".format(encounter['min_lunar_hill'], encounter['days_before_entry'], \
+                encounter.get('n_close', 1), mc_close))
         else:
             lines.append("CLOSE ENCOUNTER: none, closest approach to the Moon {:.2f} lunar Hill radii{:s}" \
                 .format(encounter['min_lunar_hill'], mc_close))
@@ -4738,13 +5280,33 @@ class GeocentricTrajectory(object):
             lines.append("INTERSECTS THE MOON: {:s}, {:.3f} lunar radii{:s}".format( \
                 "yes" if encounter['intersects'] else "no", encounter['min_lunar_radii'], mc_intersects))
 
-        lines.append(("    Closest approach to the Moon: {:.0f} km = {:.2f} lunar radii = {:.3f} lunar " \
-            + "Hill radii (R_H = {:.0f} km)").format(encounter['min_distance'], \
-            encounter['min_lunar_radii'], encounter['min_lunar_hill'], LUNAR_HILL_RADIUS))
+        lines.append(("    {:s}: {:.0f} km = {:.2f} lunar radii = {:.3f} lunar Hill radii (R_H = {:.0f} " \
+            + "km)").format("Last close encounter" if encounter['close'] else "Closest approach to the Moon", \
+            encounter['min_distance'], encounter['min_lunar_radii'], encounter['min_lunar_hill'], \
+            LUNAR_HILL_RADIUS))
         lines.append("    At {:s} UTC, {:.3f} days before entry, speed relative to the Moon {:.3f} km/s" \
             .format(jd2Date(encounter['jd'], dt_obj=True).strftime("%Y-%m-%d %H:%M:%S"), \
             encounter['days_before_entry'], \
             encounter['rel_speed']))
+        if 'closest_lunar_hill' in encounter:
+            lines.append("    Closest approach of the whole path: {:.3f} lunar Hill radii, {:.2f} days before " \
+                "entry".format(encounter['closest_lunar_hill'], encounter['closest_days_before_entry']))
+        if encounter.get('passages'):
+            lines.append("    Passed through the upper air at earlier perigees (days before entry, lowest " \
+                "height): " + ", ".join(["{:.2f} d at {:.0f} km".format(days, ht) for days, ht \
+                in encounter['passages']]))
+
+        # The two bounds of the speed at the entry interface
+        bounds = encounter.get('bounds', {})
+        if len(bounds) > 1:
+            for name, text in [('upper', "fitted state (upper bound of the speed, K held above the first " \
+                "observed point)"), ('lower', "lower bound of the speed (no drag above the first observed " \
+                "point)")]:
+                hill, days, close, reason = bounds[name]
+                lines.append("    From the {:s}: {:s} {:.3f} lunar Hill radii, {:.2f} days before entry, " \
+                    "stopped {:s}".format(text, "last close encounter" if close else "closest approach", hill, \
+                    days, reason))
+            lines.append("    Reported: the one from the {:s} bound".format(encounter['bound']))
 
         if encounter_mc is not None:
             lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} runs" \
@@ -5030,6 +5592,12 @@ if __name__ == "__main__":
     arg_parser.add_argument('-r', '--mcruns', metavar='MC_RUNS', type=int, default=MC_RUNS, \
         help="Number of Monte Carlo runs. {:d} by default.".format(MC_RUNS))
 
+    arg_parser.add_argument('--densityruns', metavar='DENSITY_RUNS', type=int, default=None, \
+        help="Number of the Monte Carlo runs of the density model, which also change the shape of the air density profile and are reported separately. As many as the Monte Carlo runs by default.")
+
+    arg_parser.add_argument('--nodensitymc', action='store_true', \
+        help="Do not make the Monte Carlo runs of the density model.")
+
     arg_parser.add_argument('-c', '--cores', metavar='CORES', type=int, default=1, \
         help="Number of processes of the Monte Carlo runs. 1 by default.")
 
@@ -5037,7 +5605,7 @@ if __name__ == "__main__":
         help="Do not propagate back to the previous apogee.")
 
     arg_parser.add_argument('--encounterdays', metavar='DAYS', type=float, default=ENCOUNTER_DAYS, \
-        help="Longest time to propagate back to search for close encounters with the Moon (days). The search also stops when the object leaves 3 Earth Hill radii. {:.0f} days by default.".format(ENCOUNTER_DAYS))
+        help="Time to propagate back to search for close encounters with the Moon (days), twice that if none was found by then. The search also stops when the object goes beyond {:.0f} Earth Hill radii. {:.0f} days by default.".format(ENCOUNTER_FAR_HILL, ENCOUNTER_DAYS))
 
     arg_parser.add_argument('--noencounters', action='store_true', \
         help="Do not search for close encounters with the Moon.")
@@ -5079,7 +5647,8 @@ if __name__ == "__main__":
         find_apogee=(not cml_args.noapogee), exclude_stations=cml_args.exclude, \
         drag_models=cml_args.dragmodels, clock_sigma=cml_args.clocksigma, \
         fit_offsets=(not cml_args.holdclocks), find_encounters=(not cml_args.noencounters), \
-        encounter_days=cml_args.encounterdays, find_survival=(not cml_args.nosurvival)).run()
+        encounter_days=cml_args.encounterdays, find_survival=(not cml_args.nosurvival), \
+        density_shape_mc=(not cml_args.nodensitymc), mc_runs_density=cml_args.densityruns).run()
 
     # Write the report next to the input
     output_dir = cml_args.output

@@ -779,9 +779,43 @@ def propagatorFit(jd_ref):
         [SimpleNamespace] The stand-in, with the attributes of a fit which the backward propagations use.
     """
 
-    return types.SimpleNamespace(measurements=types.SimpleNamespace(jd_ref=jd_ref), params=None, \
+    return types.SimpleNamespace(measurements=types.SimpleNamespace(jd_ref=jd_ref), params=None, j4=True, \
         propagator=lambda params, third_bodies=False: GeocentricPropagator(third_bodies=third_bodies, \
         jd_ref=jd_ref))
+
+
+
+def entryOnOrbit(apogee_ht, perigee_ht, jd=JD_ENTRY):
+    """ The state at the entry interface on the way down of an orbit with the given apogee and perigee heights
+        above a sphere of the mean radius of the Earth, in the plane of the equator.
+
+    Arguments:
+        apogee_ht: [float] Height of the apogee (km).
+        perigee_ht: [float] Height of the perigee (km), below the entry interface.
+
+    Keyword arguments:
+        jd: [float] Julian date, for the height of the entry interface above the ellipsoid. JD_ENTRY by
+            default.
+
+    Return:
+        (pos, vel): [ndarray] Position (km) and velocity (km/s).
+    """
+
+    r_a, r_p = R_MEAN_EARTH + apogee_ht, R_MEAN_EARTH + perigee_ht
+    a = 0.5*(r_a + r_p)
+    e = (r_a - r_p)/(r_a + r_p)
+    p = a*(1 - e**2)
+
+    # The point at the height of the entry interface before the perigee
+    r = np.linalg.norm(geo2Cartesian(0.0, 0.0, 1000.0*ENTRY_INTERFACE_HT, jd))/1000.0
+    true_anomaly = -np.arccos((p/r - 1)/e)
+
+    pos = r*np.array([np.cos(true_anomaly), np.sin(true_anomaly), 0.0])
+    radial = np.sqrt(GM_EARTH/p)*e*np.sin(true_anomaly)
+    transverse = np.sqrt(GM_EARTH/p)*(1 + e*np.cos(true_anomaly))
+    vel = radial*pos/r + transverse*np.array([-np.sin(true_anomaly), np.cos(true_anomaly), 0.0])
+
+    return pos, vel
 
 
 

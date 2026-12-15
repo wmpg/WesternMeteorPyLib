@@ -8,53 +8,14 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
-import numpy as np
-
-from wmpl.Trajectory.GeocentricForces import GM_EARTH
-from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, FLAG_TITLES, SURVIVAL_MIN_HT, \
-    GeocentricTrajectory, apogeeClass, classifySolution, flagState, previousPerigee, stateQuantities
-from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, makeDecay, \
+from wmpl.Trajectory.GeocentricTrajectory import FLAG_TITLES, SURVIVAL_MIN_HT, GeocentricTrajectory, \
+    apogeeClass, classifySolution, flagState, lowerBoundUsed, previousPerigee, stateQuantities
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, makeDecay, \
     makeInterpretationCase, observeReentry, propagatorFit
-from wmpl.Utils.TrajConversions import geo2Cartesian
 
 
 # Julian date of the tests
 JD_TEST = 2460600.25
-
-# Mean radius of the Earth used to set up the orbits (km)
-R_EARTH = 6371.0
-
-
-
-def entryOnOrbit(apogee_ht, perigee_ht):
-    """ The state at the entry interface on the way down of an orbit with the given apogee and perigee heights
-        above a sphere, in the plane of the equator.
-
-    Arguments:
-        apogee_ht: [float] Height of the apogee (km).
-        perigee_ht: [float] Height of the perigee (km), below the entry interface.
-
-    Return:
-        (pos, vel): [ndarray] Position (km) and velocity (km/s).
-    """
-
-    r_a, r_p = R_EARTH + apogee_ht, R_EARTH + perigee_ht
-    a = 0.5*(r_a + r_p)
-    e = (r_a - r_p)/(r_a + r_p)
-    p = a*(1 - e**2)
-
-    # The point at the height of the entry interface before the perigee
-    r = np.linalg.norm(geo2Cartesian(0.0, 0.0, 1000.0*ENTRY_INTERFACE_HT, JD_TEST))/1000.0
-    true_anomaly = -np.arccos((p/r - 1)/e)
-
-    pos = r*np.array([np.cos(true_anomaly), np.sin(true_anomaly), 0.0])
-    radial = np.sqrt(GM_EARTH/p)*e*np.sin(true_anomaly)
-    transverse = np.sqrt(GM_EARTH/p)*(1 + e*np.cos(true_anomaly))
-    vel = radial*pos/r + transverse*np.array([-np.sin(true_anomaly), np.cos(true_anomaly), 0.0])
-
-    return pos, vel
-
-
 
 def testDecayingOrbitsSurviveThePreviousPerigee():
     """ A decaying low orbit and a decaying transfer orbit passed their previous perigee at about 110 km, so
@@ -64,7 +25,7 @@ def testDecayingOrbitsSurviveThePreviousPerigee():
     fit = propagatorFit(JD_TEST)
 
     for apogee_ht, orbit_class in [(200.0, 'LEO'), (36000.0, 'HEO/GTO')]:
-        pos, vel = entryOnOrbit(apogee_ht, 110.0)
+        pos, vel = entryOnOrbit(apogee_ht, 110.0, JD_TEST)
         survival = previousPerigee(fit, 0.0, pos, vel)
 
         assert survival['survived'] and (survival['end_reason'] == 'atmosphere')
@@ -99,11 +60,13 @@ def testRulesOfTheInterpretation():
     """
 
     def _state(apogee_ht, perigee_ht):
-        return stateQuantities(*entryOnOrbit(apogee_ht, perigee_ht), JD_TEST)
+        return stateQuantities(*entryOnOrbit(apogee_ht, perigee_ht, JD_TEST), JD_TEST)
 
-    def _survival(min_ht, end_reason='atmosphere', lunar_close=False):
+    def _survival(min_ht, end_reason='atmosphere', lunar_close=False, moon_hill=None):
+        if moon_hill is None:
+            moon_hill = 2.0 if lunar_close else 10.0
         return {'end_reason': end_reason, 'survived': None if min_ht is None else min_ht >= SURVIVAL_MIN_HT, \
-            'min_ht': min_ht, 'perigee_change': 1.0, 'lunar_close': lunar_close}
+            'min_ht': min_ht, 'perigee_change': 1.0, 'lunar_close': lunar_close, 'moon_lunar_hill': moon_hill}
 
     leo = _state(400.0, 50.0)
     assert classified(leo, leo, _survival(50.0))['class'] == 'artificial_deorbit'
@@ -131,6 +94,21 @@ def testRulesOfTheInterpretation():
 
     assert classified(far, far, _survival(None, end_reason='moon'))['class'] == 'lunar_ejecta'
     assert classified(far, far, _survival(None, end_reason='left_hill'))['class'] == 'natural_capture'
+
+    # A close encounter within a lunar Hill radius after the arrival from beyond three Hill radii of the
+    #   Earth makes it lunar ejecta, a wider one is part of a capture
+    arrived = _survival(None, end_reason='left_hill', lunar_close=True, moon_hill=0.5)
+    assert classified(far, far, arrived)['class'] == 'lunar_ejecta'
+    arrived = _survival(None, end_reason='left_hill', lunar_close=True, moon_hill=2.0)
+    assert classified(far, far, arrived)['class'] == 'natural_capture'
+
+    # The same on the longer path back: the last close encounter is more recent than the time the object was
+    #   last unbound, or older than it
+    encounter = {'intersects': False, 'close': True, 'min_lunar_hill': 0.5, 'days_before_entry': 10.0, \
+        'earlier_unbound': True, 'earlier_unbound_days': 50.0}
+    assert classified(far, far, _survival(1000.0), encounter=encounter)['class'] == 'lunar_ejecta'
+    encounter['days_before_entry'] = 60.0
+    assert classified(far, far, _survival(1000.0), encounter=encounter)['class'] == 'natural_capture'
     assert classified(leo, leo, _survival(50.0), geocentric=False)['class'] == 'heliocentric'
 
     # A path back from a state at the entry interface extrapolated over a long grazing path is not used, so
@@ -185,7 +163,13 @@ def testShortMeteorBelowEscapeIsInconsistent():
 
     assert not geo_traj.propagated_back
     assert (geo_traj.nominal['apogee'] is None) and (geo_traj.encounter is None)
-    assert all([('encounter' not in res) and (res['apogee'] is None) for res in geo_traj.mc_results])
+    assert all([('encounter' not in res) and (res['apogee'] is None) for res in geo_traj.mc_results \
+        + geo_traj.mc_results_density])
+
+    # The runs of the density model are reported next to the decisions of the runs of the measurements
+    assert 0 < geo_traj.density_mc['n_runs'] <= 4
+    assert geo_traj.flags['inconsistent']['density']['state'] in ['applies', 'undetermined', 'does not apply']
+    assert geo_traj.interpretation['density']['n_runs'] == geo_traj.density_mc['n_runs']
 
     text = geo_traj.reportText()
     assert text.startswith("GEOCENTRIC TRAJECTORY SOLUTION")
@@ -193,6 +177,8 @@ def testShortMeteorBelowEscapeIsInconsistent():
     for _, title in FLAG_TITLES:
         assert title in text
     assert "Not computed: the object did not survive its previous perigee passage" in text
+    assert "with the density-model uncertainty:" in text
+    assert "(density model +/- " in text
 
 
 
@@ -230,18 +216,23 @@ def testLowAndTransferOrbitDecaysAreArtificial():
 def testNaturalCaptureAndLunarEjecta():
     """ An object which comes from an apogee at two thirds of the Hill radius, whose perigee the tides lowered
         into the atmosphere, is labelled a possible natural capture, and an object launched from the Moon is
-        labelled possible lunar ejecta. The Monte Carlo runs take the measurement noise only, as the error
-        of the shape of the density profile spreads the speed at 122 km by tens of m/s across the escape
-        speed, which leaves the class of these objects undetermined.
+        labelled possible lunar ejecta. The class and the flags are decided on the Monte Carlo runs of the
+        measurements. The runs of the density model, whose error of the shape of the density profile spreads
+        the speed at 122 km by tens of m/s across the escape speed, are only reported.
     """
 
     _, traj, _, _, _ = makeInterpretationCase({'kind': 'capture', 'n_stations': 4, 'seed': 202})
-    geo_traj = solveCase(traj, encounter_days=10.0, density_shape_mc=False)
+    geo_traj = solveCase(traj, encounter_days=10.0)
     assert geo_traj.interpretation_class == 'natural_capture'
     assert geo_traj.survival['survived']
     assert geo_traj.flags['viable_candidate']['state'] != 'does not apply'
+    assert geo_traj.flags['viable_candidate']['density'] is not None
 
     _, traj, _, _, _ = makeInterpretationCase({'kind': 'ejecta', 'n_stations': 4, 'seed': 205})
-    geo_traj = solveCase(traj, encounter_days=10.0, density_shape_mc=False)
+    geo_traj = solveCase(traj, encounter_days=10.0)
     assert geo_traj.interpretation_class == 'lunar_ejecta'
     assert geo_traj.flags['lunar_ejecta']['state'] != 'does not apply'
+
+    # The lower bound of the speed at the entry interface, from which the path back can also be analysed
+    assert geo_traj.nominal['entry_lower']['speed'] <= geo_traj.nominal['entry']['speed']
+    assert lowerBoundUsed(geo_traj.nominal) and ('upper' in geo_traj.encounter['bounds'])

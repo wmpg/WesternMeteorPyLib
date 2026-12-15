@@ -133,9 +133,11 @@ python -m wmpl.Trajectory.GeocentricTrajectory INPUT_PATH [INPUT_PATH ...] [opti
 | `INPUT_PATH` | One trajectory pickle of the normal solver, or two or more ECSV files. |
 | `-o`, `--output` | Output directory of the geocentric report and pickle. The directory of the first input by default. |
 | `-r`, `--mcruns` | Number of Monte Carlo runs. 100 by default. |
+| `--densityruns` | Number of the Monte Carlo runs of the density model, reported separately. As many as `--mcruns` by default. |
+| `--nodensitymc` | Do not make the Monte Carlo runs of the density model. |
 | `-c`, `--cores` | Number of processes of the Monte Carlo runs. 1 by default. |
 | `--noapogee` | Do not propagate back to the previous apogee. |
-| `--encounterdays` | Longest time to propagate back to search for close encounters with the Moon (days). 365 by default. |
+| `--encounterdays` | Time to propagate back to search for close encounters with the Moon (days), twice that if none was found by then. 365 by default. |
 | `--noencounters` | Do not search for close encounters with the Moon. |
 | `--nosurvival` | Do not do the survival test of the previous perigee passage, and always propagate back to the previous apogee and the close encounters. |
 | `--noplots` | Do not save the plots. |
@@ -282,7 +284,9 @@ orientation, the speed at 122 km of each class from the vis-viva equation:
 1. Not geocentric (see [Geocentric or heliocentric](#geocentric-or-heliocentric)): a **heliocentric meteor**.
 2. The state at the entry interface cannot be used, so neither can the path back from it: an **artificial
    re-entry** if the orbit at the first observed point is LEO or MEO, otherwise **undetermined**.
-3. The path back intersects the Moon: **possible lunar ejecta**.
+3. The path back intersects the Moon, or its last close encounter with the Moon is within one lunar Hill radius
+   and more recent than any time the object was unbound or beyond three Hill radii of the Earth (a path which
+   passed the Moon and then, going back, left the Hill sphere): **possible lunar ejecta**.
 4. The path back was unbound or beyond three Hill radii while bound within three Hill radii at the entry (the
    criterion of Granvik et al. 2012), or the object arrived from beyond three Hill radii within the last
    revolution: **possible natural capture**.
@@ -327,7 +331,7 @@ When the class or a flag is undetermined, `uncertaintyDiagnosis()` says why, in 
   whether the extrapolation to 122 km is a long grazing path. Each is given with its Monte Carlo spread and its distance from the boundary in sigma;
 - the trade-offs of the fit: drag models within 6 of BIC, a spread of K above 0.3 dex, clock offsets which
   spread by more than 10 ms, a spread of the 122 km speed more than three times the one at the first observed
-  point (from the extrapolation) or than the formal one (from the error of the shape of the density profile);
+  point (from the extrapolation);
 - the limitations of the data: two stations, a convergence angle below 15 deg, a track shorter than 1 s, fewer
   than 40 points, residuals above 120 arcsec across the motion, or one station with more than 60% of the
   points;
@@ -336,9 +340,10 @@ When the class or a flag is undetermined, `uncertaintyDiagnosis()` says why, in 
 
 ### The flags
 
-The same rules are applied to every Monte Carlo run, and each flag is decided on the fraction of the runs which
-meet its criterion: it **applies** if at least 90% of the runs do, **does not apply** if at most 10% do, and is
-**undetermined** in between (without runs, the nominal solution decides). The runs sample the uncertainty of
+The same rules are applied to every Monte Carlo run of the measurements (see [Uncertainties](#uncertainties)),
+and each flag is decided on the fraction of the runs which meet its criterion: it **applies** if at least 90%
+of the runs do, **does not apply** if at most 10% do, and is **undetermined** in between (without runs, the
+nominal solution decides). The runs sample the uncertainty of
 the solution, so a flag which 90% of them meet holds at about 1.3 sigma, and with 30 runs each limit allows 3
 runs on the other side. The flags of the other solution ("heliocentric solution possible", "geocentric
 solution possible") apply if more than 10% of the runs allow it, and those of the fit (poorly constrained,
@@ -367,8 +372,14 @@ departs from the straight line, stations rejected) apply or not.
 | `stations_rejected` | stations rejected for large residuals |
 | `drag_at_limit` | K at the limit of its range |
 
+The runs of the density model are classified in the same way, and each flag of the report has a second line
+with their decision, which is not used, e.g. `with the density-model uncertainty: 62% of the runs (decision
+would be undetermined)` or `(same decision)`. The interpretation has the same line for the class, with the
+spread of the speed at 122 km with and without the density model.
+
 `geo_traj.flags` is a dictionary by flag name, in this order, with `'reason'` and `'diagnosis'` for an
-undetermined flag (see above), `'title'`, `'state'` (`'applies'`,
+undetermined flag (see above), `'density'` (the decision of the runs of the density model: `'mc_fraction'`,
+`'state'` and `'text'`, or None), `'title'`, `'state'` (`'applies'`,
 `'undetermined'` or `'does not apply'`), `'applies'`, `'mc_fraction'` (None without runs), `'summary'` (the
 criterion with the measured values, their spreads and the thresholds), `'short'` (the deciding numbers in a
 few words, as in the list of the flags which do not apply) and `'values'`, so a script can select the objects
@@ -386,14 +397,33 @@ if geo_traj.flags['viable_candidate']['state'] != 'does not apply':
 
 ## Close encounters with the Moon
 
-The fitted state at the entry interface is propagated backward with the drag and the tides of the Moon and the
-Sun (DE430), past the previous apogee, to find the closest approach to the Moon. The propagation stops when the
-object leaves three Hill radii of the Earth (where it was not captured any more, Granvik et al. 2012), when the
-path goes back into the atmosphere or reaches the surface of the Moon, or after 365 days (`--encounterdays`).
-Temporarily captured objects stay bound to the Earth for about nine months on average (Granvik et al. 2012), and
-the chaos of repeated lunar encounters makes the backward path uncertain long before a year. An orbit whose
+The fitted state at the entry interface is propagated backward with the tides of the Moon and the Sun (DE430),
+past the previous apogee, to find the close encounters with the Moon. The drag is left out: above 122 km it
+changes the speed of a meteoroid by a few m/s at most, and an earlier perigee passage through the upper air on
+the path back is taken as an error of the path, which in truth passed above the air. The propagation:
+
+- goes on through earlier perigee passages which stay above the survival height (80 km), listed in the report
+  (`passages`), and stops at one which goes lower;
+- goes on through an excursion beyond three Hill radii of the Earth which comes back, and stops beyond ten
+  Hill radii;
+- stops at the surface of the Moon (a possible lunar origin);
+- stops after 365 days (`--encounterdays`) if a close encounter was found by then, and otherwise goes on to
+  twice that, as lunar ejecta reach the Earth up to two years after their launch.
+
+The last close encounter before the entry, the most recent one, is the one reported and used, as the path before
+it is the least certain; the closest approach of the whole path is also given. Temporarily captured objects
+stay bound to the Earth for about nine months on average (Granvik et al. 2012), and the chaos of repeated lunar
+encounters makes the backward path uncertain long before a year, which the Monte Carlo runs show: each run has
+its own search, and the flags are decided on the fraction of the runs with a close encounter. An orbit whose
 apogee stays far below the Moon (more than three lunar Hill radii inside its perigee distance) cannot pass close
 to it, and is followed over one revolution only, which keeps decaying satellites fast.
+
+For an orbit whose apogee at 122 km reaches the Moon (a natural candidate), the path back is analysed from both
+bounds of the speed at 122 km (see [Uncertainties](#uncertainties)): K held at its value at the first observed
+point, which is too fast for an ablating meteoroid (by 11 m/s in the median on the synthetic lunar ejecta, and
+up to 60 m/s), and no drag above the first observed point. The close encounter whose last passage is the most
+recent is taken from either, and the survival test from the lower bound if the fitted state did not survive.
+The report gives the closest approach from each bound.
 
 A close encounter is a passage within three Hill radii of the Moon (R_H = 61 485 km, relative to the Earth), the
 criterion of the close encounters of `wmpl.Rebound.REBOUND`. A path which reaches the surface of the Moon (1737 km
@@ -419,8 +449,11 @@ runs give the fraction of the runs with a close encounter and an intersection, t
 and how long the runs stay within one lunar Hill radius of the nominal path, beyond which the backward path is not
 determined by the measurements.
 
-In the pickle, `geo_traj.encounter` has the nominal closest approach (`min_distance` in km, `min_lunar_radii`,
-`min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, `close`, `intersects`, `span_days`, `end_reason`) and
+In the pickle, `geo_traj.encounter` has the nominal last close encounter, or the closest approach without one
+(`min_distance` in km, `min_lunar_radii`, `min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, `close`,
+`n_close`), the closest approach of the whole path (`closest_lunar_hill`, `closest_days_before_entry`),
+`intersects`, `span_days`, `end_reason`, `passages`, the bound it is from (`bound`) and the closest approach from
+each bound (`bounds`), and
 `geo_traj.encounter_mc` the Monte Carlo statistics (`close_fraction`, `intersects_fraction`, `min_distance` as the
 16th, 50th and 84th percentiles, `coherent_days`), so a script can select the objects from many pickles:
 
@@ -432,7 +465,7 @@ if geo_traj.encounter['close'] or (geo_traj.encounter_mc and geo_traj.encounter_
     print(file_name, geo_traj.encounter['min_lunar_hill'])
 ```
 
-The backward run uses the drag and the tides in Python, as the compiled force has no tides. It takes about a second
+The backward run uses the tides in Python, as the compiled force has no tides. It takes about a second
 for a decaying satellite and a few seconds per month of propagation for an object far from the Earth, for the
 nominal solution and for each Monte Carlo run.
 
@@ -444,16 +477,34 @@ Two uncertainties are given:
 
 - **Formal**, from the covariance of the fit, for the values at the first observed point and at the entry
   interface. They include the measurement noise only.
-- **Monte Carlo**, from fitting again measurements resampled around the fitted path with the noise of each
-  station along and across the motion, for the values at all three points. Each run also changes the shape of
-  the MSIS profile: the density is multiplied by exp(e*(h - h_mid)/20 km), with e drawn from a normal
-  distribution with a standard deviation of 0.15 (a 15% error of the scale height per 20 km), and h_mid the
-  height of the middle of the observed part, where K takes up a uniform error of the density. In the review of
-  the solver, such an error moved the speed at 122 km by 1-70 m/s, many times the spread from the measurement
-  noise alone, and made a bound object at 11.06 km/s unbound. With K changing along the track, every other run
-  takes the other shape of the change (see the drag models).
+- **Monte Carlo of the measurements**, from fitting again measurements resampled around the fitted path with
+  the noise of each station along and across the motion, for the values at all three points. With K changing
+  along the track, every other run takes the other shape of the change (see the drag models). These runs give
+  the `+/-` and the confidence intervals of the report, and decide the routing, the class and the flags.
+- **Monte Carlo of the density model**, a second set of runs (as many as the first by default,
+  `mc_runs_density`) which take the same resampled measurements and also change the shape of the MSIS profile:
+  the density is multiplied by exp(e*(h - h_mid)/20 km), with e drawn from a normal distribution with a
+  standard deviation of 0.15 (a 15% error of the scale height per 20 km), and h_mid the height of the middle of
+  the observed part, where K takes up a uniform error of the density. Such an error moves the speed at 122 km
+  by 1-70 m/s, many times the spread from the measurement noise alone. On synthetic data, which use the true
+  density, the spreads of these runs were 10-20 times the errors, and every natural object near escape was
+  undetermined with them, while the measurement runs labelled the synthetic captures and ejecta correctly. So
+  they are reported separately and do not decide: as `(density model +/- ...)` after each value of the orbit
+  and radiant tables, as a block in the Monte Carlo section (the spreads of the speed and the energy at 122 km,
+  the energy at the first observed point and the apogees, with and without the density model, the fractions
+  unbound and the classes), and as a line under each flag (see [The flags](#the-flags)). In the pickle,
+  `geo_traj.mc_results_density` has the runs and `geo_traj.density_mc` their statistics (`sigma` by epoch as
+  `geo_traj.mc_sigma`, `unbound_fraction_first`, `unbound_fraction`, `survival_mc`, `encounter_mc`, `n_runs`),
+  and `geo_traj.interpretation['density']` the decisions (`class_fractions`, `class_fraction`,
+  `class_undetermined`, `flags`, `quantities`). `density_shape_mc=False` (`--nodensitymc`) skips them.
 
 The Monte Carlo runs whose path diverges on the way back to the entry interface are counted as unbound there.
+
+The state at the entry interface is extrapolated from the first observed point with K held at its value there,
+which is the upper bound of the speed at 122 km, as the K of an ablating meteoroid was smaller before it lost
+mass. The lower bound is the path back without the drag above the first observed point, with the energy of the
+first observed point. Both are in the report. The routing and the orbits use the upper bound, and the path back
+of a natural candidate is analysed from both (see [Close encounters with the Moon](#close-encounters-with-the-moon)).
 
 ---
 

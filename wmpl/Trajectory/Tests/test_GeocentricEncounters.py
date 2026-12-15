@@ -10,9 +10,11 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions
-from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, LUNAR_HILL_RADIUS, MOON_RADIUS, \
-    GeocentricTrajectory, backwardCapture, earlierUnbound, encounterStatistics, moonEncounter
-from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry, propagatorFit
+from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH, LUNAR_HILL_RADIUS, \
+    MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, chooseEncounter, earlierUnbound, \
+    encounterStatistics, moonEncounter
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, observeReentry, \
+    propagatorFit
 from wmpl.Utils.TrajConversions import geodeticHeight
 
 
@@ -174,6 +176,24 @@ def testDecayingObjectHasNoCloseEncounter():
 
 
 
+def testSearchGoesThroughPassagesAboveTheSurvivalHeight():
+    """ The search for close encounters goes on through an earlier perigee passage through the upper air
+        which stays above the survival height, as for an orbit with the perigee at 100 km, and stops at one
+        which goes lower, as for the perigee at 60 km.
+    """
+
+    pos, vel = entryOnOrbit(200000.0, 100.0, JD_MOON)
+    encounter = moonEncounter(propagatorFit(JD_MOON), 0.0, pos, vel, encounter_days=10.0)
+    assert encounter['passages'] and (encounter['span_days'] > 5.0)
+    assert all([SURVIVAL_MIN_HT <= ht < 122.0 for _, ht in encounter['passages']])
+
+    pos, vel = entryOnOrbit(200000.0, 60.0, JD_MOON)
+    encounter = moonEncounter(propagatorFit(JD_MOON), 0.0, pos, vel, encounter_days=10.0)
+    assert (encounter['end_reason'] == 'atmosphere') and (not encounter['passages'])
+    assert encounter['span_days'] < 5.0
+
+
+
 def testEncounterStatisticsOfTheRuns():
     """ The fractions of the Monte Carlo runs with a close encounter and an intersection, the spread of the
         closest distance and the coherent time are computed from the runs.
@@ -255,4 +275,29 @@ def testEarlierUnboundCountsOnlyThePathAboveTheAir():
     # Left three Hill radii
     _, days = earlierUnbound(times, positions, velocities, 'left_hill', 0.0)
     assert days == 4.0
+
+    # Beyond three Hill radii two days before the entry, on an excursion which came back
+    far = positions.copy()
+    far[2] = [3.5*HILL_RADIUS_EARTH, 0.0, 0.0]
+    _, days = earlierUnbound(times, far, velocities, 'limit', 0.0)
+    assert days == 2.0
+
+
+
+def testTheLastCloseEncounterOfEitherBoundIsChosen():
+    """ Of the backward paths from the two bounds of the speed at the entry interface, the one whose last
+        close encounter with the Moon is the most recent is chosen, and without one the path of the fitted
+        state.
+    """
+
+    def _path(bound, hill, days):
+        return {'bound': bound, 'min_lunar_hill': hill, 'days_before_entry': days, 'close': hill < 3.0, \
+            'intersects': False, 'end_reason': 'limit'}
+
+    chosen = chooseEncounter([_path('upper', 2.5, 40.0), _path('lower', 0.8, 12.0)])
+    assert (chosen['bound'] == 'lower') and (chosen['bounds']['upper'][0] == 2.5)
+
+    assert chooseEncounter([_path('upper', 2.5, 4.0), _path('lower', 0.8, 12.0)])['bound'] == 'upper'
+    assert chooseEncounter([_path('upper', 5.0, 4.0), _path('lower', 6.0, 12.0)])['bound'] == 'upper'
+    assert chooseEncounter([_path('upper', 5.0, 4.0), _path('lower', 1.0, 12.0)])['bound'] == 'lower'
 
