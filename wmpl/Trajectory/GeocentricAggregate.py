@@ -35,7 +35,7 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH, R_MEAN_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import ENCOUNTER_N_HILL, ENTRY_INTERFACE_HT, FLAG_TITLES, \
     GTO_APOGEE_HT, HILL_RADIUS_EARTH, LEO_APOGEE_HT, LUNAR_HILL_RADIUS, MEO_APOGEE_HT, MOON_DISTANCE, \
     MOON_RADIUS, MOON_REACH, SURVIVAL_MIN_HT
-from wmpl.Utils.OSTools import importBasemap, mkdirP, temporaryPath
+from wmpl.Utils.OSTools import importBasemap, mkdirP, temporaryPath, writeFileAtomic
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import jd2Date
 
@@ -269,22 +269,6 @@ def jsonValues(obj):
 
 
 
-def writeAtomic(file_path, text):
-    """ Write a text file through a temporary file, so a reader never sees it half written.
-
-    Arguments:
-        file_path: [str] Path of the file.
-        text: [str] Its contents.
-    """
-
-    tmp_path = temporaryPath(file_path)
-    with open(tmp_path, 'w') as f:
-        f.write(text)
-
-    os.replace(tmp_path, file_path)
-
-
-
 def loadRows(root_dir, cache_path=None, verbose=True):
     """ The rows of all solutions under the trajectories folder. The rows are kept in a cache by the path, the
         modification time and the size of the pickle, so only new and changed pickles are loaded.
@@ -333,7 +317,7 @@ def loadRows(root_dir, cache_path=None, verbose=True):
         rows.append(row)
 
     if cache_path is not None:
-        writeAtomic(cache_path, json.dumps(new_cache))
+        writeFileAtomic(cache_path, json.dumps(new_cache))
 
     if verbose:
         print("{:d} geocentric solutions".format(len(rows)))
@@ -521,11 +505,15 @@ def bestCandidates(rows):
 
 
 
-def candidatesText(rows):
+def candidatesText(rows, root_link=".."):
     """ The tally of the classes and the flags, in total and by month, and the list of the best candidates.
 
     Arguments:
         rows: [list] The rows of all objects.
+
+    Keyword arguments:
+        root_link: [str] Path of the root folder relative to the folder of the file, to which the paths of
+            the reports are joined. ".." by default, for the summary folder under the root.
 
     Return:
         [str] The text.
@@ -621,7 +609,7 @@ def candidatesText(rows):
         lines.append("     {:s}".format("; ".join(evidence)))
         lines.append("     V{:.0f} {:s}, apogee {:s}, {:s}, {:d} stations ({:s})".format(ENTRY_INTERFACE_HT, \
             speed_text, apogee_text, moon_text, len(row['stations']), ",".join(row['stations'])))
-        lines.append("     report: {:s}".format(os.path.join("..", row['report'])))
+        lines.append("     report: {:s}".format(os.path.join(root_link, row['report'])))
     lines.append("")
 
     return "\n".join(lines) + "\n"
@@ -1037,17 +1025,22 @@ def savePlots(root_dir, rows, plots_dir):
 
 
 
-def indexHtml(rows, summary_files):
+def indexHtml(rows, summary_files, root_link=".."):
     """ The static page which links the tally, the summaries, the plots and the reports of the candidates.
 
     Arguments:
         rows: [list] The rows of all objects.
         summary_files: [list] (title, path relative to the summary folder) of the summary files.
 
+    Keyword arguments:
+        root_link: [str] Path of the root folder relative to the folder of the page, to which the paths of the
+            reports are joined. ".." by default, for the summary folder under the root.
+
     Return:
         [str] The page.
     """
 
+    link = html.escape(root_link)
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     lines = ["<!DOCTYPE html>", "<html><head><meta charset=\"utf-8\">", \
         "<title>Geocentric solutions (private)</title>", \
@@ -1085,10 +1078,10 @@ def indexHtml(rows, summary_files):
         moon = "" if row['moon_lunar_hill'] is None else "{:.2f}, {:.1f}".format(row['moon_lunar_hill'], \
             row['moon_days'])
         lines.append("<tr><td>{:d}</td><td>{:s}</td><td>{:s}</td><td>{:s}</td><td>{:s}</td><td>{:s}</td>" \
-            "<td>{:s}</td><td>{:s}</td><td><a href=\"../{:s}\">report</a> <a href=\"../{:s}/\">folder</a>" \
-            "</td></tr>".format(k + 1, row['utc'][:19], row['class'], html.escape(evidence), speed, apogee, \
-            moon, html.escape(",".join(row['stations'])), html.escape(row['report']), \
-            html.escape(row['dir'])))
+            "<td>{:s}</td><td>{:s}</td><td><a href=\"{:s}/{:s}\">report</a> " \
+            "<a href=\"{:s}/{:s}/\">folder</a></td></tr>".format(k + 1, row['utc'][:19], row['class'], \
+            html.escape(evidence), speed, apogee, moon, html.escape(",".join(row['stations'])), link, \
+            html.escape(row['report']), link, html.escape(row['dir'])))
     lines.append("</table>")
 
     # The files
@@ -1109,8 +1102,8 @@ def indexHtml(rows, summary_files):
     lines.append("<h2>All objects ({:d}), newest first</h2>".format(len(rows)))
     lines.append("<table><tr><th>Time (UTC)</th><th>Class</th><th>Label</th><th>Report</th></tr>")
     for row in rows[::-1]:
-        lines.append("<tr><td>{:s}</td><td>{:s}</td><td>{:s}</td><td><a href=\"../{:s}\">report</a></td>" \
-            "</tr>".format(row['utc'][:19], row['class'], html.escape(row['label'][:160]), \
+        lines.append("<tr><td>{:s}</td><td>{:s}</td><td>{:s}</td><td><a href=\"{:s}/{:s}\">report</a></td>" \
+            "</tr>".format(row['utc'][:19], row['class'], html.escape(row['label'][:160]), link, \
             html.escape(row['report'])))
     lines.append("</table></body></html>")
 
@@ -1141,12 +1134,12 @@ def writeSummaries(rows, summary_dir):
     written = []
     for (kind, key), group in groups.items():
         file_name = "{:s}_{:s}_{:s}.txt".format(SUMMARY_PREFIX, kind, key)
-        writeAtomic(os.path.join(summary_dir, kind, file_name), summaryText(group, "{:s} {:s}".format(kind, \
-            key)))
+        writeFileAtomic(os.path.join(summary_dir, kind, file_name), summaryText(group, \
+            "{:s} {:s}".format(kind, key)))
         written.append((kind, key, os.path.join(kind, file_name)))
 
     files = []
-    writeAtomic(os.path.join(summary_dir, "{:s}_all.txt".format(SUMMARY_PREFIX)), summaryText(rows, \
+    writeFileAtomic(os.path.join(summary_dir, "{:s}_all.txt".format(SUMMARY_PREFIX)), summaryText(rows, \
         "all objects"))
     files.append(("All objects", "{:s}_all.txt".format(SUMMARY_PREFIX)))
 
@@ -1158,7 +1151,8 @@ def writeSummaries(rows, summary_dir):
             continue
         group = groups[(DAILY_DIR, day)]
         file_name = "{:s}_{:s}.txt".format(SUMMARY_PREFIX, name)
-        writeAtomic(os.path.join(summary_dir, file_name), summaryText(group, "{:s}, {:s}".format(name, day)))
+        writeFileAtomic(os.path.join(summary_dir, file_name), summaryText(group, "{:s}, {:s}".format(name, \
+            day)))
         files.append(("{:s} ({:s})".format(name.replace("_", " ").capitalize(), day), file_name))
 
     for kind, title in [(YEARLY_DIR, "Year"), (MONTHLY_DIR, "Month")]:
@@ -1193,12 +1187,15 @@ def aggregate(root_dir, summary_dir=None, plots=True, verbose=True):
     rows = loadRows(root_dir, cache_path=os.path.join(summary_dir, ROWS_CACHE_FILE), verbose=verbose)
 
     files = writeSummaries(rows, summary_dir)
-    writeAtomic(os.path.join(summary_dir, CANDIDATES_FILE), candidatesText(rows))
+    # The links to the reports from the summary folder
+    root_link = os.path.relpath(root_dir, summary_dir).replace(os.sep, "/")
+
+    writeFileAtomic(os.path.join(summary_dir, CANDIDATES_FILE), candidatesText(rows, root_link=root_link))
 
     if plots:
         savePlots(root_dir, rows, os.path.join(summary_dir, PLOTS_DIR))
 
-    writeAtomic(os.path.join(summary_dir, INDEX_FILE), indexHtml(rows, files))
+    writeFileAtomic(os.path.join(summary_dir, INDEX_FILE), indexHtml(rows, files, root_link=root_link))
 
     if verbose:
         print("Wrote the summaries, the candidates and the index to {:s}".format(summary_dir))

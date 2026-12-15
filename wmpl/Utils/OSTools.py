@@ -51,6 +51,23 @@ def temporaryPath(file_path):
 
 
 
+def writeFileAtomic(file_path, text):
+    """ Write a text file through a temporary file in the same folder (see temporaryPath()), which then
+        replaces it, so a reader never sees the file half written.
+
+    Arguments:
+        file_path: [str] Path to the file.
+        text: [str] Contents of the file.
+    """
+
+    tmp_path = temporaryPath(file_path)
+    with open(tmp_path, 'w') as f:
+        f.write(text)
+
+    os.replace(tmp_path, file_path)
+
+
+
 def walkDirsToDepth(dir_path, depth=-1):
     """ Mimic os.walk, but define the maximum depth. 
     

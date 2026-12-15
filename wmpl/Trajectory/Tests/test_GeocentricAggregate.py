@@ -123,3 +123,18 @@ def testCandidatesAreRankedByTheEvidence(solvedRoot):
     text = candidatesText(rows)
     assert "Best candidates (4)" in text
     assert "  1. " in text and "viable natural candidate A 90" in text
+
+
+
+def testLinksFromAnotherOutputFolder(solvedRoot, tmp_path):
+    """ With an output folder outside the root, the index and the candidates link the reports in the root. """
+
+    output = str(tmp_path/"elsewhere")
+    rows = aggregate(solvedRoot, summary_dir=output, plots=False, verbose=False)
+
+    with open(os.path.join(output, INDEX_FILE)) as f:
+        index = f.read()
+
+    link = os.path.relpath(os.path.join(solvedRoot, rows[0]['report']), output)
+    assert "href=\"{:s}\"".format(link) in index
+    assert os.path.isfile(os.path.join(output, link))
