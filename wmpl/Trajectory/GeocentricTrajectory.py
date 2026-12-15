@@ -1617,8 +1617,8 @@ def monteCarloRun(args):
             offsets are fitted, the nominal parameters, the noise of each station (rad), the seed of the
             random numbers, whether to find the previous apogee, the times of the first and the last observed
             points (s), the height to which the density change is referred (km), the days to search for close
-            encounters with the nominal backward path (or None not to search), and whether to do the survival
-            test of the previous perigee passage.
+            encounters with the nominal backward path or None without one (or None not to search), and whether
+            to do the survival test of the previous perigee passage.
 
     Return:
         [dict] Quantities from solutionQuantities(), the closest approach to the Moon 'encounter' without
@@ -1660,8 +1660,11 @@ def monteCarloRun(args):
         if survival and (quantities['entry'] is not None):
             quantities['survival'] = backwardSurvival(fit, quantities)
 
-        # The close encounters with the Moon, compared with the nominal backward path
-        if (encounter is not None) and (quantities['entry'] is not None):
+        # The close encounters with the Moon, compared with the nominal backward path if there is one. A run
+        #   which did not survive its previous perigee passage is not propagated further, as the nominal one
+        run_survival = quantities.get('survival')
+        if (encounter is not None) and (quantities['entry'] is not None) \
+            and ((run_survival is None) or survivalAllows(run_survival)):
             encounter_days, nominal_track = encounter
             run_encounter = backwardEncounter(fit, quantities, encounter_days, nominal_track=nominal_track)
             del run_encounter['track']
@@ -4134,9 +4137,11 @@ class GeocentricTrajectory(object):
         n_density = self.densityRuns()
         shape_ref_ht = self.shapeReferenceHeight() if n_density > 0 else None
 
+        # Each run searches for close encounters if its own survival test allows it, also when the nominal
+        #   solution did not survive
         encounter = None
-        if self.encounter is not None:
-            encounter = (self.encounter_days, self.encounter['track'])
+        if self.find_encounters:
+            encounter = (self.encounter_days, self.encounter['track'] if self.encounter is not None else None)
 
         args = []
         for seed, ref_ht in [(seed, None) for seed in range(self.mc_runs)] \
@@ -4160,8 +4165,7 @@ class GeocentricTrajectory(object):
             self.log("Monte Carlo of the density model: {:d} of {:d} runs succeeded".format( \
                 len(self.mc_results_density), n_density))
 
-        stats = monteCarloStatistics(self.mc_results, self.nominal, self.encounter is not None, \
-            self.find_survival)
+        stats = monteCarloStatistics(self.mc_results, self.nominal, self.find_encounters, self.find_survival)
         self.encounter_mc = stats['encounter_mc']
         self.survival_mc = stats['survival_mc']
         self.unbound_fraction_first = stats['unbound_fraction_first']
@@ -4171,8 +4175,8 @@ class GeocentricTrajectory(object):
 
         self.density_mc = None
         if n_density > 0:
-            self.density_mc = monteCarloStatistics(self.mc_results_density, self.nominal, \
-                self.encounter is not None, self.find_survival)
+            self.density_mc = monteCarloStatistics(self.mc_results_density, self.nominal, self.find_encounters, \
+                self.find_survival)
             self.density_mc['n_runs'] = len(self.mc_results_density)
             self.density_mc['n_requested'] = n_density
 
