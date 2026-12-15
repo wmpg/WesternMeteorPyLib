@@ -8,8 +8,11 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import types
+
 import numpy as np
 
+from wmpl.Rebound.GeocentricRebound import BallisticCoeffModel, GeocentricPropagator
 from wmpl.Trajectory.GeocentricTrajectory import FLAG_TITLES, MC_RUNS_DENSITY, SURVIVAL_MIN_HT, \
     GeocentricTrajectory, apogeeClass, boundDecisions, boundState, classifySolution, flagState, \
     lowerBoundUsed, previousPerigee, stateQuantities
@@ -150,10 +153,10 @@ def testClassUnderBothSpeedBounds():
         return {'end_reason': 'atmosphere', 'survived': min_ht >= SURVIVAL_MIN_HT, 'min_ht': min_ht, \
             'perigee_change': 1.0, 'lunar_close': False, 'moon_lunar_hill': 10.0}
 
-    def _solution(apogee_ht, perigee_ht, min_ht):
+    def _solution(apogee_ht, perigee_ht, min_ht, factor=1.05):
         pos, vel = entryOnOrbit(apogee_ht, perigee_ht, JD_TEST)
         lower = stateQuantities(pos, vel, JD_TEST)
-        upper = stateQuantities(pos, 1.05*vel, JD_TEST)
+        upper = stateQuantities(pos, factor*vel, JD_TEST)
         return {'first': lower, 'entry': upper, 'entry_upper': upper, 'entry_lower': lower, \
             'survival': _survival(min_ht), 'encounter': None, 'apogee': None, 'apogee_upper': None, \
             'apogee_lower': None, 'extrapolation': {'length': 100.0, 'drag_dv': 0.02, 'duration': 10.0}, \
@@ -181,9 +184,42 @@ def testClassUnderBothSpeedBounds():
     lower, upper, split = boundDecisions(high, True, False)
     assert split and (lower['class'] == 'inconsistent') and (upper is lower)
 
+    # An MEO orbit under the lower bound which did not survive its previous perigee is not an artificial object,
+    #   which would be unbound under the upper bound, but physically inconsistent
+    meo = _solution(15000.0, -3000.0, -3000.0, factor=1.2)
+    assert not meo['entry_upper']['bound']
+    lower, upper, split = boundDecisions(meo, True, False)
+    assert split and (lower['class'] == 'inconsistent') and (upper is lower)
+    assert not lower['criteria']['artificial_reentry']
+    assert classifySolution(dict(meo, entry=meo['entry_lower']), True)['class'] == 'artificial_meo'
+
     assert boundState(1.0, 0.0) == ('undetermined', True)
     assert boundState(1.0, 0.95) == ('applies', False)
     assert boundState(0.0, 0.05) == ('does not apply', False)
+
+
+
+def testLowerBoundPathBackHasNoDrag():
+    """ The path back of the lower bound of the speed at the entry interface has no drag above it, while the
+        fitted state keeps K. With a K at the limit of its range, the drag above 122 km adds energy on the way
+        back and raises the apogee, which for a faster state makes the object seem to come from beyond the
+        Hill sphere.
+    """
+
+    reentry = GeocentricReentry(20.0, 30.0, 90.0, 45.0, 10.6, 0.02, density_along_track=True)
+    fit = types.SimpleNamespace(measurements=types.SimpleNamespace(jd_ref=JD_TEST), params=None, j4=True, \
+        propagator=lambda params, third_bodies=False: GeocentricPropagator(atmosphere=reentry.atmosphere, \
+        ballistic_coeff=BallisticCoeffModel('constant', np.log10(20.0)), third_bodies=third_bodies, \
+        jd_ref=JD_TEST))
+
+    pos, vel = entryOnOrbit(90000.0, -3000.0, JD_TEST)
+    with_drag = previousPerigee(fit, 0.0, pos, vel)
+    without = previousPerigee(fit, 0.0, pos, vel, drag=False)
+
+    apogee_dist = stateQuantities(pos, vel, JD_TEST)['apogee_dist']
+    assert abs(without['apogee_dist'] - apogee_dist) < 0.01*apogee_dist
+    assert with_drag['apogee_dist'] > 1.1*apogee_dist
+    assert (without['survived'] is False) and (without['min_ht'] < -1000.0)
 
 
 

@@ -245,7 +245,8 @@ could have come out of its previous perigee passage.
 ### The survival test
 
 The fitted state at the entry interface is propagated back with the drag and the tides of the Moon and the Sun,
-past the previous apogee, to the previous perigee passage (`previousPerigee()`). The lowest height of that
+past the previous apogee, to the previous perigee passage (`previousPerigee()`); the state of the lower bound of
+the speed at 122 km (see [Uncertainties](#uncertainties)) without the drag, as its previous apogee. The lowest height of that
 passage is the osculating perigee height where the path goes back into the air (the drag below 122 km changes
 it by little compared with the heights tested), or the lowest point of the path if it stays above the air.
 The object survived the passage if it stayed above **80 km** (`SURVIVAL_MIN_HT`). In the drag model of the
@@ -320,7 +321,10 @@ runs of the same class. A geocentric object whose nominal class fewer than half 
 
 The class is decided under both bounds of the speed at 122 km (see [Uncertainties](#uncertainties)). An object
 bound under the lower bound and unbound under the upper bound is analysed from the lower bound, and is a
-heliocentric meteor under the upper bound. If the two classes differ, the object is **undetermined**, with the
+heliocentric meteor under the upper bound. An artificial object keeps its K above the first observed point, so
+it would be unbound too, and the artificial classes are not possible from the lower bound: the rules which give
+them give a physically inconsistent bound orbit (a deorbit or an MEO-like object) or undetermined (an artificial
+re-entry). If the two classes differ, the object is **undetermined**, with the
 reason "bound under the lower speed bound, unbound under the upper bound" and the speeds of both bounds. A
 physically inconsistent bound orbit under the lower bound agrees with the upper bound, as both say that it is
 most likely a heliocentric meteor. The same holds for the Monte Carlo runs: a class which at least half of the
