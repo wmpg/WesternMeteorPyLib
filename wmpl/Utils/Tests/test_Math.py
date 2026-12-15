@@ -9,7 +9,8 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
-    isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma
+    isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma, \
+    boundaryDistance
 
 
 
@@ -222,3 +223,19 @@ def testPercentileSigmaOfAGaussian():
 
     assert abs(sigma - 2.0) < 0.05
     assert percentileSigma(None) is None
+
+
+
+def testBoundaryDistanceOfTheRuns():
+    """ The distance of a nominal value from a boundary is given in units of the spread of the runs, with the
+        runs on the other side of the boundary marked, and None for a run without a value.
+    """
+
+    values = [9.0, 10.0, 11.0, None, 12.0]
+    z, sigma, sides = boundaryDistance(10.5, values, 11.5)
+
+    assert np.isclose(sigma, np.std([9.0, 10.0, 11.0, 12.0]))
+    assert np.isclose(z, 1.0/sigma)
+    assert sides == [False, False, False, None, True]
+    assert boundaryDistance(None, values, 11.5) == (None, None, None)
+

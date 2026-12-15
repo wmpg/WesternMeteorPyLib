@@ -32,7 +32,7 @@ from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, Geocentr
 from wmpl.Rebound.REBOUND import HILL_RADII_AU
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH, AtmosphereProfile
 from wmpl.Trajectory.Trajectory import measurementTypeText, reportFooter
-from wmpl.Utils.Math import hermiteInterpolate, percentileSigma, rotationMatrixZ
+from wmpl.Utils.Math import boundaryDistance, hermiteInterpolate, percentileSigma, rotationMatrixZ
 from wmpl.Utils.Misc import valueFormat
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -2444,34 +2444,6 @@ def flagState(fraction):
         return 'does not apply'
 
     return 'undetermined'
-
-
-
-def boundaryDistance(nominal, values, boundary):
-    """ How far a nominal value is from a boundary of the decision, in units of its Monte Carlo spread, and
-        which runs are on the other side.
-
-    Arguments:
-        nominal: [float] The nominal value.
-        values: [list] The values of the runs, None for a run without one.
-        boundary: [float] The boundary.
-
-    Return:
-        (z, sigma, sides): The distance in sigma [float] (None without a spread), the spread [float], and
-            for each run whether it is on the other side of the boundary from the nominal value [list of bool,
-            None for a run without a value].
-    """
-
-    known = np.array([x for x in values if x is not None], dtype=float)
-    if (nominal is None) or (len(known) < 2):
-        return None, None, None
-
-    sigma = float(np.std(known))
-    sides = [None if x is None else bool(np.sign(x - boundary) != np.sign(nominal - boundary)) \
-        for x in values]
-    z = abs(nominal - boundary)/sigma if sigma > 0 else np.inf
-
-    return float(z), sigma, sides
 
 
 

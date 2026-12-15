@@ -1487,6 +1487,34 @@ def percentileSigma(percentiles):
 
 
 
+def boundaryDistance(nominal, values, boundary):
+    """ How far a nominal value is from a boundary of the decision, in units of its Monte Carlo spread, and
+        which runs are on the other side.
+
+    Arguments:
+        nominal: [float] The nominal value.
+        values: [list] The values of the runs, None for a run without one.
+        boundary: [float] The boundary.
+
+    Return:
+        (z, sigma, sides): The distance in sigma [float] (None without a spread), the spread [float], and
+            for each run whether it is on the other side of the boundary from the nominal value [list of bool,
+            None for a run without a value].
+    """
+
+    known = np.array([x for x in values if x is not None], dtype=float)
+    if (nominal is None) or (len(known) < 2):
+        return None, None, None
+
+    sigma = float(np.std(known))
+    sides = [None if x is None else bool(np.sign(x - boundary) != np.sign(nominal - boundary)) \
+        for x in values]
+    z = abs(nominal - boundary)/sigma if sigma > 0 else np.inf
+
+    return float(z), sigma, sides
+
+
+
 if __name__ == "__main__":
     import sys
     import matplotlib.pyplot as plt
