@@ -35,7 +35,7 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH, R_MEAN_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import ENCOUNTER_N_HILL, ENTRY_INTERFACE_HT, FLAG_TITLES, \
     GTO_APOGEE_HT, HILL_RADIUS_EARTH, LEO_APOGEE_HT, LUNAR_HILL_RADIUS, MEO_APOGEE_HT, MOON_DISTANCE, \
     MOON_RADIUS, MOON_REACH, SURVIVAL_MIN_HT, entryBoundState
-from wmpl.Utils.OSTools import importBasemap, mkdirP, temporaryPath, writeFileAtomic
+from wmpl.Utils.OSTools import importBasemap, jsonValues, mkdirP, temporaryPath, writeFileAtomic
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import eci2Synodic, jd2Date
 
@@ -254,22 +254,6 @@ def objectRow(geo_traj, pickle_path, root_dir):
         row['moon_days'] = survival['moon_days']
 
     return jsonValues(row)
-
-
-
-def jsonValues(obj):
-    """ Turn the numpy values of a nested structure into Python ones. """
-
-    if isinstance(obj, dict):
-        return {key: jsonValues(value) for key, value in obj.items()}
-
-    if isinstance(obj, (list, tuple)):
-        return [jsonValues(value) for value in obj]
-
-    if isinstance(obj, (np.floating, np.integer, np.bool_)):
-        return obj.item()
-
-    return obj
 
 
 

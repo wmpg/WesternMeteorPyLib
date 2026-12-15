@@ -6,6 +6,8 @@ import os
 import sys
 import errno
 
+import numpy as np
+
 
 # not used here but required to force-load Cartopy before basemap. Otherwise
 # loadBaseMap() crashes on Windows 10
@@ -65,6 +67,30 @@ def writeFileAtomic(file_path, text):
         f.write(text)
 
     os.replace(tmp_path, file_path)
+
+
+
+def jsonValues(obj):
+    """ Turn the numpy values of a nested structure of dictionaries, lists and tuples into Python ones, so it
+        can be written as JSON.
+
+    Arguments:
+        obj: [object] The structure.
+
+    Return:
+        [object] The same structure, with tuples as lists.
+    """
+
+    if isinstance(obj, dict):
+        return {key: jsonValues(value) for key, value in obj.items()}
+
+    if isinstance(obj, (list, tuple)):
+        return [jsonValues(value) for value in obj]
+
+    if isinstance(obj, (np.floating, np.integer, np.bool_)):
+        return obj.item()
+
+    return obj
 
 
 

@@ -6,9 +6,12 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import json
 import os
 
-from wmpl.Utils.OSTools import temporaryPath, writeFileAtomic
+import numpy as np
+
+from wmpl.Utils.OSTools import jsonValues, temporaryPath, writeFileAtomic
 
 
 
@@ -25,3 +28,14 @@ def testWriteFileAtomicReplacesTheFile(tmp_path):
 
     assert not os.path.exists(temporaryPath(file_path))
     assert os.listdir(str(tmp_path)) == ["summary.txt"]
+
+
+
+def testJsonValuesOfNumpyScalars():
+    """ The numpy scalars of a nested structure become Python values, which JSON can write. """
+
+    values = jsonValues({'a': np.float64(1.5), 'b': [np.int32(2), (np.bool_(True), None)], 'c': "text"})
+
+    assert values == {'a': 1.5, 'b': [2, [True, None]], 'c': "text"}
+    assert type(values['a']) is float and type(values['b'][0]) is int and type(values['b'][1][0]) is bool
+    assert json.loads(json.dumps(values)) == values
