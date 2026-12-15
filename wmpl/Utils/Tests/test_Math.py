@@ -9,7 +9,7 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
-    isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate
+    isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma
 
 
 
@@ -209,3 +209,17 @@ def testHermiteInterpolationOfACubicIsExact():
 
     assert np.allclose(positions, _value(times), atol=1e-12)
     assert np.allclose(velocities, _derivative(times), atol=1e-12)
+
+
+
+def testPercentileSigmaOfAGaussian():
+    """ The standard deviation from the 16th and 84th percentiles of Gaussian samples is the one of the
+        Gaussian, and None without percentiles.
+    """
+
+    samples = np.random.default_rng(3).normal(5.0, 2.0, 200000)
+    sigma = percentileSigma(np.percentile(samples, [16, 50, 84]))
+
+    assert abs(sigma - 2.0) < 0.05
+    assert percentileSigma(None) is None
+

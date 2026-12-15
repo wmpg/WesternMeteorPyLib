@@ -32,7 +32,7 @@ from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, Geocentr
 from wmpl.Rebound.REBOUND import HILL_RADII_AU
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH, AtmosphereProfile
 from wmpl.Trajectory.Trajectory import measurementTypeText, reportFooter
-from wmpl.Utils.Math import hermiteInterpolate, rotationMatrixZ
+from wmpl.Utils.Math import hermiteInterpolate, percentileSigma, rotationMatrixZ
 from wmpl.Utils.Misc import valueFormat
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -2403,16 +2403,6 @@ def spreadText(value, sigma, fmt):
         return fmt.format(value)
 
     return (fmt + " +/- " + fmt).format(value, sigma)
-
-
-
-def percentileSigma(percentiles):
-    """ Half the distance between the 16th and the 84th percentile, or None. """
-
-    if percentiles is None:
-        return None
-
-    return 0.5*(percentiles[2] - percentiles[0])
 
 
 

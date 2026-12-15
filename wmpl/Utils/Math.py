@@ -1469,6 +1469,24 @@ def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
 
 
 
+def percentileSigma(percentiles):
+    """ The standard deviation of a Gaussian from its 16th and 84th percentiles, half the distance between
+        them.
+
+    Arguments:
+        percentiles: [list] The 16th, 50th and 84th percentiles, or None.
+
+    Return:
+        [float] The standard deviation, or None without the percentiles.
+    """
+
+    if percentiles is None:
+        return None
+
+    return 0.5*(percentiles[2] - percentiles[0])
+
+
+
 if __name__ == "__main__":
     import sys
     import matplotlib.pyplot as plt
