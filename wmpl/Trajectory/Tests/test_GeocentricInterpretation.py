@@ -79,10 +79,10 @@ def testDecayingOrbitsSurviveThePreviousPerigee():
 
 
 
-def classified(first, entry, survival, encounter=None, geocentric=True):
-    """ Classify a made-up solution with a short extrapolation. """
+def classified(first, entry, survival, encounter=None, geocentric=True, length=100.0):
+    """ Classify a made-up solution, with a short extrapolation by default. """
 
-    extrapolation = {'length': 100.0, 'drag_dv': 0.01, 'duration': 10.0}
+    extrapolation = {'length': length, 'drag_dv': 0.5, 'duration': 10.0}
     solution = {'first': first, 'entry': entry, 'survival': survival, 'encounter': encounter, \
         'apogee': None, 'extrapolation': extrapolation, 'coeffs': [0.01]}
 
@@ -125,6 +125,13 @@ def testRulesOfTheInterpretation():
     assert classified(far, far, _survival(None, end_reason='moon'))['class'] == 'lunar_ejecta'
     assert classified(far, far, _survival(None, end_reason='left_hill'))['class'] == 'natural_capture'
     assert classified(leo, leo, _survival(50.0), geocentric=False)['class'] == 'heliocentric'
+
+    # A path back from a state at the entry interface extrapolated over a long grazing path is not used, so
+    #   a decaying satellite whose extrapolation passes the Moon is still an artificial re-entry
+    encounter = {'intersects': True, 'close': True, 'earlier_unbound': True}
+    result = classified(leo, far, _survival(None, end_reason='moon'), encounter=encounter, length=5000.0)
+    assert result['class'] == 'artificial_reentry'
+    assert not (result['criteria']['close_lunar_encounter'] or result['criteria']['intersects_moon'])
 
 
 

@@ -280,13 +280,14 @@ orientation, the speed at 122 km of each class from the vis-viva equation:
 `classifySolution()` applies these rules in order to a solution:
 
 1. Not geocentric (see [Geocentric or heliocentric](#geocentric-or-heliocentric)): a **heliocentric meteor**.
-2. The path back intersects the Moon: **possible lunar ejecta**.
-3. The path back was unbound or beyond three Hill radii while bound within three Hill radii at the entry (the
+2. The state at the entry interface cannot be used, so neither can the path back from it: an **artificial
+   re-entry** if the orbit at the first observed point is LEO or MEO, otherwise **undetermined**.
+3. The path back intersects the Moon: **possible lunar ejecta**.
+4. The path back was unbound or beyond three Hill radii while bound within three Hill radii at the entry (the
    criterion of Granvik et al. 2012), or the object arrived from beyond three Hill radii within the last
    revolution: **possible natural capture**.
-4. A close encounter with the Moon precedes the entry: **possible lunar ejecta**.
-5. The state at the entry interface cannot be used, or no previous perigee passage was found: an **artificial
-   re-entry** if the orbit at the first observed point is LEO or MEO, otherwise **undetermined**.
+5. A close encounter with the Moon precedes the entry: **possible lunar ejecta**. If no previous perigee
+   passage was found, as for rule 2.
 6. It survived the previous perigee passage: an **artificial re-entry** (LEO, MEO, HEO/GTO, high Earth orbit or
    cislunar) if the apogee is inside the orbit of the Moon, as a natural object cannot reach such an orbit
    without passing close to the Moon (any orbit changed by the Moon still passes through the point of the

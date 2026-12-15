@@ -2263,14 +2263,15 @@ def classifySolution(solution, geocentric):
     """ Interpret what the object is from one solution, the nominal one or a Monte Carlo run, by the rules in
         this order:
             1. Not geocentric: a heliocentric meteor.
-            2. The path back intersects the Moon: possible lunar ejecta.
-            3. The path back was unbound or beyond three Hill radii of the Earth while the object was bound
+            2. The state at the entry interface cannot be used (see entryReliable()), so neither can the path
+               back from it: an artificial re-entry if the orbit at the first observed point is LEO or MEO,
+               otherwise undetermined.
+            3. The path back intersects the Moon: possible lunar ejecta.
+            4. The path back was unbound or beyond three Hill radii of the Earth while the object was bound
                within three Hill radii at the entry (the capture criterion of Granvik et al. 2012), or it
                arrived from beyond three Hill radii within the last revolution: possible natural capture.
-            4. A close encounter with the Moon precedes the entry: possible lunar ejecta.
-            5. The state at the entry interface cannot be used (see entryReliable()), or no previous perigee
-               passage was found: an artificial re-entry if the orbit at the first observed point is LEO or
-               MEO, otherwise undetermined.
+            5. A close encounter with the Moon precedes the entry: possible lunar ejecta. If no previous
+               perigee passage was found, as for rule 2.
             6. It survived the previous perigee passage: an artificial re-entry if the apogee is inside the
                orbit of the Moon, as a natural object cannot reach such an orbit without passing close to
                the Moon or through the air, otherwise a possible natural capture.
@@ -2300,6 +2301,10 @@ def classifySolution(solution, geocentric):
     orbit = entry if reliable else first
     orbit_class = apogeeClass(orbit)
 
+    # The path back from an entry interface which cannot be used tells nothing
+    if not reliable:
+        survival, encounter = None, None
+
     intersects = ((encounter is not None) and encounter['intersects']) \
         or ((survival is not None) and (survival['end_reason'] == 'moon'))
     close = ((encounter is not None) and encounter['close']) \
@@ -2312,6 +2317,9 @@ def classifySolution(solution, geocentric):
     if not geocentric:
         cls = 'heliocentric'
 
+    elif not reliable:
+        cls = 'artificial_reentry' if orbit_class in ['LEO', 'MEO'] else 'undetermined'
+
     elif intersects:
         cls = 'lunar_ejecta'
 
@@ -2321,7 +2329,7 @@ def classifySolution(solution, geocentric):
     elif close:
         cls = 'lunar_ejecta'
 
-    elif (not reliable) or (not passage):
+    elif not passage:
         cls = 'artificial_reentry' if orbit_class in ['LEO', 'MEO'] else 'undetermined'
 
     elif survival['survived']:
@@ -2502,6 +2510,8 @@ def interpretSolution(geo_traj):
         moon_text = "closest approach to the Moon {:s} lunar Hill radii {:.2f} days before the entry " \
             "(criterion < {:.0f})".format(spreadText(lunar_hill, lunar_sigma, "{:.2f}"), lunar_days, \
             ENCOUNTER_N_HILL)
+        if not reliable:
+            moon_text += ", not used as the state at {:.0f} km cannot be".format(ENTRY_INTERFACE_HT)
 
     survival_text = "no survival test"
     tidal = None
@@ -2519,9 +2529,9 @@ def interpretSolution(geo_traj):
 
     deficit_text = ""
     if deficit is not None:
-        deficit_text = "speed at {:.0f} km {:s} km/s, {:.3f} km/s ({:.1f}%) below escape".format( \
-            ENTRY_INTERFACE_HT, spreadText(deficit['speed'], speed_sigma, "{:.3f}"), deficit['below'], \
-            100*deficit['fraction'])
+        deficit_text = "speed at {:.0f} km {:s} km/s, {:.3f} km/s ({:.1f}%) {:s} escape".format( \
+            ENTRY_INTERFACE_HT, spreadText(deficit['speed'], speed_sigma, "{:.3f}"), abs(deficit['below']), \
+            100*abs(deficit['fraction']), "below" if deficit['below'] >= 0 else "above")
 
     # The label of the nominal class
     if cls == 'heliocentric':
@@ -3635,13 +3645,13 @@ class GeocentricTrajectory(object):
                 the points: 'used' (bool), the times from the reference Julian date with the timing offset
                 applied 'time' (s) and as Julian dates 'jd', the measured and the fitted directions
                 'ra_obs', 'dec_obs', 'ra_model', 'dec_model', 'azim_obs', 'elev_obs', 'azim_model',
-                'elev_model' (deg, epoch of date, in the frame of the recorded times), the fitted position 'model_pos' (km, ECI of date), 'lat_model', 'lon_model' (deg),
-                'ht_model' (km, WGS84),
-                the range from the station 'range' (km), the length along the fitted path from the first
-                observed point 'length' (km) and the one measured 'length_obs' (km, from the residual along
-                the motion), the lag of the measured length behind the speed at the first observed point
-                'lag' (km), the speed of the fitted path 'speed' (km/s) and the residuals along and across
-                the motion and in total 'res_along', 'res_across', 'res' (arcsec).
+                'elev_model' (deg, epoch of date, in the frame of the recorded times), the fitted position
+                'model_pos' (km, ECI of date), 'lat_model', 'lon_model' (deg), 'ht_model' (km, WGS84), the
+                range from the station 'range' (km), the length along the fitted path from the first observed
+                point 'length' (km) and the one measured 'length_obs' (km, from the residual along the
+                motion), the lag of the measured length behind the speed at the first observed point 'lag'
+                (km), the speed of the fitted path 'speed' (km/s) and the residuals along and across the
+                motion and in total 'res_along', 'res_across', 'res' (arcsec).
         """
 
         jd_ref = self.measurements.jd_ref
