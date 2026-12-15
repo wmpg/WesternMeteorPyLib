@@ -117,6 +117,13 @@ def testRulesOfTheInterpretation():
     assert classified(far, far, _survival(1000.0), encounter=encounter)['class'] == 'lunar_ejecta'
     encounter['days_before_entry'] = 60.0
     assert classified(far, far, _survival(1000.0), encounter=encounter)['class'] == 'natural_capture'
+
+    # The same when the approach within a lunar Hill radius is on the path of the survival test
+    survival = _survival(1000.0, lunar_close=True, moon_hill=0.5)
+    survival['moon_days'] = 60.0
+    assert classified(far, far, survival, encounter=encounter)['class'] == 'natural_capture'
+    survival['moon_days'] = 10.0
+    assert classified(far, far, survival, encounter=encounter)['class'] == 'lunar_ejecta'
     assert classified(leo, leo, _survival(50.0), geocentric=False)['class'] == 'heliocentric'
 
     # A path back from a state at the entry interface extrapolated over a long grazing path is not used, so

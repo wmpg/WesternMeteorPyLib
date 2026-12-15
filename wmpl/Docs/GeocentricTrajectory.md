@@ -269,7 +269,8 @@ close encounters are skipped, in the nominal solution and in the Monte Carlo run
 
 The orbit is classified by its apogee (`apogeeClass()`), at the entry interface, or at the first observed point
 if the entry interface was extrapolated over a long grazing path through the air (longer than 1000 km with more
-than 100 m/s of drag, as for the real re-entries whose orbits before the atmosphere were wrong). For
+than 100 m/s of drag, as for the real re-entries whose orbits before the atmosphere were wrong), or if the orbit at
+the first observed point stays below the entry interface (its apogee is below 122 km). For
 orientation, the speed at 122 km of each class from the vis-viva equation:
 
 | Class | Apogee | Speed at 122 km (km/s) |
@@ -560,7 +561,9 @@ decelerate strongly:
 2. Unbound at the first observed point: the drag before it only took energy away, so the object was unbound
    before the atmosphere too. Normal pipeline.
 3. Bound at the first observed point, and extrapolated over more than 1000 km to the entry interface (a decaying
-   satellite on a grazing path): geocentric, with the orbit before the atmosphere marked as uncertain.
+   satellite on a grazing path), or with the apogee of the orbit there below the entry interface (an orbit which
+   stays in the air, which only the drag model extrapolates to 122 km): geocentric, with the orbit before the
+   atmosphere marked as uncertain.
 4. Otherwise the Monte Carlo runs at the entry interface decide: geocentric if at least half are bound under the
    lower bound of the speed there, without the drag above the first observed point (the nominal solution decides
    without Monte Carlo runs). This bound is nearly unbiased for ablating meteoroids, while the upper bound (K held
