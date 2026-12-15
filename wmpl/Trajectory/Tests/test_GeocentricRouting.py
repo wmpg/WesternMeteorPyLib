@@ -145,7 +145,7 @@ def testStationsCarryingTheTrackAreKept():
 
 
 def routedTrajectory(speed_first, speed_entry, speed_lower=None, length=100.0, bound_fraction=None, \
-    bound_fraction_upper=None, consistent=True):
+    bound_fraction_upper=None, consistent=True, descent=None):
     """ A solved trajectory with the given speeds at the first observed point at 80 km and at the entry
         interface, for the routing.
 
@@ -163,6 +163,8 @@ def routedTrajectory(speed_first, speed_entry, speed_lower=None, length=100.0, b
         bound_fraction_upper: [float] Fraction of the runs bound at the entry interface under the upper bound.
             None by default, in which case it is bound_fraction.
         consistent: [bool] The fit agrees with the straight-line solution. True by default.
+        descent: [float] The downward speed at the first observed point divided by the horizontal one. None
+            by default, in which case the downward speed is 1 km/s.
 
     Return:
         [GeocentricTrajectory] The trajectory with its nominal solution.
@@ -170,16 +172,18 @@ def routedTrajectory(speed_first, speed_entry, speed_lower=None, length=100.0, b
 
     geo_traj = GeocentricTrajectory(None, verbose=False)
 
-    def _state(speed, height):
+    def _state(speed, height, descent=None):
+        if descent is None:
+            descent = 1.0/speed
         pos = np.array([6378.137 + height, 0.0, 0.0])
-        return stateQuantities(pos, np.array([-1.0, speed, 0.0])*speed/np.sqrt(1 + speed**2), JD_TEST)
+        return stateQuantities(pos, np.array([-descent, 1.0, 0.0])*speed/np.sqrt(1 + descent**2), JD_TEST)
 
     entry, lower = None, None
     if speed_entry is not None:
         entry = _state(speed_entry, 122.0)
         lower = _state(speed_lower if speed_lower is not None else speed_entry, 122.0)
 
-    geo_traj.nominal = {'first': _state(speed_first, 80.0), 'entry': entry, 'entry_upper': entry, \
+    geo_traj.nominal = {'first': _state(speed_first, 80.0, descent), 'entry': entry, 'entry_upper': entry, \
         'entry_lower': lower, 'entry_status': 'ok' if entry is not None else 'diverged', \
         'extrapolation': {'length': length, 'duration': 10.0, 'drag_dv': 0.05}}
 
@@ -231,6 +235,12 @@ def testRoutingByTheGeocentricSolution():
     # A decaying satellite with a long extrapolation, whose orbit at the entry interface is uncertain
     satellite = routedTrajectory(7.5, 11.5, length=2*EXTRAPOLATION_MAX_LENGTH, bound_fraction=0.3)
     assert satellite['geocentric'] and ("long extrapolation" in satellite['reason'])
+
+    # A decaying satellite whose orbit at the first observed point stays below the entry interface, whose
+    #   extrapolation with K held came out unbound at the entry interface
+    low = routedTrajectory(7.6, 11.5, bound_fraction=1.0, bound_fraction_upper=0.0, descent=0.01)
+    assert low['geocentric'] and low['geocentric_upper']
+    assert low['reason'].endswith("(the orbit there stays below the entry interface)")
 
     # A fit which departs from the straight line
     departed = routedTrajectory(10.5, 10.6, bound_fraction=1.0, consistent=False)

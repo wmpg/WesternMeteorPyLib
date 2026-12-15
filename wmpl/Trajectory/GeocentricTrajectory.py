@@ -2657,12 +2657,30 @@ def speedDeficit(quantities):
 
 
 
+def belowEntryInterface(quantities):
+    """ Whether a state, the one at the first observed point, is on a bound orbit whose apogee is below the
+        entry interface, so the orbit stays in the atmosphere, as for a decaying satellite: only the drag
+        model extrapolates it to the entry interface, and a natural object cannot be on it.
+
+    Arguments:
+        quantities: [dict] Quantities of a state, from stateQuantities().
+
+    Return:
+        [bool] True if the apogee is below the entry interface.
+    """
+
+    return bool(quantities['bound'] and (quantities['apogee_ht'] is not None) \
+        and (quantities['apogee_ht'] < ENTRY_INTERFACE_HT))
+
+
+
 def entryReliable(nominal):
-    """ Whether the state at the entry interface can be used to interpret the object: it is reached, and it
-        was not extrapolated over a long grazing path through the air, longer than EXTRAPOLATION_MAX_LENGTH
-        with more than EXTRAPOLATION_MAX_DRAG_DV taken off by the drag. In the review of the solver, the four
-        real re-entries whose orbits before the atmosphere were wrong had both, while the one with a long but
-        steep path (1 m/s of drag) was right.
+    """ Whether the state at the entry interface can be used to interpret the object: it is reached, it was
+        not extrapolated over a long grazing path through the air, longer than EXTRAPOLATION_MAX_LENGTH
+        with more than EXTRAPOLATION_MAX_DRAG_DV taken off by the drag, and the orbit at the first observed
+        point does not stay below the entry interface (see belowEntryInterface()). In the review of the
+        solver, the four real re-entries whose orbits before the atmosphere were wrong had both of the first,
+        while the one with a long but steep path (1 m/s of drag) was right.
 
     Arguments:
         nominal: [dict] Quantities of the nominal solution, from solutionQuantities().
@@ -2671,7 +2689,7 @@ def entryReliable(nominal):
         [bool] True if it can be used.
     """
 
-    if nominal['entry'] is None:
+    if (nominal['entry'] is None) or belowEntryInterface(nominal['first']):
         return False
 
     extrap = nominal['extrapolation']
@@ -2860,7 +2878,7 @@ def runGeocentric(res, bound='lower'):
 
     extrap = res['extrapolation']
     if (res['entry_status'] == 'not reached') or ((extrap is not None) \
-        and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)):
+        and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)) or belowEntryInterface(res['first']):
         return True
 
     return boundAtEntry(res, bound)
@@ -3850,13 +3868,15 @@ def routingDecision(geo_traj):
         return out
 
     # Bound at the first observed point, with a long extrapolation to the entry interface, as for a
-    #   decaying satellite on a grazing path
+    #   decaying satellite on a grazing path, or on an orbit which stays below the entry interface
     extrap = nominal['extrapolation']
+    below = belowEntryInterface(first)
     if (nominal['entry_status'] == 'not reached') or ((extrap is not None) \
-        and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)):
+        and (extrap['length'] > EXTRAPOLATION_MAX_LENGTH)) or below:
         out['geocentric'] = out['geocentric_upper'] = True
         out['reason'] = "bound at the first observed point, the orbit before the atmosphere is uncertain " \
-            "(long extrapolation)"
+            "({:s})".format("the orbit there stays below the entry interface" if below \
+            else "long extrapolation")
         return out
 
     # Otherwise the Monte Carlo runs at the entry interface decide under each bound of the speed there, or
