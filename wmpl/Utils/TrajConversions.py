@@ -1464,6 +1464,32 @@ def geodeticHeightScalar(x, y, z):
 
 
 
+def eci2Synodic(positions, body_pos, body_vel):
+    """ Convert positions to the frame which rotates with a body orbiting the centre of the frame, as the Moon
+        around the Earth, scaled by the distance of the body, so the body is always at (1, 0).
+
+    Arguments:
+        positions: [ndarray] Positions relative to the centre (any unit), shape (N, 3).
+        body_pos: [ndarray] Positions of the body at the same times (same unit), shape (N, 3).
+        body_vel: [ndarray] Velocities of the body, or any vectors along its motion, shape (N, 3).
+
+    Return:
+        (x, y): [ndarray] Coordinates toward the body and ahead of it in its orbit (distances of the body).
+    """
+
+    positions = np.atleast_2d(positions)
+    body_pos = np.atleast_2d(body_pos)
+
+    dist = np.linalg.norm(body_pos, axis=1)
+    x_hat = body_pos/dist[:, None]
+    z_hat = np.cross(body_pos, np.atleast_2d(body_vel))
+    z_hat /= np.linalg.norm(z_hat, axis=1)[:, None]
+    y_hat = np.cross(z_hat, x_hat)
+
+    return np.sum(positions*x_hat, axis=1)/dist, np.sum(positions*y_hat, axis=1)/dist
+
+
+
 if __name__ == "__main__":
 
     # TEST

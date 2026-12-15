@@ -37,7 +37,7 @@ from wmpl.Trajectory.GeocentricTrajectory import ENCOUNTER_N_HILL, ENTRY_INTERFA
     MOON_RADIUS, MOON_REACH, SURVIVAL_MIN_HT, entryBoundState
 from wmpl.Utils.OSTools import importBasemap, mkdirP, temporaryPath, writeFileAtomic
 from wmpl.Utils.Pickling import loadPickle
-from wmpl.Utils.TrajConversions import jd2Date
+from wmpl.Utils.TrajConversions import eci2Synodic, jd2Date
 
 
 # Endings of the names of the pickles and the reports of the geocentric solutions
@@ -908,17 +908,12 @@ def synodicPath(days, positions, jd_entry):
         (x, y): [ndarray] Coordinates toward the Moon and ahead of it in its orbit (distances of the Moon).
     """
 
+    # The Moon at the times of the path, and one second later for the direction of its motion
     jd = jd_entry - np.asarray(days)
     moon, _ = thirdBodyPositionsFast(np.concatenate([jd, jd + 1.0/86400.0]))
     moon_pos, moon_next = moon[:len(jd)], moon[len(jd):]
 
-    dist = np.linalg.norm(moon_pos, axis=1)
-    x_hat = moon_pos/dist[:, None]
-    z_hat = np.cross(moon_pos, moon_next - moon_pos)
-    z_hat /= np.linalg.norm(z_hat, axis=1)[:, None]
-    y_hat = np.cross(z_hat, x_hat)
-
-    return np.sum(positions*x_hat, axis=1)/dist, np.sum(positions*y_hat, axis=1)/dist
+    return eci2Synodic(positions, moon_pos, moon_next - moon_pos)
 
 
 
