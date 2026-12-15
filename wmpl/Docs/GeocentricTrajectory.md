@@ -420,10 +420,14 @@ to it, and is followed over one revolution only, which keeps decaying satellites
 
 For an orbit whose apogee at 122 km reaches the Moon (a natural candidate), the path back is analysed from both
 bounds of the speed at 122 km (see [Uncertainties](#uncertainties)): K held at its value at the first observed
-point, which is too fast for an ablating meteoroid (by 11 m/s in the median on the synthetic lunar ejecta, and
-up to 60 m/s), and no drag above the first observed point. The close encounter whose last passage is the most
-recent is taken from either, and the survival test from the lower bound if the fitted state did not survive.
-The report gives the closest approach from each bound.
+point, which is too fast for an ablating meteoroid, and no drag above the first observed point. On 140
+synthetic lunar ejecta (K growing threefold over the track), the first was too fast by 14 m/s in the median, 44
+m/s at the 90th percentile and up to 112 m/s, as a constant K fitted to an ablating meteoroid is several times
+its K at the first observed point; the second was within +2 m/s in the median, +15 m/s at the 90th percentile
+and +29 to -50 m/s at the extremes. The close encounter whose last passage is the most recent is taken from
+either, and the survival test from the lower bound if the fitted state did not survive. The report gives the
+closest approach from each bound. The routing and the reported orbits stay on the upper bound, so the bias only
+moves near-escape natural objects to the heliocentric pipeline (8 of the 140 ejecta), never the other way.
 
 A close encounter is a passage within three Hill radii of the Moon (R_H = 61 485 km, relative to the Earth), the
 criterion of the close encounters of `wmpl.Rebound.REBOUND`. A path which reaches the surface of the Moon (1737 km
