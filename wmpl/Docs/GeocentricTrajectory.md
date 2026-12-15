@@ -294,9 +294,10 @@ orientation, the speed at 122 km of each class from the vis-viva equation:
    encounter) or through the air; otherwise a **possible natural capture**.
 7. It did not survive it: if the tides could have lifted the previous perigee within the last revolution, a
    **possible natural capture** with the apogee beyond the Moon, otherwise **undetermined**. Without such a
-   change: **artificial, possibly a controlled deorbit** if the orbit is LEO, as a natural object is never on a
-   LEO orbit and the errors of the measurements do not slow a meteor by 25%, and an engine burn within the
-   last revolution lowers the perigee of a spacecraft into the air (as for Progress MS-31); otherwise a
+   change: **artificial, possibly a controlled deorbit** if the orbit is LEO or MEO (apogee below 30,000 km), as
+   a natural object is never on such an orbit, a meteor would have to be slower than the escape speed by 9%
+   (1 km/s) or more, several times the systematic errors of the speeds of meteors, and an engine burn within
+   the last revolution lowers the perigee of a spacecraft into the air (as for Progress MS-31); otherwise a
    **physically inconsistent bound orbit**: "the previous perigee was N km inside the Earth, and no lunar or
    solar perturbation could change the orbit within the last revolution; most likely a heliocentric meteor
    whose speed is underestimated by X% (Y km/s below escape)", with Y the escape speed at 122 km minus the
@@ -325,7 +326,7 @@ departs from the straight line, stations rejected) apply or not.
 | :--- | :--- |
 | `viable_candidate` | VIABLE NATURAL GEOCENTRIC CANDIDATE: a possible natural capture or lunar ejecta, bound at 122 km |
 | `artificial_reentry` | an artificial re-entry, including a possible controlled deorbit |
-| `controlled_deorbit` | did not survive the previous perigee passage on a LEO orbit |
+| `controlled_deorbit` | did not survive the previous perigee passage on a LEO or MEO orbit |
 | `natural_capture` | a possible natural capture |
 | `temporary_capture` | the capture criterion of Granvik et al. (2012) on the path back |
 | `lunar_ejecta` | possible lunar ejecta |

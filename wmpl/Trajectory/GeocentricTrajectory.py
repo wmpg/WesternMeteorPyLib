@@ -2278,9 +2278,10 @@ def classifySolution(solution, geocentric):
             7. It did not survive it: if the tides could have lifted the previous perigee within the last
                revolution, a possible natural capture with the apogee beyond the Moon, otherwise undetermined;
                without such a change an artificial object, possibly a controlled deorbit, if the orbit is
-               LEO, as a natural object is never on a LEO orbit and the errors of the measurements do not slow
-               a meteor by 25%; otherwise a physically inconsistent bound orbit, most likely a heliocentric
-               meteor whose speed is underestimated.
+               LEO or MEO, as a natural object is never on such an orbit and a meteor would have to be
+               slower than the escape speed by 9% (1 km/s) or more, several times the systematic errors of
+               the speeds of meteors; otherwise a physically inconsistent bound orbit, most likely a
+               heliocentric meteor whose speed is underestimated.
 
     Arguments:
         solution: [dict] 'first', 'entry', 'apogee' and 'extrapolation' from solutionQuantities(), the
@@ -2301,8 +2302,9 @@ def classifySolution(solution, geocentric):
     orbit = entry if reliable else first
     orbit_class = apogeeClass(orbit)
 
-    # The path back from an entry interface which cannot be used tells nothing
-    if not reliable:
+    # The path back from an entry interface which cannot be used tells nothing, and the one of an unbound
+    #   object only passes the Moon by chance
+    if (not reliable) or (not geocentric):
         survival, encounter = None, None
 
     intersects = ((encounter is not None) and encounter['intersects']) \
@@ -2338,7 +2340,7 @@ def classifySolution(solution, geocentric):
     elif tidalChange(survival)[0]:
         cls = 'natural_capture' if orbit['apogee_dist'] >= MOON_DISTANCE else 'undetermined'
 
-    elif orbit_class == 'LEO':
+    elif orbit_class in ['LEO', 'MEO']:
         cls = 'artificial_deorbit'
 
     else:
@@ -2612,8 +2614,8 @@ def interpretSolution(geo_traj):
     _set('artificial_reentry', text, "{:s}; {:s}".format(short_class, short_apogee), \
         apogee_class=nom['orbit_class'], apogee_ht=orbit['apogee_ht'])
 
-    text = "{:s}; {:s} (criterion: did not survive, LEO apogee below {:,.0f} km)".format(survival_text, \
-        apogee_text, LEO_APOGEE_HT)
+    text = "{:s}; {:s} (criterion: did not survive, LEO or MEO apogee below {:,.0f} km)".format( \
+        survival_text, apogee_text, MEO_APOGEE_HT)
     _set('controlled_deorbit', text, "{:s}; {:s}".format(short_survival, short_apogee), \
         apogee_ht=orbit['apogee_ht'])
 
