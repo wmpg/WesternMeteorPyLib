@@ -2644,6 +2644,34 @@ def testUploadsAreImportedByOneProcessAtATime(tmp_path):
 
 
 
+def testPendingImportIsKeptWhileAnUploadIsInFlight(tmp_path):
+    """ A pending imported row is not retired while another node is still uploading a payload of the same
+        trajectory under its temporary transfer name.
+    """
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    home2 = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node1', home1, 200, 1), ('node2', home2, 200, 1)])
+
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    _addTrajRow(dh, 'T1', 2461385.5400555558, status=2, rel_path=rel, claim_owner='importing')
+
+    # The second node is uploading a copy of the payload, which is not yet renamed to its final name
+    phase1_dir = os.path.join(home2, 'files', 'phase1')
+    os.makedirs(phase1_dir, exist_ok=True)
+    open(os.path.join(phase1_dir, ln + '_trajectory.pickle.filepart'), 'w').close()
+
+    assert dh._scanAndRetireImport(os.path.join(home1, 'files'), ln) is True
+    assert dh.trajectory_db.getTrajStatus('T1') == 2
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testDiskScanHoldsTheImportLock(tmp_path):
     """ The database is matched to the disk while holding the lock which keeps an import of another process
         from installing a solution in between.

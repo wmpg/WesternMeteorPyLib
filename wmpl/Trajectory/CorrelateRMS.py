@@ -3250,8 +3250,10 @@ class RMSDataHandle(object):
             except OSError:
                 return False
 
+            # A payload being installed, or still being uploaded under its temporary transfer name, is pending
             for entry in entries:
-                if any((entry == name) or entry.startswith(name + '.importing_') for name in pending_names):
+                if any((entry == name) or entry.startswith(name + '.importing_') \
+                        or entry.startswith(name + '.filepart') for name in pending_names):
                     return True
 
         # Drop the trajectory from the snapshots kept for a later merge, as nothing of it is left to install
