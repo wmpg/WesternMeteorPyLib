@@ -86,11 +86,11 @@ DECAY_MAX_TIME = 30*86400.0
 
 # Natural captures: the distance of the apogee of the last revolution from the centre of the Earth (km),
 #   about two thirds of the Hill radius, which gives about 11.05 km/s at the entry interface, the height of
-#   the perigee before the tides lowered it (km), the days of the apogee before the entry, and the number of
-#   orientations of the orbit tried
+#   the previous perigee before the tides lowered it (km), the days of the previous perigee before the entry
+#   (about one revolution), and the number of orientations of the orbit tried
 CAPTURE_APOGEE_DIST = 1.0e6
 CAPTURE_PERIGEE_HT = 1000.0
-CAPTURE_DAYS_BEFORE = 40.0
+CAPTURE_DAYS_BEFORE = 45.0
 CAPTURE_MAX_TRIES = 60
 
 # Lunar ejecta: the days of the launch from the Moon before the entry, and the speed relative to the Moon far
@@ -768,11 +768,11 @@ def makeDecay(case):
 
 
 def captureEntryState(rng, apogee_dist=CAPTURE_APOGEE_DIST, perigee_ht=CAPTURE_PERIGEE_HT, \
-    jd_apogee=JD_ENTRY - CAPTURE_DAYS_BEFORE, max_tries=CAPTURE_MAX_TRIES):
-    """ A natural object temporarily captured by the Earth, whose orbit reaches far into the Hill sphere: from
-        the apogee of an orbit whose perigee is above the atmosphere, the tides of the Sun and the Moon lower
-        the perigee within one revolution so that the object enters the atmosphere at the next perigee. The
-        orientation of the orbit is drawn until this happens.
+    jd_perigee=JD_ENTRY - CAPTURE_DAYS_BEFORE, max_tries=CAPTURE_MAX_TRIES):
+    """ A natural object temporarily captured by the Earth, whose orbit reaches far into the Hill sphere: it
+        passes a perigee above the atmosphere, and over the next revolution the tides of the Sun and the Moon
+        lower the perigee so that the object enters the atmosphere at the next perigee. The orientation of the
+        orbit is drawn until this happens.
 
     Arguments:
         rng: [Generator] Random number generator.
@@ -780,36 +780,36 @@ def captureEntryState(rng, apogee_dist=CAPTURE_APOGEE_DIST, perigee_ht=CAPTURE_P
     Keyword arguments:
         apogee_dist: [float] Distance of the apogee from the centre of the Earth (km). CAPTURE_APOGEE_DIST by
             default.
-        perigee_ht: [float] Height of the perigee before the last revolution (km). CAPTURE_PERIGEE_HT by
+        perigee_ht: [float] Height of the perigee of the previous revolution (km). CAPTURE_PERIGEE_HT by
             default.
-        jd_apogee: [float] Julian date of the apogee. JD_ENTRY - CAPTURE_DAYS_BEFORE by default.
+        jd_perigee: [float] Julian date of the previous perigee. JD_ENTRY - CAPTURE_DAYS_BEFORE by default.
         max_tries: [int] Number of orientations to try. CAPTURE_MAX_TRIES by default.
 
     Return:
         [dict] The latitude, longitude (deg), azimuth (deg), angle below the horizontal (deg), speed (km/s)
             and Julian date 'lat', 'lon', 'azim', 'gamma', 'speed', 'jd' at the entry interface, and the
-            elements at the apogee 'apogee', or None if no orientation enters the atmosphere.
+            elements at the previous perigee 'perigee', or None if no orientation enters the atmosphere.
     """
 
     r_p = R_MEAN_EARTH + perigee_ht
-    speed = np.sqrt(GM_EARTH*(2.0/apogee_dist - 2.0/(apogee_dist + r_p)))
+    speed = np.sqrt(GM_EARTH*(2.0/r_p - 2.0/(apogee_dist + r_p)))
     period = 2*np.pi*np.sqrt((0.5*(apogee_dist + r_p))**3/GM_EARTH)
-    prop = GeocentricPropagator(third_bodies=True, jd_ref=jd_apogee)
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=jd_perigee)
 
     for _ in range(max_tries):
 
-        # A random direction of the apogee and of the motion perpendicular to it
+        # A random direction of the perigee and of the motion perpendicular to it
         pos = rng.normal(size=3)
-        pos *= apogee_dist/np.linalg.norm(pos)
+        pos *= r_p/np.linalg.norm(pos)
         side = np.cross(pos, rng.normal(size=3))
         vel = speed*side/np.linalg.norm(side)
 
-        # Follow the revolution with a coarse step, then find the crossing of the entry interface from the
-        #   last stored state before it
-        times = np.arange(0.0, 1.2*period, 3600.0)
+        # Follow the revolution with a coarse step past the apogee, then find the crossing of the entry
+        #   interface from the last stored state before the next perigee
+        times = np.arange(0.0, 1.3*period, 3600.0)
         positions, velocities = prop.statesAtTimes(pos, vel, 0.0, times, step=3600.0)
         heights = np.atleast_1d(geodeticHeight(positions))
-        low = np.where(heights < 20000.0)[0]
+        low = np.where((heights < 20000.0) & (times > 0.5*period))[0]
         if not len(low):
             continue
 
@@ -820,9 +820,9 @@ def captureEntryState(rng, apogee_dist=CAPTURE_APOGEE_DIST, perigee_ht=CAPTURE_P
             continue
 
         t_entry, pos_entry, vel_entry = crossing
-        jd_entry = jd_apogee + t_entry/86400.0
+        jd_entry = jd_perigee + t_entry/86400.0
         out = entryAngles(pos_entry, vel_entry, jd_entry)
-        out['apogee'] = geocentricElements(pos, vel)
+        out['perigee'] = geocentricElements(pos, vel)
 
         return out
 

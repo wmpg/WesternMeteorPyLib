@@ -3911,17 +3911,20 @@ class GeocentricTrajectory(object):
 
         ### The starting solution, in place of the plane intersections ###
 
+        # The values of a trajectory which was not solved are None
+        def _km(value):
+            return "None" if value is None else "{:.5f}".format(value/1000.0)
+
         lines.append("Starting solution (straight line of the normal solver)")
         lines.append("------------------------------------------------------")
         orbit = getattr(traj, 'orbit', None)
-        lines.append(" Vinit = {:.5f} km/s, Vavg = {:.5f} km/s".format(traj.v_init/1000.0, \
-            (traj.v_avg or 0.0)/1000.0))
-        if (orbit is not None) and (orbit.ra is not None):
+        lines.append(" Vinit = {:s} km/s, Vavg = {:s} km/s".format(_km(getattr(traj, 'v_init', None)), \
+            _km(getattr(traj, 'v_avg', None))))
+        if (orbit is not None) and (getattr(orbit, 'ra', None) is not None):
             lines.append(" Radiant (apparent in ECI, epoch of date): R.A. = {:.5f} deg, Dec = {:+.5f} " \
-                "deg".format( \
-                np.degrees(orbit.ra), np.degrees(orbit.dec)))
-        lines.append(" Begin ht = {:.3f} km, end ht = {:.3f} km (MSL)".format(traj.rbeg_ele/1000.0, \
-            traj.rend_ele/1000.0))
+                "deg".format(np.degrees(orbit.ra), np.degrees(orbit.dec)))
+        lines.append(" Begin ht = {:s} km, end ht = {:s} km (MSL)".format( \
+            _km(getattr(traj, 'rbeg_ele', None)), _km(getattr(traj, 'rend_ele', None))))
         lines.append(" Stations used: {:d}, by the geocentric fit: {:d}".format(len([obs for obs in \
             traj.observations if not obs.ignore_station]), len(self.measurements.stations)))
         lines.append("")
