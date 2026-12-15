@@ -312,6 +312,10 @@ def testSynodicFrameFollowsTheBody():
     x, y = eci2Synodic(np.zeros((4, 3)), body_pos, body_vel)
     assert np.allclose(x, 0.0) and np.allclose(y, 0.0)
 
+    # Integer arrays and single positions are taken too
+    x, y = eci2Synodic([0, 2, 0], [1, 0, 0], [0, 1, 0])
+    assert np.allclose(x, 0.0) and np.allclose(y, 2.0)
+
 
 
 if __name__ == "__main__":

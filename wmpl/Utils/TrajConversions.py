@@ -1477,12 +1477,13 @@ def eci2Synodic(positions, body_pos, body_vel):
         (x, y): [ndarray] Coordinates toward the body and ahead of it in its orbit (distances of the body).
     """
 
-    positions = np.atleast_2d(positions)
-    body_pos = np.atleast_2d(body_pos)
+    positions = np.atleast_2d(np.asarray(positions, dtype=float))
+    body_pos = np.atleast_2d(np.asarray(body_pos, dtype=float))
+    body_vel = np.atleast_2d(np.asarray(body_vel, dtype=float))
 
     dist = np.linalg.norm(body_pos, axis=1)
     x_hat = body_pos/dist[:, None]
-    z_hat = np.cross(body_pos, np.atleast_2d(body_vel))
+    z_hat = np.cross(body_pos, body_vel)
     z_hat /= np.linalg.norm(z_hat, axis=1)[:, None]
     y_hat = np.cross(z_hat, x_hat)
 
