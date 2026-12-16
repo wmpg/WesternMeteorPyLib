@@ -310,12 +310,15 @@ unpaired:
   stations which see the two ends of a 150 s pass, as each sees about 55 s of a pass at 7.5 km/s within the
   range of its detector.
 - The paired observations are grouped, one per station (the longest), and the group is solved. It is kept
-  only if the solution is bound to the Earth, and then queued as above. Otherwise nothing is saved, the
-  observations stay unpaired, and the group is noted in `geocentric/long_pass_tried.json`, so it is not
-  solved again until another observation joins it (the notes are kept for 30 days).
-- The observations close in time to an object already in the geocentric pipeline (in the queue or solved)
-  are first checked against it, as in step 1b, and added to it if the object is still bound with them. The
-  object is then queued again under its own ID, so a station which uploads late is not lost.
+  only if the solution is bound to the Earth, and then queued as above, with only the observations the
+  solution uses marked paired. Otherwise nothing is saved, the observations stay unpaired, and the group is
+  noted in `geocentric/long_pass_tried.json`, so it is not solved again until another observation joins it
+  (the notes are kept for 30 days).
+- Before that, the observations of other stations close in time to an object already in the geocentric
+  pipeline (in the queue or solved) are checked against it, as in step 1b: long or slow ones within 120 s of
+  it, the others within `--maxtoffset`. They are added if the object, solved again with them, is still bound
+  and uses them. The object is then queued again under its own ID, so a station which uploads late is not
+  lost.
 
 So the meteors and their trajectories cannot change: the second pairing only takes the observations which
 the normal one left, and only keeps what goes to the geocentric pipeline. The second pairing does not run on
