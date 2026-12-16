@@ -29,6 +29,7 @@ import logging
 import multiprocessing
 import os
 import shutil
+import signal
 import sys
 import time
 import traceback
@@ -702,6 +703,9 @@ if __name__ == "__main__":
     lock_file = geo_correlate.lockQueue(lock_dir)
     if lock_file is None:
         sys.exit(1)
+
+    # Stop on CTRL-C also when started in the background by a script, which ignores it
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 
     # Log to a file rotated at midnight, and to the terminal
     log_dir = cml_args.logdir
