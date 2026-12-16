@@ -12,7 +12,7 @@ import numpy as np
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions, thirdBodyPositionsFast
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH, LUNAR_HILL_RADIUS, \
     MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, backwardEncounter, chooseEncounter, \
-    earlierUnbound, encounterStatistics, insideMoon, moonEncounter, stateQuantities
+    crossesMoon, earlierUnbound, encounterStatistics, insideMoon, moonEncounter, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, moonState, \
     observeReentry, propagatorFit
 from wmpl.Utils.TrajConversions import geodeticHeight, jd2DynamicalTimeJDArray
@@ -104,6 +104,37 @@ def testLunarHitIsCheckedOnTheEphemeris():
     assert insideMoon(prop, JD_MOON, t, moon[0] + 0.999*MOON_RADIUS*up)
     assert not insideMoon(prop, JD_MOON, t, moon[0] + 1.001*MOON_RADIUS*up)
     assert not insideMoon(prop, JD_MOON, t, moon[0] + 2.0*MOON_RADIUS*up)
+
+
+
+def testLunarCrossingBetweenStoredStatesIsFound():
+    """ A path which crosses the Moon between two stored states outside it, 2 lunar radii from its centre on
+        either side, reaches its surface, while a path which passes 1.5 lunar radii from it does not.
+    """
+
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
+    prop.prepareThirdBodies(-86400.0, 0.0)
+
+    # A step of 10 minutes back in time, straight through the centre of the Moon
+    t_prev, t = -43200.0, -43800.0
+    moon_prev, moon_now = prop.moonAt(t_prev), prop.moonAt(t)
+    across = np.cross(moon_now, [0.0, 0.0, 1.0])
+    across /= np.linalg.norm(across)
+
+    def _step(miss):
+        side = miss*MOON_RADIUS*np.cross(across, moon_now/np.linalg.norm(moon_now))
+        pos_prev = moon_prev + 2*MOON_RADIUS*across + side
+        pos = moon_now - 2*MOON_RADIUS*across + side
+        vel = (pos_prev - pos)/(t_prev - t)
+        return (t_prev, pos_prev, vel), pos, vel
+
+    previous, pos, vel = _step(0.0)
+    assert not insideMoon(prop, JD_MOON, t, pos)
+    assert not insideMoon(prop, JD_MOON, t_prev, previous[1])
+    assert crossesMoon(prop, JD_MOON, previous, t, pos, vel)
+
+    previous, pos, vel = _step(1.5)
+    assert not crossesMoon(prop, JD_MOON, previous, t, pos, vel)
 
 
 
