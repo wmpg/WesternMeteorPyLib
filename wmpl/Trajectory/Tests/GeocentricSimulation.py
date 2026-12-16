@@ -21,6 +21,7 @@ from __future__ import print_function, division, absolute_import
 
 import argparse
 import copy
+import datetime
 import itertools
 import json
 import multiprocessing
@@ -38,7 +39,8 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, MOON_RADIUS, GeocentricFit, \
     GeocentricMeasurements, GeocentricTrajectory, geocentricElements
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeMeteor
-from wmpl.Utils.TrajConversions import cartesian2Geo, geo2Cartesian, geodeticHeight
+from wmpl.Utils.TrajConversions import cartesian2Geo, datetime2JD, eci2RaDec, equatorialCoordDateToJ2000, \
+    geo2Cartesian, geodeticHeight, jd2Date, raDec2AltAz
 
 
 # Julian date of the entry of the synthetic objects
@@ -370,6 +372,165 @@ def placeStations(reentry, n_stations, rng):
                 float(np.degrees(stat_lon)), 300.0, float(frac_beg), float(frac_end)))
 
     return stations
+
+
+
+def stationsAlongTrack(reentry, parts, dist=120.0):
+    """ Place one station by each given part of the visible track, at a distance across the track, as for a
+        long pass whose parts are seen by different stations.
+
+    Arguments:
+        reentry: [GeocentricReentry] The object.
+        parts: [list] Beginning and end of the part each station sees, as fractions of the visible duration.
+
+    Keyword arguments:
+        dist: [float] Distance of the stations from the ground track (km), alternately on both sides. 120 by
+            default.
+
+    Return:
+        [list] Stations in the form of placeStations(): ID, latitude (deg), longitude (deg), elevation (m),
+            and the beginning and end of the seen part.
+    """
+
+    duration = reentry.t_vis_end - reentry.t_vis_beg
+
+    stations = []
+    for k, (frac_beg, frac_end) in enumerate(parts):
+
+        # Ground point under the middle of the part and the direction of the track there
+        t_mid = 0.5*(frac_beg + frac_end)*duration
+        pos = reentry.eciAtTime([t_mid, t_mid + 1.0])
+        jd = reentry.jdVisibleBeg() + t_mid/86400.0
+        lat, lon, _ = cartesian2Geo(jd, *pos[0])
+        lat_n, lon_n, _ = cartesian2Geo(jd + 1.0/86400.0, *pos[1])
+        heading = np.arctan2(np.cos(lat)*(lon_n - lon), lat_n - lat)
+
+        # Move across the track on the great circle
+        across = heading + np.pi/2*(1 if k%2 == 0 else -1)
+        ang = dist/6371.0
+        stat_lat = np.arcsin(np.sin(lat)*np.cos(ang) + np.cos(lat)*np.sin(ang)*np.cos(across))
+        stat_lon = lon + np.arctan2(np.sin(across)*np.sin(ang)*np.cos(lat), \
+            np.cos(ang) - np.sin(lat)*np.sin(stat_lat))
+
+        stations.append(('XA{:04d}'.format(k + 1), float(np.degrees(stat_lat)), float(np.degrees(stat_lon)), \
+            300.0, float(frac_beg), float(frac_end)))
+
+    return stations
+
+
+
+def writeRMSNights(reentry, stations, data_dir, noise=MEAS_NOISE, seed=0, frame_step=4, fps=25.0):
+    """ Write the observations of an object as RMS night folders, which the correlator reads: for each
+        station a folder <ID>/<ID>_YYYYMMDD_HHMMSS_000000/ with an FTPdetectinfo file and the recalibrated
+        platepars. The seen part is cut into FF files of 256 frames, continuous across their boundaries, so
+        the reader joins them into one observation as for a long fireball.
+
+    Arguments:
+        reentry: [GeocentricReentry] The object.
+        stations: [list] Stations as given by placeStations() or stationsAlongTrack().
+        data_dir: [str] Data folder of the correlator.
+
+    Keyword arguments:
+        noise: [float] Noise of the measured directions (arcsec). MEAS_NOISE by default.
+        seed: [int] Seed of the noise. 0 by default.
+        frame_step: [int] Every this many frames are measured. 4 by default.
+        fps: [float] Frame rate. 25 by default.
+
+    Return:
+        [list] Paths to the written night folders.
+    """
+
+    rng = np.random.default_rng(seed)
+    duration = reentry.t_vis_end - reentry.t_vis_beg
+    jd_vis_beg = reentry.jdVisibleBeg()
+    ff_len = 256/fps
+
+    # The night begins on a whole second an hour before the object
+    night_dt = jd2Date(jd_vis_beg - 1.0/24, dt_obj=True, tzinfo=datetime.timezone.utc).replace(microsecond=0)
+    jd_night = datetime2JD(night_dt)
+
+    night_paths = []
+    for code, lat, lon, elev, frac_beg, frac_end in stations:
+
+        lat_r, lon_r = np.radians(lat), np.radians(lon)
+
+        # The seen part in seconds from the beginning of the night
+        t_vis_night = (jd_vis_beg - jd_night)*86400.0
+        t_beg, t_end = t_vis_night + frac_beg*duration, t_vis_night + frac_end*duration
+
+        ff_blocks = []
+        for ff_index in range(int(t_beg//ff_len), int(t_end//ff_len) + 1):
+
+            frames = np.arange(2, 256, frame_step)
+            times = ff_index*ff_len + frames/fps
+            sel = (times >= t_beg) & (times <= t_end)
+
+            # A part of an FF file with fewer than 3 points is not detected
+            if np.count_nonzero(sel) < 3:
+                continue
+
+            frames, times = frames[sel], times[sel]
+            jds = jd_night + times/86400.0
+
+            # Directions from the station, of date, with noise, and in J2000 as RMS gives them
+            pos = reentry.eciAtTime((jds - jd_vis_beg)*86400.0)
+            points = []
+            for frame, jd, obj_pos in zip(frames, jds, pos):
+
+                stat_pos = np.array(geo2Cartesian(lat_r, lon_r, elev, jd))
+                ra, dec = eci2RaDec(obj_pos - stat_pos)
+                dec += np.radians(rng.normal(0.0, noise)/3600.0)
+                ra += np.radians(rng.normal(0.0, noise)/3600.0)/np.cos(dec)
+                azim, alt = raDec2AltAz(ra, dec, jd, lat_r, lon_r)
+                ra_j2000, dec_j2000 = equatorialCoordDateToJ2000(jd, ra, dec)
+                points.append((frame, np.degrees(ra_j2000)%360, np.degrees(dec_j2000), np.degrees(azim), \
+                    np.degrees(alt)))
+
+            ff_dt = night_dt + datetime.timedelta(seconds=ff_index*ff_len)
+            ff_name = "FF_{:s}_{:s}_{:03d}_{:07d}.fits".format(code, ff_dt.strftime("%Y%m%d_%H%M%S"), \
+                ff_dt.microsecond//1000, 256*ff_index)
+            ff_blocks.append((ff_name, ff_dt, points))
+
+        if not ff_blocks:
+            continue
+
+        night_name = "{:s}_{:s}_000000".format(code, night_dt.strftime("%Y%m%d_%H%M%S"))
+        night_path = os.path.join(data_dir, code, night_name)
+        os.makedirs(night_path, exist_ok=True)
+
+        # The FTPdetectinfo file, one meteor for each FF file
+        lines = ["Meteor Count = {:06d}".format(len(ff_blocks)), "-"*53, \
+            "Processed with WMPL synthetic data", "-"*53, "FF  folder = " + night_name, \
+            "CAL folder = " + night_name, "-"*53, "FF  file processed", "CAL file processed", \
+            "Cam# Meteor# #Segments fps hnr mle bin Pix/fm Rho Phi", \
+            "Per segment:  Frame# Col Row RA Dec Azim Elev Inten Mag Bcknd SNR NSatPx"]
+        for ff_name, _, points in ff_blocks:
+            lines += ["-"*55, ff_name, "Recalibrated with WMPL synthetic data", \
+                "{:s} 0001 {:04d} {:07.2f} 000.0 000.0  00.0   1.0 0000.0 0000.0".format(code, len(points), \
+                fps)]
+            for frame, ra, dec, azim, alt in points:
+                lines.append("{:09.4f} 0640.00 0360.00 {:10.6f} {:+10.6f} {:10.6f} {:+10.6f} 000001000 " \
+                    "+00.00 000100 10.00 000000".format(frame, ra, dec, azim, alt))
+
+        with open(os.path.join(night_path, "FTPdetectinfo_{:s}.txt".format(night_name)), 'w') as f:
+            f.write("\n".join(lines) + "\n")
+
+        # The recalibrated platepars, pointing at the middle of the seen part
+        _, _, points_mid = ff_blocks[len(ff_blocks)//2]
+        _, ra_mid, dec_mid, azim_mid, alt_mid = points_mid[len(points_mid)//2]
+        platepars = {}
+        for ff_name, ff_dt, _ in ff_blocks:
+            platepars[ff_name] = {'station_code': code, 'lat': lat, 'lon': lon, 'elev': elev, \
+                'JD': datetime2JD(ff_dt), 'RA_d': ra_mid, 'dec_d': dec_mid, 'az_centre': azim_mid, \
+                'alt_centre': alt_mid, 'fov_h': 88.0, 'fov_v': 47.0, 'X_res': 1280, 'Y_res': 720, \
+                'F_scale': 15.0, 'pos_angle_ref': 0.0, 'rotation_from_horiz': 0.0, 'auto_recalibrated': True}
+
+        with open(os.path.join(night_path, "platepars_all_recalibrated.json"), 'w') as f:
+            json.dump(platepars, f)
+
+        night_paths.append(night_path)
+
+    return night_paths
 
 
 

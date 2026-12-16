@@ -5180,11 +5180,11 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     arg_parser.add_argument('--ingestcache', help='Keep the observations of the night folders in a local cache in the database folder (ingest.db), so each night folder is read from the data disk again only when its FTPdetectinfo or recalibrated platepars change.', default=False, action="store_true")
 
-    arg_parser.add_argument('--geocentricdir', type=str, default=None, \
-        help="Root folder of the geocentric pipeline, into whose queue the solutions bound to the Earth go instead of the trajectories. If not given, geocentric/ in the output directory.")
+    arg_parser.add_argument('--geocentric', default=False, action="store_true", \
+        help="Route the solutions bound to the Earth to the queue of the geocentric pipeline instead of the trajectories, and pair the long passes of such objects among the observations left unpaired. Without it, they are handled as before: the simple solution is saved and the Monte Carlo stage rejects it.")
 
-    arg_parser.add_argument('--nogeocentric', default=False, action="store_true", \
-        help="Do not route the solutions bound to the Earth to the geocentric pipeline. They are then handled as before: the simple solution is saved and the Monte Carlo stage rejects it.")
+    arg_parser.add_argument('--geocentricdir', type=str, default=None, \
+        help="Root folder of the geocentric pipeline, with --geocentric. If not given, geocentric/ in the output directory.")
 
     arg_parser.add_argument('--radec_at_ref', \
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
@@ -5192,6 +5192,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
+
+    if (cml_args.geocentricdir is not None) and (not cml_args.geocentric):
+        arg_parser.error("--geocentricdir needs --geocentric")
 
     # Make sure the initial velocity part is a fraction, before any data is loaded
     checkVInitPart(cml_args.velpart)
@@ -5357,7 +5360,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     # The root folder of the geocentric pipeline, next to the trajectories unless given
     geocentric_dir = None
-    if not cml_args.nogeocentric:
+    if cml_args.geocentric:
         output_dir = cml_args.outdir if cml_args.outdir is not None else cml_args.dir_path
         geocentric_dir = geocentricRoot(output_dir, geocentric_dir=cml_args.geocentricdir)
         log.info("Objects bound to the Earth are queued for the geocentric pipeline in {:s}".format( \

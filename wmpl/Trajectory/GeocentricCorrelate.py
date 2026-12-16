@@ -25,6 +25,7 @@ from __future__ import print_function, division, absolute_import
 import argparse
 import contextlib
 import datetime
+import json
 import logging
 import multiprocessing
 import os
@@ -38,6 +39,7 @@ import numpy as np
 
 from wmpl.Utils.OSTools import LogStream, initRotatingLog, lockFileProcess, logFormatter, mkdirP, \
     replaceDir, stopProcess, unlockFileProcess, writeFileAtomic
+from wmpl.Utils.Math import angleBetweenSphericalCoords
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import jd2Date
 
@@ -79,6 +81,30 @@ AUTO_FREQUENCY = 10.0
 # Beginning of the names of the log files, and the number of days they are kept
 LOG_PREFIX = "geocentric_queue"
 LOG_KEEP_DAYS = 7
+
+
+### Pairing of long passes ###
+
+# An observation takes part in the pairing of long passes if it is long, or slow and not too short. Of the
+#   14,433 GMN observations of the rehearsal data (3 nights), 99% are shorter than 1.8 s and only 20 last 4 s
+#   or more, while a re-entry at 7-8 km/s is seen for tens of seconds. The RMS detector keeps nothing slower
+#   than 2 deg/s, and a re-entry within its range of about 215 km moves at 2-4 deg/s, as do 41 of the
+#   observations which last 2 s or more
+LONG_PASS_MIN_DURATION = 4.0
+SLOW_PASS_MIN_DURATION = 2.0
+SLOW_PASS_MAX_ANG_VEL = 3.0
+
+# Largest gap between the time spans of two observations of a long pass (s). The visible passes of the real
+#   re-entries last 50-150 s, and a station sees the part within the range of its detector, about 55 s of a
+#   pass at 7.5 km/s, so two stations which see the two ends of a 150 s pass are up to about 100 s apart
+LONG_PASS_MAX_GAP = 120.0
+
+# Name of the file which keeps the candidates of long passes which were solved and were not bound, so they
+#   are not solved again in every pass, and the number of days they are kept
+LONG_PASS_TRIED_FILE = "long_pass_tried.json"
+LONG_PASS_TRIED_DAYS = 30.0
+
+###
 
 
 # Grab the logger from the main thread
@@ -129,6 +155,158 @@ def boundToEarth(traj):
         return False
 
     return bool(np.isfinite(v_inf) and (v_inf > 0))
+
+
+
+def observationSpan(met_obs):
+    """ The time span of an RMS observation of the correlator.
+
+    Arguments:
+        met_obs: [MeteorObsRMS] The observation.
+
+    Return:
+        (beg, end): [datetime] Times of its first and last points.
+    """
+
+    time_rel = [entry.time_rel for entry in met_obs.data]
+
+    return met_obs.reference_dt + datetime.timedelta(seconds=min(time_rel)), \
+        met_obs.reference_dt + datetime.timedelta(seconds=max(time_rel))
+
+
+
+def isLongPass(met_obs):
+    """ Check whether an RMS observation may be a part of a long pass of an object bound to the Earth: it
+        lasts LONG_PASS_MIN_DURATION or more, or SLOW_PASS_MIN_DURATION or more at an angular velocity of
+        SLOW_PASS_MAX_ANG_VEL or less.
+
+    Arguments:
+        met_obs: [MeteorObsRMS] The observation, with the R.A. and Dec. of its points in degrees.
+
+    Return:
+        [bool] True if it takes part in the pairing of long passes.
+    """
+
+    beg, end = observationSpan(met_obs)
+    duration = (end - beg).total_seconds()
+    if duration >= LONG_PASS_MIN_DURATION:
+        return True
+
+    if duration < SLOW_PASS_MIN_DURATION:
+        return False
+
+    # The angular velocity between the first and the last points
+    first, last = met_obs.data[0], met_obs.data[-1]
+    ang_dist = np.degrees(angleBetweenSphericalCoords(np.radians(first.dec), np.radians(first.ra), \
+        np.radians(last.dec), np.radians(last.ra)))
+
+    return ang_dist/duration <= SLOW_PASS_MAX_ANG_VEL
+
+
+
+def spansClose(span_1, span_2, max_gap=LONG_PASS_MAX_GAP):
+    """ Check whether two time spans overlap or are at most max_gap apart.
+
+    Arguments:
+        span_1: [tuple] Beginning and end of the first span (datetime).
+        span_2: [tuple] Beginning and end of the second span (datetime).
+
+    Keyword arguments:
+        max_gap: [float] Largest gap between them (s). LONG_PASS_MAX_GAP by default.
+
+    Return:
+        [bool] True if they are close.
+    """
+
+    gap = max((span_2[0] - span_1[1]).total_seconds(), (span_1[0] - span_2[1]).total_seconds())
+
+    return gap <= max_gap
+
+
+
+def queuedObjects(root_dir, dt_beg, dt_end):
+    """ The objects in the geocentric pipeline whose solution began between the given times: those waiting
+        in the queue, being solved, and solved, as the correlator queued them.
+
+    Arguments:
+        root_dir: [str] Root folder of the geocentric pipeline.
+        dt_beg: [datetime] Beginning of the time range.
+        dt_end: [datetime] End of the time range.
+
+    Return:
+        [list] (traj, span) for each object: the queued trajectory, and the time span of its observations
+            (datetime).
+    """
+
+    queue_dir = os.path.join(root_dir, QUEUE_DIR)
+    paths = {}
+    for dir_path in [os.path.join(queue_dir, DONE_DIR), queue_dir]:
+        if not os.path.isdir(dir_path):
+            continue
+
+        for file_name in os.listdir(dir_path):
+            if not (file_name.endswith(QUEUE_SUFFIX) or file_name.endswith(QUEUE_SUFFIX + CLAIMED_SUFFIX)):
+                continue
+
+            # The trajectory ID begins with the time, YYYYMMDDhhmmss
+            try:
+                dt = datetime.datetime.strptime(file_name[:14], "%Y%m%d%H%M%S").replace( \
+                    tzinfo=datetime.timezone.utc)
+            except ValueError:
+                continue
+
+            # The newest input of an object is the one in the queue, which is listed last
+            if dt_beg <= dt <= dt_end:
+                paths[file_name.replace(CLAIMED_SUFFIX, "")] = os.path.join(dir_path, file_name)
+
+    objects = []
+    for file_name in sorted(paths):
+        try:
+            traj = loadPickle(*os.path.split(paths[file_name]))
+        except Exception:
+            continue
+
+        times = [t for obs in traj.observations for t in obs.time_data]
+        jd_beg, jd_end = traj.jdt_ref + min(times)/86400.0, traj.jdt_ref + max(times)/86400.0
+        objects.append((traj, (jd2Date(jd_beg, dt_obj=True, tzinfo=datetime.timezone.utc), \
+            jd2Date(jd_end, dt_obj=True, tzinfo=datetime.timezone.utc))))
+
+    return objects
+
+
+
+def loadTriedCandidates(root_dir):
+    """ The candidates of long passes which were solved before and were not bound, by their key.
+
+    Arguments:
+        root_dir: [str] Root folder of the geocentric pipeline.
+
+    Return:
+        [dict] Unix time at which each was tried, by the key of the candidate.
+    """
+
+    try:
+        with open(os.path.join(root_dir, LONG_PASS_TRIED_FILE)) as f:
+            return json.load(f)
+
+    except (OSError, ValueError):
+        return {}
+
+
+
+def saveTriedCandidates(root_dir, tried):
+    """ Keep the candidates of long passes which were tried, without those older than LONG_PASS_TRIED_DAYS.
+
+    Arguments:
+        root_dir: [str] Root folder of the geocentric pipeline.
+        tried: [dict] Unix time at which each was tried, by the key of the candidate.
+    """
+
+    time_min = time.time() - 86400.0*LONG_PASS_TRIED_DAYS
+    tried = {key: tried_time for key, tried_time in tried.items() if tried_time >= time_min}
+
+    mkdirP(root_dir)
+    writeFileAtomic(os.path.join(root_dir, LONG_PASS_TRIED_FILE), json.dumps(tried, sort_keys=True))
 
 
 
