@@ -5355,7 +5355,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         log.info('======================================')
         sys.exit(0)
 
-    # Only CTRL-C is caught. The worker processes inherit the handlers, and a pool stops them with SIGTERM,
+    # Catch only CTRL-C, as the worker processes inherit the handlers and a pool stops them with SIGTERM,
     #   which must end a worker at once even when it is blocked on a lock inherited from the fork
     signal.signal(signal.SIGINT, signalHandler)
 
