@@ -787,6 +787,59 @@ def testReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
 
 
 
+def testUnreadableTrajectoryFolderIsKeptAndItsReceiptHeld(tmp_path, monkeypatch):
+    """ A trajectory folder which cannot be read when the results are uploaded is neither deleted nor
+        receipted, and is uploaded with its receipt in the next loop once it can be read.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    name_a = '20261201_000000.000_CA_trajectory.pickle'
+    long_a = name_a[:-18]
+    _addTrajRow(dh, 'A', 2461000.5)
+    dh.saveCandOrTraj(_fakeTraj('A', long_a), name_a, 'phase1')
+
+    # The child downloads and solves A
+    rh, cout = _makeChild(base, 'node2', home)
+    rh.collectRemoteData('phase1', cout)
+    disp_a = [fil for fil in os.listdir(os.path.join(cout, 'phase1')) if fil.endswith('.pickle')][0]
+    os.rename(os.path.join(cout, 'phase1', disp_a), os.path.join(cout, 'phase1', 'processed', disp_a))
+    traj_out = os.path.join(cout, 'trajectories', '2026', '202612', '20261201', long_a)
+    savePickle(_fakeTraj('A', long_a, phase_1_only=False), traj_out, '20261201_000000_trajectory.pickle')
+
+    # The folder of A cannot be read once
+    scandir_orig = os.scandir
+    n_failed = []
+
+    def failingScandir(path='.'):
+        if (not n_failed) and (str(path) == traj_out):
+            n_failed.append(path)
+            raise PermissionError(13, 'Permission denied', path)
+        return scandir_orig(path)
+
+    monkeypatch.setattr(os, 'scandir', failingScandir)
+    assert rh.uploadToRemote(cout, db_names=()) is False
+    monkeypatch.setattr(os, 'scandir', scandir_orig)
+
+    assert n_failed
+    assert os.path.isfile(os.path.join(traj_out, '20261201_000000_trajectory.pickle'))
+    assert not os.path.isdir(os.path.join(home, 'files', 'trajectories', long_a))
+    assert os.listdir(os.path.join(home, 'files', 'phase1', 'processed')) == []
+    assert disp_a in open(os.path.join(cout, 'processed_phase1.txt')).read().split()
+
+    # Once the folder can be read, A is uploaded with its receipt
+    assert rh.uploadToRemote(cout, db_names=()) is True
+    assert os.path.isfile(os.path.join(home, 'files', 'trajectories', long_a, UPLOAD_COMPLETE_MARKER))
+    assert os.listdir(os.path.join(home, 'files', 'phase1', 'processed')) == [disp_a]
+    assert not os.path.isdir(os.path.join(cout, 'trajectories'))
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testReceiptIsSavedBeforeTheRemoteInputIsMoved(tmp_path, monkeypatch):
     """ A child which stops after moving a downloaded input into the remote inprogress/ folder has already
         saved its receipt, so the input is acknowledged after a restart.
