@@ -1720,7 +1720,8 @@ def monteCarloRun(args):
         if (not fit.success) or (fit.unphysical() is not None):
             return None
 
-        # The last and the lowest observed points up to the last measurement, with the timing offsets of the run
+        # The last and the lowest observed points up to the last measurement, with the timing offsets of the
+        #   run
         _, t_last = observedTimes(measurements, fit.unpack(fit.params)[3])
         quantities = solutionQuantities(fit, find_apogee=False, t_first=t_first, t_last=t_last)
 
@@ -1841,10 +1842,10 @@ def insideMoon(prop, jd_ref, t, pos):
 
 
 def crossesMoon(prop, jd_ref, previous, t, pos, vel):
-    """ Whether a path reaches the surface of the Moon at a stored state or on the step to it from the previous
-        stored state. A grazing path can cross the surface between two states outside it, so the step is
-        interpolated from the positions and the velocities at its ends (see hermiteInterpolate()) when it is
-        long enough to reach the Moon, and its closest point to the Moon is checked (see insideMoon()).
+    """ Whether a path reaches the surface of the Moon at a stored state or on the step to it from the
+        previous stored state. A grazing path can cross the surface between two states outside it, so the
+        step is interpolated from the positions and the velocities at its ends (see hermiteInterpolate()) when
+        it is long enough to reach the Moon, and its closest point to the Moon is checked (see insideMoon()).
 
     Arguments:
         prop: [GeocentricPropagator] The propagator, with the table of the tides.

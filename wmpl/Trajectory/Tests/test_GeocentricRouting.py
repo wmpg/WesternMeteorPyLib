@@ -81,8 +81,8 @@ def testMonteCarloRunsEndAtTheirOwnLastMeasurement():
         timing offsets, not at the one of the nominal solution.
     """
 
-    geo_traj = solvedTrajectory(mc_runs=3, density_shape_mc=False, drag_models=['constant'], find_apogee=False, \
-        find_encounters=False, find_survival=False).run()
+    geo_traj = solvedTrajectory(mc_runs=3, density_shape_mc=False, drag_models=['constant'], \
+        find_apogee=False, find_encounters=False, find_survival=False).run()
     t_nominal = geo_traj.observedTimeRange()[1]
 
     differences = []
