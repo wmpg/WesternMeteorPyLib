@@ -69,8 +69,9 @@ What a child can get depends on what the parent writes to files:
 Work which no child takes, e.g. because all children are full or stopped, stays on the parent and is
 solved there by the parent's own processes.
 
-Objects bound to the Earth (see [Correlator.md](Correlator.md#objects-bound-to-the-earth)) are routed to
-the geocentric pipeline only on the parent. A simple-solution child saves such an object as a simple
+With `--geocentric`, objects bound to the Earth (see
+[Correlator.md](Correlator.md#objects-bound-to-the-earth)) are routed to the geocentric pipeline only on the
+parent, which also runs the pairing of long passes. A simple-solution child saves such an object as a simple
 solution and sends it back like any other, and the parent does not give the simple solutions of bound
 objects to Monte Carlo children, as they would reject them. They stay in the parent's `phase1/` folder
 until the parent's own Monte Carlo stage takes them and queues them for the geocentric pipeline. So when

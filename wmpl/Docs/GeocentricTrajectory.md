@@ -628,9 +628,10 @@ print(geo_traj.reportText())
 
 ## The geocentric pipeline
 
-On the GMN server the objects bound to the Earth come from the correlator. A simple solution of the
-correlator whose speed before the atmosphere is below the escape velocity is not published with the meteors
-but put into the queue of the geocentric pipeline, with its observations paired to it (see
+On the GMN server the objects bound to the Earth come from the correlator, which runs with `--geocentric`. A
+simple solution of the correlator whose speed before the atmosphere is below the escape velocity is not
+published with the meteors but put into the queue of the geocentric pipeline, with its observations paired
+to it, and a second pairing finds the long passes whose stations the normal pairing does not pair (see
 [Correlator.md](Correlator.md#objects-bound-to-the-earth)). A separate job solves the queue:
 
 ```
@@ -708,10 +709,9 @@ The running job solves it in its next pass.
 the geocentric solver decides on its own fit whether the object is bound (see
 [Geocentric or heliocentric](#geocentric-or-heliocentric)). A slow meteor near the escape velocity can
 therefore come out of the geocentric solver as a heliocentric meteor. It stays in the private tree with that
-class, and it is not added back to the public trajectories. The correlator also pairs the observations
-whose mean times are within 10 s, so a re-entry which lasts a minute or longer may be queued as several
-objects, one for each group of stations which saw the same part of the pass, and a station which uploads
-after the object was queued is not added to it.
+class, and it is not added back to the public trajectories. A station which uploads after the object was
+queued is added to it by the correlator, which queues the object again, and the job solves it again into the
+same folder.
 
 ---
 
