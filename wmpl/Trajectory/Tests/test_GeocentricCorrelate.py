@@ -1,0 +1,260 @@
+""" Tests of the queue of the geocentric pipeline and of its processor, which solves the queued objects bound
+    to the Earth and writes them into the dated tree.
+
+Run with pytest:
+    python -m pytest wmpl/Trajectory/Tests/test_GeocentricCorrelate.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import os
+import types
+
+import matplotlib
+matplotlib.use('Agg')
+
+import pytest
+
+import wmpl.Trajectory.GeocentricTrajectory as GeocentricModule
+from wmpl.Trajectory.GeocentricAggregate import SUMMARY_DIR
+from wmpl.Trajectory.GeocentricCorrelate import ATTEMPTS_SUFFIX, DONE_DIR, ERROR_SUFFIX, FAILED_DIR, \
+    LOCK_FILE, MAX_ATTEMPTS, QUEUE_DIR, aggregateSolutions, lockQueue, processQueue, queueItems, queueName, \
+    queueTrajectory, solutionDir, solveQueueItem
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+from wmpl.Utils.OSTools import unlockFileProcess
+from wmpl.Utils.Tests.LockTestHelpers import holdLock
+
+
+
+# Reference time of the test object, 2026-12-03 05:00 UTC
+JDT_REF = 2461377.7083333335
+
+
+
+class _FakeGeocentric(object):
+    def __init__(self, traj, **kwargs):
+        """ A stand-in for the geocentric solver, which writes a report and a pickle of the given text. """
+
+        self.traj = traj
+        self.kwargs = kwargs
+        self.measurements = types.SimpleNamespace(jd_ref=traj.jdt_ref)
+        self.interpretation = {'label': "artificial re-entry"}
+        self.runtime = 1.0
+
+
+    def run(self):
+        """ Call the action of the test, which may fail. """
+
+        _FakeGeocentric.action(self)
+
+        return self
+
+
+    def saveReport(self, dir_path, file_prefix, plots=True):
+        """ Write the files of the solution. """
+
+        os.makedirs(dir_path)
+        for suffix in ["_geocentric_report.txt", "_geocentric_trajectory.pickle"]:
+            with open(os.path.join(dir_path, file_prefix + suffix), 'w') as f:
+                f.write(_FakeGeocentric.text)
+
+
+
+def _noAction(geo_traj):
+    """ The fake solver succeeds. """
+
+    pass
+
+
+
+def _queuedTraj(traj_id="20261203050000_AbCdE"):
+    """ A simple solution to queue. """
+
+    return types.SimpleNamespace(traj_id=traj_id, jdt_ref=JDT_REF, obs_ids=['o1', 'o2'])
+
+
+
+@pytest.fixture
+def fakeSolver(monkeypatch):
+    """ Replace the geocentric solver by the fake one, which succeeds and writes 'first'. """
+
+    _FakeGeocentric.action = staticmethod(_noAction)
+    _FakeGeocentric.text = "first"
+    monkeypatch.setattr(GeocentricModule, 'GeocentricTrajectory', _FakeGeocentric)
+
+    return _FakeGeocentric
+
+
+
+def testQueueReplacesTheQueuedSolution(tmp_path):
+    """ A solution queued again replaces the queued one, and no temporary file is left in the queue. """
+
+    root = str(tmp_path)
+    traj = _queuedTraj()
+    queueTrajectory(traj, root)
+    traj.obs_ids = ['o1', 'o2', 'o3']
+    queueTrajectory(traj, root)
+
+    assert queueItems(root) == [queueName(traj)]
+    assert os.listdir(os.path.join(root, QUEUE_DIR)) == [queueName(traj)]
+
+    # A solution without an ID cannot be queued
+    with pytest.raises(ValueError):
+        queueTrajectory(_queuedTraj(traj_id=None), root)
+
+
+
+def testQueuedSolutionIsSolvedIntoTheDatedTree(tmp_path, fakeSolver):
+    """ A queued solution is solved into trajectories/YYYY/YYYYMM/YYYYMMDD/<id>/ and moved to the done ones,
+        and a second solve replaces the folder of the first.
+    """
+
+    root = str(tmp_path)
+    traj = _queuedTraj()
+    queueTrajectory(traj, root)
+
+    counts = processQueue(root, solver_kwargs={'cores': 2})
+    assert counts['done'] == 1
+
+    out_dir = solutionDir(root, traj)
+    assert out_dir == os.path.join(root, "trajectories", "2026", "202612", "20261203", traj.traj_id)
+    assert sorted(os.listdir(out_dir)) == ["20261203_050000_geocentric_report.txt", \
+        "20261203_050000_geocentric_trajectory.pickle"]
+    assert queueItems(root) == []
+    assert os.path.isfile(os.path.join(root, QUEUE_DIR, DONE_DIR, queueName(traj)))
+    assert not os.path.exists(os.path.join(root, QUEUE_DIR, queueName(traj) + ATTEMPTS_SUFFIX))
+
+    # Solved again, the new solution replaces the old one, and nothing is left in the work folder
+    fakeSolver.text = "second"
+    queueTrajectory(traj, root)
+    assert solveQueueItem(root, queueName(traj)) == 'done'
+    with open(os.path.join(out_dir, "20261203_050000_geocentric_report.txt")) as f:
+        assert f.read() == "second"
+    assert os.listdir(os.path.join(root, QUEUE_DIR, "work")) == []
+
+
+
+def testFailedSolveMovesToTheFailedOnes(tmp_path, fakeSolver):
+    """ A solution on which the solver fails is moved to the failed ones, with the error. """
+
+    def _fail(geo_traj):
+        raise ValueError("the fit diverged")
+
+    fakeSolver.action = staticmethod(_fail)
+
+    root = str(tmp_path)
+    traj = _queuedTraj()
+    queueTrajectory(traj, root)
+
+    assert solveQueueItem(root, queueName(traj)) == 'failed'
+    failed_dir = os.path.join(root, QUEUE_DIR, FAILED_DIR)
+    assert os.path.isfile(os.path.join(failed_dir, queueName(traj)))
+    with open(os.path.join(failed_dir, queueName(traj) + ERROR_SUFFIX)) as f:
+        assert "the fit diverged" in f.read()
+    assert queueItems(root) == []
+    assert not os.path.isdir(solutionDir(root, traj))
+
+
+
+def testStoppedSolveStaysQueued(tmp_path, fakeSolver):
+    """ A solve stopped by the operator leaves the solution in the queue and does not count, while the solves
+        which were started and never finished (the process was killed) make it fail after MAX_ATTEMPTS.
+    """
+
+    def _stop(geo_traj):
+        raise KeyboardInterrupt()
+
+    fakeSolver.action = staticmethod(_stop)
+
+    root = str(tmp_path)
+    traj = _queuedTraj()
+    queueTrajectory(traj, root)
+    attempts_path = os.path.join(root, QUEUE_DIR, queueName(traj) + ATTEMPTS_SUFFIX)
+
+    with pytest.raises(KeyboardInterrupt):
+        solveQueueItem(root, queueName(traj))
+
+    assert queueItems(root) == [queueName(traj)]
+    with open(attempts_path) as f:
+        assert int(f.read()) == 0
+
+    # A process killed during the solve leaves the count, and the solve is started again
+    fakeSolver.action = staticmethod(_noAction)
+    with open(attempts_path, 'w') as f:
+        f.write("{:d}\n".format(MAX_ATTEMPTS - 1))
+    assert solveQueueItem(root, queueName(traj)) == 'done'
+
+    # After MAX_ATTEMPTS killed solves it fails without a solve
+    queueTrajectory(traj, root)
+    with open(attempts_path, 'w') as f:
+        f.write("{:d}\n".format(MAX_ATTEMPTS))
+    fakeSolver.action = staticmethod(_stop)
+    assert solveQueueItem(root, queueName(traj)) == 'failed'
+    assert os.path.isfile(os.path.join(root, QUEUE_DIR, FAILED_DIR, queueName(traj)))
+    assert not os.path.exists(attempts_path)
+
+
+
+def testSolutionQueuedAgainDuringTheSolveStaysQueued(tmp_path, fakeSolver):
+    """ A solution which the correlator queued again while it was solved (e.g. with more observations) stays
+        in the queue and is solved again.
+    """
+
+    root = str(tmp_path)
+    traj = _queuedTraj()
+    queueTrajectory(traj, root)
+
+    def _requeue(geo_traj):
+        traj.obs_ids = ['o1', 'o2', 'o3', 'o4']
+        queueTrajectory(traj, root)
+
+    fakeSolver.action = staticmethod(_requeue)
+    assert solveQueueItem(root, queueName(traj)) == 'queued'
+    assert queueItems(root) == [queueName(traj)]
+
+    fakeSolver.action = staticmethod(_noAction)
+    assert solveQueueItem(root, queueName(traj)) == 'done'
+
+
+
+def testOnlyOneProcessorRunsOnAQueue(tmp_path):
+    """ A second queue processor does not get the lock of the queue while the first one holds it. """
+
+    lock_dir = str(tmp_path)
+    holder = holdLock(os.path.join(lock_dir, LOCK_FILE), 30.0)
+
+    try:
+        assert lockQueue(lock_dir, wait=1.0) is None
+
+    finally:
+        holder.kill()
+        holder.wait()
+
+    lock_file = lockQueue(lock_dir, wait=10.0)
+    assert lock_file
+    unlockFileProcess(lock_file)
+
+
+
+def testQueuedObjectIsSolvedAndSummarised(tmp_path):
+    """ A synthetic slow meteor below the escape speed, queued as the correlator does, is solved by the
+        geocentric solver into the dated tree, and the summaries list it.
+    """
+
+    reentry = GeocentricReentry(20.0, 30.0, 90.0, 45.0, 10.6, 0.02, density_along_track=True)
+    traj, _, _ = observeReentry(reentry, 4, 7)
+    traj.run()
+
+    root = str(tmp_path)
+    queueTrajectory(traj, root)
+    counts = processQueue(root, solver_kwargs={'mc_runs': 2, 'mc_runs_density': 2, \
+        'drag_models': ['constant'], 'encounter_days': 10.0, 'verbose': False}, plots=False)
+
+    assert counts['done'] == 1
+    out_dir = solutionDir(root, traj)
+    assert len([file_name for file_name in os.listdir(out_dir) \
+        if file_name.endswith("_geocentric_trajectory.pickle")]) == 1
+
+    assert aggregateSolutions(root, plots=False)
+    with open(os.path.join(root, SUMMARY_DIR, "geocentric_summary_all.txt")) as f:
+        assert str(traj.traj_id) in f.read()
