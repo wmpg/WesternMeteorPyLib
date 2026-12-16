@@ -13,6 +13,7 @@ import matplotlib
 matplotlib.use('Agg')
 
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeStraightMeteor
+from wmpl.Trajectory.Trajectory import monteCarloTrajectory
 
 
 def _solveWithMonteCarlo(v_init, mc_runs):
@@ -71,3 +72,26 @@ def testMeteorNearTheEscapeVelocityIsFlagged():
     report = traj.saveReport(None, None, uncertainties=un, verbose=False, save_results=False)
     assert "Geocentric solution possible: {:.1f}% of MC runs bound".format(100*un.bound_fraction) in report
     assert "Bound to the Earth" not in report
+
+
+
+def testBestRunOfAnObjectBoundToTheEarthIsBound():
+    """ Check that for an object just below the escape velocity, whose Monte Carlo runs fall on both sides
+        of it, the chosen run is bound to the Earth like the nominal solution. The velocity of each run is
+        fitted (no drag fit, timing estimated), so the runs are not sampled.
+    """
+
+    np.random.seed(1)
+    traj, _, _ = observeStraightMeteor(seed=20261018, v_init=11111.2, estimate_timing_vel=True, \
+        drag_fit_timing=False, calc_orbit=True)
+    traj = traj.run()
+
+    traj_best, un = monteCarloTrajectory(traj, mc_runs=10, mc_cores=1, noise_sigma=1.0, plot_results=False)
+
+    assert traj.orbit.isBound()
+    assert 0 < un.bound_fraction < 1
+    assert traj_best.orbit.isBound()
+
+    report = traj_best.saveReport(None, None, uncertainties=un, verbose=False, save_results=False)
+    assert "Bound to the Earth (v < v_esc)" in report
+    assert "Orbit covariance matrix" not in report

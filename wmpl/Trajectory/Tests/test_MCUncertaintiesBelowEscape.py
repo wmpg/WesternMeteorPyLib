@@ -12,7 +12,7 @@ import copy
 import numpy as np
 
 from wmpl.Trajectory.Trajectory import calcCovMatrices, calcMCUncertainties, checkMCTrajectories, \
-    sampleMCVelocities
+    sampledVelocityBound, sampleMCVelocities
 from wmpl.Trajectory.Tests.AggregateTestArchive import solvedTrajectory
 
 
@@ -112,22 +112,48 @@ def testRunsBelowEscapeAreKeptOnlyIfTheNominalIsBound(solvedTrajectory):
 
 
 
-def testSampledVelocitiesBelowEscapeAreCounted(solvedTrajectory):
-    """ The first velocity drawn for each run is counted as below the escape velocity or not, while a run
-        with a geocentric orbit keeps one.
+def testBoundRunsAreCountedBySampledVelocitiesBeforeTheyAreFiltered(solvedTrajectory):
+    """ When the velocities are sampled, a run is counted by a velocity drawn within its direct-fit
+        uncertainty, also if it is then rejected for being below the escape velocity.
     """
 
-    np.random.seed(0)
+    # A run with a geocentric orbit whose sampled velocity is far below the escape velocity
+    traj_slow = copy.deepcopy(solvedTrajectory)
+    traj_slow.v_init = 5000.0
+    traj_slow.v_init_stddev = 1.0
+
+    # A run below the escape velocity whose sampled velocity is far above it
+    traj_fast = withoutGeocentricOrbit(solvedTrajectory)
+    traj_fast.v_init_stddev = 1.0
+
+    counts = {'runs': 0, 'bound': 0}
+    kept = checkMCTrajectories([traj_slow, traj_fast], counts=counts, sample_rng=np.random.default_rng(0))
+
+    assert kept == [traj_slow]
+    assert counts == {'runs': 2, 'bound': 1}
+    assert sampledVelocityBound(traj_slow, np.random.default_rng(0))
+    assert not sampledVelocityBound(traj_fast, np.random.default_rng(0))
+
+
+
+def testSampledVelocitiesOfABoundObjectAreNotTruncated(solvedTrajectory):
+    """ For an object bound to the Earth, a velocity drawn below the escape velocity is kept also for a run
+        with a geocentric orbit, while for an unbound one it is drawn again.
+    """
 
     traj_slow = copy.deepcopy(solvedTrajectory)
     traj_slow.v_init = 5000.0
     traj_slow.v_init_stddev = 1.0
 
-    counts = {'runs': 0, 'bound': 0}
-    sampled = sampleMCVelocities([traj_slow, copy.deepcopy(solvedTrajectory)], counts=counts)
+    np.random.seed(0)
+    sampled = sampleMCVelocities([traj_slow], nominal_bound=True)[0]
+    assert sampled.orbit.isBound()
+    assert abs(sampled.v_init - 5000.0) < 10.0
 
-    assert counts == {'runs': 2, 'bound': 1}
-    assert all([traj.orbit.ra_g is not None for traj in sampled])
+    np.random.seed(0)
+    sampled = sampleMCVelocities([traj_slow])[0]
+    assert sampled.orbit.ra_g is not None
+    assert sampled.v_init == 5000.0
 
 
 

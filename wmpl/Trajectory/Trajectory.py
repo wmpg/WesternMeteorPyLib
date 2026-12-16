@@ -2880,7 +2880,7 @@ def calcCovMatrices(mc_traj_list, nominal_bound=False):
 
 
 
-def sampleMCVelocities(traj_list, counts=None):
+def sampleMCVelocities(traj_list, nominal_bound=False):
     """ Sample the initial velocity of every trajectory within the standard deviation of its direct fit,
         and recompute the orbit. Used for the Monte Carlo uncertainties when the timing is not estimated or
         when the drag-coupled solver is used, as line-of-sight noise perturbations only vary the geometry
@@ -2890,10 +2890,9 @@ def sampleMCVelocities(traj_list, counts=None):
         traj_list: [list] A list of Trajectory objects.
 
     Keyword arguments:
-        counts: [dict] If given, the number of trajectories with an orbit is added to its 'runs' entry, and
-            the number of them whose first sampled velocity is below the escape velocity to its 'bound'
-            entry. A draw below the escape velocity of a trajectory with a geocentric orbit is sampled again,
-            so the first draw is counted. None by default.
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the first positive draw is
+            kept on either side of the escape velocity. False by default, in which case a draw which drops a
+            geocentric orbit below the escape velocity is sampled again.
 
     Return:
         [list] A list of copies of the Trajectory objects, with sampled velocities and orbits.
@@ -2914,7 +2913,6 @@ def sampleMCVelocities(traj_list, counts=None):
         if has_valid_v and has_valid_std:
 
             los_ok = bool(getattr(traj, 'orbit_los_success', traj.los_mini_status))
-            first_draw = True
 
             # Resample if a draw is non-positive or drops a valid orbit below escape velocity
             for _ in range(10):
@@ -2931,13 +2929,7 @@ def sampleMCVelocities(traj_list, counts=None):
                     traj.rbeg_jd, stations_fixed=(not los_ok), reference_init=los_ok, \
                     v_init_stddev_direct=traj.v_init_stddev, dv_pre_atm=getattr(traj, 'dv_pre_atm', 0.0))
 
-                # Count the first draw of the run as bound to the Earth or not
-                if (counts is not None) and first_draw:
-                    counts['runs'] += 1
-                    counts['bound'] += int(orbit_cand.isBound())
-                    first_draw = False
-
-                if (not had_valid_orbit) or (orbit_cand.ra_g is not None):
+                if (not had_valid_orbit) or nominal_bound or (orbit_cand.ra_g is not None):
                     traj_sampled.v_init = v_cand
                     traj_sampled.orbit = orbit_cand
                     break
@@ -2946,6 +2938,48 @@ def sampleMCVelocities(traj_list, counts=None):
 
 
     return traj_list_sampled
+
+
+
+def sampledVelocityBound(traj, rng):
+    """ Check if a velocity drawn within the standard deviation of the direct fit of the initial velocity
+        of a trajectory, as sampleMCVelocities() draws it, is below the escape velocity.
+
+    Arguments:
+        traj: [Trajectory object] Trajectory with an orbit.
+        rng: [Generator] Random number generator of the draw, apart from the one of the Monte Carlo runs.
+
+    Return:
+        [bool] True if the drawn velocity is below the escape velocity. Without a valid velocity and
+            standard deviation, or a positive draw, the orbit of the trajectory decides.
+    """
+
+    has_valid_v = (traj.v_init is not None) and np.isfinite(traj.v_init)
+    has_valid_std = (traj.v_init_stddev is not None) and np.isfinite(traj.v_init_stddev) \
+        and (traj.v_init_stddev > 0.0)
+
+    if not (has_valid_v and has_valid_std):
+        return traj.orbit.isBound()
+
+    # Draw a positive velocity
+    v_cand = None
+    for _ in range(10):
+
+        v_draw = traj.v_init + rng.normal(0.0, traj.v_init_stddev)
+        if v_draw > 0.0:
+            v_cand = v_draw
+            break
+
+    if v_cand is None:
+        return traj.orbit.isBound()
+
+    # Compute the orbit with the drawn velocity
+    los_ok = bool(getattr(traj, 'orbit_los_success', traj.los_mini_status))
+    orbit_cand = calcOrbit(traj.radiant_eci_mini, v_cand, traj.v_avg, traj.state_vect_mini, traj.rbeg_jd, \
+        stations_fixed=(not los_ok), reference_init=los_ok, v_init_stddev_direct=traj.v_init_stddev, \
+        dv_pre_atm=getattr(traj, 'dv_pre_atm', 0.0))
+
+    return orbit_cand.isBound()
 
 
 
@@ -3063,7 +3097,7 @@ def trajNoiseGenerator(traj, noise_sigma):
 
 
 def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False, nominal_bound=False, \
-    counts=None):
+    counts=None, sample_rng=None):
     """ Filter out MC computed trajectories and only return successful ones. 
     
     Arguments:
@@ -3080,6 +3114,9 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False, n
         counts: [dict] If given, the number of runs which passed the other checks and have an orbit is added
             to its 'runs' entry, and the number of them below the escape velocity to its 'bound' entry.
             None by default.
+        sample_rng: [Generator] If given, a run is counted as below the escape velocity by a velocity drawn
+            within the direct-fit uncertainty of its initial velocity (see sampledVelocityBound()), as the
+            velocities of the runs are sampled later, rather than by its own velocity. None by default.
 
     Returns:
         [list] A filtered list of trajectories.
@@ -3102,7 +3139,11 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False, n
     if counts is not None:
         orbit_runs = [mc_traj for mc_traj in mc_results if getattr(mc_traj, 'orbit', None) is not None]
         counts['runs'] += len(orbit_runs)
-        counts['bound'] += sum([int(mc_traj.orbit.isBound()) for mc_traj in orbit_runs])
+
+        if sample_rng is None:
+            counts['bound'] += sum([int(mc_traj.orbit.isBound()) for mc_traj in orbit_runs])
+        else:
+            counts['bound'] += sum([int(sampledVelocityBound(mc_traj, sample_rng)) for mc_traj in orbit_runs])
 
     # Keep the runs below the escape velocity if the nominal solution is bound to the Earth
     if nominal_bound:
@@ -3296,13 +3337,18 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     # Keep the runs below the escape velocity if the nominal solution is bound to the Earth
     nominal_bound = (traj.orbit is not None) and traj.orbit.isBound()
 
-    # Count the runs below the escape velocity
+    # The velocities are sampled within their direct-fit uncertainty when the runs only vary the geometry
+    sample_velocities = (not traj.estimate_timing_vel) or (getattr(traj, 'drag_timing_fit', None) is not None)
+
+    # Count the runs below the escape velocity before they are filtered, by a velocity drawn as it is
+    #   sampled later if the velocities are sampled, with a random number generator of its own
     mc_counts = {'runs': 0, 'bound': 0}
+    sample_rng = np.random.default_rng(0) if sample_velocities else None
 
     
     # Run the MC solutions
     results_check_kwagrs = {"timing_res": traj.timing_res, "geometric_uncert": geometric_uncert, \
-        "nominal_bound": nominal_bound, "counts": mc_counts}
+        "nominal_bound": nominal_bound, "counts": mc_counts, "sample_rng": sample_rng}
     mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
         results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs)
 
@@ -3333,11 +3379,17 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         return traj, None
 
 
-    # Choose the run nearest the mean of the runs weighted by their timing residuals
-    best_traj_ind = timingWeightedRun(mc_results, traj)
+    # Choose the run nearest the mean of the runs weighted by their timing residuals, among the runs bound
+    #   to the Earth if the nominal solution is bound, so the chosen run has no heliocentric orbit either
+    if nominal_bound:
+        bound_runs = [mc_traj for mc_traj in mc_results if mc_traj.orbit.isBound()]
+        traj_best = bound_runs[timingWeightedRun(bound_runs, traj)]
 
-    # Choose the best trajectory
-    traj_best = mc_results[best_traj_ind]
+    else:
+        best_traj_ind = timingWeightedRun(mc_results, traj)
+
+        # Choose the best trajectory
+        traj_best = mc_results[best_traj_ind]
 
     # Assign geometric uncertainty flag, if it was changed
     traj_best.geometric_uncert = geometric_uncert
@@ -3350,11 +3402,9 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     if getattr(traj, 'drag_timing_fit', None) is not None:
         _updateDragMCResults(traj, traj_best, mc_results)
 
-    # Sample the initial velocity within its direct-fit uncertainty when MC runs only vary the geometry,
-    #   and count the sampled velocities below the escape velocity instead of the ones of the runs
-    if (not traj.estimate_timing_vel) or (getattr(traj, 'drag_timing_fit', None) is not None):
-        mc_counts = {'runs': 0, 'bound': 0}
-        mc_results = sampleMCVelocities(mc_results, counts=mc_counts)
+    # Sample the initial velocity within its direct-fit uncertainty when MC runs only vary the geometry
+    if sample_velocities:
+        mc_results = sampleMCVelocities(mc_results, nominal_bound=nominal_bound)
 
     print('Computing uncertainties...')
 

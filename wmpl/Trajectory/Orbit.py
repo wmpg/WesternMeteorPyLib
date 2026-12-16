@@ -200,6 +200,7 @@ class Orbit(object):
             self.b = calcLatitudeOfPerihelion(self.peri, self.node, self.i)
 
 
+
     def isBound(self):
         """ Check if the object is bound to the Earth, i.e. its velocity at infinity is below the escape
             velocity, so it has no geocentric radiant and no heliocentric orbit.
@@ -210,6 +211,7 @@ class Orbit(object):
 
         # A finite velocity without a geocentric radiant is below the escape velocity
         return (self.ra_g is None) and (self.v_inf is not None) and bool(np.isfinite(self.v_inf))
+
 
 
     def __repr__(self, uncertainties=None, v_init_ht=None):
