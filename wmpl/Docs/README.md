@@ -15,6 +15,9 @@ and what the options are for.
   keeping it up to date, the operation modes, the databases, and how to run it on a server.
 - [Distributed processing of RMS data](CorrelatorDistributed.md) — spreading the work of the correlator
   over a parent and several child computers, and how to set them up.
+- [Trajectories and orbits of objects bound to the Earth](GeocentricTrajectory.md) — re-entering satellites,
+  debris and captured natural objects: a path propagated with gravity and drag fitted to the observations,
+  the orbit around the Earth before the atmosphere, and its uncertainties.
 - [REBOUND orbital integration](REBOUND.md) — integrating a meteoroid orbit backwards or forwards,
   close encounters and impacts, Monte Carlo clones, radiation forces, and chaos indicators.
 - [The MetSim ablation model](MetSim.md) — what the erosion simulation computes, gravity, stepping through

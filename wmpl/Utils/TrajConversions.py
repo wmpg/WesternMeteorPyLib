@@ -81,6 +81,9 @@ class EARTH_CONSTANTS(object):
         # Earth mass (kg)
         self.MASS = 5.9722e24
 
+        # Rotation rate of the Earth, one turn per sidereal day (rad/s)
+        self.ROTATION_RATE = 2*np.pi/86164.09053
+
 # Initialize Earth shape constants object
 EARTH = EARTH_CONSTANTS()
 
@@ -356,6 +359,29 @@ def jd2DynamicalTimeJD(jd):
 
     return jd_dyn
 
+
+
+
+def jd2DynamicalTimeJDArray(jd_arr):
+    """ Converts UTC Julian dates to dynamical time (Terrestrial Time, TT) Julian dates, as
+        jd2DynamicalTimeJD() for each date. The leap seconds are those of the first and the last date, or of
+        each date if they differ, so a long series is converted at once.
+
+    Arguments:
+        jd_arr: [ndarray] Julian dates.
+
+    Return:
+        [ndarray] Dynamical time Julian dates.
+    """
+
+    jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
+    offset_beg = jd2DynamicalTimeJD(np.min(jd_arr)) - np.min(jd_arr)
+    offset_end = jd2DynamicalTimeJD(np.max(jd_arr)) - np.max(jd_arr)
+
+    if offset_beg == offset_end:
+        return jd_arr + offset_beg
+
+    return np.array([jd2DynamicalTimeJD(jd) for jd in jd_arr])
 
 
 
@@ -1317,6 +1343,152 @@ def eclipticRectangularPrecession(start_jd, end_jd, x, y, z):
 
 
 ##################
+
+
+
+def eciToEcef(julian_date, pos, vel=None):
+    """ Convert a position and optionally a velocity from the ECI frame of date of WMPL (true equator and
+        equinox of date) to the Earth-fixed frame, rotating by the apparent sidereal time.
+
+    Arguments:
+        julian_date: [float] Julian date.
+        pos: [ndarray] ECI position, any unit.
+
+    Keyword arguments:
+        vel: [ndarray] Inertial ECI velocity, in the unit of the position per second. None by default.
+
+    Return:
+        (pos_ecef, vel_ecef): [ndarray] Earth-fixed position, and the velocity relative to the rotating Earth
+            (None if no velocity is given).
+    """
+
+    _, gst = jd2LST(julian_date, 0)
+    rot = rotationMatrixZ(np.radians(gst))
+
+    pos_ecef = rot.dot(np.asarray(pos, dtype=float))
+
+    vel_ecef = None
+    if vel is not None:
+
+        # Remove the motion of the rotating frame
+        vel_ecef = rot.dot(np.asarray(vel, dtype=float)) - EARTH.ROTATION_RATE*np.array([-pos_ecef[1], \
+            pos_ecef[0], 0.0])
+
+    return pos_ecef, vel_ecef
+
+
+
+def latLon2UnitECEF(lat, lon):
+    """ Unit vector of a point on the WGS84 ellipsoid in the Earth-fixed frame.
+
+    Arguments:
+        lat: [float] Latitude (rad).
+        lon: [float] Longitude (rad).
+
+    Return:
+        [ndarray] Unit vector.
+    """
+
+    pos = np.array(latLonAlt2ECEF(lat, lon, 0.0))
+
+    return pos/np.linalg.norm(pos)
+
+
+
+def geodeticHeight(pos):
+    """ Compute the height above the WGS84 ellipsoid of positions in an Earth-centred frame with the z axis
+        along the rotation axis of the Earth. The height does not depend on the rotation about that axis, so
+        both the Earth-fixed frame and the inertial frame of date can be used.
+
+    Arguments:
+        pos: [ndarray] Positions (km), shape (3,) or (N, 3).
+
+    Return:
+        [float or ndarray] Heights above the ellipsoid (km).
+    """
+
+    pos = np.asarray(pos, dtype=float)
+
+    # WGS84 radii (km)
+    r_eq = EARTH.EQUATORIAL_RADIUS/1000.0
+    r_pol = EARTH.POLAR_RADIUS/1000.0
+    e2 = 1.0 - (r_pol/r_eq)**2
+
+    p = np.hypot(pos[..., 0], pos[..., 1])
+    z = pos[..., 2]
+
+    # Bowring's method, accurate to well below a metre for heights up to the Moon
+    ep2 = (r_eq**2 - r_pol**2)/r_pol**2
+    theta = np.arctan2(z*r_eq, p*r_pol)
+    lat = np.arctan2(z + ep2*r_pol*np.sin(theta)**3, p - e2*r_eq*np.cos(theta)**3)
+
+    sin_lat = np.sin(lat)
+    n_rad = r_eq/np.sqrt(1.0 - e2*sin_lat**2)
+
+    # Use the polar form near the poles, where cos(lat) is close to zero
+    cos_lat = np.cos(lat)
+    near_pole = np.abs(cos_lat) < 1e-6
+
+    return np.where(near_pole, np.abs(z) - r_pol, p/np.where(near_pole, 1.0, cos_lat) - n_rad)
+
+
+
+def geodeticHeightScalar(x, y, z):
+    """ Compute the height above the WGS84 ellipsoid of one position, faster than geodeticHeight() for a
+        single position.
+
+    Arguments:
+        x: [float] X coordinate (km).
+        y: [float] Y coordinate (km).
+        z: [float] Z coordinate (km).
+
+    Return:
+        [float] Height above the ellipsoid (km).
+    """
+
+    # WGS84 radii (km)
+    r_eq = EARTH.EQUATORIAL_RADIUS/1000.0
+    r_pol = EARTH.POLAR_RADIUS/1000.0
+    e2 = 1.0 - (r_pol/r_eq)**2
+
+    p = math.hypot(x, y)
+    ep2 = (r_eq**2 - r_pol**2)/r_pol**2
+    theta = math.atan2(z*r_eq, p*r_pol)
+    lat = math.atan2(z + ep2*r_pol*math.sin(theta)**3, p - e2*r_eq*math.cos(theta)**3)
+
+    cos_lat = math.cos(lat)
+    if abs(cos_lat) < 1e-6:
+        return abs(z) - r_pol
+
+    return p/cos_lat - r_eq/math.sqrt(1.0 - e2*math.sin(lat)**2)
+
+
+
+def eci2Synodic(positions, body_pos, body_vel):
+    """ Convert positions to the frame which rotates with a body orbiting the centre of the frame, as the Moon
+        around the Earth, scaled by the distance of the body, so the body is always at (1, 0).
+
+    Arguments:
+        positions: [ndarray] Positions relative to the centre (any unit), shape (N, 3).
+        body_pos: [ndarray] Positions of the body at the same times (same unit), shape (N, 3).
+        body_vel: [ndarray] Velocities of the body, or any vectors along its motion, shape (N, 3).
+
+    Return:
+        (x, y): [ndarray] Coordinates toward the body and ahead of it in its orbit (distances of the body).
+    """
+
+    positions = np.atleast_2d(np.asarray(positions, dtype=float))
+    body_pos = np.atleast_2d(np.asarray(body_pos, dtype=float))
+    body_vel = np.atleast_2d(np.asarray(body_vel, dtype=float))
+
+    dist = np.linalg.norm(body_pos, axis=1)
+    x_hat = body_pos/dist[:, None]
+    z_hat = np.cross(body_pos, body_vel)
+    z_hat /= np.linalg.norm(z_hat, axis=1)[:, None]
+    y_hat = np.cross(z_hat, x_hat)
+
+    return np.sum(positions*x_hat, axis=1)/dist, np.sum(positions*y_hat, axis=1)/dist
+
 
 
 if __name__ == "__main__":
