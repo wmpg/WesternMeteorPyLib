@@ -11,8 +11,8 @@ import copy
 import numpy as np
 
 from wmpl.Trajectory.GeocentricForces import AtmosphereProfile
-from wmpl.Trajectory.GeocentricTrajectory import GeocentricFit, GeocentricMeasurements, GeocentricUncertainties, \
-    geocentricElements
+from wmpl.Trajectory.GeocentricTrajectory import GeocentricFit, GeocentricMeasurements, \
+    GeocentricUncertainties, geocentricElements
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry, solveStraight
 from wmpl.Utils.TrajConversions import cartesian2Geo
 

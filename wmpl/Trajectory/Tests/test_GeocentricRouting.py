@@ -13,7 +13,8 @@ import pickle
 import numpy as np
 
 from wmpl.Trajectory.GeocentricTrajectory import EXTRAPOLATION_MAX_LENGTH, GeocentricFit, \
-    GeocentricTrajectory, extrapolationUncertain, losComponents, routingDecision, stateQuantities
+    GeocentricTrajectory, extrapolationUncertain, losComponents, observedTimes, routingDecision, \
+    stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 
 
@@ -72,6 +73,27 @@ def testFitWithoutTimingOffsets():
 
     tight = solvedTrajectory(mc_runs=0, find_apogee=False, drag_models=['constant'], clock_sigma=1e-4).run()
     assert np.max(np.abs(tight.fit.unpack(tight.fit.params)[3])) < 1e-3
+
+
+
+def testMonteCarloRunsEndAtTheirOwnLastMeasurement():
+    """ The last observed point of each Monte Carlo run is at its own last measurement, with its own fitted
+        timing offsets, not at the one of the nominal solution.
+    """
+
+    geo_traj = solvedTrajectory(mc_runs=3, density_shape_mc=False, drag_models=['constant'], \
+        find_apogee=False, find_encounters=False, find_survival=False).run()
+    t_nominal = geo_traj.observedTimeRange()[1]
+
+    differences = []
+    for res in geo_traj.mc_results:
+        t_own = observedTimes(geo_traj.measurements, res['offsets'])[1]
+        t_last = (res['last']['jd'] - geo_traj.measurements.jd_ref)*86400.0
+        assert abs(t_last - t_own) < 1e-4
+        differences.append(abs(t_own - t_nominal))
+
+    # The runs move the last measurement by their own timing offsets
+    assert max(differences) > 5e-4
 
 
 
