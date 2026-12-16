@@ -1549,9 +1549,10 @@ def solutionQuantities(fit, find_apogee=True, t_first=None, t_last=None):
 
     pos_first, vel_first = fit.stateAt(t_first)
     out = {'first': stateQuantities(pos_first, vel_first, jd_ref + t_first/86400.0), 'entry': None, \
-        'entry_upper': None, 'entry_lower': None, 'apogee': None, 'apogee_upper': None, 'apogee_lower': None, \
-        'last': None, 'lowest': None, 'extrapolation': None, 'entry_status': 'not reached', \
-        'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], 't_switch': fit.switchTime(fit.params), \
+        'entry_upper': None, 'entry_lower': None, 'apogee': None, 'apogee_upper': None, \
+        'apogee_lower': None, 'last': None, 'lowest': None, 'extrapolation': None, \
+        'entry_status': 'not reached', 'coeffs': [float(k) for k in fit.unpack(fit.params)[2]], \
+        't_switch': fit.switchTime(fit.params), \
         'offsets': [float(x) for x in fit.unpack(fit.params)[3]]}
 
     # The last and the lowest points of the observed part
@@ -1615,8 +1616,8 @@ def entryApogee(fit, entry, jd_ref, drag=True):
     if (entry is None) or (not entry['bound']):
         return None
 
-    apogee = previousApogee(fit, (entry['jd'] - jd_ref)*86400.0, entry['pos'], entry['vel'], entry['period'], \
-        drag=drag)
+    t_entry = (entry['jd'] - jd_ref)*86400.0
+    apogee = previousApogee(fit, t_entry, entry['pos'], entry['vel'], entry['period'], drag=drag)
     if apogee is None:
         return None
 
@@ -2068,28 +2069,37 @@ def entryEncounter(fit, entry, encounter_days, nominal_track=None):
 
 
 
-def encounterStatistics(runs):
+def encounterStatistics(runs, n_total=None):
     """ The close encounters of the Monte Carlo runs.
 
     Arguments:
-        runs: [list] Results of moonEncounter() of the runs.
+        runs: [list] Results of moonEncounter() of the runs which were searched.
+
+    Keyword arguments:
+        n_total: [int] The number of all runs, including those not searched (which did not survive their
+            previous perigee passage), which count as without a close encounter. None by default, in which
+            case it is the number of the runs searched.
 
     Return:
-        [dict] The fractions of the runs with a close encounter 'close_fraction' and which intersect the Moon
-            'intersects_fraction', the 16th, 50th and 84th percentiles of the closest distance 'min_distance'
-            (km), and the median and 16th percentile of the days over which the runs stay coherent with the
-            nominal path 'coherent_days', or None without runs.
+        [dict] The number of all runs 'n_runs' and of those searched 'n_searched', the fractions of all runs
+            with a close encounter 'close_fraction' and which intersect the Moon 'intersects_fraction', the
+            16th, 50th and 84th percentiles of the closest distance of the runs searched 'min_distance' (km),
+            and the median and 16th percentile of the days over which the runs stay coherent with the nominal
+            path 'coherent_days', or None without runs searched.
     """
 
     if not runs:
         return None
 
+    if n_total is None:
+        n_total = len(runs)
+
     dist = np.array([run['min_distance'] for run in runs])
     coherent = np.array([run['coherent_days'] for run in runs if run['coherent_days'] is not None])
 
-    return {'n_runs': len(runs), \
-        'close_fraction': float(np.mean([run['close'] for run in runs])), \
-        'intersects_fraction': float(np.mean([run['intersects'] for run in runs])), \
+    return {'n_runs': n_total, 'n_searched': len(runs), \
+        'close_fraction': float(np.sum([run['close'] for run in runs])/n_total), \
+        'intersects_fraction': float(np.sum([run['intersects'] for run in runs])/n_total), \
         'min_distance': [float(x) for x in np.percentile(dist, [16, 50, 84])], \
         'coherent_days': [float(np.median(coherent)), float(np.percentile(coherent, 16))] \
             if len(coherent) else None}
@@ -2439,6 +2449,29 @@ def boundView(solution, bound):
 
 
 
+def captureState(solution, encounter):
+    """ The state at the entry interface and the previous apogee of a solution on which the capture criterion
+        is tested (see captureCriteria()): those of the bound of the speed at the entry interface the path
+        back to the Moon is from, or those of the solution without a path back.
+
+    Arguments:
+        solution: [dict] Quantities of a solution, from solutionQuantities() or boundView().
+        encounter: [dict] The path back, from backwardEncounter(), or None.
+
+    Return:
+        (entry, apogee): [dict] The quantities of the state at the entry interface and of the previous apogee
+            (or None), from stateQuantities().
+    """
+
+    bound = encounter.get('bound') if encounter is not None else None
+    entry = entryBoundState(solution, bound) if bound is not None else None
+    if entry is None:
+        return solution['entry'], solution.get('apogee')
+
+    return entry, solution.get('apogee_' + bound, solution.get('apogee') if bound == 'upper' else None)
+
+
+
 def analysisBound(solution):
     """ The bound of the speed at the entry interface from which the path back of a solution is analysed: the
         upper one if it is bound there, otherwise the lower one if it is bound (an object bound only under the
@@ -2560,8 +2593,8 @@ def chooseEncounter(encounters):
 
     Return:
         [dict] The chosen one, with the closest approach (lunar Hill radii), its days before the entry,
-            whether it is close and the reason of the stop of each bound 'bounds', and 'intersects' True if the
-            path of either bound reaches the surface of the Moon.
+            whether it is close and the reason of the stop of each bound 'bounds', and 'intersects' True if
+            the path of either bound reaches the surface of the Moon.
     """
 
     bounds = {enc['bound']: (enc['min_lunar_hill'], enc['days_before_entry'], enc['close'], \
@@ -2792,10 +2825,7 @@ def classifySolution(solution, geocentric, artificial=True):
     close = ((encounter is not None) and encounter['close']) \
         or ((survival is not None) and survival['lunar_close'])
     # The capture criterion on the state of the bound of the speed the path back is from
-    capture_entry, capture_apogee = entry, solution.get('apogee')
-    if (encounter is not None) and (encounter.get('bound') == 'lower') \
-        and (solution.get('entry_lower') is not None):
-        capture_entry, capture_apogee = solution['entry_lower'], solution.get('apogee_lower')
+    capture_entry, capture_apogee = captureState(solution, encounter)
     captured = (encounter is not None) and encounter['earlier_unbound'] and (capture_entry is not None) \
         and captureCriteria(capture_entry, capture_apogee)['met']
     arrived = (survival is not None) and (survival['end_reason'] == 'left_hill')
@@ -3372,8 +3402,8 @@ def interpretSolution(geo_traj):
     bounds_text = None
     if nom['class'] != nom_upper['class']:
         bounds_text = "bound under the lower speed bound, unbound under the upper bound"
-        label = "undetermined bound object: {:s} under the lower bound of the speed at {:.0f} km, {:s} under " \
-            "the upper bound ({:s})".format(label, ENTRY_INTERFACE_HT, "a heliocentric meteor" \
+        label = "undetermined bound object: {:s} under the lower bound of the speed at {:.0f} km, {:s} " \
+            "under the upper bound ({:s})".format(label, ENTRY_INTERFACE_HT, "a heliocentric meteor" \
             if nom_upper['class'] == 'heliocentric' else nom_upper['class'], bounds_text)
         cls = 'undetermined'
 
@@ -3386,11 +3416,12 @@ def interpretSolution(geo_traj):
     # Nor one which the runs share under the lower bound but not under the upper bound
     elif (cls != 'heliocentric') and (class_fraction_upper is not None) \
         and (class_fraction_upper < SURVIVAL_AGREEMENT):
-        bounds_text = "bound under the lower speed bound, unbound under the upper bound in {:.0f}% of the MC " \
-            "runs".format(100*bounds_split)
-        label = "undetermined bound object: the nominal solution is a {:s}, {:.0f}% of the MC runs under the " \
-            "lower bound of the speed at {:.0f} km, but only {:.0f}% under the upper bound ({:s})".format( \
-            label, 100*class_fraction, ENTRY_INTERFACE_HT, 100*class_fraction_upper, bounds_text)
+        bounds_text = "bound under the lower speed bound, unbound under the upper bound in {:.0f}% of the " \
+            "MC runs".format(100*bounds_split)
+        label = "undetermined bound object: the nominal solution is a {:s}, {:.0f}% of the MC runs under " \
+            "the lower bound of the speed at {:.0f} km, but only {:.0f}% under the upper bound " \
+            "({:s})".format(label, 100*class_fraction, ENTRY_INTERFACE_HT, 100*class_fraction_upper, \
+            bounds_text)
         cls = 'undetermined'
 
     # The deciding numbers in a few words, for the flags which do not apply
@@ -3430,8 +3461,8 @@ def interpretSolution(geo_traj):
                 decide, decide_upper = fraction, fraction_upper
             state, differ = boundState(decide, decide_upper)
             if differ:
-                bounds = "{:s} under the lower speed bound ({:s}), {:s} under the upper bound ({:s}): bound " \
-                    "under the lower speed bound, unbound under the upper bound{:s}".format( \
+                bounds = "{:s} under the lower speed bound ({:s}), {:s} under the upper bound ({:s}): " \
+                    "bound under the lower speed bound, unbound under the upper bound{:s}".format( \
                     flagState(decide), "nominal" if fraction is None else "{:.0f}% of the MC runs".format( \
                     100*decide), flagState(decide_upper), "nominal" if fraction is None \
                     else "{:.0f}%".format(100*decide_upper), "" if bounds_split is None \
@@ -3530,9 +3561,9 @@ def interpretSolution(geo_traj):
     unbound_entry = None if bound_fraction_upper is None else 1 - bound_fraction_upper
     possible = routing['geocentric'] and (unbound_entry is not None) and (unbound_entry > FLAG_NOT_FRACTION)
     _setState('heliocentric_possible', possible, unbound_entry if routing['geocentric'] else None)
-    text = "{:s} unbound at {:.0f} km under the upper speed bound (criterion > {:.0f}%)".format("no MC runs" \
-        if unbound_entry is None else "{:.0f}% of the MC runs".format(100*unbound_entry), ENTRY_INTERFACE_HT, \
-        100*FLAG_NOT_FRACTION)
+    runs_text = "no MC runs" if unbound_entry is None else "{:.0f}% of the MC runs".format(100*unbound_entry)
+    text = "{:s} unbound at {:.0f} km under the upper speed bound (criterion > {:.0f}%)".format(runs_text, \
+        ENTRY_INTERFACE_HT, 100*FLAG_NOT_FRACTION)
     _set('heliocentric_possible', text, "{:s} unbound".format("no MC runs" if unbound_entry is None \
         else "{:.0f}%".format(100*unbound_entry)) if routing['geocentric'] else "routed heliocentric", \
         unbound_fraction_entry=unbound_entry)
@@ -3649,10 +3680,10 @@ def interpretSolution(geo_traj):
         lower, upper = entryBoundState(nominal, 'lower'), entryBoundState(nominal, 'upper')
         text = "Why: " + bounds_text
         if (lower is not None) and (upper is not None):
-            text += "; the speed at {:.0f} km is {:.3f} km/s under the lower bound (no drag above the first " \
-                "observed point) and {:.3f} km/s under the upper bound (K held at the first observed point), " \
-                "the escape speed {:.3f} km/s".format(ENTRY_INTERFACE_HT, lower['speed'], upper['speed'], \
-                speedDeficit(upper)['escape'])
+            text += "; the speed at {:.0f} km is {:.3f} km/s under the lower bound (no drag above the " \
+                "first observed point) and {:.3f} km/s under the upper bound (K held at the first observed " \
+                "point), the escape speed {:.3f} km/s".format(ENTRY_INTERFACE_HT, lower['speed'], \
+                upper['speed'], speedDeficit(upper)['escape'])
         lines.append(text + ".")
 
     if (cls == 'undetermined') and (diagnosis is not None):
@@ -3922,8 +3953,8 @@ def routingDecision(geo_traj):
             if nominal['entry_status'] == 'diverged':
                 out['reason'] += " (the propagation back to it diverged)"
         if fractions['upper'] < 1:
-            out['flag'] = "heliocentric solution possible: {:.0f}% of MC runs unbound under the upper speed " \
-                "bound".format(100*(1 - fractions['upper']))
+            out['flag'] = "heliocentric solution possible: {:.0f}% of MC runs unbound under the upper " \
+                "speed bound".format(100*(1 - fractions['upper']))
 
     else:
         out['reason'] = "bound at the first observed point but unbound at the entry interface"
@@ -4004,7 +4035,8 @@ def monteCarloStatistics(results, nominal, encounter_searched, survival_searched
         'unbound_fraction_upper': None, 'survival_mc': None, 'encounter_mc': None}
 
     if encounter_searched:
-        out['encounter_mc'] = encounterStatistics([res['encounter'] for res in results if 'encounter' in res])
+        searched = [res['encounter'] for res in results if 'encounter' in res]
+        out['encounter_mc'] = encounterStatistics(searched, n_total=len(results))
 
     # Each run with a bound state at the entry interface has its own survival test, also when the nominal
     #   state is unbound
@@ -4632,8 +4664,8 @@ class GeocentricTrajectory(object):
         # The previous apogee from each bound of the speed at the entry interface
         if self.find_apogee and self.propagated_back:
             for bound in ['upper', 'lower']:
-                self.nominal['apogee_' + bound] = entryApogee(self.fit, entryBoundState(self.nominal, bound), \
-                    self.measurements.jd_ref, drag=(bound == 'upper'))
+                self.nominal['apogee_' + bound] = entryApogee(self.fit, entryBoundState(self.nominal, \
+                    bound), self.measurements.jd_ref, drag=(bound == 'upper'))
             self.nominal['apogee'] = self.nominal['apogee_upper']
 
         # The closest approach to the Moon before the entry
@@ -4651,15 +4683,16 @@ class GeocentricTrajectory(object):
         # The reported state at the entry interface, from the lower bound of its speed for a natural object
         self.useEntryBound(self.entryBound())
 
-        # The criterion of a temporary capture, also as the fraction of the Monte Carlo runs which meet it
+        # The criterion of a temporary capture, also as the fraction of the Monte Carlo runs which meet it, on
+        #   the state of the bound of the speed the path back is from
         self.capture = None
         if self.nominal['entry'] is not None:
-            self.capture = captureCriteria(self.nominal['entry'], self.nominal['apogee'])
+            self.capture = captureCriteria(*captureState(self.nominal, self.encounter))
             self.capture['mc_fraction'] = None
             mc_entry = [res for res in self.mc_results if res['entry'] is not None]
             if mc_entry:
-                self.capture['mc_fraction'] = float(np.mean([captureCriteria(res['entry'], \
-                    res['apogee'])['met'] for res in mc_entry]))
+                self.capture['mc_fraction'] = float(np.mean([captureCriteria(*captureState(res, \
+                    res.get('encounter')))['met'] for res in mc_entry]))
 
             # Whether the object was unbound or beyond three Hill radii on the path back from the entry
             self.capture['backward'] = backwardCapture(self.capture, self.encounter, \
@@ -5140,16 +5173,17 @@ class GeocentricTrajectory(object):
         if rep['flag'] is not None:
             lines.append("Flag: {:s}".format(rep['flag']))
         if rep['unbound_fraction_first'] is not None:
-            text = "MC runs unbound: {:.0f}% at the first observed point".format(100*rep['unbound_fraction_first'])
+            text = "MC runs unbound: {:.0f}% at the first observed point".format( \
+                100*rep['unbound_fraction_first'])
             if rep['unbound_fraction'] is not None:
                 text += ", {:.0f}% at the entry interface under the lower speed bound".format( \
                     100*rep['unbound_fraction'])
             if rep['unbound_fraction_upper'] is not None:
                 text += ", {:.0f}% under the upper bound".format(100*rep['unbound_fraction_upper'])
             lines.append(text)
-            lines.append("The routing is decided under the lower bound of the speed at the entry interface (no " \
-                "drag above the first observed point), and a class or a flag which the upper bound (K held at " \
-                "the first observed point) decides otherwise is undetermined.")
+            lines.append("The routing is decided under the lower bound of the speed at the entry interface " \
+                "(no drag above the first observed point), and a class or a flag which the upper bound (K " \
+                "held at the first observed point) decides otherwise is undetermined.")
         lines.append("")
 
         lines.append(measurementTypeText(traj.meastype).rstrip("\n"))
@@ -5291,11 +5325,11 @@ class GeocentricTrajectory(object):
                 if deficit['below'] > 0 else "above"))
             lower, upper = self.nominal.get('entry_lower'), entryBoundState(self.nominal, 'upper')
             if rep['entry_bound'] == 'lower':
-                extra.append("  Nominal: the lower bound of the speed, without the drag above the first observed " \
-                    "point, as the K of a natural meteoroid grows as it loses mass")
-                extra.append("  Upper bound, K held at the first observed point: speed {:.4f} km/s, apogee {:s}; " \
-                    "its difference is given as the systematic uncertainty".format(upper['speed'], "unbound" \
-                    if upper['apogee_ht'] is None else "{:,.0f} km".format(upper['apogee_ht'])))
+                extra.append("  Nominal: the lower bound of the speed, without the drag above the first " \
+                    "observed point, as the K of a natural meteoroid grows as it loses mass")
+                extra.append("  Upper bound, K held at the first observed point: speed {:.4f} km/s, apogee " \
+                    "{:s}; its difference is given as the systematic uncertainty".format(upper['speed'], \
+                    "unbound" if upper['apogee_ht'] is None else "{:,.0f} km".format(upper['apogee_ht'])))
             elif lower is not None:
                 extra.append("  Lower bound, without the drag above the first observed point: speed {:.4f} " \
                     "km/s, apogee {:s}{:s}".format(lower['speed'], "unbound" if lower['apogee_ht'] is None \
@@ -5802,9 +5836,11 @@ class GeocentricTrajectory(object):
             lines.append("    Reported: the one from the {:s} bound".format(encounter['bound']))
 
         if encounter_mc is not None:
-            lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} runs" \
-                .format(encounter_mc['min_distance'][1], encounter_mc['min_distance'][0], \
-                encounter_mc['min_distance'][2], encounter_mc['n_runs']))
+            dist = encounter_mc['min_distance']
+            lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} of {:d} " \
+                "runs searched (the others did not survive their previous perigee passage)".format(dist[1], \
+                dist[0], dist[2], encounter_mc.get('n_searched', encounter_mc['n_runs']), \
+                encounter_mc['n_runs']))
             if encounter_mc['coherent_days'] is not None:
                 lines.append(("    MC: the runs stay within 1 lunar Hill radius of the nominal path for " \
                     + "{:.2f} days before entry (median, 16th percentile {:.2f} days)").format( \

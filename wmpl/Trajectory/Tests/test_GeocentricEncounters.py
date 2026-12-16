@@ -13,8 +13,8 @@ from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositi
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH, LUNAR_HILL_RADIUS, \
     MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, chooseEncounter, earlierUnbound, \
     encounterStatistics, moonEncounter
-from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, observeReentry, \
-    propagatorFit
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, moonState, \
+    observeReentry, propagatorFit
 from wmpl.Utils.TrajConversions import geodeticHeight, jd2DynamicalTimeJDArray
 
 
@@ -23,15 +23,6 @@ JD_MOON = 2460600.25
 
 # Gravitational parameter of the Moon (km^3/s^2)
 GM_MOON = 4902.8
-
-
-
-def moonState(jd):
-    """ Position and velocity of the Moon relative to the Earth (km, km/s). """
-
-    moon, _ = thirdBodyPositions([jd - 1.0/86400, jd, jd + 1.0/86400])
-
-    return moon[1], (moon[2] - moon[0])/2.0
 
 
 
@@ -217,6 +208,12 @@ def testEncounterStatisticsOfTheRuns():
     assert np.isclose(stats['min_distance'][1], np.median([1000.0, 20000.0, 100000.0, 300000.0]))
     assert np.isclose(stats['coherent_days'][0], 1.5)
     assert encounterStatistics([]) is None
+
+    # The runs which were not searched, as they did not survive their previous perigee passage, count as
+    #   without a close encounter
+    stats = encounterStatistics(runs[:1], n_total=10)
+    assert (stats['n_runs'] == 10) and (stats['n_searched'] == 1)
+    assert stats['close_fraction'] == 0.1 and stats['intersects_fraction'] == 0.1
 
 
 

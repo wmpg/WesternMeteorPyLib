@@ -819,6 +819,23 @@ def entryOnOrbit(apogee_ht, perigee_ht, jd=JD_ENTRY):
 
 
 
+def moonState(jd):
+    """ Position and velocity of the Moon relative to the Earth, by differences of its positions one second
+        apart.
+
+    Arguments:
+        jd: [float] Julian date.
+
+    Return:
+        (pos, vel): [ndarray] Position (km) and velocity (km/s).
+    """
+
+    moon, _ = thirdBodyPositions([jd - 1.0/86400, jd, jd + 1.0/86400])
+
+    return moon[1], (moon[2] - moon[0])/2.0
+
+
+
 def captureEntryState(rng, apogee_dist=CAPTURE_APOGEE_DIST, perigee_ht=CAPTURE_PERIGEE_HT, \
     jd_perigee=JD_ENTRY - CAPTURE_DAYS_BEFORE, max_tries=CAPTURE_MAX_TRIES):
     """ A natural object temporarily captured by the Earth, whose orbit reaches far into the Hill sphere: it
@@ -902,8 +919,7 @@ def ejectaEntryState(rng, jd_launch=JD_ENTRY - EJECTA_DAYS_BEFORE, excess_speed=
             or None if no direction enters the atmosphere.
     """
 
-    moon, _ = thirdBodyPositions([jd_launch - 1.0/86400, jd_launch, jd_launch + 1.0/86400])
-    moon_pos, moon_vel = moon[1], (moon[2] - moon[0])/2.0
+    moon_pos, moon_vel = moonState(jd_launch)
     radial = moon_pos/np.linalg.norm(moon_pos)
     prop = GeocentricPropagator(third_bodies=True, jd_ref=jd_launch)
 

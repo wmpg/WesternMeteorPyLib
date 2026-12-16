@@ -214,7 +214,8 @@ def testRoutingByTheGeocentricSolution():
     # Bound, most Monte Carlo runs bound at the entry interface
     bound = routedTrajectory(10.5, 10.6, bound_fraction=0.8)
     assert bound['geocentric'] and bound['geocentric_upper']
-    assert bound['flag'] == "heliocentric solution possible: 20% of MC runs unbound under the upper speed bound"
+    assert bound['flag'] == "heliocentric solution possible: 20% of MC runs unbound under the upper speed " \
+        "bound"
 
     # Bound at the first point, but most runs unbound at the entry interface
     likely = routedTrajectory(10.9, 11.2, bound_fraction=0.1)
@@ -257,9 +258,10 @@ def testRoutingOnTheLowerSpeedBound():
     # The escape speed at 122 km is about 11.07 km/s
     split = routedTrajectory(10.95, 11.10, speed_lower=11.05, bound_fraction=1.0, bound_fraction_upper=0.2)
     assert split['geocentric'] and (not split['geocentric_upper'])
-    assert split['reason'] == "bound under the lower speed bound, unbound under the upper bound at the entry " \
-        "interface"
-    assert split['flag'] == "heliocentric solution possible: 80% of MC runs unbound under the upper speed bound"
+    assert split['reason'] == "bound under the lower speed bound, unbound under the upper bound at the " \
+        "entry interface"
+    assert split['flag'] == "heliocentric solution possible: 80% of MC runs unbound under the upper speed " \
+        "bound"
     assert (split['bound_fraction_entry'] == 1.0) and (abs(split['bound_fraction_entry_upper'] - 0.2) < 1e-9)
 
     # The same without Monte Carlo runs
