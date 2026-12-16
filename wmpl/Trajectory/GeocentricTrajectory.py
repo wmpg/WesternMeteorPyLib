@@ -32,7 +32,8 @@ from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, Geocentr
 from wmpl.Rebound.REBOUND import HILL_RADII_AU
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH, AtmosphereProfile
 from wmpl.Trajectory.Trajectory import measurementTypeText, reportFooter
-from wmpl.Utils.Math import boundaryDistance, hermiteInterpolate, percentileSigma, rotationMatrixZ
+from wmpl.Utils.Math import boundaryDistance, confidenceInterval, hermiteInterpolate, percentileSigma, \
+    rotationMatrixZ
 from wmpl.Utils.Misc import spreadText, valueFormat
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -1795,6 +1796,30 @@ def encounterPropagator(fit):
 
 
 
+def insideMoon(prop, jd_ref, t, pos):
+    """ Whether a position is inside the Moon: by the table of the tides, and near its surface by the
+        ephemeris, as the table is interpolated.
+
+    Arguments:
+        prop: [GeocentricPropagator] The propagator, with the table of the tides.
+        jd_ref: [float] Julian date of the time 0.
+        t: [float] Time (s).
+        pos: [ndarray] Position (km).
+
+    Return:
+        [bool] True if inside.
+    """
+
+    dist = np.linalg.norm(pos - prop.moonAt(t))
+    if dist > 1.01*MOON_RADIUS:
+        return False
+
+    moon, _ = thirdBodyPositions([jd_ref + t/86400.0], frame_jd=jd_ref)
+
+    return bool(np.linalg.norm(pos - moon[0]) < MOON_RADIUS)
+
+
+
 def refineApproach(prop, jd_ref, times, positions, velocities, i):
     """ Find the closest approach to the Moon around a stored point of a backward path again, with a fine
         step, propagating from the stored state before it.
@@ -1911,7 +1936,7 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
 
         # A path back to the surface of the Moon, where the point mass of the Moon is no longer valid
         dist = np.linalg.norm(pos - prop.moonAt(t))
-        if dist < MOON_RADIUS:
+        if (dist < 1.01*MOON_RADIUS) and insideMoon(prop, jd_ref, t, pos):
             return 'moon'
 
         last = state['last']
@@ -2088,7 +2113,8 @@ def encounterStatistics(runs, n_total=None):
     Return:
         [dict] The number of all runs 'n_runs' and of those searched 'n_searched', the fractions of all runs
             with a close encounter 'close_fraction' and which intersect the Moon 'intersects_fraction', the
-            16th, 50th and 84th percentiles of the closest distance of the runs searched 'min_distance' (km),
+            16th, 50th and 84th percentiles of the closest distance of the whole paths of the runs searched
+            'min_distance' (km),
             and the median and 16th percentile of the days over which the runs stay coherent with the nominal
             path 'coherent_days', or None without runs searched.
     """
@@ -2099,7 +2125,9 @@ def encounterStatistics(runs, n_total=None):
     if n_total is None:
         n_total = len(runs)
 
-    dist = np.array([run['min_distance'] for run in runs])
+    # The closest approach of the whole path of each run, not of its last close encounter
+    dist = np.array([LUNAR_HILL_RADIUS*run['closest_lunar_hill'] if run.get('closest_lunar_hill') is not None \
+        else run['min_distance'] for run in runs])
     coherent = np.array([run['coherent_days'] for run in runs if run['coherent_days'] is not None])
 
     return {'n_runs': n_total, 'n_searched': len(runs), \
@@ -2290,7 +2318,7 @@ def previousPerigee(fit, t_entry, pos_entry, vel_entry, keep_track=False, drag=T
         if np.linalg.norm(pos) > 3*HILL_RADIUS_EARTH:
             return 'left_hill'
 
-        if np.linalg.norm(pos - prop.moonAt(t)) < MOON_RADIUS:
+        if insideMoon(prop, jd_ref, t, pos):
             return 'moon'
 
         radial = np.dot(pos, vel)
@@ -4006,17 +4034,26 @@ class GeocentricUncertainties(object):
         Arguments:
             name: [str] Name of the quantity.
             values: [ndarray] Values of the runs.
-            nominal: [float] The nominal value, around which the angles are unwrapped.
-            angle: [bool] The quantity is an angle in degrees, wrapped at 360.
+            nominal: [float] The nominal value.
+            angle: [bool] The quantity is an angle in degrees, wrapped at 360, whose spread and interval are
+                circular.
         """
 
         values = np.asarray(values, dtype=float)
-        if angle:
-            values = nominal + wrapAngleDiff(values - nominal)
 
-        setattr(self, name, float(np.std(values)))
-        setattr(self, name + '_ci', [float(x) for x in np.percentile(values, [(100 - self.ci)/2.0, \
-            100 - (100 - self.ci)/2.0])])
+        # The angles by circular statistics, with the interval given around their circular mean
+        if angle:
+            mean = float(np.degrees(scipy.stats.circmean(np.radians(values))))
+            ci = [mean + float(wrapAngleDiff(np.degrees(x) - mean)) for x in confidenceInterval( \
+                np.radians(values), self.ci, angle=True)]
+            setattr(self, name, float(np.degrees(scipy.stats.circstd(np.radians(values)))))
+            setattr(self, name + '_ci', ci)
+
+        else:
+            setattr(self, name, float(np.std(values)))
+            setattr(self, name + '_ci', [float(x) for x in np.percentile(values, [(100 - self.ci)/2.0, \
+                100 - (100 - self.ci)/2.0])])
+
         self.names.append(name)
 
 

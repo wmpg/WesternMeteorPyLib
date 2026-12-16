@@ -12,7 +12,7 @@ import numpy as np
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions, thirdBodyPositionsFast
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH, LUNAR_HILL_RADIUS, \
     MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, backwardEncounter, chooseEncounter, \
-    earlierUnbound, encounterStatistics, moonEncounter, stateQuantities
+    earlierUnbound, encounterStatistics, insideMoon, moonEncounter, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, moonState, \
     observeReentry, propagatorFit
 from wmpl.Utils.TrajConversions import geodeticHeight, jd2DynamicalTimeJDArray
@@ -86,6 +86,24 @@ def testTableOfTheMoonStaysAccurateOverAYear():
     moon_of_date, _ = thirdBodyPositions([JD_MOON - 365.0])
     assert 30.0 < np.linalg.norm(moon_fixed[0] - moon_of_date[0]) < 300.0
     assert np.linalg.norm(prop.moonAt(-365*86400.0) - moon_fixed[0]) < 0.05
+
+
+
+def testLunarHitIsCheckedOnTheEphemeris():
+    """ A position just inside the surface of the Moon is inside it, one just outside is not, by the ephemeris
+        near the surface.
+    """
+
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
+    prop.prepareThirdBodies(-86400.0, 0.0)
+
+    t = -43200.0
+    moon, _ = thirdBodyPositions([JD_MOON + t/86400.0], frame_jd=JD_MOON)
+    up = moon[0]/np.linalg.norm(moon[0])
+
+    assert insideMoon(prop, JD_MOON, t, moon[0] + 0.999*MOON_RADIUS*up)
+    assert not insideMoon(prop, JD_MOON, t, moon[0] + 1.001*MOON_RADIUS*up)
+    assert not insideMoon(prop, JD_MOON, t, moon[0] + 2.0*MOON_RADIUS*up)
 
 
 
@@ -210,6 +228,10 @@ def testEncounterStatisticsOfTheRuns():
             'intersects': dist < MOON_RADIUS, 'coherent_days': float(i)})
 
     stats = encounterStatistics(runs)
+
+    # The closest approach of the whole path of a run, not of its last encounter
+    assert encounterStatistics([dict(runs[2], closest_lunar_hill=0.1)])['min_distance'][1] \
+        == 0.1*LUNAR_HILL_RADIUS
 
     assert stats['n_runs'] == 4
     assert stats['close_fraction'] == 0.75
