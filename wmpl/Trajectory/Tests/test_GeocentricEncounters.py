@@ -312,6 +312,11 @@ def testTheLastCloseEncounterOfEitherBoundIsChosen():
     assert chooseEncounter([_path('upper', 5.0, 4.0), _path('lower', 6.0, 12.0)])['bound'] == 'upper'
     assert chooseEncounter([_path('upper', 5.0, 4.0), _path('lower', 1.0, 12.0)])['bound'] == 'lower'
 
+    # A path to the surface of the Moon of the bound not chosen is kept
+    hit = _path('lower', 0.01, 12.0)
+    hit['intersects'] = True
+    chosen = chooseEncounter([_path('upper', 2.5, 4.0), hit])
+    assert (chosen['bound'] == 'upper') and chosen['intersects']
 
 
 

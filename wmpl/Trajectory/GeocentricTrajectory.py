@@ -1660,10 +1660,11 @@ def monteCarloRun(args):
         args: [tuple] The measurements, the air density profile, the number of ballistic coefficients, the
             ablation flag and the shape of the change of the ballistic coefficient, whether the timing
             offsets are fitted, the nominal parameters, the noise of each station (rad), the seed of the
-            random numbers, whether to find the previous apogee, the times of the first and the last observed
-            points (s), the height to which the density change is referred (km), the days to search for close
-            encounters with the nominal backward path or None without one (or None not to search), and whether
-            to do the survival test of the previous perigee passage.
+            random numbers, whether to find the previous apogee (if the run survived its previous perigee
+            passage), the times of the first and the last observed points (s), the height to which the density
+            change is referred (km), the days to search for close encounters with the nominal backward path or
+            None without one (or None not to search), and whether to do the survival test of the previous
+            perigee passage.
 
     Return:
         [dict] Quantities from solutionQuantities(), the closest approach to the Moon 'encounter' without
@@ -1699,17 +1700,26 @@ def monteCarloRun(args):
         if (not fit.success) or (fit.unphysical() is not None):
             return None
 
-        quantities = solutionQuantities(fit, find_apogee=find_apogee, t_first=t_first, t_last=t_last)
+        quantities = solutionQuantities(fit, find_apogee=False, t_first=t_first, t_last=t_last)
 
         # The survival test of the previous perigee passage
         if survival and (quantities['entry'] is not None):
             quantities['survival'] = backwardSurvival(fit, quantities)
 
-        # The close encounters with the Moon, compared with the nominal backward path if there is one. A run
-        #   which did not survive its previous perigee passage is not propagated further, as the nominal one
+        # A run which did not survive its previous perigee passage is not propagated further back, as the
+        #   nominal one, whatever the nominal one did
         run_survival = quantities.get('survival')
-        if (encounter is not None) and (quantities['entry'] is not None) \
-            and ((run_survival is None) or survivalAllows(run_survival)):
+        propagated_back = (run_survival is None) or survivalAllows(run_survival)
+
+        # The previous apogee from each bound
+        if find_apogee and propagated_back:
+            jd_ref = measurements.jd_ref
+            quantities['apogee_upper'] = entryApogee(fit, quantities['entry_upper'], jd_ref)
+            quantities['apogee_lower'] = entryApogee(fit, quantities['entry_lower'], jd_ref, drag=False)
+            quantities['apogee'] = quantities['apogee_upper']
+
+        # The close encounters with the Moon, compared with the nominal backward path if there is one
+        if (encounter is not None) and (quantities['entry'] is not None) and propagated_back:
             encounter_days, nominal_track = encounter
             run_encounter = backwardEncounter(fit, quantities, encounter_days, nominal_track=nominal_track)
             del run_encounter['track']
@@ -2550,7 +2560,8 @@ def chooseEncounter(encounters):
 
     Return:
         [dict] The chosen one, with the closest approach (lunar Hill radii), its days before the entry,
-            whether it is close and the reason of the stop of each bound 'bounds'.
+            whether it is close and the reason of the stop of each bound 'bounds', and 'intersects' True if the
+            path of either bound reaches the surface of the Moon.
     """
 
     bounds = {enc['bound']: (enc['min_lunar_hill'], enc['days_before_entry'], enc['close'], \
@@ -2559,6 +2570,9 @@ def chooseEncounter(encounters):
     close = [enc for enc in encounters if enc['close'] or enc['intersects']]
     encounter = min(close, key=lambda enc: enc['days_before_entry']) if close else encounters[0]
     encounter['bounds'] = bounds
+
+    # A path of either bound which reaches the surface of the Moon is kept
+    encounter['intersects'] = any([enc['intersects'] for enc in encounters])
 
     return encounter
 
@@ -2785,6 +2799,12 @@ def classifySolution(solution, geocentric, artificial=True):
     captured = (encounter is not None) and encounter['earlier_unbound'] and (capture_entry is not None) \
         and captureCriteria(capture_entry, capture_apogee)['met']
     arrived = (survival is not None) and (survival['end_reason'] == 'left_hill')
+
+    # The orbit of the bound of the speed the survival test is from
+    survival_orbit = orbit
+    if reliable and (survival is not None) and (survival.get('bound') == 'lower') \
+        and (solution.get('entry_lower') is not None):
+        survival_orbit = solution['entry_lower']
     passage = (survival is not None) and (survival['survived'] is not None)
 
     # A close encounter after the arrival from beyond three Hill radii, on the path of the survival test
@@ -2817,15 +2837,15 @@ def classifySolution(solution, geocentric, artificial=True):
         cls = 'artificial_reentry' if orbit_class in ['LEO', 'MEO'] else 'undetermined'
 
     elif survival['survived']:
-        cls = 'artificial_reentry' if orbit['apogee_dist'] < MOON_DISTANCE else 'natural_capture'
+        cls = 'artificial_reentry' if survival_orbit['apogee_dist'] < MOON_DISTANCE else 'natural_capture'
 
     elif tidalChange(survival)[0]:
-        cls = 'natural_capture' if orbit['apogee_dist'] >= MOON_DISTANCE else 'undetermined'
+        cls = 'natural_capture' if survival_orbit['apogee_dist'] >= MOON_DISTANCE else 'undetermined'
 
-    elif orbit_class == 'LEO':
+    elif apogeeClass(survival_orbit) == 'LEO':
         cls = 'artificial_deorbit'
 
-    elif orbit_class == 'MEO':
+    elif apogeeClass(survival_orbit) == 'MEO':
         cls = 'artificial_meo'
 
     else:
@@ -4505,7 +4525,7 @@ class GeocentricTrajectory(object):
 
             args.append((self.measurements, self.atmosphere, self.fit.n_coeff, self.fit.ablation, \
                 self.fit.ablation_shape, self.fit.fit_offsets, self.fit.params, self.fit.station_sigma, seed, \
-                self.find_apogee and self.propagated_back, t_first, t_last, ref_ht, encounter, \
+                self.find_apogee, t_first, t_last, ref_ht, encounter, \
                 self.find_survival))
 
         if self.cores > 1:

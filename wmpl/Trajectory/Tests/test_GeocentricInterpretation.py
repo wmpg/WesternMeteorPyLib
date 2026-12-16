@@ -131,6 +131,18 @@ def testRulesOfTheInterpretation():
     solution['encounter']['bound'] = 'upper'
     assert not classifySolution(solution, True)['criteria']['temporary_capture']
 
+    # The survival test from the lower bound is interpreted with the orbit of the lower bound: survived with
+    #   the apogee inside the orbit of the Moon is an artificial re-entry, whatever the apogee of the fitted state
+    inside = _state(200000.0, 50.0)
+    survival = _survival(1000.0)
+    survival['bound'] = 'lower'
+    solution = {'first': inside, 'entry': far, 'entry_upper': far, 'entry_lower': inside, 'survival': survival, \
+        'encounter': None, 'apogee': None, 'extrapolation': {'length': 100.0, 'drag_dv': 0.5, 'duration': 10.0}, \
+        'coeffs': [0.01]}
+    assert classifySolution(solution, True)['class'] == 'artificial_reentry'
+    survival['bound'] = 'upper'
+    assert classifySolution(solution, True)['class'] == 'natural_capture'
+
     # The same when the approach within a lunar Hill radius is on the path of the survival test
     survival = _survival(1000.0, lunar_close=True, moon_hill=0.5)
     survival['moon_days'] = 60.0
