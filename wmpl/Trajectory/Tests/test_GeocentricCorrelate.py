@@ -361,8 +361,8 @@ def testClaimsOfAStoppedProcessorAreReleased(tmp_path):
 
 
 def testInterruptedReplacementIsPutBack(tmp_path):
-    """ A solved object whose replacement by a new solution was interrupted between its two renames is put back
-        into the tree when the claims are released, instead of being deleted with the work folder.
+    """ A solved object whose replacement by a new solution was interrupted between its two renames is put
+        back into the tree when the claims are released, instead of being deleted with the work folder.
     """
 
     root = str(tmp_path)
