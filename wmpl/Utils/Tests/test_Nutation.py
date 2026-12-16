@@ -47,6 +47,7 @@ def _angle(ra1, dec1, ra2, dec2):
         [float] Angle between the directions (arcsec).
     """
 
+    # Convert the directions to Cartesian vectors
     vect1 = np.array(raDec2ECI(ra1, dec1))
     vect2 = np.array(raDec2ECI(ra2, dec2))
 
