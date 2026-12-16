@@ -28,6 +28,7 @@ from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.OSTools import wmplGitCommit
 from wmpl.Utils.Pickling import loadPickle
+from wmpl.Utils.Tests.OptionalModules import requires_rebound
 
 
 
@@ -52,6 +53,7 @@ def solvedRoot(tmp_path_factory):
 
 
 
+@requires_rebound
 def testSummariesCandidatesPlotsAndIndex(solvedRoot):
     """ The summaries of the day, the month, the year and of all objects, the newest day, the tally of the
         candidates, the plots and the index page are written, and the index links the report of the object.
@@ -130,6 +132,7 @@ def testSummariesCandidatesPlotsAndIndex(solvedRoot):
 
 
 
+@requires_rebound
 def testSummaryColumnsAreAligned(solvedRoot):
     """ Every line of a summary has as many columns as its titles, with the same widths. """
 
@@ -145,6 +148,7 @@ def testSummaryColumnsAreAligned(solvedRoot):
 
 
 
+@requires_rebound
 def testObjectWithoutTrajectoryIdentifierIsNamedByItsFolder(solvedRoot):
     """ The solution of an older trajectory, whose identifier is missing or 'None', is named by its
         folder.
@@ -161,6 +165,7 @@ def testObjectWithoutTrajectoryIdentifierIsNamedByItsFolder(solvedRoot):
 
 
 
+@requires_rebound
 def testCandidatesAreRankedByTheEvidence(solvedRoot):
     """ A viable natural candidate comes before a close lunar encounter, a flag which applies before one which
         is undetermined, and objects without a candidate flag are not listed.
@@ -189,6 +194,7 @@ def testCandidatesAreRankedByTheEvidence(solvedRoot):
 
 
 
+@requires_rebound
 def testLinksFromAnotherOutputFolder(solvedRoot, tmp_path):
     """ With an output folder outside the root, the index and the candidates link the reports in the root. """
 
@@ -210,6 +216,7 @@ def testLinksFromAnotherOutputFolder(solvedRoot, tmp_path):
 
 
 
+@requires_rebound
 def testFailedScanKeepsThePublishedFiles(solvedRoot, tmp_path):
     """ When the folder of the solutions cannot be scanned, nothing is published and the files of the previous
         rebuild are kept, instead of an empty archive.
@@ -249,6 +256,7 @@ def testFailedScanKeepsThePublishedFiles(solvedRoot, tmp_path):
 
 
 
+@requires_rebound
 def testMarginOfTheOtherBoundAtItsOwnDistance(solvedRoot):
     """ The margin below the escape speed of the bound which is not reported is the one at its own distance
         from the centre of the Earth.
@@ -268,6 +276,7 @@ def testMarginOfTheOtherBoundAtItsOwnDistance(solvedRoot):
 
 
 
+@requires_rebound
 def testRebuildWithoutPlotsLinksNoOldPlots(solvedRoot, tmp_path):
     """ A rebuild without plots does not link the plots left by an earlier rebuild, which may no longer match
         the objects.
@@ -284,6 +293,7 @@ def testRebuildWithoutPlotsLinksNoOldPlots(solvedRoot, tmp_path):
 
 
 
+@requires_rebound
 def testLinksEncodeTheRootPrefix(solvedRoot):
     """ The prefix of the links to the root folder is encoded as a URL too, so a folder named with '#' does
         not cut the links.

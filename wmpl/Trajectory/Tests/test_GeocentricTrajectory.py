@@ -14,6 +14,7 @@ from wmpl.Trajectory.GeocentricForces import AtmosphereProfile
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricFit, GeocentricMeasurements, \
     GeocentricUncertainties, geocentricElements
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry, solveStraight
+from wmpl.Utils.Tests.OptionalModules import requires_rebound
 from wmpl.Utils.TrajConversions import cartesian2Geo
 
 
@@ -50,6 +51,7 @@ def fitReentry(reentry, n_coeff, ablation=False, seed=2):
 
 
 
+@requires_rebound
 def testConstantBallisticCoefficientIsRecovered():
     """ The fit of a shallow re-entry recovers the ballistic coefficient within 5%, the speed at the entry
         interface within 5 m/s, the perigee height within 5 km and the clock offsets of the stations relative
@@ -78,6 +80,7 @@ def testConstantBallisticCoefficientIsRecovered():
 
 
 
+@requires_rebound
 def testStateAtTheReferenceTimeIsTheFittedOne():
     """ The state of the fitted path at the reference time is the fitted state itself. """
 
@@ -90,6 +93,7 @@ def testStateAtTheReferenceTimeIsTheFittedOne():
 
 
 
+@requires_rebound
 def testFragmentationIsFollowedByTwoCoefficients():
     """ With a fragmentation in the middle of the track, the fit with two ballistic coefficients finds the
         rise of the coefficient and recovers the speed at the entry interface within 10 m/s.
@@ -109,6 +113,7 @@ def testFragmentationIsFollowedByTwoCoefficients():
 
 
 
+@requires_rebound
 def testAblationIsFollowedByAChangingCoefficient():
     """ With a ballistic coefficient which grows over the track, the fit with ablation finds the growth and
         recovers the speed at the entry interface within 10 m/s.
@@ -128,6 +133,7 @@ def testAblationIsFollowedByAChangingCoefficient():
 
 
 
+@requires_rebound
 def testDensityAlongTheTrackImprovesTheSpeed():
     """ With a true air density which changes along the track, the fit with the change modelled recovers the
         speed at the entry interface better than with one profile for the whole track.
@@ -158,6 +164,7 @@ def testDensityAlongTheTrackImprovesTheSpeed():
 
 
 
+@requires_rebound
 def testKeptPathGivesTheResidualsOfOtherTimingOffsets():
     """ The residuals with other timing offsets, which the fit takes from the path it kept, are the same as
         those of a new fit which propagates the path again.

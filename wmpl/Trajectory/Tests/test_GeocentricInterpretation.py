@@ -18,6 +18,7 @@ from wmpl.Trajectory.GeocentricTrajectory import FLAG_TITLES, MC_RUNS_DENSITY, S
     flagState, lowerBoundUsed, matchedRuns, previousPerigee, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, makeDecay, \
     makeInterpretationCase, observeReentry, propagatorFit
+from wmpl.Utils.Tests.OptionalModules import requires_rebound
 
 
 # Julian date of the tests
@@ -25,6 +26,7 @@ JD_TEST = 2460600.25
 
 
 
+@requires_rebound
 def testDecayingOrbitsSurviveThePreviousPerigee():
     """ A decaying low orbit and a decaying transfer orbit passed their previous perigee at about 110 km, so
         they survived it, while a meteor at 10.6 km/s whose orbit goes deep into the Earth did not.
@@ -259,6 +261,7 @@ def testClassUnderBothSpeedBounds():
 
 
 
+@requires_rebound
 def testLowerBoundPathBackHasNoDrag():
     """ The path back of the lower bound of the speed at the entry interface has no drag above it, while the
         fitted state keeps K. With a K at the limit of its range, the drag above 122 km adds energy on the way
@@ -325,6 +328,7 @@ def solveCase(traj, **kwargs):
 
 
 
+@requires_rebound
 def testShortMeteorBelowEscapeIsInconsistent():
     """ A short meteor at 10.6 km/s, whose previous perigee was deep inside the Earth, is labelled physically
         inconsistent and is not propagated further back: no previous apogee and no search for close
@@ -367,6 +371,7 @@ def testShortMeteorBelowEscapeIsInconsistent():
 
 
 
+@requires_rebound
 def testDeorbitIsNotInconsistent():
     """ A re-entry at 7.6 km/s whose orbit at the entry interface has its perigee inside the Earth, as after a
         deorbit burn, is labelled artificial and not inconsistent.
@@ -382,6 +387,7 @@ def testDeorbitIsNotInconsistent():
 
 
 
+@requires_rebound
 def testLowAndTransferOrbitDecaysAreArtificial():
     """ A decay from a low orbit and one from a geostationary transfer orbit, seen as timelapse data, survived
         their previous perigee passage and are labelled artificial re-entries.
@@ -402,6 +408,7 @@ def testLowAndTransferOrbitDecaysAreArtificial():
 
 
 
+@requires_rebound
 def testNaturalCaptureAndLunarEjecta():
     """ An object which comes from an apogee at two thirds of the Hill radius, whose perigee the tides lowered
         into the atmosphere, is labelled a possible natural capture, and an object launched from the Moon is
@@ -440,6 +447,7 @@ def testNaturalCaptureAndLunarEjecta():
 
 
 
+@requires_rebound
 def testNearEscapeEjectaIsRoutedOnTheLowerSpeedBound():
     """ A synthetic lunar ejecta, bound at 11.024 km/s at the entry interface, whose K grows threefold over
         the visible track, comes out above the escape speed under the upper bound of the speed there (K held

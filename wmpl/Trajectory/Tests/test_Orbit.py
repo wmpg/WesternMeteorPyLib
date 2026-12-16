@@ -8,7 +8,6 @@ from __future__ import print_function, division, absolute_import
 
 import os
 
-import erfa
 import numpy as np
 import pytest
 from jplephem.spk import SPK
@@ -16,11 +15,16 @@ from jplephem.spk import SPK
 from wmpl.Config import config
 from wmpl.Trajectory.GeocentricForces import GM_EARTH
 from wmpl.Trajectory.Orbit import calcOrbit
+from wmpl.Utils.Tests.OptionalModules import requires_erfa
 from wmpl.Utils.TrajConversions import J2000_JD, AU, SUN_MU, geo2Cartesian, raDec2ECI
 
 
+@requires_erfa
 def testGeocentricRadiantIsOnTheMeanEcliptic():
     """ Check that the geocentric radiant is rotated to the J2000 ecliptic with the mean obliquity. """
+
+    # ERFA is an optional module, only needed for the reference
+    import erfa
 
     if not os.path.isfile(config.jpl_ephem_file):
         pytest.skip("DE430 ephemeris not found: {}".format(config.jpl_ephem_file))
@@ -38,8 +42,12 @@ def testGeocentricRadiantIsOnTheMeanEcliptic():
 
 
 
+@requires_erfa
 def testOrbitMatchesAnIndependentComputation():
     """ Check the orbital elements against the state of the meteoroid computed with ERFA and DE430. """
+
+    # ERFA is an optional module, only needed for the reference
+    import erfa
 
     if not os.path.isfile(config.jpl_ephem_file):
         pytest.skip("DE430 ephemeris not found: {}".format(config.jpl_ephem_file))

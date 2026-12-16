@@ -25,6 +25,7 @@ from wmpl.Trajectory.GeocentricTrajectory import LONG_TRACK_DURATION, Geocentric
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.OSTools import wmplGitCommit
 from wmpl.Utils.Pickling import loadPickle, savePickle
+from wmpl.Utils.Tests.OptionalModules import requires_rebound
 from wmpl.Utils.TrajConversions import geo2Cartesian, jd2LST
 
 
@@ -56,6 +57,7 @@ def solveReentry(reentry, seed, **kwargs):
 
 
 
+@requires_rebound
 def testSolverRecoversTheOrbitOfADecayingObject(tmp_path):
     """ The solver recovers the speed at the entry interface within 4 formal sigma and the clock offsets of
         the stations within 10 ms, finds the previous apogee of a decaying object, classifies it, and writes
@@ -158,6 +160,7 @@ def testStationsIgnoredByTheStraightLineAreLeftOutOfAShortTrack():
 
 
 
+@requires_rebound
 def testUncertaintiesCoverTheTrueValues():
     """ Over several synthetic re-entries with different noise, the errors of the speed and the perigee height
         at the entry interface are of the size of the formal uncertainties, and the Monte Carlo spread agrees
@@ -195,6 +198,7 @@ def testUncertaintiesCoverTheTrueValues():
 
 
 
+@requires_rebound
 def testDensityAlongTheTrackImprovesTheSpeed():
     """ With a true air density which changes along the track, the solver which models the change recovers
         the speed at the entry interface better than with one profile for the whole track.
@@ -296,6 +300,7 @@ def testCommandLineFailedStraightLineFit(tmp_path, monkeypatch, capsys):
 
 
 
+@requires_rebound
 def testCommandLinePickleLoadsInAnotherScript(tmp_path):
     """ The pickle which the command line writes loads in another script and makes the same report as the
         one written next to it.
