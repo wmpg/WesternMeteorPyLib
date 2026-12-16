@@ -118,6 +118,19 @@ def testRulesOfTheInterpretation():
     encounter['days_before_entry'] = 60.0
     assert classified(far, far, _survival(1000.0), encounter=encounter)['class'] == 'natural_capture'
 
+    # The capture criterion on the state of the bound the path back is from: the apogee of the fitted state is
+    #   beyond three Earth Hill radii, the one of the lower bound within them
+    beyond = _state(6000000.0, 50.0)
+    solution = {'first': far, 'entry': beyond, 'entry_upper': beyond, 'entry_lower': far, \
+        'survival': _survival(1000.0), 'apogee': None, 'apogee_upper': None, 'apogee_lower': None, \
+        'extrapolation': {'length': 100.0, 'drag_dv': 0.5, 'duration': 10.0}, 'coeffs': [0.01], \
+        'encounter': {'intersects': False, 'close': False, 'min_lunar_hill': 5.0, 'days_before_entry': 10.0, \
+        'earlier_unbound': True, 'earlier_unbound_days': 50.0, 'bound': 'lower'}}
+    result = classifySolution(solution, True)
+    assert result['criteria']['temporary_capture'] and (result['class'] == 'natural_capture')
+    solution['encounter']['bound'] = 'upper'
+    assert not classifySolution(solution, True)['criteria']['temporary_capture']
+
     # The same when the approach within a lunar Hill radius is on the path of the survival test
     survival = _survival(1000.0, lunar_close=True, moon_hill=0.5)
     survival['moon_days'] = 60.0

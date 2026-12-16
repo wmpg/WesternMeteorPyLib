@@ -2506,10 +2506,8 @@ def backwardSurvival(fit, solution, keep_track=False):
 def backwardEncounter(fit, solution, encounter_days, nominal_track=None):
     """ The close encounters with the Moon of a solution, from the fitted state at the entry interface and
         from the lower bound of the speed there (see lowerBoundUsed()). If either has a close encounter, the
-        one whose last close encounter is the most recent is taken, otherwise the one of the fitted state. The
-        lower bound is searched only if it can change the class: if the path of the fitted state has no close
-        encounter, or was unbound or beyond three Hill radii of the Earth before. An object bound only under
-        the lower bound is searched from it (see analysisBound()).
+        one whose last close encounter is the most recent is taken, otherwise the one of the fitted state. An
+        object bound only under the lower bound is searched from it (see analysisBound()).
 
     Arguments:
         fit: [GeocentricFit] The fit.
@@ -2532,9 +2530,7 @@ def backwardEncounter(fit, solution, encounter_days, nominal_track=None):
 
     encounters = [entryEncounter(fit, entry, encounter_days, nominal_track=nominal_track)]
     encounters[0]['bound'] = bound
-    upper = encounters[0]
-    if (bound == 'upper') and lowerBoundUsed(solution) and ((not (upper['close'] or upper['intersects'])) \
-        or upper['earlier_unbound']):
+    if (bound == 'upper') and lowerBoundUsed(solution):
         encounters.append(entryEncounter(fit, solution['entry_lower'], encounter_days, \
             nominal_track=nominal_track))
         encounters[1]['bound'] = 'lower'
@@ -2781,8 +2777,13 @@ def classifySolution(solution, geocentric, artificial=True):
         or ((survival is not None) and (survival['end_reason'] == 'moon'))
     close = ((encounter is not None) and encounter['close']) \
         or ((survival is not None) and survival['lunar_close'])
-    captured = (encounter is not None) and encounter['earlier_unbound'] and (entry is not None) \
-        and captureCriteria(entry, solution.get('apogee'))['met']
+    # The capture criterion on the state of the bound of the speed the path back is from
+    capture_entry, capture_apogee = entry, solution.get('apogee')
+    if (encounter is not None) and (encounter.get('bound') == 'lower') \
+        and (solution.get('entry_lower') is not None):
+        capture_entry, capture_apogee = solution['entry_lower'], solution.get('apogee_lower')
+    captured = (encounter is not None) and encounter['earlier_unbound'] and (capture_entry is not None) \
+        and captureCriteria(capture_entry, capture_apogee)['met']
     arrived = (survival is not None) and (survival['end_reason'] == 'left_hill')
     passage = (survival is not None) and (survival['survived'] is not None)
 

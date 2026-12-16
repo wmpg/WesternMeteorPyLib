@@ -447,7 +447,8 @@ synthetic lunar ejecta (K growing threefold over the track), the first was too f
 m/s at the 90th percentile and up to 112 m/s, as a constant K fitted to an ablating meteoroid is several times
 its K at the first observed point; the second was within +2 m/s in the median, +15 m/s at the 90th percentile
 and +29 to -50 m/s at the extremes. The close encounter whose last passage is the most recent is taken from
-either, and the survival test from the lower bound if the fitted state did not survive. The report gives the
+either (with the capture criterion on the state of the bound it is from), and the survival test from the lower
+bound if the fitted state did not survive. The report gives the
 closest approach from each bound. An object bound only under the lower bound is analysed from it alone. The
 routing is decided on the lower bound (see [Geocentric or heliocentric](#geocentric-or-heliocentric)), so the
 bias of the upper bound no longer moves near-escape natural objects to the heliocentric pipeline (8 of the 140
