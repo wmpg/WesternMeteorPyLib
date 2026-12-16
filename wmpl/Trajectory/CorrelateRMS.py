@@ -5324,7 +5324,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     # Signal handler created inline here as it needs access to db_dir
     def signalHandler(sig, frame):
-        """ Stop the correlator cleanly on CTRL-C or a termination signal.
+        """ Stop the correlator cleanly on CTRL-C.
 
         Arguments:
             sig: [int] Signal number.
@@ -5355,8 +5355,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         log.info('======================================')
         sys.exit(0)
 
+    # Catch only CTRL-C, as the worker processes inherit the handlers and a pool stops them with SIGTERM,
+    #   which must end a worker at once even when it is blocked on a lock inherited from the fork
     signal.signal(signal.SIGINT, signalHandler)
-    signal.signal(signal.SIGTERM, signalHandler)
 
     ### Init logging - roll over every day ###
 
