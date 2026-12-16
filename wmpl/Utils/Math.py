@@ -868,6 +868,7 @@ def circularInterval(angles, ci):
     return float(lower), float(upper)
 
 
+
 def confidenceInterval(data, ci, angle=False):
     """Compute confidence intervals for the given data.
 

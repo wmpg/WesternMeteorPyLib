@@ -8,6 +8,8 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import pickle
+
 import numpy as np
 
 from wmpl.Trajectory.GeocentricTrajectory import EXTRAPOLATION_MAX_LENGTH, GeocentricFit, \
@@ -288,3 +290,18 @@ def testExtrapolationIsFlaggedAsUncertain():
     assert len(extrapolationUncertain(nominal, {'entry': {'speed': 0.2}})) == 3
 
     assert len(extrapolationUncertain({'entry_status': 'diverged', 'extrapolation': None}, {})) == 1
+
+
+
+def testOlderPickleGetsTheNewAttributes():
+    """ A solution pickled by an older version, without the attributes added since, loads with their
+        defaults.
+    """
+
+    geo_traj = GeocentricTrajectory(None, verbose=False)
+    for name in ['survival', 'entry_bound', 'entry_systematic', 'unbound_fraction_upper']:
+        del geo_traj.__dict__[name]
+
+    loaded = pickle.loads(pickle.dumps(geo_traj))
+    assert (loaded.survival is None) and (loaded.entry_bound == 'upper') and (loaded.entry_systematic is None)
+    assert loaded.unbound_fraction_upper is None

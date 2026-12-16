@@ -229,9 +229,10 @@ def testEncounterStatisticsOfTheRuns():
 
     stats = encounterStatistics(runs)
 
-    # The closest approach of the whole path of a run, not of its last encounter
-    assert encounterStatistics([dict(runs[2], closest_lunar_hill=0.1)])['min_distance'][1] \
-        == 0.1*LUNAR_HILL_RADIUS
+    # The closest approach of the whole path of a run, not of its last encounter, which is given apart
+    stats_path = encounterStatistics([dict(runs[2], closest_lunar_hill=0.1)])
+    assert stats_path['min_distance'][1] == 0.1*LUNAR_HILL_RADIUS
+    assert stats_path['last_distance'][1] == runs[2]['min_distance']
 
     assert stats['n_runs'] == 4
     assert stats['close_fraction'] == 0.75

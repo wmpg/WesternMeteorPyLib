@@ -2116,7 +2116,8 @@ def encounterStatistics(runs, n_total=None):
         [dict] The number of all runs 'n_runs' and of those searched 'n_searched', the fractions of all runs
             with a close encounter 'close_fraction' and which intersect the Moon 'intersects_fraction', the
             16th, 50th and 84th percentiles of the closest distance of the whole paths of the runs searched
-            'min_distance' (km),
+            'min_distance' and of the distance of their last close encounter (or closest approach)
+            'last_distance' (km),
             and the median and 16th percentile of the days over which the runs stay coherent with the nominal
             path 'coherent_days', or None without runs searched.
     """
@@ -2132,7 +2133,10 @@ def encounterStatistics(runs, n_total=None):
         else run['min_distance'] for run in runs])
     coherent = np.array([run['coherent_days'] for run in runs if run['coherent_days'] is not None])
 
+    last = np.array([run['min_distance'] for run in runs])
+
     return {'n_runs': n_total, 'n_searched': len(runs), \
+        'last_distance': [float(x) for x in np.percentile(last, [16, 50, 84])], \
         'close_fraction': float(np.sum([run['close'] for run in runs])/n_total), \
         'intersects_fraction': float(np.sum([run['intersects'] for run in runs])/n_total), \
         'min_distance': [float(x) for x in np.percentile(dist, [16, 50, 84])], \
@@ -3377,7 +3381,8 @@ def interpretSolution(geo_traj):
     if encounter is not None:
         lunar_hill, lunar_days = encounter['min_lunar_hill'], encounter['days_before_entry']
         if encounter_mc is not None:
-            lunar_sigma = percentileSigma(encounter_mc['min_distance'])/LUNAR_HILL_RADIUS
+            lunar_sigma = percentileSigma(encounter_mc.get('last_distance', \
+                encounter_mc['min_distance']))/LUNAR_HILL_RADIUS
     elif survival is not None:
         lunar_hill, lunar_days = survival['moon_lunar_hill'], survival['moon_days']
         if survival_mc is not None:
@@ -4261,6 +4266,19 @@ class GeocentricTrajectory(object):
         self.flags = None
         self.runtime = None
         self.solved_time = None
+
+
+
+    def __setstate__(self, state):
+        """ Load a pickle, with the defaults of the attributes which an older version of the solver did not
+            have, so its report can still be made.
+
+        Arguments:
+            state: [dict] The attributes of the pickle.
+        """
+
+        self.__dict__.update(GeocentricTrajectory(None, verbose=False).__dict__)
+        self.__dict__.update(state)
 
 
 
@@ -5894,10 +5912,18 @@ class GeocentricTrajectory(object):
             lines.append("CLOSE ENCOUNTER: none, closest approach to the Moon {:.2f} lunar Hill radii{:s}" \
                 .format(encounter['min_lunar_hill'], mc_close))
 
+        # The path of the bound which reaches the surface of the Moon, which need not be the reported one
         mc_intersects_any = (encounter_mc is not None) and (encounter_mc['intersects_fraction'] > 0)
         if encounter['intersects'] or mc_intersects_any:
-            lines.append("INTERSECTS THE MOON: {:s}, {:.3f} lunar radii{:s}".format( \
-                "yes" if encounter['intersects'] else "no", encounter['min_lunar_radii'], mc_intersects))
+            hit_radii, hit_bound = encounter['min_lunar_radii'], encounter.get('bound')
+            for bound, evidence in encounter.get('by_bound', {}).items():
+                if evidence['intersects']:
+                    hit_radii = evidence['min_lunar_hill']*LUNAR_HILL_RADIUS/MOON_RADIUS
+                    hit_bound = bound
+                    break
+            lines.append("INTERSECTS THE MOON: {:s}, {:.3f} lunar radii{:s}{:s}".format( \
+                "yes" if encounter['intersects'] else "no", hit_radii, "" if hit_bound is None \
+                else ", from the {:s} bound".format(hit_bound), mc_intersects))
 
         lines.append(("    {:s}: {:.0f} km = {:.2f} lunar radii = {:.3f} lunar Hill radii (R_H = {:.0f} " \
             + "km)").format("Last close encounter" if encounter['close'] \
