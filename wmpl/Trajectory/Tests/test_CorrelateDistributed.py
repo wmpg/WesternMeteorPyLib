@@ -26,6 +26,7 @@ from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, ObservationsDatabase
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, \
     MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
 from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced, DEFERRED_RETIRE_FILE
+from wmpl.Trajectory.Orbit import Orbit
 from wmpl.Utils.OSTools import storedPath, localPath
 from wmpl.Utils.Pickling import savePickle, loadPickle
 from wmpl.Utils.TrajConversions import datetime2JD
@@ -5588,6 +5589,44 @@ def testRemoteDispatchSkipsAndRetiresSupersededSameIdInput(tmp_path):
         'phase1') is False
     assert dh.trajectory_db.getTrajStatus('T_REM_AUG') == 1
     assert [f for f in os.listdir(node_ph1) if f.endswith('.pickle')] == []
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testRemoteDispatchKeepsBoundSolutionsForTheParent(tmp_path):
+    """ A simple solution bound to the Earth is not given to a Monte Carlo child, which would drop it, but is
+        kept for the Monte Carlo stage of the parent, which routes it to the geocentric pipeline.
+    """
+
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    dh.geocentric_dir = os.path.join(dh.output_dir, 'geocentric')
+    node_ph1 = os.path.join(home, 'files', 'phase1')
+
+    # One solution bound to the Earth and one heliocentric meteor, both queued for the Monte Carlo stage
+    jdt = 2461018.5
+    for traj_id, longname, v_inf in [('T_BOUND', '20261218_010000.000_CA', 8000.0),             ('T_HELIO', '20261218_020000.000_CA', 30000.0)]:
+
+        traj = _fakeTraj(traj_id, longname, jdt_ref=jdt, obs_ids=[traj_id + '_1', traj_id + '_2'])
+        traj.orbit = Orbit()
+        traj.orbit.v_inf = v_inf
+        traj.orbit.ra_g = None if v_inf < 11000.0 else 1.0
+        _addTrajRow(dh, traj_id, jdt, status=1, phase_1_only=1, obs_ids=traj.obs_ids)
+        savePickle(traj, dh.phase1_dir, longname + '_trajectory.pickle')
+        jdt += 0.01
+
+    dh.checkAndRedistribCands()
+
+    # Only the heliocentric meteor goes to the child, the bound object stays unclaimed in the local queue
+    dispatched = [f for f in os.listdir(node_ph1) if f.endswith('.pickle')]
+    assert len(dispatched) == 1
+    assert loadPickle(node_ph1, dispatched[0]).traj_id == 'T_HELIO'
+    assert os.path.isfile(os.path.join(dh.phase1_dir, '20261218_010000.000_CA_trajectory.pickle'))
+    assert dh.trajectory_db.getTrajStatus('T_BOUND') == 1
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()

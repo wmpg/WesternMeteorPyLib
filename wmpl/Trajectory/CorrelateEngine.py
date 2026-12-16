@@ -13,6 +13,7 @@ import signal
 import time
 import numpy as np
 
+from wmpl.Trajectory.GeocentricCorrelate import boundToEarth
 from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajectory, moveStateVector
 from wmpl.Utils.Earth import greatCircleDistance
 from wmpl.Utils.Math import vectNorm, vectMag, angleBetweenVectors, vectorFromPointDirectionAndAngle, \
@@ -1276,6 +1277,40 @@ class TrajectoryCorrelator(object):
 
 
 
+    def routesGeocentric(self, traj):
+        """ Check whether a solution goes to the geocentric pipeline instead of the trajectories: an object
+            bound to the Earth (see boundToEarth()) whose average speed is in the accepted range, when the
+            routing is on. A child node does not route, it uploads the simple solution as before and the
+            Monte Carlo stage of the parent routes it.
+
+        Arguments:
+            traj: [Trajectory object] Solved trajectory.
+
+        Return:
+            [bool] True if the solution goes to the geocentric pipeline.
+        """
+
+        if getattr(self.dh, 'geocentric_dir', None) is None:
+            return False
+
+        if getattr(self.dh, 'isRemoteChild', lambda: False)():
+            return False
+
+        if not boundToEarth(traj):
+            return False
+
+        # The same range of the average speed as in the Monte Carlo stage
+        v_avg = traj.orbit.v_avg/1000
+        if (v_avg < self.traj_constraints.v_avg_min) or (v_avg > self.traj_constraints.v_avg_max):
+            return False
+
+        log.info("Bound to the Earth (v_inf = {:.2f} km/s), solved by the geocentric pipeline".format( \
+            traj.orbit.v_inf/1000))
+
+        return True
+
+
+
     def solveTrajectory(self, traj, mc_runs, mcmode=MCMODE_ALL, matched_obs=None, orig_traj=None, \
             verbose=False, fit_result=None, fit_log=None, mc_cancel_check=None):
         """ Given an initialized Trajectory object with observation, run the solver and automatically
@@ -1373,8 +1408,11 @@ class TrajectoryCorrelator(object):
             successful_traj_fit = True
             log.info('finished initial solution')
 
+        # A simple solution bound to the Earth goes to the geocentric pipeline, without the Monte Carlo phase
+        route_geocentric = bool(mcmode & MCMODE_PHASE1) and self.routesGeocentric(traj)
+
         ### Run the Monte Carlo phase if mcmode includes MCMODE_PHASE2 ###
-        if mcmode & MCMODE_PHASE2:
+        if (mcmode & MCMODE_PHASE2) and (not route_geocentric):
 
             # Skip the Monte Carlo run if the trajectory was already removed or replaced since it was loaded
             if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
@@ -1491,10 +1529,14 @@ class TrajectoryCorrelator(object):
                         return False
 
 
-                # Check that the orbit could be computed
+                # Check that the orbit could be computed, or route the Monte Carlo solution of an object
+                #   bound to the Earth to the geocentric pipeline
                 if traj.orbit.ra_g is None:
-                    log.info("The orbit could not be computed!")
-                    return False
+                    if not self.routesGeocentric(traj):
+                        log.info("The orbit could not be computed!")
+                        return False
+
+                    route_geocentric = True
 
                 # Set the trajectory fit as successful
                 successful_traj_fit = True
@@ -1505,16 +1547,23 @@ class TrajectoryCorrelator(object):
                 # Update trajectory file name
                 traj.generateFileName()
 
-                log.info("")
-                log.info("RA_g  = {:7.3f} deg".format(np.degrees(traj.orbit.ra_g)))
-                log.info("Deg_g = {:+7.3f} deg".format(np.degrees(traj.orbit.dec_g)))
-                log.info("V_g   = {:6.2f} km/s".format(traj.orbit.v_g/1000))
-                shower_obj = associateShowerTraj(traj)
-                if shower_obj is None:
-                    shower_code = '...'
-                else:
-                    shower_code = shower_obj.IAU_code
-                log.info("Shower: {:s}".format(shower_code))
+                if not route_geocentric:
+                    log.info("")
+                    log.info("RA_g  = {:7.3f} deg".format(np.degrees(traj.orbit.ra_g)))
+                    log.info("Deg_g = {:+7.3f} deg".format(np.degrees(traj.orbit.dec_g)))
+                    log.info("V_g   = {:6.2f} km/s".format(traj.orbit.v_g/1000))
+                    shower_obj = associateShowerTraj(traj)
+                    if shower_obj is None:
+                        shower_code = '...'
+                    else:
+                        shower_code = shower_obj.IAU_code
+                    log.info("Shower: {:s}".format(shower_code))
+
+            # A simple solution bound to the Earth, queued for the Monte Carlo stage before the routing or by
+            #   a child node, goes to the geocentric pipeline
+            elif self.routesGeocentric(traj):
+                route_geocentric = True
+                successful_traj_fit = True
 
             else:
                 log.info("The orbit could not be computed!")
@@ -1593,6 +1642,12 @@ class TrajectoryCorrelator(object):
                             getattr(traj, 'traj_id', '')))
                         return False
 
+                # A solution bound to the Earth is queued for the geocentric pipeline before the previous
+                #   solution is removed, so it is never lost if the process stops
+                if route_geocentric and (not self.dh.queueGeocentric(traj)):
+                    self.last_solve_deferred = True
+                    return False
+
                 # When an existing solution is replaced, the new observations are recorded as paired before
                 #   the old solution is removed, so a failed update keeps the old solution for the next pass
                 paired_early = False
@@ -1616,6 +1671,25 @@ class TrajectoryCorrelator(object):
 
                         traj.pre_mc_longname = os.path.split( \
                             self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+
+                    # A queued object of the geocentric pipeline is not saved with the trajectories, but its
+                    #   observations stay paired to it, so they are not paired into other trajectories
+                    if route_geocentric:
+                        if (mcmode != MCMODE_PHASE2) and (matched_obs is not None) and (not paired_early) \
+                            and (self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose) is False):
+
+                            log.warning("unable to record the paired observations of {}, keeping the " \
+                                "candidate for retry".format(getattr(traj, 'traj_id', "")))
+                            self.last_solve_deferred = True
+                            return False
+
+                        # The Monte Carlo stage retires the database row of the simple solution, whose files
+                        #   were removed above, and the observations stay paired
+                        if (mcmode == MCMODE_PHASE2) \
+                            and (getattr(self.dh, 'trajectory_db', None) is not None):
+                            self.dh.trajectory_db.removeTrajectoryById(traj.traj_id)
+
+                        return True
 
                     # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage,
                     #   whereas a solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a

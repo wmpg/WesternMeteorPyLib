@@ -35,6 +35,7 @@ from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase
     splitTrajFilePath
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr, \
     createFitPool, MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
+from wmpl.Trajectory.GeocentricCorrelate import boundToEarth, geocentricRoot, queueTrajectory
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
@@ -475,7 +476,7 @@ def resolveRemoteCfgPath(dir_path, db_dir=None, remote_cfg=None):
 class RMSDataHandle(object):
     def __init__(self, dir_path, dt_range=None, db_dir=None, output_dir=None, mcmode=MCMODE_ALL, \
             max_trajs=1000, verbose=False, archivemonths=0, auto=False, max_toffset=10, clear_flags=False, \
-            remote_cfg_path=None, ingest_cache=False):
+            remote_cfg_path=None, ingest_cache=False, geocentric_dir=None):
         """ Handles data interfacing between the trajectory correlator and RMS data files on disk. 
     
         Arguments:
@@ -499,9 +500,13 @@ class RMSDataHandle(object):
             remote_cfg_path: [str] Path to the remote processing configuration. None by default.
             ingest_cache: [bool] Keep the observations of the night folders in a local cache, so each folder is
                 read from the data disk again only when it changes. False by default.
+            geocentric_dir: [str] Root folder of the geocentric pipeline, into whose queue the solutions bound
+                to the Earth go instead of the trajectories. None by default, in which case they are not
+                routed.
         """
 
         self.mc_mode = mcmode
+        self.geocentric_dir = geocentric_dir
 
         self.auto_mode = auto
         self.clear_flags = clear_flags
@@ -1975,6 +1980,31 @@ class RMSDataHandle(object):
 
         if (self.mc_mode & MCMODE_PHASE1 and not self.mc_mode & MCMODE_PHASE2) or save_phase1:
             self.saveCandOrTraj(traj, '{}_trajectory.pickle'.format(traj.longname), verbose=verbose)
+
+
+
+    def queueGeocentric(self, traj):
+        """ Put a solution bound to the Earth into the queue of the geocentric pipeline, see
+            queueTrajectory().
+
+        Arguments:
+            traj: [Trajectory object] Solved trajectory.
+
+        Return:
+            [bool] True if it was queued.
+        """
+
+        try:
+            queue_path = queueTrajectory(traj, self.geocentric_dir)
+
+        except Exception as e:
+            log.warning("unable to queue {} for the geocentric pipeline: {}".format(getattr(traj, 'traj_id', \
+                ""), e))
+            return False
+
+        log.info("queued {} for the geocentric pipeline: {}".format(traj.traj_id, queue_path))
+
+        return True
 
 
 
@@ -4549,6 +4579,11 @@ class RMSDataHandle(object):
                                 'rejected'), name=src_name)
                             continue
 
+                        # A solution bound to the Earth stays for the Monte Carlo stage of this node, which
+                        #   routes it to the geocentric pipeline
+                        if (getattr(self, 'geocentric_dir', None) is not None) and boundToEarth(tmp_traj):
+                            continue
+
                         # Retire removed or obsolete same-ID inputs before claiming a newer row
                         if self.trajectory_db is not None:
                             row_status = self.trajectory_db.getTrajStatus(tmp_traj.traj_id)
@@ -5145,6 +5180,12 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     arg_parser.add_argument('--ingestcache', help='Keep the observations of the night folders in a local cache in the database folder (ingest.db), so each night folder is read from the data disk again only when its FTPdetectinfo or recalibrated platepars change.', default=False, action="store_true")
 
+    arg_parser.add_argument('--geocentricdir', type=str, default=None, \
+        help="Root folder of the geocentric pipeline, into whose queue the solutions bound to the Earth go instead of the trajectories. If not given, geocentric/ in the output directory.")
+
+    arg_parser.add_argument('--nogeocentric', default=False, action="store_true", \
+        help="Do not route the solutions bound to the Earth to the geocentric pipeline. They are then handled as before: the simple solution is saved and the Monte Carlo stage rejects it.")
+
     arg_parser.add_argument('--radec_at_ref', \
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
         action="store_true")
@@ -5314,6 +5355,16 @@ contain data folders. Data folders should have FTPdetectinfo files together with
         log.info("Auto running trajectory estimation every {:.1f} hours using the last {:.1f} days of " \
             "data...".format(AUTO_RUN_FREQUENCY, cml_args.auto))
 
+    # The root folder of the geocentric pipeline, next to the trajectories unless given
+    geocentric_dir = None
+    if not cml_args.nogeocentric:
+        output_dir = cml_args.outdir if cml_args.outdir is not None else cml_args.dir_path
+        geocentric_dir = geocentricRoot(output_dir, geocentric_dir=cml_args.geocentricdir)
+        log.info("Objects bound to the Earth are queued for the geocentric pipeline in {:s}".format( \
+            geocentric_dir))
+    else:
+        log.info("Objects bound to the Earth are not routed to the geocentric pipeline")
+
     # Set maximum stations per solution (minimum 2, or -1 for all)
     if cml_args.maxstations is not None:
         if cml_args.maxstations == -1:
@@ -5449,7 +5500,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             cml_args.dir_path, dt_range=event_time_range, db_dir=cml_args.dbdir, output_dir=cml_args.outdir, \
             mcmode=mcmode, max_trajs=max_trajs, verbose=verbose, archivemonths=archivemonths, \
             auto=cml_args.auto, max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time), \
-            remote_cfg_path=cml_args.remotecfg, ingest_cache=cml_args.ingestcache)
+            remote_cfg_path=cml_args.remotecfg, ingest_cache=cml_args.ingestcache, \
+            geocentric_dir=geocentric_dir)
 
         # Stop a child whose code the parent does not accept, telling its operator why
         if dh.remote_data_handler and (dh.remote_data_handler.mode == 'child') \
