@@ -2,6 +2,7 @@
 
 from __future__ import print_function, absolute_import, division
 
+import contextlib
 import datetime
 import glob
 import gzip
@@ -10,6 +11,7 @@ import logging
 import logging.handlers
 import os
 import pathlib
+import signal
 import sys
 import errno
 import threading
@@ -720,6 +722,30 @@ def temporaryPath(file_path):
     dir_path, file_name = os.path.split(file_path)
 
     return os.path.join(dir_path, ".{:d}.{:s}".format(os.getpid(), file_name))
+
+
+
+@contextlib.contextmanager
+def keepSigintHandler():
+    """ Restore the Python handler of SIGINT (CTRL-C) when the block ends. Some C libraries install their
+        own handler and leave it there, e.g. REBOUND during an integration, after which CTRL-C no longer
+        raises KeyboardInterrupt. The handler can only be set in the main thread, so the block runs
+        without it in other threads.
+    """
+
+    # Without a Python handler or outside the main thread the handler cannot be restored
+    handler = None
+    if threading.current_thread() is threading.main_thread():
+        handler = signal.getsignal(signal.SIGINT)
+
+    try:
+        yield
+
+    finally:
+
+        # Install the Python handler again, which replaces the one of the C library
+        if handler is not None:
+            signal.signal(signal.SIGINT, handler)
 
 
 

@@ -55,6 +55,7 @@ from wmpl.Utils.TrajConversions import (
 )
 from wmpl.Utils.Math import rotateVector
 from wmpl.Utils.OrbitClassification import classifyBorovicka
+from wmpl.Utils.OSTools import keepSigintHandler
 
 
 def _printReboundUnavailable(include_install_help=False):
@@ -1847,7 +1848,8 @@ def _integrateParticles(task):
             sim.dt = (t_int - sim.t)/n_sub
 
         try:
-            sim.integrate(t_int)
+            with keepSigintHandler():
+                sim.integrate(t_int)
 
         except rb.Collision:
 
@@ -1878,7 +1880,8 @@ def _integrateParticles(task):
                 "impact detection disabled for the rest of this integration. Check body_radii.".format(
                     t_impact), RuntimeWarning)
             sim.collision = "none"
-            sim.integrate(t_int)
+            with keepSigintHandler():
+                sim.integrate(t_int)
 
         except rb.Escape:
 
@@ -2069,7 +2072,8 @@ def computeMegno(task, seed=1):
     for t_out in task["times"]:
 
         try:
-            sim.integrate(t_out)
+            with keepSigintHandler():
+                sim.integrate(t_out)
 
         except rb.Escape:
 

@@ -2,6 +2,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import ctypes
 import datetime
 import gzip
 import json
@@ -12,6 +13,8 @@ import ntpath
 import os
 import posixpath
 import threading
+import signal
+import sys
 import time
 
 import numpy as np
@@ -20,7 +23,7 @@ import pytest
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, jsonValues, reportVersion, temporaryPath, urlPath, \
-    writeFileAtomic, replaceDir, LogStream, initRotatingLog, stopProcess
+    writeFileAtomic, replaceDir, LogStream, initRotatingLog, stopProcess, keepSigintHandler
 
 
 
@@ -614,3 +617,22 @@ def testStopProcessStopsTheProcess():
 
     stopProcess(proc, timeout=10.0)
     assert not proc.is_alive()
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="SIGINT cannot be sent to the own process on Windows")
+def testKeepSigintHandlerRestoresTheHandlerReplacedByACLibrary():
+    """ A C library which ignores SIGINT inside the block does not stop CTRL-C from raising
+        KeyboardInterrupt after it.
+    """
+
+    # Ignore SIGINT at the level of the C library, as REBOUND replaces the handler, bypassing Python
+    libc = ctypes.CDLL(None)
+    libc.signal.restype = ctypes.c_void_p
+    libc.signal.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    with keepSigintHandler():
+        libc.signal(signal.SIGINT, 1)
+
+    with pytest.raises(KeyboardInterrupt):
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(2.0)
