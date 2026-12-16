@@ -257,6 +257,13 @@ def testCaptureFlagNeedsAnEarlierUnboundPath():
     assert backwardCapture(met, _path(True), runs)['mc_fraction'] == 0.0
     assert backwardCapture(met, _path(True), runs)['flag'] is None
 
+    # The runs which were not searched support neither outcome: one run of 100 searched, and none
+    few = backwardCapture(met, _path(False), [_path(True)], n_runs=100)
+    assert (few['mc_fraction'] == 0.01) and (few['mc_fraction_bound'] == 0.0) and (few['flag'] is None)
+    assert few['n_searched'] == 1
+    assert backwardCapture(met, _path(True), [], n_runs=100)['flag'] is None
+    assert backwardCapture(met, _path(True), [])['flag'] == CAPTURE_FLAG
+
 
 
 def testEarlierUnboundCountsOnlyThePathAboveTheAir():
