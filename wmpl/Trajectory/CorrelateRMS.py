@@ -517,6 +517,9 @@ class RMSDataHandle(object):
         # Child nodes warned about in this pass because their code is not accepted
         self.outdated_nodes_warned = set()
 
+        # Names of the import claims made by the running import pass
+        self.import_claims_in_flight = set()
+
         # Max diff between observations - used when loading observations to make sure we don't miss any
         #   towards the end of the time bucket
         self.max_toffset = max_toffset
@@ -2988,10 +2991,12 @@ class RMSDataHandle(object):
                     log.info('empty candidate {}'.format(fil))
                     continue
 
-                # Check the date of the event here to make sure its inside the window
+                # Check the date of the event here to make sure its inside the window, using the beginning of
+                #   the window only outside the auto mode, which also solves the older queued candidates
                 pickle_dt = jd2Date(obs_list[0][0].jdt_ref, \
                     dt_obj=True).replace(tzinfo=datetime.timezone.utc)
-                if self.dt_range and pickle_dt > self.dt_range[1]:
+                if self.dt_range and ((pickle_dt > self.dt_range[1]) \
+                    or ((not self.auto_mode) and (pickle_dt < self.dt_range[0]))):
                     log.info('skipping {} as outside date range'.format(fil))
                     continue
 
@@ -3392,12 +3397,21 @@ class RMSDataHandle(object):
             [str] Claimed name with .importing_<pid>_<epoch>_<rand> suffix.
         """
 
-        return '{}.importing_{}_{}_{}'.format(base_name, os.getpid(), int(time.time()), uuid.uuid4().hex[:8])
+        claim_name = '{}.importing_{}_{}_{}'.format(base_name, os.getpid(), int(time.time()), \
+            uuid.uuid4().hex[:8])
+
+        # Keep the claim protected from the recovery until the end of the import pass
+        if getattr(self, 'import_claims_in_flight', None) is None:
+            self.import_claims_in_flight = set()
+        self.import_claims_in_flight.add(os.path.basename(claim_name))
+
+        return claim_name
 
 
 
     def _recoverStaleImports(self, parent_dir, max_age_s=3600):
-        """ Restore any stale .importing_* entries left behind by a crashed parent importer.
+        """ Restore any stale .importing_* entries left behind by a crashed importer, or by an import pass of
+            this process which could not give them back.
 
         Arguments:
             parent_dir: [str] Directory to scan for stale import claims.
@@ -3409,7 +3423,7 @@ class RMSDataHandle(object):
         if not os.path.isdir(parent_dir):
             return
         cutoff = time.time() - max_age_s
-        my_pid = os.getpid()
+        claims_in_flight = getattr(self, 'import_claims_in_flight', None) or set()
         try:
             entries = os.listdir(parent_dir)
         except OSError:
@@ -3419,23 +3433,15 @@ class RMSDataHandle(object):
                 continue
             orig_name, claim_suffix = entry.split('.importing_', 1)
             parts = claim_suffix.split('_')
-            claim_pid = None
             claim_ts = None
             if len(parts) >= 3:
                 try:
-                    claim_pid = int(parts[0])
                     claim_ts = float(parts[1])
                 except ValueError:
-                    claim_pid = None
                     claim_ts = None
-            elif len(parts) >= 2:
-                try:
-                    claim_pid = int(parts[0])
-                except ValueError:
-                    claim_pid = None
 
-            # Never reclaim entries owned by this process
-            if claim_pid == my_pid:
+            # Never reclaim the entries of the import pass of this process which is still running
+            if entry in claims_in_flight:
                 continue
 
             full_path = os.path.join(parent_dir, entry)
@@ -3577,6 +3583,9 @@ class RMSDataHandle(object):
         try:
             return self._importUploadedData(verbose=verbose)
         finally:
+            # The claims this pass did not give back are abandoned, so they are recovered once they are stale
+            self.import_claims_in_flight = set()
+
             self.unlockPublication(lock_file)
 
 

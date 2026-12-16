@@ -137,8 +137,9 @@ uploaded. It does this while holding the publication lock (see
 
 Before it reads an uploaded file or folder, the parent renames it to a name ending in
 `.importing_<pid>_<time>_<random>`, which claims it. If two parent processes import at the same time,
-only one of them gets each file. If a parent stops in the middle of an import, the claimed files are
-renamed back after one hour, going by the time in the name, and imported again.
+only one of them gets each file. If a parent stops in the middle of an import, or an import cannot
+rename a file back, the claimed files are renamed back after one hour, going by the time in the name,
+and imported again.
 
 A trajectory folder is imported only once it has its `upload_complete` marker. The rows from a
 child's database copy are first added as pending (status `2`, claim owner `importing`) and become

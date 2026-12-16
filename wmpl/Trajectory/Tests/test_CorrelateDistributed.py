@@ -1658,7 +1658,8 @@ def testRicherSnapshotSupersedesPendingImport(tmp_path):
 
 def testStaleImportRecoveryUsesClaimTimestampNotPayloadMtime(tmp_path):
     """ The _recoverStaleImports function must judge staleness from the embedded claim timestamp
-        rather than the payload mtime, and must never reclaim entries owned by the current PID.
+        rather than the payload mtime, and must never reclaim the entries of an import of this process still
+        running.
     """
 
     base = str(tmp_path)
@@ -1681,9 +1682,10 @@ def testStaleImportRecoveryUsesClaimTimestampNotPayloadMtime(tmp_path):
     open(stale_claim, 'w').close()
     os.utime(stale_claim, (now, now))
 
-    # 3. Expired claim owned by our own PID -> must NOT be recovered by self
+    # 3. Expired claim of an import of this process still running -> must NOT be recovered by self
     own_claim = os.path.join(scan_dir, 'own_upload.db.importing_{}_{}_cccccccc'.format(os.getpid(), old_ts))
     open(own_claim, 'w').close()
+    dh.import_claims_in_flight = {os.path.basename(own_claim)}
 
     dh._recoverStaleImports(scan_dir, max_age_s=3600)
 
@@ -2780,6 +2782,76 @@ def testPhase1UploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
     monkeypatch.setattr(crms, 'safeCopyOrMove', copy_ok)
     dh.moveUploadedData()
 
+    assert os.path.isfile(os.path.join(dh.phase1_dir, ln + '_trajectory.pickle'))
+    assert dh.trajectory_db.getTrajStatus('T1') == 1
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testAbandonedImportClaimOfThisProcessIsRecovered(tmp_path, monkeypatch):
+    """ An upload whose import claim this process could not give back after a failed copy is imported by a
+        later pass of the same process once the claim is stale.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    base = str(tmp_path)
+    home1 = _makeNodeHome(base, 'node1')
+    dh = _makeParent(base, [('node1', home1, 200, 1)])
+
+    jdt = 2461385.5400555558
+    ln = '20261211_005740.800_CA'
+    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
+    obs = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+
+    # Child database snapshot and the phase1 input of the solution
+    cdir = os.path.join(base, 'c')
+    os.makedirs(cdir)
+    cdb = TrajectoryDatabase(cdir)
+    cdb.dbhandle.execute('insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, ' \
+        'obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt, 'T1', rel, 1, json.dumps(obs), '[]', 1))
+    cdb.dbhandle.commit()
+    cdb.closeTrajDatabase()
+    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
+    node_ph1_dir = os.path.join(home1, 'files', 'phase1')
+    upload_path = os.path.join(node_ph1_dir, ln + '_trajectory.pickle')
+    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs), node_ph1_dir, ln + '_trajectory.pickle')
+
+    # Both the copy into the queue and giving the claimed upload back fail on the first pass
+    copy_ok = crms.safeCopyOrMove
+    rename_ok = os.rename
+
+    def _failedGiveBack(src, dst):
+        if (os.path.normpath(dst) == os.path.normpath(upload_path)) and ('.importing_' in src):
+            raise OSError("rename failed")
+        return rename_ok(src, dst)
+
+    monkeypatch.setattr(crms, 'safeCopyOrMove', lambda *args, **kwargs: False)
+    monkeypatch.setattr(crms.os, 'rename', _failedGiveBack)
+    dh.moveUploadedData()
+    monkeypatch.setattr(crms.os, 'rename', rename_ok)
+    monkeypatch.setattr(crms, 'safeCopyOrMove', copy_ok)
+
+    claims = [x for x in os.listdir(node_ph1_dir) if '.importing_' in x]
+    assert len(claims) == 1
+    assert not os.path.exists(upload_path)
+    assert dh.trajectory_db.getTrajStatus('T1') == 2
+
+    # A pass soon after leaves the claim alone, as it might still be in use
+    dh.moveUploadedData()
+
+    assert os.listdir(node_ph1_dir).count(claims[0]) == 1
+
+    # Two hours later the abandoned claim of this process is recovered and the upload imported
+    old_claim = '{:s}.importing_{:d}_{:d}_abcdef01'.format(ln + '_trajectory.pickle', os.getpid(), \
+        int(time.time()) - 7200)
+    os.rename(os.path.join(node_ph1_dir, claims[0]), os.path.join(node_ph1_dir, old_claim))
+    dh.moveUploadedData()
+
+    assert [x for x in os.listdir(node_ph1_dir) if '.importing_' in x] == []
     assert os.path.isfile(os.path.join(dh.phase1_dir, ln + '_trajectory.pickle'))
     assert dh.trajectory_db.getTrajStatus('T1') == 1
 
@@ -5029,6 +5101,50 @@ def testCandidateClaimedByAnotherProcessIsNotLoaded(tmp_path):
     row = dh.candidate_db.dbhandle.execute('select status, claim_owner from candidates where cand_id=?', \
         (cand_id,)).fetchone()
     assert tuple(row) == (2, 'other')
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testExplicitTimeRangeLimitsTheLoadedCandidates(tmp_path):
+    """ A simple-solution process given a time range loads only the queued candidates inside it, while a
+        process in the auto mode also loads the older ones.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+
+    # Queue one candidate before, one inside and one after the time range
+    dt_beg = datetime.datetime(2026, 12, 10, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    dt_end = datetime.datetime(2026, 12, 11, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    old_id = '20261209_120000_000000_CA_12345670'
+    in_id = '20261210_120000_000000_CA_12345671'
+    future_id = '20261211_120000_000000_CA_12345672'
+    _writeFreshCandidate(dh, old_id, dt_beg - datetime.timedelta(hours=12), ['CA0001', 'CA0002'])
+    _writeFreshCandidate(dh, in_id, dt_beg + datetime.timedelta(hours=12), ['CA0001', 'CA0002'])
+    _writeFreshCandidate(dh, future_id, dt_end + datetime.timedelta(hours=12), ['CA0001', 'CA0002'])
+
+    # Only the candidate inside the given time range is loaded and claimed
+    dh.auto_mode = None
+    dh.dt_range = [dt_beg, dt_end]
+    loaded = dh.loadCandidates()
+
+    assert len(loaded) == 1
+    assert dh.loaded_cand_files == {0: in_id + '.pickle'}
+    assert dh.candidate_db.isBeingProcessed(in_id) is True
+    assert dh.candidate_db.isBeingProcessed(old_id) is False
+    assert dh.candidate_db.isBeingProcessed(future_id) is False
+
+    # The auto mode also solves the older candidates left in the queue
+    dh.auto_mode = 5.0
+    loaded = dh.loadCandidates()
+
+    assert len(loaded) == 1
+    assert dh.loaded_cand_files == {0: old_id + '.pickle'}
+    assert dh.candidate_db.isBeingProcessed(old_id) is True
+    assert dh.candidate_db.isBeingProcessed(future_id) is False
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
