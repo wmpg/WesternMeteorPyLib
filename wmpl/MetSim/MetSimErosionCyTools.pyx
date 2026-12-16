@@ -1427,6 +1427,9 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     cdef list fragments_active_at_tick_start
     cdef dict fragmentation_entry_by_id
 
+    # IDs of the fragmentation entries whose fragments are fragmented again by other entries
+    cdef set fragmented_entry_ids = set()
+
     # Fragment in the loop, the leading fragment, the front-most fragment of any number of grains, and the
     #   indices in the fragments and in a light curve
     cdef FragmentCy frag
@@ -1475,6 +1478,10 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     #   for the leading fragment, so a fragment that dies partway through this tick still counts with its
     #   just-computed position for the tick it died on
     fragments_active_at_tick_start = [frag_obj for frag_obj in fragments if (<FragmentCy?>frag_obj).active]
+
+    # Find the entries whose fragments are fragmented again, to apply the entries also to these fragments
+    if fragmentation_on:
+        fragmented_entry_ids = hooks.fragmentedEntryIds(const_obj)
 
     # Index the complex fragmentation entries by id once, so that the light curve of a fragment finds its
     #   entry without a scan of all entries
@@ -1774,10 +1781,12 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
                 # Break the fragment into fragments and grains, and keep them with the other children
                 frag_children_all += hooks.disruptFragment(const_obj, frag)
 
-        # Handle complex fragmentation and status changes of the main fragment
-        if frag.main and fragmentation_on:
+        # Handle complex fragmentation and status changes of the main fragment, and of the fragments which are
+        #   fragmented again
+        if fragmentation_on and (frag.main or ((not frag.grain) and len(fragmented_entry_ids) \
+            and (frag.complex_id in fragmented_entry_ids))):
 
-            # Apply the fragmentation entries whose height the main fragment has passed
+            # Apply the fragmentation entries whose height the fragment has passed
             hooks.applyFragmentationEntries(const_obj, frag, fragments, frag_children_all, dyn_press)
 
         # If the fragment is done, stop ablating

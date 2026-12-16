@@ -159,11 +159,11 @@ The fragmentation file of the GUI lists events at given heights:
 
 | Type | What it does |
 |---|---|
-| `M` | Changes the main fragment: ablation coefficient, erosion coefficient, grain masses, mass index. The erosion coefficient of the entry is kept from its height down; the height-dependent erosion coefficient (`erosion_height_change`) no longer applies to the main fragment after that. |
+| `M` | Changes the main fragment: ablation coefficient, Gamma, erosion coefficient, grain masses, mass index. The erosion coefficient of the entry is kept from its height down; the height-dependent erosion coefficient (`erosion_height_change`) no longer applies to the main fragment after that. |
 | `A` | Changes the ablation coefficient and Gamma of all fragments. |
-| `F` | Splits off single-body fragments with a percentage of the mass of the main fragment, at most 100 %. |
-| `EF` | Splits off eroding fragments. The mass index is 2.0 if none is given. |
-| `D` | Releases dust grains with a percentage of the mass. The mass index is 2.0 if none is given. |
+| `F` | Splits off single-body fragments with a percentage of the mass of the main fragment, at most 100 %. A Gamma given in the entry is the drag coefficient of the new fragments. |
+| `EF` | Splits off eroding fragments. The mass index is 2.0 if none is given. A Gamma given in the entry is the drag coefficient of the new fragments and of their grains. |
+| `D` | Releases dust grains with a percentage of the mass. The mass index is 2.0 if none is given. A Gamma given in the entry is the drag coefficient of the grains. |
 
 The figure shows an `M` entry at 95 km that sets the erosion coefficient to 0.6 s^2/km^2. The new
 coefficient must stay below 95 km (left, blue), and it changes the light curve (middle). On the right, the
@@ -171,6 +171,16 @@ count of active fragments, which ends the simulation when it reaches zero, must 
 are really active, also after a disruption.
 
 ![Fragmentation entries and the count of active fragments](figures/MetSim_fragmentation.png)
+
+The fragments made by an `F` or `EF` entry with a name can break again. An `M`, `F`, `EF` or `D` entry with
+that name as its parent is applied to each of these fragments, instead of the main fragment, when the fragment
+passes the height of the entry, and its mass percentage is of that fragment. This writes a fragmentation
+cascade like that of the semi-empirical model of Borovička et al. (2013, 2020), in which groups of fragments
+made high up break into dust further down. Their model of the Košice fall (Borovička et al. 2013, MAPS 48,
+1757, Table 5) needs this: 1300 of its 3500 kg go into groups of 5 and 10 kg fragments at 55 km, which break
+at 34-37 km. Without them breaking, the 190 fragments would reach the ground as 3 and 6 kg meteorites. The
+entries with a parent are written in the last two columns of the fragmentation file, `Name` and `Parent`,
+which older files without them do not need.
 
 ## Checks against an exact solution
 

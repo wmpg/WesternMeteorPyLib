@@ -1,0 +1,320 @@
+""" Tests of the fragmentation entries which fragment again the fragments made by other entries, and of the
+    drag coefficient given in the entries.
+
+The tests check that:
+    - an entry with a parent is applied once to each fragment made by the entry of that name,
+    - the mass of an entry with a parent is a percentage of the mass of each of these fragments,
+    - the main fragment does not take the entries with a parent,
+    - the drag coefficient of an F, EF, D or M entry is given to the fragments it makes or changes,
+    - the name and the parent are kept in the fragmentation file, in the runs of the GUI and in the saved
+      constants, and a parent without its entry is reported,
+    - the loop over the fragments gives the same results as the reference with these entries.
+
+Run with pytest:
+    python -m pytest wmpl/MetSim/Tests/test_MetSimFragmentationParent.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import os
+import tempfile
+import types
+
+import numpy as np
+
+import wmpl.MetSim.MetSimErosion as MetSimErosion
+from wmpl.MetSim.GUI import FragmentationContainer, FragmentationEntry, SimulationResults, loadConstants, \
+    saveConstants
+from wmpl.MetSim.Tests.test_MetSimLoopReference import assertSameAsReference, baseConstants, tableConstants
+
+
+
+def fragmentingConstants(entries):
+    """ Make the constants of a 100 kg meteoroid at 15 km/s which only fragments by the given entries.
+
+    Arguments:
+        entries: [list] Fragmentation entries.
+
+    Return:
+        const: [Constants object] Constants of the meteoroid.
+    """
+
+    const = MetSimErosion.Constants()
+    const.erosion_on = False
+    const.disruption_on = False
+    const.fragmentation_on = True
+    const.m_init = 100.0
+    const.v_init = 15000.0
+    const.rho = 3400.0
+    const.sigma = 0.005e-6
+    const.h_init = 100000.0
+    const.h_kill = 30000.0
+    const.zenith_angle = np.radians(30.0)
+    const.fragmentation_entries = entries
+
+    return const
+
+
+
+def runAndTrackEntries(const):
+    """ Run the simulation and track every application of the entries which made new fragments.
+
+    Arguments:
+        const: [Constants object] Constants of the meteoroid.
+
+    Return:
+        (frag_main, results_list, applied):
+            - frag_main: [object] Main fragment at the end.
+            - results_list: [list] Results of every time step.
+            - applied: [list] The fragment the entries were applied to, its height, its mass before and
+                after the entries, the fragments the entries made and their masses then, for every
+                application.
+    """
+
+    applied = []
+    apply_entries = MetSimErosion.applyFragmentationEntries
+
+    def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_press):
+
+        mass_before = frag.m
+        n_children = len(frag_children_all)
+
+        apply_entries(const, frag, fragments, frag_children_all, dyn_press)
+
+        # Keep the applications which made new fragments, with the masses of the new fragments then
+        if len(frag_children_all) > n_children:
+            children = frag_children_all[n_children:]
+            applied.append((frag, frag.h, mass_before, frag.m, children, \
+                [child.m*child.n_grains for child in children]))
+
+    MetSimErosion.applyFragmentationEntries = applyFragmentationEntries
+
+    try:
+        frag_main, results_list, _ = MetSimErosion.runSimulation(const)
+
+    finally:
+        MetSimErosion.applyFragmentationEntries = apply_entries
+
+
+    return frag_main, results_list, applied
+
+
+
+def testEntryIsAppliedToEveryFragmentOfTheParent():
+    """ Check that an entry with a parent splits each fragment of the parent once, by its own mass. """
+
+    entries = [
+        FragmentationEntry("F", 60000.0, 3, 30.0, None, None, None, None, None, None, name="G"),
+        FragmentationEntry("F", 45000.0, 2, 50.0, None, None, None, None, None, None, parent="G")]
+
+    const = fragmentingConstants(entries)
+    _, _, applied = runAndTrackEntries(const)
+
+    # Take the applications to the fragments other than the main one
+    applied = [entry for entry in applied if not entry[0].main]
+
+    # Each of the three fragments was split once, below the height of the entry
+    assert len(applied) == 3
+    assert len(set([id(frag) for frag, _, _, _, _, _ in applied])) == 3
+
+    for frag, ht, mass_before, mass_after, children, children_mass in applied:
+
+        assert 44000.0 < ht < 45000.0
+
+        # Half of the mass of the fragment went into two new fragments
+        assert np.isclose(mass_after, 0.5*mass_before, rtol=1e-12, atol=0)
+        assert len(children) == 2
+        assert np.allclose(children_mass, 0.25*mass_before, rtol=1e-12, atol=0)
+
+    assert const.fragmentation_entries[1].done
+    assert len(const.fragmentation_entries[1].fragments) == 6
+
+
+
+def testDustOfAParentDestroysItsFragments():
+    """ Check that an eroding fragment and the dust of all the rest take the whole mass of each fragment. """
+
+    entries = [
+        FragmentationEntry("F", 60000.0, 2, 20.0, None, None, None, None, None, None, name="G"),
+        FragmentationEntry("EF", 45000.0, 1, 80.0, None, None, 0.3e-6, 1e-4, 1e-2, None, parent="G"),
+        FragmentationEntry("D", 45000.0, None, 100.0, None, None, None, 1e-5, 1e-5, None, parent="G")]
+
+    const = fragmentingConstants(entries)
+    _, _, applied = runAndTrackEntries(const)
+
+    applied = [entry for entry in applied if not entry[0].main]
+    assert len(applied) == 2
+
+    # The eroding fragment and the dust took the whole mass of each fragment, but for less than a grain
+    for frag, _, mass_before, mass_after, children, children_mass in applied:
+
+        assert mass_after == 0
+        assert len([child for child in children if not child.grain]) == 1
+        assert np.isclose(children_mass[0], 0.8*mass_before, rtol=1e-12, atol=0)
+        assert 0 <= mass_before - sum(children_mass) < 1e-5
+
+    # The fragments of the parent stopped
+    assert not any([frag.active for frag in const.fragmentation_entries[0].fragments])
+
+
+
+def testMainFragmentDoesNotTakeTheEntriesOfAParent():
+    """ Check that the entries with a parent do not change the main fragment. """
+
+    def mainFragmentPath(entries):
+        _, results_list, _ = runAndTrackEntries(fragmentingConstants(entries))
+
+        # Time, mass, height and speed of the main fragment
+        return [(row[0], row[16], row[17], row[19]) for row in results_list]
+
+    entries = [FragmentationEntry("F", 60000.0, 3, 30.0, None, None, None, None, None, None, name="G")]
+    entries_parent = entries + [ \
+        FragmentationEntry("D", 50000.0, None, 100.0, None, None, None, 1e-5, 1e-5, None, parent="G")]
+
+    assert mainFragmentPath(entries_parent) == mainFragmentPath(entries)
+
+
+
+def testEntriesGiveTheDragCoefficient():
+    """ Check that the drag coefficient of the entries is given to the fragments they make or change. """
+
+    entries = [
+        FragmentationEntry("M", 70000.0, None, None, None, 0.8, None, None, None, None),
+        FragmentationEntry("F", 60000.0, 1, 30.0, None, 0.5, None, None, None, None),
+        FragmentationEntry("EF", 60000.0, 1, 30.0, None, 0.6, 0.3e-6, 1e-4, 1e-2, None),
+        FragmentationEntry("D", 60000.0, None, 10.0, None, 0.7, None, 1e-5, 1e-5, None)]
+
+    const = fragmentingConstants(entries)
+    frag_main, _, applied = runAndTrackEntries(const)
+
+    def shapeDensityCoeff(frag):
+        return frag.gamma*const.shape_factor*frag.rho**(-2/3.0)
+
+    # The main fragment took the drag coefficient of the M entry
+    assert frag_main.gamma == 0.8
+    assert np.isclose(frag_main.K, shapeDensityCoeff(frag_main), rtol=1e-12, atol=0)
+
+    # The fragments and the dust took the drag coefficients of their entries
+    assert len(applied) == 1
+    _, _, _, _, children, _ = applied[0]
+
+    fragments = [child for child in children if not child.grain]
+    grains = [child for child in children if child.grain]
+
+    assert [frag.gamma for frag in fragments] == [0.5, 0.6]
+    assert len(grains) > 0
+    assert all([grain.gamma == 0.7 for grain in grains])
+
+    for frag in fragments + grains:
+        assert np.isclose(frag.K, shapeDensityCoeff(frag), rtol=1e-12, atol=0)
+
+
+
+def testNameAndParentInTheFragmentationFile():
+    """ Check that the fragmentation file keeps the name and the parent, and reads the lines without them. """
+
+    gui = types.SimpleNamespace(const=MetSimErosion.Constants(), simulation_results=None)
+    container = FragmentationContainer(gui, None)
+
+    container.fragmentation_entries = [
+        FragmentationEntry("F", 60000.0, 3, 30.0, None, None, None, None, None, None, name="G"),
+        FragmentationEntry("D", 45000.0, None, 100.0, None, None, None, 1e-5, 1e-5, None, parent="G")]
+
+    container.loadFromString(container.toString())
+
+    assert [(entry.frag_type, entry.name, entry.parent) for entry in container.fragmentation_entries] \
+        == [("F", "G", None), ("D", None, "G")]
+
+    # Read a line without the name and the parent
+    container.loadFromString("    F,      60.000,      3,   30.000,               ,      ,              , " \
+        + "         ,          ,       # \n")
+
+    assert len(container.fragmentation_entries) == 1
+    assert container.fragmentation_entries[0].height == 60000.0
+    assert container.fragmentation_entries[0].name is None
+    assert container.fragmentation_entries[0].parent is None
+
+
+
+def testNameAndParentInTheRunsOfTheGUI(tmp_path, capsys):
+    """ Check that a run of the GUI (load the file, sort it by height, run, write the outputs, load it again)
+        keeps the names, the parents and the order of the entries at the same height, and that an entry whose
+        parent no F or EF entry has as its name is reported.
+    """
+
+    gui = types.SimpleNamespace(const=fragmentingConstants([]), simulation_results=None)
+    container = FragmentationContainer(gui, str(tmp_path/'fragmentation.txt'))
+    container.fragmentation_entries = [
+        FragmentationEntry("EF", 45000.0, 1, 80.0, None, None, 0.3e-6, 1e-4, 1e-2, None, parent="G"),
+        FragmentationEntry("D", 45000.0, None, 100.0, None, None, None, 1e-5, 1e-5, None, parent="G"),
+        FragmentationEntry("F", 60000.0, 2, 20.0, None, None, None, None, None, None, name="G")]
+    container.writeFragmentationFile()
+
+    # As in GUI.runSimulationGUI
+    container.loadFragmentationFile()
+    container.sortByHeight()
+    container.resetAll()
+    frag_main, results_list, wake_results = MetSimErosion.runSimulation(gui.const)
+    gui.simulation_results = SimulationResults(gui.const, frag_main, results_list, wake_results)
+    container.writeFragmentationFile()
+
+    assert all([frag_entry.done for frag_entry in gui.const.fragmentation_entries])
+
+    container.loadFragmentationFile()
+    assert [(entry.frag_type, entry.name, entry.parent) for entry in container.fragmentation_entries] \
+        == [("F", "G", None), ("EF", None, "G"), ("D", None, "G")]
+
+    # A parent without its entry
+    capsys.readouterr()
+    container.loadFromString("    D,      45.000,       ,  100.000,               ,      ,              , " \
+        + "1.00e-05,  1.00e-05,  2.00,       ,      H # \n")
+    assert "No F or EF entry has the name H" in capsys.readouterr().out
+
+
+
+def testNameAndParentInTheSavedConstants():
+    """ Check that the saved constants keep the name and the parent of the entries. """
+
+    const = fragmentingConstants([
+        FragmentationEntry("F", 60000.0, 3, 30.0, None, None, None, None, None, None, name="G"),
+        FragmentationEntry("D", 45000.0, None, 100.0, None, None, None, 1e-5, 1e-5, None, parent="G")])
+
+    MetSimErosion.runSimulation(const)
+
+    dir_path = tempfile.mkdtemp()
+    saveConstants(const, dir_path, 'const.json')
+    const_loaded, _ = loadConstants(os.path.join(dir_path, 'const.json'))
+
+    assert [(entry.name, entry.parent) for entry in const_loaded.fragmentation_entries] \
+        == [("G", None), (None, "G")]
+
+
+
+def testParentEntriesSameAsReference():
+    """ Check the entries with a parent and with a drag coefficient against the reference loop. """
+
+    const = tableConstants(baseConstants(m_init=1e-3, v_init=30000.0, h_kill=88000.0))
+    const.fragmentation_on = True
+    const.fragmentation_entries = [
+        FragmentationEntry("F", 97000.0, 2, 30.0, None, 0.8, None, None, None, None, name="G"),
+        FragmentationEntry("EF", 93000.0, 1, 40.0, None, None, 0.3e-6, 1e-10, 5e-10, None, parent="G"),
+        FragmentationEntry("D", 93000.0, None, 100.0, None, None, None, 1e-10, 5e-10, None, parent="G")]
+
+    const_ref, _, _ = assertSameAsReference(const)
+
+    assert all([entry.done for entry in const_ref.fragmentation_entries])
+    assert len(const_ref.fragmentation_entries[1].fragments) == 2
+
+
+
+if __name__ == "__main__":
+
+    testEntryIsAppliedToEveryFragmentOfTheParent()
+    testDustOfAParentDestroysItsFragments()
+    testMainFragmentDoesNotTakeTheEntriesOfAParent()
+    testEntriesGiveTheDragCoefficient()
+    testNameAndParentInTheFragmentationFile()
+    testNameAndParentInTheSavedConstants()
+    testParentEntriesSameAsReference()
+
+    print("All tests passed")
