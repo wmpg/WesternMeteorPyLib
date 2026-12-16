@@ -9,7 +9,9 @@ steadily over the visible part (an ablating natural object). The methods are:
        interface,
     c) as b) with two values of the ballistic coefficient and a fitted time of the change between them,
     d) as b) with the logarithm of the ballistic coefficient changing linearly over the observed part, as for
-       an object which loses mass.
+       an object which loses mass,
+    and the full solver of GeocentricTrajectory, which fits all three from two starting states and chooses
+    the drag model by the Bayesian information criterion.
 
 Run the comparison with:
     python -m wmpl.Trajectory.Tests.GeocentricSimulation <output_dir> [--cores N] [--quick]
@@ -27,10 +29,11 @@ import time
 
 import numpy as np
 import scipy.integrate
+import scipy.optimize
 
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, GeocentricFit, GeocentricMeasurements, \
-    geocentricElements
+    GeocentricTrajectory, geocentricElements
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeMeteor
 from wmpl.Utils.TrajConversions import cartesian2Geo, geo2Cartesian, geodeticHeight
 
@@ -60,11 +63,28 @@ MAX_STATION_POINTS = 750
 #   two components of the noise
 CONVERGED_RMS = 1.5*np.sqrt(2)*MEAS_NOISE
 
+# Realistic decays of satellites: apogee and perigee heights (km) of the orbit before the last pass, from
+#   near-circular orbits which decay over a few revolutions to a deorbit burn, ballistic coefficients
+#   (m^2/kg), and heights at which the object becomes visible (km)
+DECAY_ORBITS = [(150.0, 120.0), (160.0, 140.0), (200.0, 110.0), (250.0, 100.0), (400.0, 70.0), (400.0, 50.0)]
+DECAY_COEFFS = [0.003, 0.01]
+DECAY_VISIBLE_HTS = [85.0, 95.0]
+
+# Timelapse data of the decays: one point every few seconds, the noise of each of the azimuth and elevation
+#   (arcsec, about 4 arcmin in total), the standard deviation of the clock errors (s), the longest visible
+#   part (s), and the longest time from the previous apogee to the visible part (s)
+TIMELAPSE_STEP = 5.0
+TIMELAPSE_NOISE = 170.0
+TIMELAPSE_CLOCK_SIGMA = 0.2
+DECAY_MAX_DURATION = 200.0
+DECAY_MAX_TIME = 30*86400.0
+
 
 
 class GeocentricReentry(object):
     def __init__(self, lat, lon, azim, gamma, speed, ballistic_coeff, coeff_change=None, coeff_end=None, \
-        jd_entry=JD_ENTRY, atmosphere=None, density_along_track=False):
+        jd_entry=JD_ENTRY, atmosphere=None, density_along_track=False, visible_beg_ht=VISIBLE_BEG_HT, \
+        max_duration=VISIBLE_MAX_DURATION):
         """ Propagate an object from the entry interface under the gravity of the Earth and the drag of the
             air.
 
@@ -87,10 +107,15 @@ class GeocentricReentry(object):
             density_along_track: [bool] Without a given profile, let the density change along the track
                 between the MSIS profiles at the beginning and end of the visible part, as the solver does.
                 False by default.
+            visible_beg_ht: [float] Height at which the object becomes visible (km). VISIBLE_BEG_HT by
+                default.
+            max_duration: [float] Longest visible part (s). VISIBLE_MAX_DURATION by default.
         """
 
         self.jd_entry = jd_entry
         self.air_rotation = True
+        self.visible_beg_ht = visible_beg_ht
+        self.max_duration = max_duration
 
         lat_r, lon_r = np.radians(lat), np.radians(lon)
         self.pos_entry = np.array(geo2Cartesian(lat_r, lon_r, 1000.0*ENTRY_INTERFACE_HT, jd_entry))/1000.0
@@ -179,11 +204,12 @@ class GeocentricReentry(object):
 
 
 
-    def propagate(self, t_max=1200.0):
+    def propagate(self, t_max=8000.0):
         """ Integrate the motion from the entry interface.
 
         Keyword arguments:
-            t_max: [float] Longest time to integrate (s). 1200 by default.
+            t_max: [float] Longest time to integrate (s), more than a revolution, as a decaying satellite can
+                stay below the entry interface for one. 8000 by default.
 
         Return:
             [OdeSolution] Dense solution of the state (km, km/s) as a function of the time from the entry (s).
@@ -221,7 +247,7 @@ class GeocentricReentry(object):
 
 
     def findVisiblePart(self):
-        """ Find the visible part of the trajectory, between VISIBLE_BEG_HT and the end conditions. """
+        """ Find the visible part of the trajectory, between the visible height and the end conditions. """
 
         times = np.arange(0.0, self.t_last, 0.1)
         pos, vel = self.stateAtEntryTime(times)
@@ -229,7 +255,7 @@ class GeocentricReentry(object):
         v_air = OMEGA_EARTH*np.column_stack([-pos[:, 1], pos[:, 0], np.zeros(len(pos))])
         speeds = np.linalg.norm(vel - v_air, axis=1)
 
-        below = np.where(heights <= VISIBLE_BEG_HT)[0]
+        below = np.where(heights <= self.visible_beg_ht)[0]
         if not len(below):
             self.t_vis_beg = self.t_vis_end = None
             return
@@ -239,7 +265,7 @@ class GeocentricReentry(object):
         ended = np.where((times > self.t_vis_beg) & ((heights < VISIBLE_END_HT) \
             | (speeds < VISIBLE_END_SPEED)))[0]
         t_end = times[ended[0]] if len(ended) else times[-1]
-        self.t_vis_end = min(t_end, self.t_vis_beg + VISIBLE_MAX_DURATION)
+        self.t_vis_end = min(t_end, self.t_vis_beg + self.max_duration)
 
 
 
@@ -324,7 +350,8 @@ def placeStations(reentry, n_stations, rng):
 
 
 
-def observeReentry(reentry, n_stations, seed, noise=MEAS_NOISE, clock_sigma=0.05):
+def observeReentry(reentry, n_stations, seed, noise=MEAS_NOISE, clock_sigma=0.05, step=None, \
+    fit_straight_timing=True):
     """ Observe a re-entry from synthetic stations and make a trajectory object with the observations.
 
     Arguments:
@@ -336,6 +363,10 @@ def observeReentry(reentry, n_stations, seed, noise=MEAS_NOISE, clock_sigma=0.05
         noise: [float] Noise of the measured directions (arcsec). MEAS_NOISE by default.
         clock_sigma: [float] Standard deviation of the clock offsets of the stations other than the first one
             (s). 0.05 by default.
+        step: [float] Time between the points of a station (s), as of timelapse data. None by default, in
+            which case video at 25 fps is taken, at a lower rate for long tracks.
+        fit_straight_timing: [bool] Let the straight-line solver fit the timing offsets of the stations. True
+            by default.
 
     Return:
         (traj, stations, clock_offsets): The unsolved Trajectory object, or None if fewer than two stations
@@ -350,13 +381,15 @@ def observeReentry(reentry, n_stations, seed, noise=MEAS_NOISE, clock_sigma=0.05
     # Lower the frame rate of long tracks to keep the number of points manageable
     duration = reentry.t_vis_end - reentry.t_vis_beg
     fps = min(25.0, MAX_STATION_POINTS/duration)
+    if step is not None:
+        fps = 1.0/step
 
     clock_offsets = {stat[0]: (rng.normal(0.0, clock_sigma) if i > 0 else 0.0) \
         for i, stat in enumerate(stations)}
 
     traj = observeMeteor(reentry, noise=noise, fps=fps, seed=seed, stations=stations, \
         clock_offsets=clock_offsets, jdt_ref=reentry.jdVisibleBeg(), gravity_correction=True, \
-        drag_fit_timing=True, pre_atm_correction=True)
+        drag_fit_timing=True, pre_atm_correction=True, estimate_timing_vel=fit_straight_timing)
 
     return traj, stations, clock_offsets
 
@@ -488,7 +521,7 @@ def runCase(case):
     lat, lon, azim = rng.uniform(-50.0, 50.0), rng.uniform(-180.0, 180.0), rng.uniform(0.0, 360.0)
 
     reentry = GeocentricReentry(lat, lon, azim, case['gamma'], case['speed'], case['ballistic_coeff'], \
-        coeff_change=case.get('coeff_change'), coeff_end=case.get('coeff_end'))
+        coeff_change=case.get('coeff_change'), coeff_end=case.get('coeff_end'), density_along_track=True)
 
     out = dict(case)
     if reentry.t_vis_beg is None:
@@ -512,7 +545,8 @@ def runCase(case):
 
     measurements = GeocentricMeasurements(copy.deepcopy(traj))
 
-    # The fit uses the air density at the middle of the observed track, which differs from the true one
+    # The curved fits b to d use one profile at the middle of the observed track, while the true density also
+    #   changes along the track
     pos_mid = reentry.eciAtTime(0.5*out['duration'])[0]
     jd_mid = reentry.jdVisibleBeg() + 0.5*out['duration']/86400.0
     lat_mid, lon_mid, _ = cartesian2Geo(jd_mid, *pos_mid)
@@ -542,6 +576,17 @@ def runCase(case):
         except Exception as e:
             out[name] = {'error': repr(e)}
 
+    # The full solver, from the solved straight line
+    try:
+        geo_traj = GeocentricTrajectory(traj, mc_runs=0, find_apogee=False, verbose=False).run()
+        out['solver'] = elementErrors(geo_traj.nominal['entry'], truth)
+        out['solver']['res_rms'] = float(np.degrees(np.sqrt(np.mean(geo_traj.fit.stationResidualsRMS( \
+            geo_traj.fit.params)**2)))*3600)
+        out['solver']['runtime'] = geo_traj.runtime
+        out['solver']['model'] = geo_traj.model
+    except Exception as e:
+        out['solver'] = {'error': repr(e)}
+
     # Choose the curved model with the lowest Bayesian information criterion
     fitted = [name for name in ['b', 'd', 'c'] if 'error' not in out[name]]
     if fitted:
@@ -550,6 +595,153 @@ def runCase(case):
         out['auto']['model'] = chosen
 
     return out
+
+
+
+def decayEntryState(lat, lon, azim, apogee_ht, perigee_ht, ballistic_coeff, jd_apogee=JD_ENTRY, \
+    visible_beg_ht=VISIBLE_BEG_HT):
+    """ Propagate a satellite from the apogee of an orbit which decays into the atmosphere, until it is below
+        the height at which it becomes visible, and find the last crossing of the entry interface before it.
+
+    Arguments:
+        lat: [float] Latitude of the apogee (deg).
+        lon: [float] Longitude of the apogee (deg).
+        azim: [float] Azimuth of the direction of motion at the apogee, +E of due N (deg).
+        apogee_ht: [float] Height of the apogee (km).
+        perigee_ht: [float] Height of the perigee of the orbit without drag (km).
+        ballistic_coeff: [float] Ballistic coefficient K (m^2/kg).
+
+    Keyword arguments:
+        jd_apogee: [float] Julian date of the apogee. JD_ENTRY by default.
+        visible_beg_ht: [float] Height at which the object becomes visible (km). VISIBLE_BEG_HT by default.
+
+    Return:
+        [dict] The latitude, longitude (deg), azimuth (deg), angle below the horizontal (deg), speed (km/s)
+            and Julian date 'lat', 'lon', 'azim', 'gamma', 'speed', 'jd' at the entry interface, the elements
+            of the orbit at the apogee 'apogee', the last apogee before the entry interface
+            'previous_apogee' (from geocentricElements()) and its height 'previous_apogee_ht' (km), or None
+            if the object does not descend to the visible height within DECAY_MAX_TIME.
+    """
+
+    lat_r, lon_r = np.radians(lat), np.radians(lon)
+    pos = np.array(geo2Cartesian(lat_r, lon_r, 1000.0*apogee_ht, jd_apogee))/1000.0
+
+    # Horizontal velocity at the apogee from the vis-viva equation
+    r_a = np.linalg.norm(pos)
+    r_p = r_a - apogee_ht + perigee_ht
+    speed = np.sqrt(GM_EARTH*(2.0/r_a - 2.0/(r_a + r_p)))
+    up = pos/r_a
+    east = np.cross([0.0, 0.0, 1.0], up)
+    east /= np.linalg.norm(east)
+    north = np.cross(up, east)
+    azim_r = np.radians(azim)
+    vel = speed*(np.sin(azim_r)*east + np.cos(azim_r)*north)
+
+    atmosphere = AtmosphereProfile(lat_r, lon_r, jd_apogee)
+
+    def _derivative(t, y):
+        return np.concatenate([y[3:], totalAcceleration(y[:3], y[3:], ballistic_coeff=ballistic_coeff, \
+            atmosphere=atmosphere)])
+
+    def _visible(t, y):
+        return geodeticHeight(y[:3]) - visible_beg_ht
+
+    _visible.terminal = True
+    _visible.direction = -1
+
+    result = scipy.integrate.solve_ivp(_derivative, (0.0, DECAY_MAX_TIME), np.concatenate([pos, vel]), \
+        method='DOP853', rtol=1e-10, atol=1e-10, dense_output=True, events=_visible)
+    if not len(result.t_events[0]):
+        return None
+
+    # The last crossing of the entry interface on the way down, and the last apogee before it
+    t_vis = result.t_events[0][0]
+    times = np.arange(0.0, t_vis, 1.0)
+    states = result.sol(times)
+    heights = geodeticHeight(states[:3].T)
+    down = np.where((heights[:-1] > ENTRY_INTERFACE_HT) & (heights[1:] <= ENTRY_INTERFACE_HT))[0]
+    t_entry = scipy.optimize.brentq(lambda t: geodeticHeight(result.sol(t)[:3]) - ENTRY_INTERFACE_HT, \
+        times[down[-1]], times[down[-1] + 1])
+
+    radial = np.sum(states[:3]*states[3:], axis=0)
+    apogees = np.where((radial[:-1] > 0) & (radial[1:] <= 0) & (times[1:] < t_entry))[0]
+    t_apogee = times[apogees[-1]] if len(apogees) else 0.0
+
+    pos_entry, vel_entry = result.sol(t_entry)[:3], result.sol(t_entry)[3:]
+    jd_entry = jd_apogee + t_entry/86400.0
+    lat_e, lon_e, _ = cartesian2Geo(jd_entry, *(1000.0*pos_entry))
+
+    # Angles of the motion at the entry interface from the radial direction, as GeocentricReentry takes them
+    up = pos_entry/np.linalg.norm(pos_entry)
+    east = np.cross([0.0, 0.0, 1.0], up)
+    east /= np.linalg.norm(east)
+    north = np.cross(up, east)
+    speed_entry = np.linalg.norm(vel_entry)
+    gamma = np.degrees(np.arcsin(-np.dot(vel_entry, up)/speed_entry))
+    azim_e = np.degrees(np.arctan2(np.dot(vel_entry, east), np.dot(vel_entry, north)))%360
+
+    state_apogee = result.sol(t_apogee)
+
+    return {'lat': float(np.degrees(lat_e)), 'lon': float(np.degrees(lon_e)), 'azim': float(azim_e), \
+        'gamma': float(gamma), 'speed': float(speed_entry), 'jd': float(jd_entry), \
+        'apogee': geocentricElements(pos, vel), \
+        'previous_apogee': geocentricElements(state_apogee[:3], state_apogee[3:]), \
+        'previous_apogee_ht': float(geodeticHeight(state_apogee[:3])), 'decay_time': float(t_entry)}
+
+
+
+def decayCaseGrid():
+    """ Grid of realistic decays of satellites, observed as timelapse data.
+
+    Return:
+        [list] Cases for makeDecay(): apogee and perigee heights (km), ballistic coefficient (m^2/kg),
+            visible height (km), number of stations and seed.
+    """
+
+    cases = []
+    seed = 101
+    for (apogee_ht, perigee_ht), ballistic_coeff in itertools.product(DECAY_ORBITS, DECAY_COEFFS):
+        for visible_beg_ht in DECAY_VISIBLE_HTS:
+            cases.append({'apogee_ht': apogee_ht, 'perigee_ht': perigee_ht, \
+                'ballistic_coeff': ballistic_coeff, 'visible_beg_ht': visible_beg_ht, \
+                'n_stations': 3 + seed%4, 'seed': seed})
+            seed += 1
+
+    return cases
+
+
+
+def makeDecay(case):
+    """ Simulate a realistic decay of a satellite and observe it with timelapse data.
+
+    Arguments:
+        case: [dict] A case of decayCaseGrid().
+
+    Return:
+        (reentry, traj, stations, clock_offsets, entry): The GeocentricReentry from the entry interface,
+            the unsolved Trajectory object (None if fewer than two stations see it), the stations, the clock
+            offsets (s) and the state of decayEntryState(), or None if the object does not decay.
+    """
+
+    rng = np.random.default_rng(case['seed'])
+    lat, lon, azim = rng.uniform(-50.0, 50.0), rng.uniform(-180.0, 180.0), rng.uniform(0.0, 360.0)
+
+    entry = decayEntryState(lat, lon, azim, case['apogee_ht'], case['perigee_ht'], case['ballistic_coeff'], \
+        visible_beg_ht=case['visible_beg_ht'])
+    if entry is None:
+        return None
+
+    reentry = GeocentricReentry(entry['lat'], entry['lon'], entry['azim'], entry['gamma'], entry['speed'], \
+        case['ballistic_coeff'], jd_entry=entry['jd'], density_along_track=True, \
+        visible_beg_ht=case['visible_beg_ht'], max_duration=DECAY_MAX_DURATION)
+    if reentry.t_vis_beg is None:
+        return None
+
+    traj, stations, clock_offsets = observeReentry(reentry, case['n_stations'], case['seed'], \
+        noise=TIMELAPSE_NOISE, clock_sigma=TIMELAPSE_CLOCK_SIGMA, step=TIMELAPSE_STEP, \
+        fit_straight_timing=False)
+
+    return reentry, traj, stations, clock_offsets, entry
 
 
 
@@ -613,12 +805,12 @@ def summaryTable(results):
         ('period', "period (min)"), ('runtime', "runtime (s)")]
 
     lines = ["| Quantity | a) straight line | b) curved, constant K | c) curved, two K values " \
-        + "| d) curved, K changing along the track | auto (b, c or d by BIC) |", \
-        "| :--- | ---: | ---: | ---: | ---: | ---: |"]
+        + "| d) curved, K changing along the track | auto (b, c or d by BIC) | solver |", \
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
 
     for key, label in keys:
         cells = []
-        for method in ['a', 'b', 'c', 'd', 'auto']:
+        for method in ['a', 'b', 'c', 'd', 'auto', 'solver']:
             values = [abs(res[method][key]) for res in results if (method in res) \
                 and ('error' not in res[method]) and (res[method].get(key) is not None)]
             if values:
@@ -629,7 +821,7 @@ def summaryTable(results):
 
     # Fraction of the curved fits which converged
     cells = ["-"]
-    for method in ['b', 'c', 'd', 'auto']:
+    for method in ['b', 'c', 'd', 'auto', 'solver']:
         fits = [res[method] for res in results if method in res]
         n_conv = len([fit for fit in fits if ('error' not in fit) and (fit['res_rms'] < CONVERGED_RMS)])
         cells.append("{:d}/{:d}".format(n_conv, len(fits)))
@@ -639,7 +831,7 @@ def summaryTable(results):
 
 
 
-def breakdownTable(results, group_key, method_keys=('a', 'b', 'c', 'd', 'auto')):
+def breakdownTable(results, group_key, method_keys=('a', 'auto', 'solver')):
     """ Make a markdown table of the median absolute error of the speed at the entry interface and of the
         perigee height, per value of a parameter of the cases.
 
@@ -648,7 +840,8 @@ def breakdownTable(results, group_key, method_keys=('a', 'b', 'c', 'd', 'auto'))
         group_key: [str] Key of the case to group by, e.g. 'gamma'.
 
     Keyword arguments:
-        method_keys: [tuple] Methods to show. All of them by default.
+        method_keys: [tuple] Methods to show. The straight line, the automatic choice of the curved fits and
+            the solver by default.
 
     Return:
         [str] Markdown table.

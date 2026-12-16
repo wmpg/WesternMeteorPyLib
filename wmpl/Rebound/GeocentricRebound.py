@@ -12,21 +12,27 @@ REBOUND and REBOUNDx are optional dependencies of WMPL, imported only when a pro
 
 from __future__ import print_function, division, absolute_import
 
+import ctypes
+import math
+
 import numpy as np
 from jplephem.spk import SPK
 
 from wmpl.Config import config
-from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, J4_EARTH, R_EQ_EARTH, dragAccelerationScalar
+from wmpl.Trajectory.GeocentricForces import DRAG_TOP_HT, GM_EARTH, J2_EARTH, J4_EARTH, MAX_ALONG_TRACK, \
+    OMEGA_EARTH, R_EQ_EARTH, R_MEAN_EARTH, dragAccelerationScalar
 from wmpl.Utils.Math import hermiteInterpolate
-from wmpl.Utils.TrajConversions import eciJ2000ToDate, geodeticHeight
+from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight
 
 
 # Gravitational parameters of the Moon and the Sun (km^3/s^2), DE430
 GM_MOON = 4902.800066
 GM_SUN = 1.32712440041939e11
 
-# Step of the table of the positions of the Moon and the Sun (s)
+# Shortest step of the table of the positions of the Moon and the Sun (s), and the largest number of entries,
+#   which sets a longer step for long propagations
 THIRD_BODY_STEP = 60.0
+THIRD_BODY_MAX_POINTS = 5000
 
 # Default step of the stored states, between which the states are interpolated (s)
 OUTPUT_STEP = 1.0
@@ -70,9 +76,131 @@ def thirdBodyPositions(jd_arr):
 
 
 
+# Codes of the models of the ballistic coefficient in the compiled force
+COEFF_MODEL_CODES = {'constant': 0, 'switch': 1, 'linear': 2, 'ramp': 3}
+
+# The compiled drag force, loaded when it is first needed
+_COMPILED_FORCE = {'module': None, 'tried': False}
+
+
+
+def compiledForce():
+    """ Load the compiled drag force (GeocentricDragCy) and set its constants and the layout of REBOUND, the
+        first time it is needed.
+
+    Return:
+        [module] The compiled module, or None if it cannot be built or loaded, in which case the force in
+            Python is used.
+    """
+
+    if _COMPILED_FORCE['tried']:
+        return _COMPILED_FORCE['module']
+
+    _COMPILED_FORCE['tried'] = True
+
+    try:
+        import rebound
+
+        from wmpl.Utils.CythonBuild import installPyximport
+        installPyximport()
+        from wmpl.Rebound import GeocentricDragCy
+
+        # The particle and simulation structures differ between REBOUND versions, so take their layout
+        #   from the library itself
+        GeocentricDragCy.setConstants(EARTH.EQUATORIAL_RADIUS/1000.0, EARTH.POLAR_RADIUS/1000.0, \
+            OMEGA_EARTH, R_MEAN_EARTH, MAX_ALONG_TRACK, DRAG_TOP_HT, ctypes.sizeof(rebound.Particle), \
+            rebound.Particle.x.offset, rebound.Particle.vx.offset, rebound.Particle.ax.offset, \
+            rebound.Particle.r.offset, rebound.Simulation.t.offset)
+
+        _COMPILED_FORCE['module'] = GeocentricDragCy
+
+    except Exception as e:
+        print("The compiled drag force is not available, the drag is computed in Python: {:s}".format( \
+            repr(e)))
+
+    return _COMPILED_FORCE['module']
+
+
+
+class CompiledSlot(object):
+    def __init__(self, module, slot):
+        """ The slot of the parameters of one simulation in the compiled force, freed when this object is
+            deleted with the other objects the simulation needs.
+
+        Arguments:
+            module: [module] The compiled module.
+            slot: [int] The slot.
+        """
+
+        self.module = module
+        self.slot = slot
+
+
+
+    def __del__(self):
+        """ Free the slot. """
+
+        try:
+            self.module.releaseSlot(self.slot)
+        except Exception:
+            pass
+
+
+
+class BallisticCoeffModel(object):
+    def __init__(self, model, log_coeff_1, log_coeff_2=0.0, t_switch=0.0, width=1.0, slope=0.0, t_ref=0.0, \
+        duration=1.0):
+        """ Ballistic coefficient K which changes with time, described by its parameters so that the compiled
+            drag force can use it, and callable for the force in Python.
+
+        Arguments:
+            model: [str] 'constant', 'switch' (two values with a smooth change at t_switch), 'linear' (the
+                log10 changes by slope over the time from t_ref to t_ref + duration, constant outside) or
+                'ramp' (K itself changes linearly over that time, by a factor of 10**slope).
+            log_coeff_1: [float] Log10 of K (m^2/kg), the first one or the one at t_ref.
+
+        Keyword arguments:
+            log_coeff_2: [float] Log10 of the second K, for 'switch'. 0 by default.
+            t_switch: [float] Time of the change (s), for 'switch'. 0 by default.
+            width: [float] Width of the change (s), for 'switch'. 1 by default.
+            slope: [float] Change of the log10 over the duration, for 'linear' and 'ramp'. 0 by default.
+            t_ref: [float] Beginning of the change (s), for 'linear' and 'ramp'. 0 by default.
+            duration: [float] Duration of the change (s), for 'linear' and 'ramp'. 1 by default.
+        """
+
+        self.model = model
+        self.log_coeff_1 = float(log_coeff_1)
+        self.log_coeff_2 = float(log_coeff_2)
+        self.t_switch = float(t_switch)
+        self.width = float(width)
+        self.slope = float(slope)
+        self.t_ref = float(t_ref)
+        self.duration = float(duration)
+
+
+
+    def __call__(self, t):
+        """ Ballistic coefficient K (m^2/kg) at the given time (s). """
+
+        if self.model == 'switch':
+            arg = min(max((t - self.t_switch)/self.width, -50.0), 50.0)
+            return 10**(self.log_coeff_1 + (self.log_coeff_2 - self.log_coeff_1)/(1.0 + math.exp(-arg)))
+
+        if self.model == 'linear':
+            frac = min(max((t - self.t_ref)/self.duration, 0.0), 1.0)
+            return 10**(self.log_coeff_1 + self.slope*frac)
+
+        if self.model == 'ramp':
+            frac = min(max((t - self.t_ref)/self.duration, 0.0), 1.0)
+            return 10**self.log_coeff_1*(1.0 + (10**self.slope - 1.0)*frac)
+
+        return 10**self.log_coeff_1
+
+
+
 class GeocentricPropagator(object):
     def __init__(self, atmosphere=None, ballistic_coeff=None, harmonics=True, j4=True, third_bodies=False, \
-        jd_ref=None):
+        jd_ref=None, compiled=True):
         """ Propagator of an object near the Earth.
 
         Keyword arguments:
@@ -86,6 +214,8 @@ class GeocentricPropagator(object):
             jd_ref: [float] Julian date of the time 0 of the propagation, needed for the tides and for the
                 change of the air density along the track. None by default, in which case the time 0 is the
                 Julian date of the air density profile.
+            compiled: [bool] Compute the drag with the compiled force when it is available, the ballistic
+                coefficient is a number or a BallisticCoeffModel, and there are no tides. True by default.
         """
 
         self.atmosphere = atmosphere
@@ -94,6 +224,7 @@ class GeocentricPropagator(object):
         self.j4 = j4
         self.third_bodies = third_bodies
         self.jd_ref = jd_ref
+        self.compiled = compiled
 
         if third_bodies and (jd_ref is None):
             raise ValueError("The tides of the Moon and the Sun need the Julian date of the time 0")
@@ -133,7 +264,8 @@ class GeocentricPropagator(object):
             t_max: [float] Latest time (s).
         """
 
-        times = np.arange(t_min - THIRD_BODY_STEP, t_max + 2*THIRD_BODY_STEP, THIRD_BODY_STEP)
+        step = max(THIRD_BODY_STEP, (t_max - t_min)/THIRD_BODY_MAX_POINTS)
+        times = np.arange(t_min - step, t_max + 2*step, step)
         moon, sun = thirdBodyPositions(self.jd_ref + times/86400.0)
         self.third_body_table = (times, moon, sun)
 
@@ -246,6 +378,18 @@ class GeocentricPropagator(object):
         _custom = None
         if self.hasCustomForce():
 
+            # The compiled drag force reads its parameters from a slot, whose number is kept in the radius of
+            #   the object, and which is freed with the objects returned with the simulation
+            slot = self.compiledSlot()
+            if slot is not None:
+                sim.particles[1].r = float(slot.slot)
+                custom = rebx.create_force('wmpl_drag')
+                custom.force_type = 'vel'
+                custom.update_accelerations = compiledForce().forceAddress()
+                rebx.add_force(custom)
+
+                return sim, (rebx, harmonics, custom, slot)
+
             # Drag and tides on the object, which depend on its velocity
             def _custom(sim_pointer, force, particles, n_particles):
 
@@ -262,6 +406,97 @@ class GeocentricPropagator(object):
             rebx.add_force(custom)
 
         return sim, (rebx, harmonics, custom, _custom)
+
+
+
+    def compiledSlot(self):
+        """ Store the parameters of the drag in the compiled force, if it can be used for this propagation.
+
+        Return:
+            [CompiledSlot] The slot of the parameters, or None if the drag is computed in Python.
+        """
+
+        if (not self.compiled) or self.third_bodies or (self.atmosphere is None) \
+            or (self.ballistic_coeff is None):
+            return None
+
+        # A coefficient which is not positive, as zero for no drag, is left to the force in Python
+        coeff = self.ballistic_coeff
+        if isinstance(coeff, BallisticCoeffModel):
+            model = coeff
+        elif isinstance(coeff, (int, float, np.floating)) and (coeff > 0) and np.isfinite(coeff):
+            model = BallisticCoeffModel('constant', math.log10(coeff))
+        else:
+            return None
+
+        module = compiledForce()
+        if module is None:
+            return None
+
+        atm = self.atmosphere
+        has_track = atm.hasTrack()
+        gradient = None
+        if atm.gradient is not None:
+            gradient = np.ascontiguousarray(atm.gradient, dtype=np.float64)
+        e1 = atm.e1 if has_track else (1.0, 0.0, 0.0)
+        e2 = atm.e2 if has_track else (0.0, 1.0, 0.0)
+        s_mid = atm.s_mid if has_track else 0.0
+        gst = atm.gst if has_track else 0.0
+
+        # The profiles at points along the track of a long track
+        node_s, node_log10_rho = None, None
+        if atm.node_s is not None:
+            node_s = np.ascontiguousarray(atm.node_s, dtype=np.float64)
+            node_log10_rho = np.ascontiguousarray(atm.node_log10_rho, dtype=np.float64)
+
+        slot = module.registerParams(np.ascontiguousarray(atm.table_ht, dtype=np.float64), \
+            np.ascontiguousarray(atm.table_log10_rho, dtype=np.float64), gradient, e1, e2, s_mid, gst, \
+            self.atmosphere_dt, COEFF_MODEL_CODES[model.model], model.log_coeff_1, model.log_coeff_2, \
+            model.t_switch, model.width, model.slope, model.t_ref, model.duration, node_s=node_s, \
+            node_log10_rho=node_log10_rho)
+
+        if slot < 0:
+            return None
+
+        return CompiledSlot(module, slot)
+
+
+
+    def stateGrid(self, pos, vel, t0, t_min, t_max, step=OUTPUT_STEP):
+        """ Propagate a state backward and forward to cover a time range, storing the states at a regular
+            step, from which states at any time in the range are interpolated.
+
+        Arguments:
+            pos: [ndarray] Position relative to the centre of the Earth (km).
+            vel: [ndarray] Inertial velocity (km/s).
+            t0: [float] Time of the state (s).
+            t_min: [float] Beginning of the range (s).
+            t_max: [float] End of the range (s).
+
+        Keyword arguments:
+            step: [float] Step of the stored states (s). OUTPUT_STEP by default.
+
+        Return:
+            (grid_t, grid_pos, grid_vel): [ndarray] Increasing times (s), positions (km) and velocities
+                (km/s).
+        """
+
+        grid_t, grid_pos, grid_vel = [t0], [np.asarray(pos, dtype=float)], [np.asarray(vel, dtype=float)]
+
+        # Propagate backward and forward from the time of the state as far as needed
+        if t_min < t0:
+            back_t, back_pos, back_vel = self.propagateGrid(pos, vel, t0, t_min, step=step)
+            grid_t = list(back_t[::-1]) + grid_t[1:]
+            grid_pos = list(back_pos[::-1]) + grid_pos[1:]
+            grid_vel = list(back_vel[::-1]) + grid_vel[1:]
+
+        if t_max > t0:
+            fwd_t, fwd_pos, fwd_vel = self.propagateGrid(pos, vel, t0, t_max, step=step)
+            grid_t = grid_t + list(fwd_t[1:])
+            grid_pos = grid_pos + list(fwd_pos[1:])
+            grid_vel = grid_vel + list(fwd_vel[1:])
+
+        return np.array(grid_t), np.array(grid_pos), np.array(grid_vel)
 
 
 
@@ -332,22 +567,80 @@ class GeocentricPropagator(object):
             return np.tile(np.asarray(pos, dtype=float), (len(times), 1)), \
                 np.tile(np.asarray(vel, dtype=float), (len(times), 1))
 
-        grid_t, grid_pos, grid_vel = [t0], [np.asarray(pos, dtype=float)], [np.asarray(vel, dtype=float)]
+        grid = self.stateGrid(pos, vel, t0, np.min(times), np.max(times), step=step)
 
-        # Propagate backward and forward from the time of the state as far as needed
-        if np.min(times) < t0:
-            back_t, back_pos, back_vel = self.propagateGrid(pos, vel, t0, np.min(times), step=step)
-            grid_t = list(back_t[::-1]) + grid_t[1:]
-            grid_pos = list(back_pos[::-1]) + grid_pos[1:]
-            grid_vel = list(back_vel[::-1]) + grid_vel[1:]
+        return hermiteInterpolate(grid[0], grid[1], grid[2], times)
 
-        if np.max(times) > t0:
-            fwd_t, fwd_pos, fwd_vel = self.propagateGrid(pos, vel, t0, np.max(times), step=step)
-            grid_t = grid_t + list(fwd_t[1:])
-            grid_pos = grid_pos + list(fwd_pos[1:])
-            grid_vel = grid_vel + list(fwd_vel[1:])
 
-        return hermiteInterpolate(np.array(grid_t), np.array(grid_pos), np.array(grid_vel), times)
+
+    def eventCrossing(self, pos, vel, t0, event, t_limit, step=OUTPUT_STEP):
+        """ Propagate a state until a function of the state changes its sign, forward or backward in time.
+
+        Arguments:
+            pos: [ndarray] Position relative to the centre of the Earth (km).
+            vel: [ndarray] Inertial velocity (km/s).
+            t0: [float] Time of the state (s).
+            event: [function] Function of the position and the velocity which returns a float, whose change of
+                sign is the event.
+            t_limit: [float] Time at which to stop if the event does not happen (s), before or after t0.
+
+        Keyword arguments:
+            step: [float] Step of the stored states (s), within which the event is found by bisection.
+                OUTPUT_STEP by default.
+
+        Return:
+            (t, pos, vel): Time (s), position (km) and velocity (km/s) of the event, or None if it does not
+                happen before t_limit.
+        """
+
+        if self.third_bodies:
+            self.prepareThirdBodies(min(t0, t_limit), max(t0, t_limit))
+
+        sim, _extras = self.buildSimulation(pos, vel, t0)
+        direction = 1.0 if t_limit > t0 else -1.0
+        sim.dt = direction*abs(sim.dt)
+
+        # Step until the function changes sign, so the propagation stops at the first event
+        times = [t0]
+        positions = [np.asarray(pos, dtype=float)]
+        velocities = [np.asarray(vel, dtype=float)]
+        values = [event(positions[0], velocities[0])]
+        while True:
+
+            if direction*(t_limit - times[-1]) <= 0:
+                return None
+
+            t_next = times[-1] + direction*min(step, abs(t_limit - times[-1]))
+            sim.integrate(t_next, exact_finish_time=1)
+
+            part = sim.particles[1]
+            times.append(t_next)
+            positions.append(np.array([part.x, part.y, part.z]))
+            velocities.append(np.array([part.vx, part.vy, part.vz]))
+            values.append(event(positions[-1], velocities[-1]))
+
+            if np.sign(values[-1]) != np.sign(values[-2]):
+                break
+
+        times, positions, velocities = np.array(times), np.array(positions), np.array(velocities)
+        i = len(times) - 2
+
+        # Find the time of the event on the interpolated segment by bisection
+        t_a, t_b = times[i], times[i + 1]
+        for _ in range(60):
+            t_mid = 0.5*(t_a + t_b)
+            pos_mid, vel_mid = hermiteInterpolate(times[i:i + 2], positions[i:i + 2], velocities[i:i + 2], \
+                np.array([t_mid]))
+            if np.sign(event(pos_mid[0], vel_mid[0])) == np.sign(values[i]):
+                t_a = t_mid
+            else:
+                t_b = t_mid
+
+        t_cross = 0.5*(t_a + t_b)
+        pos_c, vel_c = hermiteInterpolate(times[i:i + 2], positions[i:i + 2], velocities[i:i + 2], \
+            np.array([t_cross]))
+
+        return t_cross, pos_c[0], vel_c[0]
 
 
 
@@ -369,51 +662,27 @@ class GeocentricPropagator(object):
                 is not crossed before t_limit.
         """
 
-        if self.third_bodies:
-            self.prepareThirdBodies(min(t0, t_limit), max(t0, t_limit))
+        return self.eventCrossing(pos, vel, t0, lambda p, v: float(geodeticHeight(p)) - height, t_limit, \
+            step=step)
 
-        sim, _extras = self.buildSimulation(pos, vel, t0)
-        direction = 1.0 if t_limit > t0 else -1.0
-        sim.dt = direction*abs(sim.dt)
 
-        # Step until the height difference changes sign, so the propagation stops at the first crossing
-        times = [t0]
-        positions = [np.asarray(pos, dtype=float)]
-        velocities = [np.asarray(vel, dtype=float)]
-        heights = [float(geodeticHeight(positions[0])) - height]
-        while True:
 
-            if direction*(t_limit - times[-1]) <= 0:
-                return None
+    def apsisCrossing(self, pos, vel, t0, t_limit, step=OUTPUT_STEP):
+        """ Propagate a state until the object passes an apsis (apogee or perigee), where its radial velocity
+            changes sign, forward or backward in time.
 
-            t_next = times[-1] + direction*min(step, abs(t_limit - times[-1]))
-            sim.integrate(t_next, exact_finish_time=1)
+        Arguments:
+            pos: [ndarray] Position relative to the centre of the Earth (km).
+            vel: [ndarray] Inertial velocity (km/s).
+            t0: [float] Time of the state (s).
+            t_limit: [float] Time at which to stop if no apsis is passed (s), before or after t0.
 
-            part = sim.particles[1]
-            times.append(t_next)
-            positions.append(np.array([part.x, part.y, part.z]))
-            velocities.append(np.array([part.vx, part.vy, part.vz]))
-            heights.append(float(geodeticHeight(positions[-1])) - height)
+        Keyword arguments:
+            step: [float] Step of the stored states (s). OUTPUT_STEP by default.
 
-            if np.sign(heights[-1]) != np.sign(heights[-2]):
-                break
+        Return:
+            (t, pos, vel): Time (s), position (km) and velocity (km/s) at the apsis, or None if none is passed
+                before t_limit.
+        """
 
-        times, positions, velocities = np.array(times), np.array(positions), np.array(velocities)
-        i = len(times) - 2
-
-        # Find the time of the crossing on the interpolated segment by bisection
-        t_a, t_b = times[i], times[i + 1]
-        for _ in range(60):
-            t_mid = 0.5*(t_a + t_b)
-            pos_mid, _ = hermiteInterpolate(times[i:i + 2], positions[i:i + 2], velocities[i:i + 2], \
-                np.array([t_mid]))
-            if np.sign(geodeticHeight(pos_mid[0]) - height) == np.sign(heights[i]):
-                t_a = t_mid
-            else:
-                t_b = t_mid
-
-        t_cross = 0.5*(t_a + t_b)
-        pos_c, vel_c = hermiteInterpolate(times[i:i + 2], positions[i:i + 2], velocities[i:i + 2], \
-            np.array([t_cross]))
-
-        return t_cross, pos_c[0], vel_c[0]
+        return self.eventCrossing(pos, vel, t0, lambda p, v: float(np.dot(p, v)), t_limit, step=step)

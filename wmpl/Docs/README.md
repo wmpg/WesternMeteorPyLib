@@ -11,6 +11,9 @@ and what the options are for.
   about ablation and fragmentation.
 - [Alpha-beta fit of a fireball](AlphaBeta.md) — alpha, beta and the entry velocity fitted to the lag, their
   uncertainties on the meteorite survival diagram, and when beta only has an upper limit.
+- [Trajectories and orbits of objects bound to the Earth](GeocentricTrajectory.md) — re-entering satellites,
+  debris and captured natural objects: a path propagated with gravity and drag fitted to the observations,
+  the orbit around the Earth before the atmosphere, and its uncertainties.
 - [REBOUND orbital integration](REBOUND.md) — integrating a meteoroid orbit backwards or forwards,
   close encounters and impacts, Monte Carlo clones, radiation forces, and chaos indicators.
 - [The MetSim ablation model](MetSim.md) — what the erosion simulation computes, gravity, stepping through

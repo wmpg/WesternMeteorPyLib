@@ -81,6 +81,9 @@ class EARTH_CONSTANTS(object):
         # Earth mass (kg)
         self.MASS = 5.9722e24
 
+        # Rotation rate of the Earth, one turn per sidereal day (rad/s)
+        self.ROTATION_RATE = 2*np.pi/86164.09053
+
 # Initialize Earth shape constants object
 EARTH = EARTH_CONSTANTS()
 
@@ -1317,6 +1320,38 @@ def eclipticRectangularPrecession(start_jd, end_jd, x, y, z):
 
 
 ##################
+
+
+
+def eciToEcef(julian_date, pos, vel=None):
+    """ Convert a position and optionally a velocity from the ECI frame of date of WMPL (true equator and
+        equinox of date) to the Earth-fixed frame, rotating by the apparent sidereal time.
+
+    Arguments:
+        julian_date: [float] Julian date.
+        pos: [ndarray] ECI position, any unit.
+
+    Keyword arguments:
+        vel: [ndarray] Inertial ECI velocity, in the unit of the position per second. None by default.
+
+    Return:
+        (pos_ecef, vel_ecef): [ndarray] Earth-fixed position, and the velocity relative to the rotating Earth
+            (None if no velocity is given).
+    """
+
+    _, gst = jd2LST(julian_date, 0)
+    rot = rotationMatrixZ(np.radians(gst))
+
+    pos_ecef = rot.dot(np.asarray(pos, dtype=float))
+
+    vel_ecef = None
+    if vel is not None:
+
+        # Remove the motion of the rotating frame
+        vel_ecef = rot.dot(np.asarray(vel, dtype=float)) - EARTH.ROTATION_RATE*np.array([-pos_ecef[1], \
+            pos_ecef[0], 0.0])
+
+    return pos_ecef, vel_ecef
 
 
 

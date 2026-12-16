@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import scipy.integrate
 
-from wmpl.Rebound.GeocentricRebound import GeocentricPropagator
+from wmpl.Rebound.GeocentricRebound import BallisticCoeffModel, GeocentricPropagator, compiledForce
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, R_EQ_EARTH, AtmosphereProfile, \
     dragAcceleration, dragAccelerationScalar, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import geocentricElements
@@ -269,3 +269,146 @@ def testDensityVersionsAgreeBeyondTheTable(trackAtmosphere):
     for ht in [95.0, 122.0, 200.0]:
         for dist in [-1000.0, 1000.0]:
             assert np.isclose(low.densityScalar(ht, dist), low.density(ht, dist), rtol=1e-9)
+
+
+
+@pytest.mark.parametrize('atm_name', ['trackAtmosphere', 'nodeAtmosphere'])
+def testCompiledDragForceMatchesThePythonOne(atm_name, request):
+    """ The compiled drag force gives the same path as the force in Python, to better than a micrometre, on a
+        descending track with strong drag, for the four models of the ballistic coefficient, with the density
+        changing linearly along the track or between profiles along it.
+    """
+
+    if compiledForce() is None:
+        pytest.skip("The compiled drag force is not available")
+
+    trackAtmosphere = request.getfixturevalue(atm_name)
+
+    # Enter at 5 deg below the horizontal, eastward
+    up = np.array(trackAtmosphere.e1)
+    pos = up*(R_EQ_EARTH + 122.0)
+    east = np.cross([0.0, 0.0, 1.0], up)
+    east /= np.linalg.norm(east)
+    gamma = np.radians(5.0)
+    vel = 7.6*(np.cos(gamma)*east - np.sin(gamma)*up)
+    times = np.linspace(-30.0, 150.0, 181)
+
+    models = [0.005, BallisticCoeffModel('switch', np.log10(0.005), log_coeff_2=np.log10(0.015), \
+        t_switch=40.0, width=0.5), BallisticCoeffModel('linear', np.log10(0.005), slope=0.4, t_ref=0.0, \
+        duration=150.0), BallisticCoeffModel('ramp', np.log10(0.005), slope=0.4, t_ref=0.0, duration=150.0)]
+
+    for model in models:
+        paths = []
+        for compiled in [True, False]:
+            prop = GeocentricPropagator(atmosphere=trackAtmosphere, ballistic_coeff=model, jd_ref=JD_TEST, \
+                compiled=compiled)
+            paths.append(prop.statesAtTimes(pos, vel, 0.0, times))
+
+        # The drag slows the object well below orbital speed
+        assert np.linalg.norm(paths[0][1][-1]) < 3.0
+        assert np.max(np.linalg.norm(paths[0][0] - paths[1][0], axis=1)) < 1e-9
+        assert np.max(np.linalg.norm(paths[0][1] - paths[1][1], axis=1)) < 1e-9
+
+
+
+def testZeroBallisticCoefficientGivesTheGravityOnlyPath(atmosphere):
+    """ A ballistic coefficient of zero with an air density profile gives the same path as no drag. """
+
+    pos, vel = reentryState()
+    times = np.linspace(0.0, 120.0, 13)
+
+    zero, _ = GeocentricPropagator(atmosphere=atmosphere, ballistic_coeff=0.0).statesAtTimes(pos, vel, 0.0, \
+        times)
+    none, _ = GeocentricPropagator().statesAtTimes(pos, vel, 0.0, times)
+
+    assert np.max(np.linalg.norm(zero - none, axis=1)) < 1e-9
+
+
+
+def testCompiledSlotsOfLiveSimulationsAreKept(trackAtmosphere):
+    """ The slot of the parameters of a simulation which is still used is not given to other simulations,
+        however many are built after it, and it is freed when the simulation is no longer used.
+    """
+
+    module = compiledForce()
+    if module is None:
+        pytest.skip("The compiled drag force is not available")
+
+    pos, vel = reentryState()
+    prop = GeocentricPropagator(atmosphere=trackAtmosphere, ballistic_coeff=0.005, jd_ref=JD_TEST)
+    sim, extras = prop.buildSimulation(pos, vel, 0.0)
+    kept = extras[3].slot
+
+    # Build and drop many more simulations than there are slots
+    for _ in range(300):
+        other = GeocentricPropagator(atmosphere=trackAtmosphere, ballistic_coeff=0.05, jd_ref=JD_TEST)
+        _, other_extras = other.buildSimulation(pos, vel, 0.0)
+        assert other_extras[3].slot != kept
+        del other_extras
+
+    # The kept simulation still integrates with its own drag, as a new one with the same parameters
+    sim.integrate(30.0, exact_finish_time=1)
+    fresh, _ = prop.statesAtTimes(pos, vel, 0.0, np.array([30.0]))
+    assert np.linalg.norm(np.array(sim.particles[1].xyz) - fresh[0]) < 1e-6
+@pytest.fixture(scope="module")
+def nodeAtmosphere():
+    """ Air density profile tabulated at four points along a track from (30, 0) to (45, 30) deg, over about
+        3000 km.
+
+    Return:
+        [AtmosphereProfile] The profile.
+    """
+
+    points = [(30.0, 0.0), (35.0, 10.0), (40.0, 20.0), (45.0, 30.0)]
+    track = [(np.radians(lat), np.radians(lon), JD_TEST + 100.0*i/86400) \
+        for i, (lat, lon) in enumerate(points)]
+
+    return AtmosphereProfile(np.radians(37.5), np.radians(15.0), JD_TEST + 150.0/86400, track=track)
+
+
+
+def testDensityBetweenProfilesAlongTheTrack(nodeAtmosphere):
+    """ With profiles at points along the track, the density at each point is the one of its MSIS profile,
+        it is interpolated in log between them, constant beyond the first and the last, and the scalar and
+        vector versions agree.
+    """
+
+    atm = nodeAtmosphere
+    assert len(atm.node_s) == 4
+    assert np.all(np.diff(atm.node_s) > 500.0)
+
+    for ht in [60.0, 90.0, 121.0, 250.0]:
+
+        # At the points along the track
+        for k, dist in enumerate(atm.node_s):
+            table = 10**np.interp(1000.0*ht, atm.table_ht, atm.node_log10_rho[k])
+            if ht < 200.0:
+                assert np.isclose(atm.densityScalar(ht, dist), table, rtol=1e-9)
+
+        # Halfway between two points, and beyond the ends
+        mid = 0.5*(atm.node_s[1] + atm.node_s[2])
+        expected = np.sqrt(atm.densityScalar(ht, atm.node_s[1])*atm.densityScalar(ht, atm.node_s[2]))
+        assert np.isclose(atm.densityScalar(ht, mid), expected, rtol=1e-9)
+        assert atm.densityScalar(ht, atm.node_s[0] - 500.0) == atm.densityScalar(ht, atm.node_s[0])
+        assert atm.densityScalar(ht, atm.node_s[-1] + 500.0) == atm.densityScalar(ht, atm.node_s[-1])
+
+        for dist in [atm.node_s[0] - 100.0, mid, 123.0, atm.node_s[-1] + 100.0]:
+            assert np.isclose(atm.densityScalar(ht, dist), atm.density(ht, dist), rtol=1e-9)
+
+
+
+def testShapeErrorChangesTheScaleHeight(nodeAtmosphere, trackAtmosphere):
+    """ An error of the shape of the density profile leaves the density at the reference height unchanged
+        and changes it by the given factor per 20 km of height, everywhere along the track.
+    """
+
+    for atm in [nodeAtmosphere, trackAtmosphere]:
+        changed = atm.withShapeError(0.15, 90.0)
+        for dist in [-300.0, 0.0, 300.0]:
+            assert np.isclose(changed.densityScalar(90.0, dist), atm.densityScalar(90.0, dist), rtol=1e-9)
+            assert np.isclose(changed.densityScalar(110.0, dist)/atm.densityScalar(110.0, dist), \
+                np.exp(0.15), rtol=1e-9)
+            assert np.isclose(changed.density(70.0, dist)/atm.density(70.0, dist), np.exp(-0.15), rtol=1e-9)
+
+        # The original profile is not changed
+        assert atm.withShapeError(0.0, 90.0).densityScalar(100.0) == atm.densityScalar(100.0)
