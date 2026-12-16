@@ -7,6 +7,9 @@ changes between major versions, and a reboundx compiled against a different REBO
 """
 
 import os
+import signal
+import sys
+import time
 import importlib.util
 from types import SimpleNamespace
 
@@ -460,3 +463,17 @@ def testHarmonicsAreSymmetricAboutTheSpinAxis(realReb):
     assert dv_same < 1e-6
     # The ecliptic pole as the axis is m/s off (measured 5.2 m/s on Winchcombe)
     assert dv_z > 0.5
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="SIGINT cannot be sent to the own process on Windows")
+def testCtrlCRaisesKeyboardInterruptAfterAnIntegration(realReb):
+    """ REBOUND installs its own SIGINT handler during an integration, so check that CTRL-C still raises
+        KeyboardInterrupt after one.
+    """
+
+    realReb._integrateParticles(slowDepartureTask(realReb, None))
+
+    with pytest.raises(KeyboardInterrupt):
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(2.0)

@@ -13,7 +13,9 @@ import numpy as np
 
 from wmpl.Utils.Earth import calcTrueObliquity
 from wmpl.Utils.TrajConversions import J2000_JD, altAz2RADec, ecliptic2RaDec, equatorialCoordPrecession, \
-    geo2Cartesian, jd2LST, raDec2AltAz, raDec2ECI, raDec2Ecliptic
+    geo2Cartesian, jd2LST, raDec2AltAz, raDec2ECI, raDec2Ecliptic, cartesian2Geo, geodeticHeight, \
+    geodeticHeightScalar, eciToEcef, ecef2LatLonAlt, EARTH, latLon2UnitECEF, jd2DynamicalTimeJD, \
+    jd2DynamicalTimeJDArray, eci2Synodic
 
 
 # Julian date of 2021-02-28
@@ -232,13 +234,99 @@ def testCalcSpatialResidualAscendingEarthgrazer():
 
 
 
+def testGeodeticHeightMatchesTheWMPLConversion():
+    """ The height above the ellipsoid agrees with the one of the WMPL conversions, without the geoid. """
+
+    jd = 2460600.25
+    for lat, ht in [(0.0, 100.0), (45.0, 80.0), (-60.0, 400.0), (89.0, 120.0)]:
+        pos = np.array(geo2Cartesian(np.radians(lat), np.radians(30.0), 1000.0*ht, jd))/1000.0
+        ht_wmpl = cartesian2Geo(jd, *(1000.0*pos))[2]/1000.0
+
+        # The WMPL conversions give the height above the geoid, which is within 0.11 km of the ellipsoid
+        assert abs(geodeticHeight(pos) - ht_wmpl) < 0.15
+        assert abs(geodeticHeightScalar(*pos) - geodeticHeight(pos)) < 1e-9
+
+
+
+def testEciToEcefKeepsTheGroundPointAndRemovesTheRotation():
+    """ A point on the ground converted to ECI and back to the Earth-fixed frame has its latitude and
+        longitude, and the velocity of the ground has no velocity relative to the Earth.
+    """
+
+    jd = 2460600.25
+    lat, lon = np.radians(45.0), np.radians(-81.0)
+    pos = np.array(geo2Cartesian(lat, lon, 300.0, jd))
+
+    # The ground moves with the rotation of the Earth in the inertial frame
+    vel = EARTH.ROTATION_RATE*np.array([-pos[1], pos[0], 0.0])
+
+    pos_ecef, vel_ecef = eciToEcef(jd, pos, vel)
+    lat_e, lon_e, _ = ecef2LatLonAlt(*pos_ecef)
+
+    assert abs(np.degrees(lat_e - lat)) < 1e-6
+    assert abs(np.degrees(lon_e - lon)) < 1e-6
+    assert np.linalg.norm(vel_ecef) < 1e-9*np.linalg.norm(pos)
+
+
+
+def testUnitECEFPointsToTheGroundPoint():
+    """ The Earth-fixed unit vector of a ground point has its latitude and longitude. """
+
+    for lat, lon in [(0.0, 0.0), (45.0, -81.0), (-60.0, 170.0)]:
+        unit = latLon2UnitECEF(np.radians(lat), np.radians(lon))
+        lat_e, lon_e, _ = ecef2LatLonAlt(*(6371000.0*unit))
+
+        assert abs(np.linalg.norm(unit) - 1) < 1e-12
+        assert abs(np.degrees(lon_e) - lon) < 1e-9
+        assert abs(np.degrees(lat_e) - lat) < 0.2
+
+
+
+def testDynamicalTimeOfAnArrayMatchesEachDate():
+    """ The dynamical time of a series of dates is the one of each date, also across the leap second at the
+        start of 2017.
+    """
+
+    for jd_arr in [np.linspace(2460600.0, 2460900.0, 50), np.linspace(2457753.5, 2457755.5, 50)]:
+        expected = np.array([jd2DynamicalTimeJD(jd) for jd in jd_arr])
+        assert np.allclose(jd2DynamicalTimeJDArray(jd_arr), expected, rtol=0.0, atol=1e-9)
+
+
+
+def testSynodicFrameFollowsTheBody():
+    """ In the frame which rotates with a body on a circular orbit, the body is at (1, 0) at all times, a
+        point a quarter of its orbit ahead of it is at (0, 1), and the centre is at the origin.
+    """
+
+    angles = np.radians([0.0, 40.0, 130.0, 250.0])
+    body_pos = 384400.0*np.array([np.cos(angles), np.sin(angles), np.zeros_like(angles)]).T
+    body_vel = np.array([-np.sin(angles), np.cos(angles), np.zeros_like(angles)]).T
+
+    x, y = eci2Synodic(body_pos, body_pos, body_vel)
+    assert np.allclose(x, 1.0) and np.allclose(y, 0.0)
+
+    ahead = 384400.0*np.array([np.cos(angles + np.pi/2), np.sin(angles + np.pi/2), np.zeros_like(angles)]).T
+    x, y = eci2Synodic(ahead, body_pos, body_vel)
+    assert np.allclose(x, 0.0, atol=1e-12) and np.allclose(y, 1.0)
+
+    x, y = eci2Synodic(np.zeros((4, 3)), body_pos, body_vel)
+    assert np.allclose(x, 0.0) and np.allclose(y, 0.0)
+
+    # Integer arrays and single positions are taken too
+    x, y = eci2Synodic([0, 2, 0], [1, 0, 0], [0, 1, 0])
+    assert np.allclose(x, 0.0) and np.allclose(y, 2.0)
+
+
 
 if __name__ == "__main__":
 
     # Run all tests
     test_list = [testPrecessionKeepsTheNorthPole, testEclipticPolesKeepTheirSign, \
         testConversionsInvertEachOtherAndStayFinite, testAltAz2RADecBeyondZenithAndAtZenith, \
-        testRaDec2AltAzPolesAndRoundTrip, testCalcSpatialResidualAscendingEarthgrazer]
+        testRaDec2AltAzPolesAndRoundTrip, testCalcSpatialResidualAscendingEarthgrazer, \
+        testGeodeticHeightMatchesTheWMPLConversion, testUnitECEFPointsToTheGroundPoint, \
+        testEciToEcefKeepsTheGroundPointAndRemovesTheRotation, testDynamicalTimeOfAnArrayMatchesEachDate, \
+        testSynodicFrameFollowsTheBody]
 
     for test in test_list:
         test()
