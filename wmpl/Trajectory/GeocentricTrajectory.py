@@ -245,11 +245,7 @@ COHERENCE_LIMIT = LUNAR_HILL_RADIUS
 # Number of points of the observed part among which the lowest one is found
 LOWEST_POINT_SAMPLES = 200
 
-# Lowest height of the previous perigee passage which the object can have come out of (km). With the drag
-#   model of the solver, a passage from an orbit with the apogee at 36,000 or 150,000 km is the last one if it
-#   goes below 75-80 km for K = 0.003 m^2/kg, 80-85 km for K = 0.01, 90-95 km for K = 0.03 and 95-100 km for
-#   K = 0.1. So the satellites and rocket bodies (K of 0.003-0.01) survive passages down to about 80 km, and
-#   they break up at about 78 km. A decaying object passed its previous perigee at 100-200 km
+# Lowest height of the previous perigee passage which the object can have come out of (km)
 SURVIVAL_MIN_HT = 80.0
 
 # Longest time to propagate back for the previous perigee, in osculating periods at the entry interface
@@ -1959,8 +1955,9 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
                 state['passages'].append(state['passage'])
                 state['passage'] = None
 
-        # The span is extended only if no close encounter was found
-        if (t < t_entry - encounter_days*86400.0) and state['minima']:
+        # The span is extended only if no close encounter was found within it
+        if (t < t_entry - encounter_days*86400.0) and any([t_min >= t_entry - encounter_days*86400.0 \
+            for t_min, _ in state['minima']]):
             return 'limit'
 
         return None
@@ -2667,7 +2664,7 @@ def chooseEncounter(encounters):
     # The evidence of the path of each bound, then a path of either bound which reaches the surface of the
     #   Moon is kept, and the last time each path was unbound
     keys = ['close', 'intersects', 'min_lunar_hill', 'days_before_entry', 'earlier_unbound', \
-        'earlier_unbound_days']
+        'earlier_unbound_days', 'closest_lunar_hill']
     encounter['by_bound'] = {enc['bound']: {key: enc.get(key) for key in keys} for enc in encounters}
     encounter['intersects'] = any([enc['intersects'] for enc in encounters])
     encounter['unbound_days'] = {enc['bound']: enc.get('earlier_unbound_days') for enc in encounters}
@@ -5132,8 +5129,8 @@ class GeocentricTrajectory(object):
             'entry_upper': _state(entryBoundState(self.nominal, 'upper')),
             'entry_lower': _state(self.nominal.get('entry_lower')),
             'apogee': _state(self.nominal['apogee']),
-            'last': _state(self.nominal['last']),
-            'lowest': _state(self.nominal['lowest']),
+            'last': _state(self.nominal.get('last')),
+            'lowest': _state(self.nominal.get('lowest')),
             'entry_status': self.nominal['entry_status'],
             'extrapolation': self.nominal['extrapolation'],
             'extrapolation_uncertain': extrapolationUncertain(self.nominal, self.mc_sigma),
@@ -5147,7 +5144,7 @@ class GeocentricTrajectory(object):
             'unbound_fraction_upper': getattr(self, 'unbound_fraction_upper', None),
             'unbound_fraction_first': self.unbound_fraction_first,
             'observed_beg': _state(self.nominal['first']),
-            'observed_end': _state(self.nominal['last']),
+            'observed_end': _state(self.nominal.get('last')),
             'duration': float(np.diff(self.observedTimeRange())[0]),
             'stations': self.stationTable(),
             'rejected_stations': self.rejected_stations,
@@ -5204,10 +5201,14 @@ class GeocentricTrajectory(object):
             "Earth, in km, s, min and rev/day, in the equatorial frame of date.")
         lines.append("")
 
-        lines.append("Status flags")
-        lines.append("------------")
+        # The flags and the interpretation, which a solution of an older version may not have
         groups = [('applies', "Applies:"), ('undetermined', "Undetermined:"), ('does not apply', \
             "Does not apply:")]
+        if rep['flags'] is not None:
+            lines.append("Status flags")
+            lines.append("------------")
+        else:
+            groups = []
         for state, header in groups:
             names = [name for name, flag in rep['flags'].items() if flag['state'] == state]
             lines.append(header + (" none" if not names else ""))
@@ -5233,24 +5234,26 @@ class GeocentricTrajectory(object):
 
             # Why the undetermined ones are not decided, the drivers ranked by how close they are to the
             #   boundary of the decision
-            diagnosis = rep['interpretation'].get('diagnosis')
+            diagnosis = (rep['interpretation'] or {}).get('diagnosis')
             if (state == 'undetermined') and names and (diagnosis is not None):
                 lines += self.diagnosisLines(diagnosis)
-        lines.append("Flags apply if >= {:.0f}% of the MC runs meet the criterion, do not apply if <= " \
-            "{:.0f}%, and are undetermined in between.".format(100*FLAG_APPLIES_FRACTION, \
-            100*FLAG_NOT_FRACTION))
-        if rep['density_mc'] is not None:
-            lines.append("The MC runs of the flags resample the measurements. The lines 'with the " \
-                "density-model uncertainty' give the decision of the runs which also change the shape of " \
-                "the air density profile, which is not used.")
-        lines.append("")
+        if rep['flags'] is not None:
+            lines.append("Flags apply if >= {:.0f}% of the MC runs meet the criterion, do not apply if <= " \
+                "{:.0f}%, and are undetermined in between.".format(100*FLAG_APPLIES_FRACTION, \
+                100*FLAG_NOT_FRACTION))
+            if rep['density_mc'] is not None:
+                lines.append("The MC runs of the flags resample the measurements. The lines 'with the " \
+                    "density-model uncertainty' give the decision of the runs which also change the shape " \
+                    "of the air density profile, which is not used.")
+            lines.append("")
 
         interp = rep['interpretation']
-        lines.append("Interpretation (class: {:s})".format(interp['class']))
-        lines.append("--------------")
-        for line in interp['lines']:
-            lines.append("  " + line)
-        lines.append("")
+        if interp is not None:
+            lines.append("Interpretation (class: {:s})".format(interp['class']))
+            lines.append("--------------")
+            for line in interp['lines']:
+                lines.append("  " + line)
+            lines.append("")
 
         ### Run information ###
 
@@ -5473,6 +5476,8 @@ class GeocentricTrajectory(object):
         for title, epoch in [("Begin point on the trajectory:", 'first'), ("End point on the trajectory:", \
             'last'), ("Lowest point on the trajectory:", 'lowest')]:
             state = rep[epoch]
+            if state is None:
+                continue
             lines.append(title)
             lines.append("  Time     = {:s} UTC".format(state['utc']))
             lines.append("  Lat (+N) = {:s} deg".format(_value("{:>11.6f}", state['lat'], "{:6.4f}", \
@@ -5650,7 +5655,7 @@ class GeocentricTrajectory(object):
         if density is None:
             return []
 
-        sensitivity = rep['interpretation'].get('density')
+        sensitivity = (rep['interpretation'] or {}).get('density')
         lines = ["  With the density-model uncertainty ({:d} of {:d} runs, the density profile shape " \
             "changes by e*(h - h_mid)/20 km, e ~ N(0, {:.2f}), not used for the decisions):".format( \
             density['n_runs'], density['n_requested'], DENSITY_SHAPE_SIGMA)]
@@ -5916,9 +5921,13 @@ class GeocentricTrajectory(object):
         mc_intersects_any = (encounter_mc is not None) and (encounter_mc['intersects_fraction'] > 0)
         if encounter['intersects'] or mc_intersects_any:
             hit_radii, hit_bound = encounter['min_lunar_radii'], encounter.get('bound')
+            if encounter.get('closest_lunar_hill') is not None:
+                hit_radii = encounter['closest_lunar_hill']*LUNAR_HILL_RADIUS/MOON_RADIUS
+
+            # The closest approach of the whole path of the bound which hits the Moon
             for bound, evidence in encounter.get('by_bound', {}).items():
-                if evidence['intersects']:
-                    hit_radii = evidence['min_lunar_hill']*LUNAR_HILL_RADIUS/MOON_RADIUS
+                if evidence['intersects'] and (evidence.get('closest_lunar_hill') is not None):
+                    hit_radii = evidence['closest_lunar_hill']*LUNAR_HILL_RADIUS/MOON_RADIUS
                     hit_bound = bound
                     break
             lines.append("INTERSECTS THE MOON: {:s}, {:.3f} lunar radii{:s}{:s}".format( \
