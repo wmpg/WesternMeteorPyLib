@@ -22,6 +22,7 @@ from wmpl.Config import config
 from wmpl.Trajectory.GeocentricForces import DRAG_TOP_HT, GM_EARTH, J2_EARTH, J4_EARTH, MAX_ALONG_TRACK, \
     OMEGA_EARTH, R_EQ_EARTH, R_MEAN_EARTH, dragAccelerationScalar
 from wmpl.Utils.Math import hermiteInterpolate
+from wmpl.Utils.OSTools import keepSigintHandler
 from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight, jd2DynamicalTimeJDArray
 
 
@@ -643,7 +644,8 @@ class GeocentricPropagator(object):
         velocities = np.zeros((len(times), 3))
         for i, t in enumerate(times):
             if i > 0:
-                sim.integrate(t, exact_finish_time=1)
+                with keepSigintHandler():
+                    sim.integrate(t, exact_finish_time=1)
 
             part = sim.particles[1]
             positions[i] = (part.x, part.y, part.z)
@@ -721,7 +723,8 @@ class GeocentricPropagator(object):
                 return None
 
             t_next = times[-1] + direction*min(step, abs(t_limit - times[-1]))
-            sim.integrate(t_next, exact_finish_time=1)
+            with keepSigintHandler():
+                sim.integrate(t_next, exact_finish_time=1)
 
             part = sim.particles[1]
             times.append(t_next)
@@ -791,7 +794,8 @@ class GeocentricPropagator(object):
             speed = max(np.linalg.norm(velocities[-1]), 1e-3)
             step = min(max(BACKWARD_STEP_FRAC*r/speed, BACKWARD_STEP_MIN), BACKWARD_STEP_MAX)
             t_next = max(times[-1] - step, t_limit)
-            sim.integrate(t_next, exact_finish_time=1)
+            with keepSigintHandler():
+                sim.integrate(t_next, exact_finish_time=1)
 
             part = sim.particles[1]
             times.append(t_next)
