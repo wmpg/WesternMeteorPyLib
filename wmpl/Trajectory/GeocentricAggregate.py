@@ -26,7 +26,6 @@ import html
 import json
 import os
 import time
-import urllib.parse
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -37,7 +36,7 @@ from wmpl.Trajectory.GeocentricTrajectory import ENCOUNTER_N_HILL, ENTRY_INTERFA
     GTO_APOGEE_HT, HILL_RADIUS_EARTH, LEO_APOGEE_HT, LUNAR_HILL_RADIUS, MEO_APOGEE_HT, MOON_DISTANCE, \
     MOON_RADIUS, MOON_REACH, SURVIVAL_MIN_HT, entryBoundState
 from wmpl.Utils.Misc import valueText
-from wmpl.Utils.OSTools import importBasemap, jsonValues, mkdirP, reportVersion, temporaryPath, \
+from wmpl.Utils.OSTools import importBasemap, jsonValues, mkdirP, reportVersion, temporaryPath, urlPath, \
     writeFileAtomic
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import eci2Synodic, eciDateToJ2000, eciJ2000ToDate, jd2Date
@@ -63,7 +62,7 @@ CANDIDATES_FILE = "geocentric_candidates.txt"
 ROWS_CACHE_FILE = "geocentric_rows.json"
 
 # Version of the rows in the cache, changed when the rows change so the cached ones are made again
-ROWS_VERSION = 4
+ROWS_VERSION = 5
 INDEX_FILE = "index.html"
 
 # Minutes between two rebuilds in the auto mode
@@ -124,10 +123,20 @@ def findSolutions(dir_path):
 
     Return:
         [list] Paths of the pickles, sorted.
+
+    Raises:
+        OSError: The folder or one of its subfolders cannot be read, so the list would be incomplete.
     """
 
+    if not os.path.isdir(dir_path):
+        raise OSError("The folder of the solutions {:s} does not exist".format(dir_path))
+
+    # A folder which cannot be read stops the scan, instead of leaving out its solutions
+    def _error(error):
+        raise error
+
     paths = []
-    for root, _, file_names in os.walk(dir_path):
+    for root, _, file_names in os.walk(dir_path, onerror=_error):
         for file_name in file_names:
             if file_name.endswith(PICKLE_SUFFIX) and (not file_name.startswith('.')):
                 paths.append(os.path.join(root, file_name))
@@ -198,6 +207,11 @@ def objectRow(geo_traj, pickle_path, root_dir):
     row['entry_bound'] = getattr(geo_traj, 'entry_bound', 'upper')
     row['speed_entry_lower'] = lower['speed'] if lower is not None else None
     row['speed_entry_upper'] = upper['speed'] if upper is not None else None
+
+    # The margin below the escape speed of each bound, at its own distance from the centre of the Earth
+    for name, state in [('lower', lower), ('upper', upper)]:
+        row['escape_margin_entry_' + name] = None if state is None \
+            else float(np.sqrt(2*GM_EARTH/np.linalg.norm(state['pos'])) - state['speed'])
 
     # The interpretation and the flags, with the fractions of the runs of the measurements and of the density
     #   model
@@ -652,6 +666,23 @@ def apogeeBands(ax, axis='y'):
 
 
 
+def otherBoundMargin(row):
+    """ The margin below the escape speed at the entry interface of the bound of the speed which is not the
+        reported one, at its own distance from the centre of the Earth.
+
+    Arguments:
+        row: [dict] The row of a solution, from objectRow().
+
+    Return:
+        [float] The margin (km/s), or None without the other bound.
+    """
+
+    other = 'upper' if row['entry_bound'] == 'lower' else 'lower'
+
+    return row.get('escape_margin_entry_' + other)
+
+
+
 def plotSpeedApogee(rows, file_path):
     """ The margin of the speed at the entry interface below the escape speed against the apogee distance, in
         m/s and in units of its Monte Carlo spread. The margin decides whether an object is bound and how far
@@ -673,17 +704,15 @@ def plotSpeedApogee(rows, file_path):
         if entry is None:
             continue
 
-        escape = entry['speed'] + entry['escape_margin']
         margin = 1000*entry['escape_margin']
         sigma = 1000*entry['speed_sigma'] if entry['speed_sigma'] else None
         apogee = entry['apogee_dist'] if entry['apogee_dist'] is not None else top
         color = classColor(row['class'])
         marker = 'o' if entry['bound'] else '^'
 
-        other = row['speed_entry_upper'] if row['entry_bound'] == 'lower' else row['speed_entry_lower']
+        other = otherBoundMargin(row)
         if other is not None:
-            axes[0].plot([margin, 1000*(escape - other)], [apogee, apogee], color='0.75', linewidth=0.8, \
-                zorder=2)
+            axes[0].plot([margin, 1000*other], [apogee, apogee], color='0.75', linewidth=0.8, zorder=2)
         axes[0].errorbar(margin, apogee, xerr=sigma, fmt=marker, markersize=4, color=color, elinewidth=0.8, \
             zorder=3)
         if sigma:
@@ -1039,20 +1068,6 @@ def savePlots(root_dir, rows, plots_dir):
 
 
 
-def urlPath(path):
-    """ A relative path as the link of a page: encoded as a URL, keeping the separators, and escaped for HTML.
-
-    Arguments:
-        path: [str] The path.
-
-    Return:
-        [str] The link.
-    """
-
-    return html.escape(urllib.parse.quote(path.replace(os.sep, "/")))
-
-
-
 def indexHtml(rows, summary_files, root_link="..", plot_files=None):
     """ The static page which links the tally, the summaries, the plots and the reports of the candidates.
 
@@ -1212,14 +1227,22 @@ def aggregate(root_dir, summary_dir=None, plots=True, verbose=True):
         verbose: [bool] Print the progress. True by default.
 
     Return:
-        [list] The rows of the objects.
+        [list] The rows of the objects, or None if the solutions could not be scanned, in which case nothing
+            is written and the files of the previous rebuild are kept.
     """
 
     if summary_dir is None:
         summary_dir = os.path.join(root_dir, SUMMARY_DIR)
     mkdirP(summary_dir)
 
-    rows = loadRows(root_dir, cache_path=os.path.join(summary_dir, ROWS_CACHE_FILE), verbose=verbose)
+    # A scan which fails would publish an empty or partial archive, so the previous files are kept
+    try:
+        rows = loadRows(root_dir, cache_path=os.path.join(summary_dir, ROWS_CACHE_FILE), verbose=verbose)
+
+    except OSError as e:
+        print("The geocentric solutions could not be scanned, the summaries are not updated: {:s}".format( \
+            repr(e)))
+        return None
 
     files = writeSummaries(rows, summary_dir)
     # The links to the reports from the summary folder

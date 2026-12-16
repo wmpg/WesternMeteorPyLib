@@ -294,8 +294,8 @@ def testDynamicalTimeOfAnArrayMatchesEachDate():
 
 
 def testSynodicFrameFollowsTheBody():
-    """ In the frame which rotates with a body on a circular orbit, the body is at (1, 0) at all times, a point
-        a quarter of its orbit ahead of it is at (0, 1), and the centre is at the origin.
+    """ In the frame which rotates with a body on a circular orbit, the body is at (1, 0) at all times, a
+        point a quarter of its orbit ahead of it is at (0, 1), and the centre is at the origin.
     """
 
     angles = np.radians([0.0, 40.0, 130.0, 250.0])

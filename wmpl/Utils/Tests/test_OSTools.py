@@ -11,7 +11,7 @@ import os
 
 import numpy as np
 
-from wmpl.Utils.OSTools import jsonValues, reportVersion, temporaryPath, writeFileAtomic
+from wmpl.Utils.OSTools import jsonValues, reportVersion, temporaryPath, urlPath, writeFileAtomic
 
 
 
@@ -54,3 +54,13 @@ def testReportVersionFromTheFooter(tmp_path):
     writeFileAtomic(report_path, "Report\n")
     assert reportVersion(report_path) == "unknown"
     assert reportVersion(str(tmp_path/"none.txt")) == "unknown"
+
+
+
+def testUrlPathEncodesTheLink():
+    """ A path is encoded as a URL, keeping its separators, so a folder with '#' or a space is linked
+        right.
+    """
+
+    assert urlPath("a dir#2/report.txt") == "a%20dir%232/report.txt"
+    assert urlPath(os.path.join("2024", "report.txt")) == "2024/report.txt"

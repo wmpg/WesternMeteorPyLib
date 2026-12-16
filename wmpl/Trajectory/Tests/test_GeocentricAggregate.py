@@ -11,6 +11,8 @@ import copy
 import glob
 import os
 
+import numpy as np
+
 import matplotlib
 matplotlib.use('Agg')
 
@@ -18,8 +20,9 @@ import pytest
 
 from wmpl.Trajectory.GeocentricAggregate import CANDIDATES_FILE, INDEX_FILE, PLOTS, PLOTS_DIR, \
     ROWS_CACHE_FILE, SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, objectRow, \
-    summaryText, urlPath
+    otherBoundMargin, summaryText
 import wmpl.Trajectory.Trajectory as TrajectoryModule
+from wmpl.Trajectory.GeocentricForces import GM_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.Pickling import loadPickle
@@ -199,7 +202,64 @@ def testLinksFromAnotherOutputFolder(solvedRoot, tmp_path):
     # Without plots, the index does not link any
     assert "<img" not in index
 
-    # The daily summary is linked, and the paths are encoded as URLs
+    # The daily summary is linked
     assert "daily/geocentric_summary_daily_" in index
-    assert urlPath("a dir#2/report.txt") == "a%20dir%232/report.txt"
     assert os.path.isfile(os.path.join(output, link))
+
+
+
+def testFailedScanKeepsThePublishedFiles(solvedRoot, tmp_path):
+    """ When the folder of the solutions cannot be scanned, nothing is published and the files of the previous
+        rebuild are kept, instead of an empty archive.
+    """
+
+    output = str(tmp_path/"published")
+    rows = aggregate(solvedRoot, summary_dir=output, plots=False, verbose=False)
+    assert len(rows) == 1
+
+    summary_path = os.path.join(output, "geocentric_summary_all.txt")
+    with open(summary_path) as f:
+        published = f.read()
+
+    # The folder of the solutions is gone, as on an unmounted disk
+    trajectories = os.path.join(solvedRoot, TRAJECTORIES_DIR)
+    moved = trajectories + "_moved"
+    os.rename(trajectories, moved)
+    try:
+        assert aggregate(solvedRoot, summary_dir=output, plots=False, verbose=False) is None
+    finally:
+        os.rename(moved, trajectories)
+
+    with open(summary_path) as f:
+        assert f.read() == published
+
+    # A subfolder which cannot be read stops the scan too
+    if os.geteuid() != 0:
+        day = os.path.dirname(os.path.join(solvedRoot, rows[0]['dir']))
+        os.chmod(day, 0)
+        try:
+            assert aggregate(solvedRoot, summary_dir=output, plots=False, verbose=False) is None
+        finally:
+            os.chmod(day, 0o755)
+
+    with open(summary_path) as f:
+        assert f.read() == published
+
+
+
+def testMarginOfTheOtherBoundAtItsOwnDistance(solvedRoot):
+    """ The margin below the escape speed of the bound which is not reported is the one at its own distance
+        from the centre of the Earth.
+    """
+
+    row = aggregate(solvedRoot, plots=False, verbose=False)[0]
+    geo_traj = loadPickle(*os.path.split(os.path.join(solvedRoot, row['pickle'])))
+
+    other = 'upper' if row['entry_bound'] == 'lower' else 'lower'
+    state = geo_traj.nominal['entry_' + other]
+    escape = np.sqrt(2*GM_EARTH/np.linalg.norm(state['pos']))
+    assert abs(otherBoundMargin(row) - (escape - state['speed'])) < 1e-9
+
+    # Not from the escape speed at the distance of the reported state
+    reported = geo_traj.nominal['entry']
+    assert np.linalg.norm(state['pos']) != np.linalg.norm(reported['pos'])

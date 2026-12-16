@@ -2,9 +2,11 @@
 
 from __future__ import print_function, absolute_import, division
 
+import html
 import os
 import sys
 import errno
+import urllib.parse
 
 import numpy as np
 
@@ -91,6 +93,20 @@ def reportVersion(report_path):
         return "unknown"
 
     return "unknown"
+
+
+
+def urlPath(path):
+    """ A relative path as the link of a page: encoded as a URL, keeping the separators, and escaped for HTML.
+
+    Arguments:
+        path: [str] The path.
+
+    Return:
+        [str] The link.
+    """
+
+    return html.escape(urllib.parse.quote(path.replace(os.sep, "/")))
 
 
 
