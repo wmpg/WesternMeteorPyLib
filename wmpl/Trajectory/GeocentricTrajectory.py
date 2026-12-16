@@ -2196,8 +2196,8 @@ def encounterStatistics(runs, n_total=None):
         n_total = len(runs)
 
     # The closest approach of the whole path of each run, not of its last close encounter
-    dist = np.array([LUNAR_HILL_RADIUS*run['closest_lunar_hill'] if run.get('closest_lunar_hill') is not None \
-        else run['min_distance'] for run in runs])
+    dist = np.array([LUNAR_HILL_RADIUS*run['closest_lunar_hill'] \
+        if run.get('closest_lunar_hill') is not None else run['min_distance'] for run in runs])
     coherent = np.array([run['coherent_days'] for run in runs if run['coherent_days'] is not None])
 
     last = np.array([run['min_distance'] for run in runs])
@@ -5591,8 +5591,8 @@ class GeocentricTrajectory(object):
                     lines.append("INTERSECTS THE MOON: not searched in the nominal solution (MC " \
                         "{:.0f}%)".format(100*encounter_mc['intersects_fraction']))
                 dist = encounter_mc['min_distance']
-                lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} of {:d} " \
-                    "runs searched".format(dist[1], dist[0], dist[2], encounter_mc.get('n_searched', \
+                lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} of " \
+                    "{:d} runs searched".format(dist[1], dist[0], dist[2], encounter_mc.get('n_searched', \
                     encounter_mc['n_runs']), encounter_mc['n_runs']))
             lines.append("")
 
@@ -6034,8 +6034,8 @@ class GeocentricTrajectory(object):
 
         if encounter_mc is not None:
             dist = encounter_mc['min_distance']
-            lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} of {:d} " \
-                "runs searched (the others did not survive their previous perigee passage)".format(dist[1], \
+            lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} of " \
+                "{:d} runs searched (the others did not survive their previous perigee passage)".format(dist[1], \
                 dist[0], dist[2], encounter_mc.get('n_searched', encounter_mc['n_runs']), \
                 encounter_mc['n_runs']))
             if encounter_mc['coherent_days'] is not None:

@@ -848,9 +848,9 @@ def estimateHullOverlapRatio(hull1, hull2, niter=200, volume=False):
 
 
 def circularInterval(angles, ci):
-    """ The confidence interval of angles on one continuous arc: the angles are unwrapped to within pi of their
-        circular mean, which puts the cut of the circle opposite the mean, before the percentiles are taken,
-        so the lower end is below the upper one.
+    """ The confidence interval of angles on one continuous arc: the angles are unwrapped to within pi of
+        their circular mean, which puts the cut of the circle opposite the mean, before the percentiles are
+        taken, so the lower end is below the upper one.
 
     Arguments:
         angles: [array-like] Angles (radians).

@@ -66,9 +66,9 @@ def flybyScenario(offset):
 
 
 def testTableOfTheMoonStaysAccurateOverAYear():
-    """ The table of the Moon over a year long search keeps the Moon within 50 m of the ephemeris, in the fixed
-        axes of the propagation, the frame of date at its time 0. The frame of the date of each position would
-        move the Moon by tens of km over the year, by the precession.
+    """ The table of the Moon over a year long search keeps the Moon within 50 m of the ephemeris, in the
+        fixed axes of the propagation, the frame of date at its time 0. The frame of the date of each position
+        would move the Moon by tens of km over the year, by the precession.
     """
 
     prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
