@@ -8,6 +8,10 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import copy
+import os
+import signal
+import sys
+import time
 
 import numpy as np
 import pytest
@@ -116,6 +120,21 @@ def testEnergyAndAngularMomentumAreConservedWithoutDrag():
     prop_pos, prop_vel = GeocentricPropagator(j4=False).statesAtTimes(pos, vel, 0.0, times, step=1000.0)
     h_z = np.cross(prop_pos, prop_vel)[:, 2]
     assert np.max(np.abs(h_z - h_z[0])) < 1e-9*abs(h_z[0])
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="SIGINT cannot be sent to the own process on Windows")
+def testCtrlCRaisesKeyboardInterruptAfterAPropagation():
+    """ REBOUND installs its own SIGINT handler during an integration, so check that CTRL-C still raises
+        KeyboardInterrupt after a propagation.
+    """
+
+    GeocentricPropagator(harmonics=False).statesAtTimes(np.array([7000.0, 0.0, 0.0]), \
+        np.array([0.0, 6.0, 4.0]), 0.0, np.linspace(0.0, 600.0, 3), step=100.0)
+
+    with pytest.raises(KeyboardInterrupt):
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(2.0)
 
 
 
