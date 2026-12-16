@@ -1812,7 +1812,7 @@ def refineApproach(prop, jd_ref, times, positions, velocities, i):
             speed relative to the Moon (km/s) and the position of the object (km, ECI of date).
     """
 
-    moon, _ = thirdBodyPositionsFast(jd_ref + times[i:i + 1]/86400.0)
+    moon, _ = thirdBodyPositionsFast(jd_ref + times[i:i + 1]/86400.0, frame_jd=jd_ref)
     distance = float(np.linalg.norm(positions[i] - moon[0]))
     jd = jd_ref + times[i]/86400.0
     pos, vel = positions[i], velocities[i]
@@ -1824,7 +1824,7 @@ def refineApproach(prop, jd_ref, times, positions, velocities, i):
         grid = prop.stateGrid(positions[i_beg], velocities[i_beg], times[i_beg], times[i_beg], times[i_end], \
             step=(times[i_end] - times[i_beg])/ENCOUNTER_REFINE_POINTS)
         fine_pos, fine_vel = hermiteInterpolate(grid[0], grid[1], grid[2], fine_t)
-        fine_moon, _ = thirdBodyPositions(jd_ref + fine_t/86400.0)
+        fine_moon, _ = thirdBodyPositions(jd_ref + fine_t/86400.0, frame_jd=jd_ref)
         fine_dist = np.linalg.norm(fine_pos - fine_moon, axis=1)
         k = int(np.argmin(fine_dist))
         if fine_dist[k] < distance:
@@ -1833,8 +1833,8 @@ def refineApproach(prop, jd_ref, times, positions, velocities, i):
             pos, vel = fine_pos[k], fine_vel[k]
 
     # Velocity of the Moon by differences of its positions one second apart
-    moon_before, _ = thirdBodyPositions([jd - 1.0/86400.0])
-    moon_after, _ = thirdBodyPositions([jd + 1.0/86400.0])
+    moon_before, _ = thirdBodyPositions([jd - 1.0/86400.0], frame_jd=jd_ref)
+    moon_after, _ = thirdBodyPositions([jd + 1.0/86400.0], frame_jd=jd_ref)
     moon_vel = (moon_after[0] - moon_before[0])/2.0
 
     return distance, jd, float(np.linalg.norm(vel - moon_vel)), [float(x) for x in pos]
@@ -1942,7 +1942,7 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
         reason = 'one_revolution'
 
     # The distances from the Moon along the stored path
-    moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0)
+    moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0, frame_jd=jd_ref)
     dist = np.linalg.norm(positions - moon, axis=1)
 
     # Whether the object was unbound or beyond three Hill radii of the Earth before, the criterion of a
@@ -2167,7 +2167,7 @@ def captureCriteria(entry, apogee):
 
 
 
-def backwardCapture(capture, encounter, encounter_runs):
+def backwardCapture(capture, encounter, encounter_runs, n_runs=None):
     """ Decide the flag of a temporary capture from the path propagated back from the entry interface: an
         object bound within three Hill radii of the Earth at the entry (the criterion of Granvik et al.
         2012) is flagged as a possible temporarily captured object only if the backward path shows that it
@@ -2178,8 +2178,13 @@ def backwardCapture(capture, encounter, encounter_runs):
     Arguments:
         capture: [dict] The criterion at the entry interface, from captureCriteria().
         encounter: [dict] The nominal backward path, from moonEncounter(), or None if not searched.
-        encounter_runs: [list] The backward paths of the Monte Carlo runs, with whether the state of the run
-            meets the criterion at the entry interface 'capture_met' (see captureState(); True if not given).
+        encounter_runs: [list] The backward paths of the Monte Carlo runs which were searched, with whether
+            the state of the run meets the criterion at the entry interface 'capture_met' (see captureState();
+            True if not given).
+
+    Keyword arguments:
+        n_runs: [int] The number of all successful runs, the runs which were not searched counting as without
+            an earlier unbound path. None by default, in which case it is the number of the runs searched.
 
     Return:
         [dict] The days propagated back 'span_days' and the reason of the stop 'end_reason', whether the
@@ -2198,10 +2203,12 @@ def backwardCapture(capture, encounter, encounter_runs):
 
     # A run counts if its own path was unbound earlier and its own state meets the criterion at the entry
     runs = [run for run in encounter_runs if 'earlier_unbound' in run]
+    out['n_searched'] = len(runs)
     fraction = 1.0 if encounter['earlier_unbound'] else 0.0
     if runs:
-        out['mc_fraction'] = float(np.mean([run['earlier_unbound'] and run.get('capture_met', True) \
-            for run in runs]))
+        n_total = max(n_runs, len(runs)) if n_runs is not None else len(runs)
+        out['mc_fraction'] = float(np.sum([run['earlier_unbound'] and run.get('capture_met', True) \
+            for run in runs])/n_total)
         fraction = out['mc_fraction']
 
     if not capture['met']:
@@ -2307,7 +2314,7 @@ def previousPerigee(fit, t_entry, pos_entry, vel_entry, keep_track=False, drag=T
         out['perigee_change'] = float(passage['a']*(1 - passage['e']) - elem['a']*(1 - elem['e']))
 
     # The closest approach to the Moon on the way back
-    moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0)
+    moon, _ = thirdBodyPositionsFast(jd_ref + times/86400.0, frame_jd=jd_ref)
     dist = np.linalg.norm(positions - moon, axis=1)
     i = int(np.argmin(dist))
     out['moon_distance'] = float(dist[i])
@@ -2567,12 +2574,13 @@ def backwardEncounter(fit, solution, encounter_days, nominal_track=None):
     Return:
         [dict] The result of moonEncounter(), with the bound of the speed it is from 'bound' ('upper' or
             'lower') and the closest approach and its days before the entry from each bound 'bounds', or None
-            without a bound state at the entry interface (an unbound object only passes the Moon by chance).
+            without a bound state at the entry interface (an unbound object only passes the Moon by chance) or
+            with one which cannot be used (see entryReliable()).
     """
 
     bound = analysisBound(solution)
     entry = entryBoundState(solution, bound)
-    if (entry is None) or (not entry['bound']):
+    if (entry is None) or (not entry['bound']) or (not entryReliable(boundView(solution, bound))):
         return None
 
     encounters = [entryEncounter(fit, entry, encounter_days, nominal_track=nominal_track)]
@@ -4692,14 +4700,15 @@ class GeocentricTrajectory(object):
                 self.capture['mc_fraction'] = float(np.mean([captureCriteria(*captureState(res, \
                     res.get('encounter')))['met'] for res in mc_entry]))
 
-            # Whether the object was unbound or beyond three Hill radii on the path back from the entry, in the
-            #   runs whose own state also meets the criterion
+            # Whether the object was unbound or beyond three Hill radii on the path back from the entry, in
+            #   the runs whose own state also meets the criterion
             encounter_runs = []
             for res in self.mc_results:
                 if res.get('encounter') is not None:
                     encounter_runs.append(dict(res['encounter'], capture_met=captureCriteria( \
                         *captureState(res, res['encounter']))['met']))
-            self.capture['backward'] = backwardCapture(self.capture, self.encounter, encounter_runs)
+            self.capture['backward'] = backwardCapture(self.capture, self.encounter, encounter_runs, \
+                n_runs=len(self.mc_results))
 
         # What the object most likely is, and the flags
         self.interpretation, self.flags = interpretSolution(self)
@@ -5415,6 +5424,8 @@ class GeocentricTrajectory(object):
             entry = entryBoundState(self.nominal, analysisBound(self.nominal))
             if (entry is not None) and (not entry['bound']):
                 reason = " (unbound at the entry interface)"
+            elif not entryReliable(self.nominal):
+                reason = " (the state at the entry interface cannot be used, see the extrapolation)"
             if not rep['propagated_back']:
                 reason = " (the object did not survive its previous perigee passage; the closest approach " \
                     "of the last revolution is in the survival test)"
@@ -5761,7 +5772,9 @@ class GeocentricTrajectory(object):
             if backward['earlier_unbound_days'] is not None:
                 text += ", {:.2f} days before the entry".format(backward['earlier_unbound_days'])
             if backward['mc_fraction'] is not None:
-                text += " (MC {:.0f}%)".format(100*backward['mc_fraction'])
+                searched = "" if backward.get('n_searched') is None else ", {:d} searched".format( \
+                    backward['n_searched'])
+                text += " (MC {:.0f}% of all runs{:s})".format(100*backward['mc_fraction'], searched)
             lines.append(text)
             if capture['met'] and (backward['flag'] is None):
                 lines.append("    The nominal path and the Monte Carlo runs disagree, so no flag is given")

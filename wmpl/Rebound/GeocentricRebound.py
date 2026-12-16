@@ -54,13 +54,18 @@ MIN_STEP = 1e-3
 
 
 
-def thirdBodyPositions(jd_arr):
+def thirdBodyPositions(jd_arr, frame_jd=None):
     """ Compute the positions of the Moon and the Sun relative to the Earth from the DE430 ephemeris, in the
         Earth-centred inertial frame of date.
 
     Arguments:
         jd_arr: [ndarray] UTC Julian dates. The ephemeris is evaluated at the dynamical time (see
             jd2DynamicalTimeJDArray()) and rotated to the frame of date at the UTC date.
+
+    Keyword arguments:
+        frame_jd: [float] The Julian date of one frame of date for all positions, as the fixed axes of a
+            propagation from a state at that date. None by default, in which case each position is in the
+            frame of its own date.
 
     Return:
         (moon, sun):
@@ -82,8 +87,9 @@ def thirdBodyPositions(jd_arr):
         emb = jpl_ephem_data[0, 3].compute(jd_dyn)
         sun = jpl_ephem_data[0, 10].compute(jd_dyn)
 
-        moon_list.append(eciJ2000ToDate(jd, np.array(moon - earth)))
-        sun_list.append(eciJ2000ToDate(jd, np.array(sun - emb - earth)))
+        jd_frame = jd if frame_jd is None else frame_jd
+        moon_list.append(eciJ2000ToDate(jd_frame, np.array(moon - earth)))
+        sun_list.append(eciJ2000ToDate(jd_frame, np.array(sun - emb - earth)))
 
     jpl_ephem_data.close()
 
@@ -137,7 +143,7 @@ def compiledForce():
 
 
 
-def thirdBodyPositionsFast(jd_arr):
+def thirdBodyPositionsFast(jd_arr, frame_jd=None):
     """ Compute the positions of the Moon and the Sun relative to the Earth from the DE430 ephemeris, in the
         Earth-centred inertial frame of date, for a long series of Julian dates. The rotation from J2000 to
         the frame of date is computed every THIRD_BODY_ROTATION_INTERVAL days and interpolated linearly
@@ -145,6 +151,10 @@ def thirdBodyPositionsFast(jd_arr):
 
     Arguments:
         jd_arr: [ndarray] UTC Julian dates, see thirdBodyPositions().
+
+    Keyword arguments:
+        frame_jd: [float] The Julian date of one frame of date for all positions, see thirdBodyPositions().
+            None by default.
 
     Return:
         (moon, sun):
@@ -161,6 +171,11 @@ def thirdBodyPositionsFast(jd_arr):
     sun_j2000 = np.atleast_2d((jpl_ephem_data[0, 10].compute(jd_dyn) - jpl_ephem_data[0, 3].compute(jd_dyn) \
         - earth).T)
     jpl_ephem_data.close()
+
+    # All in one frame of date
+    if frame_jd is not None:
+        rot = np.array([eciJ2000ToDate(frame_jd, axis) for axis in np.eye(3)]).T
+        return moon_j2000.dot(rot.T), sun_j2000.dot(rot.T)
 
     # Rotations at regular dates which cover the series
     jd_beg = np.min(jd_arr)
@@ -316,7 +331,8 @@ class GeocentricPropagator(object):
 
 
     def prepareThirdBodies(self, t_min, t_max):
-        """ Tabulate the positions of the Moon and the Sun over the time range of a propagation.
+        """ Tabulate the positions of the Moon and the Sun over the time range of a propagation, in the fixed
+            axes of the propagation, the frame of date at the Julian date of the time 0.
 
         Arguments:
             t_min: [float] Earliest time (s).
@@ -325,7 +341,7 @@ class GeocentricPropagator(object):
 
         step = min(max(THIRD_BODY_STEP, (t_max - t_min)/THIRD_BODY_MAX_POINTS), THIRD_BODY_MAX_STEP)
         times = np.arange(t_min - step, t_max + 2*step, step)
-        moon, sun = thirdBodyPositionsFast(self.jd_ref + times/86400.0)
+        moon, sun = thirdBodyPositionsFast(self.jd_ref + times/86400.0, frame_jd=self.jd_ref)
         self.third_body_table = (times, np.ascontiguousarray(moon), np.ascontiguousarray(sun))
         self.third_body_step = step
 

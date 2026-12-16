@@ -419,10 +419,13 @@ if geo_traj.flags['viable_candidate']['state'] != 'does not apply':
 
 ## Close encounters with the Moon
 
-The fitted state at the entry interface is propagated backward with the tides of the Moon and the Sun (DE430),
-past the previous apogee, to find the close encounters with the Moon. The drag is left out: above 122 km it
-changes the speed of a meteoroid by a few m/s at most, and an earlier perigee passage through the upper air on
-the path back is taken as an error of the path, which in truth passed above the air. The propagation:
+The fitted state at the entry interface is propagated backward with the tides of the Moon and the Sun (DE430,
+in the fixed axes of the propagation, the frame of date at the entry), past the previous apogee, to find the
+close encounters with the Moon. The drag is left out: above 122 km it changes the speed of a meteoroid by a few
+m/s at most, and an earlier perigee passage through the upper air on the path back is taken as an error of the
+path, which in truth passed above the air. A state unbound at the entry interface, or one which cannot be used
+(a long grazing extrapolation, see [What the object is](#what-the-object-is)), is not propagated back. The
+propagation:
 
 - goes on through earlier perigee passages which stay above the survival height (80 km), listed in the report
   (`passages`), and stops at one which goes lower;

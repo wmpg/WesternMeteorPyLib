@@ -66,17 +66,26 @@ def flybyScenario(offset):
 
 
 def testTableOfTheMoonStaysAccurateOverAYear():
-    """ The table of the Moon over a year long search keeps the Moon within 50 m of the ephemeris. """
+    """ The table of the Moon over a year long search keeps the Moon within 50 m of the ephemeris, in the fixed
+        axes of the propagation, the frame of date at its time 0. The frame of the date of each position would
+        move the Moon by tens of km over the year, by the precession.
+    """
 
     prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
     prop.prepareThirdBodies(-365*86400.0, 0.0)
 
     # Compare with the ephemeris at random times between the entries of the table
     t_check = -np.random.default_rng(1).uniform(0.0, 364*86400.0, 50)
-    moon, _ = thirdBodyPositions(JD_MOON + t_check/86400.0)
+    moon, _ = thirdBodyPositions(JD_MOON + t_check/86400.0, frame_jd=JD_MOON)
     errors = [np.linalg.norm(prop.moonAt(t) - pos) for t, pos in zip(t_check, moon)]
 
     assert max(errors) < 0.05
+
+    # A year back, the frame of date of the position and the one of the time 0 differ by the precession
+    moon_fixed, _ = thirdBodyPositions([JD_MOON - 365.0], frame_jd=JD_MOON)
+    moon_of_date, _ = thirdBodyPositions([JD_MOON - 365.0])
+    assert 30.0 < np.linalg.norm(moon_fixed[0] - moon_of_date[0]) < 300.0
+    assert np.linalg.norm(prop.moonAt(-365*86400.0) - moon_fixed[0]) < 0.05
 
 
 
