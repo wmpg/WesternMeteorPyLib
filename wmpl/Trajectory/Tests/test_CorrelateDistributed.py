@@ -48,24 +48,30 @@ class FakeSFTP(object):
         self.put_log = []
 
 
+
     def _p(self, p):
         return localPath(self.root, p)
+
 
 
     def mkdir(self, p):
         os.mkdir(self._p(p))
 
 
+
     def chmod(self, p, m):
         pass
+
 
 
     def listdir(self, p):
         return os.listdir(self._p(p))
 
 
+
     def stat(self, p):
         return os.stat(self._p(p))
+
 
 
     def get(self, rem, local):
@@ -79,6 +85,7 @@ class FakeSFTP(object):
                 fl.write(fr.read())
 
 
+
     def put(self, local, rem):
         self.put_log.append(rem)
         if self.fail_put_substr and (self.fail_put_substr in rem):
@@ -88,17 +95,21 @@ class FakeSFTP(object):
             fw.write(fr.read())
 
 
+
     def open(self, p, mode='r'):
         return open(self._p(p), 'rb' if 'r' in mode else 'wb')
+
 
 
     def remove(self, p):
         os.remove(self._p(p))
 
 
+
     def rename(self, a, b):
         os.makedirs(os.path.dirname(self._p(b)), exist_ok=True)
         os.rename(self._p(a), self._p(b))
+
 
 
     def close(self):
