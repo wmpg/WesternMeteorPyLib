@@ -2936,10 +2936,12 @@ class RMSDataHandle(object):
                     log.info('empty candidate {}'.format(fil))
                     continue
 
-                # Check the date of the event here to make sure its inside the window
+                # Check the date of the event here to make sure its inside the window, using the beginning of
+                #   the window only outside the auto mode, which also solves the older queued candidates
                 pickle_dt = jd2Date(obs_list[0][0].jdt_ref, \
                     dt_obj=True).replace(tzinfo=datetime.timezone.utc)
-                if self.dt_range and pickle_dt > self.dt_range[1]:
+                if self.dt_range and ((pickle_dt > self.dt_range[1]) \
+                    or ((not self.auto_mode) and (pickle_dt < self.dt_range[0]))):
                     log.info('skipping {} as outside date range'.format(fil))
                     continue
 

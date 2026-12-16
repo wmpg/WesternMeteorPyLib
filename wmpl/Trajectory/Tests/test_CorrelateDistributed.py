@@ -5035,6 +5035,50 @@ def testCandidateClaimedByAnotherProcessIsNotLoaded(tmp_path):
 
 
 
+def testExplicitTimeRangeLimitsTheLoadedCandidates(tmp_path):
+    """ A simple-solution process given a time range loads only the queued candidates inside it, while a
+        process in the auto mode also loads the older ones.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+
+    # Queue one candidate before, one inside and one after the time range
+    dt_beg = datetime.datetime(2026, 12, 10, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    dt_end = datetime.datetime(2026, 12, 11, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    old_id = '20261209_120000_000000_CA_12345670'
+    in_id = '20261210_120000_000000_CA_12345671'
+    future_id = '20261211_120000_000000_CA_12345672'
+    _writeFreshCandidate(dh, old_id, dt_beg - datetime.timedelta(hours=12), ['CA0001', 'CA0002'])
+    _writeFreshCandidate(dh, in_id, dt_beg + datetime.timedelta(hours=12), ['CA0001', 'CA0002'])
+    _writeFreshCandidate(dh, future_id, dt_end + datetime.timedelta(hours=12), ['CA0001', 'CA0002'])
+
+    # Only the candidate inside the given time range is loaded and claimed
+    dh.auto_mode = None
+    dh.dt_range = [dt_beg, dt_end]
+    loaded = dh.loadCandidates()
+
+    assert len(loaded) == 1
+    assert dh.loaded_cand_files == {0: in_id + '.pickle'}
+    assert dh.candidate_db.isBeingProcessed(in_id) is True
+    assert dh.candidate_db.isBeingProcessed(old_id) is False
+    assert dh.candidate_db.isBeingProcessed(future_id) is False
+
+    # The auto mode also solves the older candidates left in the queue
+    dh.auto_mode = 5.0
+    loaded = dh.loadCandidates()
+
+    assert len(loaded) == 1
+    assert dh.loaded_cand_files == {0: old_id + '.pickle'}
+    assert dh.candidate_db.isBeingProcessed(old_id) is True
+    assert dh.candidate_db.isBeingProcessed(future_id) is False
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testSolverAndCandidateFinderDoNotSolveACandidateTwice(tmp_path):
     """ When a solver takes a candidate file before the candidate finder has written its row, the finder's
         later row does not release the claim, and the candidate is not loaded a second time.
