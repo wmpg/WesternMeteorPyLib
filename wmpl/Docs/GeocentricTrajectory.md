@@ -480,18 +480,24 @@ determined by the measurements.
 
 In the pickle, `geo_traj.encounter` has the nominal last close encounter, or the closest approach without one
 (`min_distance` in km, `min_lunar_radii`, `min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, the
-position of the object then `position`, `close`, `n_close`), the closest approach of the whole path (`closest_lunar_hill`, `closest_days_before_entry`),
-`intersects`, `span_days`, `end_reason`, `passages`, the bound it is from (`bound`) and the closest approach from
-each bound (`bounds`), and
-`geo_traj.encounter_mc` the Monte Carlo statistics (`close_fraction`, `intersects_fraction`, `min_distance` as the
-16th, 50th and 84th percentiles, `coherent_days`), so a script can select the objects from many pickles:
+position of the object then `position`, `close`, `n_close`), the closest approach of the whole path
+(`closest_lunar_hill`, `closest_days_before_entry`), `intersects` (the path of either bound reaches the Moon),
+`span_days`, `end_reason`, `passages`, the bound it is from (`bound`), the closest approach from each bound
+(`bounds`) and the last unbound time of the path of each bound (`unbound_days`); it is None for an object which
+did not survive its previous perigee passage or is unbound at the entry interface. `geo_traj.encounter_mc` has
+the Monte Carlo statistics (`close_fraction` and `intersects_fraction` of all runs, the runs which were not
+searched counting as without one, `n_runs`, `n_searched`, `min_distance` as the 16th, 50th and 84th percentiles,
+`coherent_days`), so a script can select the objects from many pickles:
 
 ```python
 from wmpl.Utils.Pickling import loadPickle
 
 geo_traj = loadPickle(dir_path, file_name)
-if geo_traj.encounter['close'] or (geo_traj.encounter_mc and geo_traj.encounter_mc['close_fraction'] > 0.5):
-    print(file_name, geo_traj.encounter['min_lunar_hill'])
+nominal_close = (geo_traj.encounter is not None) and geo_traj.encounter['close']
+mc_close = (geo_traj.encounter_mc is not None) and (geo_traj.encounter_mc['close_fraction'] > 0.5)
+if nominal_close or mc_close:
+    print(file_name, geo_traj.encounter['min_lunar_hill'] if nominal_close else None, \
+        geo_traj.encounter_mc['close_fraction'] if geo_traj.encounter_mc else None)
 ```
 
 The backward run uses the tides in Python, as the compiled force has no tides. It takes about a second

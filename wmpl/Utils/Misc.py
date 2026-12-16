@@ -78,3 +78,25 @@ def valueFormat(value_format, value, unc_format, unc, std_name, multi=None, deg=
 
 
     return ret_str
+
+
+
+def spreadText(value, sigma, value_format):
+    """ A value with its standard deviation, when there is one, in the same format.
+
+    Arguments:
+        value: [float] The value, or None.
+        sigma: [float] The standard deviation, or None.
+        value_format: [str] The format of both, e.g. "{:.3f}".
+
+    Return:
+        [str] The text, e.g. "11.071 +/- 0.034", or "None" without a value.
+    """
+
+    if value is None:
+        return "None"
+
+    if sigma is None:
+        return value_format.format(value)
+
+    return (value_format + " +/- " + value_format).format(value, sigma)

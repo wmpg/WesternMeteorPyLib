@@ -146,6 +146,18 @@ def testRulesOfTheInterpretation():
     survival['bound'] = 'upper'
     assert classifySolution(solution, True)['class'] == 'natural_capture'
 
+    # The approach on the path of the survival test is compared with the last unbound time of the path of the
+    #   same bound of the speed
+    survival = _survival(1000.0, lunar_close=True, moon_hill=0.5)
+    survival['moon_days'] = 20.0
+    survival['bound'] = 'upper'
+    encounter = {'intersects': False, 'close': False, 'min_lunar_hill': 5.0, 'days_before_entry': 20.0, \
+        'earlier_unbound': True, 'earlier_unbound_days': 30.0, 'bound': 'lower', \
+        'unbound_days': {'upper': 15.0, 'lower': 30.0}}
+    assert classified(far, far, survival, encounter=encounter)['class'] != 'lunar_ejecta'
+    survival['bound'] = 'lower'
+    assert classified(far, far, survival, encounter=encounter)['class'] == 'lunar_ejecta'
+
     # The same when the approach within a lunar Hill radius is on the path of the survival test
     survival = _survival(1000.0, lunar_close=True, moon_hill=0.5)
     survival['moon_days'] = 60.0

@@ -33,7 +33,7 @@ from wmpl.Rebound.REBOUND import HILL_RADII_AU
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH, AtmosphereProfile
 from wmpl.Trajectory.Trajectory import measurementTypeText, reportFooter
 from wmpl.Utils.Math import boundaryDistance, hermiteInterpolate, percentileSigma, rotationMatrixZ
-from wmpl.Utils.Misc import valueFormat
+from wmpl.Utils.Misc import spreadText, valueFormat
 from wmpl.Utils.OSTools import mkdirP
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.PlotMap import GroundMap
@@ -1723,8 +1723,9 @@ def monteCarloRun(args):
         if (encounter is not None) and (quantities['entry'] is not None) and propagated_back:
             encounter_days, nominal_track = encounter
             run_encounter = backwardEncounter(fit, quantities, encounter_days, nominal_track=nominal_track)
-            del run_encounter['track']
-            quantities['encounter'] = run_encounter
+            if run_encounter is not None:
+                del run_encounter['track']
+                quantities['encounter'] = run_encounter
 
         return quantities
 
@@ -2177,7 +2178,8 @@ def backwardCapture(capture, encounter, encounter_runs):
     Arguments:
         capture: [dict] The criterion at the entry interface, from captureCriteria().
         encounter: [dict] The nominal backward path, from moonEncounter(), or None if not searched.
-        encounter_runs: [list] The backward paths of the Monte Carlo runs.
+        encounter_runs: [list] The backward paths of the Monte Carlo runs, with whether the state of the run
+            meets the criterion at the entry interface 'capture_met' (see captureState(); True if not given).
 
     Return:
         [dict] The days propagated back 'span_days' and the reason of the stop 'end_reason', whether the
@@ -2194,10 +2196,12 @@ def backwardCapture(capture, encounter, encounter_runs):
         'earlier_unbound': encounter['earlier_unbound'], \
         'earlier_unbound_days': encounter['earlier_unbound_days'], 'mc_fraction': None, 'flag': None}
 
+    # A run counts if its own path was unbound earlier and its own state meets the criterion at the entry
     runs = [run for run in encounter_runs if 'earlier_unbound' in run]
     fraction = 1.0 if encounter['earlier_unbound'] else 0.0
     if runs:
-        out['mc_fraction'] = float(np.mean([run['earlier_unbound'] for run in runs]))
+        out['mc_fraction'] = float(np.mean([run['earlier_unbound'] and run.get('capture_met', True) \
+            for run in runs]))
         fraction = out['mc_fraction']
 
     if not capture['met']:
@@ -2563,12 +2567,12 @@ def backwardEncounter(fit, solution, encounter_days, nominal_track=None):
     Return:
         [dict] The result of moonEncounter(), with the bound of the speed it is from 'bound' ('upper' or
             'lower') and the closest approach and its days before the entry from each bound 'bounds', or None
-            without a state at the entry interface.
+            without a bound state at the entry interface (an unbound object only passes the Moon by chance).
     """
 
     bound = analysisBound(solution)
     entry = entryBoundState(solution, bound)
-    if entry is None:
+    if (entry is None) or (not entry['bound']):
         return None
 
     encounters = [entryEncounter(fit, entry, encounter_days, nominal_track=nominal_track)]
@@ -2593,8 +2597,9 @@ def chooseEncounter(encounters):
 
     Return:
         [dict] The chosen one, with the closest approach (lunar Hill radii), its days before the entry,
-            whether it is close and the reason of the stop of each bound 'bounds', and 'intersects' True if
-            the path of either bound reaches the surface of the Moon.
+            whether it is close and the reason of the stop of each bound 'bounds', 'intersects' True if the
+            path of either bound reaches the surface of the Moon, and the days before the entry when the path
+            of each bound was last unbound 'unbound_days' (None if it was not).
     """
 
     bounds = {enc['bound']: (enc['min_lunar_hill'], enc['days_before_entry'], enc['close'], \
@@ -2604,8 +2609,10 @@ def chooseEncounter(encounters):
     encounter = min(close, key=lambda enc: enc['days_before_entry']) if close else encounters[0]
     encounter['bounds'] = bounds
 
-    # A path of either bound which reaches the surface of the Moon is kept
+    # A path of either bound which reaches the surface of the Moon is kept, and the last time each path
+    #   was unbound
     encounter['intersects'] = any([enc['intersects'] for enc in encounters])
+    encounter['unbound_days'] = {enc['bound']: enc.get('earlier_unbound_days') for enc in encounters}
 
     return encounter
 
@@ -2839,8 +2846,12 @@ def classifySolution(solution, geocentric, artificial=True):
 
     # A close encounter after the arrival from beyond three Hill radii, on the path of the survival test
     #   which ends at the arrival, or on the longer backward path, and more recent than the time the longer
-    #   path was last unbound
-    unbound_days = encounter.get('earlier_unbound_days') if encounter is not None else None
+    #   path of the same bound of the speed was last unbound
+    unbound_days = None
+    if encounter is not None:
+        unbound_days = encounter.get('earlier_unbound_days')
+        if (survival is not None) and ('unbound_days' in encounter):
+            unbound_days = encounter['unbound_days'].get(survival.get('bound', 'upper'), unbound_days)
     recent = (survival is not None) and (survival['moon_lunar_hill'] < ENCOUNTER_PRIORITY_N_HILL) \
         and ((unbound_days is None) or (survival['moon_days'] < unbound_days))
     if (encounter is not None) and encounter['close'] \
@@ -3004,19 +3015,6 @@ def boundState(fraction_lower, fraction_upper):
         return state_lower, False
 
     return 'undetermined', True
-
-
-
-def spreadText(value, sigma, fmt):
-    """ A value with its Monte Carlo standard deviation, when there is one. """
-
-    if value is None:
-        return "None"
-
-    if sigma is None:
-        return fmt.format(value)
-
-    return (fmt + " +/- " + fmt).format(value, sigma)
 
 
 
@@ -4694,9 +4692,14 @@ class GeocentricTrajectory(object):
                 self.capture['mc_fraction'] = float(np.mean([captureCriteria(*captureState(res, \
                     res.get('encounter')))['met'] for res in mc_entry]))
 
-            # Whether the object was unbound or beyond three Hill radii on the path back from the entry
-            self.capture['backward'] = backwardCapture(self.capture, self.encounter, \
-                [res['encounter'] for res in self.mc_results if 'encounter' in res])
+            # Whether the object was unbound or beyond three Hill radii on the path back from the entry, in the
+            #   runs whose own state also meets the criterion
+            encounter_runs = []
+            for res in self.mc_results:
+                if res.get('encounter') is not None:
+                    encounter_runs.append(dict(res['encounter'], capture_met=captureCriteria( \
+                        *captureState(res, res['encounter']))['met']))
+            self.capture['backward'] = backwardCapture(self.capture, self.encounter, encounter_runs)
 
         # What the object most likely is, and the flags
         self.interpretation, self.flags = interpretSolution(self)
@@ -5409,6 +5412,9 @@ class GeocentricTrajectory(object):
             lines.append("")
         else:
             reason = ""
+            entry = entryBoundState(self.nominal, analysisBound(self.nominal))
+            if (entry is not None) and (not entry['bound']):
+                reason = " (unbound at the entry interface)"
             if not rep['propagated_back']:
                 reason = " (the object did not survive its previous perigee passage; the closest approach " \
                     "of the last revolution is in the survival test)"

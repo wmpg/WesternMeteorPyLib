@@ -11,8 +11,8 @@ import numpy as np
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions, thirdBodyPositionsFast
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH, LUNAR_HILL_RADIUS, \
-    MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, chooseEncounter, earlierUnbound, \
-    encounterStatistics, moonEncounter
+    MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, backwardEncounter, chooseEncounter, \
+    earlierUnbound, encounterStatistics, moonEncounter, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, moonState, \
     observeReentry, propagatorFit
 from wmpl.Utils.TrajConversions import geodeticHeight, jd2DynamicalTimeJDArray
@@ -243,6 +243,11 @@ def testCaptureFlagNeedsAnEarlierUnboundPath():
     assert backwardCapture({'met': False}, _path(True), [])['flag'] is None
     assert backwardCapture(met, None, []) is None
 
+    # The runs whose own state does not meet the criterion at the entry do not count
+    runs = [dict(_path(True), capture_met=False)]*4
+    assert backwardCapture(met, _path(True), runs)['mc_fraction'] == 0.0
+    assert backwardCapture(met, _path(True), runs)['flag'] is None
+
 
 
 def testEarlierUnboundCountsOnlyThePathAboveTheAir():
@@ -314,6 +319,19 @@ def testTheLastCloseEncounterOfEitherBoundIsChosen():
     hit['intersects'] = True
     chosen = chooseEncounter([_path('upper', 2.5, 4.0), hit])
     assert (chosen['bound'] == 'upper') and chosen['intersects']
+
+
+
+def testUnboundStateHasNoPathBack():
+    """ The path back to the Moon is not searched from a state at the entry interface unbound under both
+        bounds of the speed, as an unbound object only passes the Moon by chance.
+    """
+
+    pos = np.array([6378.137 + 122.0, 0.0, 0.0])
+    unbound = stateQuantities(pos, np.array([-1.0, 11.5, 0.0]), JD_MOON)
+    solution = {'entry': unbound, 'entry_upper': unbound, 'entry_lower': unbound}
+
+    assert backwardEncounter(None, solution, 10.0) is None
 
 
 
