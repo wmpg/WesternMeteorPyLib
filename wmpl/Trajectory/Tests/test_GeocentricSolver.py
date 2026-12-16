@@ -299,6 +299,9 @@ def testCommandLinePickleLoadsInAnotherScript(tmp_path):
     text = older.reportText()
     assert text.startswith("GEOCENTRIC TRAJECTORY SOLUTION") and ("Status flags" not in text)
 
+    # And its plots
+    assert len(older.savePlots(str(tmp_path/"older"), "older")) > 0
+
 
 
 def testReportFooterHasTheVersionFromAnyFolder(tmp_path, monkeypatch):

@@ -210,9 +210,7 @@ LUNAR_HILL_RADIUS = HILL_RADII_AU['Luna']*AU_KM
 # A close encounter with the Moon is a passage within this many of its Hill radii, as in wmpl.Rebound.REBOUND
 ENCOUNTER_N_HILL = 3.0
 
-# Time to propagate back to search for close encounters (days), if one was found by then. Temporarily
-#   captured objects stay bound to the Earth for about 9 months on average (Granvik et al. 2012), and the
-#   chaos of repeated lunar encounters makes the path uncertain long before a year
+# Time to propagate back to search for close encounters if one was found by then (days)
 ENCOUNTER_DAYS = 365.0
 
 # Without a close encounter by ENCOUNTER_DAYS, the search goes on to this many times that, as lunar ejecta
@@ -1724,6 +1722,7 @@ def monteCarloRun(args):
         #   run
         _, t_last = observedTimes(measurements, fit.unpack(fit.params)[3])
         quantities = solutionQuantities(fit, find_apogee=False, t_first=t_first, t_last=t_last)
+        quantities['seed'] = seed
 
         # The survival test of the previous perigee passage
         if survival and (quantities['entry'] is not None):
@@ -2168,6 +2167,27 @@ def entryEncounter(fit, entry, encounter_days, nominal_track=None):
 
 
 
+def closestDistance(encounter):
+    """ The closest approach to the Moon of the whole path back of a solution, of the paths of both bounds of
+        the speed at the entry interface when both were searched.
+
+    Arguments:
+        encounter: [dict] The path back, from backwardEncounter().
+
+    Return:
+        [float] The distance from the centre of the Moon (km).
+    """
+
+    hills = [encounter.get('closest_lunar_hill')] + [evidence.get('closest_lunar_hill') for evidence \
+        in encounter.get('by_bound', {}).values()]
+    hills = [hill for hill in hills if hill is not None]
+    if not hills:
+        return encounter['min_distance']
+
+    return LUNAR_HILL_RADIUS*min(hills)
+
+
+
 def encounterStatistics(runs, n_total=None):
     """ The close encounters of the Monte Carlo runs.
 
@@ -2195,9 +2215,9 @@ def encounterStatistics(runs, n_total=None):
     if n_total is None:
         n_total = len(runs)
 
-    # The closest approach of the whole path of each run, not of its last close encounter
-    dist = np.array([LUNAR_HILL_RADIUS*run['closest_lunar_hill'] \
-        if run.get('closest_lunar_hill') is not None else run['min_distance'] for run in runs])
+    # The closest approach of the whole path of each run, not of its last close encounter, and of the paths
+    #   of both bounds of the speed
+    dist = np.array([closestDistance(run) for run in runs])
     coherent = np.array([run['coherent_days'] for run in runs if run['coherent_days'] is not None])
 
     last = np.array([run['min_distance'] for run in runs])
@@ -3846,6 +3866,31 @@ def interpretSolution(geo_traj):
 
 
 
+def matchedRuns(measurement_runs, density_runs):
+    """ The Monte Carlo runs of the measurements and of the density model of the seeds for which both
+        succeeded, so the two differ only by the error of the density shape and not by the sampling. The runs
+        of an older version without seeds are all kept.
+
+    Arguments:
+        measurement_runs: [list] The runs of the measurements, from monteCarloRun().
+        density_runs: [list] The runs of the density model.
+
+    Return:
+        (measurement_runs, density_runs): [list] The matched runs, in the same order of the seeds.
+    """
+
+    if any([res.get('seed') is None for res in measurement_runs + density_runs]):
+        return measurement_runs, density_runs
+
+    common = set([res['seed'] for res in measurement_runs]) & set([res['seed'] for res in density_runs])
+    measurement = sorted([res for res in measurement_runs if res['seed'] in common], \
+        key=lambda res: res['seed'])
+    density = sorted([res for res in density_runs if res['seed'] in common], key=lambda res: res['seed'])
+
+    return measurement, density
+
+
+
 def densityState(fraction, applies_fraction=FLAG_APPLIES_FRACTION):
     """ The state of a flag from the fraction of the runs which meet its criterion, for a flag which applies
         at or above applies_fraction, see flagState().
@@ -3861,7 +3906,8 @@ def densityState(fraction, applies_fraction=FLAG_APPLIES_FRACTION):
 def densitySensitivity(geo_traj, nom_class, flags):
     """ The decisions of the class and of the flags with the Monte Carlo runs of the density model, which
         also change the shape of the air density profile (see GeocentricTrajectory.monteCarlo()), next to the
-        decisions of the runs of the measurements, which are the ones used.
+        decisions of the runs of the measurements, which are the ones used. The two are compared on the seeds
+        for which both runs succeeded (see matchedRuns()), so the difference is not from the sampling.
 
     Arguments:
         geo_traj: [GeocentricTrajectory] The solved trajectory.
@@ -3869,9 +3915,9 @@ def densitySensitivity(geo_traj, nom_class, flags):
         flags: [dict] The flags decided on the runs of the measurements, from interpretSolution().
 
     Return:
-        [dict] The number of runs 'n_runs', the fractions of the classes 'class_fractions' (under the lower
-            bound of the speed at the entry interface), the fraction of the nominal class under each bound
-            'class_fraction' and 'class_fraction_upper' and whether the class would be undetermined
+        [dict] The number of matched runs 'n_runs', the fractions of the classes 'class_fractions' (under the
+            lower bound of the speed at the entry interface), the fraction of the nominal class under each
+            bound 'class_fraction' and 'class_fraction_upper' and whether the class would be undetermined
             'class_undetermined', the fractions of the runs bound at the first observed point
             'bound_fraction_first' and at the entry interface under each bound 'bound_fraction_entry' and
             'bound_fraction_entry_upper', the flags 'flags' (by name: 'mc_fraction', None for the flags
@@ -3880,72 +3926,86 @@ def densitySensitivity(geo_traj, nom_class, flags):
     """
 
     density = geo_traj.density_mc
-    results = geo_traj.mc_results_density
-    if (density is None) or (not results):
+    if (density is None) or (not geo_traj.mc_results_density):
+        return None
+
+    # The runs of the seeds for which both succeeded
+    measurement_runs, density_runs = matchedRuns(geo_traj.mc_results, geo_traj.mc_results_density)
+    if not density_runs:
         return None
 
     routing = geo_traj.routing
     first = geo_traj.nominal['first']
-    decisions = [boundDecisions(res, runGeocentric(res, 'lower'), runGeocentric(res, 'upper')) \
-        for res in results]
-    runs = [lower for lower, _, _ in decisions]
-    runs_upper = [upper for _, upper, _ in decisions]
 
-    out = {'n_runs': len(runs), 'class_fractions': {name: float(np.mean([run['class'] == name \
-        for run in runs])) for name in INTERPRETATION_CLASSES}, \
-        'bound_fraction_first': 1.0 - density['unbound_fraction_first'], \
-        'bound_fraction_entry': 1.0 - density['unbound_fraction'], 'flags': {}}
-    out['class_fraction'] = out['class_fractions'][nom_class]
-    out['class_fraction_upper'] = float(np.mean([run['class'] == nom_class for run in runs_upper]))
-    out['class_undetermined'] = (nom_class != 'heliocentric') and (min(out['class_fraction'], \
-        out['class_fraction_upper']) < SURVIVAL_AGREEMENT)
-    out['bound_fraction_entry_upper'] = None
-    if density.get('unbound_fraction_upper') is not None:
-        out['bound_fraction_entry_upper'] = 1.0 - density['unbound_fraction_upper']
+    def _decisions(results):
 
-    speed_sigma = density['sigma'].get('entry', {}).get('speed')
+        stats = monteCarloStatistics(results, geo_traj.nominal, False, False)
+        decisions = [boundDecisions(res, runGeocentric(res, 'lower'), runGeocentric(res, 'upper')) \
+            for res in results]
+        runs = [lower for lower, _, _ in decisions]
+        runs_upper = [upper for _, upper, _ in decisions]
 
-    for name in flags:
+        out = {'n_runs': len(runs), 'class_fractions': {name: float(np.mean([run['class'] == name \
+            for run in runs])) for name in INTERPRETATION_CLASSES}, \
+            'bound_fraction_first': 1.0 - stats['unbound_fraction_first'], \
+            'bound_fraction_entry': 1.0 - stats['unbound_fraction'], \
+            'bound_fraction_entry_upper': 1.0 - stats['unbound_fraction_upper'], 'flags': {}, \
+            'sigma': stats['sigma']}
+        out['class_fraction'] = out['class_fractions'][nom_class]
+        out['class_fraction_upper'] = float(np.mean([run['class'] == nom_class for run in runs_upper]))
+        out['class_undetermined'] = (nom_class != 'heliocentric') and (min(out['class_fraction'], \
+            out['class_fraction_upper']) < SURVIVAL_AGREEMENT)
 
-        fraction, state = None, None
-        if name in runs[0]['criteria']:
-            fraction = float(np.mean([run['criteria'][name] for run in runs]))
-            state, _ = boundState(fraction, float(np.mean([run['criteria'][name] for run in runs_upper])))
+        speed_sigma = stats['sigma'].get('entry', {}).get('speed')
 
-            # The global spread of the speed also makes the extrapolation uncertain
-            if (name == 'extrapolation_uncertain') and (speed_sigma is not None) \
-                and (speed_sigma > EXTRAPOLATION_MAX_SPEED_SIGMA):
-                state = 'applies'
+        for name in flags:
 
-        elif (name == 'heliocentric_possible') and routing['geocentric'] \
-            and (out['bound_fraction_entry_upper'] is not None):
-            fraction = 1.0 - out['bound_fraction_entry_upper']
-            state = densityState(fraction, applies_fraction=FLAG_NOT_FRACTION)
+            fraction, state = None, None
+            if name in runs[0]['criteria']:
+                fraction = float(np.mean([run['criteria'][name] for run in runs]))
+                state, _ = boundState(fraction, float(np.mean([run['criteria'][name] for run in runs_upper])))
 
-        elif (name == 'geocentric_possible') and (not routing['geocentric']):
-            fraction = max(out['bound_fraction_entry'], out['bound_fraction_first'] if not first['bound'] \
-                else 0.0)
-            state = densityState(fraction, applies_fraction=FLAG_NOT_FRACTION)
+                # The global spread of the speed also makes the extrapolation uncertain
+                if (name == 'extrapolation_uncertain') and (speed_sigma is not None) \
+                    and (speed_sigma > EXTRAPOLATION_MAX_SPEED_SIGMA):
+                    state = 'applies'
 
-        elif name == 'poorly_constrained':
-            state = 'applies' if routing['geocentric'] and ((out['bound_fraction_entry'] \
-                < CONSTRAINED_BOUND_FRACTION) or ((speed_sigma is not None) \
-                and (speed_sigma > CONSTRAINED_SPEED_SIGMA))) else 'does not apply'
+            elif (name == 'heliocentric_possible') and routing['geocentric']:
+                fraction = 1.0 - out['bound_fraction_entry_upper']
+                state = densityState(fraction, applies_fraction=FLAG_NOT_FRACTION)
 
-        if state is None:
-            continue
+            elif (name == 'geocentric_possible') and (not routing['geocentric']):
+                fraction = max(out['bound_fraction_entry'], out['bound_fraction_first'] \
+                    if not first['bound'] else 0.0)
+                state = densityState(fraction, applies_fraction=FLAG_NOT_FRACTION)
 
+            elif name == 'poorly_constrained':
+                state = 'applies' if routing['geocentric'] and ((out['bound_fraction_entry'] \
+                    < CONSTRAINED_BOUND_FRACTION) or ((speed_sigma is not None) \
+                    and (speed_sigma > CONSTRAINED_SPEED_SIGMA))) else 'does not apply'
+
+            if state is not None:
+                out['flags'][name] = {'mc_fraction': fraction, 'state': state}
+
+        return out
+
+    # The decisions of the density model, compared with those of the measurements on the same seeds
+    out = _decisions(density_runs)
+    matched = _decisions(measurement_runs) if measurement_runs else None
+    for name, flag in out['flags'].items():
+
+        compared = flags[name]['state'] if matched is None else matched['flags'].get(name, {}).get('state')
         text = "with the density-model uncertainty: "
-        if fraction is not None:
-            text += "{:.0f}% of the runs, ".format(100*fraction)
-        if state == flags[name]['state']:
+        if flag['mc_fraction'] is not None:
+            text += "{:.0f}% of the runs, ".format(100*flag['mc_fraction'])
+        if flag['state'] == compared:
             text += "the same decision"
         else:
-            text += "the decision would be: {:s}".format(state)
+            text += "the decision would be: {:s}".format(flag['state'])
+        flag['text'] = text
 
-        out['flags'][name] = {'mc_fraction': fraction, 'state': state, 'text': text}
-
-    # The spreads of the key quantities with and without the density model
+    # The spreads of the key quantities with and without the density model, on the same seeds
+    sigma_measurements = matched['sigma'] if matched is not None else geo_traj.mc_sigma
     out['quantities'] = []
     for name, epoch, key, label, unit, scale in [ \
         ('speed_entry', 'entry', 'speed', "speed at {:.0f} km".format(ENTRY_INTERFACE_HT), "m/s", 1000.0), \
@@ -3955,13 +4015,15 @@ def densitySensitivity(geo_traj, nom_class, flags):
         ('apogee_entry', 'entry', 'apogee_ht', "apogee at {:.0f} km".format(ENTRY_INTERFACE_HT), "km", 1.0), \
         ('apogee_previous', 'apogee', 'apogee_ht', "apogee at the previous apogee", "km", 1.0)]:
 
-        sigma = geo_traj.mc_sigma.get(epoch, {}).get(key)
-        sigma_density = density['sigma'].get(epoch, {}).get(key)
+        sigma = sigma_measurements.get(epoch, {}).get(key)
+        sigma_density = out['sigma'].get(epoch, {}).get(key)
         if (sigma is None) and (sigma_density is None):
             continue
 
         out['quantities'].append({'name': name, 'label': label, 'unit': unit, 'scale': scale, \
             'sigma': sigma, 'sigma_density': sigma_density})
+
+    del out['sigma']
 
     return out
 
@@ -6082,7 +6144,11 @@ class GeocentricTrajectory(object):
         t_first = (self.nominal['first']['jd'] - self.measurements.jd_ref)*86400.0
         pos0, vel0, _, _ = self.fit.unpack(self.fit.params)
         prop = self.fit.propagator(self.fit.params)
-        t_last = (self.nominal['last']['jd'] - self.measurements.jd_ref)*86400.0
+        # The last observed point, which a solution of an older version may not have
+        if self.nominal.get('last') is not None:
+            t_last = (self.nominal['last']['jd'] - self.measurements.jd_ref)*86400.0
+        else:
+            t_last = self.observedTimeRange()[1]
         model_t = np.linspace(t_first, t_last, 300)
         model_pos, model_vel = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, model_t)
         model_speed = np.linalg.norm(model_vel, axis=1)
