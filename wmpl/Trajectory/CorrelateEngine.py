@@ -1613,6 +1613,8 @@ class TrajectoryCorrelator(object):
 
             qc_max = np.degrees(max([entry[2].conv_angle for entry in matched_observations]))
             if qc_max < self.traj_constraints.min_qc:
+                log.info("Long pass candidate {:s}: convergence angle too small, {:.1f} deg".format(key, \
+                    qc_max))
                 tried[key] = time.time()
                 continue
 
