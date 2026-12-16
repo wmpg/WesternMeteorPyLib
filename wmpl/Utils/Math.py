@@ -847,6 +847,28 @@ def estimateHullOverlapRatio(hull1, hull2, niter=200, volume=False):
 ##############################################################################################################
 
 
+def circularInterval(angles, ci):
+    """ The confidence interval of angles on one continuous arc: the angles are unwrapped to within pi of
+        their circular mean, which puts the cut of the circle opposite the mean, before the percentiles are
+        taken, so the lower end is below the upper one.
+
+    Arguments:
+        angles: [array-like] Angles (radians).
+        ci: [float] Confidence interval, e.g. 95 (%).
+
+    Return:
+        (lower, upper): [float] The ends of the interval (radians), within pi of the circular mean.
+    """
+
+    angles = np.asarray(angles, dtype=float)
+    mean = scipy.stats.circmean(angles)
+    unwrapped = mean + (angles - mean + np.pi)%(2*np.pi) - np.pi
+    lower, upper = np.percentile(unwrapped, [50 - ci/2.0, 50 + ci/2.0])
+
+    return float(lower), float(upper)
+
+
+
 def confidenceInterval(data, ci, angle=False):
     """Compute confidence intervals for the given data.
 
@@ -1466,6 +1488,52 @@ def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
     velocities = (d00*p0 + d10*m0 + d01*p1 + d11*m1)/h
 
     return positions, velocities
+
+
+
+def percentileSigma(percentiles):
+    """ The standard deviation of a Gaussian from its 16th and 84th percentiles, half the distance between
+        them.
+
+    Arguments:
+        percentiles: [list] The 16th, 50th and 84th percentiles, or None.
+
+    Return:
+        [float] The standard deviation, or None without the percentiles.
+    """
+
+    if percentiles is None:
+        return None
+
+    return 0.5*(percentiles[2] - percentiles[0])
+
+
+
+def boundaryDistance(nominal, values, boundary):
+    """ How far a nominal value is from a boundary of the decision, in units of its Monte Carlo spread, and
+        which runs are on the other side.
+
+    Arguments:
+        nominal: [float] The nominal value.
+        values: [list] The values of the runs, None for a run without one.
+        boundary: [float] The boundary.
+
+    Return:
+        (z, sigma, sides): The distance in sigma [float] (None without a spread), the spread [float], and
+            for each run whether it is on the other side of the boundary from the nominal value [list of bool,
+            None for a run without a value].
+    """
+
+    known = np.array([x for x in values if x is not None], dtype=float)
+    if (nominal is None) or (len(known) < 2):
+        return None, None, None
+
+    sigma = float(np.std(known))
+    sides = [None if x is None else bool(np.sign(x - boundary) != np.sign(nominal - boundary)) \
+        for x in values]
+    z = abs(nominal - boundary)/sigma if sigma > 0 else np.inf
+
+    return float(z), sigma, sides
 
 
 

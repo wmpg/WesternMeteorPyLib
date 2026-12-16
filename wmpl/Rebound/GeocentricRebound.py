@@ -22,33 +22,50 @@ from wmpl.Config import config
 from wmpl.Trajectory.GeocentricForces import DRAG_TOP_HT, GM_EARTH, J2_EARTH, J4_EARTH, MAX_ALONG_TRACK, \
     OMEGA_EARTH, R_EQ_EARTH, R_MEAN_EARTH, dragAccelerationScalar
 from wmpl.Utils.Math import hermiteInterpolate
-from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight
+from wmpl.Utils.TrajConversions import EARTH, eciJ2000ToDate, geodeticHeight, jd2DynamicalTimeJDArray
 
 
 # Gravitational parameters of the Moon and the Sun (km^3/s^2), DE430
 GM_MOON = 4902.800066
 GM_SUN = 1.32712440041939e11
 
-# Shortest step of the table of the positions of the Moon and the Sun (s), and the largest number of entries,
-#   which sets a longer step for long propagations
+# Shortest step of the table of the positions of the Moon and the Sun (s), the number of entries above which
+#   the step grows for long propagations, and the longest step, at which the linear interpolation moves the
+#   Moon by about 20 m
 THIRD_BODY_STEP = 60.0
 THIRD_BODY_MAX_POINTS = 5000
+THIRD_BODY_MAX_STEP = 120.0
 
 # Default step of the stored states, between which the states are interpolated (s)
 OUTPUT_STEP = 1.0
+
+# Step of the backward propagation, as a fraction of the time to cross the geocentric distance at the speed
+#   of the object, and its limits (s)
+BACKWARD_STEP_FRAC = 0.01
+BACKWARD_STEP_MIN = 2.0
+BACKWARD_STEP_MAX = 600.0
+
+# Interval of the rotations from J2000 to the frame of date of a long series of positions of the Moon and the
+#   Sun, between which the rotation is interpolated (days)
+THIRD_BODY_ROTATION_INTERVAL = 1.0
 
 # Smallest step of IAS15 (s), which keeps a stiff propagation deep in the air from stalling
 MIN_STEP = 1e-3
 
 
 
-def thirdBodyPositions(jd_arr):
+def thirdBodyPositions(jd_arr, frame_jd=None):
     """ Compute the positions of the Moon and the Sun relative to the Earth from the DE430 ephemeris, in the
         Earth-centred inertial frame of date.
 
     Arguments:
-        jd_arr: [ndarray] Julian dates (TDB is taken as UTC, a difference of about a minute which is
-            negligible for the tides).
+        jd_arr: [ndarray] UTC Julian dates. The ephemeris is evaluated at the dynamical time (see
+            jd2DynamicalTimeJDArray()) and rotated to the frame of date at the UTC date.
+
+    Keyword arguments:
+        frame_jd: [float] The Julian date of one frame of date for all positions, as the fixed axes of a
+            propagation from a state at that date. None by default, in which case each position is in the
+            frame of its own date.
 
     Return:
         (moon, sun):
@@ -58,17 +75,21 @@ def thirdBodyPositions(jd_arr):
 
     jpl_ephem_data = SPK.open(config.jpl_ephem_file)
 
+    jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
+    jd_dyn_arr = jd2DynamicalTimeJDArray(jd_arr)
+
     moon_list, sun_list = [], []
-    for jd in np.atleast_1d(jd_arr):
+    for jd, jd_dyn in zip(jd_arr, jd_dyn_arr):
 
         # The Earth and the Moon relative to the Earth-Moon barycentre, and the barycentre relative to the Sun
-        earth = jpl_ephem_data[3, 399].compute(jd)
-        moon = jpl_ephem_data[3, 301].compute(jd)
-        emb = jpl_ephem_data[0, 3].compute(jd)
-        sun = jpl_ephem_data[0, 10].compute(jd)
+        earth = jpl_ephem_data[3, 399].compute(jd_dyn)
+        moon = jpl_ephem_data[3, 301].compute(jd_dyn)
+        emb = jpl_ephem_data[0, 3].compute(jd_dyn)
+        sun = jpl_ephem_data[0, 10].compute(jd_dyn)
 
-        moon_list.append(eciJ2000ToDate(jd, np.array(moon - earth)))
-        sun_list.append(eciJ2000ToDate(jd, np.array(sun - emb - earth)))
+        jd_frame = jd if frame_jd is None else frame_jd
+        moon_list.append(eciJ2000ToDate(jd_frame, np.array(moon - earth)))
+        sun_list.append(eciJ2000ToDate(jd_frame, np.array(sun - emb - earth)))
 
     jpl_ephem_data.close()
 
@@ -119,6 +140,59 @@ def compiledForce():
             repr(e)))
 
     return _COMPILED_FORCE['module']
+
+
+
+def thirdBodyPositionsFast(jd_arr, frame_jd=None):
+    """ Compute the positions of the Moon and the Sun relative to the Earth from the DE430 ephemeris, in the
+        Earth-centred inertial frame of date, for a long series of Julian dates. The rotation from J2000 to
+        the frame of date is computed every THIRD_BODY_ROTATION_INTERVAL days and interpolated linearly
+        between, which moves the Moon by about 10 m.
+
+    Arguments:
+        jd_arr: [ndarray] UTC Julian dates, see thirdBodyPositions().
+
+    Keyword arguments:
+        frame_jd: [float] The Julian date of one frame of date for all positions, see thirdBodyPositions().
+            None by default.
+
+    Return:
+        (moon, sun):
+            - moon: [ndarray] Positions of the Moon (km), shape (N, 3).
+            - sun: [ndarray] Positions of the Sun (km), shape (N, 3).
+    """
+
+    jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
+    jd_dyn = jd2DynamicalTimeJDArray(jd_arr)
+
+    jpl_ephem_data = SPK.open(config.jpl_ephem_file)
+    earth = jpl_ephem_data[3, 399].compute(jd_dyn)
+    moon_j2000 = np.atleast_2d((jpl_ephem_data[3, 301].compute(jd_dyn) - earth).T)
+    sun_j2000 = np.atleast_2d((jpl_ephem_data[0, 10].compute(jd_dyn) - jpl_ephem_data[0, 3].compute(jd_dyn) \
+        - earth).T)
+    jpl_ephem_data.close()
+
+    # All in one frame of date
+    if frame_jd is not None:
+        rot = np.array([eciJ2000ToDate(frame_jd, axis) for axis in np.eye(3)]).T
+        return moon_j2000.dot(rot.T), sun_j2000.dot(rot.T)
+
+    # Rotations at regular dates which cover the series
+    jd_beg = np.min(jd_arr)
+    n_nodes = int(np.floor((np.max(jd_arr) - jd_beg)/THIRD_BODY_ROTATION_INTERVAL)) + 2
+    jd_nodes = jd_beg + THIRD_BODY_ROTATION_INTERVAL*np.arange(n_nodes)
+    rot_nodes = np.array([np.array([eciJ2000ToDate(jd, axis) for axis in np.eye(3)]).T for jd in jd_nodes])
+
+    # Interpolate the rotation linearly between the two nearest dates
+    pos = (jd_arr - jd_beg)/THIRD_BODY_ROTATION_INTERVAL
+    idx = np.clip(np.floor(pos).astype(int), 0, n_nodes - 2)
+    weight = (pos - idx)[:, None, None]
+    rot = (1.0 - weight)*rot_nodes[idx] + weight*rot_nodes[idx + 1]
+
+    moon = np.einsum('nij,nj->ni', rot, moon_j2000)
+    sun = np.einsum('nij,nj->ni', rot, sun_j2000)
+
+    return moon, sun
 
 
 
@@ -257,17 +331,53 @@ class GeocentricPropagator(object):
 
 
     def prepareThirdBodies(self, t_min, t_max):
-        """ Tabulate the positions of the Moon and the Sun over the time range of a propagation.
+        """ Tabulate the positions of the Moon and the Sun over the time range of a propagation, in the fixed
+            axes of the propagation, the frame of date at the Julian date of the time 0.
 
         Arguments:
             t_min: [float] Earliest time (s).
             t_max: [float] Latest time (s).
         """
 
-        step = max(THIRD_BODY_STEP, (t_max - t_min)/THIRD_BODY_MAX_POINTS)
+        step = min(max(THIRD_BODY_STEP, (t_max - t_min)/THIRD_BODY_MAX_POINTS), THIRD_BODY_MAX_STEP)
         times = np.arange(t_min - step, t_max + 2*step, step)
-        moon, sun = thirdBodyPositions(self.jd_ref + times/86400.0)
-        self.third_body_table = (times, moon, sun)
+        moon, sun = thirdBodyPositionsFast(self.jd_ref + times/86400.0, frame_jd=self.jd_ref)
+        self.third_body_table = (times, np.ascontiguousarray(moon), np.ascontiguousarray(sun))
+        self.third_body_step = step
+
+
+
+    def thirdBodyTableAt(self, t, table):
+        """ Interpolate a table of the tides linearly at one time, from the index on its regular step, which
+            is much faster than a search on a long table.
+
+        Arguments:
+            t: [float] Time (s), within the table.
+            table: [ndarray] Positions at the times of the table (km), shape (N, 3).
+
+        Return:
+            [ndarray] Position (km).
+        """
+
+        times = self.third_body_table[0]
+        i = min(max(int((t - times[0])//self.third_body_step), 0), len(times) - 2)
+        frac = (t - times[i])/(times[i + 1] - times[i])
+
+        return table[i] + frac*(table[i + 1] - table[i])
+
+
+
+    def moonAt(self, t):
+        """ Position of the Moon relative to the Earth from the table of the tides.
+
+        Arguments:
+            t: [float] Time (s), within the table.
+
+        Return:
+            [ndarray] Position of the Moon (km).
+        """
+
+        return self.thirdBodyTableAt(t, self.third_body_table[1])
 
 
 
@@ -282,11 +392,11 @@ class GeocentricPropagator(object):
             [ndarray] Acceleration (km/s^2).
         """
 
-        times, moon, sun = self.third_body_table
+        _, moon, sun = self.third_body_table
 
         acc = np.zeros(3)
         for gm, table in [(GM_MOON, moon), (GM_SUN, sun)]:
-            body = np.array([np.interp(t, times, table[:, k]) for k in range(3)])
+            body = self.thirdBodyTableAt(t, table)
             diff = body - pos
             acc += gm*(diff/np.linalg.norm(diff)**3 - body/np.linalg.norm(body)**3)
 
@@ -641,6 +751,59 @@ class GeocentricPropagator(object):
             np.array([t_cross]))
 
         return t_cross, pos_c[0], vel_c[0]
+
+
+
+    def propagateBackward(self, pos, vel, t0, t_limit, stop):
+        """ Propagate a state backward in time, storing the states at a step which shrinks close to the
+            Earth, until a stop condition is met or t_limit is reached.
+
+        Arguments:
+            pos: [ndarray] Position relative to the centre of the Earth (km).
+            vel: [ndarray] Inertial velocity (km/s).
+            t0: [float] Time of the state (s).
+            t_limit: [float] Earliest time (s), before t0.
+            stop: [function] Function of the time, position and velocity which returns the reason to stop
+                as a string, or None to go on.
+
+        Return:
+            (times, positions, velocities, reason): [ndarray] Decreasing times (s), positions (km) and
+                velocities (km/s), and the reason of the stop, or 'limit' if t_limit was reached.
+        """
+
+        if self.third_bodies:
+            self.prepareThirdBodies(t_limit, t0)
+
+        sim, _extras = self.buildSimulation(pos, vel, t0)
+        sim.dt = -abs(sim.dt)
+
+        times = [t0]
+        positions = [np.asarray(pos, dtype=float)]
+        velocities = [np.asarray(vel, dtype=float)]
+        reason = 'limit'
+        while times[-1] > t_limit:
+
+            # A step short enough to follow the object close to the Earth, and close to the Moon with the
+            #   tides
+            r = np.linalg.norm(positions[-1])
+            if self.third_bodies:
+                r = min(r, np.linalg.norm(positions[-1] - self.moonAt(times[-1])))
+            speed = max(np.linalg.norm(velocities[-1]), 1e-3)
+            step = min(max(BACKWARD_STEP_FRAC*r/speed, BACKWARD_STEP_MIN), BACKWARD_STEP_MAX)
+            t_next = max(times[-1] - step, t_limit)
+            sim.integrate(t_next, exact_finish_time=1)
+
+            part = sim.particles[1]
+            times.append(t_next)
+            positions.append(np.array([part.x, part.y, part.z]))
+            velocities.append(np.array([part.vx, part.vy, part.vz]))
+
+            stop_reason = stop(t_next, positions[-1], velocities[-1])
+            if stop_reason is not None:
+                reason = stop_reason
+                break
+
+        return np.array(times), np.array(positions), np.array(velocities), reason
 
 
 

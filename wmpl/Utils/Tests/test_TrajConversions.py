@@ -14,7 +14,8 @@ import numpy as np
 from wmpl.Utils.Earth import calcTrueObliquity
 from wmpl.Utils.TrajConversions import J2000_JD, altAz2RADec, ecliptic2RaDec, equatorialCoordPrecession, \
     geo2Cartesian, jd2LST, raDec2AltAz, raDec2ECI, raDec2Ecliptic, cartesian2Geo, geodeticHeight, \
-    geodeticHeightScalar, eciToEcef, ecef2LatLonAlt, EARTH, latLon2UnitECEF
+    geodeticHeightScalar, eciToEcef, ecef2LatLonAlt, EARTH, latLon2UnitECEF, jd2DynamicalTimeJD, \
+    jd2DynamicalTimeJDArray
 
 
 # Julian date of 2021-02-28
@@ -293,3 +294,14 @@ if __name__ == "__main__":
     for test in test_list:
         test()
         print("PASS {:s}".format(test.__name__))
+
+
+
+def testDynamicalTimeOfAnArrayMatchesEachDate():
+    """ The dynamical time of a series of dates is the one of each date, also across the leap second at the
+        start of 2017.
+    """
+
+    for jd_arr in [np.linspace(2460600.0, 2460900.0, 50), np.linspace(2457753.5, 2457755.5, 50)]:
+        expected = np.array([jd2DynamicalTimeJD(jd) for jd in jd_arr])
+        assert np.allclose(jd2DynamicalTimeJDArray(jd_arr), expected, rtol=0.0, atol=1e-9)

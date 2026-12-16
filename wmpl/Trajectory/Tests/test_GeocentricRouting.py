@@ -8,10 +8,13 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import pickle
+
 import numpy as np
 
 from wmpl.Trajectory.GeocentricTrajectory import EXTRAPOLATION_MAX_LENGTH, GeocentricFit, \
-    GeocentricTrajectory, extrapolationUncertain, losComponents, routingDecision, stateQuantities
+    GeocentricTrajectory, extrapolationUncertain, losComponents, observedTimes, routingDecision, \
+    stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 
 
@@ -70,6 +73,27 @@ def testFitWithoutTimingOffsets():
 
     tight = solvedTrajectory(mc_runs=0, find_apogee=False, drag_models=['constant'], clock_sigma=1e-4).run()
     assert np.max(np.abs(tight.fit.unpack(tight.fit.params)[3])) < 1e-3
+
+
+
+def testMonteCarloRunsEndAtTheirOwnLastMeasurement():
+    """ The last observed point of each Monte Carlo run is at its own last measurement, with its own fitted
+        timing offsets, not at the one of the nominal solution.
+    """
+
+    geo_traj = solvedTrajectory(mc_runs=3, density_shape_mc=False, drag_models=['constant'], \
+        find_apogee=False, find_encounters=False, find_survival=False).run()
+    t_nominal = geo_traj.observedTimeRange()[1]
+
+    differences = []
+    for res in geo_traj.mc_results:
+        t_own = observedTimes(geo_traj.measurements, res['offsets'])[1]
+        t_last = (res['last']['jd'] - geo_traj.measurements.jd_ref)*86400.0
+        assert abs(t_last - t_own) < 1e-4
+        differences.append(abs(t_own - t_nominal))
+
+    # The runs move the last measurement by their own timing offsets
+    assert max(differences) > 5e-4
 
 
 
@@ -144,18 +168,27 @@ def testStationsCarryingTheTrackAreKept():
 
 
 
-def routedTrajectory(speed_first, speed_entry, length=100.0, bound_fraction=None, consistent=True):
+def routedTrajectory(speed_first, speed_entry, speed_lower=None, length=100.0, bound_fraction=None, \
+    bound_fraction_upper=None, consistent=True, descent=None):
     """ A solved trajectory with the given speeds at the first observed point at 80 km and at the entry
         interface, for the routing.
 
     Arguments:
         speed_first: [float] Speed at the first observed point (km/s).
-        speed_entry: [float] Speed at the entry interface (km/s), or None if the propagation diverged.
+        speed_entry: [float] Speed at the entry interface, the upper bound with K held (km/s), or None if the
+            propagation diverged.
 
     Keyword arguments:
+        speed_lower: [float] The lower bound of the speed at the entry interface, without the drag above the
+            first observed point (km/s). None by default, in which case it is speed_entry.
         length: [float] Length of the extrapolation (km). 100 by default.
-        bound_fraction: [float] Fraction of the Monte Carlo runs bound at both points, None without them.
+        bound_fraction: [float] Fraction of the Monte Carlo runs bound at the first observed point and at the
+            entry interface under the lower bound, None without them.
+        bound_fraction_upper: [float] Fraction of the runs bound at the entry interface under the upper bound.
+            None by default, in which case it is bound_fraction.
         consistent: [bool] The fit agrees with the straight-line solution. True by default.
+        descent: [float] The downward speed at the first observed point divided by the horizontal one. None
+            by default, in which case the downward speed is 1 km/s.
 
     Return:
         [GeocentricTrajectory] The trajectory with its nominal solution.
@@ -163,18 +196,26 @@ def routedTrajectory(speed_first, speed_entry, length=100.0, bound_fraction=None
 
     geo_traj = GeocentricTrajectory(None, verbose=False)
 
-    def _state(speed, height):
+    def _state(speed, height, descent=None):
+        if descent is None:
+            descent = 1.0/speed
         pos = np.array([6378.137 + height, 0.0, 0.0])
-        return stateQuantities(pos, np.array([-1.0, speed, 0.0])*speed/np.sqrt(1 + speed**2), JD_TEST)
+        return stateQuantities(pos, np.array([-descent, 1.0, 0.0])*speed/np.sqrt(1 + descent**2), JD_TEST)
 
-    entry = _state(speed_entry, 122.0) if speed_entry is not None else None
-    geo_traj.nominal = {'first': _state(speed_first, 80.0), 'entry': entry, \
-        'entry_status': 'ok' if entry is not None else 'diverged', \
+    entry, lower = None, None
+    if speed_entry is not None:
+        entry = _state(speed_entry, 122.0)
+        lower = _state(speed_lower if speed_lower is not None else speed_entry, 122.0)
+
+    geo_traj.nominal = {'first': _state(speed_first, 80.0, descent), 'entry': entry, 'entry_upper': entry, \
+        'entry_lower': lower, 'entry_status': 'ok' if entry is not None else 'diverged', \
         'extrapolation': {'length': length, 'duration': 10.0, 'drag_dv': 0.05}}
 
     if bound_fraction is not None:
         geo_traj.unbound_fraction = 1.0 - bound_fraction
         geo_traj.unbound_fraction_first = 1.0 - bound_fraction
+        geo_traj.unbound_fraction_upper = 1.0 - (bound_fraction_upper if bound_fraction_upper is not None \
+            else bound_fraction)
 
     geo_traj.straight_check = {'consistent': consistent, 'v_avg_fit': speed_first, \
         'v_avg_straight': speed_first if consistent else 0.5*speed_first}
@@ -196,8 +237,9 @@ def testRoutingByTheGeocentricSolution():
 
     # Bound, most Monte Carlo runs bound at the entry interface
     bound = routedTrajectory(10.5, 10.6, bound_fraction=0.8)
-    assert bound['geocentric']
-    assert bound['flag'] == "heliocentric solution possible: 20% of MC runs unbound"
+    assert bound['geocentric'] and bound['geocentric_upper']
+    assert bound['flag'] == "heliocentric solution possible: 20% of MC runs unbound under the upper speed " \
+        "bound"
 
     # Bound at the first point, but most runs unbound at the entry interface
     likely = routedTrajectory(10.9, 11.2, bound_fraction=0.1)
@@ -208,16 +250,50 @@ def testRoutingByTheGeocentricSolution():
     assert routedTrajectory(10.5, 10.6)['geocentric']
     assert not routedTrajectory(10.9, 11.2)['geocentric']
 
-    # A diverged propagation counts as unbound at the entry interface
-    assert not routedTrajectory(10.5, None)['geocentric']
+    # A diverged propagation counts as unbound at the entry interface under the upper bound, while the lower
+    #   bound keeps the energy of the first observed point
+    diverged = routedTrajectory(10.5, None)
+    assert diverged['geocentric'] and (not diverged['geocentric_upper'])
+    assert diverged['reason'].endswith("(the propagation back to it diverged)")
+    assert not routedTrajectory(11.5, None)['geocentric']
 
     # A decaying satellite with a long extrapolation, whose orbit at the entry interface is uncertain
     satellite = routedTrajectory(7.5, 11.5, length=2*EXTRAPOLATION_MAX_LENGTH, bound_fraction=0.3)
     assert satellite['geocentric'] and ("long extrapolation" in satellite['reason'])
 
+    # A decaying satellite whose orbit at the first observed point stays below the entry interface, whose
+    #   extrapolation with K held came out unbound at the entry interface
+    low = routedTrajectory(7.6, 11.5, bound_fraction=1.0, bound_fraction_upper=0.0, descent=0.01)
+    assert low['geocentric'] and low['geocentric_upper']
+    assert low['reason'].endswith("(the orbit there stays below the entry interface)")
+
     # A fit which departs from the straight line
     departed = routedTrajectory(10.5, 10.6, bound_fraction=1.0, consistent=False)
     assert (not departed['geocentric']) and ("departs from the straight-line" in departed['reason'])
+
+
+
+def testRoutingOnTheLowerSpeedBound():
+    """ A near-escape object which is bound at the entry interface under the lower bound of the speed there
+        (no drag above the first observed point) and unbound under the upper bound (K held at the first
+        observed point) goes to the geocentric pipeline, with the decision of the upper bound reported.
+    """
+
+    # The escape speed at 122 km is about 11.07 km/s
+    split = routedTrajectory(10.95, 11.10, speed_lower=11.05, bound_fraction=1.0, bound_fraction_upper=0.2)
+    assert split['geocentric'] and (not split['geocentric_upper'])
+    assert split['reason'] == "bound under the lower speed bound, unbound under the upper bound at the " \
+        "entry interface"
+    assert split['flag'] == "heliocentric solution possible: 80% of MC runs unbound under the upper speed " \
+        "bound"
+    assert (split['bound_fraction_entry'] == 1.0) and (abs(split['bound_fraction_entry_upper'] - 0.2) < 1e-9)
+
+    # The same without Monte Carlo runs
+    nominal = routedTrajectory(10.95, 11.10, speed_lower=11.05)
+    assert nominal['geocentric'] and (not nominal['geocentric_upper'])
+
+    # Unbound under both bounds
+    assert not routedTrajectory(10.95, 11.20, speed_lower=11.10)['geocentric']
 
 
 
@@ -236,3 +312,18 @@ def testExtrapolationIsFlaggedAsUncertain():
     assert len(extrapolationUncertain(nominal, {'entry': {'speed': 0.2}})) == 3
 
     assert len(extrapolationUncertain({'entry_status': 'diverged', 'extrapolation': None}, {})) == 1
+
+
+
+def testOlderPickleGetsTheNewAttributes():
+    """ A solution pickled by an older version, without the attributes added since, loads with their
+        defaults.
+    """
+
+    geo_traj = GeocentricTrajectory(None, verbose=False)
+    for name in ['survival', 'entry_bound', 'entry_systematic', 'unbound_fraction_upper']:
+        del geo_traj.__dict__[name]
+
+    loaded = pickle.loads(pickle.dumps(geo_traj))
+    assert (loaded.survival is None) and (loaded.entry_bound == 'upper') and (loaded.entry_systematic is None)
+    assert loaded.unbound_fraction_upper is None

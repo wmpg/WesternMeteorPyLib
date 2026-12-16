@@ -11,7 +11,8 @@ import copy
 import numpy as np
 
 from wmpl.Trajectory.GeocentricForces import AtmosphereProfile
-from wmpl.Trajectory.GeocentricTrajectory import GeocentricFit, GeocentricMeasurements, geocentricElements
+from wmpl.Trajectory.GeocentricTrajectory import GeocentricFit, GeocentricMeasurements, \
+    GeocentricUncertainties, geocentricElements
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry, solveStraight
 from wmpl.Utils.TrajConversions import cartesian2Geo
 
@@ -180,3 +181,21 @@ def testKeptPathGivesTheResidualsOfOtherTimingOffsets():
 
     assert len(fit.grid_cache) == 1
     assert np.allclose(kept, fresh, rtol=0, atol=1e-12)
+
+
+
+def testAngularUncertaintiesAreCircular():
+    """ The spread and the interval of an angle are circular: a tight cluster across 180 deg from the nominal
+        value is not split in two.
+    """
+
+    unc = GeocentricUncertainties()
+    unc.add('node', np.array([178.0, 179.0, 180.0, 181.0, 182.0]*4), 0.0, True)
+
+    assert unc.node < 2.0
+    assert 177.0 < unc.node_ci[0] < 180.0 < unc.node_ci[1] < 183.0
+
+    # And across 0/360
+    unc.add('peri', np.array([358.0, 359.0, 0.0, 1.0, 2.0]*4), 0.0, True)
+    assert unc.peri < 2.0
+    assert -3.0 < unc.peri_ci[0] < 0.0 < unc.peri_ci[1] < 3.0
