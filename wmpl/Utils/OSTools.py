@@ -2,9 +2,13 @@
 
 from __future__ import print_function, absolute_import, division
 
+import html
 import os
 import sys
 import errno
+import urllib.parse
+
+import numpy as np
 
 
 # not used here but required to force-load Cartopy before basemap. Otherwise
@@ -48,6 +52,85 @@ def temporaryPath(file_path):
     dir_path, file_name = os.path.split(file_path)
 
     return os.path.join(dir_path, ".{:d}.{:s}".format(os.getpid(), file_name))
+
+
+
+def writeFileAtomic(file_path, text):
+    """ Write a text file through a temporary file in the same folder (see temporaryPath()), which then
+        replaces it, so a reader never sees the file half written.
+
+    Arguments:
+        file_path: [str] Path to the file.
+        text: [str] Contents of the file.
+    """
+
+    tmp_path = temporaryPath(file_path)
+    with open(tmp_path, 'w') as f:
+        f.write(text)
+
+    os.replace(tmp_path, file_path)
+
+
+
+def reportVersion(report_path):
+    """ The commit of WMPL which wrote a report, from its footer (see Trajectory.reportFooter()).
+
+    Arguments:
+        report_path: [str] Path of the report.
+
+    Return:
+        [str] The first 8 characters of the commit, or "unknown".
+    """
+
+    # A report which is missing or cannot be read has no known version
+    try:
+        with open(report_path) as f:
+            for line in f:
+                if line.startswith("WMPL version commit:"):
+                    return line.split(":")[1].strip()[:8]
+
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
+
+    return "unknown"
+
+
+
+def urlPath(path):
+    """ A relative path as the link of a page: encoded as a URL, keeping the separators, and escaped for HTML.
+
+    Arguments:
+        path: [str] The path.
+
+    Return:
+        [str] The link.
+    """
+
+    return html.escape(urllib.parse.quote(path.replace(os.sep, "/")))
+
+
+
+def jsonValues(obj):
+    """ Turn the numpy values of a nested structure of dictionaries, lists and tuples into Python ones, so it
+        can be written as JSON.
+
+    Arguments:
+        obj: [object] The structure.
+
+    Return:
+        [object] The same structure, with tuples as lists.
+    """
+
+    if isinstance(obj, dict):
+        return {key: jsonValues(value) for key, value in obj.items()}
+
+    if isinstance(obj, (list, tuple)):
+        return [jsonValues(value) for value in obj]
+
+    if isinstance(obj, (np.floating, np.integer, np.bool_)):
+        return obj.item()
+
+    return obj
 
 
 

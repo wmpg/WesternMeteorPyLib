@@ -6,7 +6,7 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
-from wmpl.Utils.Misc import spreadText
+from wmpl.Utils.Misc import spreadText, valueText
 
 
 
@@ -18,3 +18,12 @@ def testSpreadTextWithAndWithoutTheSpread():
     assert spreadText(11.07123, 0.0341, "{:.3f}") == "11.071 +/- 0.034"
     assert spreadText(11.07123, None, "{:.3f}") == "11.071"
     assert spreadText(None, 0.0341, "{:.3f}") == "None"
+
+
+
+def testValueTextOfAValueAndOfNone():
+    """ A value is given in its format, and a missing value as "None". """
+
+    assert valueText(1.23456, "{:.2f}") == "1.23"
+    assert valueText(None, "{:.2f}") == "None"
+    assert valueText(0.0, "{:.1f}") == "0.0"

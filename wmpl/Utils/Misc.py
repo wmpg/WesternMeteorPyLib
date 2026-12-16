@@ -100,3 +100,21 @@ def spreadText(value, sigma, value_format):
         return value_format.format(value)
 
     return (value_format + " +/- " + value_format).format(value, sigma)
+
+
+
+def valueText(value, value_format):
+    """ A value in its format, or "None" if there is no value.
+
+    Arguments:
+        value: [float] The value, or None.
+        value_format: [str] The format, e.g. "{:.4f}".
+
+    Return:
+        [str] The text.
+    """
+
+    if value is None:
+        return "None"
+
+    return value_format.format(value)

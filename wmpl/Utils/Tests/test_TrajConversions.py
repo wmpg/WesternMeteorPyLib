@@ -15,7 +15,7 @@ from wmpl.Utils.Earth import calcTrueObliquity
 from wmpl.Utils.TrajConversions import J2000_JD, altAz2RADec, ecliptic2RaDec, equatorialCoordPrecession, \
     geo2Cartesian, jd2LST, raDec2AltAz, raDec2ECI, raDec2Ecliptic, cartesian2Geo, geodeticHeight, \
     geodeticHeightScalar, eciToEcef, ecef2LatLonAlt, EARTH, latLon2UnitECEF, jd2DynamicalTimeJD, \
-    jd2DynamicalTimeJDArray
+    jd2DynamicalTimeJDArray, eci2Synodic
 
 
 # Julian date of 2021-02-28
@@ -282,21 +282,6 @@ def testUnitECEFPointsToTheGroundPoint():
 
 
 
-if __name__ == "__main__":
-
-    # Run all tests
-    test_list = [testPrecessionKeepsTheNorthPole, testEclipticPolesKeepTheirSign, \
-        testConversionsInvertEachOtherAndStayFinite, testAltAz2RADecBeyondZenithAndAtZenith, \
-        testRaDec2AltAzPolesAndRoundTrip, testCalcSpatialResidualAscendingEarthgrazer, \
-        testGeodeticHeightMatchesTheWMPLConversion, testUnitECEFPointsToTheGroundPoint, \
-        testEciToEcefKeepsTheGroundPointAndRemovesTheRotation]
-
-    for test in test_list:
-        test()
-        print("PASS {:s}".format(test.__name__))
-
-
-
 def testDynamicalTimeOfAnArrayMatchesEachDate():
     """ The dynamical time of a series of dates is the one of each date, also across the leap second at the
         start of 2017.
@@ -305,3 +290,44 @@ def testDynamicalTimeOfAnArrayMatchesEachDate():
     for jd_arr in [np.linspace(2460600.0, 2460900.0, 50), np.linspace(2457753.5, 2457755.5, 50)]:
         expected = np.array([jd2DynamicalTimeJD(jd) for jd in jd_arr])
         assert np.allclose(jd2DynamicalTimeJDArray(jd_arr), expected, rtol=0.0, atol=1e-9)
+
+
+
+def testSynodicFrameFollowsTheBody():
+    """ In the frame which rotates with a body on a circular orbit, the body is at (1, 0) at all times, a
+        point a quarter of its orbit ahead of it is at (0, 1), and the centre is at the origin.
+    """
+
+    angles = np.radians([0.0, 40.0, 130.0, 250.0])
+    body_pos = 384400.0*np.array([np.cos(angles), np.sin(angles), np.zeros_like(angles)]).T
+    body_vel = np.array([-np.sin(angles), np.cos(angles), np.zeros_like(angles)]).T
+
+    x, y = eci2Synodic(body_pos, body_pos, body_vel)
+    assert np.allclose(x, 1.0) and np.allclose(y, 0.0)
+
+    ahead = 384400.0*np.array([np.cos(angles + np.pi/2), np.sin(angles + np.pi/2), np.zeros_like(angles)]).T
+    x, y = eci2Synodic(ahead, body_pos, body_vel)
+    assert np.allclose(x, 0.0, atol=1e-12) and np.allclose(y, 1.0)
+
+    x, y = eci2Synodic(np.zeros((4, 3)), body_pos, body_vel)
+    assert np.allclose(x, 0.0) and np.allclose(y, 0.0)
+
+    # Integer arrays and single positions are taken too
+    x, y = eci2Synodic([0, 2, 0], [1, 0, 0], [0, 1, 0])
+    assert np.allclose(x, 0.0) and np.allclose(y, 2.0)
+
+
+
+if __name__ == "__main__":
+
+    # Run all tests
+    test_list = [testPrecessionKeepsTheNorthPole, testEclipticPolesKeepTheirSign, \
+        testConversionsInvertEachOtherAndStayFinite, testAltAz2RADecBeyondZenithAndAtZenith, \
+        testRaDec2AltAzPolesAndRoundTrip, testCalcSpatialResidualAscendingEarthgrazer, \
+        testGeodeticHeightMatchesTheWMPLConversion, testUnitECEFPointsToTheGroundPoint, \
+        testEciToEcefKeepsTheGroundPointAndRemovesTheRotation, testDynamicalTimeOfAnArrayMatchesEachDate, \
+        testSynodicFrameFollowsTheBody]
+
+    for test in test_list:
+        test()
+        print("PASS {:s}".format(test.__name__))
