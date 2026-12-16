@@ -15,7 +15,7 @@ import numpy as np
 from wmpl.Rebound.GeocentricRebound import BallisticCoeffModel, GeocentricPropagator
 from wmpl.Trajectory.GeocentricTrajectory import FLAG_TITLES, MC_RUNS_DENSITY, SURVIVAL_MIN_HT, \
     GeocentricTrajectory, apogeeClass, boundDecisions, boundState, captureState, classifySolution, \
-    flagState, lowerBoundUsed, previousPerigee, stateQuantities
+    flagState, lowerBoundUsed, matchedRuns, previousPerigee, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, makeDecay, \
     makeInterpretationCase, observeReentry, propagatorFit
 
@@ -283,6 +283,22 @@ def testLowerBoundPathBackHasNoDrag():
 
 
 
+def testDensityModelIsComparedOnMatchedSeeds():
+    """ The runs of the measurements and of the density model are compared on the seeds for which both
+        succeeded, and the runs of an older version without seeds are all kept.
+    """
+
+    measurement = [{'seed': seed} for seed in [0, 1, 2, 4, 5]]
+    density = [{'seed': seed} for seed in [3, 2, 0, 1]]
+    matched_m, matched_d = matchedRuns(measurement, density)
+    assert [res['seed'] for res in matched_m] == [0, 1, 2]
+    assert [res['seed'] for res in matched_d] == [0, 1, 2]
+
+    older = [{}, {}]
+    assert matchedRuns(older, density) == (older, density)
+
+
+
 def testDensityModelRunsAreThirtyByDefault():
     """ The density model has 30 Monte Carlo runs by default, whatever the number of the runs of the
         measurements, the number given otherwise, and none when it is switched off or without runs.
@@ -331,8 +347,12 @@ def testShortMeteorBelowEscapeIsInconsistent():
     assert all([('encounter' not in res) and (res['apogee'] is None) for res in geo_traj.mc_results \
         + geo_traj.mc_results_density])
 
-    # The runs of the density model are reported next to the decisions of the runs of the measurements
+    # The runs of the density model are reported next to the decisions of the runs of the measurements, on
+    #   the seeds for which both succeeded
     assert 0 < geo_traj.density_mc['n_runs'] <= 4
+    measurement, density = matchedRuns(geo_traj.mc_results, geo_traj.mc_results_density)
+    assert [res['seed'] for res in measurement] == [res['seed'] for res in density]
+    assert geo_traj.interpretation['density']['n_runs'] == len(density)
     assert geo_traj.flags['inconsistent']['density']['state'] in ['applies', 'undetermined', 'does not apply']
     assert geo_traj.interpretation['density']['n_runs'] == geo_traj.density_mc['n_runs']
 

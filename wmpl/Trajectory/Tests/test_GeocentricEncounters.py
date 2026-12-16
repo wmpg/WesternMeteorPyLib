@@ -265,6 +265,11 @@ def testEncounterStatisticsOfTheRuns():
     assert stats_path['min_distance'][1] == 0.1*LUNAR_HILL_RADIUS
     assert stats_path['last_distance'][1] == runs[2]['min_distance']
 
+    # And of the closer of the paths of the two bounds of the speed
+    both = dict(runs[2], closest_lunar_hill=2.0, by_bound={'upper': {'closest_lunar_hill': 2.0}, \
+        'lower': {'closest_lunar_hill': 0.01}})
+    assert encounterStatistics([both])['min_distance'][1] == 0.01*LUNAR_HILL_RADIUS
+
     assert stats['n_runs'] == 4
     assert stats['close_fraction'] == 0.75
     assert stats['intersects_fraction'] == 0.25
