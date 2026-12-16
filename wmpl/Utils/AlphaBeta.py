@@ -18,7 +18,7 @@ import scipy.stats
 import scipy.interpolate
 
 
-from wmpl.Utils.Math import meanAngle, vectNorm, integratedAutocorrTime
+from wmpl.Utils.Math import meanAngle, vectNorm, integratedAutocorrTime, jackknifeInterval
 from wmpl.Utils.Physics import GAMMA_A, dynamicPressure, dynamicMass, earthRotationVelocity
 from wmpl.Utils.Plotting import stationColors
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect, addAtmosphereArguments, setAtmosphere, \
@@ -2350,6 +2350,10 @@ ENTRY_LAG_MAX_PASSES = 10
 # Change of ln alpha and ln beta between two fits of the entry lag below which the fits have converged
 ENTRY_LAG_PASS_TOL = 1e-3
 
+# Integrated autocorrelation time of the residuals of the fit of the entry lag above which the errors are
+#   taken as correlated in time and the intervals come from the fits without every station
+ENTRY_LAG_TAU_INT_JACKKNIFE = 1.5
+
 
 
 class AlphaBetaSlantColumn(object):
@@ -3145,9 +3149,10 @@ def fitAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, length_sc
 
 def stationJackknifeAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, length_scale, \
     sigma_length, v_ref, alpha, beta):
-    """ Fit the entry lag again without every station in turn (see fitAlphaBetaEntryLag()). The profile
-        intervals only contain the random noise of the distances, so a station with a systematic error, e.g.
-        of its calibration, shows as a fit without it which is far outside the intervals.
+    """ Fit the entry lag again without every station in turn (see fitAlphaBetaEntryLag()). The spread of
+        these fits follows the errors of the distances which are correlated in time within every station and
+        independent between the stations, e.g. of the calibration of a station, which make the profile
+        intervals too narrow, and gives the intervals of stationJackknifeIntervalsAlphaBeta().
 
     Arguments:
         time_data: [ndarray] Time of every point (s).
@@ -3189,6 +3194,56 @@ def stationJackknifeAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_da
 
 
 
+def stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, slope, ht_end, mu=0, dens=3500, \
+    shape_coeff=GAMMA_A, gamma=1.0, ci=95.0):
+    """ Intervals of alpha, beta and the masses from the fits without every station in turn, the jackknife
+        intervals of their logarithms about the fit with all stations (see jackknifeInterval()). They are
+        used instead of the profile intervals when the residuals of the fit are correlated in time, with an
+        integrated autocorrelation time above ENTRY_LAG_TAU_INT_JACKKNIFE, see
+        stationJackknifeAlphaBetaEntryLag().
+
+    Arguments:
+        jackknife: [list] (station, alpha, beta) of the fit without every station, from
+            stationJackknifeAlphaBetaEntryLag().
+        alpha: [float] Alpha of the fit with all stations.
+        beta: [float] Beta of the fit with all stations.
+        slope: [float] Entry angle above the horizon (radians).
+        ht_end: [float] Height of the final mass in the exponential atmosphere of the model (m).
+
+    Keyword arguments:
+        mu: [float] Shape change coefficient. 0 by default.
+        dens: [float] Bulk density (kg/m^3). 3500 by default.
+        shape_coeff: [float] Shape coefficient, see alphaBetaMasses(). GAMMA_A by default.
+        gamma: [float] Drag parameter, see alphaBetaMasses(). 1.0 by default.
+        ci: [float] Confidence level of the intervals (percent). 95 by default.
+
+    Return:
+        intervals: [dict] With the keys 'ci', 'dof' (degrees of freedom of Student's t, the number of fits
+            without a station minus 1) and the limits 'alpha_lower', 'alpha_upper', 'beta_lower',
+            'beta_upper', 'm_init_lower', 'm_init_upper', 'm_final_lower' and 'm_final_upper' (kg), which are
+            NaN with fewer than two fits.
+    """
+
+    models = np.array([(alpha, beta)] + [(alpha_jack, beta_jack) for _, alpha_jack, beta_jack in jackknife])
+
+    # Masses of every model with its final velocity at the same height, normalized by the entry velocity, as
+    #   the masses depend only on the ratio of the two velocities
+    masses = np.array([alphaBetaMasses(a, b, slope, mu=mu, dens=dens, shape_coeff=shape_coeff, gamma=gamma, \
+        vel_init=1.0, vel_end=alphaBetaVelocity(ht_end, a, b, 1.0)) for a, b in models])
+
+    values = {'alpha': models[:, 0], 'beta': models[:, 1], 'm_init': masses[:, 0], 'm_final': masses[:, 1]}
+
+    # Jackknife intervals of the logarithms, about the fit with all stations
+    intervals = {'ci': ci, 'dof': len(jackknife) - 1}
+    for name, value in values.items():
+        log_lower, log_upper = jackknifeInterval(np.log(value[0]), np.log(value[1:]), ci=ci)
+        intervals[name + '_lower'] = np.exp(log_lower)
+        intervals[name + '_upper'] = np.exp(log_upper)
+
+    return intervals
+
+
+
 def profileAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, length_scale, alpha, beta, \
     entry_fit, ci=95.0, n_grid=40):
     """ Profile likelihood intervals of alpha and beta of the fit of the entry lag (fitAlphaBetaEntryLag()),
@@ -3201,9 +3256,10 @@ def profileAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, lengt
         is nearly flat along the valley at a fixed alpha. The rise of the cost is divided by the reduced
         chi-squared of the fit times the integrated autocorrelation time of its residuals, which is about 1
         for independent errors and widens the intervals if the errors are correlated in time, and compared
-        with the chi-squared threshold of one parameter. The intervals contain the random noise of the
-        distances, also correlated in time, but not the systematic errors of the stations, see
-        stationJackknifeAlphaBetaEntryLag(). Each profile starts with steps of half the Wald
+        with the chi-squared threshold of one parameter. The intervals contain the noise of the distances
+        when it is independent between the points. When it is correlated in time, e.g. smooth within every
+        station, they are still too narrow, and the intervals from the fits without every station are used
+        instead, see stationJackknifeIntervalsAlphaBeta(). Each profile starts with steps of half the Wald
         error, which double after ENTRY_LAG_PROFILE_SLOW_STEPS steps where the cost rises slower than
         expected, and the crossings of the threshold are refined with Brent's method. A side which reaches a
         bound of the fit gives only a limit.
@@ -8670,20 +8726,49 @@ if __name__ == "__main__":
                 "taken from the {:.3g}% profile region, as the Wald uncertainties are not meaningful when " \
                 "beta reaches zero".format(lag_profile['ci']))
 
-        # Fit again without every station, as the intervals do not contain the systematic errors of the
-        #   stations, and name the stations without which the fit is outside the intervals
-        if (cml_args.lagfit == 'full') and (len(np.unique(station_data)) >= 3):
+        # Fit again without every station, which gives the intervals when the errors are correlated in time
+        n_stations = len(np.unique(station_data))
+        correlated_residuals = (cml_args.lagfit == 'full') \
+            and (entry_fit['tau_int'] > ENTRY_LAG_TAU_INT_JACKKNIFE)
+        jackknife_intervals = {}
+        if (cml_args.lagfit == 'full') and (n_stations >= 3):
 
-            print("Fit without every station (* outside the {:.3g}% intervals):".format(lag_profile['ci']))
-            for station_id, alpha_jack, beta_jack in stationJackknifeAlphaBetaEntryLag(time_data, \
-                entry_lag_data, ht_normed_data, station_data, slant_column.lengthScale, sigma_length, \
-                traj.v_init, alpha, beta):
+            jackknife = stationJackknifeAlphaBetaEntryLag(time_data, entry_lag_data, ht_normed_data, \
+                station_data, slant_column.lengthScale, sigma_length, traj.v_init, alpha, beta)
 
-                outside = (alpha_jack < lag_profile['alpha_lower']) \
-                    or (alpha_jack > lag_profile['alpha_upper']) or (beta_jack < lag_profile['beta_lower']) \
-                    or (beta_jack > lag_profile['beta_upper'])
-                print("  {:s} Without {:s}: alpha = {:.3g}, beta = {:.3g}".format("*" if outside else " ", \
-                    str(station_id), alpha_jack, beta_jack))
+            print("Fit without every station:")
+            for station_id, alpha_jack, beta_jack in jackknife:
+                print("  Without {:s}: alpha = {:.3g}, beta = {:.3g}".format(str(station_id), alpha_jack, \
+                    beta_jack))
+
+            # The jackknife needs the fits without every one of the stations
+            if correlated_residuals and (len(jackknife) == n_stations):
+                for mu in [0, 2/3]:
+                    jackknife_intervals[mu] = stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, \
+                        slope, ht_data_rescaled[0], mu=mu, dens=cml_args.dens, shape_coeff=cml_args.ga, \
+                        gamma=1.0, ci=lag_profile['ci'])
+
+        # With errors correlated in time the profile intervals are too narrow, so give the intervals from the
+        #   fits without every station
+        if jackknife_intervals:
+
+            print("{:.3g}% intervals from the fits without every station (jackknife with Student's t of " \
+                "{:d} degrees of freedom):".format(jackknife_intervals[0]['ci'], \
+                jackknife_intervals[0]['dof']))
+            print("  Alpha: {:.3g} - {:.3g}".format(jackknife_intervals[0]['alpha_lower'], \
+                jackknife_intervals[0]['alpha_upper']))
+            print("  Beta:  {:.3g} - {:.3g}".format(jackknife_intervals[0]['beta_lower'], \
+                jackknife_intervals[0]['beta_upper']))
+            print("NOTE: The integrated autocorrelation time of the residuals is {:.2f}, above {:.1f}, so " \
+                "the residuals are correlated in time and the profile intervals are too narrow. Use the " \
+                "intervals from the fits without every station".format(entry_fit['tau_int'], \
+                ENTRY_LAG_TAU_INT_JACKKNIFE))
+
+        elif correlated_residuals:
+            print("NOTE: The integrated autocorrelation time of the residuals is {:.2f}, above {:.1f}, so " \
+                "the residuals are correlated in time and the profile intervals are too narrow. The " \
+                "intervals from the fits without every station need at least three stations and a fit " \
+                "without every one of them".format(entry_fit['tau_int'], ENTRY_LAG_TAU_INT_JACKKNIFE))
 
         print("-------------------")
         print("ln(beta)             = {:.2f}".format(np.log(beta)))
@@ -8699,11 +8784,13 @@ if __name__ == "__main__":
                 v_init, slope, ht_data_rescaled[0], mu=mu, dens=cml_args.dens, shape_coeff=cml_args.ga, \
                 gamma=1.0))
 
-        def _printMass(label, mass, mass_err, key, masses, no_lower=False, no_upper=False):
+        def _printMass(label, mass, mass_err, key, masses, no_lower=False, no_upper=False, \
+            jackknife_intervals=None):
             """ Print a single mass line, annotated with its 1-sigma relative error and Wald CI
-                if --errors produced a (finite) estimate for it, plain otherwise, and with the 95% profile
+                if --errors produced a (finite) estimate for it, plain otherwise, with the 95% profile
                 interval if the masses of the models within it are given, with the sides which are not
-                constrained by the data marked.
+                constrained by the data marked, and with the interval from the fits without every station
+                if it is given.
             """
             if (mass_err is not None) and np.isfinite(mass_err[key + '_std_rel']):
                 print("    {:s} = {:.3e} kg (+/-{:.1%})  [{:.3g}% CI: {:.3e} - {:.3e}]".format(
@@ -8716,6 +8803,10 @@ if __name__ == "__main__":
                 print("      {:s}".format(_intervalText(masses, "{:.3e}", no_lower=no_lower, \
                     no_upper=no_upper).strip()))
 
+            if jackknife_intervals is not None:
+                print("      [{:.3g}% jackknife: {:.3e} - {:.3e}]".format(jackknife_intervals['ci'], \
+                    jackknife_intervals[key + '_lower'], jackknife_intervals[key + '_upper']))
+
         # The initial mass goes as alpha^-3, so it has no upper limit if alpha has no lower limit and the
         #   other way around
         init_no_lower = lag_profile['alpha_upper_at_bound']
@@ -8723,17 +8814,29 @@ if __name__ == "__main__":
 
         print("  mu = 0:")
         _printMass("Initial", m_init_mu0, mass_err_mu0, 'm_init', interval_masses[0][:, 0], \
-            no_lower=init_no_lower, no_upper=init_no_upper)
-        _printMass("Final  ", m_final_mu0, mass_err_mu0, 'm_final', interval_masses[0][:, 1])
+            no_lower=init_no_lower, no_upper=init_no_upper, jackknife_intervals=jackknife_intervals.get(0))
+        _printMass("Final  ", m_final_mu0, mass_err_mu0, 'm_final', interval_masses[0][:, 1], \
+            jackknife_intervals=jackknife_intervals.get(0))
         print("  mu = 2/3:")
         _printMass("Initial", m_init_mu23, mass_err_mu23, 'm_init', interval_masses[2/3][:, 0], \
-            no_lower=init_no_lower, no_upper=init_no_upper)
-        _printMass("Final  ", m_final_mu23, mass_err_mu23, 'm_final', interval_masses[2/3][:, 1])
-        if interval_models and (mass_err_mu0 is not None):
-            print("  The profile intervals include only the uncertainty of the fit, the Wald CIs also " \
-                "--densunc{:s}".format(" and --slopeunc" if cml_args.lagfit == 'simple' else ""))
+            no_lower=init_no_lower, no_upper=init_no_upper, jackknife_intervals=jackknife_intervals.get(2/3))
+        _printMass("Final  ", m_final_mu23, mass_err_mu23, 'm_final', interval_masses[2/3][:, 1], \
+            jackknife_intervals=jackknife_intervals.get(2/3))
+
+        # Name the intervals of the masses which were printed
+        if interval_models and jackknife_intervals:
+            intervals_name = "profile and jackknife"
         elif interval_models:
-            print("  The profile intervals include only the uncertainty of the fit")
+            intervals_name = "profile"
+        else:
+            intervals_name = "jackknife"
+
+        if interval_models and (mass_err_mu0 is not None):
+            print("  The {:s} intervals include only the uncertainty of the fit, the Wald CIs also " \
+                "--densunc{:s}".format(intervals_name, " and --slopeunc" if cml_args.lagfit == 'simple' \
+                else ""))
+        elif interval_models or jackknife_intervals:
+            print("  The {:s} intervals include only the uncertainty of the fit".format(intervals_name))
 
         print("*********************************************")
 

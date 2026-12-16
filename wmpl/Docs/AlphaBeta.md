@@ -112,23 +112,68 @@ Croatia example below, `--lagfit simple` prints:
 ```
 
 With the full fit of the lag (`--lagfit full`, the default), the rise of the cost is also divided by the
-integrated autocorrelation time of the residuals, which is about 1 for independent errors. The residuals of real
-fireballs are usually correlated in time, so the intervals are wider than with `--lagfit simple`, and beta more
-often gets only an upper limit. This is intended. In synthetic tests with noise correlated in time
-(autocorrelation times of 5-40), the 95% intervals of the full fit contained the true values in 84-95% of the
-cases, against 38-75% when the rise is divided by the variance of the residuals alone. The full fit prints its
-intervals under the header
+integrated autocorrelation time of the residuals, tau_int, which is about 1 for independent errors. The
+residuals of real fireballs are usually correlated in time, so the intervals are wider than with
+`--lagfit simple`, and beta more often gets only an upper limit. The full fit prints its intervals under the
+header
 
 ```
 95% profile intervals (threshold scaled by the autocorrelation time of the residuals):
 ```
 
-The intervals contain the random noise of the distances, also when it is correlated in time, but not the
-systematic errors of the stations, e.g. of their calibration. The fit takes such an error into alpha and beta,
-and the residuals do not show it. To check for it, the full fit is repeated without every station in turn when
-there are at least three stations. The stations without which alpha or beta falls outside the intervals are
-marked with `*`. A fit without one station which is far outside the intervals points to a systematic error of
-that station.
+These intervals contain the noise of the distances when it is independent between the points. When it is
+correlated in time, they are too narrow even with the threshold scaled by tau_int (see the tests below). With
+at least three stations, the full fit is therefore repeated without every station in turn, and the fits are
+listed. If tau_int is above 1.5 (`ENTRY_LAG_TAU_INT_JACKKNIFE`), the intervals of alpha, beta and the masses
+are taken from these fits, and a note says to use them instead of the profile intervals. For a synthetic
+meteor seen by three stations with errors smooth within every station:
+
+```
+95% profile intervals (threshold scaled by the autocorrelation time of the residuals):
+  Alpha: 139 - 143
+  Beta:  0.418 - 0.476
+Fit without every station:
+  Without A: alpha = 142, beta = 0.442
+  Without B: alpha = 141, beta = 0.451
+  Without C: alpha = 142, beta = 0.445
+95% intervals from the fits without every station (jackknife with Student's t of 2 degrees of freedom):
+  Alpha: 140 - 143
+  Beta:  0.424 - 0.472
+NOTE: The integrated autocorrelation time of the residuals is 7.47, above 1.5, so the residuals are ...
+```
+
+The interval of ln x, with x alpha, beta or a mass, is ln x +/- t*sigma_J about the fit with all stations.
+sigma_J = sqrt((n - 1)/n*sum((ln x_i - mean(ln x_i))**2)) is the jackknife standard error from the n fits
+without one station, and t is the quantile of Student's t distribution with n - 1 degrees of freedom (2.36,
+3.18 and 4.30 at 95% for 8, 4 and 3 stations). The masses print it below their other intervals as
+`[95% jackknife: ...]`. It contains the errors which are correlated in time within every station and
+independent between the stations, e.g. of the calibration of a station. An error common to all stations moves
+all the fits together and does not widen it. A misfit of the model, e.g. by fragmentation, also makes the
+residuals correlated in time, and is not part of the tests below.
+
+These rules were tested on synthetic single-body meteors (8 meteors with 20 realizations each) observed by the
+eight stations of the Winchcombe fall, each of which sees only a part of the path:
+
+| Errors of the distances | tau_int | Profile, alpha/beta | Printed intervals, alpha/beta |
+|---|---|---|---|
+| White | 1.00-1.31 | 96/96% | 96/96% (profile in all cases) |
+| AR(1), correlation time 0.1-1 s | 1.76-20.3 | 81-85/83-90% | 98/99-100% (jackknife in all cases) |
+| Smooth within every station | 5.80-24.1 | 74/75% | 96/98% (jackknife in all cases) |
+
+The values are the percentages of the realizations whose 95% intervals contain the true values, 91-98% for an
+exact 95% interval with 160 realizations. The smooth errors follow a Gaussian process with a correlation
+length of 0.4 s, and their amplitude is 1.16 times the scatter of the real positions of every station about a
+single body. With them, the jackknife intervals of the final mass contained the true value in 98% of the
+realizations. Where they were printed, the jackknife intervals were 2.3-3.8 times as wide as the profile
+intervals (ratio of the median widths of ln x). A fit without one station outside the profile intervals does
+not by itself point to an error of that station: with white noise, at least one such fit came in 103 of the
+160 realizations, and the profile intervals contained the true values in 96% of them.
+
+With only three of these stations, which together see the whole path, t is 4.30. The printed intervals then
+contained the true alpha and beta in 96/96% of the cases with white noise, 98-99/98-99% with the AR(1) errors
+and 95/98% with the smooth errors, against 79-91% for the profile intervals under these correlated errors.
+Where the jackknife was printed, it was 3.5-3.9 times as wide as the profile intervals in ln alpha and 4.8-6.6
+times in ln beta, and with the smooth errors the interval of beta spanned a median factor of about 460.
 
 `--errors` also gives the Wald uncertainties from the covariance of the fit, which are propagated into the
 masses, and draws the uncertainties in the bottom left of the summary plot:
@@ -155,6 +200,9 @@ limit, where the Wald errors of the masses are not defined. They include only th
 the Wald errors also include `--densunc` and, with `--lagfit simple`, `--slopeunc`. The full fit does not use
 `--slopeunc` and prints a note, as alpha*sin(slope) is fixed by the data and the slope does not change its
 masses. If the models within the interval stop decelerating at the end, the dynamic mass has no upper limit.
+With tau_int above 1.5, the masses also get the intervals from the fits without every station, with or without
+`--errors`. The dynamic mass and the peak dynamic pressure get no such intervals, and their profile intervals
+come from the region of alpha and beta which is then too narrow.
 
 If the profile finds a better fit than the fit itself, which then ended in a local minimum, the fit is repeated
 from that point and a note is printed.
@@ -266,11 +314,12 @@ pressure are usually still well constrained.
   not let the height rise along the path: a part of the path which climbs is fitted as level, at the lowest
   height of the points before it.
 
-- The intervals of the full fit contain the random noise, also when it is correlated in time, but not the
-  systematic errors of the stations. Check the fits without every station and the residuals of every station
-  in the summary plot. The intervals of `--lagfit simple` assume that the lag residuals are independent: a
-  station with a timing or a geometric offset makes the residuals of all its points correlated, and the real
-  intervals are then wider.
+- The profile intervals of the full fit contain the noise of the distances when it is independent between the
+  points, and are too narrow when it is correlated in time. With tau_int above 1.5, use the intervals from the
+  fits without every station, which need at least three stations: with two, a note says that the profile
+  intervals are too narrow. Check the residuals of every station in the summary plot. The intervals of
+  `--lagfit simple` assume that the lag residuals are independent: a station with a timing or a geometric
+  offset makes the residuals of all its points correlated, and the real intervals are then wider.
 - The model is a single body with a constant shape and mu. Fragmentation shows as a trend in the lag residuals
   which the model cannot follow.
 - The masses depend on the assumed density and on the drag and shape coefficients, which are not part of the

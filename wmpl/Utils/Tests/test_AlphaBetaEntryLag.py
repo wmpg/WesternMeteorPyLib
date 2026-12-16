@@ -19,8 +19,9 @@ import wmpl.Utils.AlphaBeta as AlphaBeta
 from wmpl.Utils.AlphaBeta import alphaBetaEntryLag, AlphaBetaSlantColumn, \
     slantColumnFromPoints, airSpeedAlongPath, gravityLengthAlongLine, stationLengthNoise, \
     fitAlphaBetaEntryLag, profileAlphaBetaEntryLag, profileRegionAlphaBetaLag, profileIntervalText, \
-    stationJackknifeAlphaBetaEntryLag, _entryLagModel, \
-    HT_NORM_CONST, RHO_ATM_0, RESCALE_COLUMN_TOP, ENTRY_LAG_MAX_OUTSIDE, ENTRY_LAG_PASS_TOL
+    stationJackknifeAlphaBetaEntryLag, stationJackknifeIntervalsAlphaBeta, alphaBetaMasses, _entryLagModel, \
+    HT_NORM_CONST, RHO_ATM_0, RESCALE_COLUMN_TOP, ENTRY_LAG_MAX_OUTSIDE, ENTRY_LAG_PASS_TOL, \
+    ENTRY_LAG_TAU_INT_JACKKNIFE
 from wmpl.Utils.Physics import EARTH_ROTATION_RATE
 from wmpl.Utils.TrajConversions import EARTH, G
 from wmpl.Utils.Tests.AlphaBetaSynthetic import integrateAlphaBetaPath
@@ -709,6 +710,59 @@ def testStationJackknifeFindsABiasedStation():
 
 
 
+def testStationJackknifeIntervalsOfTheInitialMassFollowAlpha():
+    """ Check that the intervals from the fits without every station contain the fit with all stations, and
+        that the interval of the initial mass, which goes as alpha^-3, is the interval of alpha.
+    """
+
+    (time_data, lag_data, ht_normed, station_data, slant_column), result = _syntheticFit()
+    sigma_length = stationLengthNoise(time_data, lag_data, station_data)
+    alpha, beta = result[1], result[2]
+
+    jackknife = stationJackknifeAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, \
+        slant_column.lengthScale, sigma_length, V_ENTRY_TRUE - 60.0, alpha, beta)
+
+    # The final mass at the lowest point
+    ht_end = HT_NORM_CONST*np.min(ht_normed)
+    intervals = stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, SLOPE, ht_end)
+    m_init, m_final = alphaBetaMasses(alpha, beta, SLOPE, vel_init=1.0, \
+        vel_end=AlphaBeta.alphaBetaVelocity(ht_end, alpha, beta, 1.0))
+
+    assert intervals['dof'] == 2
+    for name, value in [('alpha', alpha), ('beta', beta), ('m_init', m_init), ('m_final', m_final)]:
+        assert intervals[name + '_lower'] < value < intervals[name + '_upper'], name
+
+    assert np.isclose(intervals['m_init_lower']/m_init, (intervals['alpha_upper']/alpha)**(-3))
+    assert np.isclose(intervals['m_init_upper']/m_init, (intervals['alpha_lower']/alpha)**(-3))
+
+
+
+def testErrorsSmoothWithinEveryStationRaiseTheAutocorrelationTime():
+    """ Check that errors of the distances which are smooth within every station, like errors of the
+        calibration, give residuals with an integrated autocorrelation time above
+        ENTRY_LAG_TAU_INT_JACKKNIFE, above which the CLI gives the intervals from the fits without every
+        station, while the independent noise of the synthetic meteor stays below it.
+    """
+
+    time_data, length_data, ht_data, station_data = _syntheticMeteor()
+
+    # A sine of 1 s period and 3 times the noise of the station, with a random phase for every station
+    rng = np.random.RandomState(0)
+    smooth_error = np.zeros_like(length_data)
+    for station_id, noise, _, _ in STATIONS:
+        station_mask = station_data == station_id
+        smooth_error[station_mask] = 3*noise*np.sin(2*np.pi*time_data[station_mask] \
+            + rng.uniform(0, 2*np.pi))
+
+    _, result = _fitSyntheticMeteor(time_data, length_data + smooth_error, ht_data \
+        - smooth_error*np.sin(SLOPE), station_data, V_ENTRY_TRUE - 60.0)
+    _, result_independent = _syntheticFit()
+
+    assert result[4]['tau_int'] > ENTRY_LAG_TAU_INT_JACKKNIFE
+    assert result_independent[4]['tau_int'] < ENTRY_LAG_TAU_INT_JACKKNIFE
+
+
+
 
 def testProfileAlphaBetaEntryLagKeepsAlphaInBounds():
     """ Check that the profile of beta follows the valley of ln alpha only within the bounds of alpha of the
@@ -748,7 +802,9 @@ if __name__ == "__main__":
         testProfileAlphaBetaEntryLagOfAFastArc, testProfileAlphaBetaEntryLagEdgeModels, \
         testProfileAlphaBetaEntryLag, testStationLengthNoiseNeedsEnoughPoints, \
         testStationLengthNoiseOfShortStationsIgnoresTheDeceleration, \
-        testStationJackknifeFindsABiasedStation, testProfileAlphaBetaEntryLagKeepsAlphaInBounds]
+        testStationJackknifeFindsABiasedStation, testStationJackknifeIntervalsOfTheInitialMassFollowAlpha, \
+        testErrorsSmoothWithinEveryStationRaiseTheAutocorrelationTime, \
+        testProfileAlphaBetaEntryLagKeepsAlphaInBounds]
 
     for test in test_list:
         test()
