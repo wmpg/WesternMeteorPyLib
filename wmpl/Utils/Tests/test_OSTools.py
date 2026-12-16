@@ -12,9 +12,9 @@ import multiprocessing
 import ntpath
 import os
 import posixpath
-import threading
 import signal
 import sys
+import threading
 import time
 
 import numpy as np
@@ -22,9 +22,9 @@ import pytest
 
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
-    gzipFile, gzipNamer, gzipRotator, isDirChecked, jsonValues, reportVersion, temporaryPath, urlPath, \
-    writeFileAtomic, replaceDir, LogStream, initRotatingLog, stopProcess, keepSigintHandler, \
-    restoreReplacedDirs, renameNoReplace, isFileChecked
+    gzipFile, gzipNamer, gzipRotator, isDirChecked, isFileChecked, jsonValues, keepSigintHandler, \
+    reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, LogStream, initRotatingLog, \
+    stopProcess, restoreReplacedDirs, renameNoReplace
 
 
 

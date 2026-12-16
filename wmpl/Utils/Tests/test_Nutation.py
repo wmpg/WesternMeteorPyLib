@@ -47,8 +47,12 @@ def _angle(ra1, dec1, ra2, dec2):
         [float] Angle between the directions (arcsec).
     """
 
-    return 3600*np.degrees(angleBetweenVectors(np.array(raDec2ECI(ra1, dec1)), \
-        np.array(raDec2ECI(ra2, dec2))))
+    # Convert the directions to Cartesian vectors
+    vect1 = np.array(raDec2ECI(ra1, dec1))
+    vect2 = np.array(raDec2ECI(ra2, dec2))
+
+    # Use the arctangent, as the arccosine of the dot product cannot resolve angles below ~0.004 arcsec
+    return 3600*np.degrees(np.arctan2(np.linalg.norm(np.cross(vect1, vect2)), np.dot(vect1, vect2)))
 
 
 
