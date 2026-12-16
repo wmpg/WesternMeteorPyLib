@@ -9,7 +9,7 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
-    isGraphConnected, weightedMedian, integratedAutocorrTime
+    isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate
 
 
 
@@ -187,3 +187,25 @@ if __name__ == "__main__":
     for test in test_list:
         test()
         print("PASS {:s}".format(test.__name__))
+
+
+
+def testHermiteInterpolationOfACubicIsExact():
+    """ Hermite interpolation reproduces a cubic polynomial and its derivative exactly, also from a grid stored
+        in reverse order.
+    """
+
+    grid_t = np.array([3.0, 1.5, 0.0])
+    coeffs = np.array([[0.5, -1.0, 2.0, 1.0], [-0.2, 0.3, 0.0, -4.0], [1.0, 0.0, -2.0, 0.5]])
+
+    def _value(t):
+        return np.array([np.polyval(c, t) for c in coeffs]).T
+
+    def _derivative(t):
+        return np.array([np.polyval(np.polyder(c), t) for c in coeffs]).T
+
+    times = np.array([0.0, 0.4, 1.5, 2.2, 3.0])
+    positions, velocities = hermiteInterpolate(grid_t, _value(grid_t), _derivative(grid_t), times)
+
+    assert np.allclose(positions, _value(times), atol=1e-12)
+    assert np.allclose(velocities, _derivative(times), atol=1e-12)

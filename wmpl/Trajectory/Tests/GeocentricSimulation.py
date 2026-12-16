@@ -1,0 +1,726 @@
+""" Synthetic re-entries of objects bound to the Earth, observed by GMN-like stations, and the comparison of
+    the methods which recover the speed and the orbit before the atmosphere.
+
+The objects are propagated under the gravity of the Earth (J2, J4) and the drag of the rotating air from the
+entry interface, with a ballistic coefficient which is constant, changes once (a fragmentation), or decreases
+steadily over the visible part (an ablating natural object). The methods are:
+    a) the straight-line solver with the drag-coupled timing fit and its pre-atmosphere correction,
+    b) the fit of a path propagated with a constant ballistic coefficient, extrapolated back to the entry
+       interface,
+    c) as b) with two values of the ballistic coefficient and a fitted time of the change between them,
+    d) as b) with the logarithm of the ballistic coefficient changing linearly over the observed part, as for
+       an object which loses mass.
+
+Run the comparison with:
+    python -m wmpl.Trajectory.Tests.GeocentricSimulation <output_dir> [--cores N] [--quick]
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import argparse
+import copy
+import itertools
+import json
+import multiprocessing
+import os
+import time
+
+import numpy as np
+import scipy.integrate
+
+from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, AtmosphereProfile, totalAcceleration
+from wmpl.Trajectory.GeocentricTrajectory import ENTRY_INTERFACE_HT, GeocentricFit, GeocentricMeasurements, \
+    geocentricElements
+from wmpl.Trajectory.Tests.SyntheticTrajectory import observeMeteor
+from wmpl.Utils.TrajConversions import cartesian2Geo, geo2Cartesian, geodeticHeight
+
+
+# Julian date of the entry of the synthetic objects
+JD_ENTRY = 2460600.25
+
+# Height at which the object becomes visible (km)
+VISIBLE_BEG_HT = 100.0
+
+# The visible part ends at this height (km), at this speed relative to the air (km/s), or after this time (s)
+VISIBLE_END_HT = 30.0
+VISIBLE_END_SPEED = 2.0
+VISIBLE_MAX_DURATION = 150.0
+
+# Lowest elevation (deg) and largest range (km) at which a station sees the object
+STATION_MIN_ELEV = 15.0
+STATION_MAX_RANGE = 600.0
+
+# Noise of the measured directions (arcsec)
+MEAS_NOISE = 45.0
+
+# Largest number of points of a station, the frame rate being lowered for long tracks
+MAX_STATION_POINTS = 750
+
+# A curved fit has converged if its RMS residual is below this one (arcsec), 1.5 times the expected one of the
+#   two components of the noise
+CONVERGED_RMS = 1.5*np.sqrt(2)*MEAS_NOISE
+
+
+
+class GeocentricReentry(object):
+    def __init__(self, lat, lon, azim, gamma, speed, ballistic_coeff, coeff_change=None, coeff_end=None, \
+        jd_entry=JD_ENTRY, atmosphere=None, density_along_track=False):
+        """ Propagate an object from the entry interface under the gravity of the Earth and the drag of the
+            air.
+
+        Arguments:
+            lat: [float] Latitude of the entry point (deg).
+            lon: [float] Longitude of the entry point (deg).
+            azim: [float] Azimuth of the direction of motion at the entry point, +E of due N (deg).
+            gamma: [float] Angle of the motion below the local horizontal at the entry point (deg).
+            speed: [float] Inertial speed at the entry point (km/s).
+            ballistic_coeff: [float] Ballistic coefficient K of the drag equation dv/dt = -K*rho*v^2 (m^2/kg).
+
+        Keyword arguments:
+            coeff_change: [float] If given, the ballistic coefficient is multiplied by this factor at the
+                middle of the visible part, as after a fragmentation. None by default.
+            coeff_end: [float] If given, the ballistic coefficient grows linearly over the visible part to
+                this multiple of the initial one, as for an ablating object. None by default.
+            jd_entry: [float] Julian date of the entry. JD_ENTRY by default.
+            atmosphere: [AtmosphereProfile] Air density profile. None by default, in which case the MSIS one
+                at the entry point is used.
+            density_along_track: [bool] Without a given profile, let the density change along the track
+                between the MSIS profiles at the beginning and end of the visible part, as the solver does.
+                False by default.
+        """
+
+        self.jd_entry = jd_entry
+        self.air_rotation = True
+
+        lat_r, lon_r = np.radians(lat), np.radians(lon)
+        self.pos_entry = np.array(geo2Cartesian(lat_r, lon_r, 1000.0*ENTRY_INTERFACE_HT, jd_entry))/1000.0
+
+        # Direction of motion from the local east-north-up frame, which is already in the inertial frame of
+        #   date at the entry time
+        up = self.pos_entry/np.linalg.norm(self.pos_entry)
+        east = np.cross([0.0, 0.0, 1.0], up)
+        east /= np.linalg.norm(east)
+        north = np.cross(up, east)
+        azim_r, gamma_r = np.radians(azim), np.radians(gamma)
+        direction = np.cos(gamma_r)*(np.sin(azim_r)*east + np.cos(azim_r)*north) - np.sin(gamma_r)*up
+        self.vel_entry = speed*direction
+
+        self.atmosphere = atmosphere
+        if atmosphere is None:
+            self.atmosphere = AtmosphereProfile(lat_r, lon_r, jd_entry)
+
+        self.ballistic_coeff = ballistic_coeff
+        self.coeff_change = coeff_change
+        self.coeff_end = coeff_end
+        self.t_change = np.inf
+        self.t_ramp = None
+
+        self.solution = self.propagate()
+        self.findVisiblePart()
+
+        # With the density changing along the track, propagate again in it
+        if (atmosphere is None) and density_along_track and (self.t_vis_end is not None):
+            self.atmosphere = self.trackAtmosphere()
+            self.solution = self.propagate()
+            self.findVisiblePart()
+
+        # With a fragmentation, propagate again with the change at the middle of the visible part
+        if (coeff_change is not None) and (self.t_vis_end is not None):
+            self.t_change = 0.5*(self.t_vis_beg + self.t_vis_end)
+            self.solution = self.propagate()
+            self.findVisiblePart()
+
+        # With ablation, propagate again with the growth over the visible part found without it
+        if (coeff_end is not None) and (self.t_vis_end is not None):
+            self.t_ramp = (self.t_vis_beg, self.t_vis_end)
+            self.solution = self.propagate()
+            self.findVisiblePart()
+
+
+
+    def groundPoint(self, t):
+        """ Latitude and longitude (rad) and Julian date of the point under the object at the given time
+            from the entry (s).
+        """
+
+        pos, _ = self.stateAtEntryTime(t)
+        jd = self.jd_entry + t/86400.0
+        lat, lon, _ = cartesian2Geo(jd, *(1000.0*pos[0]))
+
+        return lat, lon, jd
+
+
+
+    def trackAtmosphere(self):
+        """ MSIS profile at the middle of the visible part, changing along the track to the ones at its
+            beginning and end.
+
+        Return:
+            [AtmosphereProfile] The profile.
+        """
+
+        lat, lon, jd = self.groundPoint(0.5*(self.t_vis_beg + self.t_vis_end))
+
+        return AtmosphereProfile(lat, lon, jd, track=(self.groundPoint(self.t_vis_beg), \
+            self.groundPoint(self.t_vis_end)))
+
+
+
+    def ballisticCoeffAt(self, t):
+        """ Ballistic coefficient K at the given time from the entry (m^2/kg). """
+
+        ballistic_coeff = self.ballistic_coeff*(self.coeff_change if t >= self.t_change else 1.0)
+
+        if self.t_ramp is not None:
+            frac = np.clip((t - self.t_ramp[0])/(self.t_ramp[1] - self.t_ramp[0]), 0.0, 1.0)
+            ballistic_coeff *= 1.0 + frac*(self.coeff_end - 1.0)
+
+        return ballistic_coeff
+
+
+
+    def propagate(self, t_max=1200.0):
+        """ Integrate the motion from the entry interface.
+
+        Keyword arguments:
+            t_max: [float] Longest time to integrate (s). 1200 by default.
+
+        Return:
+            [OdeSolution] Dense solution of the state (km, km/s) as a function of the time from the entry (s).
+        """
+
+        # Time of the entry since the Julian date of the air density profile (s)
+        atmosphere_dt = (self.jd_entry - self.atmosphere.jd)*86400.0
+
+        def _derivative(t, y):
+            return np.concatenate([y[3:], totalAcceleration(y[:3], y[3:], \
+                ballistic_coeff=self.ballisticCoeffAt(t), atmosphere=self.atmosphere, dt=t + atmosphere_dt)])
+
+        def _end(t, y):
+            v_rel = y[3:] - OMEGA_EARTH*np.array([-y[1], y[0], 0.0])
+            return min(geodeticHeight(y[:3]) - 15.0, np.linalg.norm(v_rel) - 1.0)
+
+        _end.terminal = True
+
+        result = scipy.integrate.solve_ivp(_derivative, (0.0, t_max), np.concatenate([self.pos_entry, \
+            self.vel_entry]), method='DOP853', rtol=1e-11, atol=1e-11, dense_output=True, events=_end)
+
+        self.t_last = result.t[-1]
+
+        return result.sol
+
+
+
+    def stateAtEntryTime(self, t):
+        """ State at the given time from the entry (s): position (km) and velocity (km/s), shape (N, 3). """
+
+        states = self.solution(np.atleast_1d(t))
+
+        return states[:3].T, states[3:].T
+
+
+
+    def findVisiblePart(self):
+        """ Find the visible part of the trajectory, between VISIBLE_BEG_HT and the end conditions. """
+
+        times = np.arange(0.0, self.t_last, 0.1)
+        pos, vel = self.stateAtEntryTime(times)
+        heights = geodeticHeight(pos)
+        v_air = OMEGA_EARTH*np.column_stack([-pos[:, 1], pos[:, 0], np.zeros(len(pos))])
+        speeds = np.linalg.norm(vel - v_air, axis=1)
+
+        below = np.where(heights <= VISIBLE_BEG_HT)[0]
+        if not len(below):
+            self.t_vis_beg = self.t_vis_end = None
+            return
+
+        self.t_vis_beg = times[below[0]]
+
+        ended = np.where((times > self.t_vis_beg) & ((heights < VISIBLE_END_HT) \
+            | (speeds < VISIBLE_END_SPEED)))[0]
+        t_end = times[ended[0]] if len(ended) else times[-1]
+        self.t_vis_end = min(t_end, self.t_vis_beg + VISIBLE_MAX_DURATION)
+
+
+
+    def eciAtTime(self, time_arr):
+        """ ECI coordinates (m) at times relative to the beginning of the visible part (s), as the synthetic
+            observers of SyntheticTrajectory expect.
+        """
+
+        pos, _ = self.stateAtEntryTime(np.atleast_1d(time_arr) + self.t_vis_beg)
+
+        return 1000.0*pos
+
+
+
+    def jdVisibleBeg(self):
+        """ Julian date of the beginning of the visible part. """
+
+        return self.jd_entry + self.t_vis_beg/86400.0
+
+
+
+def placeStations(reentry, n_stations, rng):
+    """ Place stations along the visible part of a re-entry, on both sides of the ground track, and find the
+        part each one sees.
+
+    Arguments:
+        reentry: [GeocentricReentry] The object.
+        n_stations: [int] Number of stations.
+        rng: [Generator] Random number generator.
+
+    Return:
+        [list] Stations in the form of SyntheticTrajectory.STATIONS: ID, latitude (deg), longitude (deg),
+            elevation (m), and the beginning and end of the seen part as fractions of the visible duration.
+            Only stations which see at least 2 s are kept.
+    """
+
+    duration = reentry.t_vis_end - reentry.t_vis_beg
+    times = np.linspace(0.0, duration, 200)
+    pos = reentry.eciAtTime(times)/1000.0
+    jds = reentry.jdVisibleBeg() + times/86400.0
+
+    stations = []
+    for k in range(n_stations):
+
+        # Ground point under the track, and the direction across the track on the ground
+        frac = np.clip((k + 0.5)/n_stations + rng.uniform(-0.1, 0.1), 0.02, 0.98)
+        i = int(frac*(len(times) - 1))
+        lat, lon, _ = cartesian2Geo(jds[i], *(1000.0*pos[i]))
+        i_next = min(i + 1, len(times) - 1)
+        lat_n, lon_n, _ = cartesian2Geo(jds[i_next], *(1000.0*pos[i_next]))
+        heading = np.arctan2(np.cos(lat)*(lon_n - lon), lat_n - lat)
+        across = heading + np.pi/2*(1 if k%2 == 0 else -1)
+        dist = rng.uniform(40.0, 150.0)/6371.0
+        stat_lat = np.arcsin(np.sin(lat)*np.cos(dist) + np.cos(lat)*np.sin(dist)*np.cos(across))
+        stat_lon = lon + np.arctan2(np.sin(across)*np.sin(dist)*np.cos(lat), \
+            np.cos(dist) - np.sin(lat)*np.sin(stat_lat))
+
+        # Directions of the track points from the station
+        visible = np.zeros(len(times), dtype=bool)
+        for j in range(len(times)):
+            stat_pos = np.array(geo2Cartesian(stat_lat, stat_lon, 300.0, jds[j]))/1000.0
+            diff = pos[j] - stat_pos
+            dist_km = np.linalg.norm(diff)
+            elev = np.degrees(np.arcsin(np.dot(diff, stat_pos/np.linalg.norm(stat_pos))/dist_km))
+            visible[j] = (elev > STATION_MIN_ELEV) and (dist_km < STATION_MAX_RANGE)
+
+        if not np.any(visible):
+            continue
+
+        seen = np.where(visible)[0]
+        frac_beg, frac_end = seen[0]/(len(times) - 1), seen[-1]/(len(times) - 1)
+
+        # Cut a random part off the ends, as a camera does not always see the whole track
+        cut = rng.uniform(0.0, 0.15, 2)*(frac_end - frac_beg)
+        frac_beg, frac_end = frac_beg + cut[0], frac_end - cut[1]
+
+        if (frac_end - frac_beg)*duration >= 2.0:
+            stations.append(('S{:d}'.format(k + 1), float(np.degrees(stat_lat)), \
+                float(np.degrees(stat_lon)), 300.0, float(frac_beg), float(frac_end)))
+
+    return stations
+
+
+
+def observeReentry(reentry, n_stations, seed, noise=MEAS_NOISE, clock_sigma=0.05):
+    """ Observe a re-entry from synthetic stations and make a trajectory object with the observations.
+
+    Arguments:
+        reentry: [GeocentricReentry] The object.
+        n_stations: [int] Number of stations placed along the track.
+        seed: [int] Seed of the random numbers.
+
+    Keyword arguments:
+        noise: [float] Noise of the measured directions (arcsec). MEAS_NOISE by default.
+        clock_sigma: [float] Standard deviation of the clock offsets of the stations other than the first one
+            (s). 0.05 by default.
+
+    Return:
+        (traj, stations, clock_offsets): The unsolved Trajectory object, or None if fewer than two stations
+            see the object, the stations, and the seconds by which the clock of each station is ahead.
+    """
+
+    rng = np.random.default_rng(seed)
+    stations = placeStations(reentry, n_stations, rng)
+    if len(stations) < 2:
+        return None, stations, {}
+
+    # Lower the frame rate of long tracks to keep the number of points manageable
+    duration = reentry.t_vis_end - reentry.t_vis_beg
+    fps = min(25.0, MAX_STATION_POINTS/duration)
+
+    clock_offsets = {stat[0]: (rng.normal(0.0, clock_sigma) if i > 0 else 0.0) \
+        for i, stat in enumerate(stations)}
+
+    traj = observeMeteor(reentry, noise=noise, fps=fps, seed=seed, stations=stations, \
+        clock_offsets=clock_offsets, jdt_ref=reentry.jdVisibleBeg(), gravity_correction=True, \
+        drag_fit_timing=True, pre_atm_correction=True)
+
+    return traj, stations, clock_offsets
+
+
+
+def speedAtHeight(pos, vel, height):
+    """ Speed at another height on the same orbit, from the conservation of energy without drag.
+
+    Arguments:
+        pos: [ndarray] Position (km).
+        vel: [ndarray] Velocity (km/s).
+        height: [float] Height (km).
+
+    Return:
+        [float] Speed at the given height (km/s).
+    """
+
+    r = np.linalg.norm(pos)
+    r_target = r + height - float(geodeticHeight(pos))
+
+    return np.sqrt(np.linalg.norm(vel)**2 + 2*GM_EARTH*(1.0/r_target - 1.0/r))
+
+
+
+def elementErrors(elem, truth):
+    """ Differences of the speed and of the orbital elements from the true ones.
+
+    Arguments:
+        elem: [dict] Elements from geocentricElements(), with the speed at the entry interface.
+        truth: [dict] True elements.
+
+    Return:
+        [dict] Differences of the speed (m/s), perigee and apogee heights (km), inclination and node (deg),
+            and period (min).
+    """
+
+    def _diff(key):
+        if (elem.get(key) is None) or (truth.get(key) is None):
+            return None
+        return elem[key] - truth[key]
+
+    node_diff = (elem['node'] - truth['node'] + 180.0)%360.0 - 180.0
+
+    return {'dv': 1000.0*(elem['speed'] - truth['speed']), 'perigee_ht': _diff('perigee_ht'), \
+        'apogee_ht': _diff('apogee_ht'), 'i': _diff('i'), 'node': node_diff, 'period': _diff('period')}
+
+
+
+def solveStraight(traj):
+    """ Method a): the straight-line solver with the drag-coupled timing fit and its pre-atmosphere
+        correction.
+
+    Arguments:
+        traj: [Trajectory object] Unsolved trajectory.
+
+    Return:
+        [dict] Elements at the beginning of the track with the speed taken to the entry interface, the RMS of
+            the line-of-sight residuals (arcsec) and the runtime (s).
+    """
+
+    t_start = time.time()
+    traj.run()
+
+    speed = (traj.v_init + traj.dv_pre_atm)/1000.0
+    pos = traj.state_vect_mini/1000.0
+    vel = -speed*traj.radiant_eci_mini
+
+    elem = geocentricElements(pos, vel)
+    elem['speed'] = speedAtHeight(pos, vel, ENTRY_INTERFACE_HT)
+    elem['dv_pre_atm'] = traj.dv_pre_atm
+    elem['res_rms'] = float(np.degrees(np.sqrt(np.mean([obs.ang_res_std**2 for obs in traj.observations \
+        if not obs.ignore_station])))*3600)
+    elem['runtime'] = time.time() - t_start
+    elem['init'] = (pos, -traj.v_init/1000.0*traj.radiant_eci_mini)
+
+    return elem
+
+
+
+def solveCurved(measurements, atmosphere, init_pos, init_vel, n_coeff, ablation=False):
+    """ Methods b) and c): the fit of the propagated path, extrapolated back to the entry interface.
+
+    Arguments:
+        measurements: [GeocentricMeasurements] Measurements of the stations.
+        atmosphere: [AtmosphereProfile] Air density profile of the fit.
+        init_pos: [ndarray] Initial position at the earliest measurement (km).
+        init_vel: [ndarray] Initial velocity (km/s).
+        n_coeff: [int] Number of values of the ballistic coefficient.
+
+    Keyword arguments:
+        ablation: [bool] Fit a ballistic coefficient which changes by ablation. False by default.
+
+    Return:
+        [dict] Elements and speed at the entry interface, fitted ballistic coefficients (m^2/kg), RMS of the
+            residuals (arcsec), Bayesian information criterion and runtime (s), or None if the fitted path
+            does not reach the entry interface.
+    """
+
+    fit = GeocentricFit(measurements, atmosphere, n_coeff=n_coeff, ablation=ablation).fit(init_pos, init_vel)
+    entry = fit.entryState()
+    if entry is None:
+        return None
+
+    _, pos, vel = entry
+    elem = geocentricElements(pos, vel)
+    elem['coeffs'] = [float(k) for k in fit.unpack(fit.params)[2]]
+    elem['bic'] = float(fit.bic())
+    elem['res_rms'] = float(np.degrees(np.sqrt(np.mean(fit.stationResidualsRMS(fit.params)**2)))*3600)
+    elem['runtime'] = fit.runtime
+    elem['n_evaluations'] = fit.n_evaluations
+    elem['t_switch'] = fit.switchTime(fit.params)
+
+    return elem
+
+
+
+def runCase(case):
+    """ Simulate one re-entry and solve it with all methods.
+
+    Arguments:
+        case: [dict] Parameters of the case: speed (km/s), gamma (deg), ballistic coefficient K
+            'ballistic_coeff' (m^2/kg), 'coeff_change' or 'coeff_end', n_stations and seed.
+
+    Return:
+        [dict] The case, the true elements and the errors of each method, or a reason why it was skipped.
+    """
+
+    rng = np.random.default_rng(case['seed'])
+    lat, lon, azim = rng.uniform(-50.0, 50.0), rng.uniform(-180.0, 180.0), rng.uniform(0.0, 360.0)
+
+    reentry = GeocentricReentry(lat, lon, azim, case['gamma'], case['speed'], case['ballistic_coeff'], \
+        coeff_change=case.get('coeff_change'), coeff_end=case.get('coeff_end'))
+
+    out = dict(case)
+    if reentry.t_vis_beg is None:
+        out['skipped'] = "does not descend below {:.0f} km".format(VISIBLE_BEG_HT)
+        return out
+
+    out['duration'] = reentry.t_vis_end - reentry.t_vis_beg
+    pos_beg, _ = reentry.stateAtEntryTime(reentry.t_vis_beg)
+    pos_end, _ = reentry.stateAtEntryTime(reentry.t_vis_end)
+    out['length'] = float(np.linalg.norm(pos_end[0] - pos_beg[0]))
+    out['end_ht'] = float(geodeticHeight(pos_end[0]))
+
+    traj, stations, _ = observeReentry(reentry, case['n_stations'], case['seed'])
+    if traj is None:
+        out['skipped'] = "fewer than two stations see it"
+        return out
+
+    out['n_seen'] = len(stations)
+
+    truth = geocentricElements(reentry.pos_entry, reentry.vel_entry)
+
+    measurements = GeocentricMeasurements(copy.deepcopy(traj))
+
+    # The fit uses the air density at the middle of the observed track, which differs from the true one
+    pos_mid = reentry.eciAtTime(0.5*out['duration'])[0]
+    jd_mid = reentry.jdVisibleBeg() + 0.5*out['duration']/86400.0
+    lat_mid, lon_mid, _ = cartesian2Geo(jd_mid, *pos_mid)
+    atmosphere = AtmosphereProfile(lat_mid, lon_mid, jd_mid)
+
+    try:
+        straight = solveStraight(traj)
+        out['a'] = elementErrors(straight, truth)
+        out['a']['res_rms'] = straight['res_rms']
+        out['a']['runtime'] = straight['runtime']
+        out['a']['dv_pre_atm'] = straight['dv_pre_atm']
+        init_pos, init_vel = straight['init']
+    except Exception as e:
+        out['a'] = {'error': repr(e)}
+        out['skipped'] = "straight-line solver failed, no initial state for the curved fit"
+        return out
+
+    for name, n_coeff, ablation in [('b', 1, False), ('c', 2, False), ('d', 1, True)]:
+        try:
+            curved = solveCurved(measurements, atmosphere, init_pos, init_vel, n_coeff, ablation=ablation)
+            if curved is None:
+                out[name] = {'error': "the fitted path does not reach the entry interface"}
+                continue
+            out[name] = elementErrors(curved, truth)
+            for key in ['coeffs', 'res_rms', 'bic', 'runtime', 'n_evaluations', 't_switch']:
+                out[name][key] = curved[key]
+        except Exception as e:
+            out[name] = {'error': repr(e)}
+
+    # Choose the curved model with the lowest Bayesian information criterion
+    fitted = [name for name in ['b', 'd', 'c'] if 'error' not in out[name]]
+    if fitted:
+        chosen = min(fitted, key=lambda name: out[name]['bic'])
+        out['auto'] = dict(out[chosen])
+        out['auto']['model'] = chosen
+
+    return out
+
+
+
+def caseGrid(quick=False):
+    """ Grid of simulated re-entries.
+
+    Keyword arguments:
+        quick: [bool] A small grid for a quick check. False by default.
+
+    Return:
+        [list] Cases for runCase().
+    """
+
+    speeds = [7.6, 9.5, 10.8]
+    gammas = [0.5, 3.0, 15.0, 30.0]
+    coeffs = [0.05, 0.005, 0.0005]
+
+    if quick:
+        speeds, gammas, coeffs = [7.6], [3.0, 30.0], [0.005]
+
+    cases = []
+    seed = 1
+    for speed, gamma, ballistic_coeff in itertools.product(speeds, gammas, coeffs):
+        n_stations = 2 + seed%5
+        cases.append({'speed': speed, 'gamma': gamma, 'ballistic_coeff': ballistic_coeff, \
+            'n_stations': n_stations, 'seed': seed})
+        seed += 1
+
+    # Objects which fragment in the middle of the visible part, so the ballistic coefficient triples, and
+    #   ablating objects whose ballistic coefficient grows to three times the initial one over the visible
+    #   part
+    if not quick:
+        for speed, gamma, ballistic_coeff in itertools.product(speeds, [3.0, 15.0], coeffs):
+            n_stations = 2 + seed%5
+            cases.append({'speed': speed, 'gamma': gamma, 'ballistic_coeff': ballistic_coeff, \
+                'coeff_change': 3.0, 'n_stations': n_stations, 'seed': seed})
+            seed += 1
+
+        for speed, gamma, ballistic_coeff in itertools.product(speeds, [3.0, 15.0], [0.05, 0.005]):
+            n_stations = 2 + seed%5
+            cases.append({'speed': speed, 'gamma': gamma, 'ballistic_coeff': ballistic_coeff, \
+                'coeff_end': 3.0, 'n_stations': n_stations, 'seed': seed})
+            seed += 1
+
+    return cases
+
+
+
+def summaryTable(results):
+    """ Make a markdown table of the median and 90th percentile of the absolute errors of each method.
+
+    Arguments:
+        results: [list] Results of runCase().
+
+    Return:
+        [str] Markdown table.
+    """
+
+    keys = [('dv', "speed at 122 km (m/s)"), ('perigee_ht', "perigee height (km)"), \
+        ('apogee_ht', "apogee height (km)"), ('i', "inclination (deg)"), ('node', "node (deg)"), \
+        ('period', "period (min)"), ('runtime', "runtime (s)")]
+
+    lines = ["| Quantity | a) straight line | b) curved, constant K | c) curved, two K values " \
+        + "| d) curved, K changing along the track | auto (b, c or d by BIC) |", \
+        "| :--- | ---: | ---: | ---: | ---: | ---: |"]
+
+    for key, label in keys:
+        cells = []
+        for method in ['a', 'b', 'c', 'd', 'auto']:
+            values = [abs(res[method][key]) for res in results if (method in res) \
+                and ('error' not in res[method]) and (res[method].get(key) is not None)]
+            if values:
+                cells.append("{:.3g} / {:.3g}".format(np.median(values), np.percentile(values, 90)))
+            else:
+                cells.append("-")
+        lines.append("| {:s} | {:s} |".format(label, " | ".join(cells)))
+
+    # Fraction of the curved fits which converged
+    cells = ["-"]
+    for method in ['b', 'c', 'd', 'auto']:
+        fits = [res[method] for res in results if method in res]
+        n_conv = len([fit for fit in fits if ('error' not in fit) and (fit['res_rms'] < CONVERGED_RMS)])
+        cells.append("{:d}/{:d}".format(n_conv, len(fits)))
+    lines.append("| converged fits | {:s} |".format(" | ".join(cells)))
+
+    return "\n".join(lines)
+
+
+
+def breakdownTable(results, group_key, method_keys=('a', 'b', 'c', 'd', 'auto')):
+    """ Make a markdown table of the median absolute error of the speed at the entry interface and of the
+        perigee height, per value of a parameter of the cases.
+
+    Arguments:
+        results: [list] Results of runCase().
+        group_key: [str] Key of the case to group by, e.g. 'gamma'.
+
+    Keyword arguments:
+        method_keys: [tuple] Methods to show. All of them by default.
+
+    Return:
+        [str] Markdown table.
+    """
+
+    header = "| {:s} | N |".format(group_key) \
+        + "".join([" {:s}) dv (m/s) | {:s}) perigee (km) |".format(m, m) for m in method_keys])
+    lines = [header, "| ---: | ---: |" + " ---: | ---: |"*len(method_keys)]
+
+    for value in sorted(set([res[group_key] for res in results])):
+        group = [res for res in results if res[group_key] == value]
+        cells = []
+        for method in method_keys:
+            for key in ['dv', 'perigee_ht']:
+                values = [abs(res[method][key]) for res in group if (method in res) \
+                    and ('error' not in res[method]) and (res[method].get(key) is not None)]
+                cells.append("{:.3g}".format(np.median(values)) if values else "-")
+        lines.append("| {:} | {:d} | {:s} |".format(value, len(group), " | ".join(cells)))
+
+    return "\n".join(lines)
+
+
+
+def caseType(res):
+    """ Name of the type of a simulated object: 'constant', 'fragmenting' or 'ablating'. """
+
+    if res.get('coeff_change') is not None:
+        return 'fragmenting'
+
+    if res.get('coeff_end') is not None:
+        return 'ablating'
+
+    return 'constant'
+
+
+
+if __name__ == "__main__":
+
+    arg_parser = argparse.ArgumentParser(description="Simulate re-entries of objects bound to the Earth and \
+compare the methods which recover their speed and orbit before the atmosphere.")
+
+    arg_parser.add_argument('output_dir', type=str, help="Directory for the results.")
+    arg_parser.add_argument('--cores', type=int, default=8, help="Number of processes. 8 by default.")
+    arg_parser.add_argument('--quick', action='store_true', help="Run a small grid.")
+
+    cml_args = arg_parser.parse_args()
+
+    if not os.path.isdir(cml_args.output_dir):
+        os.makedirs(cml_args.output_dir)
+
+    cases = caseGrid(quick=cml_args.quick)
+
+    with multiprocessing.get_context('spawn').Pool(cml_args.cores) as pool:
+        results = pool.map(runCase, cases, chunksize=1)
+
+    with open(os.path.join(cml_args.output_dir, "geocentric_simulation_results.json"), 'w') as f:
+        json.dump(results, f, indent=1, default=float)
+
+    solved = [res for res in results if 'skipped' not in res]
+    for res in solved:
+        res['type'] = caseType(res)
+
+    print("Median / 90th percentile of the absolute errors, {:d} of {:d} cases solved".format(len(solved), \
+        len(results)))
+    print(summaryTable(solved))
+    print()
+    print(breakdownTable(solved, 'gamma'))
+    print()
+    print(breakdownTable(solved, 'speed'))
+    print()
+    print(breakdownTable(solved, 'ballistic_coeff'))
+    print()
+    print(breakdownTable(solved, 'type'))
+    print()
+    print(breakdownTable(solved, 'n_seen'))

@@ -1424,6 +1424,50 @@ def expSegmentIntegral(rho_0, scale, dh):
 
 
 
+def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
+    """ Interpolate states between stored ones with cubic Hermite polynomials, which use the positions and the
+        velocities at both ends of an interval.
+
+    Arguments:
+        grid_t: [ndarray] Times of the stored states, at least two.
+        grid_pos: [ndarray] Positions of the stored states, shape (M, 3).
+        grid_vel: [ndarray] Velocities of the stored states, the derivatives of the positions with time, shape
+            (M, 3).
+        times: [ndarray] Times to interpolate at, within the stored ones.
+
+    Return:
+        (positions, velocities): [ndarray] Interpolated positions and velocities, shape (N, 3).
+    """
+
+    # Sort the grid by time, as a backward propagation stores it in reverse
+    order = np.argsort(grid_t)
+    grid_t, grid_pos, grid_vel = grid_t[order], grid_pos[order], grid_vel[order]
+
+    i = np.clip(np.searchsorted(grid_t, times, side='right') - 1, 0, len(grid_t) - 2)
+    h = (grid_t[i + 1] - grid_t[i])[:, None]
+    s = ((times - grid_t[i])[:, None])/h
+
+    p0, p1 = grid_pos[i], grid_pos[i + 1]
+    m0, m1 = grid_vel[i]*h, grid_vel[i + 1]*h
+
+    h00 = 2*s**3 - 3*s**2 + 1
+    h10 = s**3 - 2*s**2 + s
+    h01 = -2*s**3 + 3*s**2
+    h11 = s**3 - s**2
+
+    positions = h00*p0 + h10*m0 + h01*p1 + h11*m1
+
+    # Derivatives of the basis functions give the velocities
+    d00 = 6*s**2 - 6*s
+    d10 = 3*s**2 - 4*s + 1
+    d01 = -6*s**2 + 6*s
+    d11 = 3*s**2 - 2*s
+
+    velocities = (d00*p0 + d10*m0 + d01*p1 + d11*m1)/h
+
+    return positions, velocities
+
+
 
 if __name__ == "__main__":
     import sys
