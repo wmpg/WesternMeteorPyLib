@@ -8,6 +8,7 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import copy
+import glob
 import os
 
 import matplotlib
@@ -16,10 +17,11 @@ matplotlib.use('Agg')
 import pytest
 
 from wmpl.Trajectory.GeocentricAggregate import CANDIDATES_FILE, INDEX_FILE, PLOTS, PLOTS_DIR, ROWS_CACHE_FILE, \
-    SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, summaryText
+    SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, objectRow, summaryText
 import wmpl.Trajectory.Trajectory as TrajectoryModule
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+from wmpl.Utils.Pickling import loadPickle
 
 
 
@@ -106,6 +108,20 @@ def testSummaryColumnsAreAligned(solvedRoot):
     assert len(data) == 3
     for line in data:
         assert [len(cell) for cell in line[2:].split("; ")] == [len(cell) for cell in titles[2:].split("; ")]
+
+
+
+def testObjectWithoutTrajectoryIdentifierIsNamedByItsFolder(solvedRoot):
+    """ The solution of an older trajectory, whose identifier is missing or 'None', is named by its folder. """
+
+    pickle_path = glob.glob(os.path.join(solvedRoot, TRAJECTORIES_DIR, "*", "*", "*", "*", \
+        "*_geocentric_trajectory.pickle"))[0]
+    geo_traj = loadPickle(*os.path.split(pickle_path))
+
+    for traj_id in [None, "None", ""]:
+        geo_traj.traj.traj_id = traj_id
+        row = objectRow(geo_traj, pickle_path, solvedRoot)
+        assert row['id'] == os.path.basename(os.path.dirname(pickle_path))
 
 
 

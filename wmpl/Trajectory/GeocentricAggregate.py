@@ -60,7 +60,7 @@ CANDIDATES_FILE = "geocentric_candidates.txt"
 ROWS_CACHE_FILE = "geocentric_rows.json"
 
 # Version of the rows in the cache, changed when the rows change so the cached ones are made again
-ROWS_VERSION = 2
+ROWS_VERSION = 3
 INDEX_FILE = "index.html"
 
 # Minutes between two rebuilds in the auto mode
@@ -176,8 +176,12 @@ def objectRow(geo_traj, pickle_path, root_dir):
     dir_path, pickle_name = os.path.split(pickle_path)
     report_path = os.path.join(dir_path, pickle_name.replace(PICKLE_SUFFIX, REPORT_SUFFIX))
 
+    # The unique trajectory identifier, or the folder name for the solutions of older trajectories, which
+    #   have none or 'None'
     traj_id = getattr(geo_traj.traj, 'traj_id', None)
-    row = {'id': str(traj_id) if traj_id else os.path.basename(dir_path), \
+    if (traj_id is None) or (str(traj_id) in ["", "None"]):
+        traj_id = os.path.basename(dir_path)
+    row = {'id': str(traj_id), \
         'dir': os.path.relpath(dir_path, root_dir), 'report': os.path.relpath(report_path, root_dir), \
         'pickle': os.path.relpath(pickle_path, root_dir), 'version': reportVersion(report_path), \
         'jd': float(first['jd']), \
