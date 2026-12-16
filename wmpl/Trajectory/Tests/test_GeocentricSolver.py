@@ -23,6 +23,7 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH, AtmosphereProfile
 from wmpl.Trajectory.GeocentricTrajectory import LONG_TRACK_DURATION, GeocentricMeasurements, \
     GeocentricTrajectory, captureCriteria, geocentricElements, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+from wmpl.Utils.OSTools import wmplGitCommit
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import geo2Cartesian, jd2LST
 
@@ -337,14 +338,8 @@ def testReportFooterHasTheVersionFromAnyFolder(tmp_path, monkeypatch):
         outside its repository, so the summaries of the geocentric solutions can tell the version.
     """
 
-    if not TrajectoryModule.HAS_GITPYTHON:
-        pytest.skip("GitPython is not installed")
-
-    try:
-        TrajectoryModule.git.Repo(os.path.dirname(os.path.abspath(TrajectoryModule.__file__)), \
-            search_parent_directories=True)
-    except Exception:
+    if wmplGitCommit() == "unknown":
         pytest.skip("WMPL is not in a git repository")
 
     monkeypatch.chdir(str(tmp_path))
-    assert "WMPL version commit:" in TrajectoryModule.reportFooter()
+    assert "WMPL version commit: {:s}".format(wmplGitCommit()) in TrajectoryModule.reportFooter()

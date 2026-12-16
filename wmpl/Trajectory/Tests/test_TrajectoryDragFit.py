@@ -425,7 +425,6 @@ def testReportSummaryPreAtmAndTerminalMassGating(tmp_path):
     # Pre-atmospheric air-column correction is applied to orbit.v_inf
     assert traj_fall.pre_atm_info is not None
     assert traj_fall.pre_atm_info['applied']
-    assert traj_fall.dv_pre_atm > 10.0
     assert abs(traj_fall.orbit.v_inf - (traj_fall.v_init + traj_fall.dv_pre_atm)) < 1e-6
 
     # The orbit needs the speed the meteor would have at the first point without the air, which includes

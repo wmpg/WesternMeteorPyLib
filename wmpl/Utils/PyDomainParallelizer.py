@@ -6,8 +6,13 @@ from contextlib import closing
 
 
 
-def parallelComputeGenerator(generator, workerFunc, resultsCheckFunc, req_num, n_proc=None, 
-    results_check_kwagrs=None, max_runs=None):
+class ComputationCancelled(Exception):
+    """ Raised when a parallel computation is stopped early by its cancellation check. """
+
+
+
+def parallelComputeGenerator(generator, workerFunc, resultsCheckFunc, req_num, n_proc=None, \
+    results_check_kwagrs=None, max_runs=None, cancel_check=None):
     """ Given a generator which generates inputs for the workerFunc function, generate and process results 
         until req_num number of results satisfies the resultsCheckFunc function.
 
@@ -25,6 +30,8 @@ def parallelComputeGenerator(generator, workerFunc, resultsCheckFunc, req_num, n
             will be used.
         results_check_kwargs: [dict] Keyword arguments for resultsCheckFunc. None by default.
         max_runs: [int] Maximum number of runs. None by default, which will limit the runs to 10x req_num.
+        cancel_check: [callable] Optional zero-argument callable checked between batches; when it returns
+            True, ComputationCancelled is raised. None by default.
 
     Return:
         [list] A list of results.
@@ -51,13 +58,23 @@ def parallelComputeGenerator(generator, workerFunc, resultsCheckFunc, req_num, n
 
         total_runs = 0
 
-        # Generate an initial input list
-        input_list = [next(generator) for i in range(req_num)]
-
-        # Run the initial list
-        results = pool.map(workerFunc, input_list)
-
-        total_runs += len(input_list)
+        # Run the initial wave in n_proc-sized chunks when cancellation checks are enabled so long jobs can
+        #   stop between batches without waiting for all req_num runs to finish
+        if cancel_check is None:
+            input_list = [next(generator) for i in range(req_num)]
+            results = pool.map(workerFunc, input_list)
+            total_runs += len(input_list)
+        else:
+            batch_size = max(1, int(n_proc))
+            remaining = req_num
+            while remaining > 0:
+                if cancel_check():
+                    raise ComputationCancelled()
+                chunk_n = min(batch_size, remaining)
+                input_list = [next(generator) for i in range(chunk_n)]
+                results += pool.map(workerFunc, input_list)
+                total_runs += chunk_n
+                remaining -= chunk_n
             
         # Only take good results
         results = resultsCheckFunc(results, **results_check_kwagrs)
@@ -71,6 +88,9 @@ def parallelComputeGenerator(generator, workerFunc, resultsCheckFunc, req_num, n
 
         # Run the processing until a required number of good values is returned
         while len(results) < req_num:
+
+            if (cancel_check is not None) and cancel_check():
+                raise ComputationCancelled()
 
             # Generate an input for processing
             input_list = [next(generator) for i in range(n_proc)]
