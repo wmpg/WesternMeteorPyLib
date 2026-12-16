@@ -41,7 +41,7 @@ from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
     unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
-    gzipRotator, storedPath, localPath, isDirChecked, isFileChecked, dirChangeStamp
+    gzipRotator, storedPath, localPath, isDirChecked, isFileChecked, dirChangeStamp, exitWorkerOnSignal
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -5319,6 +5319,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     # Data handle of the current pass, whose databases are closed by the signal handler
     data_handles = []
 
+    # Process ID of the correlator, as its worker processes inherit the signal handler
+    main_pid = os.getpid()
+
     # Signal handler created inline here as it needs access to db_dir
     def signalHandler(sig, frame):
         """ Stop the correlator cleanly on CTRL-C or a termination signal.
@@ -5327,6 +5330,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             sig: [int] Signal number.
             frame: [frame] Current stack frame.
         """
+
+        # A worker process stopped by its pool exits at once, the main process does the stopping
+        exitWorkerOnSignal(sig, main_pid)
 
         # Ignore additional signals
         signal.signal(sig, signal.SIG_IGN)
