@@ -39,7 +39,7 @@ from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
     unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
-    gzipRotator, storedPath, localPath, isDirChecked, dirChangeStamp
+    gzipRotator, storedPath, localPath, isDirChecked, isFileChecked, dirChangeStamp
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -1468,6 +1468,10 @@ class RMSDataHandle(object):
             day_jds = [datetime2JD(datetime.datetime.strptime(day, '%Y%m%d')) for day in day_listings]
             traj_list = self.trajectory_db.getTrajBasics(self.output_dir, [min(day_jds), max(day_jds) + 1.0])
         i = 0
+
+        # Days with a trajectory which could not be checked, matched to the disk again in the next pass
+        deferred_days = set()
+
         progress = ProgressPrinter("  Matching trajectories to the disk", total=len(traj_list), \
             unit="trajectories")
         for traj in traj_list:
@@ -1491,17 +1495,28 @@ class RMSDataHandle(object):
 
                 # Use the path already joined with output_dir by getTrajBasics()
                 traj_path = traj['traj_file_path']
-                if not os.path.isfile(traj_path) and not os.path.isfile(ph1_path):
+
+                # Check the queued phase1 input only if the pickle is missing, and defer the trajectories
+                #   which cannot be checked, e.g. after an I/O error on a network disk
+                traj_found = isFileChecked(traj_path)
+                ph1_found = isFileChecked(ph1_path) if (traj_found is False) else False
+                if (traj_found is None) or (ph1_found is None):
+                    log.warning('    unable to check {}, it will be matched to the disk again later'.format( \
+                        traj_path))
+                    deferred_days.add(traj_day)
+                    continue
+
+                if not traj_found and not ph1_found:
 
                     # Retire the row only if it is still active, as the Monte Carlo dispatch may have claimed
                     #   it and moved its input away since it was read
                     if not self.trajectory_db.removeTrajectoryById(traj['traj_id'], only_active=True):
                         continue
 
+                    # Remove only the database row and never the folder
                     log.info('    removing nonexistent traj {} {} from database'.format( \
                         jd2Date(traj["jdt_ref"], dt_obj=True).strftime("%Y%m%d_%H%M%S.%f"), \
                         traj["traj_file_path"]))
-                    self.removeTrajectory(TrajectoryReduced(None, json_dict=traj))
                     self.releaseUnusedObservations((traj.get('obs_ids') or []) + (traj.get('ign_obs_ids') \
                         or []))
                     i += 1
@@ -1764,9 +1779,11 @@ class RMSDataHandle(object):
         dur = (datetime.datetime.now() - start_time).total_seconds()
         log.info("  Added {:6d} trajectories in {:.0f} seconds".format(counter, dur))
 
-        # Record the days matched to the disk
+        # Record the days matched to the disk, except those with a trajectory which could not be checked
         if hasattr(self.trajectory_db, 'setDiskSyncTime'):
             for day in day_listings:
+                if day in deferred_days:
+                    continue
                 self.trajectory_db.setDiskSyncTime(day, exact=(sync_modes[day] == 'exact'))
 
 

@@ -16,7 +16,7 @@ import pytest
 
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
-    gzipFile, gzipNamer, gzipRotator, isDirChecked
+    gzipFile, gzipNamer, gzipRotator, isDirChecked, isFileChecked
 
 
 
@@ -153,6 +153,32 @@ def testIsDirCheckedTellsAMissingPathFromOneWhichCannotBeChecked(tmp_path, monke
     monkeypatch.setattr(os, 'stat', stat)
     assert isDirChecked(dir_path) is None
     assert os.path.isdir(dir_path) is False
+
+
+
+def testIsFileCheckedTellsAMissingPathFromOneWhichCannotBeChecked(tmp_path, monkeypatch):
+    """ A file gives True, a missing path or a directory gives False, and a path which cannot be checked gives
+        None, where os.path.isfile would give False.
+    """
+
+    file_path = os.path.join(str(tmp_path), 'file.txt')
+    open(file_path, 'w').close()
+
+    assert isFileChecked(file_path) is True
+    assert isFileChecked(str(tmp_path)) is False
+    assert isFileChecked(os.path.join(str(tmp_path), 'missing')) is False
+    assert isFileChecked(os.path.join(file_path, 'below_a_file')) is False
+
+    stat_orig = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path) == file_path:
+            raise OSError(5, 'Input/output error', path)
+        return stat_orig(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', stat)
+    assert isFileChecked(file_path) is None
+    assert os.path.isfile(file_path) is False
 
 
 

@@ -657,6 +657,29 @@ def isDirChecked(path):
 
 
 
+def isFileChecked(path):
+    """ Check whether a path is a regular file, telling a path which does not exist from one which cannot be
+        checked, e.g. because of an I/O error on a network disk. os.path.isfile() gives False for both.
+
+    Arguments:
+        path: [str] Path to check.
+
+    Return:
+        [bool or None] True if the path is a regular file, False if it does not exist or is not a regular
+            file, None if it cannot be checked.
+    """
+
+    try:
+        path_stat = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+
+    return stat.S_ISREG(path_stat.st_mode)
+
+
+
 def dirChangeStamp(dir_path):
     """ Get a stamp of a directory which changes whenever an entry is added to or removed from it. Copying
         tools such as rsync and cp set the modification time of a directory back to the time of the source,

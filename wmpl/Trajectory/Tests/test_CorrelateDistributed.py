@@ -3272,14 +3272,14 @@ def testListedTrajectoryFoldersAreNotRead(tmp_path, monkeypatch):
     dh, traj_dir = _makeSyncParent(str(tmp_path))
     dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
 
-    isfile_orig = os.path.isfile
+    stat_orig = os.stat
     checked = []
 
-    def recordIsfile(path):
-        checked.append(path)
-        return isfile_orig(path)
+    def recordStat(path, *args, **kwargs):
+        checked.append(str(path))
+        return stat_orig(path, *args, **kwargs)
 
-    monkeypatch.setattr(crms.os.path, 'isfile', recordIsfile)
+    monkeypatch.setattr(os, 'stat', recordStat)
 
     # By the listing
     dh.trajectory_db.dbhandle.execute('update disk_sync set listed_at=listed_at-?', (crms.DISK_SYNC_INTERVAL,))
@@ -3295,7 +3295,7 @@ def testListedTrajectoryFoldersAreNotRead(tmp_path, monkeypatch):
     assert any(os.path.normpath(traj_dir) in os.path.normpath(path) for path in checked)
     assert dh.trajectory_db.getTrajStatus('T1') == 1
 
-    monkeypatch.setattr(crms.os.path, 'isfile', isfile_orig)
+    monkeypatch.setattr(os, 'stat', stat_orig)
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()

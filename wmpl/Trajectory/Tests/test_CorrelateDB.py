@@ -1644,3 +1644,64 @@ def testDiskScanAddsTheTrajectoriesOfTheWholeDay(tmp_path, monkeypatch):
     assert trajdb.dbhandle.execute('select count(*) from trajectories where status=1').fetchall()[0][0] == 1
 
     trajdb.closeTrajDatabase()
+
+
+
+def testUncheckedTrajectoryIsKeptByTheDiskMatch(tmp_path, monkeypatch):
+    """ A trajectory pickle which cannot be checked during an exact match to the disk, e.g. after an I/O
+        error on a network disk, keeps its folder and database row, and its day is matched again in the next
+        pass. A pickle which is really missing has only its database row removed.
+    """
+
+    shutil.copyfile(os.path.join(dbloc, loaded_traj_path), os.path.join(str(tmp_path), loaded_traj_path))
+    monkeypatch.chdir(tmp_path)
+
+    traj_dir = os.path.join('data', 'trajectories', '2026', '202607', '20260712', '20260712_222508.099_UK')
+    os.makedirs(traj_dir)
+    os.makedirs(os.path.join('data', 'phase1', 'processed'))
+    traj_file = os.path.join(traj_dir, loaded_traj_path)
+    shutil.copyfile(loaded_traj_path, traj_file)
+
+    trajdb = TrajectoryDatabase('data', 'trajectories.db')
+    assert trajdb.addTrajectory(TrajectoryReduced(traj_file_path=traj_file)) == 1
+
+    # Only the attributes updateTrajectoryDatabase reads
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.output_dir = 'data'
+    dh.db_dir = 'data'
+    dh.phase1_dir = os.path.join('data', 'phase1')
+    dh.trajectory_db = trajdb
+    dh.observations_db = None
+    dh.mc_mode = 1
+    dh.dt_range = (datetime.datetime(2026, 7, 12, tzinfo=datetime.timezone.utc), \
+        datetime.datetime(2026, 7, 13, tzinfo=datetime.timezone.utc))
+
+    # The first check of the pickle fails with an I/O error, the later ones succeed
+    stat_orig = os.stat
+    n_failed = []
+
+    def failingStat(path, *args, **kwargs):
+        if (not n_failed) and (os.path.normpath(str(path)) == os.path.normpath(traj_file)):
+            n_failed.append(path)
+            raise OSError(5, 'Input/output error', path)
+        return stat_orig(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', failingStat)
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+    monkeypatch.setattr(os, 'stat', stat_orig)
+
+    assert n_failed
+    assert os.path.isfile(traj_file), 'the trajectory folder was deleted'
+    assert trajdb.dbhandle.execute('select count(*) from trajectories where status=1').fetchall()[0][0] == 1
+    assert '20260712' not in trajdb.getDiskSyncTimes(['20260712'])
+
+    # A pickle which is missing has its row removed while the rest of its folder is kept
+    os.remove(traj_file)
+    open(os.path.join(traj_dir, 'report.txt'), 'w').close()
+    dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
+
+    assert os.path.isdir(traj_dir)
+    assert trajdb.dbhandle.execute('select count(*) from trajectories where status=1').fetchall()[0][0] == 0
+    assert '20260712' in trajdb.getDiskSyncTimes(['20260712'])
+
+    trajdb.closeTrajDatabase()
