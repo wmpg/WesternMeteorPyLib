@@ -6035,8 +6035,8 @@ class GeocentricTrajectory(object):
         if encounter_mc is not None:
             dist = encounter_mc['min_distance']
             lines.append("    MC: closest approach {:.0f} km (16-84%: {:.0f} - {:.0f} km), {:d} of " \
-                "{:d} runs searched (the others did not survive their previous perigee passage)".format(dist[1], \
-                dist[0], dist[2], encounter_mc.get('n_searched', encounter_mc['n_runs']), \
+                "{:d} runs searched (the others did not survive their previous perigee passage)".format( \
+                dist[1], dist[0], dist[2], encounter_mc.get('n_searched', encounter_mc['n_runs']), \
                 encounter_mc['n_runs']))
             if encounter_mc['coherent_days'] is not None:
                 lines.append(("    MC: the runs stay within 1 lunar Hill radius of the nominal path for " \
