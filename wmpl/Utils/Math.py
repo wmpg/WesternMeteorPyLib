@@ -847,6 +847,27 @@ def estimateHullOverlapRatio(hull1, hull2, niter=200, volume=False):
 ##############################################################################################################
 
 
+def circularInterval(angles, ci):
+    """ The confidence interval of angles on one continuous arc: the angles are unwrapped to within pi of their
+        circular mean, which puts the cut of the circle opposite the mean, before the percentiles are taken,
+        so the lower end is below the upper one.
+
+    Arguments:
+        angles: [array-like] Angles (radians).
+        ci: [float] Confidence interval, e.g. 95 (%).
+
+    Return:
+        (lower, upper): [float] The ends of the interval (radians), within pi of the circular mean.
+    """
+
+    angles = np.asarray(angles, dtype=float)
+    mean = scipy.stats.circmean(angles)
+    unwrapped = mean + (angles - mean + np.pi)%(2*np.pi) - np.pi
+    lower, upper = np.percentile(unwrapped, [50 - ci/2.0, 50 + ci/2.0])
+
+    return float(lower), float(upper)
+
+
 def confidenceInterval(data, ci, angle=False):
     """Compute confidence intervals for the given data.
 

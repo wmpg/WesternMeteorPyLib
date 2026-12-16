@@ -240,6 +240,19 @@ def testClassUnderBothSpeedBounds():
     assert not lower['criteria']['artificial_reentry']
     assert classifySolution(dict(meo, entry=meo['entry_lower']), True)['class'] == 'artificial_meo'
 
+    # Both bound, routed geocentric only under the lower bound by the runs: the class under the lower bound is
+    #   from the evidence of the path of the lower bound, which misses the Moon, while the one of the upper
+    #   bound hits it
+    both = dict(far, entry=far['entry_lower'], entry_upper=far['entry_lower'])
+    hit = {'close': True, 'intersects': True, 'min_lunar_hill': 0.01, 'days_before_entry': 5.0, \
+        'earlier_unbound': False, 'earlier_unbound_days': None}
+    miss = {'close': False, 'intersects': False, 'min_lunar_hill': 8.0, 'days_before_entry': 3.0, \
+        'earlier_unbound': False, 'earlier_unbound_days': None}
+    both['encounter'] = dict(hit, bound='upper', by_bound={'upper': hit, 'lower': miss}, span_days=30.0, \
+        end_reason='moon')
+    lower, upper, split = boundDecisions(both, True, False)
+    assert split and (lower['class'] != 'lunar_ejecta') and (not lower['criteria']['intersects_moon'])
+
     assert boundState(1.0, 0.0) == ('undetermined', True)
     assert boundState(1.0, 0.95) == ('applies', False)
     assert boundState(0.0, 0.05) == ('does not apply', False)

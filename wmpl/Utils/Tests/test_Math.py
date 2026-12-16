@@ -10,7 +10,7 @@ import numpy as np
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
     isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma, \
-    boundaryDistance
+    boundaryDistance, circularInterval
 
 
 
@@ -177,20 +177,6 @@ def testIntegratedAutocorrTime():
 
 
 
-
-if __name__ == "__main__":
-
-    # Run all tests
-    test_list = [testMedianStddev, testWeightedMedian, testCircPercentileOfAnglesFrom0To360, \
-        testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
-        testGraphConnectivity, testIntegratedAutocorrTime]
-
-    for test in test_list:
-        test()
-        print("PASS {:s}".format(test.__name__))
-
-
-
 def testHermiteInterpolationOfACubicIsExact():
     """ Hermite interpolation reproduces a cubic polynomial and its derivative exactly, also from a grid stored
         in reverse order.
@@ -239,3 +225,33 @@ def testBoundaryDistanceOfTheRuns():
     assert sides == [False, False, False, None, True]
     assert boundaryDistance(None, values, 11.5) == (None, None, None)
 
+
+
+def testCircularIntervalIsOneArc():
+    """ The interval of angles is on one continuous arc around their circular mean, with its lower end below
+        its upper one, also across 0/360 deg and for widely spread angles.
+    """
+
+    lower, upper = np.degrees(circularInterval(np.radians([358.0, 359.0, 0.0, 1.0, 2.0]*4), 95))
+    assert -3.0 < lower < 0.0 < upper < 3.0
+
+    lower, upper = np.degrees(circularInterval(np.radians([178.0, 180.0, 182.0]*4), 95))
+    assert 177.0 < lower < 180.0 < upper < 183.0
+
+    lower, upper = np.degrees(circularInterval(np.radians([0.0, 140.0, 220.0]), 95))
+    assert lower < upper
+    assert upper - lower < 360.0
+
+
+
+if __name__ == "__main__":
+
+    # Run all tests
+    test_list = [testMedianStddev, testWeightedMedian, testCircPercentileOfAnglesFrom0To360, \
+        testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
+        testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
+        testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc]
+
+    for test in test_list:
+        test()
+        print("PASS {:s}".format(test.__name__))

@@ -32,7 +32,7 @@ from wmpl.Rebound.GeocentricRebound import GM_SUN, BallisticCoeffModel, Geocentr
 from wmpl.Rebound.REBOUND import HILL_RADII_AU
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, OMEGA_EARTH, R_MEAN_EARTH, AtmosphereProfile
 from wmpl.Trajectory.Trajectory import measurementTypeText, reportFooter
-from wmpl.Utils.Math import boundaryDistance, confidenceInterval, hermiteInterpolate, percentileSigma, \
+from wmpl.Utils.Math import boundaryDistance, circularInterval, hermiteInterpolate, percentileSigma, \
     rotationMatrixZ
 from wmpl.Utils.Misc import spreadText, valueFormat
 from wmpl.Utils.OSTools import mkdirP
@@ -2008,21 +2008,23 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     out['earlier_unbound'] = earlier_days is not None
     out['earlier_unbound_days'] = earlier_days
 
-    # The path at regular times before the entry
+    # The path at regular times before the entry, and at its end
     days_before = (t_entry - times)/86400.0
-    track_days = np.arange(0.0, days_before[-1], ENCOUNTER_TRACK_STEP)
+    track_days = np.append(np.arange(0.0, days_before[-1], ENCOUNTER_TRACK_STEP), days_before[-1])
     track_pos = np.array([np.interp(track_days, days_before, positions[:, k]) for k in range(3)]).T
     out['track'] = (track_days, track_pos)
 
-    # How long the path stays close to the nominal one
+    # How long the path stays close to the nominal one, compared at the regular times and at the end of their
+    #   common span
     out['coherent_days'] = None
     if nominal_track is not None:
-        n = min(len(track_days), len(nominal_track[0]))
-        out['coherent_days'] = 0.0
-        if n > 0:
-            separation = np.linalg.norm(track_pos[:n] - nominal_track[1][:n], axis=1)
-            diverged = np.where(separation > COHERENCE_LIMIT)[0]
-            out['coherent_days'] = float(track_days[diverged[0] if len(diverged) else n - 1])
+        common = min(track_days[-1], nominal_track[0][-1])
+        grid = np.append(track_days[track_days < common], common)
+        run_pos = np.array([np.interp(grid, track_days, track_pos[:, k]) for k in range(3)]).T
+        nominal_pos = np.array([np.interp(grid, nominal_track[0], nominal_track[1][:, k]) \
+            for k in range(3)]).T
+        diverged = np.where(np.linalg.norm(run_pos - nominal_pos, axis=1) > COHERENCE_LIMIT)[0]
+        out['coherent_days'] = float(grid[diverged[0]] if len(diverged) else common)
 
     return out
 
@@ -2645,9 +2647,10 @@ def chooseEncounter(encounters):
 
     Return:
         [dict] The chosen one, with the closest approach (lunar Hill radii), its days before the entry,
-            whether it is close and the reason of the stop of each bound 'bounds', 'intersects' True if the
-            path of either bound reaches the surface of the Moon, and the days before the entry when the path
-            of each bound was last unbound 'unbound_days' (None if it was not).
+            whether it is close and the reason of the stop of each bound 'bounds', the evidence of the path
+            of each bound 'by_bound', 'intersects' True if the path of either bound reaches the surface of the
+            Moon, and the days before the entry when the path of each bound was last unbound 'unbound_days'
+            (None if it was not).
     """
 
     bounds = {enc['bound']: (enc['min_lunar_hill'], enc['days_before_entry'], enc['close'], \
@@ -2657,8 +2660,11 @@ def chooseEncounter(encounters):
     encounter = min(close, key=lambda enc: enc['days_before_entry']) if close else encounters[0]
     encounter['bounds'] = bounds
 
-    # A path of either bound which reaches the surface of the Moon is kept, and the last time each path
-    #   was unbound
+    # The evidence of the path of each bound, then a path of either bound which reaches the surface of the
+    #   Moon is kept, and the last time each path was unbound
+    keys = ['close', 'intersects', 'min_lunar_hill', 'days_before_entry', 'earlier_unbound', \
+        'earlier_unbound_days']
+    encounter['by_bound'] = {enc['bound']: {key: enc.get(key) for key in keys} for enc in encounters}
     encounter['intersects'] = any([enc['intersects'] for enc in encounters])
     encounter['unbound_days'] = {enc['bound']: enc.get('earlier_unbound_days') for enc in encounters}
 
@@ -3036,8 +3042,14 @@ def boundDecisions(solution, geocentric_lower, geocentric_upper):
     if bound == 'lower':
         upper_view['survival'], upper_view['encounter'] = None, None
 
+    # The class under the lower bound from the evidence of the path of the lower bound, if it was searched
+    lower_view = boundView(solution, 'lower')
+    encounter = solution.get('encounter')
+    if (encounter is not None) and ('lower' in encounter.get('by_bound', {})):
+        lower_view['encounter'] = dict(encounter, bound='lower', **encounter['by_bound']['lower'])
+
     upper = classifySolution(upper_view, geocentric_upper)
-    lower = classifySolution(boundView(solution, 'lower'), geocentric_lower, artificial=False)
+    lower = classifySolution(lower_view, geocentric_lower, artificial=False)
     if lower['class'] == 'inconsistent':
         upper = lower
 
@@ -4041,11 +4053,9 @@ class GeocentricUncertainties(object):
 
         values = np.asarray(values, dtype=float)
 
-        # The angles by circular statistics, with the interval given around their circular mean
+        # The angles by circular statistics, with the interval on one continuous arc
         if angle:
-            mean = float(np.degrees(scipy.stats.circmean(np.radians(values))))
-            ci = [mean + float(wrapAngleDiff(np.degrees(x) - mean)) for x in confidenceInterval( \
-                np.radians(values), self.ci, angle=True)]
+            ci = [float(np.degrees(x)) for x in circularInterval(np.radians(values), self.ci)]
             setattr(self, name, float(np.degrees(scipy.stats.circstd(np.radians(values)))))
             setattr(self, name + '_ci', ci)
 
