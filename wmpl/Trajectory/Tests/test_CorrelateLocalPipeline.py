@@ -299,6 +299,27 @@ def _runPass(dh, tc):
 
 
 
+def testRunWithoutTimeRangeSolvesEveryBin(monkeypatch):
+    """ Without a time range, run() splits the observations into bins of six hours and solves the meteors of
+        every bin, not only of the first one.
+    """
+
+    monkeypatch.setattr(CE, 'PlaneIntersection', lambda o1, o2: _PI(10.0, 0.0, 0.0))
+
+    # Two meteors, eight hours apart, each seen by two stations
+    observations = [_MetObs('HR002E', 0.0), _MetObs('HR002W', 0.2), _MetObs('HR002K', 8*3600.0), \
+        _MetObs('HR002Z', 8*3600.0 + 0.2)]
+    pair_table = {frozenset(['HR002E', 'HR002W']): _PI(10.0, 20.0, 12.0), \
+        frozenset(['HR002K', 'HR002Z']): _PI(10.0, 40.0, 12.0)}
+
+    dh = _FakeDH(observations, {}, [])
+    tc = _makeCorrelator(dh, pair_table)
+    assert tc.run(mcmode=MCMODE_SIMPLE) == 2
+    assert sorted(entry for entry in dh.log if entry[0] == 'solved') == [('solved', ['HR002E', 'HR002W']), \
+        ('solved', ['HR002K', 'HR002Z'])]
+
+
+
 def testStep1bDeferredRebuildKeepsGoodTrajectoryAndReplacesOnSuccess(monkeypatch):
     """ Step 1b keeps an existing trajectory when a rebuild fails or adds nothing, and replaces it when a
         valid superset solution succeeds.
