@@ -23,8 +23,8 @@ import pytest
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, isFileChecked, jsonValues, keepSigintHandler, \
-    reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, LogStream, initRotatingLog, \
-    stopProcess, restoreReplacedDirs, renameNoReplace
+    exitWorkerOnSignal, reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, LogStream, \
+    initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace
 
 
 
@@ -719,3 +719,53 @@ def testRenameNoReplaceKeepsAnExistingFile(tmp_path):
     with open(dst_path) as f:
         assert f.read() == "old\n"
     assert os.path.isfile(src_path)
+
+
+
+def _workerWithInheritedHandler(main_pid, marker_path, ready_path):
+    """ Install a signal handler as the main process does, which writes a marker file if it runs past the
+        check for a worker process, then wait for the signal.
+
+    Arguments:
+        main_pid: [int] Process ID of the main process.
+        marker_path: [str] Path of the marker file written by the rest of the handler.
+        ready_path: [str] Path of the file which tells that the handler is installed.
+    """
+
+    def handler(sig, frame):
+        exitWorkerOnSignal(sig, main_pid)
+        with open(marker_path, 'w') as f:
+            f.write("handler ran in the worker")
+
+    signal.signal(signal.SIGTERM, handler)
+    open(ready_path, 'w').close()
+    time.sleep(60)
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="Worker processes are not forked on Windows")
+def testExitWorkerOnSignalEndsTheWorkerOnly(tmp_path):
+    """ A worker process stopped with a termination signal exits as without a handler, without running the
+        rest of the handler inherited from the main process, while the main process returns False.
+    """
+
+    import multiprocessing
+
+    marker_path = str(tmp_path/"marker.txt")
+    ready_path = str(tmp_path/"ready.txt")
+
+    # The main process is not stopped by the check
+    assert exitWorkerOnSignal(signal.SIGTERM, os.getpid()) is False
+
+    # Start a forked worker with the handler and stop it as a pool does
+    proc = multiprocessing.get_context('fork').Process(target=_workerWithInheritedHandler, \
+        args=(os.getpid(), marker_path, ready_path))
+    proc.start()
+    time_end = time.time() + 30
+    while (not os.path.isfile(ready_path)) and (time.time() < time_end):
+        time.sleep(0.05)
+    proc.terminate()
+    proc.join(timeout=30)
+
+    assert proc.exitcode == -signal.SIGTERM
+    assert not os.path.isfile(marker_path)

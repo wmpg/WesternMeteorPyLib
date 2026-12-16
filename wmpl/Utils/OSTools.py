@@ -689,6 +689,31 @@ def isFileChecked(path):
 
 
 
+def exitWorkerOnSignal(sig, main_pid):
+    """ Make a worker process which received a signal exit as it would without a signal handler. Worker
+        processes started with fork inherit the signal handler of the main process, and a pool stops its
+        workers with a termination signal, so the handler must do its work only in the main process.
+
+    Arguments:
+        sig: [int] Signal number.
+        main_pid: [int] Process ID of the main process.
+
+    Return:
+        [bool] False in the main process. A worker process does not return.
+    """
+
+    if os.getpid() == main_pid:
+        return False
+
+    # Restore the default action and send the signal again, which ends the worker
+    signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+
+    # Exit in case the signal was blocked
+    os._exit(1)
+
+
+
 def dirChangeStamp(dir_path):
     """ Get a stamp of a directory which changes whenever an entry is added to or removed from it. Copying
         tools such as rsync and cp set the modification time of a directory back to the time of the source,
