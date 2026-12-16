@@ -4296,9 +4296,11 @@ def testPreTokenChildVersionRejected(tmp_path):
 
 
 
-def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch):
-    """ Codex P2 on c6fad291: if copying a current MC result folder fails, its receipt must be deferred
-        so claim_token stays intact and the restored folder installs cleanly on the next pass.
+@pytest.mark.parametrize('failure', ['copy', 'check'])
+def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch, failure):
+    """ Codex P2 on c6fad291: if copying a current MC result folder fails, or its pickle cannot be checked
+        when it is copied, its receipt must be deferred so claim_token stays intact and the restored folder
+        installs cleanly on the next pass.
     """
 
     import wmpl.Trajectory.CorrelateRMS as crms_mod
@@ -4360,7 +4362,21 @@ def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch)
             return False
         return orig_copy(fname, src_dir, dst_dir, **kwargs)
 
-    monkeypatch.setattr(crms_mod, 'safeCopyOrMove', _flakyCopy)
+    # The check of the pickle fails when it is copied, after the pickle was read
+    orig_isfile = crms_mod.os.path.isfile
+
+    def _flakyIsfile(path):
+        caller = sys._getframe(1)
+        if fail_once['active'] and (caller.f_code.co_name == '_importUploadedData') \
+            and (path == caller.f_locals.get('full_src_name')) \
+            and str(path).endswith('20261205_010000_trajectory.pickle'):
+            return False
+        return orig_isfile(path)
+
+    if failure == 'copy':
+        monkeypatch.setattr(crms_mod, 'safeCopyOrMove', _flakyCopy)
+    else:
+        monkeypatch.setattr(crms_mod.os.path, 'isfile', _flakyIsfile)
     dh.moveUploadedData(verbose=False)
 
     # Folder and receipt must both remain pending, with claim and token preserved
@@ -5217,7 +5233,8 @@ def testExplicitTimeRangeLimitsTheLoadedCandidates(tmp_path):
 
 def testTimeRangeUsesTheEarliestRetainedDetection(tmp_path):
     """ A candidate whose shared reference time belongs to an observation removed from it, before the
-        beginning of the time range, is loaded when its retained detections are inside the range.
+        beginning of the time range, is loaded when its retained detections are inside the range, and one
+        whose reference time is inside the range but whose retained detections are after its end is not.
     """
 
     base = str(tmp_path)
@@ -5236,7 +5253,18 @@ def testTimeRangeUsesTheEarliestRetainedDetection(tmp_path):
             types.SimpleNamespace(station_code=code, id=obs_id, reference_dt=ref_dt), None))
     savePickle(obs_list, dh.candidate_dir, cand_id + '.pickle')
 
-    # The candidate is loaded for a time range beginning at midnight
+    # The reference time is before the end of the range, the retained detections are after it
+    late_id = '20261211_000000_100000_CA_12345674'
+    jdt_late = datetime2JD(dt_end - datetime.timedelta(seconds=0.2))
+    obs_list = []
+    for i, code in enumerate(['CA0001', 'CA0002']):
+        obs_id = '{:s}_{:s}'.format(code, late_id)
+        ref_dt = dt_end + datetime.timedelta(seconds=0.1*(i + 1))
+        obs_list.append((types.SimpleNamespace(jdt_ref=jdt_late, id=obs_id), \
+            types.SimpleNamespace(station_code=code, id=obs_id, reference_dt=ref_dt), None))
+    savePickle(obs_list, dh.candidate_dir, late_id + '.pickle')
+
+    # Only the first candidate is loaded for a time range beginning at midnight
     dh.auto_mode = None
     dh.dt_range = [dt_beg, dt_end]
     loaded = dh.loadCandidates()

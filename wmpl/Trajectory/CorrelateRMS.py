@@ -912,6 +912,30 @@ class RMSDataHandle(object):
 
 
 
+    def closeDatabasesOnStop(self):
+        """ Close all databases when the correlator is stopped. A transaction left open by the interrupted
+            operation is rolled back, so it is not committed half done. The committed transactions are kept
+            in the write-ahead log, and closing the last connection writes them into the database files.
+        """
+
+        dbs = [self.observations_db, self.trajectory_db, self.candidate_db, getattr(self, 'ingest_db', None)]
+        for db in dbs:
+
+            handle = getattr(db, 'dbhandle', None)
+            if handle is None:
+                continue
+
+            # Roll back the unfinished transaction and close the connection
+            try:
+                handle.rollback()
+                handle.close()
+            except Exception as e:
+                log.warning("Could not close a database on stopping: {:s}".format(str(e)))
+
+            db.dbhandle = None
+
+
+
     def loadStations(self):
         """ Load the station names in the processing folder. """
 
@@ -2970,7 +2994,7 @@ class RMSDataHandle(object):
 
                 # Check the date of the event here to make sure its inside the window, using the beginning of
                 #   the window only outside the auto mode, which also solves the older queued candidates
-                if self.dt_range and ((pickle_dt > self.dt_range[1]) \
+                if self.dt_range and ((first_dt > self.dt_range[1]) \
                     or ((not self.auto_mode) and (first_dt < self.dt_range[0]))):
                     log.info('skipping {} as outside date range'.format(fil))
                     continue
@@ -4010,6 +4034,7 @@ class RMSDataHandle(object):
                             continue
                         if not os.path.isfile(full_src_name):
                             log.warning('{} missing'.format(src_name))
+                            copy_ok = False
                         else:
                             if src_name.endswith('.pickle'):
                                 log.info('moving {} to {}'.format(src_name, targ_path))
@@ -5225,6 +5250,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     # Pool of worker processes which fit the simple solutions, stopped by the signal handler
     fit_pools = []
 
+    # Data handle of the current pass, whose databases are closed by the signal handler
+    data_handles = []
+
     # Signal handler created inline here as it needs access to db_dir
     def signalHandler(sig, frame):
         """ Stop the correlator cleanly on CTRL-C or a termination signal.
@@ -5249,11 +5277,14 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             os.remove(pid_file)
         for fit_pool in fit_pools:
             fit_pool.terminate()
+        for data_handle in data_handles:
+            data_handle.closeDatabasesOnStop()
         log.info('DONE')
         log.info('======================================')
         sys.exit(0)
 
     signal.signal(signal.SIGINT, signalHandler)
+    signal.signal(signal.SIGTERM, signalHandler)
 
     ### Init logging - roll over every day ###
 
@@ -5486,6 +5517,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             mcmode=mcmode, max_trajs=max_trajs, verbose=verbose, archivemonths=archivemonths, \
             auto=cml_args.auto, max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time), \
             remote_cfg_path=cml_args.remotecfg, ingest_cache=cml_args.ingestcache)
+        data_handles[:] = [dh]
 
         # Stop a child whose code the parent does not accept, telling its operator why
         if dh.remote_data_handler and (dh.remote_data_handler.mode == 'child') \
