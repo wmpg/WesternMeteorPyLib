@@ -11,6 +11,7 @@ import copy
 import glob
 import os
 import pickle
+import runpy
 import subprocess
 import sys
 
@@ -264,6 +265,33 @@ def testCaptureCriterionOfGranvik():
     # Unbound
     unbound = captureCriteria(_quantities(1.01*v_esc), None)
     assert (unbound['energy_entry'] > 0) and (unbound['apogee_distance'] is None) and (not unbound['met'])
+
+
+
+def testCommandLineFailedStraightLineFit(tmp_path, monkeypatch, capsys):
+    """ The ECSV command reports a failed straight-line fit and exits before the geocentric fit. """
+
+    def failedFit(*args, **kwargs):
+        """ Report the reason for the failure only in verbose mode, like the straight-line solver. """
+
+        if kwargs.get('verbose'):
+            print("Drag timing fit failed: lengths do not grow with time")
+
+        return None
+
+    module = 'wmpl.Trajectory.GeocentricTrajectory'
+    monkeypatch.setattr(module + '.loadECSVs', lambda paths: (2451545.0, []))
+    monkeypatch.setattr(module + '.solveTrajectoryGeneric', failedFit)
+    monkeypatch.setattr(sys, 'argv', [module, 'a.ecsv', 'b.ecsv', '-o', str(tmp_path)])
+
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module(module, run_name='__main__')
+
+    assert exc.value.code != 0
+    err = capsys.readouterr().err
+    assert "straight-line" in err
+    assert "lengths do not grow with time" in err
+    assert not list(tmp_path.iterdir())
 
 
 

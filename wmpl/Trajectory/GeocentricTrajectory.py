@@ -15,10 +15,13 @@ from __future__ import print_function, division, absolute_import
 
 import argparse
 import collections
+import contextlib
 import copy
 import datetime
+import io
 import multiprocessing
 import os
+import sys
 import time
 
 import numpy as np
@@ -6355,7 +6358,7 @@ def loadStraightLineSolution(paths):
         paths: [list] One trajectory pickle, or two or more ECSV files.
 
     Return:
-        [Trajectory object] The solved straight-line trajectory.
+        [Trajectory object] The solved straight-line trajectory, or None if the fit failed.
     """
 
     if (len(paths) == 1) and paths[0].endswith('.pickle'):
@@ -6364,8 +6367,17 @@ def loadStraightLineSolution(paths):
 
     if all([path.lower().endswith('.ecsv') for path in paths]) and (len(paths) >= 2):
         jdt_ref, meteor_list = loadECSVs(paths)
-        return solveTrajectoryGeneric(jdt_ref, meteor_list, os.path.dirname(os.path.abspath(paths[0])), \
-            monte_carlo=False, show_plots=False, save_results=False, verbose=False)
+
+        # Keep the straight-line solver's diagnostics for a failed fit
+        dir_path = os.path.dirname(os.path.abspath(paths[0]))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            traj = solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, monte_carlo=False, \
+                show_plots=False, save_results=False, verbose=True)
+
+        if traj is None:
+            sys.stderr.write(output.getvalue())
+
+        return traj
 
     raise ValueError("Give one trajectory pickle, or two or more ECSV files")
 
@@ -6437,6 +6449,8 @@ if __name__ == "__main__":
 
     # Load or solve the straight-line solution
     traj = geocentric.loadStraightLineSolution(cml_args.input_paths)
+    if traj is None:
+        arg_parser.exit(1, "The initial straight-line fit failed. Cannot fit the geocentric trajectory.\n")
 
     # Solve the geocentric trajectory
     geo_traj = geocentric.GeocentricTrajectory(traj, mc_runs=cml_args.mcruns, cores=cml_args.cores, \
