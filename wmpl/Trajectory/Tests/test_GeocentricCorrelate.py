@@ -357,3 +357,30 @@ def testClaimsOfAStoppedProcessorAreReleased(tmp_path):
         "20261203060000_FgHiJ_trajectory.pickle", "work"]
     with open(os.path.join(queue_dir, "20261203060000_FgHiJ_trajectory.pickle"), 'rb') as f:
         assert pickle.load(f).obs_ids == ['o1', 'o2', 'o3']
+
+
+
+def testInterruptedReplacementIsPutBack(tmp_path):
+    """ A solved object whose replacement by a new solution was interrupted between its two renames is put back
+        into the tree when the claims are released, instead of being deleted with the work folder.
+    """
+
+    root = str(tmp_path)
+    traj = _queuedTraj()
+    out_dir = solutionDir(root, traj)
+    os.makedirs(out_dir)
+    with open(os.path.join(out_dir, "20261203_050000_geocentric_report.txt"), 'w') as f:
+        f.write("old")
+
+    # The state replaceDir() leaves between moving the old solution out and the new one in
+    work_dir = os.path.join(root, QUEUE_DIR, "work", "20261203050000_AbCdE.1234")
+    os.makedirs(work_dir)
+    replaced = work_dir + ".old"
+    with open(replaced + ".target", 'w') as f:
+        f.write(out_dir)
+    os.rename(out_dir, replaced)
+
+    releaseClaims(root)
+
+    assert os.listdir(out_dir) == ["20261203_050000_geocentric_report.txt"]
+    assert os.listdir(os.path.join(root, QUEUE_DIR, "work")) == []

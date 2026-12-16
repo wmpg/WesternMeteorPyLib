@@ -831,7 +831,10 @@ def jsonValues(obj):
 def replaceDir(src_dir, dst_dir):
     """ Move a complete folder into place, replacing the folder there, so a reader never sees it half written.
         The old folder is first renamed next to the new one, as <src_dir>.old, and deleted after the new one
-        took its place. Both folders must be on the same file system.
+        took its place. If the new one cannot be moved into place, the old one is put back. While the old
+        one is out of place, the file <src_dir>.old.target holds the path it came from, so
+        restoreReplacedDirs() can put it back after an interruption. Both folders must be on the same file
+        system.
 
     Arguments:
         src_dir: [str] Path to the new folder.
@@ -840,19 +843,90 @@ def replaceDir(src_dir, dst_dir):
 
     mkdirP(os.path.dirname(dst_dir))
 
-    # Move the old folder out of the way, next to the new one
+    # Move the old folder out of the way, next to the new one, noting where it came from
     old_dir = None
     if os.path.isdir(dst_dir):
         old_dir = src_dir + ".old"
         if os.path.isdir(old_dir):
             shutil.rmtree(old_dir)
 
+        writeFileAtomic(old_dir + ".target", dst_dir)
         os.rename(dst_dir, old_dir)
 
-    os.rename(src_dir, dst_dir)
+    try:
+        os.rename(src_dir, dst_dir)
+
+    # Put the old folder back if the new one cannot take its place
+    except OSError:
+        if old_dir is not None:
+            os.rename(old_dir, dst_dir)
+            os.remove(old_dir + ".target")
+
+        raise
 
     if old_dir is not None:
         shutil.rmtree(old_dir, ignore_errors=True)
+        os.remove(old_dir + ".target")
+
+
+
+def restoreReplacedDirs(dir_path):
+    """ Put back the old folders which replaceDir() moved into the given folder and an interruption left
+        there, if no new folder took their place.
+
+    Arguments:
+        dir_path: [str] The folder of the new folders given to replaceDir().
+    """
+
+    if not os.path.isdir(dir_path):
+        return
+
+    for file_name in os.listdir(dir_path):
+        if not file_name.endswith(".old.target"):
+            continue
+
+        marker_path = os.path.join(dir_path, file_name)
+        old_dir = marker_path[:-len(".target")]
+        with open(marker_path) as f:
+            dst_dir = f.read()
+
+        if os.path.isdir(old_dir) and (not os.path.exists(dst_dir)):
+            os.rename(old_dir, dst_dir)
+
+        os.remove(marker_path)
+
+
+
+def renameNoReplace(src_path, dst_path):
+    """ Rename a file, unless a file is already at the new path, in which case nothing changes. The check and
+        the rename are one operation (a hard link), so a file written to the new path meanwhile by another
+        process is never replaced.
+
+    Arguments:
+        src_path: [str] Path to the file.
+        dst_path: [str] New path.
+
+    Return:
+        [bool] True if the file was renamed, False if a file was already at the new path.
+    """
+
+    try:
+        os.link(src_path, dst_path)
+
+    except FileExistsError:
+        return False
+
+    # Without hard links, check and rename
+    except (AttributeError, NotImplementedError, PermissionError):
+        if os.path.exists(dst_path):
+            return False
+
+        os.replace(src_path, dst_path)
+        return True
+
+    os.remove(src_path)
+
+    return True
 
 
 

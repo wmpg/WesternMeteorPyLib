@@ -23,7 +23,8 @@ import pytest
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, jsonValues, reportVersion, temporaryPath, urlPath, \
-    writeFileAtomic, replaceDir, LogStream, initRotatingLog, stopProcess, keepSigintHandler
+    writeFileAtomic, replaceDir, LogStream, initRotatingLog, stopProcess, keepSigintHandler, \
+    restoreReplacedDirs, renameNoReplace
 
 
 
@@ -636,3 +637,59 @@ def testKeepSigintHandlerRestoresTheHandlerReplacedByACLibrary():
     with pytest.raises(KeyboardInterrupt):
         os.kill(os.getpid(), signal.SIGINT)
         time.sleep(2.0)
+
+
+
+def testReplaceDirPutsTheOldFolderBack(tmp_path, monkeypatch):
+    """ If the new folder cannot take the place of the old one, the old one is put back, and an old folder
+        left out of place by an interruption is put back by restoreReplacedDirs().
+    """
+
+    work_dir = str(tmp_path/"work")
+    src_dir = os.path.join(work_dir, "obj")
+    dst_dir = str(tmp_path/"tree"/"obj")
+    os.makedirs(dst_dir)
+    writeFileAtomic(os.path.join(dst_dir, "old.txt"), "old\n")
+    os.makedirs(src_dir)
+    writeFileAtomic(os.path.join(src_dir, "new.txt"), "new\n")
+
+    # The rename of the new folder fails
+    rename = os.rename
+
+    def _rename(src, dst):
+        if src == src_dir:
+            raise OSError("the disk is full")
+        rename(src, dst)
+
+    monkeypatch.setattr(os, 'rename', _rename)
+    with pytest.raises(OSError):
+        replaceDir(src_dir, dst_dir)
+    monkeypatch.setattr(os, 'rename', rename)
+
+    assert os.listdir(dst_dir) == ["old.txt"]
+    assert sorted(os.listdir(work_dir)) == ["obj"]
+
+    # An interruption between the two renames, as replaceDir() leaves it
+    old_dir = src_dir + ".old"
+    writeFileAtomic(old_dir + ".target", dst_dir)
+    os.rename(dst_dir, old_dir)
+
+    restoreReplacedDirs(work_dir)
+    assert os.listdir(dst_dir) == ["old.txt"]
+    assert sorted(os.listdir(work_dir)) == ["obj"]
+
+
+
+def testRenameNoReplaceKeepsAnExistingFile(tmp_path):
+    """ A file is renamed if nothing is at the new path, and otherwise both files stay as they are. """
+
+    src_path, dst_path = str(tmp_path/"a.pickle.solving"), str(tmp_path/"a.pickle")
+    writeFileAtomic(src_path, "old\n")
+    assert renameNoReplace(src_path, dst_path)
+    assert os.listdir(str(tmp_path)) == ["a.pickle"]
+
+    writeFileAtomic(src_path, "older\n")
+    assert not renameNoReplace(src_path, dst_path)
+    with open(dst_path) as f:
+        assert f.read() == "old\n"
+    assert os.path.isfile(src_path)

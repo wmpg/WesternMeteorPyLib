@@ -38,7 +38,7 @@ import traceback
 import numpy as np
 
 from wmpl.Utils.OSTools import LogStream, initRotatingLog, lockFileProcess, logFormatter, mkdirP, \
-    replaceDir, stopProcess, unlockFileProcess, writeFileAtomic
+    renameNoReplace, replaceDir, restoreReplacedDirs, stopProcess, unlockFileProcess, writeFileAtomic
 from wmpl.Utils.Math import angleBetweenSphericalCoords
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import jd2Date
@@ -480,8 +480,9 @@ def moveQueueItem(root_dir, file_name, sub_dir, error_text=None):
 
 def releaseClaims(root_dir):
     """ Put the solutions which a stopped queue processor was solving back into the queue, unless the
-        correlator queued the object again since, and delete the solutions it left half written in the work
-        folder. Call it only while holding the lock of the queue.
+        correlator queued the object again since, put back the solved objects whose replacement it
+        interrupted, and delete the solutions it left half written in the work folder. Call it only while
+        holding the lock of the queue.
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -495,20 +496,24 @@ def releaseClaims(root_dir):
         if not claimed_name.endswith(CLAIMED_SUFFIX):
             continue
 
-        # A new input of the object starts with no solves counted
+        # A new input of the object, which the correlator may write at any time, is kept, and starts with no
+        #   solves counted
         file_name = claimed_name[:-len(CLAIMED_SUFFIX)]
-        if os.path.exists(os.path.join(queue_dir, file_name)):
+        if not renameNoReplace(os.path.join(queue_dir, claimed_name), os.path.join(queue_dir, file_name)):
             os.remove(os.path.join(queue_dir, claimed_name))
             if os.path.isfile(os.path.join(queue_dir, file_name + ATTEMPTS_SUFFIX)):
                 os.remove(os.path.join(queue_dir, file_name + ATTEMPTS_SUFFIX))
 
-        else:
-            os.replace(os.path.join(queue_dir, claimed_name), os.path.join(queue_dir, file_name))
-
+    # Put back the solutions whose replacement was interrupted, then delete the rest
     work_dir = os.path.join(queue_dir, WORK_DIR)
+    restoreReplacedDirs(work_dir)
     if os.path.isdir(work_dir):
-        for dir_name in os.listdir(work_dir):
-            shutil.rmtree(os.path.join(work_dir, dir_name), ignore_errors=True)
+        for name in os.listdir(work_dir):
+            path = os.path.join(work_dir, name)
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
 
 
 
