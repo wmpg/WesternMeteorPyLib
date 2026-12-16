@@ -11,10 +11,10 @@ import numpy as np
 
 from wmpl.Rebound.GeocentricRebound import GeocentricPropagator, thirdBodyPositions, thirdBodyPositionsFast
 from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH, LUNAR_HILL_RADIUS, \
-    MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, chooseEncounter, earlierUnbound, \
-    encounterStatistics, moonEncounter
-from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, observeReentry, \
-    propagatorFit
+    MOON_RADIUS, SURVIVAL_MIN_HT, GeocentricTrajectory, backwardCapture, backwardEncounter, chooseEncounter, \
+    earlierUnbound, encounterStatistics, insideMoon, moonEncounter, stateQuantities
+from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, moonState, \
+    observeReentry, propagatorFit
 from wmpl.Utils.TrajConversions import geodeticHeight, jd2DynamicalTimeJDArray
 
 
@@ -23,15 +23,6 @@ JD_MOON = 2460600.25
 
 # Gravitational parameter of the Moon (km^3/s^2)
 GM_MOON = 4902.8
-
-
-
-def moonState(jd):
-    """ Position and velocity of the Moon relative to the Earth (km, km/s). """
-
-    moon, _ = thirdBodyPositions([jd - 1.0/86400, jd, jd + 1.0/86400])
-
-    return moon[1], (moon[2] - moon[0])/2.0
 
 
 
@@ -75,17 +66,44 @@ def flybyScenario(offset):
 
 
 def testTableOfTheMoonStaysAccurateOverAYear():
-    """ The table of the Moon over a year long search keeps the Moon within 50 m of the ephemeris. """
+    """ The table of the Moon over a year long search keeps the Moon within 50 m of the ephemeris, in the fixed
+        axes of the propagation, the frame of date at its time 0. The frame of the date of each position would
+        move the Moon by tens of km over the year, by the precession.
+    """
 
     prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
     prop.prepareThirdBodies(-365*86400.0, 0.0)
 
     # Compare with the ephemeris at random times between the entries of the table
     t_check = -np.random.default_rng(1).uniform(0.0, 364*86400.0, 50)
-    moon, _ = thirdBodyPositions(JD_MOON + t_check/86400.0)
+    moon, _ = thirdBodyPositions(JD_MOON + t_check/86400.0, frame_jd=JD_MOON)
     errors = [np.linalg.norm(prop.moonAt(t) - pos) for t, pos in zip(t_check, moon)]
 
     assert max(errors) < 0.05
+
+    # A year back, the frame of date of the position and the one of the time 0 differ by the precession
+    moon_fixed, _ = thirdBodyPositions([JD_MOON - 365.0], frame_jd=JD_MOON)
+    moon_of_date, _ = thirdBodyPositions([JD_MOON - 365.0])
+    assert 30.0 < np.linalg.norm(moon_fixed[0] - moon_of_date[0]) < 300.0
+    assert np.linalg.norm(prop.moonAt(-365*86400.0) - moon_fixed[0]) < 0.05
+
+
+
+def testLunarHitIsCheckedOnTheEphemeris():
+    """ A position just inside the surface of the Moon is inside it, one just outside is not, by the ephemeris
+        near the surface.
+    """
+
+    prop = GeocentricPropagator(third_bodies=True, jd_ref=JD_MOON)
+    prop.prepareThirdBodies(-86400.0, 0.0)
+
+    t = -43200.0
+    moon, _ = thirdBodyPositions([JD_MOON + t/86400.0], frame_jd=JD_MOON)
+    up = moon[0]/np.linalg.norm(moon[0])
+
+    assert insideMoon(prop, JD_MOON, t, moon[0] + 0.999*MOON_RADIUS*up)
+    assert not insideMoon(prop, JD_MOON, t, moon[0] + 1.001*MOON_RADIUS*up)
+    assert not insideMoon(prop, JD_MOON, t, moon[0] + 2.0*MOON_RADIUS*up)
 
 
 
@@ -111,6 +129,11 @@ def testFlybyOfTheMoonIsAFlaggedCloseEncounter():
     assert abs(encounter['min_lunar_hill'] - encounter['min_distance']/LUNAR_HILL_RADIUS) < 1e-9
     assert abs(encounter['days_before_entry'] - (t_entry - times[k])/86400.0) < 0.01
     assert 1.0 < encounter['rel_speed'] < 2.0
+
+    # The position of the object at the approach is at that distance from the Moon
+    moon_approach, _ = thirdBodyPositions([encounter['jd']])
+    approach = np.linalg.norm(np.array(encounter['position']) - moon_approach[0])
+    assert abs(approach - encounter['min_distance']) < 1.0
 
 
 
@@ -206,12 +229,23 @@ def testEncounterStatisticsOfTheRuns():
 
     stats = encounterStatistics(runs)
 
+    # The closest approach of the whole path of a run, not of its last encounter, which is given apart
+    stats_path = encounterStatistics([dict(runs[2], closest_lunar_hill=0.1)])
+    assert stats_path['min_distance'][1] == 0.1*LUNAR_HILL_RADIUS
+    assert stats_path['last_distance'][1] == runs[2]['min_distance']
+
     assert stats['n_runs'] == 4
     assert stats['close_fraction'] == 0.75
     assert stats['intersects_fraction'] == 0.25
     assert np.isclose(stats['min_distance'][1], np.median([1000.0, 20000.0, 100000.0, 300000.0]))
     assert np.isclose(stats['coherent_days'][0], 1.5)
     assert encounterStatistics([]) is None
+
+    # The runs which were not searched, as they did not survive their previous perigee passage, count as
+    #   without a close encounter
+    stats = encounterStatistics(runs[:1], n_total=10)
+    assert (stats['n_runs'] == 10) and (stats['n_searched'] == 1)
+    assert stats['close_fraction'] == 0.1 and stats['intersects_fraction'] == 0.1
 
 
 
@@ -240,6 +274,18 @@ def testCaptureFlagNeedsAnEarlierUnboundPath():
     # Without the criterion at the entry, or without a backward path
     assert backwardCapture({'met': False}, _path(True), [])['flag'] is None
     assert backwardCapture(met, None, []) is None
+
+    # The runs whose own state does not meet the criterion at the entry do not count
+    runs = [dict(_path(True), capture_met=False)]*4
+    assert backwardCapture(met, _path(True), runs)['mc_fraction'] == 0.0
+    assert backwardCapture(met, _path(True), runs)['flag'] is None
+
+    # The runs which were not searched support neither outcome: one run of 100 searched, and none
+    few = backwardCapture(met, _path(False), [_path(True)], n_runs=100)
+    assert (few['mc_fraction'] == 0.01) and (few['mc_fraction_bound'] == 0.0) and (few['flag'] is None)
+    assert few['n_searched'] == 1
+    assert backwardCapture(met, _path(True), [], n_runs=100)['flag'] is None
+    assert backwardCapture(met, _path(True), [])['flag'] == CAPTURE_FLAG
 
 
 
@@ -307,6 +353,24 @@ def testTheLastCloseEncounterOfEitherBoundIsChosen():
     assert chooseEncounter([_path('upper', 5.0, 4.0), _path('lower', 6.0, 12.0)])['bound'] == 'upper'
     assert chooseEncounter([_path('upper', 5.0, 4.0), _path('lower', 1.0, 12.0)])['bound'] == 'lower'
 
+    # A path to the surface of the Moon of the bound not chosen is kept
+    hit = _path('lower', 0.01, 12.0)
+    hit['intersects'] = True
+    chosen = chooseEncounter([_path('upper', 2.5, 4.0), hit])
+    assert (chosen['bound'] == 'upper') and chosen['intersects']
+
+
+
+def testUnboundStateHasNoPathBack():
+    """ The path back to the Moon is not searched from a state at the entry interface unbound under both
+        bounds of the speed, as an unbound object only passes the Moon by chance.
+    """
+
+    pos = np.array([6378.137 + 122.0, 0.0, 0.0])
+    unbound = stateQuantities(pos, np.array([-1.0, 11.5, 0.0]), JD_MOON)
+    solution = {'entry': unbound, 'entry_upper': unbound, 'entry_lower': unbound}
+
+    assert backwardEncounter(None, solution, 10.0) is None
 
 
 

@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import copy
 import glob
 import os
+import pickle
 import subprocess
 import sys
 
@@ -287,6 +288,16 @@ def testCommandLinePickleLoadsInAnotherScript(tmp_path):
     loaded = loadPickle(*os.path.split(pickle_paths[0]))
     assert type(loaded).__module__ == "wmpl.Trajectory.GeocentricTrajectory"
     assert loaded.reportText() == open(report_paths[0]).read()
+
+    # A solution of an older version, without the attributes and the values added since, still gives a
+    #   report, without the sections which were never computed
+    for name in ['flags', 'interpretation', 'survival', 'entry_bound', 'entry_systematic']:
+        del loaded.__dict__[name]
+    for key in ['last', 'lowest', 'entry_upper', 'entry_lower']:
+        del loaded.nominal[key]
+    older = pickle.loads(pickle.dumps(loaded))
+    text = older.reportText()
+    assert text.startswith("GEOCENTRIC TRAJECTORY SOLUTION") and ("Status flags" not in text)
 
 
 

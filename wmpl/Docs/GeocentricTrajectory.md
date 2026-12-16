@@ -420,10 +420,13 @@ if geo_traj.flags['viable_candidate']['state'] != 'does not apply':
 
 ## Close encounters with the Moon
 
-The fitted state at the entry interface is propagated backward with the tides of the Moon and the Sun (DE430),
-past the previous apogee, to find the close encounters with the Moon. The drag is left out: above 122 km it
-changes the speed of a meteoroid by a few m/s at most, and an earlier perigee passage through the upper air on
-the path back is taken as an error of the path, which in truth passed above the air. The propagation:
+The fitted state at the entry interface is propagated backward with the tides of the Moon and the Sun (DE430,
+in the fixed axes of the propagation, the frame of date at the entry), past the previous apogee, to find the
+close encounters with the Moon. The drag is left out: above 122 km it changes the speed of a meteoroid by a few
+m/s at most, and an earlier perigee passage through the upper air on the path back is taken as an error of the
+path, which in truth passed above the air. A state unbound at the entry interface, or one which cannot be used
+(a long grazing extrapolation, see [What the object is](#what-the-object-is)), is not propagated back. The
+propagation:
 
 - goes on through earlier perigee passages which stay above the survival height (80 km), listed in the report
   (`passages`), and stops at one which goes lower;
@@ -448,7 +451,8 @@ synthetic lunar ejecta (K growing threefold over the track), the first was too f
 m/s at the 90th percentile and up to 112 m/s, as a constant K fitted to an ablating meteoroid is several times
 its K at the first observed point; the second was within +2 m/s in the median, +15 m/s at the 90th percentile
 and +29 to -50 m/s at the extremes. The close encounter whose last passage is the most recent is taken from
-either, and the survival test from the lower bound if the fitted state did not survive. The report gives the
+either (with the capture criterion on the state of the bound it is from), and the survival test from the lower
+bound if the fitted state did not survive. The report gives the
 closest approach from each bound. An object bound only under the lower bound is analysed from it alone. The
 routing is decided on the lower bound (see [Geocentric or heliocentric](#geocentric-or-heliocentric)), so the
 bias of the upper bound no longer moves near-escape natural objects to the heliocentric pipeline (8 of the 140
@@ -479,19 +483,25 @@ and how long the runs stay within one lunar Hill radius of the nominal path, bey
 determined by the measurements.
 
 In the pickle, `geo_traj.encounter` has the nominal last close encounter, or the closest approach without one
-(`min_distance` in km, `min_lunar_radii`, `min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, `close`,
-`n_close`), the closest approach of the whole path (`closest_lunar_hill`, `closest_days_before_entry`),
-`intersects`, `span_days`, `end_reason`, `passages`, the bound it is from (`bound`) and the closest approach from
-each bound (`bounds`), and
-`geo_traj.encounter_mc` the Monte Carlo statistics (`close_fraction`, `intersects_fraction`, `min_distance` as the
-16th, 50th and 84th percentiles, `coherent_days`), so a script can select the objects from many pickles:
+(`min_distance` in km, `min_lunar_radii`, `min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, the
+position of the object then `position`, `close`, `n_close`), the closest approach of the whole path
+(`closest_lunar_hill`, `closest_days_before_entry`), `intersects` (the path of either bound reaches the Moon),
+`span_days`, `end_reason`, `passages`, the bound it is from (`bound`), the closest approach from each bound
+(`bounds`) and the last unbound time of the path of each bound (`unbound_days`); it is None for an object which
+did not survive its previous perigee passage or is unbound at the entry interface. `geo_traj.encounter_mc` has
+the Monte Carlo statistics (`close_fraction` and `intersects_fraction` of all runs, the runs which were not
+searched counting as without one, `n_runs`, `n_searched`, `min_distance` as the 16th, 50th and 84th percentiles,
+`coherent_days`), so a script can select the objects from many pickles:
 
 ```python
 from wmpl.Utils.Pickling import loadPickle
 
 geo_traj = loadPickle(dir_path, file_name)
-if geo_traj.encounter['close'] or (geo_traj.encounter_mc and geo_traj.encounter_mc['close_fraction'] > 0.5):
-    print(file_name, geo_traj.encounter['min_lunar_hill'])
+nominal_close = (geo_traj.encounter is not None) and geo_traj.encounter['close']
+mc_close = (geo_traj.encounter_mc is not None) and (geo_traj.encounter_mc['close_fraction'] > 0.5)
+if nominal_close or mc_close:
+    print(file_name, geo_traj.encounter['min_lunar_hill'] if nominal_close else None, \
+        geo_traj.encounter_mc['close_fraction'] if geo_traj.encounter_mc else None)
 ```
 
 The backward run uses the tides in Python, as the compiled force has no tides. It takes about a second

@@ -14,8 +14,8 @@ import numpy as np
 
 from wmpl.Rebound.GeocentricRebound import BallisticCoeffModel, GeocentricPropagator
 from wmpl.Trajectory.GeocentricTrajectory import FLAG_TITLES, MC_RUNS_DENSITY, SURVIVAL_MIN_HT, \
-    GeocentricTrajectory, apogeeClass, boundDecisions, boundState, classifySolution, flagState, \
-    lowerBoundUsed, previousPerigee, stateQuantities
+    GeocentricTrajectory, apogeeClass, boundDecisions, boundState, captureState, classifySolution, \
+    flagState, lowerBoundUsed, previousPerigee, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, makeDecay, \
     makeInterpretationCase, observeReentry, propagatorFit
 
@@ -118,6 +118,46 @@ def testRulesOfTheInterpretation():
     encounter['days_before_entry'] = 60.0
     assert classified(far, far, _survival(1000.0), encounter=encounter)['class'] == 'natural_capture'
 
+    # The capture criterion on the state of the bound the path back is from: the apogee of the fitted state is
+    #   beyond three Earth Hill radii, the one of the lower bound within them
+    beyond = _state(6000000.0, 50.0)
+    solution = {'first': far, 'entry': beyond, 'entry_upper': beyond, 'entry_lower': far, \
+        'survival': _survival(1000.0), 'apogee': None, 'apogee_upper': None, 'apogee_lower': None, \
+        'extrapolation': {'length': 100.0, 'drag_dv': 0.5, 'duration': 10.0}, 'coeffs': [0.01], \
+        'encounter': {'intersects': False, 'close': False, 'min_lunar_hill': 5.0, 'days_before_entry': 10.0, \
+        'earlier_unbound': True, 'earlier_unbound_days': 50.0, 'bound': 'lower'}}
+    result = classifySolution(solution, True)
+    assert result['criteria']['temporary_capture'] and (result['class'] == 'natural_capture')
+    assert captureState(solution, solution['encounter'])[0] is far
+    solution['encounter']['bound'] = 'upper'
+    assert not classifySolution(solution, True)['criteria']['temporary_capture']
+    assert captureState(solution, solution['encounter'])[0] is beyond
+
+    # The survival test from the lower bound is interpreted with the orbit of the lower bound: survived with
+    #   the apogee inside the orbit of the Moon is an artificial re-entry, whatever the apogee of the fitted
+    #   state
+    inside = _state(200000.0, 50.0)
+    survival = _survival(1000.0)
+    survival['bound'] = 'lower'
+    solution = {'first': inside, 'entry': far, 'entry_upper': far, 'entry_lower': inside, \
+        'survival': survival, 'encounter': None, 'apogee': None, \
+        'extrapolation': {'length': 100.0, 'drag_dv': 0.5, 'duration': 10.0}, 'coeffs': [0.01]}
+    assert classifySolution(solution, True)['class'] == 'artificial_reentry'
+    survival['bound'] = 'upper'
+    assert classifySolution(solution, True)['class'] == 'natural_capture'
+
+    # The approach on the path of the survival test is compared with the last unbound time of the path of the
+    #   same bound of the speed
+    survival = _survival(1000.0, lunar_close=True, moon_hill=0.5)
+    survival['moon_days'] = 20.0
+    survival['bound'] = 'upper'
+    encounter = {'intersects': False, 'close': False, 'min_lunar_hill': 5.0, 'days_before_entry': 20.0, \
+        'earlier_unbound': True, 'earlier_unbound_days': 30.0, 'bound': 'lower', \
+        'unbound_days': {'upper': 15.0, 'lower': 30.0}}
+    assert classified(far, far, survival, encounter=encounter)['class'] != 'lunar_ejecta'
+    survival['bound'] = 'lower'
+    assert classified(far, far, survival, encounter=encounter)['class'] == 'lunar_ejecta'
+
     # The same when the approach within a lunar Hill radius is on the path of the survival test
     survival = _survival(1000.0, lunar_close=True, moon_hill=0.5)
     survival['moon_days'] = 60.0
@@ -181,8 +221,8 @@ def testClassUnderBothSpeedBounds():
     lower, upper, split = boundDecisions(both, True, True)
     assert (not split) and (lower is upper) and (lower['class'] == 'natural_capture')
 
-    # Routed geocentric under the upper bound by the runs, with the nominal state unbound under it: the class is
-    #   from the lower bound, which the path back is from
+    # Routed geocentric under the upper bound by the runs, with the nominal state unbound under it: the class
+    #   is from the lower bound, which the path back is from
     lower, upper, split = boundDecisions(far, True, True)
     assert (not split) and (lower['class'] == 'natural_capture')
 
@@ -191,14 +231,27 @@ def testClassUnderBothSpeedBounds():
     lower, upper, split = boundDecisions(high, True, False)
     assert split and (lower['class'] == 'inconsistent') and (upper is lower)
 
-    # An MEO orbit under the lower bound which did not survive its previous perigee is not an artificial object,
-    #   which would be unbound under the upper bound, but physically inconsistent
+    # An MEO orbit under the lower bound which did not survive its previous perigee is not an artificial
+    #   object, which would be unbound under the upper bound, but physically inconsistent
     meo = _solution(15000.0, -3000.0, -3000.0, factor=1.2)
     assert not meo['entry_upper']['bound']
     lower, upper, split = boundDecisions(meo, True, False)
     assert split and (lower['class'] == 'inconsistent') and (upper is lower)
     assert not lower['criteria']['artificial_reentry']
     assert classifySolution(dict(meo, entry=meo['entry_lower']), True)['class'] == 'artificial_meo'
+
+    # Both bound, routed geocentric only under the lower bound by the runs: the class under the lower bound is
+    #   from the evidence of the path of the lower bound, which misses the Moon, while the one of the upper
+    #   bound hits it
+    both = dict(far, entry=far['entry_lower'], entry_upper=far['entry_lower'])
+    hit = {'close': True, 'intersects': True, 'min_lunar_hill': 0.01, 'days_before_entry': 5.0, \
+        'earlier_unbound': False, 'earlier_unbound_days': None}
+    miss = {'close': False, 'intersects': False, 'min_lunar_hill': 8.0, 'days_before_entry': 3.0, \
+        'earlier_unbound': False, 'earlier_unbound_days': None}
+    both['encounter'] = dict(hit, bound='upper', by_bound={'upper': hit, 'lower': miss}, span_days=30.0, \
+        end_reason='moon')
+    lower, upper, split = boundDecisions(both, True, False)
+    assert split and (lower['class'] != 'lunar_ejecta') and (not lower['criteria']['intersects_moon'])
 
     assert boundState(1.0, 0.0) == ('undetermined', True)
     assert boundState(1.0, 0.95) == ('applies', False)
@@ -392,9 +445,11 @@ def testNearEscapeEjectaIsRoutedOnTheLowerSpeedBound():
     assert routing['reason'].startswith("bound under the lower speed bound, unbound under the upper bound")
 
     assert geo_traj.interpretation_class == 'undetermined'
-    assert "bound under the lower speed bound, unbound under the upper bound" in geo_traj.interpretation['label']
+    label = geo_traj.interpretation['label']
+    assert "bound under the lower speed bound, unbound under the upper bound" in label
     flag = geo_traj.flags['viable_candidate']
-    assert (flag['state'] == 'undetermined') and (flag['mc_fraction'] == 1.0) and (flag['mc_fraction_upper'] == 0)
+    assert (flag['state'] == 'undetermined') and (flag['mc_fraction'] == 1.0)
+    assert flag['mc_fraction_upper'] == 0
     assert "unbound under the upper bound" in flag['bounds']
     assert geo_traj.flags['heliocentric']['state'] == 'undetermined'
 
