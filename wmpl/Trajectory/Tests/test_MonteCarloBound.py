@@ -13,6 +13,7 @@ import matplotlib
 matplotlib.use('Agg')
 
 from wmpl.Trajectory.Tests.SyntheticTrajectory import observeStraightMeteor
+import wmpl.Trajectory.Trajectory
 from wmpl.Trajectory.Trajectory import monteCarloTrajectory
 
 
@@ -95,3 +96,24 @@ def testBestRunOfAnObjectBoundToTheEarthIsBound():
     report = traj_best.saveReport(None, None, uncertainties=un, verbose=False, save_results=False)
     assert "Bound to the Earth (v < v_esc)" in report
     assert "Orbit covariance matrix" not in report
+
+
+
+def testBoundFractionFollowsARevokedPreAtmosphericCorrection(monkeypatch):
+    """ Check that the fraction of the runs below the escape velocity is taken without the pre-atmospheric
+        correction when the gate after the Monte Carlo runs revokes it. The draws are made bound only
+        without the correction, and the gate always revokes it.
+    """
+
+    monkeypatch.setattr(wmpl.Trajectory.Trajectory, 'sampledVelocityBound', lambda traj, rng: (False, True))
+    monkeypatch.setattr(wmpl.Trajectory.Trajectory, '_updateDragMCResults', \
+        lambda traj, traj_best, mc_traj_list: True)
+
+    np.random.seed(1)
+    traj, _, _ = observeStraightMeteor(seed=20261018, v_init=30000.0, estimate_timing_vel=False, \
+        calc_orbit=True)
+    traj = traj.run()
+
+    _, un = monteCarloTrajectory(traj, mc_runs=5, mc_cores=1, noise_sigma=1.0, plot_results=False)
+
+    assert un.bound_fraction == 1.0

@@ -2950,8 +2950,11 @@ def sampledVelocityBound(traj, rng):
         rng: [Generator] Random number generator of the draw, apart from the one of the Monte Carlo runs.
 
     Return:
-        [bool] True if the drawn velocity is below the escape velocity. Without a valid velocity and
-            standard deviation, or a positive draw, the orbit of the trajectory decides.
+        (bound, bound_no_pre_atm):
+            - bound: [bool] True if the drawn velocity is below the escape velocity. Without a valid
+                velocity and standard deviation, or a positive draw, the orbit of the trajectory decides.
+            - bound_no_pre_atm: [bool] The same without the pre-atmospheric velocity correction, which
+                the gate after the Monte Carlo runs may revoke.
     """
 
     has_valid_v = (traj.v_init is not None) and np.isfinite(traj.v_init)
@@ -2959,7 +2962,7 @@ def sampledVelocityBound(traj, rng):
         and (traj.v_init_stddev > 0.0)
 
     if not (has_valid_v and has_valid_std):
-        return traj.orbit.isBound()
+        return traj.orbit.isBound(), traj.orbit.isBound()
 
     # Draw a positive velocity
     v_cand = None
@@ -2971,15 +2974,19 @@ def sampledVelocityBound(traj, rng):
             break
 
     if v_cand is None:
-        return traj.orbit.isBound()
+        return traj.orbit.isBound(), traj.orbit.isBound()
 
-    # Compute the orbit with the drawn velocity
+    # Compute the orbit with the drawn velocity, with and without the pre-atmospheric correction
     los_ok = bool(getattr(traj, 'orbit_los_success', traj.los_mini_status))
-    orbit_cand = calcOrbit(traj.radiant_eci_mini, v_cand, traj.v_avg, traj.state_vect_mini, traj.rbeg_jd, \
-        stations_fixed=(not los_ok), reference_init=los_ok, v_init_stddev_direct=traj.v_init_stddev, \
-        dv_pre_atm=getattr(traj, 'dv_pre_atm', 0.0))
+    dv_pre_atm = getattr(traj, 'dv_pre_atm', 0.0)
+    bound_list = []
+    for dv in ([dv_pre_atm, 0.0] if dv_pre_atm != 0.0 else [dv_pre_atm]):
+        orbit_cand = calcOrbit(traj.radiant_eci_mini, v_cand, traj.v_avg, traj.state_vect_mini, \
+            traj.rbeg_jd, stations_fixed=(not los_ok), reference_init=los_ok, \
+            v_init_stddev_direct=traj.v_init_stddev, dv_pre_atm=dv)
+        bound_list.append(orbit_cand.isBound())
 
-    return orbit_cand.isBound()
+    return bound_list[0], bound_list[-1]
 
 
 
@@ -3112,8 +3119,9 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False, n
             velocity, which have no geocentric orbit, are kept. False by default, in which case only the
             runs with a geocentric orbit are kept.
         counts: [dict] If given, the number of runs which passed the other checks and have an orbit is added
-            to its 'runs' entry, and the number of them below the escape velocity to its 'bound' entry.
-            None by default.
+            to its 'runs' entry, and the number of them below the escape velocity to its 'bound' entry, and
+            without the pre-atmospheric velocity correction to its 'bound_no_pre_atm' entry. None by
+            default.
         sample_rng: [Generator] If given, a run is counted as below the escape velocity by a velocity drawn
             within the direct-fit uncertainty of its initial velocity (see sampledVelocityBound()), as the
             velocities of the runs are sampled later, rather than by its own velocity. None by default.
@@ -3141,9 +3149,12 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False, n
         counts['runs'] += len(orbit_runs)
 
         if sample_rng is None:
-            counts['bound'] += sum([int(mc_traj.orbit.isBound()) for mc_traj in orbit_runs])
+            bound_list = [(mc_traj.orbit.isBound(), mc_traj.orbit.isBound()) for mc_traj in orbit_runs]
         else:
-            counts['bound'] += sum([int(sampledVelocityBound(mc_traj, sample_rng)) for mc_traj in orbit_runs])
+            bound_list = [sampledVelocityBound(mc_traj, sample_rng) for mc_traj in orbit_runs]
+
+        counts['bound'] += sum([int(bound) for bound, _ in bound_list])
+        counts['bound_no_pre_atm'] += sum([int(bound) for _, bound in bound_list])
 
     # Keep the runs below the escape velocity if the nominal solution is bound to the Earth
     if nominal_bound:
@@ -3342,7 +3353,7 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
 
     # Count the runs below the escape velocity before they are filtered, by a velocity drawn as it is
     #   sampled later if the velocities are sampled, with a random number generator of its own
-    mc_counts = {'runs': 0, 'bound': 0}
+    mc_counts = {'runs': 0, 'bound': 0, 'bound_no_pre_atm': 0}
     sample_rng = np.random.default_rng(0) if sample_velocities else None
 
     
@@ -3360,7 +3371,7 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         # Run the MC solutions
         geometric_uncert = True
         results_check_kwagrs["geometric_uncert"] = geometric_uncert
-        mc_counts['runs'], mc_counts['bound'] = 0, 0
+        mc_counts.update(runs=0, bound=0, bound_no_pre_atm=0)
         mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
             results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs)
 
@@ -3399,8 +3410,9 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     traj_best.los_frame = getattr(traj, 'los_frame', None)
 
     # Attach Monte Carlo drag uncertainties and re-evaluate the pre-atmospheric velocity gate
+    pre_atm_revoked = False
     if getattr(traj, 'drag_timing_fit', None) is not None:
-        _updateDragMCResults(traj, traj_best, mc_results)
+        pre_atm_revoked = _updateDragMCResults(traj, traj_best, mc_results)
 
     # Sample the initial velocity within its direct-fit uncertainty when MC runs only vary the geometry
     if sample_velocities:
@@ -3411,9 +3423,11 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     # Calculate the standard deviation of every trajectory parameter
     uncertainties = calcMCUncertainties(mc_results, traj_best, nominal_bound=nominal_bound)
 
-    # Store the fraction of the runs below the escape velocity
+    # Store the fraction of the runs below the escape velocity, without the pre-atmospheric correction if
+    #   the gate revoked it
     if mc_counts['runs'] > 0:
-        uncertainties.bound_fraction = mc_counts['bound']/mc_counts['runs']
+        bound_key = 'bound_no_pre_atm' if pre_atm_revoked else 'bound'
+        uncertainties.bound_fraction = mc_counts[bound_key]/mc_counts['runs']
 
     print('Computing covariance matrices...')
 
@@ -6146,6 +6160,9 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
         traj: [Trajectory object] Nominal solved trajectory.
         traj_best: [Trajectory object] Best Monte Carlo trajectory.
         mc_traj_list: [list] Successful Monte Carlo Trajectory objects (including traj).
+
+    Return:
+        [bool] True if the pre-atmospheric velocity correction was revoked.
     """
 
     ### Attach Monte Carlo ensemble uncertainties on velocity, K and station timings ###
@@ -6198,7 +6215,7 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
             revoke = True
 
     if not revoke:
-        return
+        return False
 
     # Revoke dv_pre_atm and recompute affected orbits across the ensemble for consistent MC statistics
     seen = set()
@@ -6221,6 +6238,9 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
             t_obj.orbit = calcOrbit(t_obj.radiant_eci_mini, t_obj.v_init, t_obj.v_avg, \
                 t_obj.state_vect_mini, t_obj.rbeg_jd, stations_fixed=(not los_ok), reference_init=los_ok, \
                 v_init_stddev_direct=t_obj.v_init_stddev, dv_pre_atm=0.0)
+
+
+    return True
 
 
 

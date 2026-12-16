@@ -102,10 +102,10 @@ def testRunsBelowEscapeAreKeptOnlyIfTheNominalIsBound(solvedTrajectory):
     runs = [copy.deepcopy(solvedTrajectory), withoutGeocentricOrbit(solvedTrajectory), \
         withoutGeocentricOrbit(solvedTrajectory)]
 
-    counts = {'runs': 0, 'bound': 0}
+    counts = {'runs': 0, 'bound': 0, 'bound_no_pre_atm': 0}
     kept = checkMCTrajectories(runs, counts=counts)
     assert kept == [runs[0]]
-    assert counts == {'runs': 3, 'bound': 2}
+    assert counts == {'runs': 3, 'bound': 2, 'bound_no_pre_atm': 2}
 
     kept = checkMCTrajectories(runs, nominal_bound=True)
     assert kept == runs
@@ -126,13 +126,35 @@ def testBoundRunsAreCountedBySampledVelocitiesBeforeTheyAreFiltered(solvedTrajec
     traj_fast = withoutGeocentricOrbit(solvedTrajectory)
     traj_fast.v_init_stddev = 1.0
 
-    counts = {'runs': 0, 'bound': 0}
+    counts = {'runs': 0, 'bound': 0, 'bound_no_pre_atm': 0}
     kept = checkMCTrajectories([traj_slow, traj_fast], counts=counts, sample_rng=np.random.default_rng(0))
 
     assert kept == [traj_slow]
-    assert counts == {'runs': 2, 'bound': 1}
-    assert sampledVelocityBound(traj_slow, np.random.default_rng(0))
-    assert not sampledVelocityBound(traj_fast, np.random.default_rng(0))
+    assert counts == {'runs': 2, 'bound': 1, 'bound_no_pre_atm': 1}
+    assert sampledVelocityBound(traj_slow, np.random.default_rng(0)) == (True, True)
+    assert sampledVelocityBound(traj_fast, np.random.default_rng(0)) == (False, False)
+
+
+
+def testBoundDrawsAreAlsoCountedWithoutThePreAtmosphericCorrection(solvedTrajectory):
+    """ A draw lifted above the escape velocity only by the pre-atmospheric correction is counted as bound
+        without the correction, which the gate after the Monte Carlo runs may revoke.
+    """
+
+    # Escape velocity at the reference point of the trajectory
+    v_esc = solvedTrajectory.orbit.v_esc
+
+    traj_corr = copy.deepcopy(solvedTrajectory)
+    traj_corr.v_init = v_esc - 20.0
+    traj_corr.v_init_stddev = 0.1
+    traj_corr.dv_pre_atm = 40.0
+    traj_corr.orbit_los_success = False
+
+    assert sampledVelocityBound(traj_corr, np.random.default_rng(0)) == (False, True)
+
+    counts = {'runs': 0, 'bound': 0, 'bound_no_pre_atm': 0}
+    checkMCTrajectories([traj_corr], counts=counts, sample_rng=np.random.default_rng(0))
+    assert counts == {'runs': 1, 'bound': 0, 'bound_no_pre_atm': 1}
 
 
 
