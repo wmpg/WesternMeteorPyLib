@@ -124,6 +124,10 @@ class Constants(object):
         # Shape factor (1.21 is sphere)
         self.shape_factor = 1.21
 
+        # Shape change coefficient, the exponent of the mass in the cross-section of the main fragment and the
+        #   fragments, from 0 (the cross-section kept) to 2/3 (the shape kept), the grains keep 2/3
+        self.shape_change_coeff = 2/3.0
+
         # Main fragment ablation coefficient (s^2/km^2)
         self.sigma = 0.023/1e6
 
@@ -642,6 +646,7 @@ def spawnGrains(const, frag_parent, m_grain, n_grains, keep_eroding=False, disru
     # Assign the grain mass
     frag_child.m = m_grain
     frag_child.m_init = m_grain
+    frag_child.m_shape = m_grain
 
     frag_child.active = True
     frag_child.main = False
@@ -1153,8 +1158,10 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                         new_frag_mass = parent_initial_mass*(frag_entry.mass_percent/100.0)/frag_entry.number
                         frag_entry.mass = new_frag_mass*frag_entry.number
 
-                        # Decrease the parent mass
+                        # Decrease the parent mass, which takes the shape of the shape factor again
                         frag.m -= new_frag_mass
+                        if new_frag_mass > 0:
+                            frag.m_shape = frag.m
 
                         # Create the new fragment
                         frag_new = frag.spawn_child()
@@ -1170,6 +1177,7 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
 
                         # Assign the mass to the new fragment
                         frag_new.m = new_frag_mass
+                        frag_new.m_shape = new_frag_mass
 
                         # Assign possible new ablation coeff to this fragment
                         if frag_entry.sigma is not None:
@@ -1200,8 +1208,10 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                     dust_mass = frag.m*(frag_entry.mass_percent/100.0)
                     frag_entry.mass = dust_mass
 
-                    # Subtract from the parent mass
+                    # Subtract from the parent mass, which takes the shape of the shape factor again
                     frag.m -= dust_mass
+                    if dust_mass > 0:
+                        frag.m_shape = frag.m
 
                     # Create the new fragment
                     frag_new = frag.spawn_child()
