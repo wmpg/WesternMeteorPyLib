@@ -41,7 +41,7 @@ from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
     unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
-    gzipRotator, storedPath, localPath, isDirChecked, dirChangeStamp
+    gzipRotator, storedPath, localPath, isDirChecked, isFileChecked, dirChangeStamp
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -918,6 +918,30 @@ class RMSDataHandle(object):
 
 
 
+    def closeDatabasesOnStop(self):
+        """ Close all databases when the correlator is stopped. A transaction left open by the interrupted
+            operation is rolled back, so it is not committed half done. The committed transactions are kept
+            in the write-ahead log, and closing the last connection writes them into the database files.
+        """
+
+        dbs = [self.observations_db, self.trajectory_db, self.candidate_db, getattr(self, 'ingest_db', None)]
+        for db in dbs:
+
+            handle = getattr(db, 'dbhandle', None)
+            if handle is None:
+                continue
+
+            # Roll back the unfinished transaction and close the connection
+            try:
+                handle.rollback()
+                handle.close()
+            except Exception as e:
+                log.warning("Could not close a database on stopping: {:s}".format(str(e)))
+
+            db.dbhandle = None
+
+
+
     def loadStations(self):
         """ Load the station names in the processing folder. """
 
@@ -1474,6 +1498,10 @@ class RMSDataHandle(object):
             day_jds = [datetime2JD(datetime.datetime.strptime(day, '%Y%m%d')) for day in day_listings]
             traj_list = self.trajectory_db.getTrajBasics(self.output_dir, [min(day_jds), max(day_jds) + 1.0])
         i = 0
+
+        # Days with a trajectory which could not be checked, matched to the disk again in the next pass
+        deferred_days = set()
+
         progress = ProgressPrinter("  Matching trajectories to the disk", total=len(traj_list), \
             unit="trajectories")
         for traj in traj_list:
@@ -1497,17 +1525,28 @@ class RMSDataHandle(object):
 
                 # Use the path already joined with output_dir by getTrajBasics()
                 traj_path = traj['traj_file_path']
-                if not os.path.isfile(traj_path) and not os.path.isfile(ph1_path):
+
+                # Check the queued phase1 input only if the pickle is missing, and defer the trajectories
+                #   which cannot be checked, e.g. after an I/O error on a network disk
+                traj_found = isFileChecked(traj_path)
+                ph1_found = isFileChecked(ph1_path) if (traj_found is False) else False
+                if (traj_found is None) or (ph1_found is None):
+                    log.warning('    unable to check {}, it will be matched to the disk again later'.format( \
+                        traj_path))
+                    deferred_days.add(traj_day)
+                    continue
+
+                if not traj_found and not ph1_found:
 
                     # Retire the row only if it is still active, as the Monte Carlo dispatch may have claimed
                     #   it and moved its input away since it was read
                     if not self.trajectory_db.removeTrajectoryById(traj['traj_id'], only_active=True):
                         continue
 
+                    # Remove only the database row and never the folder
                     log.info('    removing nonexistent traj {} {} from database'.format( \
                         jd2Date(traj["jdt_ref"], dt_obj=True).strftime("%Y%m%d_%H%M%S.%f"), \
                         traj["traj_file_path"]))
-                    self.removeTrajectory(TrajectoryReduced(None, json_dict=traj))
                     self.releaseUnusedObservations((traj.get('obs_ids') or []) + (traj.get('ign_obs_ids') \
                         or []))
                     i += 1
@@ -1770,9 +1809,11 @@ class RMSDataHandle(object):
         dur = (datetime.datetime.now() - start_time).total_seconds()
         log.info("  Added {:6d} trajectories in {:.0f} seconds".format(counter, dur))
 
-        # Record the days matched to the disk
+        # Record the days matched to the disk, except those with a trajectory which could not be checked
         if hasattr(self.trajectory_db, 'setDiskSyncTime'):
             for day in day_listings:
+                if day in deferred_days:
+                    continue
                 self.trajectory_db.setDiskSyncTime(day, exact=(sync_modes[day] == 'exact'))
 
 
@@ -3005,7 +3046,7 @@ class RMSDataHandle(object):
 
                 # Check the date of the event here to make sure its inside the window, using the beginning of
                 #   the window only outside the auto mode, which also solves the older queued candidates
-                if self.dt_range and ((pickle_dt > self.dt_range[1]) \
+                if self.dt_range and ((first_dt > self.dt_range[1]) \
                     or ((not self.auto_mode) and (first_dt < self.dt_range[0]))):
                     log.info('skipping {} as outside date range'.format(fil))
                     continue
@@ -4045,6 +4086,7 @@ class RMSDataHandle(object):
                             continue
                         if not os.path.isfile(full_src_name):
                             log.warning('{} missing'.format(src_name))
+                            copy_ok = False
                         else:
                             if src_name.endswith('.pickle'):
                                 log.info('moving {} to {}'.format(src_name, targ_path))
@@ -5274,6 +5316,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
     # Pool of worker processes which fit the simple solutions, stopped by the signal handler
     fit_pools = []
 
+    # Data handle of the current pass, whose databases are closed by the signal handler
+    data_handles = []
+
     # Signal handler created inline here as it needs access to db_dir
     def signalHandler(sig, frame):
         """ Stop the correlator cleanly on CTRL-C or a termination signal.
@@ -5298,11 +5343,14 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             os.remove(pid_file)
         for fit_pool in fit_pools:
             fit_pool.terminate()
+        for data_handle in data_handles:
+            data_handle.closeDatabasesOnStop()
         log.info('DONE')
         log.info('======================================')
         sys.exit(0)
 
     signal.signal(signal.SIGINT, signalHandler)
+    signal.signal(signal.SIGTERM, signalHandler)
 
     ### Init logging - roll over every day ###
 
@@ -5546,6 +5594,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             auto=cml_args.auto, max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time), \
             remote_cfg_path=cml_args.remotecfg, ingest_cache=cml_args.ingestcache, \
             geocentric_dir=geocentric_dir)
+        data_handles[:] = [dh]
 
         # Stop a child whose code the parent does not accept, telling its operator why
         if dh.remote_data_handler and (dh.remote_data_handler.mode == 'child') \

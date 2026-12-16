@@ -9,10 +9,13 @@ import datetime
 import itertools
 import os
 import pickle
+import signal
 import subprocess
 import sys
+import time
 
 import numpy as np
+import pytest
 
 from wmpl.Formats.CAMS import loadFTPDetectInfo
 import wmpl.Trajectory.CorrelateEngine as CE
@@ -897,3 +900,43 @@ def testFitInAWorkerProcessEqualsTheFitInTheMainProcess():
     assert np.allclose(worker_traj.radiant_eci_mini, main_traj.radiant_eci_mini, rtol=0, atol=1e-9)
     assert np.isclose(worker_traj.v_init, main_traj.v_init, rtol=0, atol=1e-3)
     assert any('max stations allowed to be rejected' in record['msg'] for record in log_records)
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="The signals cannot be sent this way on Windows")
+@pytest.mark.parametrize('sig', [signal.SIGINT, signal.SIGTERM])
+def testStoppedCorrelatorClosesTheDatabases(tmp_path, sig):
+    """ A correlator stopped with CTRL-C or a termination signal while it waits for the next pass closes its
+        databases, so no write-ahead log is left next to them.
+    """
+
+    data_dir = os.path.join(str(tmp_path), 'data')
+    db_dir = os.path.join(str(tmp_path), 'db')
+    log_dir = os.path.join(str(tmp_path), 'log')
+    for dir_path in [data_dir, db_dir, log_dir]:
+        os.makedirs(dir_path)
+
+    # Run the correlator in the auto mode on an empty folder, so it waits for the next pass
+    proc = subprocess.Popen([sys.executable, '-m', 'wmpl.Trajectory.CorrelateRMS', data_dir, '--dbdir', \
+        db_dir, '--logdir', log_dir, '--auto', '1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    try:
+
+        # Wait until the candidate database is open, which leaves its write-ahead log on the disk
+        wal_path = os.path.join(db_dir, 'candidates.db-wal')
+        time_end = time.time() + 120
+        while (not os.path.isfile(wal_path)) and (time.time() < time_end) and (proc.poll() is None):
+            time.sleep(0.5)
+        assert os.path.isfile(wal_path)
+
+        # Stop the correlator
+        time.sleep(2.0)
+        proc.send_signal(sig)
+        assert proc.wait(timeout=60) == 0
+
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    # The databases were closed, which writes the logs into the database files and removes them
+    assert not [file_name for file_name in os.listdir(db_dir) if file_name.endswith(('-wal', '-shm'))]

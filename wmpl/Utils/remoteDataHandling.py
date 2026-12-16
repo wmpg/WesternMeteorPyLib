@@ -1493,8 +1493,23 @@ class RemoteDataHandler(object):
         # 2) Upload any solved trajectory folders, flattening the path and placing the marker last
         i = 0
         traj_dir = os.path.join(source_dir, 'trajectories')
-        if os.path.isdir(traj_dir):
-            for (dirpath, dirnames, filenames) in os.walk(traj_dir):
+
+        # Record the folders which cannot be read, as their results are neither uploaded nor receipted
+        walk_errors = []
+
+        def walkError(err):
+            """ Record a folder which cannot be read, but not one removed after its upload. """
+
+            if not isinstance(err, FileNotFoundError):
+                walk_errors.append(err)
+
+        # A trajectories folder which cannot be checked is not taken as empty
+        traj_dir_ok = isDirChecked(traj_dir)
+        if traj_dir_ok is None:
+            walk_errors.append(OSError("unable to check {}".format(traj_dir)))
+
+        if traj_dir_ok:
+            for (dirpath, dirnames, filenames) in os.walk(traj_dir, onerror=walkError):
                 if len(filenames) > 0:
 
                     # Flag to indicate whether this specific trajectory upload succeeded
@@ -1556,9 +1571,16 @@ class RemoteDataHandler(object):
             if i > 0:
                 log.info('uploaded {} trajectories'.format(i))
 
-            # If all trajectories uploaded, remove the empty 'trajectories' folder tree
-            if traj_ok:
-                shutil.rmtree(traj_dir, ignore_errors=True)
+        # Keep the folders which could not be read and hold back the receipts until they are uploaded
+        if walk_errors:
+            for err in walk_errors:
+                log.warning('unable to read the trajectories, will retry on next loop: {}'.format(err))
+            traj_ok = False
+            success_flag = False
+
+        # If all trajectories uploaded, remove the empty 'trajectories' folder tree
+        if traj_dir_ok and traj_ok:
+            shutil.rmtree(traj_dir, ignore_errors=True)
 
         # 3) Upload the databases with a random name for uniqueness on the server side
         uuid_str = str(uuid.uuid4())
@@ -1631,9 +1653,10 @@ class RemoteDataHandler(object):
                         remaining_names.append(local_name)
                     continue
 
-                # Hold back phase1 receipts whose solved trajectory folder failed to upload
-                if (datatype == 'phase1') and self._receiptBlockedByFailedTraj(local_full_name, \
-                    local_name, failed_traj_dirs):
+                # Hold back phase1 receipts whose solved trajectory folder failed to upload, and all of them
+                #   if a trajectory folder could not be read
+                if (datatype == 'phase1') and (walk_errors or self._receiptBlockedByFailedTraj( \
+                    local_full_name, local_name, failed_traj_dirs)):
                     remaining_names.append(local_name)
                     success_flag = False
                     continue

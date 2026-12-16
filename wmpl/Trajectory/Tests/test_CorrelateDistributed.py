@@ -49,24 +49,30 @@ class FakeSFTP(object):
         self.put_log = []
 
 
+
     def _p(self, p):
         return localPath(self.root, p)
+
 
 
     def mkdir(self, p):
         os.mkdir(self._p(p))
 
 
+
     def chmod(self, p, m):
         pass
+
 
 
     def listdir(self, p):
         return os.listdir(self._p(p))
 
 
+
     def stat(self, p):
         return os.stat(self._p(p))
+
 
 
     def get(self, rem, local):
@@ -80,6 +86,7 @@ class FakeSFTP(object):
                 fl.write(fr.read())
 
 
+
     def put(self, local, rem):
         self.put_log.append(rem)
         if self.fail_put_substr and (self.fail_put_substr in rem):
@@ -89,17 +96,21 @@ class FakeSFTP(object):
             fw.write(fr.read())
 
 
+
     def open(self, p, mode='r'):
         return open(self._p(p), 'rb' if 'r' in mode else 'wb')
+
 
 
     def remove(self, p):
         os.remove(self._p(p))
 
 
+
     def rename(self, a, b):
         os.makedirs(os.path.dirname(self._p(b)), exist_ok=True)
         os.rename(self._p(a), self._p(b))
+
 
 
     def close(self):
@@ -782,6 +793,59 @@ def testReceiptsClaimsHeartbeatAndUploadOrder(tmp_path, monkeypatch):
     assert disp_a in receipts
     assert makeDispatchedPhase1Name('20261201_010000.000_CA_trajectory.pickle', 'C', token=tok_c) in receipts
     assert disp_a not in os.listdir(os.path.join(cout, 'phase1'))
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
+def testUnreadableTrajectoryFolderIsKeptAndItsReceiptHeld(tmp_path, monkeypatch):
+    """ A trajectory folder which cannot be read when the results are uploaded is neither deleted nor
+        receipted, and is uploaded with its receipt in the next loop once it can be read.
+    """
+
+    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
+    base = str(tmp_path)
+    home = _makeNodeHome(base, 'node2')
+    dh = _makeParent(base, [('node2', home, 200, 2)])
+    name_a = '20261201_000000.000_CA_trajectory.pickle'
+    long_a = name_a[:-18]
+    _addTrajRow(dh, 'A', 2461000.5)
+    dh.saveCandOrTraj(_fakeTraj('A', long_a), name_a, 'phase1')
+
+    # The child downloads and solves A
+    rh, cout = _makeChild(base, 'node2', home)
+    rh.collectRemoteData('phase1', cout)
+    disp_a = [fil for fil in os.listdir(os.path.join(cout, 'phase1')) if fil.endswith('.pickle')][0]
+    os.rename(os.path.join(cout, 'phase1', disp_a), os.path.join(cout, 'phase1', 'processed', disp_a))
+    traj_out = os.path.join(cout, 'trajectories', '2026', '202612', '20261201', long_a)
+    savePickle(_fakeTraj('A', long_a, phase_1_only=False), traj_out, '20261201_000000_trajectory.pickle')
+
+    # The folder of A cannot be read once
+    scandir_orig = os.scandir
+    n_failed = []
+
+    def failingScandir(path='.'):
+        if (not n_failed) and (str(path) == traj_out):
+            n_failed.append(path)
+            raise PermissionError(13, 'Permission denied', path)
+        return scandir_orig(path)
+
+    monkeypatch.setattr(os, 'scandir', failingScandir)
+    assert rh.uploadToRemote(cout, db_names=()) is False
+    monkeypatch.setattr(os, 'scandir', scandir_orig)
+
+    assert n_failed
+    assert os.path.isfile(os.path.join(traj_out, '20261201_000000_trajectory.pickle'))
+    assert not os.path.isdir(os.path.join(home, 'files', 'trajectories', long_a))
+    assert os.listdir(os.path.join(home, 'files', 'phase1', 'processed')) == []
+    assert disp_a in open(os.path.join(cout, 'processed_phase1.txt')).read().split()
+
+    # Once the folder can be read, A is uploaded with its receipt
+    assert rh.uploadToRemote(cout, db_names=()) is True
+    assert os.path.isfile(os.path.join(home, 'files', 'trajectories', long_a, UPLOAD_COMPLETE_MARKER))
+    assert os.listdir(os.path.join(home, 'files', 'phase1', 'processed')) == [disp_a]
+    assert not os.path.isdir(os.path.join(cout, 'trajectories'))
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
@@ -3273,14 +3337,14 @@ def testListedTrajectoryFoldersAreNotRead(tmp_path, monkeypatch):
     dh, traj_dir = _makeSyncParent(str(tmp_path))
     dh.updateTrajectoryDatabase(dt_range=dh.dt_range)
 
-    isfile_orig = os.path.isfile
+    stat_orig = os.stat
     checked = []
 
-    def recordIsfile(path):
-        checked.append(path)
-        return isfile_orig(path)
+    def recordStat(path, *args, **kwargs):
+        checked.append(str(path))
+        return stat_orig(path, *args, **kwargs)
 
-    monkeypatch.setattr(crms.os.path, 'isfile', recordIsfile)
+    monkeypatch.setattr(os, 'stat', recordStat)
 
     # By the listing
     dh.trajectory_db.dbhandle.execute('update disk_sync set listed_at=listed_at-?', (crms.DISK_SYNC_INTERVAL,))
@@ -3296,7 +3360,7 @@ def testListedTrajectoryFoldersAreNotRead(tmp_path, monkeypatch):
     assert any(os.path.normpath(traj_dir) in os.path.normpath(path) for path in checked)
     assert dh.trajectory_db.getTrajStatus('T1') == 1
 
-    monkeypatch.setattr(crms.os.path, 'isfile', isfile_orig)
+    monkeypatch.setattr(os, 'stat', stat_orig)
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
     dh.candidate_db.closeCandDatabase()
@@ -4233,9 +4297,11 @@ def testPreTokenChildVersionRejected(tmp_path):
 
 
 
-def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch):
-    """ Codex P2 on c6fad291: if copying a current MC result folder fails, its receipt must be deferred
-        so claim_token stays intact and the restored folder installs cleanly on the next pass.
+@pytest.mark.parametrize('failure', ['copy', 'check'])
+def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch, failure):
+    """ Codex P2 on c6fad291: if copying a current MC result folder fails, or its pickle cannot be checked
+        when it is copied, its receipt must be deferred so claim_token stays intact and the restored folder
+        installs cleanly on the next pass.
     """
 
     import wmpl.Trajectory.CorrelateRMS as crms_mod
@@ -4297,7 +4363,21 @@ def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch)
             return False
         return orig_copy(fname, src_dir, dst_dir, **kwargs)
 
-    monkeypatch.setattr(crms_mod, 'safeCopyOrMove', _flakyCopy)
+    # The check of the pickle fails when it is copied, after the pickle was read
+    orig_isfile = crms_mod.os.path.isfile
+
+    def _flakyIsfile(path):
+        caller = sys._getframe(1)
+        if fail_once['active'] and (caller.f_code.co_name == '_importUploadedData') \
+            and (path == caller.f_locals.get('full_src_name')) \
+            and str(path).endswith('20261205_010000_trajectory.pickle'):
+            return False
+        return orig_isfile(path)
+
+    if failure == 'copy':
+        monkeypatch.setattr(crms_mod, 'safeCopyOrMove', _flakyCopy)
+    else:
+        monkeypatch.setattr(crms_mod.os.path, 'isfile', _flakyIsfile)
     dh.moveUploadedData(verbose=False)
 
     # Folder and receipt must both remain pending, with claim and token preserved
@@ -5154,7 +5234,8 @@ def testExplicitTimeRangeLimitsTheLoadedCandidates(tmp_path):
 
 def testTimeRangeUsesTheEarliestRetainedDetection(tmp_path):
     """ A candidate whose shared reference time belongs to an observation removed from it, before the
-        beginning of the time range, is loaded when its retained detections are inside the range.
+        beginning of the time range, is loaded when its retained detections are inside the range, and one
+        whose reference time is inside the range but whose retained detections are after its end is not.
     """
 
     base = str(tmp_path)
@@ -5173,7 +5254,18 @@ def testTimeRangeUsesTheEarliestRetainedDetection(tmp_path):
             types.SimpleNamespace(station_code=code, id=obs_id, reference_dt=ref_dt), None))
     savePickle(obs_list, dh.candidate_dir, cand_id + '.pickle')
 
-    # The candidate is loaded for a time range beginning at midnight
+    # The reference time is before the end of the range, the retained detections are after it
+    late_id = '20261211_000000_100000_CA_12345674'
+    jdt_late = datetime2JD(dt_end - datetime.timedelta(seconds=0.2))
+    obs_list = []
+    for i, code in enumerate(['CA0001', 'CA0002']):
+        obs_id = '{:s}_{:s}'.format(code, late_id)
+        ref_dt = dt_end + datetime.timedelta(seconds=0.1*(i + 1))
+        obs_list.append((types.SimpleNamespace(jdt_ref=jdt_late, id=obs_id), \
+            types.SimpleNamespace(station_code=code, id=obs_id, reference_dt=ref_dt), None))
+    savePickle(obs_list, dh.candidate_dir, late_id + '.pickle')
+
+    # Only the first candidate is loaded for a time range beginning at midnight
     dh.auto_mode = None
     dh.dt_range = [dt_beg, dt_end]
     loaded = dh.loadCandidates()
