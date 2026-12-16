@@ -18,11 +18,14 @@ import subprocess
 import sys
 import types
 
+import numpy as np
 import pytest
 
-from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MAX_GAP, LONG_PASS_TRIED_FILE, QUEUE_DIR, \
-    isLongPass, spansClose
+from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints
+from wmpl.Trajectory.GeocentricCorrelate import CLAIMED_SUFFIX, DONE_DIR, LONG_PASS_MAX_GAP, \
+    LONG_PASS_TRIED_FILE, QUEUE_DIR, isLongPass, loadTriedCandidates, queuedObjects, spansClose
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, stationsAlongTrack, writeRMSNights
+from wmpl.Utils.Pickling import savePickle
 from wmpl.Utils.Tests.LockTestHelpers import wmplEnv
 from wmpl.Utils.TrajConversions import datetime2JD
 
@@ -228,3 +231,81 @@ def testQueuedObjectIsExtendedWithALateStation(longPassRuns):
     obs_ids = list(queued_extended.values())[0]
     assert sorted(set(obs_id[:6] for obs_id in obs_ids)) == ['XA0001', 'XA0002', 'XA0003', 'XA0004']
     assert all(obs_id in paired for obs_id in obs_ids)
+
+
+
+def _queuedPickle(dir_path, file_name, n_obs):
+    """ Write an input of the geocentric queue with the given number of observations. """
+
+    obs = [types.SimpleNamespace(station_id='XA{:04d}'.format(i + 1), time_data=[0.0, 30.0], \
+        obs_id='o{:d}'.format(i + 1)) for i in range(n_obs)]
+    savePickle(types.SimpleNamespace(traj_id='20261203050000_AbCdE', jdt_ref=2461377.7083333335, \
+        observations=obs), dir_path, file_name)
+
+
+
+def testNewestInputOfAQueuedObjectIsTaken(tmp_path, monkeypatch):
+    """ Of the inputs of a queued object, the one waiting in the queue is taken before the one being solved,
+        and that one before the solved one, whatever the order in which the folders are listed.
+    """
+
+    root = str(tmp_path)
+    queue_dir = os.path.join(root, QUEUE_DIR)
+    name = "20261203050000_AbCdE_trajectory.pickle"
+    _queuedPickle(os.path.join(queue_dir, DONE_DIR), name, 2)
+    _queuedPickle(queue_dir, name + CLAIMED_SUFFIX, 3)
+
+    dt_beg = datetime.datetime(2026, 12, 3, 4, 0, 0, tzinfo=datetime.timezone.utc)
+    dt_end = dt_beg + datetime.timedelta(hours=2)
+    objects = queuedObjects(root, dt_beg, dt_end)
+    assert [len(traj.observations) for traj, _ in objects] == [3]
+
+    _queuedPickle(queue_dir, name, 4)
+    list_dir = os.listdir
+    for reverse in [False, True]:
+        monkeypatch.setattr(os, 'listdir', lambda path: sorted(list_dir(path), reverse=reverse))
+        objects = queuedObjects(root, dt_beg, dt_end)
+        assert [len(traj.observations) for traj, _ in objects] == [4]
+
+
+
+def testDeferredLongPassIsTriedAgain(tmp_path):
+    """ A candidate of a long pass which could not be queued or paired (deferred) is solved again in the next
+        pass, while a rejected one is noted and not solved again.
+    """
+
+    dh = types.SimpleNamespace(geocentric_dir=str(tmp_path), checkIfObsPaired=lambda obs_id, verbose=False: \
+        False, getPlatepar=lambda met_obs: None, countryFilter=lambda code_1, code_2: True)
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    tc.stationRangeCheck = lambda platepar_1, platepar_2: True
+    tc.quickTrajectorySolution = lambda obs_1, obs_2, long_pass=False: types.SimpleNamespace( \
+        conv_angle=np.radians(20.0))
+    tc.longPassObservation = lambda met_obs, obs_ref=None: types.SimpleNamespace(obs_id=met_obs.id)
+    tc.candidateTrajectory = lambda matched_observations, mc_runs, verbose=False: types.SimpleNamespace()
+
+    # Two long observations of two stations
+    t0 = datetime.datetime(2026, 12, 3, 5, 0, 0, tzinfo=datetime.timezone.utc)
+    unpaired = []
+    for k in range(2):
+        met_obs = _observation(30.0, 1.0)
+        met_obs.reference_dt = t0 + datetime.timedelta(seconds=20.0*k)
+        met_obs.station_code = 'XA000{:d}'.format(k + 1)
+        met_obs.id = 'o{:d}'.format(k + 1)
+        unpaired.append(met_obs)
+
+    solves = []
+
+    def _solve(traj, mc_runs, deferred=False, **kwargs):
+        solves.append(deferred)
+        tc.last_solve_deferred = deferred
+        return False
+
+    own = (t0 - datetime.timedelta(hours=1), t0 + datetime.timedelta(hours=1))
+    for deferred in [True, True, False, False]:
+        tc.solveTrajectory = lambda traj, mc_runs, **kwargs: _solve(traj, mc_runs, deferred=deferred, \
+            **kwargs)
+        assert tc.pairLongPasses(unpaired, *own) == 0
+
+    # Solved twice deferred and once rejected, then skipped
+    assert solves == [True, True, False]
+    assert list(loadTriedCandidates(str(tmp_path))) == ['o1,o2']

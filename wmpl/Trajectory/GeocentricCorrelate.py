@@ -255,14 +255,26 @@ def queuedObjects(root_dir, dt_beg, dt_end):
             except ValueError:
                 continue
 
-            # The newest input of an object is the one in the queue, which is listed last
-            if dt_beg <= dt <= dt_end:
-                paths[file_name.replace(CLAIMED_SUFFIX, "")] = os.path.join(dir_path, file_name)
+            if not (dt_beg <= dt <= dt_end):
+                continue
+
+            # The newest input of an object is the one waiting in the queue, then the one being solved, then
+            #   the solved one
+            if dir_path != queue_dir:
+                rank = 0
+            elif file_name.endswith(CLAIMED_SUFFIX):
+                rank = 1
+            else:
+                rank = 2
+
+            name = file_name.replace(CLAIMED_SUFFIX, "")
+            if (name not in paths) or (rank > paths[name][0]):
+                paths[name] = (rank, os.path.join(dir_path, file_name))
 
     objects = []
     for file_name in sorted(paths):
         try:
-            traj = loadPickle(*os.path.split(paths[file_name]))
+            traj = loadPickle(*os.path.split(paths[file_name][1]))
         except Exception:
             continue
 

@@ -1466,7 +1466,9 @@ class TrajectoryCorrelator(object):
             mcmode=MCMODE_PHASE1, matched_obs=candidate_observations, verbose=verbose, geocentric_only=True, \
             queue_id=queued_traj.traj_id, \
             required_obs_ids=[met_obs.id for _, met_obs in candidate_observations])
-        if not routed:
+
+        # Only a rejection is noted, not a failure to queue or to pair, which is tried again
+        if (not routed) and (not self.last_solve_deferred):
             tried[key] = time.time()
 
         return routed
@@ -1635,9 +1637,10 @@ class TrajectoryCorrelator(object):
             routed = self.solveTrajectory(traj, self.traj_constraints.error_mc_runs, mcmode=MCMODE_PHASE1, \
                 matched_obs=matched_observations, verbose=verbose, geocentric_only=True)
 
+            # Only a rejection is noted, not a failure to queue or to pair, which is tried again
             if routed:
                 n_queued += 1
-            else:
+            elif not self.last_solve_deferred:
                 tried[key] = time.time()
 
         if len(tried) != tried_count:
