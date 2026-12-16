@@ -308,7 +308,8 @@ unpaired:
   velocities. The fields of view need not overlap, and the heights need not decrease along the straight
   line, which over a long shallow pass rises above the curved path at its ends. The 120 s cover two
   stations which see the two ends of a 150 s pass, as each sees about 55 s of a pass at 7.5 km/s within the
-  range of its detector.
+  range of its detector. The observations of each bin are loaded within 300 s of it instead of 60 s, so a pass
+  across the edge of a bin is complete; the normal pairing still takes only those within 60 s.
 - The paired observations are grouped, one per station (the longest), and the group is solved. It is kept
   only if the solution is bound to the Earth, and then queued as above, with only the observations the
   solution uses marked paired. Otherwise nothing is saved, the observations stay unpaired, and the group is
