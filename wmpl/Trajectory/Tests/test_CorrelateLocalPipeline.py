@@ -906,8 +906,10 @@ def testFitInAWorkerProcessEqualsTheFitInTheMainProcess():
 @pytest.mark.skipif(sys.platform == 'win32', reason="The signals cannot be sent this way on Windows")
 @pytest.mark.parametrize('sig', [signal.SIGINT, signal.SIGTERM])
 def testStoppedCorrelatorClosesTheDatabases(tmp_path, sig):
-    """ A correlator stopped with CTRL-C or a termination signal while it waits for the next pass closes its
-        databases, so no write-ahead log is left next to them.
+    """ A correlator stopped with CTRL-C while it waits for the next pass closes its databases, so no
+        write-ahead log is left next to them. A termination signal is not caught, so the worker processes,
+        which inherit the handlers, can be stopped by their pools at once, and the correlator ends without
+        cleaning up.
     """
 
     data_dir = os.path.join(str(tmp_path), 'data')
@@ -932,11 +934,17 @@ def testStoppedCorrelatorClosesTheDatabases(tmp_path, sig):
         # Stop the correlator
         time.sleep(2.0)
         proc.send_signal(sig)
-        assert proc.wait(timeout=60) == 0
+        return_code = proc.wait(timeout=60)
 
     finally:
         if proc.poll() is None:
             proc.kill()
 
+    # A termination signal ends the correlator with the default action
+    if sig == signal.SIGTERM:
+        assert return_code == -signal.SIGTERM
+        return
+
     # The databases were closed, which writes the logs into the database files and removes them
+    assert return_code == 0
     assert not [file_name for file_name in os.listdir(db_dir) if file_name.endswith(('-wal', '-shm'))]
