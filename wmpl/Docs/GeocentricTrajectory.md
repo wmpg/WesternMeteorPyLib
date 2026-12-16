@@ -644,6 +644,7 @@ correlator's):
 
 ```
 geocentric/queue/<traj_id>_trajectory.pickle          waiting to be solved
+geocentric/queue/<traj_id>_trajectory.pickle.solving  being solved
 geocentric/queue/done/                                 solved
 geocentric/queue/failed/<name> and <name>.error.txt    the solver failed, with the error
 geocentric/trajectories/YYYY/YYYYMM/YYYYMMDD/<traj_id>/  report, pickle and plots
@@ -654,7 +655,9 @@ geocentric/logs/                                       logs, unless --logdir is 
 In each pass the job solves the queued objects one by one, oldest first, with the defaults of the solver
 (100 Monte Carlo runs, 30 runs of the density model, the previous apogee, the survival test and the close
 encounters). It writes each solution to `queue/work/` first and then moves the folder into place, so the
-summaries never read a half written one, and a new solution of the same object replaces the old folder.
+summaries never read a half written one, and a new solution of the same object replaces the old folder. An
+object is renamed to `.solving` while it is solved, so if the correlator queues it again in the meantime (e.g.
+after a rebuild with more stations), the new input waits in the queue for the next pass.
 After a pass which solved something, and at the start, it rebuilds the summaries and the index page (see
 [Data products and the private view](#data-products-and-the-private-view)), so a separate
 `GeocentricAggregate` job is not needed. Without `--auto` it makes one pass and exits.

@@ -8,6 +8,7 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import os
+import pickle
 import subprocess
 import sys
 import types
@@ -20,8 +21,8 @@ import pytest
 import wmpl.Trajectory.GeocentricTrajectory as GeocentricModule
 from wmpl.Trajectory.GeocentricAggregate import SUMMARY_DIR
 from wmpl.Trajectory.GeocentricCorrelate import ATTEMPTS_SUFFIX, DONE_DIR, ERROR_SUFFIX, FAILED_DIR, \
-    LOCK_FILE, MAX_ATTEMPTS, QUEUE_DIR, aggregateSolutions, cleanWorkDir, lockQueue, processQueue, queueItems, \
-    queueName, queueTrajectory, solutionDir, solveQueueItem
+    CLAIMED_SUFFIX, LOCK_FILE, MAX_ATTEMPTS, QUEUE_DIR, aggregateSolutions, lockQueue, processQueue, \
+    queueItems, queueName, queueTrajectory, releaseClaims, solutionDir, solveQueueItem
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.OSTools import unlockFileProcess
 from wmpl.Utils.Pickling import savePickle
@@ -45,12 +46,14 @@ class _FakeGeocentric(object):
         self.runtime = 1.0
 
 
+
     def run(self):
         """ Call the action of the test, which may fail. """
 
         _FakeGeocentric.action(self)
 
         return self
+
 
 
     def saveReport(self, dir_path, file_prefix, plots=True):
@@ -218,24 +221,36 @@ def testStoppedSolveStaysQueued(tmp_path, fakeSolver):
 
 
 def testSolutionQueuedAgainDuringTheSolveStaysQueued(tmp_path, fakeSolver):
-    """ A solution which the correlator queued again while it was solved (e.g. with more observations) stays
-        in the queue and is solved again.
+    """ A solution which the correlator queued again while the old one was solved (e.g. with more
+        observations) stays in the queue, whether the old solve succeeds or fails, and the old one is moved
+        to the done or failed ones.
     """
 
     root = str(tmp_path)
     traj = _queuedTraj()
-    queueTrajectory(traj, root)
 
     def _requeue(geo_traj):
-        traj.obs_ids = ['o1', 'o2', 'o3', 'o4']
+        traj.obs_ids.append('o{:d}'.format(len(traj.obs_ids) + 1))
         queueTrajectory(traj, root)
 
-    fakeSolver.action = staticmethod(_requeue)
-    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'queued'
-    assert queueItems(root) == [queueName(traj)]
+    def _requeueAndFail(geo_traj):
+        _requeue(geo_traj)
+        raise ValueError("the fit diverged")
 
-    fakeSolver.action = staticmethod(_noAction)
-    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'done'
+    for action, result in [(_requeue, 'done'), (_requeueAndFail, 'failed')]:
+
+        traj.obs_ids = ['o1', 'o2']
+        queueTrajectory(traj, root)
+        fakeSolver.action = staticmethod(action)
+        assert solveQueueItem(root, queueName(traj), separate_process=False) == result
+
+        # The new input is in the queue, the solved one in the done or failed ones
+        assert queueItems(root) == [queueName(traj)]
+        sub_dir = DONE_DIR if result == 'done' else FAILED_DIR
+        with open(os.path.join(root, QUEUE_DIR, sub_dir, queueName(traj)), 'rb') as f:
+            assert pickle.load(f).obs_ids == ['o1', 'o2']
+
+        os.remove(os.path.join(root, QUEUE_DIR, queueName(traj)))
 
 
 
@@ -311,18 +326,34 @@ def testNoSummariesBeforeTheFirstSolution(tmp_path):
     """ The summaries are not written, and no error is printed, before anything was solved. """
 
     root = str(tmp_path)
-    assert not aggregateSolutions(root)
+    assert aggregateSolutions(root)
     assert not os.path.isdir(os.path.join(root, SUMMARY_DIR))
 
 
 
-def testWorkFolderIsCleanedAtTheStart(tmp_path):
-    """ The solutions left half written by a stopped processor are deleted. """
+def testClaimsOfAStoppedProcessorAreReleased(tmp_path):
+    """ The solutions which a stopped processor was solving go back into the queue, unless the object was
+        queued again, and the solutions it left half written are deleted.
+    """
 
     root = str(tmp_path)
-    left_dir = os.path.join(root, QUEUE_DIR, "work", "20261203050000_AbCdE.1234")
+    queue_dir = os.path.join(root, QUEUE_DIR)
+    left_dir = os.path.join(queue_dir, "work", "20261203050000_AbCdE.1234")
     os.makedirs(left_dir)
     savePickle(_queuedTraj(), left_dir, "half_written.pickle")
 
-    cleanWorkDir(root)
-    assert os.listdir(os.path.join(root, QUEUE_DIR, "work")) == []
+    # One claimed solution alone, and one queued again meanwhile
+    for traj_id, queued_again in [("20261203050000_AbCdE", False), ("20261203060000_FgHiJ", True)]:
+        traj = _queuedTraj(traj_id=traj_id)
+        savePickle(traj, queue_dir, queueName(traj) + CLAIMED_SUFFIX)
+        if queued_again:
+            traj.obs_ids = ['o1', 'o2', 'o3']
+            queueTrajectory(traj, root)
+
+    releaseClaims(root)
+
+    assert os.listdir(os.path.join(queue_dir, "work")) == []
+    assert sorted(os.listdir(queue_dir)) == ["20261203050000_AbCdE_trajectory.pickle", \
+        "20261203060000_FgHiJ_trajectory.pickle", "work"]
+    with open(os.path.join(queue_dir, "20261203060000_FgHiJ_trajectory.pickle"), 'rb') as f:
+        assert pickle.load(f).obs_ids == ['o1', 'o2', 'o3']

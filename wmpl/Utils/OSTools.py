@@ -830,6 +830,24 @@ def replaceDir(src_dir, dst_dir):
 
 
 
+def stopProcess(proc, timeout=30.0):
+    """ Stop a process started with multiprocessing, killing it if it does not stop in time.
+
+    Arguments:
+        proc: [Process] The process.
+
+    Keyword arguments:
+        timeout: [float] Time to wait for the process to stop (s). 30 by default.
+    """
+
+    proc.terminate()
+    proc.join(timeout)
+    if proc.is_alive():
+        proc.kill()
+        proc.join()
+
+
+
 class LogStream(object):
     def __init__(self, logger, level=logging.INFO):
         """ A file-like object which writes each line given to it to a logger, so the printed progress of a
@@ -847,6 +865,7 @@ class LogStream(object):
         self.buffer = ""
 
 
+
     def write(self, text):
         """ Log every complete line of the text, and keep the rest until it is completed. """
 
@@ -857,6 +876,7 @@ class LogStream(object):
                 self.logger.log(self.level, line.rstrip())
 
         return len(text)
+
 
 
     def flush(self):
@@ -882,8 +902,8 @@ def logFormatter():
 
 
 def initRotatingLog(logger, log_dir, prefix, keep_days):
-    """ Log to a file which is rotated at midnight and compressed, and to the terminal, as the correlator does.
-        The log files of the prefix older than the given number of days are deleted.
+    """ Log to a file which is rotated at midnight and compressed, and to the terminal, as the correlator
+        does. The log files of the prefix older than the given number of days are deleted.
 
     Arguments:
         logger: [Logger] The logger.

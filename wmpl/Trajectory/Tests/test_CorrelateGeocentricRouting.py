@@ -223,8 +223,12 @@ def testMonteCarloSolutionBoundToEarthIsRouted(tmp_path):
         def __init__(self):
             self.monte_carlo = True
 
+
+
         def infillWithObs(self, obs):
             pass
+
+
 
         def run(self):
             return mc_traj
@@ -238,6 +242,36 @@ def testMonteCarloSolutionBoundToEarthIsRouted(tmp_path):
     assert queueItems(dh.geocentric_dir) == ['T_EDGE' + '_trajectory.pickle']
     assert not os.path.isdir(traj_dir)
     assert dh.trajectory_db.getTrajStatus('T_EDGE') == 0
+
+    _closeDatabases(dh)
+
+
+
+def testMonteCarloStageKeepsTheInputIfTheRowCannotBeRetired(tmp_path):
+    """ If the database row of a routed simple solution cannot be retired, the Monte Carlo stage keeps its
+        input for the next pass, which routes it again.
+    """
+
+    dh = _makeParent(str(tmp_path), [], mcmode=MCMODE_PHASE2)
+    dh.geocentric_dir = os.path.join(dh.output_dir, 'geocentric')
+
+    obs_ids = ['o1', 'o2']
+    traj_dir = os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261203', LONGNAME)
+    traj = _boundTraj('T_BOUND', obs_ids)
+    traj.traj_file_path = os.path.join(traj_dir, LONGNAME[:15] + '_trajectory.pickle')
+    savePickle(traj, traj_dir, os.path.basename(traj.traj_file_path))
+    _addTrajRow(dh, 'T_BOUND', JDT_REF, status=2, phase_1_only=1, rel_path=os.path.relpath( \
+        traj.traj_file_path, dh.output_dir), obs_ids=obs_ids)
+
+    # The database stays busy
+    dh.trajectory_db.removeTrajectoryById = lambda *args, **kwargs: False
+
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    tc.last_solve_deferred = False
+    assert tc.solveTrajectory(traj, 10, mcmode=MCMODE_PHASE2, matched_obs=traj, orig_traj=traj) is False
+    assert tc.last_solve_deferred is True
+    assert queueItems(dh.geocentric_dir) == [queueName(traj)]
+    assert dh.trajectory_db.getTrajStatus('T_BOUND') == 2
 
     _closeDatabases(dh)
 

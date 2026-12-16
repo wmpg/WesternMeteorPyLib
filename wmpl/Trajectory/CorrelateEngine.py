@@ -1684,10 +1684,16 @@ class TrajectoryCorrelator(object):
                             return False
 
                         # The Monte Carlo stage retires the database row of the simple solution, whose files
-                        #   were removed above, and the observations stay paired
+                        #   were removed above, and the observations stay paired. If the row cannot be
+                        #   retired, the input is kept and the routing is done again in the next pass
                         if (mcmode == MCMODE_PHASE2) \
-                            and (getattr(self.dh, 'trajectory_db', None) is not None):
-                            self.dh.trajectory_db.removeTrajectoryById(traj.traj_id)
+                            and (getattr(self.dh, 'trajectory_db', None) is not None) \
+                            and (not self.dh.trajectory_db.removeTrajectoryById(traj.traj_id)):
+
+                            log.warning("unable to retire {} in the database, keeping its input for " \
+                                "retry".format(traj.traj_id))
+                            self.last_solve_deferred = True
+                            return False
 
                         return True
 

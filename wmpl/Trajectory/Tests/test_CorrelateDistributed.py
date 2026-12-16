@@ -5609,7 +5609,8 @@ def testRemoteDispatchKeepsBoundSolutionsForTheParent(tmp_path):
 
     # One solution bound to the Earth and one heliocentric meteor, both queued for the Monte Carlo stage
     jdt = 2461018.5
-    for traj_id, longname, v_inf in [('T_BOUND', '20261218_010000.000_CA', 8000.0),             ('T_HELIO', '20261218_020000.000_CA', 30000.0)]:
+    for traj_id, longname, v_inf in [('T_BOUND', '20261218_010000.000_CA', 8000.0), \
+            ('T_HELIO', '20261218_020000.000_CA', 30000.0)]:
 
         traj = _fakeTraj(traj_id, longname, jdt_ref=jdt, obs_ids=[traj_id + '_1', traj_id + '_2'])
         traj.orbit = Orbit()

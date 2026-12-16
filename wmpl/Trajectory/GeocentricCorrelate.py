@@ -37,7 +37,7 @@ import traceback
 import numpy as np
 
 from wmpl.Utils.OSTools import LogStream, initRotatingLog, lockFileProcess, logFormatter, mkdirP, \
-    replaceDir, unlockFileProcess, writeFileAtomic
+    replaceDir, stopProcess, unlockFileProcess, writeFileAtomic
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import jd2Date
 
@@ -57,7 +57,9 @@ WORK_DIR = "work"
 # Ending of the names of the queued solutions
 QUEUE_SUFFIX = "_trajectory.pickle"
 
-# Ending of the file which counts the solves of a queued solution which were started, and of the error file
+# Ending of a queued solution while it is solved, of the file which counts the solves of a queued solution
+#   which were started, and of the error file
+CLAIMED_SUFFIX = ".solving"
 ATTEMPTS_SUFFIX = ".attempts"
 ERROR_SUFFIX = ".error.txt"
 
@@ -234,9 +236,25 @@ def readAttempts(attempts_path):
 
 
 
+def claimedPath(root_dir, file_name):
+    """ Path of a queued solution while it is solved. It is renamed out of the queue, so the correlator can
+        queue the object again during the solve without the new input being taken for the one solved.
+
+    Arguments:
+        root_dir: [str] Root folder of the geocentric pipeline.
+        file_name: [str] File name of the queued solution.
+
+    Return:
+        [str] The path.
+    """
+
+    return os.path.join(root_dir, QUEUE_DIR, file_name + CLAIMED_SUFFIX)
+
+
+
 def moveQueueItem(root_dir, file_name, sub_dir, error_text=None):
-    """ Move a queued solution from the queue into one of its folders (done or failed), with the error which
-        made it fail.
+    """ Move a claimed solution (see claimedPath()) into one of the folders of the queue (done or failed),
+        with the error which made it fail.
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -258,7 +276,7 @@ def moveQueueItem(root_dir, file_name, sub_dir, error_text=None):
     elif os.path.isfile(error_path):
         os.remove(error_path)
 
-    os.replace(os.path.join(queue_dir, file_name), os.path.join(target_dir, file_name))
+    os.replace(claimedPath(root_dir, file_name), os.path.join(target_dir, file_name))
 
     attempts_path = os.path.join(queue_dir, file_name + ATTEMPTS_SUFFIX)
     if os.path.isfile(attempts_path):
@@ -266,10 +284,43 @@ def moveQueueItem(root_dir, file_name, sub_dir, error_text=None):
 
 
 
+def releaseClaims(root_dir):
+    """ Put the solutions which a stopped queue processor was solving back into the queue, unless the
+        correlator queued the object again since, and delete the solutions it left half written in the work
+        folder. Call it only while holding the lock of the queue.
+
+    Arguments:
+        root_dir: [str] Root folder of the geocentric pipeline.
+    """
+
+    queue_dir = os.path.join(root_dir, QUEUE_DIR)
+    if not os.path.isdir(queue_dir):
+        return
+
+    for claimed_name in os.listdir(queue_dir):
+        if not claimed_name.endswith(CLAIMED_SUFFIX):
+            continue
+
+        # A new input of the object starts with no solves counted
+        file_name = claimed_name[:-len(CLAIMED_SUFFIX)]
+        if os.path.exists(os.path.join(queue_dir, file_name)):
+            os.remove(os.path.join(queue_dir, claimed_name))
+            if os.path.isfile(os.path.join(queue_dir, file_name + ATTEMPTS_SUFFIX)):
+                os.remove(os.path.join(queue_dir, file_name + ATTEMPTS_SUFFIX))
+
+        else:
+            os.replace(os.path.join(queue_dir, claimed_name), os.path.join(queue_dir, file_name))
+
+    work_dir = os.path.join(queue_dir, WORK_DIR)
+    if os.path.isdir(work_dir):
+        for dir_name in os.listdir(work_dir):
+            shutil.rmtree(os.path.join(work_dir, dir_name), ignore_errors=True)
+
+
+
 def solveGeocentric(traj, root_dir, solver_kwargs=None, plots=True):
-    """ Solve an object with the geocentric solver and write its solution into the dated tree. The solution is
-        written into a folder under the queue first, which then replaces the folder of the object, so a
-        rebuild of the summaries never reads it half written.
+    """ Solve an object with the geocentric solver and write its solution into a folder of this process
+        under the queue, from which publishSolution() moves it into the dated tree.
 
     Arguments:
         traj: [Trajectory object] Solved straight-line trajectory.
@@ -281,9 +332,10 @@ def solveGeocentric(traj, root_dir, solver_kwargs=None, plots=True):
         plots: [bool] Save the plots. True by default.
 
     Return:
-        (geo_traj, out_dir):
+        (geo_traj, work_dir, out_dir):
             - geo_traj: [GeocentricTrajectory] The solution.
-            - out_dir: [str] Folder of the solution.
+            - work_dir: [str] Folder to which the solution was written.
+            - out_dir: [str] Folder of the solution in the dated tree.
     """
 
     # The geocentric solver needs REBOUND, which the correlator does not
@@ -305,14 +357,12 @@ def solveGeocentric(traj, root_dir, solver_kwargs=None, plots=True):
     file_prefix = jd2Date(geo_traj.measurements.jd_ref, dt_obj=True).strftime("%Y%m%d_%H%M%S")
     geo_traj.saveReport(work_dir, file_prefix, plots=plots)
 
-    replaceDir(work_dir, out_dir)
-
-    return geo_traj, out_dir
+    return geo_traj, work_dir, out_dir
 
 
 
 def solveQueuedFile(root_dir, file_name, solver_kwargs=None, plots=True):
-    """ Load a queued solution and solve it, see solveGeocentric().
+    """ Load a claimed solution (see claimedPath()) and solve it, see solveGeocentric().
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -323,22 +373,23 @@ def solveQueuedFile(root_dir, file_name, solver_kwargs=None, plots=True):
         plots: [bool] Save the plots. True by default.
 
     Return:
-        (label, runtime, out_dir):
+        (label, runtime, work_dir, out_dir):
             - label: [str] What the object most likely is.
             - runtime: [float] Time of the solve (s).
-            - out_dir: [str] Folder of the solution.
+            - work_dir: [str] Folder to which the solution was written.
+            - out_dir: [str] Folder of the solution in the dated tree.
     """
 
-    traj = loadPickle(os.path.join(root_dir, QUEUE_DIR), file_name)
-    geo_traj, out_dir = solveGeocentric(traj, root_dir, solver_kwargs=solver_kwargs, plots=plots)
+    traj = loadPickle(*os.path.split(claimedPath(root_dir, file_name)))
+    geo_traj, work_dir, out_dir = solveGeocentric(traj, root_dir, solver_kwargs=solver_kwargs, plots=plots)
 
-    return geo_traj.interpretation['label'], geo_traj.runtime, out_dir
+    return geo_traj.interpretation['label'], geo_traj.runtime, work_dir, out_dir
 
 
 
 def solveInProcess(conn, root_dir, file_name, solver_kwargs, plots, log_file):
-    """ Solve a queued solution in a separate process, see solveQueuedFile(), and send back the result or the
-        error. The printed progress of the solver goes to the log.
+    """ Solve a claimed solution in a separate process, see solveQueuedFile(), and send back the result or
+        the error. The printed progress of the solver goes to the log.
 
     Arguments:
         conn: [Connection] End of the pipe to send the result to.
@@ -371,29 +422,13 @@ def solveInProcess(conn, root_dir, file_name, solver_kwargs, plots, log_file):
 
 
 
-def stopProcess(proc, timeout=30.0):
-    """ Stop a process, killing it if it does not stop in time.
-
-    Arguments:
-        proc: [Process] The process.
-
-    Keyword arguments:
-        timeout: [float] Time to wait for the process to stop (s). 30 by default.
-    """
-
-    proc.terminate()
-    proc.join(timeout)
-    if proc.is_alive():
-        proc.kill()
-        proc.join()
-
-
-
 def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_attempts=MAX_ATTEMPTS, \
     separate_process=True, log_file=None):
-    """ Solve one queued solution, and move it to the done or the failed ones. A solve which is stopped (the
-        process is stopped or killed) leaves the solution in the queue, so it is solved again later, but one
-        which was started max_attempts times without finishing fails.
+    """ Solve one queued solution, and move it to the done or the failed ones. The solution is renamed out of
+        the queue while it is solved (see claimedPath()), so a new input of the same object queued meanwhile
+        stays in the queue. A solve which is stopped leaves the solution in the queue, so it is solved again
+        later, but one which was started max_attempts times without finishing fails. Only this process, which
+        holds the lock of the queue, moves the solution into the dated tree.
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -404,22 +439,22 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
         plots: [bool] Save the plots. True by default.
         max_attempts: [int] Number of solves which may be started. MAX_ATTEMPTS by default.
         separate_process: [bool] Solve in a separate process, so a crash of the solver, or its memory, does
-            not stop the queue processor, and a stop is not delayed by REBOUND, which takes over CTRL-C
-            during its integrations. True by default.
+            not stop the queue processor, and CTRL-C stops it, which REBOUND takes over in a process which
+            integrated. True by default.
         log_file: [str] Path to the log file, to which the separate process logs. None by default.
 
     Return:
-        [str] 'done', 'failed', 'queued' if it was queued again while it was solved and stays in the queue,
-            or 'missing' if it is no longer in the queue.
+        [str] 'done', 'failed', or 'missing' if it is no longer in the queue.
     """
 
     queue_dir = os.path.join(root_dir, QUEUE_DIR)
     item_path = os.path.join(queue_dir, file_name)
+    claimed_path = claimedPath(root_dir, file_name)
     attempts_path = item_path + ATTEMPTS_SUFFIX
 
-    # Keep the state of the queued file, to know whether the correlator queued it again during the solve
+    # Take the solution out of the queue
     try:
-        item_stat = os.stat(item_path)
+        os.replace(item_path, claimed_path)
     except OSError:
         return 'missing'
 
@@ -468,9 +503,19 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
             except Exception:
                 result = ('failed', traceback.format_exc())
 
-    # A stop by the operator does not count as a solve
+        # Move the solution into the dated tree
+        if result[0] == 'done':
+            _, label, runtime, work_dir, out_dir = result
+            try:
+                replaceDir(work_dir, out_dir)
+            except OSError:
+                result = ('failed', traceback.format_exc())
+
+    # A stop by the operator does not count as a solve, and the solution goes back into the queue unless the
+    #   object was queued again
     except KeyboardInterrupt:
         writeFileAtomic(attempts_path, "{:d}\n".format(attempts))
+        releaseClaims(root_dir)
         raise
 
     if result[0] == 'failed':
@@ -479,25 +524,7 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
         moveQueueItem(root_dir, file_name, FAILED_DIR, error_text=result[1])
         return 'failed'
 
-    _, label, runtime, out_dir = result
     log.info("{:s}: {:s}, solved in {:.0f} s, written to {:s}".format(file_name, label, runtime, out_dir))
-
-    # A solution queued again during the solve is solved again in the next pass
-    try:
-        new_stat = os.stat(item_path)
-    except OSError:
-        new_stat = None
-
-    if (new_stat is not None) and ((new_stat.st_mtime_ns, new_stat.st_size) \
-            != (item_stat.st_mtime_ns, item_stat.st_size)):
-        log.info("{:s} was queued again during the solve, it stays in the queue".format(file_name))
-        os.remove(attempts_path)
-        return 'queued'
-
-    if new_stat is None:
-        log.warning("{:s} was taken out of the queue during the solve".format(file_name))
-        return 'missing'
-
     moveQueueItem(root_dir, file_name, DONE_DIR)
 
     return 'done'
@@ -522,11 +549,14 @@ def processQueue(root_dir, solver_kwargs=None, plots=True, max_attempts=MAX_ATTE
         [dict] Number of solutions by the result of solveQueueItem().
     """
 
+    # Put back the solutions of a stopped pass, as only this process solves the queue
+    releaseClaims(root_dir)
+
     items = queueItems(root_dir)
     log.info("{:d} objects in the geocentric queue {:s}".format(len(items), os.path.join(root_dir, \
         QUEUE_DIR)))
 
-    counts = {'done': 0, 'failed': 0, 'queued': 0, 'missing': 0}
+    counts = {'done': 0, 'failed': 0, 'missing': 0}
     for i, file_name in enumerate(items):
         log.info("Solving {:s} ({:d}/{:d})...".format(file_name, i + 1, len(items)))
         result = solveQueueItem(root_dir, file_name, solver_kwargs=solver_kwargs, plots=plots, \
@@ -534,8 +564,7 @@ def processQueue(root_dir, solver_kwargs=None, plots=True, max_attempts=MAX_ATTE
         counts[result] += 1
 
     if items:
-        log.info("Queue pass done: {:d} solved, {:d} failed, {:d} queued again".format(counts['done'], \
-            counts['failed'], counts['queued']))
+        log.info("Queue pass done: {:d} solved, {:d} failed".format(counts['done'], counts['failed']))
 
     return counts
 
@@ -552,14 +581,15 @@ def aggregateSolutions(root_dir, plots=True):
         plots: [bool] Save the plots. True by default.
 
     Return:
-        [bool] True if the summaries were written.
+        [bool] False if the rebuild failed, True if the summaries were written or there is nothing to
+            summarise yet.
     """
 
     from wmpl.Trajectory.GeocentricAggregate import aggregate
 
     # Nothing to summarise before the first solution
     if not os.path.isdir(os.path.join(root_dir, TRAJECTORIES_DIR)):
-        return False
+        return True
 
     try:
         return aggregate(root_dir, plots=plots) is not None
@@ -567,23 +597,6 @@ def aggregateSolutions(root_dir, plots=True):
     except Exception:
         log.warning("The geocentric summaries could not be written:\n{:s}".format(traceback.format_exc()))
         return False
-
-
-
-def cleanWorkDir(root_dir):
-    """ Delete the solutions left half written in the work folder by a stopped queue processor. Call it only
-        while holding the lock of the queue.
-
-    Arguments:
-        root_dir: [str] Root folder of the geocentric pipeline.
-    """
-
-    work_dir = os.path.join(root_dir, QUEUE_DIR, WORK_DIR)
-    if not os.path.isdir(work_dir):
-        return
-
-    for dir_name in os.listdir(work_dir):
-        shutil.rmtree(os.path.join(work_dir, dir_name), ignore_errors=True)
 
 
 
@@ -724,9 +737,6 @@ if __name__ == "__main__":
 
     log.info("Geocentric queue processor, root folder {:s}, log {:s}".format(root_dir, log_file))
 
-    # Nothing else writes to the work folder while the lock is held
-    geo_correlate.cleanWorkDir(root_dir)
-
     # Options of the geocentric solver, its defaults unless given
     solver_kwargs = {'cores': cml_args.cores, 'density_shape_mc': not cml_args.nodensitymc}
     if cml_args.mcruns is not None:
@@ -734,7 +744,8 @@ if __name__ == "__main__":
     if cml_args.densityruns is not None:
         solver_kwargs['mc_runs_density'] = cml_args.densityruns
 
-    first_pass = True
+    # Rebuild the summaries at the start, and until a rebuild succeeds after the solutions changed
+    aggregate_pending = not cml_args.noaggregate
     try:
         while True:
 
@@ -746,17 +757,18 @@ if __name__ == "__main__":
                     counts = geo_correlate.processQueue(root_dir, solver_kwargs=solver_kwargs, \
                         plots=(not cml_args.noplots), log_file=log_file)
 
-                    # Rebuild the summaries after a pass which changed the solutions, and at the start
-                    if (not cml_args.noaggregate) and (first_pass or counts['done'] or counts['failed']):
-                        geo_correlate.aggregateSolutions(root_dir, plots=(not cml_args.noplots))
+                    if (not cml_args.noaggregate) and (counts['done'] or counts['failed']):
+                        aggregate_pending = True
+
+                    if aggregate_pending:
+                        aggregate_pending = not geo_correlate.aggregateSolutions(root_dir, \
+                            plots=(not cml_args.noplots))
 
             # An error of the file system stops the pass, and the next pass tries again in the auto mode
             except Exception:
                 log.warning("The pass of the queue stopped on an error:\n{:s}".format(traceback.format_exc()))
                 if not cml_args.auto:
                     sys.exit(1)
-
-            first_pass = False
 
             if not cml_args.auto:
                 break

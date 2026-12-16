@@ -7,6 +7,7 @@ import gzip
 import json
 import logging
 import logging.handlers
+import multiprocessing
 import ntpath
 import os
 import posixpath
@@ -19,7 +20,7 @@ import pytest
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, jsonValues, reportVersion, temporaryPath, urlPath, \
-    writeFileAtomic, replaceDir, LogStream, initRotatingLog
+    writeFileAtomic, replaceDir, LogStream, initRotatingLog, stopProcess
 
 
 
@@ -602,3 +603,14 @@ def testInitRotatingLogDeletesOldLogsOfItsPrefix(tmp_path):
 
     assert sorted(os.listdir(log_dir)) == sorted(["correlate_rms_20261201_000000.log", \
         os.path.basename(log_file)])
+
+
+
+def testStopProcessStopsTheProcess():
+    """ A running process is stopped. """
+
+    proc = multiprocessing.get_context('spawn').Process(target=time.sleep, args=(60.0, ))
+    proc.start()
+
+    stopProcess(proc, timeout=10.0)
+    assert not proc.is_alive()
