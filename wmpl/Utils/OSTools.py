@@ -869,6 +869,18 @@ class LogStream(object):
 
 
 
+def logFormatter():
+    """ The format of the log lines of the correlator and of the jobs next to it.
+
+    Return:
+        [Formatter] The formatter.
+    """
+
+    return logging.Formatter(fmt='%(asctime)s-%(levelname)-5s-%(module)-15s:%(lineno)-5d- %(message)s', \
+        datefmt='%Y/%m/%d %H:%M:%S')
+
+
+
 def initRotatingLog(logger, log_dir, prefix, keep_days):
     """ Log to a file which is rotated at midnight and compressed, and to the terminal, as the correlator does.
         The log files of the prefix older than the given number of days are deleted.
@@ -885,9 +897,7 @@ def initRotatingLog(logger, log_dir, prefix, keep_days):
 
     mkdirP(log_dir)
 
-    log_formatter = logging.Formatter( \
-        fmt='%(asctime)s-%(levelname)-5s-%(module)-15s:%(lineno)-5d- %(message)s', \
-        datefmt='%Y/%m/%d %H:%M:%S')
+    log_formatter = logFormatter()
 
     # Delete the old logs, and compress the rotated ones in the background
     _, _, logs_to_compress = cleanOldFiles(log_dir, "{:s}_*.log*".format(prefix), keep_days, \

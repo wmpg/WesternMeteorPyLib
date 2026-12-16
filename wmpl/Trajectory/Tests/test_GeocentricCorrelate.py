@@ -20,8 +20,8 @@ import pytest
 import wmpl.Trajectory.GeocentricTrajectory as GeocentricModule
 from wmpl.Trajectory.GeocentricAggregate import SUMMARY_DIR
 from wmpl.Trajectory.GeocentricCorrelate import ATTEMPTS_SUFFIX, DONE_DIR, ERROR_SUFFIX, FAILED_DIR, \
-    LOCK_FILE, MAX_ATTEMPTS, QUEUE_DIR, aggregateSolutions, lockQueue, processQueue, queueItems, queueName, \
-    queueTrajectory, solutionDir, solveQueueItem
+    LOCK_FILE, MAX_ATTEMPTS, QUEUE_DIR, aggregateSolutions, cleanWorkDir, lockQueue, processQueue, queueItems, \
+    queueName, queueTrajectory, solutionDir, solveQueueItem
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.OSTools import unlockFileProcess
 from wmpl.Utils.Pickling import savePickle
@@ -135,7 +135,7 @@ def testQueuedSolutionIsSolvedIntoTheDatedTree(tmp_path, fakeSolver):
     traj = _queuedTraj()
     queueTrajectory(traj, root)
 
-    counts = processQueue(root, solver_kwargs={'cores': 2})
+    counts = processQueue(root, solver_kwargs={'cores': 2}, separate_process=False)
     assert counts['done'] == 1
 
     out_dir = solutionDir(root, traj)
@@ -149,7 +149,7 @@ def testQueuedSolutionIsSolvedIntoTheDatedTree(tmp_path, fakeSolver):
     # Solved again, the new solution replaces the old one, and nothing is left in the work folder
     fakeSolver.text = "second"
     queueTrajectory(traj, root)
-    assert solveQueueItem(root, queueName(traj)) == 'done'
+    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'done'
     with open(os.path.join(out_dir, "20261203_050000_geocentric_report.txt")) as f:
         assert f.read() == "second"
     assert os.listdir(os.path.join(root, QUEUE_DIR, "work")) == []
@@ -168,7 +168,7 @@ def testFailedSolveMovesToTheFailedOnes(tmp_path, fakeSolver):
     traj = _queuedTraj()
     queueTrajectory(traj, root)
 
-    assert solveQueueItem(root, queueName(traj)) == 'failed'
+    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'failed'
     failed_dir = os.path.join(root, QUEUE_DIR, FAILED_DIR)
     assert os.path.isfile(os.path.join(failed_dir, queueName(traj)))
     with open(os.path.join(failed_dir, queueName(traj) + ERROR_SUFFIX)) as f:
@@ -194,7 +194,7 @@ def testStoppedSolveStaysQueued(tmp_path, fakeSolver):
     attempts_path = os.path.join(root, QUEUE_DIR, queueName(traj) + ATTEMPTS_SUFFIX)
 
     with pytest.raises(KeyboardInterrupt):
-        solveQueueItem(root, queueName(traj))
+        solveQueueItem(root, queueName(traj), separate_process=False)
 
     assert queueItems(root) == [queueName(traj)]
     with open(attempts_path) as f:
@@ -204,14 +204,14 @@ def testStoppedSolveStaysQueued(tmp_path, fakeSolver):
     fakeSolver.action = staticmethod(_noAction)
     with open(attempts_path, 'w') as f:
         f.write("{:d}\n".format(MAX_ATTEMPTS - 1))
-    assert solveQueueItem(root, queueName(traj)) == 'done'
+    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'done'
 
     # After MAX_ATTEMPTS killed solves it fails without a solve
     queueTrajectory(traj, root)
     with open(attempts_path, 'w') as f:
         f.write("{:d}\n".format(MAX_ATTEMPTS))
     fakeSolver.action = staticmethod(_stop)
-    assert solveQueueItem(root, queueName(traj)) == 'failed'
+    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'failed'
     assert os.path.isfile(os.path.join(root, QUEUE_DIR, FAILED_DIR, queueName(traj)))
     assert not os.path.exists(attempts_path)
 
@@ -231,11 +231,35 @@ def testSolutionQueuedAgainDuringTheSolveStaysQueued(tmp_path, fakeSolver):
         queueTrajectory(traj, root)
 
     fakeSolver.action = staticmethod(_requeue)
-    assert solveQueueItem(root, queueName(traj)) == 'queued'
+    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'queued'
     assert queueItems(root) == [queueName(traj)]
 
     fakeSolver.action = staticmethod(_noAction)
-    assert solveQueueItem(root, queueName(traj)) == 'done'
+    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'done'
+
+
+
+class _ExitOnLoad(object):
+    def __reduce__(self):
+        """ Stop the process which loads the pickle, as a crash of the solver would. """
+
+        return (os._exit, (3, ))
+
+
+
+def testCrashOfTheSolverProcessFailsTheSolution(tmp_path):
+    """ A solve whose process dies without a result is moved to the failed ones, with the exit code, and the
+        queue processor goes on.
+    """
+
+    root = str(tmp_path)
+    queue_dir = os.path.join(root, QUEUE_DIR)
+    savePickle(_ExitOnLoad(), queue_dir, "20261203050000_AbCdE_trajectory.pickle")
+
+    assert solveQueueItem(root, "20261203050000_AbCdE_trajectory.pickle") == 'failed'
+    with open(os.path.join(queue_dir, FAILED_DIR, "20261203050000_AbCdE_trajectory.pickle" \
+        + ERROR_SUFFIX)) as f:
+        assert "exit code 3" in f.read()
 
 
 
@@ -289,3 +313,16 @@ def testNoSummariesBeforeTheFirstSolution(tmp_path):
     root = str(tmp_path)
     assert not aggregateSolutions(root)
     assert not os.path.isdir(os.path.join(root, SUMMARY_DIR))
+
+
+
+def testWorkFolderIsCleanedAtTheStart(tmp_path):
+    """ The solutions left half written by a stopped processor are deleted. """
+
+    root = str(tmp_path)
+    left_dir = os.path.join(root, QUEUE_DIR, "work", "20261203050000_AbCdE.1234")
+    os.makedirs(left_dir)
+    savePickle(_queuedTraj(), left_dir, "half_written.pickle")
+
+    cleanWorkDir(root)
+    assert os.listdir(os.path.join(root, QUEUE_DIR, "work")) == []
