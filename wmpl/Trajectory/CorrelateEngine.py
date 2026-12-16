@@ -2458,6 +2458,9 @@ class TrajectoryCorrelator(object):
 
         log.info('mcmode is {}'.format(mcmodestr))
 
+        # Number of the candidates saved or the trajectories solved in all bins
+        num_done = 0
+
         # Go though all time bins and split the list of observations
         for bin_beg, bin_end in dt_bin_list:
             # Counter for the total number of solved trajectories in this bin
@@ -3035,7 +3038,8 @@ class TrajectoryCorrelator(object):
                         except TypeError:
                             self.dh.saveCandidates(candidate_trajectories, verbose=verbose)
 
-                        return len(candidate_trajectories)
+                        num_done += len(candidate_trajectories)
+                        continue
 
                     else:
                         log.info("-----------------------")
@@ -3386,4 +3390,6 @@ class TrajectoryCorrelator(object):
             log.info("SOLVING RUN DONE!")
             log.info("-----------------")
 
-            return sum(outcomes)
+            num_done += sum(outcomes)
+
+        return num_done
