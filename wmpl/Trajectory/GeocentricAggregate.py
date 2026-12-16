@@ -25,6 +25,7 @@ import datetime
 import html
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -1078,13 +1079,14 @@ def indexHtml(rows, summary_files, root_link="..", plot_files=None):
     Keyword arguments:
         root_link: [str] Path of the root folder relative to the folder of the page, to which the paths of the
             reports are joined. ".." by default, for the summary folder under the root.
-        plot_files: [list] The names of the plots which exist. None by default, in which case all are listed.
+        plot_files: [list] The names of the plots of this rebuild. None by default, in which case all are
+            listed.
 
     Return:
         [str] The page.
     """
 
-    link = html.escape(root_link)
+    link = urlPath(root_link)
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     lines = ["<!DOCTYPE html>", "<html><head><meta charset=\"utf-8\">", \
         "<title>Geocentric solutions (private)</title>", \
@@ -1245,16 +1247,18 @@ def aggregate(root_dir, summary_dir=None, plots=True, verbose=True):
         return None
 
     files = writeSummaries(rows, summary_dir)
+
     # The links to the reports from the summary folder
     root_link = os.path.relpath(root_dir, summary_dir).replace(os.sep, "/")
 
     writeFileAtomic(os.path.join(summary_dir, CANDIDATES_FILE), candidatesText(rows, root_link=root_link))
 
+    # The index links only the plots of this rebuild, not those left by an earlier one
+    plot_files = []
     if plots:
         savePlots(root_dir, rows, os.path.join(summary_dir, PLOTS_DIR))
+        plot_files = [file_name for file_name, _, _ in PLOTS]
 
-    plot_dir = os.path.join(summary_dir, PLOTS_DIR)
-    plot_files = [file_name for file_name, _, _ in PLOTS if os.path.isfile(os.path.join(plot_dir, file_name))]
     writeFileAtomic(os.path.join(summary_dir, INDEX_FILE), indexHtml(rows, files, root_link=root_link, \
         plot_files=plot_files))
 
@@ -1301,9 +1305,12 @@ if __name__ == "__main__":
     while True:
 
         t_start = time.time()
-        aggregate(cml_args.root_dir, summary_dir=cml_args.output, plots=(not cml_args.skipplots))
+        rows = aggregate(cml_args.root_dir, summary_dir=cml_args.output, plots=(not cml_args.skipplots))
 
+        # A single rebuild which could not scan the solutions fails, while the auto mode tries again later
         if not cml_args.auto:
+            if rows is None:
+                sys.exit(1)
             break
 
         # Wait for the next rebuild

@@ -10,6 +10,8 @@ from __future__ import print_function, division, absolute_import
 import copy
 import glob
 import os
+import subprocess
+import sys
 
 import numpy as np
 
@@ -19,8 +21,8 @@ matplotlib.use('Agg')
 import pytest
 
 from wmpl.Trajectory.GeocentricAggregate import CANDIDATES_FILE, INDEX_FILE, PLOTS, PLOTS_DIR, \
-    ROWS_CACHE_FILE, SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, objectRow, \
-    otherBoundMargin, summaryText
+    ROWS_CACHE_FILE, SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, indexHtml, \
+    objectRow, otherBoundMargin, summaryText
 import wmpl.Trajectory.Trajectory as TrajectoryModule
 from wmpl.Trajectory.GeocentricForces import GM_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
@@ -263,3 +265,48 @@ def testMarginOfTheOtherBoundAtItsOwnDistance(solvedRoot):
     # Not from the escape speed at the distance of the reported state
     reported = geo_traj.nominal['entry']
     assert np.linalg.norm(state['pos']) != np.linalg.norm(reported['pos'])
+
+
+
+def testRebuildWithoutPlotsLinksNoOldPlots(solvedRoot, tmp_path):
+    """ A rebuild without plots does not link the plots left by an earlier rebuild, which may no longer match
+        the objects.
+    """
+
+    output = str(tmp_path/"published")
+    aggregate(solvedRoot, summary_dir=output, verbose=False)
+    with open(os.path.join(output, INDEX_FILE)) as f:
+        assert "<img" in f.read()
+
+    aggregate(solvedRoot, summary_dir=output, plots=False, verbose=False)
+    with open(os.path.join(output, INDEX_FILE)) as f:
+        assert "<img" not in f.read()
+
+
+
+def testLinksEncodeTheRootPrefix(solvedRoot):
+    """ The prefix of the links to the root folder is encoded as a URL too, so a folder named with '#' does
+        not cut the links.
+    """
+
+    rows = aggregate(solvedRoot, plots=False, verbose=False)
+    page = indexHtml(rows, [], root_link="../archive#1")
+
+    assert "../archive%231/" in page
+    assert "archive#1" not in page
+
+
+
+def testFailedSingleRebuildExitsWithAnError(tmp_path):
+    """ A single rebuild from the command line which cannot scan the solutions exits with an error status. """
+
+    # The copy of WMPL being tested
+    import wmpl
+    code_dir = os.path.dirname(os.path.dirname(os.path.abspath(wmpl.__file__)))
+
+    result = subprocess.run([sys.executable, "-m", "wmpl.Trajectory.GeocentricAggregate", \
+        str(tmp_path/"missing"), "--skipplots"], cwd=code_dir, stdout=subprocess.PIPE, \
+        stderr=subprocess.DEVNULL, universal_newlines=True)
+
+    assert "could not be scanned" in result.stdout
+    assert result.returncode != 0
