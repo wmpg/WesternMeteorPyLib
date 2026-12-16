@@ -5152,6 +5152,41 @@ def testExplicitTimeRangeLimitsTheLoadedCandidates(tmp_path):
 
 
 
+def testTimeRangeUsesTheEarliestRetainedDetection(tmp_path):
+    """ A candidate whose shared reference time belongs to an observation removed from it, before the
+        beginning of the time range, is loaded when its retained detections are inside the range.
+    """
+
+    base = str(tmp_path)
+    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
+
+    # The reference time is before midnight, the retained detections are after it
+    dt_beg = datetime.datetime(2026, 12, 10, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    dt_end = datetime.datetime(2026, 12, 11, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    cand_id = '20261210_000000_100000_CA_12345673'
+    jdt = datetime2JD(dt_beg - datetime.timedelta(seconds=0.2))
+    obs_list = []
+    for i, code in enumerate(['CA0001', 'CA0002']):
+        obs_id = '{:s}_{:s}'.format(code, cand_id)
+        ref_dt = dt_beg + datetime.timedelta(seconds=0.1*(i + 1))
+        obs_list.append((types.SimpleNamespace(jdt_ref=jdt, id=obs_id), \
+            types.SimpleNamespace(station_code=code, id=obs_id, reference_dt=ref_dt), None))
+    savePickle(obs_list, dh.candidate_dir, cand_id + '.pickle')
+
+    # The candidate is loaded for a time range beginning at midnight
+    dh.auto_mode = None
+    dh.dt_range = [dt_beg, dt_end]
+    loaded = dh.loadCandidates()
+
+    assert len(loaded) == 1
+    assert dh.loaded_cand_files == {0: cand_id + '.pickle'}
+
+    dh.trajectory_db.closeTrajDatabase()
+    dh.observations_db.closeObsDatabase()
+    dh.candidate_db.closeCandDatabase()
+
+
+
 def testSolverAndCandidateFinderDoNotSolveACandidateTwice(tmp_path):
     """ When a solver takes a candidate file before the candidate finder has written its row, the finder's
         later row does not release the claim, and the candidate is not loaded a second time.

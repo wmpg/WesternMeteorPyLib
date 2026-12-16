@@ -2991,12 +2991,22 @@ class RMSDataHandle(object):
                     log.info('empty candidate {}'.format(fil))
                     continue
 
-                # Check the date of the event here to make sure its inside the window, using the beginning of
-                #   the window only outside the auto mode, which also solves the older queued candidates
+                # Take the time of the earliest retained detection, as the candidate ID does, as the shared
+                #   reference time may belong to an observation removed from the candidate
                 pickle_dt = jd2Date(obs_list[0][0].jdt_ref, \
                     dt_obj=True).replace(tzinfo=datetime.timezone.utc)
+                met_dts = [entry[1].reference_dt for entry in obs_list \
+                    if getattr(entry[1], 'reference_dt', None) is not None]
+                first_dt = pickle_dt
+                if met_dts:
+                    first_dt = min(met_dts)
+                    if first_dt.tzinfo is None:
+                        first_dt = first_dt.replace(tzinfo=datetime.timezone.utc)
+
+                # Check the date of the event here to make sure its inside the window, using the beginning of
+                #   the window only outside the auto mode, which also solves the older queued candidates
                 if self.dt_range and ((pickle_dt > self.dt_range[1]) \
-                    or ((not self.auto_mode) and (pickle_dt < self.dt_range[0]))):
+                    or ((not self.auto_mode) and (first_dt < self.dt_range[0]))):
                     log.info('skipping {} as outside date range'.format(fil))
                     continue
 
