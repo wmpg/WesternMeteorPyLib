@@ -35,6 +35,7 @@ from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_JDT_REF, STRAIGHT
     straightMeteorPoints
 from wmpl.Utils.Math import angleBetweenVectors
 from wmpl.Utils.Pickling import savePickle
+from wmpl.Utils.Tests.OptionalModules import requires_astropy
 from wmpl.Utils.TrajConversions import altAz2RADec_vect, geo2Cartesian
 
 
@@ -448,13 +449,14 @@ def testCorrelatorCorrects():
 
 
 
+@requires_astropy
 def testECSVHeaderIsRead(tmp_path):
     """ The ECSV reader keeps the scale of Bennett's formula with which RMS removed the refraction of a star
         (CroatianMeteorNetwork/RMS#1239), takes a YAML null as not given, gives None for a file which does not
         say it, and saveECSV writes it back.
     """
 
-    QTable = pytest.importorskip("astropy.table").QTable
+    from astropy.table import QTable
     from wmpl.Formats.ECSV import loadECSVs, saveECSV
 
     meta = {'obs_latitude': 45.0, 'obs_longitude': 15.0, 'obs_elevation': 300.0, 'camera_id': 'XX0001'}

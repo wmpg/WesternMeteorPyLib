@@ -15,6 +15,7 @@ from wmpl.Trajectory.GeocentricTrajectory import CAPTURE_FLAG, HILL_RADIUS_EARTH
     crossesMoon, earlierUnbound, encounterStatistics, insideMoon, moonEncounter, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, moonState, \
     observeReentry, propagatorFit
+from wmpl.Utils.Tests.OptionalModules import requires_rebound
 from wmpl.Utils.TrajConversions import geodeticHeight, jd2DynamicalTimeJDArray
 
 
@@ -138,6 +139,7 @@ def testLunarCrossingBetweenStoredStatesIsFound():
 
 
 
+@requires_rebound
 def testFlybyOfTheMoonIsAFlaggedCloseEncounter():
     """ An object which passed 20 000 km from the centre of the Moon is flagged as a close encounter, not as
         an intersection, with the closest approach of its forward path and the time of it.
@@ -168,6 +170,7 @@ def testFlybyOfTheMoonIsAFlaggedCloseEncounter():
 
 
 
+@requires_rebound
 def testLunarEjectaIntersectTheMoon():
     """ An object launched from just above the surface of the Moon toward the Earth is found to intersect the
         Moon, with the backward path stopped at its surface at the time of the launch.
@@ -194,6 +197,7 @@ def testLunarEjectaIntersectTheMoon():
 
 
 
+@requires_rebound
 def testDecayingObjectHasNoCloseEncounter():
     """ A satellite decaying from a low orbit is not flagged, in the nominal solution and in the Monte Carlo
         runs, and its search stops after one revolution or at the atmosphere.
@@ -230,6 +234,7 @@ def testDecayingObjectHasNoCloseEncounter():
 
 
 
+@requires_rebound
 def testSearchGoesThroughPassagesAboveTheSurvivalHeight():
     """ The search for close encounters goes on through an earlier perigee passage through the upper air
         which stays above the survival height, as for an orbit with the perigee at 100 km, and stops at one

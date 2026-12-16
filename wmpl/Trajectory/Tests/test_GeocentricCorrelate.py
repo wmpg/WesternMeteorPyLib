@@ -27,6 +27,7 @@ from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observ
 from wmpl.Utils.OSTools import unlockFileProcess
 from wmpl.Utils.Pickling import savePickle
 from wmpl.Utils.Tests.LockTestHelpers import holdLock, wmplEnv
+from wmpl.Utils.Tests.OptionalModules import requires_rebound
 
 
 
@@ -297,6 +298,7 @@ def testOnlyOneProcessorRunsOnAQueue(tmp_path):
 
 
 
+@requires_rebound
 def testQueuedObjectIsSolvedAndSummarised(tmp_path):
     """ A synthetic slow meteor below the escape speed, queued as the correlator does, is solved by the
         geocentric solver into the dated tree, and the summaries list it.

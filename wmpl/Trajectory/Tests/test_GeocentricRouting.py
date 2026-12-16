@@ -16,6 +16,7 @@ from wmpl.Trajectory.GeocentricTrajectory import EXTRAPOLATION_MAX_LENGTH, Geoce
     GeocentricTrajectory, extrapolationUncertain, losComponents, observedTimes, routingDecision, \
     stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
+from wmpl.Utils.Tests.OptionalModules import requires_rebound
 
 
 # Julian date of the tests
@@ -61,6 +62,7 @@ def solvedTrajectory(**kwargs):
 
 
 
+@requires_rebound
 def testFitWithoutTimingOffsets():
     """ All drag models are fitted with the timing offsets held, and a tight clock prior keeps the fitted
         offsets close to zero.
@@ -76,6 +78,7 @@ def testFitWithoutTimingOffsets():
 
 
 
+@requires_rebound
 def testMonteCarloRunsEndAtTheirOwnLastMeasurement():
     """ The last observed point of each Monte Carlo run is at its own last measurement, with its own fitted
         timing offsets, not at the one of the nominal solution.

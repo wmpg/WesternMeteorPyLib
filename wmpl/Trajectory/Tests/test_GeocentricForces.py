@@ -22,6 +22,7 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, R_EQ_EARTH, Atm
     dragAcceleration, dragAccelerationScalar, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import geocentricElements
 from wmpl.Utils.Math import rotationMatrixZ
+from wmpl.Utils.Tests.OptionalModules import requires_rebound
 from wmpl.Utils.TrajConversions import geodeticHeight, jd2LST, latLon2UnitECEF
 
 
@@ -74,6 +75,7 @@ def testScalarDragMatchesTheVectorOne(atmosphere):
 
 
 
+@requires_rebound
 def testReboundAgreesWithAnIndependentIntegration(atmosphere):
     """ The REBOUND propagation of a re-entry with drag agrees with an independent DOP853 integration of the
         same forces to better than 1 m over 5 minutes.
@@ -100,6 +102,7 @@ def testReboundAgreesWithAnIndependentIntegration(atmosphere):
 
 
 
+@requires_rebound
 def testEnergyAndAngularMomentumAreConservedWithoutDrag():
     """ Without drag and oblateness the energy and the angular momentum of an orbit are conserved, and with J2
         the angular momentum about the axis of the Earth is.
@@ -123,6 +126,7 @@ def testEnergyAndAngularMomentumAreConservedWithoutDrag():
 
 
 
+@requires_rebound
 @pytest.mark.skipif(sys.platform == 'win32', reason="SIGINT cannot be sent to the own process on Windows")
 def testCtrlCRaisesKeyboardInterruptAfterAPropagation():
     """ REBOUND installs its own SIGINT handler during an integration, so check that CTRL-C still raises
@@ -138,6 +142,7 @@ def testCtrlCRaisesKeyboardInterruptAfterAPropagation():
 
 
 
+@requires_rebound
 def testJ2PrecessionOfTheNodeMatchesTheAnalyticRate():
     """ The node of a low orbit drifts at the secular rate of the J2 term, within 2%. """
 
@@ -161,6 +166,7 @@ def testJ2PrecessionOfTheNodeMatchesTheAnalyticRate():
 
 
 
+@requires_rebound
 def testHeightCrossingIsFoundBackward(atmosphere):
     """ Propagating backward from below the entry interface finds the crossing of 122 km. """
 
@@ -235,6 +241,7 @@ def testAlongTrackDistanceOfTheGroundPoints(trackAtmosphere):
 
 
 
+@requires_rebound
 def testFlatAtmosphereAlongTheTrackGivesTheSamePath(trackAtmosphere):
     """ With no change of the density along the track, the profile with a track gives the same density and
         the same propagated path as the profile without one.
@@ -330,6 +337,7 @@ def testCompiledDragForceMatchesThePythonOne(atm_name, request):
 
 
 
+@requires_rebound
 def testZeroBallisticCoefficientGivesTheGravityOnlyPath(atmosphere):
     """ A ballistic coefficient of zero with an air density profile gives the same path as no drag. """
 
