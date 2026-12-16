@@ -112,6 +112,11 @@ def testFlybyOfTheMoonIsAFlaggedCloseEncounter():
     assert abs(encounter['days_before_entry'] - (t_entry - times[k])/86400.0) < 0.01
     assert 1.0 < encounter['rel_speed'] < 2.0
 
+    # The position of the object at the approach is at that distance from the Moon
+    moon_approach, _ = thirdBodyPositions([encounter['jd']])
+    approach = np.linalg.norm(np.array(encounter['position']) - moon_approach[0])
+    assert abs(approach - encounter['min_distance']) < 1.0
+
 
 
 def testLunarEjectaIntersectTheMoon():

@@ -478,8 +478,8 @@ and how long the runs stay within one lunar Hill radius of the nominal path, bey
 determined by the measurements.
 
 In the pickle, `geo_traj.encounter` has the nominal last close encounter, or the closest approach without one
-(`min_distance` in km, `min_lunar_radii`, `min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, `close`,
-`n_close`), the closest approach of the whole path (`closest_lunar_hill`, `closest_days_before_entry`),
+(`min_distance` in km, `min_lunar_radii`, `min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, the
+position of the object then `position`, `close`, `n_close`), the closest approach of the whole path (`closest_lunar_hill`, `closest_days_before_entry`),
 `intersects`, `span_days`, `end_reason`, `passages`, the bound it is from (`bound`) and the closest approach from
 each bound (`bounds`), and
 `geo_traj.encounter_mc` the Monte Carlo statistics (`close_fraction`, `intersects_fraction`, `min_distance` as the

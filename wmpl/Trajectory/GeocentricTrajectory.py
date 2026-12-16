@@ -1796,14 +1796,14 @@ def refineApproach(prop, jd_ref, times, positions, velocities, i):
         i: [int] Index of the closest stored point.
 
     Return:
-        (distance, jd, rel_speed): The distance from the centre of the Moon (km), the Julian date and the
-            speed relative to the Moon (km/s).
+        (distance, jd, rel_speed, pos): The distance from the centre of the Moon (km), the Julian date, the
+            speed relative to the Moon (km/s) and the position of the object (km, ECI of date).
     """
 
     moon, _ = thirdBodyPositionsFast(jd_ref + times[i:i + 1]/86400.0)
     distance = float(np.linalg.norm(positions[i] - moon[0]))
     jd = jd_ref + times[i]/86400.0
-    vel = velocities[i]
+    pos, vel = positions[i], velocities[i]
 
     i_beg = min(i + ENCOUNTER_REFINE_STEPS, len(times) - 1)
     i_end = max(i - ENCOUNTER_REFINE_STEPS, 0)
@@ -1818,14 +1818,14 @@ def refineApproach(prop, jd_ref, times, positions, velocities, i):
         if fine_dist[k] < distance:
             distance = float(fine_dist[k])
             jd = jd_ref + fine_t[k]/86400.0
-            vel = fine_vel[k]
+            pos, vel = fine_pos[k], fine_vel[k]
 
     # Velocity of the Moon by differences of its positions one second apart
     moon_before, _ = thirdBodyPositions([jd - 1.0/86400.0])
     moon_after, _ = thirdBodyPositions([jd + 1.0/86400.0])
     moon_vel = (moon_after[0] - moon_before[0])/2.0
 
-    return distance, jd, float(np.linalg.norm(vel - moon_vel))
+    return distance, jd, float(np.linalg.norm(vel - moon_vel)), [float(x) for x in pos]
 
 
 
@@ -1856,8 +1856,9 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     Return:
         [dict] The reported approach: the distance from the centre of the Moon 'min_distance' (km), in lunar
             radii 'min_lunar_radii' and lunar Hill radii 'min_lunar_hill', its Julian date 'jd' and the days
-            before the entry 'days_before_entry', the speed relative to the Moon 'rel_speed' (km/s), whether
-            it is a close encounter 'close' (within ENCOUNTER_N_HILL lunar Hill radii), and the number of the
+            before the entry 'days_before_entry', the speed relative to the Moon 'rel_speed' (km/s), the
+            position of the object then 'position' (km, ECI of date, a list), whether it is a close encounter
+            'close' (within ENCOUNTER_N_HILL lunar Hill radii), and the number of the
             close encounters 'n_close'. The closest approach of the whole path 'closest_lunar_hill' and
             'closest_days_before_entry', and whether the path intersects the Moon 'intersects'. Also the days
             propagated 'span_days', the reason of the stop 'end_reason' ('left_hill', 'atmosphere', 'moon',
@@ -1950,7 +1951,7 @@ def moonEncounter(fit, t_entry, pos_entry, vel_entry, encounter_days=ENCOUNTER_D
     if i_report != i_closest:
         reported = refineApproach(prop, jd_ref, times, positions, velocities, i_report)
 
-    out = {'min_distance': reported[0], 'jd': reported[1], 'rel_speed': reported[2]}
+    out = {'min_distance': reported[0], 'jd': reported[1], 'rel_speed': reported[2], 'position': reported[3]}
     out['days_before_entry'] = float(t_entry/86400.0 + jd_ref - out['jd'])
     out['min_lunar_radii'] = out['min_distance']/MOON_RADIUS
     out['min_lunar_hill'] = out['min_distance']/LUNAR_HILL_RADIUS
