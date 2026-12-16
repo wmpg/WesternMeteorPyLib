@@ -6,6 +6,8 @@ import datetime
 import glob
 import gzip
 import html
+import logging
+import logging.handlers
 import os
 import pathlib
 import sys
@@ -797,6 +799,123 @@ def jsonValues(obj):
         return obj.item()
 
     return obj
+
+
+
+def replaceDir(src_dir, dst_dir):
+    """ Move a complete folder into place, replacing the folder there, so a reader never sees it half written.
+        The old folder is first renamed next to the new one, as <src_dir>.old, and deleted after the new one
+        took its place. Both folders must be on the same file system.
+
+    Arguments:
+        src_dir: [str] Path to the new folder.
+        dst_dir: [str] Path the folder is moved to.
+    """
+
+    mkdirP(os.path.dirname(dst_dir))
+
+    # Move the old folder out of the way, next to the new one
+    old_dir = None
+    if os.path.isdir(dst_dir):
+        old_dir = src_dir + ".old"
+        if os.path.isdir(old_dir):
+            shutil.rmtree(old_dir)
+
+        os.rename(dst_dir, old_dir)
+
+    os.rename(src_dir, dst_dir)
+
+    if old_dir is not None:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+
+class LogStream(object):
+    def __init__(self, logger, level=logging.INFO):
+        """ A file-like object which writes each line given to it to a logger, so the printed progress of a
+            function can be redirected into the log with contextlib.redirect_stdout().
+
+        Arguments:
+            logger: [Logger] The logger.
+
+        Keyword arguments:
+            level: [int] Logging level of the lines. logging.INFO by default.
+        """
+
+        self.logger = logger
+        self.level = level
+        self.buffer = ""
+
+
+    def write(self, text):
+        """ Log every complete line of the text, and keep the rest until it is completed. """
+
+        self.buffer += text
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            if line.strip():
+                self.logger.log(self.level, line.rstrip())
+
+        return len(text)
+
+
+    def flush(self):
+        """ Log the incomplete line which is left. """
+
+        if self.buffer.strip():
+            self.logger.log(self.level, self.buffer.rstrip())
+
+        self.buffer = ""
+
+
+
+def initRotatingLog(logger, log_dir, prefix, keep_days):
+    """ Log to a file which is rotated at midnight and compressed, and to the terminal, as the correlator does.
+        The log files of the prefix older than the given number of days are deleted.
+
+    Arguments:
+        logger: [Logger] The logger.
+        log_dir: [str] Folder of the log files.
+        prefix: [str] Beginning of the names of the log files, which are <prefix>_YYYYMMDD_hhmmss.log.
+        keep_days: [float] Age of the log files which are deleted (days).
+
+    Return:
+        [str] Path to the log file.
+    """
+
+    mkdirP(log_dir)
+
+    log_formatter = logging.Formatter( \
+        fmt='%(asctime)s-%(levelname)-5s-%(module)-15s:%(lineno)-5d- %(message)s', \
+        datefmt='%Y/%m/%d %H:%M:%S')
+
+    # Delete the old logs, and compress the rotated ones in the background
+    _, _, logs_to_compress = cleanOldFiles(log_dir, "{:s}_*.log*".format(prefix), keep_days, \
+        compress_pattern="{:s}_*.log.????-??-??".format(prefix))
+    cleanOldFiles(log_dir, ".{:s}_*.gz.part*".format(prefix), 1)
+    if logs_to_compress:
+        threading.Thread(target=gzipFiles, args=(logs_to_compress,), daemon=True).start()
+
+    def _rotate(source, dest):
+        gzipRotator(source, dest)
+        cleanOldFiles(log_dir, "{:s}_*.log*".format(prefix), keep_days)
+
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file = os.path.join(log_dir, "{:s}_{:s}.log".format(prefix, timestamp))
+
+    # Rotate the log at midnight and compress the rotated file
+    file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when="midnight")
+    file_handler.namer = gzipNamer
+    file_handler.rotator = _rotate
+    file_handler.setFormatter(log_formatter)
+    logger.addHandler(file_handler)
+
+    # Print to the terminal, on stderr, so the printed output can be redirected to the log
+    console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setFormatter(log_formatter)
+    logger.addHandler(console_handler)
+
+    return log_file
 
 
 

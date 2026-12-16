@@ -19,7 +19,7 @@ import pytest
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, jsonValues, reportVersion, temporaryPath, urlPath, \
-    writeFileAtomic
+    writeFileAtomic, replaceDir, LogStream, initRotatingLog
 
 
 
@@ -519,3 +519,86 @@ def testUrlPathEncodesTheLink():
 
     assert urlPath("a dir#2/report.txt") == "a%20dir%232/report.txt"
     assert urlPath(os.path.join("2024", "report.txt")) == "2024/report.txt"
+
+
+
+def testReplaceDirReplacesTheFolder(tmp_path):
+    """ A folder moved into place replaces the old one with all its files, and nothing is left of the old
+        one.
+    """
+
+    work_dir = str(tmp_path/"work"/"obj")
+    dst_dir = str(tmp_path/"tree"/"2026"/"obj")
+
+    os.makedirs(work_dir)
+    writeFileAtomic(os.path.join(work_dir, "old.txt"), "old\n")
+    replaceDir(work_dir, dst_dir)
+    assert os.listdir(dst_dir) == ["old.txt"]
+    assert not os.path.exists(work_dir)
+
+    os.makedirs(work_dir)
+    writeFileAtomic(os.path.join(work_dir, "new.txt"), "new\n")
+    replaceDir(work_dir, dst_dir)
+    assert os.listdir(dst_dir) == ["new.txt"]
+    assert os.listdir(str(tmp_path/"work")) == []
+
+
+
+def testLogStreamLogsCompleteLines():
+    """ The printed text goes to the logger line by line, and the last incomplete line when flushed. """
+
+    records = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    logger = logging.getLogger("test_log_stream")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    handler = _ListHandler()
+    logger.addHandler(handler)
+
+    try:
+        stream = LogStream(logger)
+        stream.write("Fitting the drag")
+        stream.write(" models...\n\nDone in 1.0 s\nlast")
+        assert records == ["Fitting the drag models...", "Done in 1.0 s"]
+
+        stream.flush()
+        assert records[-1] == "last"
+
+    finally:
+        logger.removeHandler(handler)
+
+
+
+def testInitRotatingLogDeletesOldLogsOfItsPrefix(tmp_path):
+    """ The rotating log is written to a new file, and the logs of the same prefix older than the given age
+        are deleted, while those of other prefixes are kept.
+    """
+
+    log_dir = str(tmp_path)
+    old_time = time.time() - 10*86400
+    for file_name in ["geo_20261201_000000.log", "correlate_rms_20261201_000000.log"]:
+        writeFileAtomic(os.path.join(log_dir, file_name), "old\n")
+        os.utime(os.path.join(log_dir, file_name), (old_time, old_time))
+
+    logger = logging.getLogger("test_init_rotating_log")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    try:
+        log_file = initRotatingLog(logger, log_dir, "geo", 7)
+        logger.info("started")
+
+    finally:
+        for handler in logger.handlers[:]:
+            handler.close()
+            logger.removeHandler(handler)
+
+    with open(log_file) as f:
+        assert "started" in f.read()
+
+    assert sorted(os.listdir(log_dir)) == sorted(["correlate_rms_20261201_000000.log", \
+        os.path.basename(log_file)])
