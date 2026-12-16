@@ -16,8 +16,9 @@ matplotlib.use('Agg')
 
 import pytest
 
-from wmpl.Trajectory.GeocentricAggregate import CANDIDATES_FILE, INDEX_FILE, PLOTS, PLOTS_DIR, ROWS_CACHE_FILE, \
-    SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, objectRow, summaryText
+from wmpl.Trajectory.GeocentricAggregate import CANDIDATES_FILE, INDEX_FILE, PLOTS, PLOTS_DIR, \
+    ROWS_CACHE_FILE, SUMMARY_DIR, TRAJECTORIES_DIR, aggregate, bestCandidates, candidatesText, objectRow, \
+    summaryText, urlPath
 import wmpl.Trajectory.Trajectory as TrajectoryModule
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
@@ -98,13 +99,20 @@ def testSummariesCandidatesPlotsAndIndex(solvedRoot):
 
     assert aggregate(solvedRoot, plots=False, verbose=False) == rows
 
+    # With one day of objects, a summary of yesterday left from before is removed
+    yesterday = os.path.join(summary_dir, "geocentric_summary_yesterday.txt")
+    with open(yesterday, 'w') as f:
+        f.write("stale\n")
+    aggregate(solvedRoot, plots=False, verbose=False)
+    assert not os.path.isfile(yesterday)
+
     # A changed report refreshes the version of the cached row, and a dangling link is skipped
     report_path = os.path.join(solvedRoot, rows[0]['report'])
     with open(report_path) as f:
         report = f.read()
     with open(report_path, 'w') as f:
-        f.write("\n".join([line for line in report.split("\n") if not line.startswith("WMPL version commit")]) \
-            + "\nWMPL version commit: fedcba9876543210\n")
+        kept = [line for line in report.split("\n") if not line.startswith("WMPL version commit")]
+        f.write("\n".join(kept) + "\nWMPL version commit: fedcba9876543210\n")
     link = os.path.join(os.path.dirname(report_path), "missing_geocentric_trajectory.pickle")
     os.symlink(os.path.join(os.path.dirname(report_path), "nowhere.pickle"), link)
     try:
@@ -133,7 +141,9 @@ def testSummaryColumnsAreAligned(solvedRoot):
 
 
 def testObjectWithoutTrajectoryIdentifierIsNamedByItsFolder(solvedRoot):
-    """ The solution of an older trajectory, whose identifier is missing or 'None', is named by its folder. """
+    """ The solution of an older trajectory, whose identifier is missing or 'None', is named by its
+        folder.
+    """
 
     pickle_path = glob.glob(os.path.join(solvedRoot, TRAJECTORIES_DIR, "*", "*", "*", "*", \
         "*_geocentric_trajectory.pickle"))[0]
@@ -188,4 +198,8 @@ def testLinksFromAnotherOutputFolder(solvedRoot, tmp_path):
 
     # Without plots, the index does not link any
     assert "<img" not in index
+
+    # The daily summary is linked, and the paths are encoded as URLs
+    assert "daily/geocentric_summary_daily_" in index
+    assert urlPath("a dir#2/report.txt") == "a%20dir%232/report.txt"
     assert os.path.isfile(os.path.join(output, link))

@@ -26,6 +26,7 @@ import html
 import json
 import os
 import time
+import urllib.parse
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -1038,6 +1039,20 @@ def savePlots(root_dir, rows, plots_dir):
 
 
 
+def urlPath(path):
+    """ A relative path as the link of a page: encoded as a URL, keeping the separators, and escaped for HTML.
+
+    Arguments:
+        path: [str] The path.
+
+    Return:
+        [str] The link.
+    """
+
+    return html.escape(urllib.parse.quote(path.replace(os.sep, "/")))
+
+
+
 def indexHtml(rows, summary_files, root_link="..", plot_files=None):
     """ The static page which links the tally, the summaries, the plots and the reports of the candidates.
 
@@ -1095,7 +1110,7 @@ def indexHtml(rows, summary_files, root_link="..", plot_files=None):
             "<td>{:s}</td><td>{:s}</td><td><a href=\"{:s}/{:s}\">report</a> " \
             "<a href=\"{:s}/{:s}/\">folder</a></td></tr>".format(k + 1, row['utc'][:19], row['class'], \
             html.escape(evidence), speed, apogee, moon, html.escape(",".join(row['stations'])), link, \
-            html.escape(row['report']), link, html.escape(row['dir'])))
+            urlPath(row['report']), link, urlPath(row['dir'])))
     lines.append("</table>")
 
     # The files
@@ -1103,7 +1118,7 @@ def indexHtml(rows, summary_files, root_link="..", plot_files=None):
     lines.append("<li><a href=\"{:s}\">Tally of the classes and the flags, and the best candidates</a></li>" \
         .format(CANDIDATES_FILE))
     for title, path in summary_files:
-        lines.append("<li><a href=\"{:s}\">{:s}</a></li>".format(html.escape(path), html.escape(title)))
+        lines.append("<li><a href=\"{:s}\">{:s}</a></li>".format(urlPath(path), html.escape(title)))
     lines.append("</ul>")
 
     # The plots
@@ -1120,7 +1135,7 @@ def indexHtml(rows, summary_files, root_link="..", plot_files=None):
     for row in rows[::-1]:
         lines.append("<tr><td>{:s}</td><td>{:s}</td><td>{:s}</td><td><a href=\"{:s}/{:s}\">report</a></td>" \
             "</tr>".format(row['utc'][:19], row['class'], html.escape(row['label'][:160]), link, \
-            html.escape(row['report'])))
+            urlPath(row['report'])))
     lines.append("</table></body></html>")
 
     return "\n".join(lines) + "\n"
@@ -1163,15 +1178,19 @@ def writeSummaries(rows, summary_dir):
     days = sorted([key for kind, key, _ in written if kind == DAILY_DIR])
     for name, day in [("latest_daily", days[-1] if days else None), ("yesterday", days[-2] \
         if len(days) > 1 else None)]:
+        file_name = "{:s}_{:s}.txt".format(SUMMARY_PREFIX, name)
+
+        # An alias without a day is removed, so it does not keep the objects of a removed day
         if day is None:
+            if os.path.isfile(os.path.join(summary_dir, file_name)):
+                os.remove(os.path.join(summary_dir, file_name))
             continue
         group = groups[(DAILY_DIR, day)]
-        file_name = "{:s}_{:s}.txt".format(SUMMARY_PREFIX, name)
         writeFileAtomic(os.path.join(summary_dir, file_name), summaryText(group, "{:s}, {:s}".format(name, \
             day)))
         files.append(("{:s} ({:s})".format(name.replace("_", " ").capitalize(), day), file_name))
 
-    for kind, title in [(YEARLY_DIR, "Year"), (MONTHLY_DIR, "Month")]:
+    for kind, title in [(YEARLY_DIR, "Year"), (MONTHLY_DIR, "Month"), (DAILY_DIR, "Day")]:
         for kind_k, key, path in sorted(written, key=lambda x: x[1], reverse=True):
             if kind_k == kind:
                 files.append(("{:s} {:s}".format(title, key), path))

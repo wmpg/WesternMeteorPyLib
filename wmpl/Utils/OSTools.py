@@ -80,13 +80,15 @@ def reportVersion(report_path):
         [str] The first 8 characters of the commit, or "unknown".
     """
 
-    if not os.path.isfile(report_path):
-        return "unknown"
+    # A report which is missing or cannot be read has no known version
+    try:
+        with open(report_path) as f:
+            for line in f:
+                if line.startswith("WMPL version commit:"):
+                    return line.split(":")[1].strip()[:8]
 
-    with open(report_path) as f:
-        for line in f:
-            if line.startswith("WMPL version commit:"):
-                return line.split(":")[1].strip()[:8]
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
 
     return "unknown"
 
