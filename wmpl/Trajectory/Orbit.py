@@ -200,6 +200,18 @@ class Orbit(object):
             self.b = calcLatitudeOfPerihelion(self.peri, self.node, self.i)
 
 
+    def isBound(self):
+        """ Check if the object is bound to the Earth, i.e. its velocity at infinity is below the escape
+            velocity, so it has no geocentric radiant and no heliocentric orbit.
+
+        Return:
+            [bool] True if the object is bound to the Earth.
+        """
+
+        # A finite velocity without a geocentric radiant is below the escape velocity
+        return (self.ra_g is None) and (self.v_inf is not None) and bool(np.isfinite(self.v_inf))
+
+
     def __repr__(self, uncertainties=None, v_init_ht=None):
         """ String to be printed out when the Orbit object is printed. """
 
@@ -368,6 +380,34 @@ class Orbit(object):
 
             out_str += "  IAU No.  = {:>4d}\n".format(shower_no)
             out_str += "  IAU code = {:>4s}\n".format(shower_code)
+
+            # Flag that a geocentric solution is possible if some Monte Carlo runs are bound to the Earth
+            bound_fraction = getattr(uncertainties, 'bound_fraction', None)
+            if bound_fraction:
+                out_str += "Geocentric solution possible: {:.1f}% of MC runs bound (Vinf < Vesc)\n".format( \
+                    100*bound_fraction)
+
+
+        # Write out the velocity of an object bound to the Earth, which has no orbit around the Sun
+        elif self.isBound():
+
+            out_str += "Bound to the Earth (v < v_esc): no heliocentric orbit, solve with " \
+                "wmpl.Trajectory.GeocentricTrajectory\n"
+
+            # Append the pre-atmospheric air-column drag correction to Vinf when applied
+            dv_pre_atm = getattr(self, 'dv_pre_atm', 0.0)
+            if (dv_pre_atm is not None) and (abs(dv_pre_atm) > 0.0):
+                v_inf_corr_str = ' ({:+.4f} km/s pre-atm drag corr)'.format(dv_pre_atm/1000.0)
+            else:
+                v_inf_corr_str = ''
+
+            out_str += "  Vinf   = {:s} km/s{:s}\n".format(valueFormat("{:>9.5f}", self.v_inf, '{:.5f}', \
+                uncertainties, 'v_inf', multi=1.0/1000), v_inf_corr_str)
+
+            # Write out the escape velocity at the reference point, which old orbits do not have
+            v_esc = getattr(self, 'v_esc', None)
+            if v_esc is not None:
+                out_str += "  Vesc   = {:>9.5f} km/s\n".format(v_esc/1000.0)
 
 
         return out_str

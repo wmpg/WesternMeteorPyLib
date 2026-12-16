@@ -11,7 +11,8 @@ import copy
 
 import numpy as np
 
-from wmpl.Trajectory.Trajectory import calcMCUncertainties
+from wmpl.Trajectory.Trajectory import calcCovMatrices, calcMCUncertainties, checkMCTrajectories, \
+    sampleMCVelocities
 from wmpl.Trajectory.Tests.AggregateTestArchive import solvedTrajectory
 
 
@@ -32,6 +33,31 @@ def withoutGeocentricOrbit(traj):
         setattr(traj_below.orbit, name, None)
 
     return traj_below
+
+
+
+def boundRuns(traj, n_runs):
+    """ Copies of a trajectory below the escape velocity, with the apparent radiant and the beginning
+        shifted a little in each, as Monte Carlo runs of an object bound to the Earth.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory with an orbit.
+        n_runs: [int] Number of copies.
+
+    Return:
+        [list] Trajectory objects without a geocentric orbit.
+    """
+
+    traj_list = []
+    for i in range(n_runs):
+
+        traj_below = withoutGeocentricOrbit(traj)
+        traj_below.orbit.last_perihelion = None
+        traj_below.orbit.ra += np.radians(0.01*i)
+        traj_below.state_vect_mini = traj_below.state_vect_mini + np.array([10.0*i, -5.0*i, 2.0*i**2])
+        traj_list.append(traj_below)
+
+    return traj_list
 
 
 
@@ -65,3 +91,77 @@ def testOrbitUncertaintiesAreSkippedWithoutTwoGeocentricOrbits(solvedTrajectory)
 
     assert un.ra_g is None
     assert un.v_init is not None
+
+
+
+def testRunsBelowEscapeAreKeptOnlyIfTheNominalIsBound(solvedTrajectory):
+    """ The runs below the escape velocity are rejected when the nominal solution is unbound, as before, and
+        kept when it is bound. Both are counted.
+    """
+
+    runs = [copy.deepcopy(solvedTrajectory), withoutGeocentricOrbit(solvedTrajectory), \
+        withoutGeocentricOrbit(solvedTrajectory)]
+
+    counts = {'runs': 0, 'bound': 0}
+    kept = checkMCTrajectories(runs, counts=counts)
+    assert kept == [runs[0]]
+    assert counts == {'runs': 3, 'bound': 2}
+
+    kept = checkMCTrajectories(runs, nominal_bound=True)
+    assert kept == runs
+
+
+
+def testSampledVelocitiesBelowEscapeAreCounted(solvedTrajectory):
+    """ The first velocity drawn for each run is counted as below the escape velocity or not, while a run
+        with a geocentric orbit keeps one.
+    """
+
+    np.random.seed(0)
+
+    traj_slow = copy.deepcopy(solvedTrajectory)
+    traj_slow.v_init = 5000.0
+    traj_slow.v_init_stddev = 1.0
+
+    counts = {'runs': 0, 'bound': 0}
+    sampled = sampleMCVelocities([traj_slow, copy.deepcopy(solvedTrajectory)], counts=counts)
+
+    assert counts == {'runs': 2, 'bound': 1}
+    assert all([traj.orbit.ra_g is not None for traj in sampled])
+
+
+
+def testApparentUncertaintiesOfAnObjectBoundToTheEarth(solvedTrajectory):
+    """ The uncertainties of the apparent radiant of an object bound to the Earth come from all runs, while
+        those of the orbit are not computed.
+    """
+
+    traj_list = boundRuns(solvedTrajectory, 3)
+
+    un = calcMCUncertainties(traj_list, traj_list[0], nominal_bound=True)
+
+    assert un.ra > 0
+    assert un.v_inf is not None
+    assert un.ra_g is None
+
+    # Without the nominal solution bound, the apparent radiant needs runs with a geocentric orbit
+    assert calcMCUncertainties(traj_list, traj_list[0]).ra is None
+
+
+
+def testStateVectorCovarianceOfAnObjectBoundToTheEarth(solvedTrajectory):
+    """ The state vector covariance of an object bound to the Earth comes from all runs, and the orbital
+        covariance is not computed.
+    """
+
+    traj_list = boundRuns(solvedTrajectory, 3)
+
+    orbit_cov, state_vect_cov = calcCovMatrices(traj_list, nominal_bound=True)
+
+    assert np.all(orbit_cov == -1)
+    assert np.all(np.isfinite(state_vect_cov))
+    assert state_vect_cov[0, 0] > 0
+
+    # Without the nominal solution bound, the runs without an orbit give no covariance
+    _, state_vect_cov = calcCovMatrices(traj_list)
+    assert np.all(state_vect_cov == -1)

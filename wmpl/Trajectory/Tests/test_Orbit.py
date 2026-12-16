@@ -76,6 +76,28 @@ def testOrbitMatchesAnIndependentComputation():
 
 
 
+class ZeroUncertainties(object):
+    def __init__(self, bound_fraction):
+        """ Stand-in for the Monte Carlo uncertainties, all zero and without confidence intervals, with the
+            given fraction of the runs below the escape velocity.
+
+        Arguments:
+            bound_fraction: [float] Fraction of the Monte Carlo runs below the escape velocity.
+        """
+
+        self.bound_fraction = bound_fraction
+
+
+    def __getattr__(self, name):
+        """ Return a zero uncertainty for every parameter, and no confidence interval. """
+
+        if name.endswith('_ci'):
+            raise AttributeError(name)
+
+        return 0.0
+
+
+
 def _zenithOrbit(v_init, dv_pre_atm=0.0):
     """ Compute the orbit of a meteor with the radiant in the zenith, without the correction for the
         rotation of the Earth, so the velocity at infinity is the given velocity.
@@ -116,7 +138,44 @@ def testEscapeVelocityUsesTheGeocentricGravitationalParameter():
     orbit_above, _ = _zenithOrbit(v_esc + 0.01)
 
     assert orbit_below.ra_g is None
+    assert orbit_below.isBound()
     assert orbit_below.v_esc == pytest.approx(v_esc, rel=1e-12)
 
-    assert orbit_above.ra_g is not None
+    assert not orbit_above.isBound()
     assert orbit_above.v_g == pytest.approx(np.sqrt((v_esc + 0.01)**2 - v_esc**2), rel=1e-6)
+
+
+
+def testReportOfAnObjectBoundToTheEarth():
+    """ Check that the report of an object below the escape velocity gives its velocity at infinity with
+        the pre-atmospheric correction, the escape velocity and says that it is bound to the Earth.
+    """
+
+    orbit, _ = _zenithOrbit(9950.0, dv_pre_atm=50.0)
+    report = orbit.__repr__()
+
+    assert "Bound to the Earth (v < v_esc): no heliocentric orbit, solve with " \
+        "wmpl.Trajectory.GeocentricTrajectory" in report
+    assert "  Vinf   =  10.00000 km/s (+0.0500 km/s pre-atm drag corr)" in report
+    assert "  Vesc   = {:>9.5f} km/s".format(orbit.v_esc/1000) in report
+    assert "Radiant (geocentric, J2000)" not in report
+    assert orbit.isBound()
+
+
+
+def testReportFlagsAPossibleGeocentricSolution():
+    """ Check that the report of a meteor with a heliocentric orbit says that a geocentric solution is
+        possible only if some Monte Carlo runs are below the escape velocity.
+    """
+
+    if not os.path.isfile(config.jpl_ephem_file):
+        pytest.skip("DE430 ephemeris not found: {}".format(config.jpl_ephem_file))
+
+    orbit, _ = _zenithOrbit(11500.0)
+
+    report = orbit.__repr__(uncertainties=ZeroUncertainties(0.25))
+    assert "Geocentric solution possible: 25.0% of MC runs bound (Vinf < Vesc)" in report
+
+    assert "Geocentric solution possible" not in orbit.__repr__(uncertainties=ZeroUncertainties(0.0))
+    assert "Geocentric solution possible" not in orbit.__repr__()
+    assert "Bound to the Earth" not in orbit.__repr__()

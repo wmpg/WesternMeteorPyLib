@@ -2529,17 +2529,25 @@ class MCUncertainties(object):
         self.Tj = None
         self.Tj_ci = None
 
+        # Fraction of the Monte Carlo runs below the escape velocity, which have no heliocentric orbit
+        self.bound_fraction = None
+
 # Preserve compatibility with pickle files generated before the typo fix
 MCUncertanties = MCUncertainties
 
 
 
-def calcMCUncertainties(traj_list, traj_best):
+def calcMCUncertainties(traj_list, traj_best, nominal_bound=False):
     """ Takes a list of trajectory objects and returns the standard deviation of every parameter. 
 
     Arguments:
         traj_list: [list] A list of Trajectory objects, each is the result of an individual Monte Carlo run.
         traj_best: [Trajectory object] Trajectory which is chosen to the be the best of all MC runs.
+
+    Keyword arguments:
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the uncertainties of the
+            apparent radiant come from all runs with an orbit, also the ones below the escape velocity.
+            Otherwise they come only from the runs with a geocentric orbit. False by default.
 
     Return:
         un: [MCUncertainties object] Object containing the uncertainty of every calculated parameter.
@@ -2627,56 +2635,64 @@ def calcMCUncertainties(traj_list, traj_best):
     un.htmin_ele_wgs84_ci = confidenceInterval([traj.htmin_ele_wgs84 for traj in traj_list], un.ci)
 
 
+    # Take the apparent radiant of an object bound to the Earth from all runs with an orbit, also the ones
+    #   below the escape velocity, otherwise only from the runs with a geocentric orbit
+    app_list = [traj for traj in traj_list if (traj.orbit is not None) \
+        and (nominal_bound or (traj.orbit.ra_g is not None))]
+
+    if (traj_best.orbit is not None) and (len(app_list) > 1):
+
+        # Apparent ECI
+        un.ra = scipy.stats.circstd([traj.orbit.ra for traj in app_list])
+        un.ra_ci = confidenceInterval([traj.orbit.ra for traj in app_list], un.ci, angle=True)
+        un.dec = np.std([traj.orbit.dec for traj in app_list])
+        un.dec_ci = confidenceInterval([traj.orbit.dec for traj in app_list], un.ci)
+        un.v_avg = np.std([traj.orbit.v_avg for traj in app_list])
+        un.v_avg_ci = confidenceInterval([traj.orbit.v_avg for traj in app_list], un.ci)
+        un.v_inf = np.std([traj.orbit.v_inf for traj in app_list])
+        un.v_inf_ci = confidenceInterval([traj.orbit.v_inf for traj in app_list], un.ci)
+        un.azimuth_apparent = scipy.stats.circstd([traj.orbit.azimuth_apparent for traj in app_list])
+        un.azimuth_apparent_ci = confidenceInterval([traj.orbit.azimuth_apparent for traj in app_list], \
+            un.ci, angle=True)
+        un.elevation_apparent = np.std([traj.orbit.elevation_apparent for traj in app_list])
+        un.elevation_apparent_ci = confidenceInterval([traj.orbit.elevation_apparent for traj in app_list], \
+            un.ci)
+
+        # Apparent ground-fixed
+        un.ra_norot = scipy.stats.circstd([traj.orbit.ra_norot for traj in app_list])
+        un.ra_norot_ci = confidenceInterval([traj.orbit.ra_norot for traj in app_list], un.ci, angle=True)
+        un.dec_norot = np.std([traj.orbit.dec_norot for traj in app_list])
+        un.dec_norot_ci = confidenceInterval([traj.orbit.dec_norot for traj in app_list], un.ci)
+        un.v_avg_norot = np.std([traj.orbit.v_avg_norot for traj in app_list])
+        un.v_avg_norot_ci = confidenceInterval([traj.orbit.v_avg_norot for traj in app_list], un.ci)
+        un.v_init_norot = np.std([traj.orbit.v_init_norot for traj in app_list])
+        un.v_init_norot_ci = confidenceInterval([traj.orbit.v_init_norot for traj in app_list], un.ci)
+        un.azimuth_apparent_norot = scipy.stats.circstd([traj.orbit.azimuth_apparent_norot for traj \
+            in app_list])
+        un.azimuth_apparent_norot_ci = confidenceInterval([traj.orbit.azimuth_apparent_norot for traj \
+            in app_list], un.ci, angle=True)
+        un.elevation_apparent_norot = np.std([traj.orbit.elevation_apparent_norot for traj in app_list])
+        un.elevation_apparent_norot_ci = confidenceInterval([traj.orbit.elevation_apparent_norot for traj \
+            in app_list], un.ci)
+
+        # Reference point on the meteor trajectory
+        un.lon_ref = scipy.stats.circstd([traj.orbit.lon_ref for traj in app_list])
+        un.lon_ref_ci = confidenceInterval([traj.orbit.lon_ref for traj in app_list], un.ci, angle=True)
+        un.lat_ref = np.std([traj.orbit.lat_ref for traj in app_list])
+        un.lat_ref_ci = confidenceInterval([traj.orbit.lat_ref for traj in app_list], un.ci)
+        un.lat_geocentric = np.std([traj.orbit.lat_geocentric for traj in app_list])
+        un.lat_geocentric_ci = confidenceInterval([traj.orbit.lat_geocentric for traj in app_list], un.ci)
+        un.ht_ref = np.std([traj.orbit.ht_ref for traj in app_list])
+        un.ht_ref_ci = confidenceInterval([traj.orbit.ht_ref for traj in app_list], un.ci)
+        un.ht_ref_wgs84 = np.std([traj.orbit.ht_ref_wgs84 for traj in app_list])
+        un.ht_ref_wgs84_ci = confidenceInterval([traj.orbit.ht_ref_wgs84 for traj in app_list], un.ci)
+
+
     # Take the orbit uncertainties only from the runs with a geocentric orbit, which runs below the escape
     #   velocity do not have
     orb_list = [traj for traj in traj_list if (traj.orbit is not None) and (traj.orbit.ra_g is not None)]
 
     if (traj_best.orbit is not None) and (len(orb_list) > 1):
-
-        # Apparent ECI
-        un.ra = scipy.stats.circstd([traj.orbit.ra for traj in orb_list])
-        un.ra_ci = confidenceInterval([traj.orbit.ra for traj in orb_list], un.ci, angle=True)
-        un.dec = np.std([traj.orbit.dec for traj in orb_list])
-        un.dec_ci = confidenceInterval([traj.orbit.dec for traj in orb_list], un.ci)
-        un.v_avg = np.std([traj.orbit.v_avg for traj in orb_list])
-        un.v_avg_ci = confidenceInterval([traj.orbit.v_avg for traj in orb_list], un.ci)
-        un.v_inf = np.std([traj.orbit.v_inf for traj in orb_list])
-        un.v_inf_ci = confidenceInterval([traj.orbit.v_inf for traj in orb_list], un.ci)
-        un.azimuth_apparent = scipy.stats.circstd([traj.orbit.azimuth_apparent for traj in orb_list])
-        un.azimuth_apparent_ci = confidenceInterval([traj.orbit.azimuth_apparent for traj in orb_list], \
-            un.ci, angle=True)
-        un.elevation_apparent = np.std([traj.orbit.elevation_apparent for traj in orb_list])
-        un.elevation_apparent_ci = confidenceInterval([traj.orbit.elevation_apparent for traj in orb_list], \
-            un.ci)
-
-        # Apparent ground-fixed
-        un.ra_norot = scipy.stats.circstd([traj.orbit.ra_norot for traj in orb_list])
-        un.ra_norot_ci = confidenceInterval([traj.orbit.ra_norot for traj in orb_list], un.ci, angle=True)
-        un.dec_norot = np.std([traj.orbit.dec_norot for traj in orb_list])
-        un.dec_norot_ci = confidenceInterval([traj.orbit.dec_norot for traj in orb_list], un.ci)
-        un.v_avg_norot = np.std([traj.orbit.v_avg_norot for traj in orb_list])
-        un.v_avg_norot_ci = confidenceInterval([traj.orbit.v_avg_norot for traj in orb_list], un.ci)
-        un.v_init_norot = np.std([traj.orbit.v_init_norot for traj in orb_list])
-        un.v_init_norot_ci = confidenceInterval([traj.orbit.v_init_norot for traj in orb_list], un.ci)
-        un.azimuth_apparent_norot = scipy.stats.circstd([traj.orbit.azimuth_apparent_norot for traj \
-            in orb_list])
-        un.azimuth_apparent_norot_ci = confidenceInterval([traj.orbit.azimuth_apparent_norot for traj \
-            in orb_list], un.ci, angle=True)
-        un.elevation_apparent_norot = np.std([traj.orbit.elevation_apparent_norot for traj in orb_list])
-        un.elevation_apparent_norot_ci = confidenceInterval([traj.orbit.elevation_apparent_norot for traj \
-            in orb_list], un.ci)
-
-        # Reference point on the meteor trajectory
-        un.lon_ref = scipy.stats.circstd([traj.orbit.lon_ref for traj in orb_list])
-        un.lon_ref_ci = confidenceInterval([traj.orbit.lon_ref for traj in orb_list], un.ci, angle=True)
-        un.lat_ref = np.std([traj.orbit.lat_ref for traj in orb_list])
-        un.lat_ref_ci = confidenceInterval([traj.orbit.lat_ref for traj in orb_list], un.ci)
-        un.lat_geocentric = np.std([traj.orbit.lat_geocentric for traj in orb_list])
-        un.lat_geocentric_ci = confidenceInterval([traj.orbit.lat_geocentric for traj in orb_list], un.ci)
-        un.ht_ref = np.std([traj.orbit.ht_ref for traj in orb_list])
-        un.ht_ref_ci = confidenceInterval([traj.orbit.ht_ref for traj in orb_list], un.ci)
-        un.ht_ref_wgs84 = np.std([traj.orbit.ht_ref_wgs84 for traj in orb_list])
-        un.ht_ref_wgs84_ci = confidenceInterval([traj.orbit.ht_ref_wgs84 for traj in orb_list], un.ci)
 
         # Geocentric
         un.ra_g = scipy.stats.circstd([traj.orbit.ra_g for traj in orb_list])
@@ -2783,7 +2799,7 @@ def calcMCUncertainties(traj_list, traj_best):
 
 
 
-def calcCovMatrices(mc_traj_list):
+def calcCovMatrices(mc_traj_list, nominal_bound=False):
     """ Calculate the covariance matrix between orbital elements, and initial state vector using all Monte 
         Carlo trajectories. The covariance matrix is weighted by the timing residuals.
 
@@ -2793,44 +2809,66 @@ def calcCovMatrices(mc_traj_list):
     Arguments:
         mc_traj_list: [list] A list of Trajectory objects from Monte Carlo runs.
 
+    Keyword arguments:
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the state vector covariance
+            comes from all runs, which mostly have no heliocentric orbit, and the orbital covariance is not
+            computed. False by default.
 
     Return:
         orbit_cov, state_vect_cov: [tuple of ndarrays] Orbital and initial state vector covariance matrices.
     """
 
-    # Filter out those trajectories for which the last perihelion time could not be estimated
-    mc_traj_list = [traj for traj in mc_traj_list if traj.orbit.last_perihelion is not None]
+    def _timingWeights(traj_list):
+        """ Weights of the runs by their timing residuals, relative to the lowest one. """
 
-    # If there are no good orbits, do not estimate the covariance matrix
-    if not mc_traj_list:
+        # Extract timing residuals
+        timing_res_list = np.array([traj.timing_res for traj in traj_list])
+
+        # Make sure the timing residual is not 0
+        timing_res_list[timing_res_list == 0] = 1e-10
+
+        # Calculate the weights using timing residuals
+        return np.min(timing_res_list)/timing_res_list
+
+
+    # Filter out those trajectories for which the last perihelion time could not be estimated
+    orbit_traj_list = [traj for traj in mc_traj_list if traj.orbit.last_perihelion is not None]
+
+    # The state vector covariance of an object bound to the Earth comes from all runs, as most of them have
+    #   no heliocentric orbit, otherwise from the runs with a good orbit
+    if nominal_bound:
+        state_traj_list = mc_traj_list
+        orbit_traj_list = []
+    else:
+        state_traj_list = orbit_traj_list
+
+    # If there are no good runs, do not estimate the covariance matrix
+    if not state_traj_list:
         return np.zeros((6, 6)) - 1, np.zeros((6, 6)) - 1
 
-    # Extract timing residuals
-    timing_res_list = np.array([traj.timing_res for traj in mc_traj_list])
+    orbit_cov = np.zeros((6, 6)) - 1
+    if orbit_traj_list:
 
-    # Make sure the timing residual is not 0
-    timing_res_list[timing_res_list == 0] = 1e-10
+        weights = _timingWeights(orbit_traj_list)
 
-    # Calculate the weights using timing residuals
-    weights = np.min(timing_res_list)/timing_res_list
+        # Extract orbit elements
+        e_list = np.array([traj.orbit.e for traj in orbit_traj_list])
+        q_list = np.array([traj.orbit.q for traj in orbit_traj_list])
+        tp_list = np.array([datetime2JD(traj.orbit.last_perihelion) for traj in orbit_traj_list])
+        node_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.node for traj in orbit_traj_list])))
+        peri_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.peri for traj in orbit_traj_list])))
+        i_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.i for traj in orbit_traj_list])))
 
-    # Extract orbit elements
-    e_list = np.array([traj.orbit.e for traj in mc_traj_list])
-    q_list = np.array([traj.orbit.q for traj in mc_traj_list])
-    tp_list = np.array([datetime2JD(traj.orbit.last_perihelion) for traj in mc_traj_list])
-    node_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.node for traj in mc_traj_list])))
-    peri_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.peri for traj in mc_traj_list])))
-    i_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.i for traj in mc_traj_list])))
-    
+        # Calculate the orbital covariance (angles in degrees)
+        orbit_input = np.c_[e_list, q_list, tp_list, node_list, peri_list, i_list].T
+        orbit_cov = np.cov(orbit_input, aweights=weights)
 
-    # Calculate the orbital covariance (angles in degrees)
-    orbit_input = np.c_[e_list, q_list, tp_list, node_list, peri_list, i_list].T
-    orbit_cov = np.cov(orbit_input, aweights=weights)
 
+    weights = _timingWeights(state_traj_list)
 
     # Extract initial state vectors
-    state_vect_list = np.array([traj.state_vect_mini for traj in mc_traj_list])
-    initial_vel_vect_list = np.array([traj.v_init*traj.radiant_eci_mini for traj in mc_traj_list])
+    state_vect_list = np.array([traj.state_vect_mini for traj in state_traj_list])
+    initial_vel_vect_list = np.array([traj.v_init*traj.radiant_eci_mini for traj in state_traj_list])
 
     # Calculate initial state vector covariance
     state_vect_input = np.hstack([state_vect_list, initial_vel_vect_list]).T
@@ -2842,7 +2880,7 @@ def calcCovMatrices(mc_traj_list):
 
 
 
-def sampleMCVelocities(traj_list):
+def sampleMCVelocities(traj_list, counts=None):
     """ Sample the initial velocity of every trajectory within the standard deviation of its direct fit,
         and recompute the orbit. Used for the Monte Carlo uncertainties when the timing is not estimated or
         when the drag-coupled solver is used, as line-of-sight noise perturbations only vary the geometry
@@ -2850,6 +2888,12 @@ def sampleMCVelocities(traj_list):
 
     Arguments:
         traj_list: [list] A list of Trajectory objects.
+
+    Keyword arguments:
+        counts: [dict] If given, the number of trajectories with an orbit is added to its 'runs' entry, and
+            the number of them whose first sampled velocity is below the escape velocity to its 'bound'
+            entry. A draw below the escape velocity of a trajectory with a geocentric orbit is sampled again,
+            so the first draw is counted. None by default.
 
     Return:
         [list] A list of copies of the Trajectory objects, with sampled velocities and orbits.
@@ -2870,6 +2914,7 @@ def sampleMCVelocities(traj_list):
         if has_valid_v and has_valid_std:
 
             los_ok = bool(getattr(traj, 'orbit_los_success', traj.los_mini_status))
+            first_draw = True
 
             # Resample if a draw is non-positive or drops a valid orbit below escape velocity
             for _ in range(10):
@@ -2885,6 +2930,12 @@ def sampleMCVelocities(traj_list):
                 orbit_cand = calcOrbit(traj.radiant_eci_mini, v_cand, traj.v_avg, traj.state_vect_mini, \
                     traj.rbeg_jd, stations_fixed=(not los_ok), reference_init=los_ok, \
                     v_init_stddev_direct=traj.v_init_stddev, dv_pre_atm=getattr(traj, 'dv_pre_atm', 0.0))
+
+                # Count the first draw of the run as bound to the Earth or not
+                if (counts is not None) and first_draw:
+                    counts['runs'] += 1
+                    counts['bound'] += int(orbit_cand.isBound())
+                    first_draw = False
 
                 if (not had_valid_orbit) or (orbit_cand.ra_g is not None):
                     traj_sampled.v_init = v_cand
@@ -3011,7 +3062,8 @@ def trajNoiseGenerator(traj, noise_sigma):
 
 
 
-def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False):
+def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False, nominal_bound=False, \
+    counts=None):
     """ Filter out MC computed trajectories and only return successful ones. 
     
     Arguments:
@@ -3022,6 +3074,12 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False):
         geometric_uncert: [bool] If True, all MC runs will be taken to estimate the uncertainty, not just
             the ones with the better cost function value than the pure geometric solution. Use this when
             the lag is not reliable.
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the runs below the escape
+            velocity, which have no geocentric orbit, are kept. False by default, in which case only the
+            runs with a geocentric orbit are kept.
+        counts: [dict] If given, the number of runs which passed the other checks and have an orbit is added
+            to its 'runs' entry, and the number of them below the escape velocity to its 'bound' entry.
+            None by default.
 
     Returns:
         [list] A filtered list of trajectories.
@@ -3040,9 +3098,21 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False):
     # Reject those solutions for which LoS angle minimization failed
     mc_results = [mc_traj for mc_traj in mc_results if mc_traj.los_mini_status == True]
 
+    # Count the runs below the escape velocity among the ones with an orbit
+    if counts is not None:
+        orbit_runs = [mc_traj for mc_traj in mc_results if getattr(mc_traj, 'orbit', None) is not None]
+        counts['runs'] += len(orbit_runs)
+        counts['bound'] += sum([int(mc_traj.orbit.isBound()) for mc_traj in orbit_runs])
+
+    # Keep the runs below the escape velocity if the nominal solution is bound to the Earth
+    if nominal_bound:
+        mc_results = [mc_traj for mc_traj in mc_results if (getattr(mc_traj, 'orbit', None) is not None) \
+            and (mc_traj.orbit.isBound() or (mc_traj.orbit.ra_g is not None))]
+
     # Reject those solutions for which the orbit could not be calculated
-    mc_results = [mc_traj for mc_traj in mc_results if (getattr(mc_traj, 'orbit', None) is not None) \
-        and (mc_traj.orbit.ra_g is not None) and (mc_traj.orbit.dec_g is not None)]
+    else:
+        mc_results = [mc_traj for mc_traj in mc_results if (getattr(mc_traj, 'orbit', None) is not None) \
+            and (mc_traj.orbit.ra_g is not None) and (mc_traj.orbit.dec_g is not None)]
 
     print("{:d} successful MC runs done...".format(len(mc_results)))
 
@@ -3223,9 +3293,16 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     # Init the trajectory noise generator
     traj_generator = trajNoiseGenerator(traj, noise_sigma)
 
+    # Keep the runs below the escape velocity if the nominal solution is bound to the Earth
+    nominal_bound = (traj.orbit is not None) and traj.orbit.isBound()
+
+    # Count the runs below the escape velocity
+    mc_counts = {'runs': 0, 'bound': 0}
+
     
     # Run the MC solutions
-    results_check_kwagrs = {"timing_res": traj.timing_res, "geometric_uncert": geometric_uncert}
+    results_check_kwagrs = {"timing_res": traj.timing_res, "geometric_uncert": geometric_uncert, \
+        "nominal_bound": nominal_bound, "counts": mc_counts}
     mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
         results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs)
 
@@ -3237,12 +3314,13 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         # Run the MC solutions
         geometric_uncert = True
         results_check_kwagrs["geometric_uncert"] = geometric_uncert
+        mc_counts['runs'], mc_counts['bound'] = 0, 0
         mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
             results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs)
 
 
     # Add the original trajectory in the Monte Carlo results, if it is the one which has the best length match
-    if traj.orbit.ra_g is not None:
+    if (traj.orbit.ra_g is not None) or nominal_bound:
         mc_results.append(traj)
 
     
@@ -3272,25 +3350,34 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     if getattr(traj, 'drag_timing_fit', None) is not None:
         _updateDragMCResults(traj, traj_best, mc_results)
 
-    # Sample the initial velocity within its direct-fit uncertainty when MC runs only vary the geometry
+    # Sample the initial velocity within its direct-fit uncertainty when MC runs only vary the geometry,
+    #   and count the sampled velocities below the escape velocity instead of the ones of the runs
     if (not traj.estimate_timing_vel) or (getattr(traj, 'drag_timing_fit', None) is not None):
-        mc_results = sampleMCVelocities(mc_results)
+        mc_counts = {'runs': 0, 'bound': 0}
+        mc_results = sampleMCVelocities(mc_results, counts=mc_counts)
 
     print('Computing uncertainties...')
 
     # Calculate the standard deviation of every trajectory parameter
-    uncertainties = calcMCUncertainties(mc_results, traj_best)
+    uncertainties = calcMCUncertainties(mc_results, traj_best, nominal_bound=nominal_bound)
+
+    # Store the fraction of the runs below the escape velocity
+    if mc_counts['runs'] > 0:
+        uncertainties.bound_fraction = mc_counts['bound']/mc_counts['runs']
 
     print('Computing covariance matrices...')
 
     # Calculate orbital and initial state vector covariance matrices (angles in degrees)
-    traj_best.orbit_cov, traj_best.state_vect_cov = calcCovMatrices(mc_results)
+    traj_best.orbit_cov, traj_best.state_vect_cov = calcCovMatrices(mc_results, nominal_bound=nominal_bound)
 
 
     ### PLOT RADIANT SPREAD (Vg color and length stddev) ###
     ##########################################################################################################
 
-    if (traj.orbit is not None) and plot_results:
+    # Plot the spread of the geocentric radiant and the orbit only if the nominal solution has them
+    plot_orbit = (traj.orbit is not None) and (not nominal_bound) and plot_results
+
+    if plot_orbit:
 
         ra_g_list = np.array([traj_temp.orbit.ra_g for traj_temp in mc_results])
         dec_g_list = np.array([traj_temp.orbit.dec_g for traj_temp in mc_results])
@@ -3376,7 +3463,7 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     ### PLOT ORBITAL ELEMENTS SPREAD ###
     ##########################################################################################################
 
-    if (traj.orbit is not None) and plot_results:
+    if plot_orbit:
 
         a_list = np.array([traj_temp.orbit.a for traj_temp in mc_results])
         incl_list = np.array([traj_temp.orbit.i for traj_temp in mc_results])
@@ -8824,8 +8911,8 @@ class Trajectory(object):
             out_str += "\n"
 
 
-            # Write out the orbital covariance matrix
-            if self.state_vect_cov is not None:
+            # Write out the orbital covariance matrix, which an object bound to the Earth does not have
+            if (self.state_vect_cov is not None) and (self.orbit.ra_g is not None):
 
                 out_str += "Orbit covariance matrix:\n"
                 out_str += "             e     ,     q (AU)   ,      Tp (JD) ,   node (deg) ,   peri (deg) ,    i (deg)\n"
