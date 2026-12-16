@@ -13,6 +13,8 @@ import signal
 import time
 import numpy as np
 
+from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MARGIN, LONG_PASS_MAX_GAP, boundToEarth, \
+    isLongPass, loadTriedCandidates, observationSpan, queuedObjects, saveTriedCandidates, spansClose
 from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajectory, moveStateVector
 from wmpl.Utils.Earth import greatCircleDistance
 from wmpl.Utils.Math import vectNorm, vectMag, angleBetweenVectors, vectorFromPointDirectionAndAngle, \
@@ -817,8 +819,14 @@ class TrajectoryCorrelator(object):
 
 
 
-    def quickTrajectorySolution(self, obs1, obs2):
-        """ Perform an intersecting planes solution and check if it satisfies specified sanity checks. """
+    def quickTrajectorySolution(self, obs1, obs2, long_pass=False):
+        """ Perform an intersecting planes solution and check if it satisfies specified sanity checks.
+
+        Keyword arguments:
+            long_pass: [bool] The observations are of a long shallow pass, on which the straight line of the
+                plane intersection rises above the curved path at its ends, so the heights along it are not
+                required to decrease. False by default.
+        """
 
         # Do the plane intersection solution
         plane_intersection = PlaneIntersection(obs1, obs2)
@@ -846,7 +854,7 @@ class TrajectoryCorrelator(object):
         ### Check if the meteor begin and end points are within the specified range ###
 
         # Check the end height is lower than begin height
-        if (ht1_end > ht1_beg) or (ht2_end > ht2_beg):
+        if (not long_pass) and ((ht1_end > ht1_beg) or (ht2_end > ht2_beg)):
             log.debug("Begin height lower than the end height!")
             return None
 
@@ -925,6 +933,62 @@ class TrajectoryCorrelator(object):
             geometric_uncert=self.traj_constraints.geometric_uncert, enable_OSM_plot=self.enableOSM, \
             l_bfgs_b_cutoff=7, parentlogger=log, drag_fit_timing=self.traj_constraints.drag_fit_timing, \
             drag_initial_velocity_method=self.traj_constraints.drag_initial_velocity_method)
+
+        return traj
+
+
+
+    def candidateTrajectory(self, matched_observations, mc_runs, verbose=False):
+        """ Make the trajectory object of a candidate, with the earliest observation as the reference, and
+            the times of all observations relative to its first point.
+
+        Arguments:
+            matched_observations: [list] Candidate entries [obs, met_obs, plane_intersection].
+            mc_runs: [int] Number of Monte Carlo runs.
+
+        Keyword arguments:
+            verbose: [bool] Verbose solver. False by default.
+
+        Return:
+            traj: [Trajectory] The trajectory object with the observations, not solved.
+        """
+
+        # Init the solver (use the earliest date as the reference)
+        jdt_ref = min([obs_temp.jdt_ref for obs_temp, _, _ in matched_observations])
+
+        traj = self.initTrajectory(jdt_ref, mc_runs, verbose=verbose)
+
+
+        # Feed the observations into the trajectory solver
+        for obs_temp, met_obs, _ in matched_observations:
+
+            # Normalize the observations to the reference Julian date
+            jdt_ref_curr = obs_temp.jdt_ref
+            obs_temp.time_data += (jdt_ref_curr - jdt_ref)*86400
+
+            # Reset jdt_ref for each observation after normalizing times
+            obs_temp.jdt_ref = jdt_ref
+            obs_temp.obs_id = obs_temp.id
+            traj.infillWithObs(obs_temp)
+
+        traj.obs_ids = [obs.obs_id for obs, _, \
+            _ in matched_observations if obs.ignore_station is False]
+        traj.ign_obs_ids = [obs.obs_id for obs, _, _ in matched_observations if obs.ignore_station is True]
+
+        ### Recompute the reference JD and all times so that the first time starts at 0 ###
+
+        # Determine the first relative time from reference JD
+        t0 = min([obs.time_data[0] for obs in traj.observations if (not obs.ignore_station)
+            or (not np.all(obs.ignore_list))])
+
+        # If the first time is not 0, normalize times so that the earliest time is 0
+        if t0 != 0.0:
+            # Offset all times by t0
+            for i in range(len(traj.observations)):
+                traj.observations[i].time_data -= t0
+
+            # Recompute the reference JD to corresponds with t0
+            traj.jdt_ref = traj.jdt_ref + t0/86400.0
 
         return traj
 
@@ -1270,8 +1334,322 @@ class TrajectoryCorrelator(object):
 
 
 
+    def routesGeocentric(self, traj):
+        """ Check whether a solution goes to the geocentric pipeline instead of the trajectories: an object
+            bound to the Earth (see boundToEarth()) whose average speed is in the accepted range, when the
+            routing is on. A child node does not route, it uploads the simple solution as before and the
+            Monte Carlo stage of the parent routes it.
+
+        Arguments:
+            traj: [Trajectory object] Solved trajectory.
+
+        Return:
+            [bool] True if the solution goes to the geocentric pipeline.
+        """
+
+        if getattr(self.dh, 'geocentric_dir', None) is None:
+            return False
+
+        if getattr(self.dh, 'isRemoteChild', lambda: False)():
+            return False
+
+        if not boundToEarth(traj):
+            return False
+
+        # The same range of the average speed as in the Monte Carlo stage
+        v_avg = traj.orbit.v_avg/1000
+        if (v_avg < self.traj_constraints.v_avg_min) or (v_avg > self.traj_constraints.v_avg_max):
+            return False
+
+        log.info("Bound to the Earth (v_inf = {:.2f} km/s), solved by the geocentric pipeline".format( \
+            traj.orbit.v_inf/1000))
+
+        return True
+
+
+
+    def longPassesOn(self, mcmode):
+        """ Check whether the pairing of long passes runs: with the routing to the geocentric pipeline, in a
+            process which finds and solves the candidates, and not on a child node.
+
+        Arguments:
+            mcmode: [int] Correlator stages which run.
+
+        Return:
+            [bool] True if it runs.
+        """
+
+        if getattr(self.dh, 'geocentric_dir', None) is None:
+            return False
+
+        if getattr(self.dh, 'isRemoteChild', lambda: False)():
+            return False
+
+        return bool((mcmode & MCMODE_CANDS) and (mcmode & MCMODE_PHASE1))
+
+
+
+    def longPassObservation(self, met_obs, obs_ref=None):
+        """ Make the observation object of an RMS observation for the pairing of long passes.
+
+        Arguments:
+            met_obs: [MeteorObsRMS] The observation.
+
+        Keyword arguments:
+            obs_ref: [MeteorObsRMS] Observation to whose reference time the times are relative. None by
+                default, in which case they are relative to the observation's own.
+
+        Return:
+            [ObservedPoints] The observation object.
+        """
+
+        ref_dt = obs_ref.reference_dt if obs_ref is not None else None
+        obs = self.initObservationsObject(met_obs, self.dh.getPlatepar(met_obs), ref_dt=ref_dt)
+        obs.station_code = met_obs.station_code
+
+        return obs
+
+
+
+    def extendQueuedObject(self, queued_traj, new_obs, tried, verbose=False):
+        """ Add new observations to an object in the geocentric pipeline, the counterpart of step 1b: the
+            observations whose quick solution with one of the object's stations passes the checks are added,
+            and the object is solved again and queued under its own ID if it is still bound.
+
+        Arguments:
+            queued_traj: [Trajectory] The queued trajectory.
+            new_obs: [list] Unpaired observations (MeteorObsRMS) close to it in time, from other stations.
+            tried: [dict] Candidates tried before, by their key, updated here.
+
+        Keyword arguments:
+            verbose: [bool] Verbose logging. False by default.
+
+        Return:
+            [bool] True if the object was extended and queued again.
+        """
+
+        ref_dt = jd2Date(queued_traj.jdt_ref, dt_obj=True, tzinfo=datetime.timezone.utc)
+
+        candidate_observations = []
+        for met_obs in new_obs:
+
+            platepar = self.dh.getPlatepar(met_obs)
+            obs_new = self.initObservationsObject(met_obs, platepar, ref_dt=ref_dt)
+            obs_new.station_code = met_obs.station_code
+
+            # The station of the object with the largest convergence angle to the new observation
+            obs_best = max(queued_traj.observations, \
+                key=lambda obs: PlaneIntersection(obs_new, obs).conv_angle)
+            if self.quickTrajectorySolution(obs_best, obs_new, long_pass=True) is not None:
+                candidate_observations.append([obs_new, met_obs])
+
+        if not candidate_observations:
+            return False
+
+        key = "{:s}+{:s}".format(str(queued_traj.traj_id), ",".join(sorted([met_obs.id \
+            for _, met_obs in candidate_observations])))
+        if key in tried:
+            return False
+
+        log.info("Adding to the queued geocentric object {:s}:".format(str(queued_traj.traj_id)))
+        for obs_new, _ in candidate_observations:
+            log.info("  {:s}".format(str(obs_new.obs_id)))
+            queued_traj.infillWithObs(obs_new)
+
+        # The object is kept only if its solution uses the new observations
+        routed = self.solveTrajectory(queued_traj, self.traj_constraints.error_mc_runs, \
+            mcmode=MCMODE_PHASE1, matched_obs=candidate_observations, verbose=verbose, geocentric_only=True, \
+            queue_id=queued_traj.traj_id, \
+            required_obs_ids=[met_obs.id for _, met_obs in candidate_observations])
+
+        # Only a rejection is noted, not a failure to queue or to pair, which is tried again
+        if (not routed) and (not self.last_solve_deferred):
+            tried[key] = time.time()
+
+        return routed
+
+
+
+    def pairLongPasses(self, unpaired_observations, own_beg, own_end, verbose=False):
+        """ The pairing of long passes, for objects bound to the Earth, run after the normal pairing and
+            solving of a bin on the observations which are still unpaired. Only long or slow observations
+            take part (isLongPass()), and those close in time to an object in the geocentric pipeline, which
+            are first added to it. Two observations are paired if their time spans are at most
+            LONG_PASS_MAX_GAP apart, instead of their mean times within max_toffset, and their fields of view
+            need not overlap, as stations see different parts of a long pass; the other checks of the quick
+            solution stay. A candidate is kept only if its solution is bound to the Earth and goes to the
+            geocentric pipeline; otherwise nothing is saved and its observations stay unpaired, so the normal
+            pipeline is not changed.
+
+        Arguments:
+            unpaired_observations: [list] Unpaired observations (MeteorObsRMS) of the bin, with its margins.
+            own_beg: [datetime] Beginning of the part of the bin whose candidates this run keeps.
+            own_end: [datetime] End of that part.
+
+        Keyword arguments:
+            verbose: [bool] Verbose logging. False by default.
+
+        Return:
+            [int] Number of objects queued for the geocentric pipeline.
+        """
+
+        root_dir = self.dh.geocentric_dir
+
+        # The observations still unpaired after the normal run
+        unpaired = [met_obs for met_obs in unpaired_observations if (len(met_obs.data) > 1) \
+            and (not getattr(met_obs, 'held_back', False)) \
+            and (not self.dh.checkIfObsPaired(met_obs.id, verbose=verbose))]
+        if not unpaired:
+            return 0
+
+        spans = dict((met_obs.id, observationSpan(met_obs)) for met_obs in unpaired)
+
+        # The objects in the geocentric pipeline around this part of the bin
+        margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN + LONG_PASS_MAX_GAP)
+        queued = queuedObjects(root_dir, own_beg - margin, own_end + margin)
+
+        log.info("")
+        log.info("-------------------------------------------------")
+        log.info("    8) PAIRING LONG PASSES FOR THE GEOCENTRIC PIPELINE")
+        log.info("-------------------------------------------------")
+
+        tried = loadTriedCandidates(root_dir)
+        tried_count = len(tried)
+        n_queued = 0
+
+        # Add new stations to the queued objects
+        for queued_traj, queued_span in queued:
+
+            # Long or slow observations within LONG_PASS_MAX_GAP of the object, and the others within
+            #   max_toffset, as in the normal pairing
+            stations = set(obs.station_id for obs in queued_traj.observations)
+            new_obs = [met_obs for met_obs in unpaired if (met_obs.station_code not in stations) \
+                and spansClose(spans[met_obs.id], queued_span, max_gap=(LONG_PASS_MAX_GAP \
+                    if isLongPass(met_obs) else self.traj_constraints.max_toffset)) \
+                and (not self.dh.checkIfObsPaired(met_obs.id, verbose=verbose))]
+
+            # Only one observation per station, the longest
+            longest = {}
+            for met_obs in new_obs:
+                if (met_obs.station_code not in longest) or (len(met_obs.data) \
+                    > len(longest[met_obs.station_code].data)):
+                    longest[met_obs.station_code] = met_obs
+
+            if longest:
+                n_queued += int(self.extendQueuedObject(queued_traj, list(longest.values()), tried, \
+                    verbose=verbose))
+
+        # The long or slow observations which are left
+        long_obs = [met_obs for met_obs in unpaired if isLongPass(met_obs) \
+            and (not self.dh.checkIfObsPaired(met_obs.id, verbose=verbose))]
+        log.info("{:d} of {:d} unpaired observations are long or slow".format(len(long_obs), len(unpaired)))
+
+        # Pair them by the closeness of their time spans and the quick solution
+        edges = {}
+        for i, met_obs_1 in enumerate(long_obs):
+            for j in range(i + 1, len(long_obs)):
+
+                met_obs_2 = long_obs[j]
+
+                if met_obs_1.station_code == met_obs_2.station_code:
+                    continue
+
+                if not spansClose(spans[met_obs_1.id], spans[met_obs_2.id]):
+                    continue
+
+                if not self.dh.countryFilter(met_obs_1.station_code, met_obs_2.station_code):
+                    continue
+
+                if not self.stationRangeCheck(self.dh.getPlatepar(met_obs_1), \
+                    self.dh.getPlatepar(met_obs_2)):
+                    continue
+
+                plane_intersection = self.quickTrajectorySolution(self.longPassObservation(met_obs_1), \
+                    self.longPassObservation(met_obs_2, obs_ref=met_obs_1), long_pass=True)
+                if plane_intersection is not None:
+                    edges[(i, j)] = plane_intersection
+
+        # Group the paired observations, each with its plane intersection of the largest convergence angle
+        groups = {}
+        best_pi = {}
+        for (i, j), plane_intersection in edges.items():
+            group = groups.get(i, set([i])) | groups.get(j, set([j]))
+            for k in group:
+                groups[k] = group
+            for k in [i, j]:
+                if (k not in best_pi) or (plane_intersection.conv_angle > best_pi[k].conv_angle):
+                    best_pi[k] = plane_intersection
+
+        candidates = []
+        for group in set([frozenset(group) for group in groups.values()]):
+
+            # Only one observation per station, the longest
+            longest = {}
+            for k in group:
+                code = long_obs[k].station_code
+                if (code not in longest) or (len(long_obs[k].data) > len(long_obs[longest[code]].data)):
+                    longest[code] = k
+
+            # Keep the candidates which begin in this part of the bin
+            members = sorted(longest.values(), key=lambda k: long_obs[k].station_code)
+            if (len(members) < 2) \
+                or (not (own_beg <= min(long_obs[k].reference_dt for k in members) < own_end)):
+                continue
+
+            candidates.append([[self.longPassObservation(long_obs[k]), long_obs[k], best_pi[k]] \
+                for k in members])
+
+        log.info("{:d} candidates of long passes".format(len(candidates)))
+
+        for matched_observations in sorted(candidates, key=lambda cand: min(entry[1].reference_dt \
+            for entry in cand)):
+
+            # A candidate which was solved before with the same observations is not solved again
+            key = ",".join(sorted([entry[1].id for entry in matched_observations]))
+            if key in tried:
+                continue
+
+            if len(matched_observations) > self.traj_constraints.max_stations:
+                matched_observations = pickBestStations(matched_observations, \
+                    self.traj_constraints.max_stations)
+
+            qc_max = np.degrees(max([entry[2].conv_angle for entry in matched_observations]))
+            if qc_max < self.traj_constraints.min_qc:
+                log.info("Long pass candidate {:s}: convergence angle too small, {:.1f} deg".format(key, \
+                    qc_max))
+                tried[key] = time.time()
+                continue
+
+            log.info("")
+            log.info(" --- LONG PASS CANDIDATE at {} ---".format(min(entry[1].reference_dt \
+                for entry in matched_observations).isoformat()))
+            for obs, _, _ in matched_observations:
+                log.info("   {}".format(obs.obs_id))
+
+            traj = self.candidateTrajectory(matched_observations, self.traj_constraints.error_mc_runs, \
+                verbose=verbose)
+            traj.cand_id = None
+            routed = self.solveTrajectory(traj, self.traj_constraints.error_mc_runs, mcmode=MCMODE_PHASE1, \
+                matched_obs=matched_observations, verbose=verbose, geocentric_only=True)
+
+            # Only a rejection is noted, not a failure to queue or to pair, which is tried again
+            if routed:
+                n_queued += 1
+            elif not self.last_solve_deferred:
+                tried[key] = time.time()
+
+        if len(tried) != tried_count:
+            saveTriedCandidates(root_dir, tried)
+
+        log.info("{:d} long passes queued for the geocentric pipeline".format(n_queued))
+
+        return n_queued
+
+
+
     def solveTrajectory(self, traj, mc_runs, mcmode=MCMODE_ALL, matched_obs=None, orig_traj=None, \
-            verbose=False, fit_result=None, fit_log=None, mc_cancel_check=None):
+            verbose=False, fit_result=None, fit_log=None, mc_cancel_check=None, geocentric_only=False, \
+            queue_id=None, required_obs_ids=None):
         """ Given an initialized Trajectory object with observation, run the solver and automatically
             reject bad observations.
 
@@ -1289,6 +1667,14 @@ class TrajectoryCorrelator(object):
                 default.
             mc_cancel_check: [callable] Optional cancellation check called between Monte Carlo batches on a
                 remote child. None by default.
+            geocentric_only: [bool] Keep the solution only if it goes to the geocentric pipeline, as for the
+                candidates of long passes. Any other solution, or a failed fit, is discarded without a trace,
+                so its observations stay unpaired, and only the observations the solution uses are paired.
+                False by default.
+            queue_id: [str] Trajectory ID under which a solution of the geocentric pipeline is queued, to
+                replace a queued object. None by default, in which case the ID of the solution is used.
+            required_obs_ids: [list] With geocentric_only, the solution is discarded if it does not use all of
+                these observations, as when new stations are added to a queued object. None by default.
 
         Return:
             successful: [bool] True if successfully solved
@@ -1336,6 +1722,10 @@ class TrajectoryCorrelator(object):
             if fit_status == 'error':
                 return False
 
+            # A candidate of the geocentric pipeline only leaves no trace
+            if (fit_status == 'failed') and geocentric_only:
+                return False
+
             # Add a failed solution to the failed trajectories, so it is not computed again
             if fit_status == 'failed':
                 traj_fit.cand_id = saved_cand_id
@@ -1367,8 +1757,23 @@ class TrajectoryCorrelator(object):
             successful_traj_fit = True
             log.info('finished initial solution')
 
+        # A simple solution bound to the Earth goes to the geocentric pipeline, without the Monte Carlo phase
+        route_geocentric = bool(mcmode & MCMODE_PHASE1) and self.routesGeocentric(traj)
+
+        # A candidate kept only for the geocentric pipeline is discarded if it does not go there, or if it
+        #   rejected one of the observations it was made for
+        if geocentric_only and (not route_geocentric):
+            log.info("Not bound to the Earth, the candidate is discarded and its observations stay unpaired")
+            return False
+
+        if geocentric_only and required_obs_ids:
+            used_ids = [obs.obs_id for obs in traj.observations if not obs.ignore_station]
+            if not all(obs_id in used_ids for obs_id in required_obs_ids):
+                log.info("The solution rejected the new observations, they stay unpaired")
+                return False
+
         ### Run the Monte Carlo phase if mcmode includes MCMODE_PHASE2 ###
-        if mcmode & MCMODE_PHASE2:
+        if (mcmode & MCMODE_PHASE2) and (not route_geocentric):
 
             # Skip the Monte Carlo run if the trajectory was already removed or replaced since it was loaded
             if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
@@ -1485,10 +1890,14 @@ class TrajectoryCorrelator(object):
                         return False
 
 
-                # Check that the orbit could be computed
+                # Check that the orbit could be computed, or route the Monte Carlo solution of an object
+                #   bound to the Earth to the geocentric pipeline
                 if traj.orbit.ra_g is None:
-                    log.info("The orbit could not be computed!")
-                    return False
+                    if not self.routesGeocentric(traj):
+                        log.info("The orbit could not be computed!")
+                        return False
+
+                    route_geocentric = True
 
                 # Set the trajectory fit as successful
                 successful_traj_fit = True
@@ -1499,16 +1908,23 @@ class TrajectoryCorrelator(object):
                 # Update trajectory file name
                 traj.generateFileName()
 
-                log.info("")
-                log.info("RA_g  = {:7.3f} deg".format(np.degrees(traj.orbit.ra_g)))
-                log.info("Deg_g = {:+7.3f} deg".format(np.degrees(traj.orbit.dec_g)))
-                log.info("V_g   = {:6.2f} km/s".format(traj.orbit.v_g/1000))
-                shower_obj = associateShowerTraj(traj)
-                if shower_obj is None:
-                    shower_code = '...'
-                else:
-                    shower_code = shower_obj.IAU_code
-                log.info("Shower: {:s}".format(shower_code))
+                if not route_geocentric:
+                    log.info("")
+                    log.info("RA_g  = {:7.3f} deg".format(np.degrees(traj.orbit.ra_g)))
+                    log.info("Deg_g = {:+7.3f} deg".format(np.degrees(traj.orbit.dec_g)))
+                    log.info("V_g   = {:6.2f} km/s".format(traj.orbit.v_g/1000))
+                    shower_obj = associateShowerTraj(traj)
+                    if shower_obj is None:
+                        shower_code = '...'
+                    else:
+                        shower_code = shower_obj.IAU_code
+                    log.info("Shower: {:s}".format(shower_code))
+
+            # A simple solution bound to the Earth, queued for the Monte Carlo stage before the routing or by
+            #   a child node, goes to the geocentric pipeline
+            elif self.routesGeocentric(traj):
+                route_geocentric = True
+                successful_traj_fit = True
 
             else:
                 log.info("The orbit could not be computed!")
@@ -1587,6 +2003,15 @@ class TrajectoryCorrelator(object):
                             getattr(traj, 'traj_id', '')))
                         return False
 
+                # A solution bound to the Earth is queued for the geocentric pipeline before the previous
+                #   solution is removed, so it is never lost if the process stops
+                if route_geocentric and (queue_id is not None):
+                    traj.traj_id = queue_id
+
+                if route_geocentric and (not self.dh.queueGeocentric(traj)):
+                    self.last_solve_deferred = True
+                    return False
+
                 # When an existing solution is replaced, the new observations are recorded as paired before
                 #   the old solution is removed, so a failed update keeps the old solution for the next pass
                 paired_early = False
@@ -1610,6 +2035,36 @@ class TrajectoryCorrelator(object):
 
                         traj.pre_mc_longname = os.path.split( \
                             self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+
+                    # A queued object of the geocentric pipeline is not saved with the trajectories, but its
+                    #   observations stay paired to it, so they are not paired into other trajectories
+                    if route_geocentric:
+
+                        # A candidate of a long pass pairs only the observations its solution uses
+                        if geocentric_only and (matched_obs is not None):
+                            matched_obs = [entry for entry in matched_obs if entry[1].id in traj.obs_ids]
+
+                        if (mcmode != MCMODE_PHASE2) and matched_obs and (not paired_early) \
+                            and (self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose) is False):
+
+                            log.warning("unable to record the paired observations of {}, keeping the " \
+                                "candidate for retry".format(getattr(traj, 'traj_id', "")))
+                            self.last_solve_deferred = True
+                            return False
+
+                        # The Monte Carlo stage retires the database row of the simple solution, whose files
+                        #   were removed above, and the observations stay paired. If the row cannot be
+                        #   retired, the input is kept and the routing is done again in the next pass
+                        if (mcmode == MCMODE_PHASE2) \
+                            and (getattr(self.dh, 'trajectory_db', None) is not None) \
+                            and (not self.dh.trajectory_db.removeTrajectoryById(traj.traj_id)):
+
+                            log.warning("unable to retire {} in the database, keeping its input for " \
+                                "retry".format(traj.traj_id))
+                            self.last_solve_deferred = True
+                            return False
+
+                        return True
 
                     # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage,
                     #   whereas a solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a
@@ -2772,42 +3227,8 @@ class TrajectoryCorrelator(object):
                     ### ###
 
 
-                    # Init the solver (use the earliest date as the reference)
-                    jdt_ref = min([obs_temp.jdt_ref for obs_temp, _, _ in matched_observations])
-
-                    traj = self.initTrajectory(jdt_ref, mc_runs, verbose=verbose)
-
-
-                    # Feed the observations into the trajectory solver
-                    for obs_temp, met_obs, _ in matched_observations:
-
-                        # Normalize the observations to the reference Julian date
-                        jdt_ref_curr = obs_temp.jdt_ref
-                        obs_temp.time_data += (jdt_ref_curr - jdt_ref)*86400
-
-                        # Reset jdt_ref for each observation after normalizing times
-                        obs_temp.jdt_ref = jdt_ref
-                        obs_temp.obs_id = obs_temp.id
-                        traj.infillWithObs(obs_temp)
-
-                    traj.obs_ids = [obs.obs_id for obs, _, \
-                        _ in matched_observations if obs.ignore_station is False]
-                    traj.ign_obs_ids = [obs.obs_id for obs, _, _ in matched_observations if obs.ignore_station is True]
-
-                    ### Recompute the reference JD and all times so that the first time starts at 0 ###
-
-                    # Determine the first relative time from reference JD
-                    t0 = min([obs.time_data[0] for obs in traj.observations if (not obs.ignore_station) 
-                        or (not np.all(obs.ignore_list))])
-
-                    # If the first time is not 0, normalize times so that the earliest time is 0
-                    if t0 != 0.0:
-                        # Offset all times by t0
-                        for i in range(len(traj.observations)):
-                            traj.observations[i].time_data -= t0
-
-                        # Recompute the reference JD to corresponds with t0
-                        traj.jdt_ref = traj.jdt_ref + t0/86400.0
+                    # Init the solver with the observations of the candidate
+                    traj = self.candidateTrajectory(matched_observations, mc_runs, verbose=verbose)
 
 
                     # If this trajectory already failed to be computed, don't try to recompute it again unless
@@ -2946,6 +3367,13 @@ class TrajectoryCorrelator(object):
                         rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
                             if not self.dh.checkIfObsPaired(obs_id, verbose=verbose)]
                         self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
+
+            # Pair the long passes of the objects bound to the Earth among the observations left unpaired
+            if (mcmode != MCMODE_PHASE2) and self.longPassesOn(mcmode):
+                margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN + LONG_PASS_MARGIN)
+                self.pairLongPasses([met_obs for met_obs in unpaired_observations_all \
+                    if own_beg - margin <= met_obs.reference_dt <= own_end + margin], own_beg, own_end, \
+                    verbose=verbose)
 
             # end of "for matched_observations in candidate_trajectories"
             outcomes = [traj_solved_count]

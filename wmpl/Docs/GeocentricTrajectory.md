@@ -20,6 +20,7 @@ before the atmosphere.
 - [Uncertainties](#uncertainties)
 - [Geocentric or heliocentric](#geocentric-or-heliocentric)
 - [Using it as a library](#using-it-as-a-library)
+- [The geocentric pipeline](#the-geocentric-pipeline)
 - [Data products and the private view](#data-products-and-the-private-view)
 - [Limits](#limits)
 
@@ -622,6 +623,95 @@ print(geo_traj.interpretation_class, geo_traj.interpretation['text'])
 geo_traj = loadPickle("/path/to", "20261211_235805_geocentric_trajectory.pickle")
 print(geo_traj.reportText())
 ```
+
+---
+
+## The geocentric pipeline
+
+On the GMN server the objects bound to the Earth come from the correlator, which runs with `--geocentric`. A
+simple solution of the correlator whose speed before the atmosphere is below the escape velocity is not
+published with the meteors but put into the queue of the geocentric pipeline, with its observations paired
+to it, and a second pairing finds the long passes whose stations the normal pairing does not pair (see
+[Correlator.md](Correlator.md#objects-bound-to-the-earth)). A separate job solves the queue:
+
+```
+python -m wmpl.Trajectory.GeocentricCorrelate /srv/meteor/rms/gmn/extracted_data --auto --cores 4 \
+    --logdir /home/gmn/traj_logs --lockdir /home/gmn/trajectory_solver_db
+```
+
+The first argument is the output folder of the correlator, the one with `trajectories/`, and the pipeline
+keeps everything in `geocentric/` under it (or in `--geocentricdir`, which must then be the same as the
+correlator's):
+
+```
+geocentric/queue/<traj_id>_trajectory.pickle          waiting to be solved
+geocentric/queue/<traj_id>_trajectory.pickle.solving  being solved
+geocentric/queue/done/                                 solved
+geocentric/queue/failed/<name> and <name>.error.txt    the solver failed, with the error
+geocentric/trajectories/YYYY/YYYYMM/YYYYMMDD/<traj_id>/  report, pickle and plots
+geocentric/summary/                                    summaries and the private index page
+geocentric/logs/                                       logs, unless --logdir is given
+```
+
+In each pass the job solves the queued objects one by one, oldest first, with the defaults of the solver
+(100 Monte Carlo runs, 30 runs of the density model, the previous apogee, the survival test and the close
+encounters). It writes each solution to `queue/work/` first and then moves the folder into place, so the
+summaries never read a half written one, and a new solution of the same object replaces the old folder. An
+object is renamed to `.solving` while it is solved, so if the correlator queues it again in the meantime (e.g.
+after a rebuild with more stations), the new input waits in the queue for the next pass.
+After a pass which solved something, and at the start, it rebuilds the summaries and the index page (see
+[Data products and the private view](#data-products-and-the-private-view)), so a separate
+`GeocentricAggregate` job is not needed. Without `--auto` it makes one pass and exits.
+
+| Option | Meaning |
+| :--- | :--- |
+| `OUTPUT_DIR` | Output folder of the correlator, with `trajectories/` (the data folder unless the correlator was given `--outdir`). |
+| `--geocentricdir` | Root folder of the pipeline, if it is not `geocentric/` under `OUTPUT_DIR`. |
+| `-a`, `--auto` | Go through the queue periodically. |
+| `--autofreq` | Minutes between two passes in the auto mode. 10 by default. |
+| `-c`, `--cores` | Number of processes of the Monte Carlo runs. 1 by default. |
+| `-r`, `--mcruns`, `--densityruns`, `--nodensitymc` | As for the solver; its defaults by default. |
+| `--noplots` | Do not save the plots of the solutions and of the summaries. |
+| `--noaggregate` | Do not rebuild the summaries. |
+| `--logdir` | Folder of the logs. `logs/` under the root folder by default. |
+| `--lockdir` | Folder of the lock file. The queue folder by default. |
+| `--add` | Put the given trajectory pickles into the queue, and exit. |
+
+**What to expect.** A few objects a week: re-entries, and slow meteors whose straight-line speed is below
+the escape velocity. With the defaults an object takes about 15 minutes on one core, a few minutes with
+`--cores 4`. The log, `geocentric_queue_<YYYYmmdd_HHMMSS>.log`, has a line for each object with its
+interpretation, the time it took and where it was written, and also the progress of the solver. It is
+rotated at midnight, compressed, and the logs older than a week are deleted.
+
+**Stopping and restarting.** Stop the job with CTRL-C. The object being solved stays in the queue and is
+solved again from the beginning at the next start. Each object is solved in its own process, which the job
+stops on CTRL-C (REBOUND takes over CTRL-C while it integrates, so the solver itself does not always stop
+on it). An object on which the solver raises an error, or whose process dies (e.g. out of memory), is moved
+to `queue/failed/`, with the error or the exit code in `<name>.error.txt`. If the whole job is killed during
+a solve, the solve is still counted, and an object whose solve was started three times without finishing
+is moved there too, so it does not block the queue. To try a failed object again, e.g. after a fix of the
+solver, move it back into `queue/`.
+
+Only one job runs on a queue: it takes a lock on `.geocentric_queue.lock` in `--lockdir`, and a second job
+waits two minutes for it and then exits. The lock needs file locking, which a network disk may not have, so
+on the GMN server, where the data is on NFS, give a folder on the local disk.
+
+**Solving an object by hand.** `--add` puts trajectory pickles of the normal solver into the queue, e.g. a
+re-entry which was solved by hand or which the correlator did not route:
+
+```
+python -m wmpl.Trajectory.GeocentricCorrelate /srv/meteor/rms/gmn/extracted_data --add /path/to/20261211_235805_trajectory.pickle
+```
+
+The running job solves it in its next pass.
+
+**Which objects come in.** The correlator routes on the straight-line solution, the only one it has, while
+the geocentric solver decides on its own fit whether the object is bound (see
+[Geocentric or heliocentric](#geocentric-or-heliocentric)). A slow meteor near the escape velocity can
+therefore come out of the geocentric solver as a heliocentric meteor. It stays in the private tree with that
+class, and it is not added back to the public trajectories. A station which uploads after the object was
+queued is added to it by the correlator, which queues the object again, and the job solves it again into the
+same folder.
 
 ---
 

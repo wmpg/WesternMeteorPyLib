@@ -20,6 +20,7 @@ trajectories in `processed_trajectories.json`, see
 - [Operation modes](#operation-modes)
 - [Input data](#input-data)
 - [Output](#output)
+- [Objects bound to the Earth](#objects-bound-to-the-earth)
 - [The databases](#the-databases)
 - [Setting up a server](#setting-up-a-server)
 - [What to expect](#what-to-expect)
@@ -72,7 +73,9 @@ Solving a meteor is done in three stages:
    uncertainty estimation. Stations with large fit errors are rejected (`--minerr`, `--maxerr`) and
    the solution is redone. Solutions with a convergence angle below 3 deg between the stations are
    not kept. A successful solution is saved in `trajectories/` and its observations are marked as
-   paired, so they are not used again.
+   paired, so they are not used again. With `--geocentric`, a solution slower than the escape velocity,
+   an object bound to the Earth, is not saved there but queued for the geocentric pipeline (see
+   [Objects bound to the Earth](#objects-bound-to-the-earth)).
 3. The Monte Carlo stage. Each simple solution is solved again with the full Monte Carlo procedure, which
    gives the uncertainties. This is by far the most expensive stage.
 
@@ -224,6 +227,8 @@ candidates/
 `-- processed/
 phase1/
 `-- processed/
+geocentric/
+`-- queue/
 ```
 
 Each trajectory is saved in its own folder, named after its reference time to the millisecond and
@@ -251,6 +256,74 @@ the stage to the file name:
 | `5` | `_candsimple` |
 | `3` | `_simplemc` |
 | `0` or `7` | `_full` |
+
+## Objects bound to the Earth
+
+Re-entering satellites, rocket bodies and debris, and possibly natural objects captured by the Earth,
+enter the atmosphere slower than the escape velocity. They have no heliocentric orbit, so they cannot be
+published with the meteors, and the straight line of the trajectory solver is often the wrong model for
+them. With `--geocentric`, they are solved by a separate geocentric pipeline instead (see
+[GeocentricTrajectory.md](GeocentricTrajectory.md#the-geocentric-pipeline)). Without it, the correlator
+handles them as it always has: the simple solution is saved in `trajectories/`, and the Monte Carlo stage
+rejects it with `The orbit could not be computed!`. Only the GMN main server runs with `--geocentric`.
+
+A simple solution whose speed before the atmosphere (`v_inf`) is below the escape velocity at its
+reference point, and whose average speed is in the accepted range of 3-73 km/s, is not saved in
+`trajectories/` and not handed to the Monte Carlo stage. The solution is saved into the queue of the
+geocentric pipeline instead, as `geocentric/queue/<traj_id>_trajectory.pickle` under `--outdir`, and its
+observations are marked as paired, as they belong to this object. It is not in the trajectories
+database and never reaches the summaries. The Monte Carlo stage does the same with an object bound to
+the Earth which reaches it, e.g. a simple solution queued before the routing was switched on, or one
+whose Monte Carlo solution comes out below the escape velocity: it is queued, its folder is removed from
+`trajectories/` and its row in the database is marked as removed. The log has the lines
+
+```
+Bound to the Earth (v_inf = 8.67 km/s), solved by the geocentric pipeline
+queued 20261129192924_4cj29 for the geocentric pipeline: /data/rms_data/geocentric/queue/20261129192924_4cj29_trajectory.pickle
+```
+
+Both the `5` and the `2` process must be given `--geocentric`, and the same `--geocentricdir` if it is
+not the default `geocentric/` under `--outdir`.
+
+The queue is solved by a separate job, `wmpl.Trajectory.GeocentricCorrelate`, which only runs on the
+main server; see [The geocentric job](#the-geocentric-job). On a network with
+[child nodes](CorrelatorDistributed.md), a child never routes: it sends its simple solutions back as
+usual, and the Monte Carlo stage of the parent routes the bound ones.
+
+### Long passes
+
+The normal pairing takes two observations whose mean times are within `--maxtoffset` (10 s), and whose
+fields of view overlap. A re-entry is seen for a minute or two over 500-1,000 km of track, and the stations
+which see different parts of it meet neither condition. So with `--geocentric`, a process which finds and
+solves the candidates (`--mcmode 5` or `7`) runs a second pairing after it has paired and solved a bin,
+step 8 in the log (`PAIRING LONG PASSES FOR THE GEOCENTRIC PIPELINE`), on the observations which are still
+unpaired:
+
+- An observation takes part if it lasts at least 4 s, or at least 2 s at an angular velocity of at most
+  3 deg/s. Of the 14,433 observations of three nights of GMN data, 99% last less than 1.8 s, 20 last 4 s or
+  more and 41 last 2 s or more at up to 3 deg/s. A re-entry at 7-8 km/s is seen for tens of seconds, and the
+  RMS detector keeps nothing slower than 2 deg/s, which a re-entry is within about 215 km.
+- Two of them are paired if their time spans overlap or are at most 120 s apart, the stations are at most
+  `--maxstationdist` apart, and the quick solution passes the usual checks of the heights and the
+  velocities. The fields of view need not overlap, and the heights need not decrease along the straight
+  line, which over a long shallow pass rises above the curved path at its ends. The 120 s cover two
+  stations which see the two ends of a 150 s pass, as each sees about 55 s of a pass at 7.5 km/s within the
+  range of its detector. The observations of each bin are loaded within 300 s of it instead of 60 s, so a pass
+  across the edge of a bin is complete; the normal pairing still takes only those within 60 s.
+- The paired observations are grouped, one per station (the longest), and the group is solved. It is kept
+  only if the solution is bound to the Earth, and then queued as above, with only the observations the
+  solution uses marked paired. Otherwise nothing is saved, the observations stay unpaired, and the group is
+  noted in `geocentric/long_pass_tried.json`, so it is not solved again until another observation joins it
+  (the notes are kept for 30 days).
+- Before that, the observations of other stations close in time to an object already in the geocentric
+  pipeline (in the queue or solved) are checked against it, as in step 1b: long or slow ones within 120 s of
+  it, the others within `--maxtoffset`. They are added if the object, solved again with them, is still bound
+  and uses them. The object is then queued again under its own ID, so a station which uploads late is not
+  lost.
+
+So the meteors and their trajectories cannot change: the second pairing only takes the observations which
+the normal one left, and only keeps what goes to the geocentric pipeline. The second pairing does not run on
+a child node, nor in a process which only finds the candidates (`--mcmode 4`).
 
 ## The databases
 
@@ -371,6 +444,25 @@ python -m wmpl.Trajectory.CorrelateRMS /data/rms_data --dbdir /home/user/traj_db
 ```
 
 A `4` process writes candidates every six hours of data, so the solvers can start early.
+
+### The geocentric job
+
+With `--geocentric` given to both correlator processes, the objects bound to the Earth which they queue (see
+[Objects bound to the Earth](#objects-bound-to-the-earth)) are solved by their own process, next to them:
+
+``` bash
+python -m wmpl.Trajectory.GeocentricCorrelate /data/rms_data --auto --autofreq 10 --cores 4 \
+    --logdir /home/user/traj_logs --lockdir /home/user/traj_db
+```
+
+Give it the `--outdir` of the correlator (the data directory by default). It takes the queued objects one
+by one, oldest first, solves each with the geocentric solver, and writes the report, the pickle and the
+plots to `geocentric/trajectories/YYYY/YYYYMM/YYYYMMDD/<traj_id>/`. After each pass in which something was
+solved it rebuilds the private summaries and the index page in `geocentric/summary/`. With the defaults (100
+Monte Carlo runs and 30 runs of the density model) an object takes about 15 minutes on one core, so 4
+cores are plenty for a few objects a week. See
+[GeocentricTrajectory.md](GeocentricTrajectory.md#the-geocentric-pipeline) for the details, and for
+what happens to an object on which the solver fails.
 
 ## What to expect
 
@@ -539,6 +631,8 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `--outdir` | Folder of the output. The data directory by default. |
 | `--logdir` | Folder of the logs. `--outdir` by default. |
 | `--remotecfg` | Path of `wmpl_remote.cfg`, or the folder which holds it, see [distributed processing](CorrelatorDistributed.md). |
+| `--geocentric` | Queue the objects bound to the Earth for the geocentric pipeline and pair their long passes, see [Objects bound to the Earth](#objects-bound-to-the-earth). Off by default. |
+| `--geocentricdir` | With `--geocentric`, the root folder of the geocentric pipeline. `geocentric/` under `--outdir` by default. |
 | `--archivemonths` | Months of records kept in the databases before they are archived. `0` by default, which deletes old records instead. |
 | `--addlogsuffix` | Append the stage to the log file name. |
 | `--verbose` | Write more detail to the log. |

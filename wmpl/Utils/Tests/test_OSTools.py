@@ -8,6 +8,7 @@ import gzip
 import json
 import logging
 import logging.handlers
+import multiprocessing
 import ntpath
 import os
 import posixpath
@@ -22,7 +23,8 @@ import pytest
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, isFileChecked, jsonValues, keepSigintHandler, \
-    reportVersion, temporaryPath, urlPath, writeFileAtomic
+    reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, LogStream, initRotatingLog, \
+    stopProcess, restoreReplacedDirs, renameNoReplace
 
 
 
@@ -498,6 +500,7 @@ def testRotatedLogIsCompressed(tmp_path):
 
 
 
+
 def testWriteFileAtomicReplacesTheFile(tmp_path):
     """ The file is written, replaced on a second write, and no temporary file is left behind. """
 
@@ -550,6 +553,100 @@ def testUrlPathEncodesTheLink():
 
 
 
+def testReplaceDirReplacesTheFolder(tmp_path):
+    """ A folder moved into place replaces the old one with all its files, and nothing is left of the old
+        one.
+    """
+
+    work_dir = str(tmp_path/"work"/"obj")
+    dst_dir = str(tmp_path/"tree"/"2026"/"obj")
+
+    os.makedirs(work_dir)
+    writeFileAtomic(os.path.join(work_dir, "old.txt"), "old\n")
+    replaceDir(work_dir, dst_dir)
+    assert os.listdir(dst_dir) == ["old.txt"]
+    assert not os.path.exists(work_dir)
+
+    os.makedirs(work_dir)
+    writeFileAtomic(os.path.join(work_dir, "new.txt"), "new\n")
+    replaceDir(work_dir, dst_dir)
+    assert os.listdir(dst_dir) == ["new.txt"]
+    assert os.listdir(str(tmp_path/"work")) == []
+
+
+
+def testLogStreamLogsCompleteLines():
+    """ The printed text goes to the logger line by line, and the last incomplete line when flushed. """
+
+    records = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    logger = logging.getLogger("test_log_stream")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    handler = _ListHandler()
+    logger.addHandler(handler)
+
+    try:
+        stream = LogStream(logger)
+        stream.write("Fitting the drag")
+        stream.write(" models...\n\nDone in 1.0 s\nlast")
+        assert records == ["Fitting the drag models...", "Done in 1.0 s"]
+
+        stream.flush()
+        assert records[-1] == "last"
+
+    finally:
+        logger.removeHandler(handler)
+
+
+
+def testInitRotatingLogDeletesOldLogsOfItsPrefix(tmp_path):
+    """ The rotating log is written to a new file, and the logs of the same prefix older than the given age
+        are deleted, while those of other prefixes are kept.
+    """
+
+    log_dir = str(tmp_path)
+    old_time = time.time() - 10*86400
+    for file_name in ["geo_20261201_000000.log", "correlate_rms_20261201_000000.log"]:
+        writeFileAtomic(os.path.join(log_dir, file_name), "old\n")
+        os.utime(os.path.join(log_dir, file_name), (old_time, old_time))
+
+    logger = logging.getLogger("test_init_rotating_log")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    try:
+        log_file = initRotatingLog(logger, log_dir, "geo", 7)
+        logger.info("started")
+
+    finally:
+        for handler in logger.handlers[:]:
+            handler.close()
+            logger.removeHandler(handler)
+
+    with open(log_file) as f:
+        assert "started" in f.read()
+
+    assert sorted(os.listdir(log_dir)) == sorted(["correlate_rms_20261201_000000.log", \
+        os.path.basename(log_file)])
+
+
+
+def testStopProcessStopsTheProcess():
+    """ A running process is stopped. """
+
+    proc = multiprocessing.get_context('spawn').Process(target=time.sleep, args=(60.0, ))
+    proc.start()
+
+    stopProcess(proc, timeout=10.0)
+    assert not proc.is_alive()
+
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason="SIGINT cannot be sent to the own process on Windows")
 def testKeepSigintHandlerRestoresTheHandlerReplacedByACLibrary():
     """ A C library which ignores SIGINT inside the block does not stop CTRL-C from raising
@@ -566,3 +663,59 @@ def testKeepSigintHandlerRestoresTheHandlerReplacedByACLibrary():
     with pytest.raises(KeyboardInterrupt):
         os.kill(os.getpid(), signal.SIGINT)
         time.sleep(2.0)
+
+
+
+def testReplaceDirPutsTheOldFolderBack(tmp_path, monkeypatch):
+    """ If the new folder cannot take the place of the old one, the old one is put back, and an old folder
+        left out of place by an interruption is put back by restoreReplacedDirs().
+    """
+
+    work_dir = str(tmp_path/"work")
+    src_dir = os.path.join(work_dir, "obj")
+    dst_dir = str(tmp_path/"tree"/"obj")
+    os.makedirs(dst_dir)
+    writeFileAtomic(os.path.join(dst_dir, "old.txt"), "old\n")
+    os.makedirs(src_dir)
+    writeFileAtomic(os.path.join(src_dir, "new.txt"), "new\n")
+
+    # The rename of the new folder fails
+    rename = os.rename
+
+    def _rename(src, dst):
+        if src == src_dir:
+            raise OSError("the disk is full")
+        rename(src, dst)
+
+    monkeypatch.setattr(os, 'rename', _rename)
+    with pytest.raises(OSError):
+        replaceDir(src_dir, dst_dir)
+    monkeypatch.setattr(os, 'rename', rename)
+
+    assert os.listdir(dst_dir) == ["old.txt"]
+    assert sorted(os.listdir(work_dir)) == ["obj"]
+
+    # An interruption between the two renames, as replaceDir() leaves it
+    old_dir = src_dir + ".old"
+    writeFileAtomic(old_dir + ".target", dst_dir)
+    os.rename(dst_dir, old_dir)
+
+    restoreReplacedDirs(work_dir)
+    assert os.listdir(dst_dir) == ["old.txt"]
+    assert sorted(os.listdir(work_dir)) == ["obj"]
+
+
+
+def testRenameNoReplaceKeepsAnExistingFile(tmp_path):
+    """ A file is renamed if nothing is at the new path, and otherwise both files stay as they are. """
+
+    src_path, dst_path = str(tmp_path/"a.pickle.solving"), str(tmp_path/"a.pickle")
+    writeFileAtomic(src_path, "old\n")
+    assert renameNoReplace(src_path, dst_path)
+    assert os.listdir(str(tmp_path)) == ["a.pickle"]
+
+    writeFileAtomic(src_path, "older\n")
+    assert not renameNoReplace(src_path, dst_path)
+    with open(dst_path) as f:
+        assert f.read() == "old\n"
+    assert os.path.isfile(src_path)

@@ -7,6 +7,8 @@ import datetime
 import glob
 import gzip
 import html
+import logging
+import logging.handlers
 import os
 import pathlib
 import signal
@@ -846,6 +848,227 @@ def jsonValues(obj):
         return obj.item()
 
     return obj
+
+
+
+def replaceDir(src_dir, dst_dir):
+    """ Move a complete folder into place, replacing the folder there, so a reader never sees it half written.
+        The old folder is first renamed next to the new one, as <src_dir>.old, and deleted after the new one
+        took its place. If the new one cannot be moved into place, the old one is put back. While the old
+        one is out of place, the file <src_dir>.old.target holds the path it came from, so
+        restoreReplacedDirs() can put it back after an interruption. Both folders must be on the same file
+        system.
+
+    Arguments:
+        src_dir: [str] Path to the new folder.
+        dst_dir: [str] Path the folder is moved to.
+    """
+
+    mkdirP(os.path.dirname(dst_dir))
+
+    # Move the old folder out of the way, next to the new one, noting where it came from
+    old_dir = None
+    if os.path.isdir(dst_dir):
+        old_dir = src_dir + ".old"
+        if os.path.isdir(old_dir):
+            shutil.rmtree(old_dir)
+
+        writeFileAtomic(old_dir + ".target", dst_dir)
+        os.rename(dst_dir, old_dir)
+
+    try:
+        os.rename(src_dir, dst_dir)
+
+    # Put the old folder back if the new one cannot take its place
+    except OSError:
+        if old_dir is not None:
+            os.rename(old_dir, dst_dir)
+            os.remove(old_dir + ".target")
+
+        raise
+
+    if old_dir is not None:
+        shutil.rmtree(old_dir, ignore_errors=True)
+        os.remove(old_dir + ".target")
+
+
+
+def restoreReplacedDirs(dir_path):
+    """ Put back the old folders which replaceDir() moved into the given folder and an interruption left
+        there, if no new folder took their place.
+
+    Arguments:
+        dir_path: [str] The folder of the new folders given to replaceDir().
+    """
+
+    if not os.path.isdir(dir_path):
+        return
+
+    for file_name in os.listdir(dir_path):
+        if not file_name.endswith(".old.target"):
+            continue
+
+        marker_path = os.path.join(dir_path, file_name)
+        old_dir = marker_path[:-len(".target")]
+        with open(marker_path) as f:
+            dst_dir = f.read()
+
+        if os.path.isdir(old_dir) and (not os.path.exists(dst_dir)):
+            os.rename(old_dir, dst_dir)
+
+        os.remove(marker_path)
+
+
+
+def renameNoReplace(src_path, dst_path):
+    """ Rename a file, unless a file is already at the new path, in which case nothing changes. The check and
+        the rename are one operation (a hard link), so a file written to the new path meanwhile by another
+        process is never replaced.
+
+    Arguments:
+        src_path: [str] Path to the file.
+        dst_path: [str] New path.
+
+    Return:
+        [bool] True if the file was renamed, False if a file was already at the new path.
+    """
+
+    try:
+        os.link(src_path, dst_path)
+
+    except FileExistsError:
+        return False
+
+    # Without hard links, check and rename
+    except (AttributeError, NotImplementedError, PermissionError):
+        if os.path.exists(dst_path):
+            return False
+
+        os.replace(src_path, dst_path)
+        return True
+
+    os.remove(src_path)
+
+    return True
+
+
+
+def stopProcess(proc, timeout=30.0):
+    """ Stop a process started with multiprocessing, killing it if it does not stop in time.
+
+    Arguments:
+        proc: [Process] The process.
+
+    Keyword arguments:
+        timeout: [float] Time to wait for the process to stop (s). 30 by default.
+    """
+
+    proc.terminate()
+    proc.join(timeout)
+    if proc.is_alive():
+        proc.kill()
+        proc.join()
+
+
+
+class LogStream(object):
+    def __init__(self, logger, level=logging.INFO):
+        """ A file-like object which writes each line given to it to a logger, so the printed progress of a
+            function can be redirected into the log with contextlib.redirect_stdout().
+
+        Arguments:
+            logger: [Logger] The logger.
+
+        Keyword arguments:
+            level: [int] Logging level of the lines. logging.INFO by default.
+        """
+
+        self.logger = logger
+        self.level = level
+        self.buffer = ""
+
+
+
+    def write(self, text):
+        """ Log every complete line of the text, and keep the rest until it is completed. """
+
+        self.buffer += text
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            if line.strip():
+                self.logger.log(self.level, line.rstrip())
+
+        return len(text)
+
+
+
+    def flush(self):
+        """ Log the incomplete line which is left. """
+
+        if self.buffer.strip():
+            self.logger.log(self.level, self.buffer.rstrip())
+
+        self.buffer = ""
+
+
+
+def logFormatter():
+    """ The format of the log lines of the correlator and of the jobs next to it.
+
+    Return:
+        [Formatter] The formatter.
+    """
+
+    return logging.Formatter(fmt='%(asctime)s-%(levelname)-5s-%(module)-15s:%(lineno)-5d- %(message)s', \
+        datefmt='%Y/%m/%d %H:%M:%S')
+
+
+
+def initRotatingLog(logger, log_dir, prefix, keep_days):
+    """ Log to a file which is rotated at midnight and compressed, and to the terminal, as the correlator
+        does. The log files of the prefix older than the given number of days are deleted.
+
+    Arguments:
+        logger: [Logger] The logger.
+        log_dir: [str] Folder of the log files.
+        prefix: [str] Beginning of the names of the log files, which are <prefix>_YYYYMMDD_hhmmss.log.
+        keep_days: [float] Age of the log files which are deleted (days).
+
+    Return:
+        [str] Path to the log file.
+    """
+
+    mkdirP(log_dir)
+
+    log_formatter = logFormatter()
+
+    # Delete the old logs, and compress the rotated ones in the background
+    _, _, logs_to_compress = cleanOldFiles(log_dir, "{:s}_*.log*".format(prefix), keep_days, \
+        compress_pattern="{:s}_*.log.????-??-??".format(prefix))
+    cleanOldFiles(log_dir, ".{:s}_*.gz.part*".format(prefix), 1)
+    if logs_to_compress:
+        threading.Thread(target=gzipFiles, args=(logs_to_compress,), daemon=True).start()
+
+    def _rotate(source, dest):
+        gzipRotator(source, dest)
+        cleanOldFiles(log_dir, "{:s}_*.log*".format(prefix), keep_days)
+
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file = os.path.join(log_dir, "{:s}_{:s}.log".format(prefix, timestamp))
+
+    # Rotate the log at midnight and compress the rotated file
+    file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when="midnight")
+    file_handler.namer = gzipNamer
+    file_handler.rotator = _rotate
+    file_handler.setFormatter(log_formatter)
+    logger.addHandler(file_handler)
+
+    # Print to the terminal, on stderr, so the printed output can be redirected to the log
+    console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setFormatter(log_formatter)
+    logger.addHandler(console_handler)
+
+    return log_file
 
 
 
