@@ -35,9 +35,10 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH, R_MEAN_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import ENCOUNTER_N_HILL, ENTRY_INTERFACE_HT, FLAG_TITLES, \
     GTO_APOGEE_HT, HILL_RADIUS_EARTH, LEO_APOGEE_HT, LUNAR_HILL_RADIUS, MEO_APOGEE_HT, MOON_DISTANCE, \
     MOON_RADIUS, MOON_REACH, SURVIVAL_MIN_HT, entryBoundState
+from wmpl.Utils.Misc import valueText
 from wmpl.Utils.OSTools import importBasemap, jsonValues, mkdirP, temporaryPath, writeFileAtomic
 from wmpl.Utils.Pickling import loadPickle
-from wmpl.Utils.TrajConversions import eci2Synodic, jd2Date
+from wmpl.Utils.TrajConversions import eci2Synodic, eciDateToJ2000, eciJ2000ToDate, jd2Date
 
 
 # Endings of the names of the pickles and the reports of the geocentric solutions
@@ -222,7 +223,11 @@ def objectRow(geo_traj, pickle_path, root_dir):
     #   model
     interp = geo_traj.interpretation
     row['class'] = geo_traj.interpretation_class
-    row['class_fraction'] = interp['class_fraction']
+
+    # The fraction of the runs of the class given, which for an undetermined object is not the one of its
+    #   nominal class
+    class_fractions = interp.get('class_fractions')
+    row['class_fraction'] = class_fractions.get(row['class']) if class_fractions else None
     row['label'] = interp['label']
     row['flags'] = {}
     for name, _ in FLAG_TITLES:
@@ -315,16 +320,6 @@ def loadRows(root_dir, cache_path=None, verbose=True):
         print("{:d} geocentric solutions".format(len(rows)))
 
     return sorted(rows, key=lambda row: row['jd'])
-
-
-
-def valueText(value, fmt):
-    """ A value with its format, or "None". """
-
-    if value is None:
-        return "None"
-
-    return fmt.format(value)
 
 
 
@@ -896,9 +891,10 @@ def synodicPath(days, positions, jd_entry):
         (x, y): [ndarray] Coordinates toward the Moon and ahead of it in its orbit (distances of the Moon).
     """
 
-    # The Moon at the times of the path, and one second later for the direction of its motion
+    # The Moon at the times of the path, and one second later for the direction of its motion, in the fixed
+    #   axes of the propagation of the path, the frame of date at the entry
     jd = jd_entry - np.asarray(days)
-    moon, _ = thirdBodyPositionsFast(np.concatenate([jd, jd + 1.0/86400.0]))
+    moon, _ = thirdBodyPositionsFast(np.concatenate([jd, jd + 1.0/86400.0]), frame_jd=jd_entry)
     moon_pos, moon_next = moon[:len(jd)], moon[len(jd):]
 
     return eci2Synodic(positions, moon_pos, moon_next - moon_pos)
@@ -936,13 +932,27 @@ def plotSynodic(root_dir, rows, file_path):
         if entry is None:
             entry = geo_traj.nominal['entry']
 
-        # Back to a few days before the last close encounter
+        # Back to a few days before the last close encounter, through the position at the encounter, as the
+        #   path is stored every few hours
         days, positions = encounter['track']
         span = SYNODIC_DAYS
-        if encounter['close'] or encounter['intersects']:
+        close = encounter['close'] or encounter['intersects']
+        if close:
             span = encounter['days_before_entry'] + SYNODIC_MARGIN_DAYS
         keep = days <= span
-        x, y = synodicPath(days[keep], positions[keep], entry['jd'])
+        days, positions = days[keep], positions[keep]
+        k_close = None
+        if close and (encounter.get('position') is not None):
+
+            # The position is in the frame of date of the encounter, the path in the one of the entry
+            position = eciJ2000ToDate(entry['jd'], eciDateToJ2000(encounter['jd'], \
+                np.array(encounter['position'])))
+            k_close = int(np.searchsorted(days, encounter['days_before_entry']))
+            days = np.insert(days, k_close, encounter['days_before_entry'])
+            positions = np.insert(positions, k_close, position, axis=0)
+        elif close:
+            k_close = int(np.argmin(np.abs(days - encounter['days_before_entry'])))
+        x, y = synodicPath(days, positions, entry['jd'])
 
         ax.plot(x, y, color='#0072B2', linewidth=0.8)
         ax.scatter([x[0]], [y[0]], s=12, color='k', zorder=4)
@@ -951,9 +961,8 @@ def plotSynodic(root_dir, rows, file_path):
         ax.plot(1.0 + hill*np.cos(angle), hill*np.sin(angle), color='0.5', linewidth=0.6, linestyle='--')
 
         # The last close encounter
-        if encounter['close'] or encounter['intersects']:
-            k = int(np.argmin(np.abs(days[keep] - encounter['days_before_entry'])))
-            ax.scatter([x[k]], [y[k]], marker='*', s=60, color='#D55E00', zorder=6)
+        if k_close is not None:
+            ax.scatter([x[k_close]], [y[k_close]], marker='*', s=60, color='#D55E00', zorder=6)
 
         limit = max(1.3, 1.1*np.max(np.abs(np.concatenate([x, y]))))
         ax.set_xlim(-limit, limit)

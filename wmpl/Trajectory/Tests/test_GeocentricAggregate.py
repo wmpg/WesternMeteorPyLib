@@ -56,6 +56,10 @@ def testSummariesCandidatesPlotsAndIndex(solvedRoot):
     assert len(rows) == 1
     assert rows[0]['class'] == 'inconsistent'
 
+    # The fraction of the runs of the class given
+    geo_traj = loadPickle(*os.path.split(os.path.join(solvedRoot, rows[0]['pickle'])))
+    assert rows[0]['class_fraction'] == geo_traj.interpretation['class_fractions']['inconsistent']
+
     # A natural object is reported from the lower bound of the speed at 122 km, with both bounds in the row
     row = rows[0]
     assert (row['entry_bound'] == 'lower') and (row['entry']['speed'] == row['speed_entry_lower'])

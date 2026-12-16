@@ -78,3 +78,21 @@ def valueFormat(value_format, value, unc_format, unc, std_name, multi=None, deg=
 
 
     return ret_str
+
+
+
+def valueText(value, value_format):
+    """ A value in its format, or "None" if there is no value.
+
+    Arguments:
+        value: [float] The value, or None.
+        value_format: [str] The format, e.g. "{:.4f}".
+
+    Return:
+        [str] The text.
+    """
+
+    if value is None:
+        return "None"
+
+    return value_format.format(value)
