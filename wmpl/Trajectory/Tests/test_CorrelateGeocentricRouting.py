@@ -297,3 +297,39 @@ def testFailedQueueKeepsTheCandidate(tmp_path):
     assert not dh.observations_db.checkObsPaired('o1')
 
     _closeDatabases(dh)
+
+
+
+def testLongPassCandidatePairsOnlyTheObservationsItUses(tmp_path):
+    """ A candidate of a long pass (geocentric_only) is queued with the observations its solution uses paired,
+        and the station it rejected stays unpaired. An unbound one, or one which rejected an observation it
+        must use, leaves no trace.
+    """
+
+    dh = _makeParent(str(tmp_path), [], mcmode=MCMODE_CANDS | MCMODE_PHASE1)
+    dh.geocentric_dir = os.path.join(dh.output_dir, 'geocentric')
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+
+    # Unbound, or bound but without the observation it must use
+    for traj_id, bound, required in [('T_HELIO', False, None), ('T_REJECT', True, ['o3'])]:
+        traj = _boundTraj(traj_id, ['o1', 'o2', 'o3'], bound=bound)
+        traj.observations[2].ignore_station = True
+        traj.generateFileName = _keepFileName
+        assert tc.solveTrajectory(traj, 10, mcmode=MCMODE_CANDS | MCMODE_PHASE1, \
+            matched_obs=_matched(['o1', 'o2', 'o3']), fit_result=('ok', traj), geocentric_only=True, \
+            required_obs_ids=required) is False
+
+    assert queueItems(dh.geocentric_dir) == []
+    assert not any(dh.observations_db.checkObsPaired(obs_id) for obs_id in ['o1', 'o2', 'o3'])
+
+    # Bound, with the third station rejected by the solution
+    traj = _boundTraj('T_BOUND', ['o1', 'o2', 'o3'])
+    traj.observations[2].ignore_station = True
+    assert tc.solveTrajectory(traj, 10, mcmode=MCMODE_CANDS | MCMODE_PHASE1, \
+        matched_obs=_matched(['o1', 'o2', 'o3']), fit_result=('ok', traj), geocentric_only=True) is True
+
+    assert queueItems(dh.geocentric_dir) == [queueName(traj)]
+    assert [dh.observations_db.checkObsPaired(obs_id) for obs_id in ['o1', 'o2', 'o3']] == [True, True, False]
+    assert dh.trajectory_db.getTrajStatus('T_BOUND') is None
+
+    _closeDatabases(dh)

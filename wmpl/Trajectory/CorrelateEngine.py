@@ -1461,9 +1461,11 @@ class TrajectoryCorrelator(object):
             log.info("  {:s}".format(str(obs_new.obs_id)))
             queued_traj.infillWithObs(obs_new)
 
+        # The object is kept only if its solution uses the new observations
         routed = self.solveTrajectory(queued_traj, self.traj_constraints.error_mc_runs, \
             mcmode=MCMODE_PHASE1, matched_obs=candidate_observations, verbose=verbose, geocentric_only=True, \
-            queue_id=queued_traj.traj_id)
+            queue_id=queued_traj.traj_id, \
+            required_obs_ids=[met_obs.id for _, met_obs in candidate_observations])
         if not routed:
             tried[key] = time.time()
 
@@ -1521,9 +1523,12 @@ class TrajectoryCorrelator(object):
         # Add new stations to the queued objects
         for queued_traj, queued_span in queued:
 
+            # Long or slow observations within LONG_PASS_MAX_GAP of the object, and the others within
+            #   max_toffset, as in the normal pairing
             stations = set(obs.station_id for obs in queued_traj.observations)
             new_obs = [met_obs for met_obs in unpaired if (met_obs.station_code not in stations) \
-                and spansClose(spans[met_obs.id], queued_span) \
+                and spansClose(spans[met_obs.id], queued_span, max_gap=(LONG_PASS_MAX_GAP \
+                    if isLongPass(met_obs) else self.traj_constraints.max_toffset)) \
                 and (not self.dh.checkIfObsPaired(met_obs.id, verbose=verbose))]
 
             # Only one observation per station, the longest
@@ -1646,7 +1651,7 @@ class TrajectoryCorrelator(object):
 
     def solveTrajectory(self, traj, mc_runs, mcmode=MCMODE_ALL, matched_obs=None, orig_traj=None, \
             verbose=False, fit_result=None, fit_log=None, mc_cancel_check=None, geocentric_only=False, \
-            queue_id=None):
+            queue_id=None, required_obs_ids=None):
         """ Given an initialized Trajectory object with observation, run the solver and automatically
             reject bad observations.
 
@@ -1666,9 +1671,12 @@ class TrajectoryCorrelator(object):
                 remote child. None by default.
             geocentric_only: [bool] Keep the solution only if it goes to the geocentric pipeline, as for the
                 candidates of long passes. Any other solution, or a failed fit, is discarded without a trace,
-                so its observations stay unpaired. False by default.
+                so its observations stay unpaired, and only the observations the solution uses are paired.
+                False by default.
             queue_id: [str] Trajectory ID under which a solution of the geocentric pipeline is queued, to
                 replace a queued object. None by default, in which case the ID of the solution is used.
+            required_obs_ids: [list] With geocentric_only, the solution is discarded if it does not use all of
+                these observations, as when new stations are added to a queued object. None by default.
 
         Return:
             successful: [bool] True if successfully solved
@@ -1754,10 +1762,17 @@ class TrajectoryCorrelator(object):
         # A simple solution bound to the Earth goes to the geocentric pipeline, without the Monte Carlo phase
         route_geocentric = bool(mcmode & MCMODE_PHASE1) and self.routesGeocentric(traj)
 
-        # A candidate kept only for the geocentric pipeline is discarded if it does not go there
+        # A candidate kept only for the geocentric pipeline is discarded if it does not go there, or if it
+        #   rejected one of the observations it was made for
         if geocentric_only and (not route_geocentric):
             log.info("Not bound to the Earth, the candidate is discarded and its observations stay unpaired")
             return False
+
+        if geocentric_only and required_obs_ids:
+            used_ids = [obs.obs_id for obs in traj.observations if not obs.ignore_station]
+            if not all(obs_id in used_ids for obs_id in required_obs_ids):
+                log.info("The solution rejected the new observations, they stay unpaired")
+                return False
 
         ### Run the Monte Carlo phase if mcmode includes MCMODE_PHASE2 ###
         if (mcmode & MCMODE_PHASE2) and (not route_geocentric):
@@ -2026,7 +2041,12 @@ class TrajectoryCorrelator(object):
                     # A queued object of the geocentric pipeline is not saved with the trajectories, but its
                     #   observations stay paired to it, so they are not paired into other trajectories
                     if route_geocentric:
-                        if (mcmode != MCMODE_PHASE2) and (matched_obs is not None) and (not paired_early) \
+
+                        # A candidate of a long pass pairs only the observations its solution uses
+                        if geocentric_only and (matched_obs is not None):
+                            matched_obs = [entry for entry in matched_obs if entry[1].id in traj.obs_ids]
+
+                        if (mcmode != MCMODE_PHASE2) and matched_obs and (not paired_early) \
                             and (self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose) is False):
 
                             log.warning("unable to record the paired observations of {}, keeping the " \
