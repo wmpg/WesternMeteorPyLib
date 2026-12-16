@@ -70,6 +70,28 @@ def writeFileAtomic(file_path, text):
 
 
 
+def reportVersion(report_path):
+    """ The commit of WMPL which wrote a report, from its footer (see Trajectory.reportFooter()).
+
+    Arguments:
+        report_path: [str] Path of the report.
+
+    Return:
+        [str] The first 8 characters of the commit, or "unknown".
+    """
+
+    if not os.path.isfile(report_path):
+        return "unknown"
+
+    with open(report_path) as f:
+        for line in f:
+            if line.startswith("WMPL version commit:"):
+                return line.split(":")[1].strip()[:8]
+
+    return "unknown"
+
+
+
 def jsonValues(obj):
     """ Turn the numpy values of a nested structure of dictionaries, lists and tuples into Python ones, so it
         can be written as JSON.

@@ -98,6 +98,23 @@ def testSummariesCandidatesPlotsAndIndex(solvedRoot):
 
     assert aggregate(solvedRoot, plots=False, verbose=False) == rows
 
+    # A changed report refreshes the version of the cached row, and a dangling link is skipped
+    report_path = os.path.join(solvedRoot, rows[0]['report'])
+    with open(report_path) as f:
+        report = f.read()
+    with open(report_path, 'w') as f:
+        f.write("\n".join([line for line in report.split("\n") if not line.startswith("WMPL version commit")]) \
+            + "\nWMPL version commit: fedcba9876543210\n")
+    link = os.path.join(os.path.dirname(report_path), "missing_geocentric_trajectory.pickle")
+    os.symlink(os.path.join(os.path.dirname(report_path), "nowhere.pickle"), link)
+    try:
+        cached = aggregate(solvedRoot, plots=False, verbose=False)
+        assert (len(cached) == 1) and (cached[0]['version'] == "fedcba98")
+    finally:
+        os.remove(link)
+        with open(report_path, 'w') as f:
+            f.write(report)
+
 
 
 def testSummaryColumnsAreAligned(solvedRoot):
@@ -168,4 +185,7 @@ def testLinksFromAnotherOutputFolder(solvedRoot, tmp_path):
 
     link = os.path.relpath(os.path.join(solvedRoot, rows[0]['report']), output)
     assert "href=\"{:s}\"".format(link) in index
+
+    # Without plots, the index does not link any
+    assert "<img" not in index
     assert os.path.isfile(os.path.join(output, link))

@@ -36,7 +36,8 @@ from wmpl.Trajectory.GeocentricTrajectory import ENCOUNTER_N_HILL, ENTRY_INTERFA
     GTO_APOGEE_HT, HILL_RADIUS_EARTH, LEO_APOGEE_HT, LUNAR_HILL_RADIUS, MEO_APOGEE_HT, MOON_DISTANCE, \
     MOON_RADIUS, MOON_REACH, SURVIVAL_MIN_HT, entryBoundState
 from wmpl.Utils.Misc import valueText
-from wmpl.Utils.OSTools import importBasemap, jsonValues, mkdirP, temporaryPath, writeFileAtomic
+from wmpl.Utils.OSTools import importBasemap, jsonValues, mkdirP, reportVersion, temporaryPath, \
+    writeFileAtomic
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import eci2Synodic, eciDateToJ2000, eciJ2000ToDate, jd2Date
 
@@ -61,7 +62,7 @@ CANDIDATES_FILE = "geocentric_candidates.txt"
 ROWS_CACHE_FILE = "geocentric_rows.json"
 
 # Version of the rows in the cache, changed when the rows change so the cached ones are made again
-ROWS_VERSION = 3
+ROWS_VERSION = 4
 INDEX_FILE = "index.html"
 
 # Minutes between two rebuilds in the auto mode
@@ -131,28 +132,6 @@ def findSolutions(dir_path):
                 paths.append(os.path.join(root, file_name))
 
     return sorted(paths)
-
-
-
-def reportVersion(report_path):
-    """ The commit of WMPL which wrote a report, from its footer.
-
-    Arguments:
-        report_path: [str] Path of the report.
-
-    Return:
-        [str] The first 8 characters of the commit, or "unknown".
-    """
-
-    if not os.path.isfile(report_path):
-        return "unknown"
-
-    with open(report_path) as f:
-        for line in f:
-            if line.startswith("WMPL version commit:"):
-                return line.split(":")[1].strip()[:8]
-
-    return "unknown"
 
 
 
@@ -249,6 +228,13 @@ def objectRow(geo_traj, pickle_path, root_dir):
     # The previous perigee passage
     survival = geo_traj.survival
     row['previous_perigee_ht'] = survival['min_ht'] if survival is not None else None
+
+    # The apogee of the bound of the speed the survival test is from
+    row['survival_apogee_dist'] = None
+    if survival is not None:
+        survival_entry = entryBoundState(nominal, survival.get('bound', 'upper'))
+        if survival_entry is not None:
+            row['survival_apogee_dist'] = survival_entry['apogee_dist']
     row['survived'] = survival['survived'] if survival is not None else None
 
     # The last close encounter with the Moon, or the closest approach, from the path back or the survival test
@@ -268,7 +254,8 @@ def objectRow(geo_traj, pickle_path, root_dir):
 
 def loadRows(root_dir, cache_path=None, verbose=True):
     """ The rows of all solutions under the trajectories folder. The rows are kept in a cache by the path, the
-        modification time and the size of the pickle, so only new and changed pickles are loaded.
+        modification time and the size of the pickle and of its report, so only new and changed solutions are
+        loaded.
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -293,11 +280,27 @@ def loadRows(root_dir, cache_path=None, verbose=True):
     new_cache = {}
     for pickle_path in findSolutions(os.path.join(root_dir, TRAJECTORIES_DIR)):
 
-        stat = os.stat(pickle_path)
+        # A pickle removed since the listing, or a dangling link, is skipped
+        try:
+            stat = os.stat(pickle_path)
+        except OSError as e:
+            if verbose:
+                print("Skipping {:s}: {:s}".format(pickle_path, repr(e)))
+            continue
+
+        # The report too, whose footer gives the version
+        report_path = pickle_path.replace(PICKLE_SUFFIX, REPORT_SUFFIX)
+        try:
+            report_stat = os.stat(report_path)
+            report_key = [report_stat.st_mtime_ns, report_stat.st_size]
+        except OSError:
+            report_key = None
+
         key = os.path.relpath(pickle_path, root_dir)
         entry = cache.get(key)
         if (entry is not None) and (entry['mtime_ns'] == stat.st_mtime_ns) \
-            and (entry['size'] == stat.st_size) and (entry.get('version') == ROWS_VERSION):
+            and (entry['size'] == stat.st_size) and (entry.get('version') == ROWS_VERSION) \
+            and (entry.get('report') == report_key):
             row = entry['row']
 
         else:
@@ -310,7 +313,7 @@ def loadRows(root_dir, cache_path=None, verbose=True):
                 continue
 
         new_cache[key] = {'mtime_ns': stat.st_mtime_ns, 'size': stat.st_size, 'version': ROWS_VERSION, \
-            'row': row}
+            'report': report_key, 'row': row}
         rows.append(row)
 
     if cache_path is not None:
@@ -660,7 +663,10 @@ def plotSpeedApogee(rows, file_path):
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 6), sharey=True)
 
-    top = 3*HILL_RADIUS_EARTH
+    # The unbound objects above the farthest bound apogee
+    apogees = [row['entry']['apogee_dist'] for row in rows if (row['entry'] is not None) \
+        and (row['entry']['apogee_dist'] is not None)]
+    top = max([3*HILL_RADIUS_EARTH] + [2*apogee for apogee in apogees])
     for row in rows:
         entry = row['entry']
         if entry is None:
@@ -705,20 +711,22 @@ def plotSpeedApogee(rows, file_path):
 
 
 def plotSurvival(rows, file_path):
-    """ The lowest height of the previous perigee passage against the apogee distance: the survival test,
-        which tells the objects which were on their orbit (above the survival height) from meteors whose speed
-        is underestimated (thousands of km inside the Earth).
+    """ The lowest height of the previous perigee passage against the apogee distance of the bound of the
+        speed the survival test is from: the survival test, which tells the objects which were on their orbit
+        (above the survival height) from meteors whose speed is underestimated (thousands of km inside the
+        Earth).
     """
 
     fig, ax = plt.subplots(figsize=(8, 6))
 
     for row in rows:
-        entry = row['entry']
-        if (entry is None) or (entry['apogee_dist'] is None) or (row['previous_perigee_ht'] is None):
+
+        # The apogee of the bound of the speed the survival test is from
+        apogee = row.get('survival_apogee_dist')
+        if (apogee is None) or (row['previous_perigee_ht'] is None):
             continue
 
-        ax.scatter(entry['apogee_dist'], row['previous_perigee_ht'], s=16, color=classColor(row['class']), \
-            zorder=3)
+        ax.scatter(apogee, row['previous_perigee_ht'], s=16, color=classColor(row['class']), zorder=3)
 
     ax.axhline(SURVIVAL_MIN_HT, color='k', linewidth=0.8)
     ax.axhline(0.0, color='0.5', linewidth=0.6, linestyle=':')
@@ -908,7 +916,18 @@ def plotSynodic(root_dir, rows, file_path):
         launch from the Moon shows as a pass by that point, and its Hill sphere is a fixed circle.
     """
 
-    candidates = bestCandidates(rows)[:MAX_SYNODIC_PATHS]
+    # The best candidates with a path back, up to MAX_SYNODIC_PATHS of them
+    candidates = []
+    for row in bestCandidates(rows):
+        if len(candidates) >= MAX_SYNODIC_PATHS:
+            break
+        try:
+            geo_traj = loadPickle(*os.path.split(os.path.join(root_dir, row['pickle'])))
+        except Exception:
+            continue
+        encounter = geo_traj.encounter
+        if (encounter is not None) and ('track' in encounter) and (len(encounter['track'][0]) >= 2):
+            candidates.append((row, geo_traj))
 
     n_cols = 3
     n_rows = max(int(np.ceil(len(candidates)/n_cols)), 1)
@@ -916,16 +935,9 @@ def plotSynodic(root_dir, rows, file_path):
     angle = np.linspace(0.0, 2*np.pi, 200)
     hill = ENCOUNTER_N_HILL*LUNAR_HILL_RADIUS/MOON_DISTANCE
 
-    for ax, row in zip(axes.ravel(), candidates):
-
-        try:
-            geo_traj = loadPickle(*os.path.split(os.path.join(root_dir, row['pickle'])))
-        except Exception:
-            continue
+    for ax, (row, geo_traj) in zip(axes.ravel(), candidates):
 
         encounter = geo_traj.encounter
-        if (encounter is None) or ('track' not in encounter) or (len(encounter['track'][0]) < 2):
-            continue
 
         # The path is from the bound of the speed at the entry interface which the encounter is from
         entry = entryBoundState(geo_traj.nominal, encounter.get('bound', 'upper'))
@@ -1026,7 +1038,7 @@ def savePlots(root_dir, rows, plots_dir):
 
 
 
-def indexHtml(rows, summary_files, root_link=".."):
+def indexHtml(rows, summary_files, root_link="..", plot_files=None):
     """ The static page which links the tally, the summaries, the plots and the reports of the candidates.
 
     Arguments:
@@ -1036,6 +1048,7 @@ def indexHtml(rows, summary_files, root_link=".."):
     Keyword arguments:
         root_link: [str] Path of the root folder relative to the folder of the page, to which the paths of the
             reports are joined. ".." by default, for the summary folder under the root.
+        plot_files: [list] The names of the plots which exist. None by default, in which case all are listed.
 
     Return:
         [str] The page.
@@ -1096,6 +1109,8 @@ def indexHtml(rows, summary_files, root_link=".."):
     # The plots
     lines.append("<h2>Plots</h2>")
     for file_name, title, _ in PLOTS:
+        if (plot_files is not None) and (file_name not in plot_files):
+            continue
         lines.append("<h3>{:s}</h3><a href=\"{:s}/{:s}\"><img src=\"{:s}/{:s}\" alt=\"{:s}\"></a>".format( \
             html.escape(title), PLOTS_DIR, file_name, PLOTS_DIR, file_name, html.escape(title)))
 
@@ -1196,7 +1211,10 @@ def aggregate(root_dir, summary_dir=None, plots=True, verbose=True):
     if plots:
         savePlots(root_dir, rows, os.path.join(summary_dir, PLOTS_DIR))
 
-    writeFileAtomic(os.path.join(summary_dir, INDEX_FILE), indexHtml(rows, files, root_link=root_link))
+    plot_dir = os.path.join(summary_dir, PLOTS_DIR)
+    plot_files = [file_name for file_name, _, _ in PLOTS if os.path.isfile(os.path.join(plot_dir, file_name))]
+    writeFileAtomic(os.path.join(summary_dir, INDEX_FILE), indexHtml(rows, files, root_link=root_link, \
+        plot_files=plot_files))
 
     if verbose:
         print("Wrote the summaries, the candidates and the index to {:s}".format(summary_dir))

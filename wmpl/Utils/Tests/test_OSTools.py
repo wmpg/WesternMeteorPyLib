@@ -11,7 +11,7 @@ import os
 
 import numpy as np
 
-from wmpl.Utils.OSTools import jsonValues, temporaryPath, writeFileAtomic
+from wmpl.Utils.OSTools import jsonValues, reportVersion, temporaryPath, writeFileAtomic
 
 
 
@@ -39,3 +39,18 @@ def testJsonValuesOfNumpyScalars():
     assert values == {'a': 1.5, 'b': [2, [True, None]], 'c': "text"}
     assert type(values['a']) is float and type(values['b'][0]) is int and type(values['b'][1][0]) is bool
     assert json.loads(json.dumps(values)) == values
+
+
+
+def testReportVersionFromTheFooter(tmp_path):
+    """ The commit of WMPL is read from the footer of a report, and is unknown without one or without the
+        report.
+    """
+
+    report_path = str(tmp_path/"report.txt")
+    writeFileAtomic(report_path, "Report\nWMPL version commit: 0123456789abcdef\nWMPL version date: x\n")
+    assert reportVersion(report_path) == "01234567"
+
+    writeFileAtomic(report_path, "Report\n")
+    assert reportVersion(report_path) == "unknown"
+    assert reportVersion(str(tmp_path/"none.txt")) == "unknown"
