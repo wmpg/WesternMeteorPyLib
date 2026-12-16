@@ -8,9 +8,10 @@ import os
 import pickle
 import types
 
-from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, MCMODE_CANDS, \
-    MCMODE_PHASE1, MCMODE_PHASE2
-from wmpl.Trajectory.GeocentricCorrelate import QUEUE_DIR, boundToEarth, queueItems, queueName
+from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, BIN_EDGE_MARGIN, \
+    MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
+from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MARGIN, QUEUE_DIR, boundToEarth, queueItems, \
+    queueName
 from wmpl.Trajectory.Tests.test_CorrelateDistributed import _addTrajRow, _fakeTraj, _makeParent
 from wmpl.Utils.Pickling import savePickle
 
@@ -331,5 +332,27 @@ def testLongPassCandidatePairsOnlyTheObservationsItUses(tmp_path):
     assert queueItems(dh.geocentric_dir) == [queueName(traj)]
     assert [dh.observations_db.checkObsPaired(obs_id) for obs_id in ['o1', 'o2', 'o3']] == [True, True, False]
     assert dh.trajectory_db.getTrajStatus('T_BOUND') is None
+
+    _closeDatabases(dh)
+
+
+
+def testLongPassesLoadAWiderMargin(tmp_path):
+    """ With the pairing of long passes, the observations around a time bin are loaded within the wider margin
+        it needs, and otherwise, or on a child node or without the simple solutions, within that of the
+        normal pairing.
+    """
+
+    dh = _makeParent(str(tmp_path), [], mcmode=MCMODE_CANDS | MCMODE_PHASE1)
+
+    dh.geocentric_dir = None
+    assert dh.loadMargin(MCMODE_CANDS | MCMODE_PHASE1) == BIN_EDGE_MARGIN
+
+    dh.geocentric_dir = os.path.join(dh.output_dir, 'geocentric')
+    assert dh.loadMargin(MCMODE_CANDS | MCMODE_PHASE1) == BIN_EDGE_MARGIN + LONG_PASS_MARGIN
+    assert dh.loadMargin(MCMODE_CANDS) == BIN_EDGE_MARGIN
+
+    dh.isRemoteChild = lambda: True
+    assert dh.loadMargin(MCMODE_CANDS | MCMODE_PHASE1) == BIN_EDGE_MARGIN
 
     _closeDatabases(dh)

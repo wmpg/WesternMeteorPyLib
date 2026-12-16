@@ -99,6 +99,10 @@ SLOW_PASS_MAX_ANG_VEL = 3.0
 #   pass at 7.5 km/s, so two stations which see the two ends of a 150 s pass are up to about 100 s apart
 LONG_PASS_MAX_GAP = 120.0
 
+# Margin around a time bin within which the pairing of long passes takes the observations (s), beyond the
+#   margin of the normal pairing, so the observations of a pass across the edge of a bin are all there
+LONG_PASS_MARGIN = 2*LONG_PASS_MAX_GAP
+
 # Name of the file which keeps the candidates of long passes which were solved and were not bound, so they
 #   are not solved again in every pass, and the number of days they are kept
 LONG_PASS_TRIED_FILE = "long_pass_tried.json"

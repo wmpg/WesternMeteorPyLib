@@ -13,8 +13,8 @@ import signal
 import time
 import numpy as np
 
-from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MAX_GAP, boundToEarth, isLongPass, \
-    loadTriedCandidates, observationSpan, queuedObjects, saveTriedCandidates, spansClose
+from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MARGIN, LONG_PASS_MAX_GAP, boundToEarth, \
+    isLongPass, loadTriedCandidates, observationSpan, queuedObjects, saveTriedCandidates, spansClose
 from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajectory, moveStateVector
 from wmpl.Utils.Earth import greatCircleDistance
 from wmpl.Utils.Math import vectNorm, vectMag, angleBetweenVectors, vectorFromPointDirectionAndAngle, \
@@ -3371,7 +3371,7 @@ class TrajectoryCorrelator(object):
 
             # Pair the long passes of the objects bound to the Earth among the observations left unpaired
             if (mcmode != MCMODE_PHASE2) and self.longPassesOn(mcmode):
-                margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN + 2*LONG_PASS_MAX_GAP)
+                margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN + LONG_PASS_MARGIN)
                 self.pairLongPasses([met_obs for met_obs in unpaired_observations_all \
                     if own_beg - margin <= met_obs.reference_dt <= own_end + margin], own_beg, own_end, \
                     verbose=verbose)

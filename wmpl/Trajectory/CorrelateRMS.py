@@ -35,7 +35,8 @@ from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase
     splitTrajFilePath
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr, \
     createFitPool, MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
-from wmpl.Trajectory.GeocentricCorrelate import boundToEarth, geocentricRoot, queueTrajectory
+from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MARGIN, boundToEarth, geocentricRoot, \
+    queueTrajectory
 from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
@@ -1980,6 +1981,27 @@ class RMSDataHandle(object):
 
         if (self.mc_mode & MCMODE_PHASE1 and not self.mc_mode & MCMODE_PHASE2) or save_phase1:
             self.saveCandOrTraj(traj, '{}_trajectory.pickle'.format(traj.longname), verbose=verbose)
+
+
+
+    def loadMargin(self, mcmode):
+        """ The margin around a time bin within which its observations are loaded: that of the normal pairing,
+            which only uses the observations within it, and with the pairing of long passes (see
+            TrajectoryCorrelator.longPassesOn()) the wider one which that needs.
+
+        Arguments:
+            mcmode: [int] Correlator stages which run.
+
+        Return:
+            [float] The margin (s).
+        """
+
+        if (getattr(self, 'geocentric_dir', None) is not None) and (not self.isRemoteChild()) \
+            and (mcmode & MCMODE_CANDS) and (mcmode & MCMODE_PHASE1):
+
+            return BIN_EDGE_MARGIN + LONG_PASS_MARGIN
+
+        return BIN_EDGE_MARGIN
 
 
 
@@ -5617,7 +5639,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
                         log.info("")
 
                         # Load the observations with a margin, so meteors at the edges of the bin are paired
-                        bin_margin = datetime.timedelta(seconds=BIN_EDGE_MARGIN)
+                        bin_margin = datetime.timedelta(seconds=dh.loadMargin(mcmode))
                         dh.unpaired_observations = dh.loadUnpairedObservations(dh.processing_list, \
                             dt_range=(bin_beg - bin_margin, bin_end + bin_margin))
                         log.info('loaded {} observations'.format(len(dh.unpaired_observations)))
