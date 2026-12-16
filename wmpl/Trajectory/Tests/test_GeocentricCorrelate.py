@@ -8,6 +8,8 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import os
+import subprocess
+import sys
 import types
 
 import matplotlib
@@ -22,7 +24,8 @@ from wmpl.Trajectory.GeocentricCorrelate import ATTEMPTS_SUFFIX, DONE_DIR, ERROR
     queueTrajectory, solutionDir, solveQueueItem
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.OSTools import unlockFileProcess
-from wmpl.Utils.Tests.LockTestHelpers import holdLock
+from wmpl.Utils.Pickling import savePickle
+from wmpl.Utils.Tests.LockTestHelpers import holdLock, wmplEnv
 
 
 
@@ -101,6 +104,25 @@ def testQueueReplacesTheQueuedSolution(tmp_path):
     # A solution without an ID cannot be queued
     with pytest.raises(ValueError):
         queueTrajectory(_queuedTraj(traj_id=None), root)
+
+
+
+def testPicklesAreQueuedByHand(tmp_path):
+    """ The command line puts trajectory pickles into the queue, with a trajectory ID if they have none. """
+
+    traj = _queuedTraj(traj_id=None)
+    for name in ['rbeg_lat', 'rbeg_lon', 'rbeg_ele', 'rend_lat', 'rend_lon', 'rend_ele']:
+        setattr(traj, name, 0.5)
+    savePickle(traj, str(tmp_path), "20261203_050000_trajectory.pickle")
+
+    result = subprocess.run([sys.executable, '-m', 'wmpl.Trajectory.GeocentricCorrelate', str(tmp_path), \
+        '--add', os.path.join(str(tmp_path), "20261203_050000_trajectory.pickle")], env=wmplEnv(), \
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert result.returncode == 0, result.stdout
+
+    root = os.path.join(str(tmp_path), "geocentric")
+    items = queueItems(root)
+    assert (len(items) == 1) and items[0].startswith("20261203050000_")
 
 
 
@@ -258,3 +280,12 @@ def testQueuedObjectIsSolvedAndSummarised(tmp_path):
     assert aggregateSolutions(root, plots=False)
     with open(os.path.join(root, SUMMARY_DIR, "geocentric_summary_all.txt")) as f:
         assert str(traj.traj_id) in f.read()
+
+
+
+def testNoSummariesBeforeTheFirstSolution(tmp_path):
+    """ The summaries are not written, and no error is printed, before anything was solved. """
+
+    root = str(tmp_path)
+    assert not aggregateSolutions(root)
+    assert not os.path.isdir(os.path.join(root, SUMMARY_DIR))

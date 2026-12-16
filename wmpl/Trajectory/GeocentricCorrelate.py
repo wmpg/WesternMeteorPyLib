@@ -438,6 +438,10 @@ def aggregateSolutions(root_dir, plots=True):
 
     from wmpl.Trajectory.GeocentricAggregate import aggregate
 
+    # Nothing to summarise before the first solution
+    if not os.path.isdir(os.path.join(root_dir, TRAJECTORIES_DIR)):
+        return False
+
     try:
         return aggregate(root_dir, plots=plots) is not None
 
@@ -545,10 +549,12 @@ if __name__ == "__main__":
 
     root_dir = geo_correlate.geocentricRoot(cml_args.dir_path, geocentric_dir=cml_args.geocentricdir)
 
-    # Queue the given pickles by hand
+    # Queue the given pickles by hand, with a trajectory ID if they have none
     if cml_args.add:
+        from wmpl.Trajectory.Trajectory import addTrajectoryID
+
         for pickle_path in cml_args.add:
-            traj = loadPickle(*os.path.split(os.path.abspath(pickle_path)))
+            traj = addTrajectoryID(loadPickle(*os.path.split(os.path.abspath(pickle_path))))
             print("Queued:", geo_correlate.queueTrajectory(traj, root_dir))
 
         sys.exit(0)
@@ -593,13 +599,20 @@ if __name__ == "__main__":
             t_start = time.time()
 
             # The printed progress of the solver and of the summaries goes into the log
-            with contextlib.redirect_stdout(LogStream(log)):
-                counts = geo_correlate.processQueue(root_dir, solver_kwargs=solver_kwargs, \
-                    plots=(not cml_args.noplots))
+            try:
+                with contextlib.redirect_stdout(LogStream(log)):
+                    counts = geo_correlate.processQueue(root_dir, solver_kwargs=solver_kwargs, \
+                        plots=(not cml_args.noplots))
 
-                # Rebuild the summaries after a pass which changed the solutions, and at the start
-                if (not cml_args.noaggregate) and (first_pass or counts['done'] or counts['failed']):
-                    geo_correlate.aggregateSolutions(root_dir, plots=(not cml_args.noplots))
+                    # Rebuild the summaries after a pass which changed the solutions, and at the start
+                    if (not cml_args.noaggregate) and (first_pass or counts['done'] or counts['failed']):
+                        geo_correlate.aggregateSolutions(root_dir, plots=(not cml_args.noplots))
+
+            # An error of the file system stops the pass, and the next pass tries again in the auto mode
+            except Exception:
+                log.warning("The pass of the queue stopped on an error:\n{:s}".format(traceback.format_exc()))
+                if not cml_args.auto:
+                    sys.exit(1)
 
             first_pass = False
 
