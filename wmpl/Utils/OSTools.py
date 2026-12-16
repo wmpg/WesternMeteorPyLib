@@ -657,6 +657,29 @@ def isDirChecked(path):
 
 
 
+def dirChangeStamp(dir_path):
+    """ Get a stamp of a directory which changes whenever an entry is added to or removed from it. Copying
+        tools such as rsync and cp set the modification time of a directory back to the time of the source,
+        so the stamp also holds the status change time and the number of links, which they cannot set back.
+        On Windows the status change time is the creation time, so no stamp is given there.
+
+    Arguments:
+        dir_path: [str] Path to the directory.
+
+    Return:
+        [tuple or None] (modification time, status change time, number of links), the times in ns, or None
+            on Windows, where the directory has to be listed to know whether it changed.
+    """
+
+    if os.name == 'nt':
+        return None
+
+    dir_stat = os.stat(dir_path)
+
+    return dir_stat.st_mtime_ns, dir_stat.st_ctime_ns, dir_stat.st_nlink
+
+
+
 def mkdirP(path):
     """ Makes a directory and handles all errors.
     """

@@ -39,7 +39,7 @@ from wmpl.Trajectory.Trajectory import Trajectory, checkVInitPart
 from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
     unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
-    gzipRotator, storedPath, localPath, isDirChecked
+    gzipRotator, storedPath, localPath, isDirChecked, dirChangeStamp
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -85,8 +85,8 @@ log = logging.getLogger("wmpl_logger")
 # Time of the last purge of each processed data folder by this process
 last_purge_times = {}
 
-# Night folders of each station listed by this process with the station directory time, so a station is
-#   listed again only when its directory changes
+# Night folders of each station listed by this process with the stamp of the station directory, so a
+#   station is listed again only when its directory changes
 station_listings = {}
 
 # Time of the last search for solutions missing from the Monte Carlo queue by this process
@@ -950,13 +950,13 @@ class RMSDataHandle(object):
 
         station_path = os.path.join(self.dir_path, station_name)
 
-        # Take the directory time before the listing, so a night added during the listing is found later
-        dir_mtime = os.stat(station_path).st_mtime_ns
+        # Take the directory stamp before the listing, so a night added during the listing is found later
+        dir_stamp = dirChangeStamp(station_path)
 
         # Reuse the previous listing if the directory did not change and it reaches back far enough
         listing = station_listings.get(station_path)
-        if (listing is not None) and (min_dt is not None) and (listing[0] == dir_mtime) \
-            and (min_dt >= listing[1]):
+        if (listing is not None) and (dir_stamp is not None) and (min_dt is not None) \
+            and (listing[0] == dir_stamp) and (min_dt >= listing[1]):
             return [night for night in listing[2] if night[1] >= min_dt]
 
         nights = []
@@ -975,7 +975,7 @@ class RMSDataHandle(object):
 
         # Remember only listings limited in time, which keeps the memory small
         if min_dt is not None:
-            station_listings[station_path] = (dir_mtime, min_dt, nights)
+            station_listings[station_path] = (dir_stamp, min_dt, nights)
 
         return nights
 

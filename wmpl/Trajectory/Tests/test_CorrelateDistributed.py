@@ -3279,6 +3279,7 @@ def testMissingMonteCarloInputsAreSearchedAtMostEveryInterval(tmp_path, monkeypa
 
 
 
+@pytest.mark.skipif(os.name == 'nt', reason="On Windows a station is listed on every pass")
 def testStationIsListedAgainOnlyWhenItChanges(tmp_path, monkeypatch):
     """ The night folders of a station are listed again only when the station directory changed, and a
         listing reaching less far back than requested is not reused.
@@ -3322,6 +3323,30 @@ def testStationIsListedAgainOnlyWhenItChanges(tmp_path, monkeypatch):
     assert len(listed) == 3
 
     monkeypatch.setattr(crms.os, 'listdir', listdir_orig)
+
+
+
+def testANightCopiedWithTheOldDirectoryTimeIsFound(tmp_path, monkeypatch):
+    """ A night copied into a station directory by a tool which sets the directory time back to the old
+        one, as rsync does, is still found.
+    """
+
+    import wmpl.Trajectory.CorrelateRMS as crms
+
+    monkeypatch.setattr(crms, 'station_listings', {})
+
+    dh = RMSDataHandle.__new__(RMSDataHandle)
+    dh.dir_path = str(tmp_path)
+    station_dir = os.path.join(dh.dir_path, 'UK0006')
+    os.makedirs(os.path.join(station_dir, 'UK0006_20261209_163452_027258_detected'))
+    os.utime(station_dir, ns=(1000000000, 1000000000))
+    min_dt = datetime.datetime(2026, 12, 9, tzinfo=datetime.timezone.utc)
+    assert len(dh.listStationNights('UK0006', min_dt=min_dt)) == 1
+
+    # Copy a new night and set the directory time back, as rsync does
+    os.makedirs(os.path.join(station_dir, 'UK0006_20261210_163400_257994_detected'))
+    os.utime(station_dir, ns=(1000000000, 1000000000))
+    assert len(dh.listStationNights('UK0006', min_dt=min_dt)) == 2
 
 
 

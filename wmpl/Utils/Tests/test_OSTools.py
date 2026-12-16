@@ -14,9 +14,9 @@ import time
 
 import pytest
 
-from wmpl.Utils.OSTools import lockFile, unlockFile, lockFileProcess, unlockFileProcess, storedPath, \
-    localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, gzipFile, \
-    gzipNamer, gzipRotator, isDirChecked
+from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
+    storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
+    gzipFile, gzipNamer, gzipRotator, isDirChecked
 
 
 
@@ -153,6 +153,30 @@ def testIsDirCheckedTellsAMissingPathFromOneWhichCannotBeChecked(tmp_path, monke
     monkeypatch.setattr(os, 'stat', stat)
     assert isDirChecked(dir_path) is None
     assert os.path.isdir(dir_path) is False
+
+
+
+@pytest.mark.skipif(os.name == 'nt', reason="No directory stamp on Windows")
+def testDirChangeStampChangesWhenTheTimeIsSetBack(tmp_path):
+    """ The stamp of a directory changes when a directory is added, even if its time is set back. """
+
+    dir_path = str(tmp_path)
+    os.utime(dir_path, ns=(1000000000, 1000000000))
+    stamp = dirChangeStamp(dir_path)
+    assert dirChangeStamp(dir_path) == stamp
+
+    # Add a directory and set the time back
+    os.makedirs(os.path.join(dir_path, 'night'))
+    os.utime(dir_path, ns=(1000000000, 1000000000))
+    assert dirChangeStamp(dir_path) != stamp
+
+
+
+def testDirChangeStampIsNotGivenOnWindows(tmp_path, monkeypatch):
+    """ No stamp is given on Windows, where the status change time is the creation time. """
+
+    monkeypatch.setattr(os, 'name', 'nt')
+    assert dirChangeStamp(str(tmp_path)) is None
 
 
 
