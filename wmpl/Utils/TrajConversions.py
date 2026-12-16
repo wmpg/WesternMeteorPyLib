@@ -81,6 +81,9 @@ class EARTH_CONSTANTS(object):
         # Earth mass (kg)
         self.MASS = 5.9722e24
 
+        # Gravitational parameter of the Earth, WGS84 (m^3/s^2)
+        self.GM = 3.986004418e14
+
         # Rotation rate of the Earth, one turn per sidereal day (rad/s)
         self.ROTATION_RATE = 2*np.pi/86164.09053
 

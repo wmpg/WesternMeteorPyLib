@@ -14,6 +14,7 @@ import pytest
 from jplephem.spk import SPK
 
 from wmpl.Config import config
+from wmpl.Trajectory.GeocentricForces import GM_EARTH
 from wmpl.Trajectory.Orbit import calcOrbit
 from wmpl.Utils.TrajConversions import J2000_JD, AU, SUN_MU, geo2Cartesian, raDec2ECI
 
@@ -72,3 +73,50 @@ def testOrbitMatchesAnIndependentComputation():
     assert np.degrees(orbit.node) == pytest.approx(np.degrees(node), abs=1e-8)
     assert orbit.e == pytest.approx(np.linalg.norm(e_vect), abs=1e-9)
     assert orbit.q == pytest.approx(q, abs=1e-10)
+
+
+
+def _zenithOrbit(v_init, dv_pre_atm=0.0):
+    """ Compute the orbit of a meteor with the radiant in the zenith, without the correction for the
+        rotation of the Earth, so the velocity at infinity is the given velocity.
+
+    Arguments:
+        v_init: [float] Initial velocity (m/s).
+
+    Keyword arguments:
+        dv_pre_atm: [float] Pre-atmospheric velocity correction (m/s). 0.0 by default.
+
+    Return:
+        (orbit, eci_ref):
+            - orbit: [Orbit object] The computed orbit.
+            - eci_ref: [ndarray] ECI coordinates of the reference point (m).
+    """
+
+    jd = 2459274.41
+    eci_ref = np.array(geo2Cartesian(np.radians(51.9), np.radians(-2.0), 90000.0, jd))
+    orbit = calcOrbit(eci_ref/np.linalg.norm(eci_ref), v_init, v_init, eci_ref, jd, dv_pre_atm=dv_pre_atm)
+
+    return orbit, eci_ref
+
+
+
+def testEscapeVelocityUsesTheGeocentricGravitationalParameter():
+    """ Check that the escape test uses the WGS84 GM of the Earth which the geocentric solver uses, so an
+        object just below that escape velocity is bound and one just above it is not.
+    """
+
+    if not os.path.isfile(config.jpl_ephem_file):
+        pytest.skip("DE430 ephemeris not found: {}".format(config.jpl_ephem_file))
+
+    # Escape velocity at the reference point from the GM of the geocentric solver (m/s)
+    _, eci_ref = _zenithOrbit(30000.0)
+    v_esc = 1000*np.sqrt(2*GM_EARTH/(np.linalg.norm(eci_ref)/1000))
+
+    orbit_below, _ = _zenithOrbit(v_esc - 0.01)
+    orbit_above, _ = _zenithOrbit(v_esc + 0.01)
+
+    assert orbit_below.ra_g is None
+    assert orbit_below.v_esc == pytest.approx(v_esc, rel=1e-12)
+
+    assert orbit_above.ra_g is not None
+    assert orbit_above.v_g == pytest.approx(np.sqrt((v_esc + 0.01)**2 - v_esc**2), rel=1e-6)

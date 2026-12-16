@@ -16,11 +16,11 @@ import numpy as np
 
 from wmpl.Utils.AtmosphereDensity import atmDensTable, getAtmDensityTable
 from wmpl.Utils.Physics import EARTH_ROTATION_RATE
-from wmpl.Utils.TrajConversions import geodeticHeight, geodeticHeightScalar, jd2LST, latLon2UnitECEF
+from wmpl.Utils.TrajConversions import EARTH, geodeticHeight, geodeticHeightScalar, jd2LST, latLon2UnitECEF
 
 
 # Gravitational parameter of the Earth, WGS84 (km^3/s^2)
-GM_EARTH = 398600.4418
+GM_EARTH = EARTH.GM/1e9
 
 # Equatorial radius of the WGS84 ellipsoid (km)
 R_EQ_EARTH = 6378.137

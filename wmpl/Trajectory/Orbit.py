@@ -15,7 +15,7 @@ from wmpl.Utils.Earth import calcEarthRectangularCoordJPL
 from wmpl.Utils.OrbitConstants import GAUSS_K
 from wmpl.Utils.ShowerAssociation import associateShower
 from wmpl.Utils.SolarLongitude import jd2SolLonJPL
-from wmpl.Utils.TrajConversions import J2000_OBLIQUITY, AU, SUN_MU, SUN_MASS, G, SIDEREAL_YEAR, \
+from wmpl.Utils.TrajConversions import J2000_OBLIQUITY, AU, SUN_MU, SUN_MASS, G, SIDEREAL_YEAR, EARTH, \
     jd2LST, jd2Date, jd2DynamicalTimeJD, eci2RaDec, altAz2RADec, raDec2AltAz, raDec2ECI, cartesian2Geo,\
     eclipticToRectangularVelocityVect, correctedEclipticCoord, datetime2JD, \
     geo2Cartesian, equatorialCoordDateToJ2000, equatorialCoordJ2000ToDate, eciDateToJ2000
@@ -105,6 +105,9 @@ class Orbit(object):
 
         # Velocity at infinity
         self.v_inf = None
+
+        # Escape velocity at the reference point (m/s)
+        self.v_esc = None
 
         # Pre-atmospheric air-column drag velocity correction added to v_init to obtain v_inf (m/s)
         self.dv_pre_atm = 0.0
@@ -819,14 +822,17 @@ def calcOrbit(radiant_eci, v_init, v_avg, eci_ref, jd_ref, stations_fixed=False,
     orb.v_inf = v_init_corr
 
 
+    # Square of the escape velocity at the reference point, 2GM/r, with the WGS84 GM of the Earth which the
+    #   geocentric solver uses (wmpl.Trajectory.GeocentricForces)
+    v_esc_sq = 2*EARTH.GM/vectMag(eci_ref)
+    orb.v_esc = np.sqrt(v_esc_sq)
+
     # Make sure the velocity of the meteor is larger than the escape velocity
-    if v_init_corr**2 > (2*6.67408*5.9722)*1e13/vectMag(eci_ref):
+    if v_init_corr**2 > v_esc_sq:
 
         # Calculate the geocentric velocity (sqrt of squared initial velocity minus the square of the Earth escape 
         # velocity at the height of the trajectory), units are m/s.
-        # Square of the escape velocity is: 2GM/r, where G is the 2014 CODATA-recommended value of 
-        # 6.67408e-11 m^3/(kg s^2), and the mass of the Earth is M = 5.9722e24 kg
-        v_g = np.sqrt(v_init_corr**2 - (2*6.67408*5.9722)*1e13/vectMag(eci_ref))
+        v_g = np.sqrt(v_init_corr**2 - v_esc_sq)
 
 
         # Calculate the radiant corrected for Earth's rotation (ONLY if the stations were fixed, otherwise it
