@@ -60,7 +60,9 @@ The straight-line solution of the normal solver is only the starting point. The 
   [the drag fit](DragFit.md). K = C_d*A/(2*m), so a body with a larger K slows down faster.
 - **The timing offsets** of all stations but the first one, relative to the times of the straight-line
   solution, each with a Gaussian prior of 0.1 s (`--clocksigma`), or held (`--holdclocks`). Free offsets
-  trade off against the speed when a station has only a few points.
+  trade off against the speed when a station has only a few points. The fit allows offsets up to 1 s
+  and extends the path at each end in 0.05 s increments to cover the corrected times. This limits
+  backward propagation under strong drag before the first measurement.
 
 The state is propagated with REBOUND (IAS15) under the central gravity of the Earth, its oblateness (J2 and J4
 from REBOUNDx) and the drag of the air, which rotates with the Earth. The air density comes from the
@@ -250,6 +252,8 @@ past the previous apogee, to the previous perigee passage (`previousPerigee()`);
 the speed at 122 km (see [Uncertainties](#uncertainties)) without the drag, as its previous apogee. The lowest height of that
 passage is the osculating perigee height where the path goes back into the air (the drag below 122 km changes
 it by little compared with the heights tested), or the lowest point of the path if it stays above the air.
+On a steep return toward Earth, the solver limits the estimated radial drop between checks to 2.5 km
+near the atmosphere so that it can detect entry before backward integration reaches dense air.
 The object survived the passage if it stayed above **80 km** (`SURVIVAL_MIN_HT`). In the drag model of the
 solver, a passage from an orbit with the apogee at 36,000 or 150,000 km is the last one if it goes below
 75-80 km for K = 0.003 m^2/kg, 80-85 km for K = 0.01, 90-95 km for K = 0.03, and 95-100 km for K = 0.1.

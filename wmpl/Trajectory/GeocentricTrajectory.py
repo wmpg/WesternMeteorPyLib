@@ -96,6 +96,9 @@ MAX_ABLATION_DEX = 2.0
 # Largest timing offset of a station (s)
 MAX_OFFSET = 1.0
 
+# Extend the propagated path in increments of this duration for the timing offsets (s)
+GRID_EXTENSION = 0.05
+
 # Standard deviation of the prior of the timing offset of a station from the times given to the fit (s),
 #   which already include the offsets of the straight-line solver
 CLOCK_SIGMA = 0.1
@@ -741,30 +744,43 @@ class GeocentricFit(object):
 
 
 
-    def modelGrid(self, params):
-        """ Propagate the path of the parameters over the observed time, widened by the largest timing offset,
-            and keep it for the parameters which differ only in the timing offsets. The changes of the timing
-            offsets in the finite differences of the fit are then a shift of the times along the same
-            propagated path.
+    def modelGrid(self, params, times=None):
+        """ Propagate the path over the observed time and the requested times. Keep the path for the small
+            changes of the timing offsets in the finite differences of the fit.
 
         Arguments:
             params: [ndarray] Parameters of the fit.
+
+        Keyword arguments:
+            times: [ndarray] Times corrected for the station offsets (s). None for the full range of
+                allowed offsets, by default.
 
         Return:
             (grid_t, grid_pos, grid_vel): [ndarray] Times (s), positions (km) and velocities (km/s) of the
                 path.
         """
 
+        # Backward integration with a large trial drag can diverge before the first observation
+        before = after = MAX_OFFSET
+        if times is not None:
+            before = GRID_EXTENSION*max(1, np.ceil((self.t_min - np.min(times))/GRID_EXTENSION))
+            after = GRID_EXTENSION*max(1, np.ceil((np.max(times) - self.t_max)/GRID_EXTENSION))
+
+        t_min = self.t_min - before
+        t_max = self.t_max + after
+
+        # Use the same interpolation grid for the same request regardless of earlier clock offsets
         key = np.asarray(params[:6 + self.n_coeff_params], dtype=np.float64).tobytes()
         if key in self.grid_cache:
-            return self.grid_cache[key]
+            grid = self.grid_cache[key]
+            if (grid[0][0] == t_min) and (grid[0][-1] == t_max):
+                return grid
 
         pos, vel, _, _ = self.unpack(params)
-        grid = self.propagator(params).stateGrid(pos, vel, self.t_ref, self.t_min - MAX_OFFSET, \
-            self.t_max + MAX_OFFSET)
+        grid = self.propagator(params).stateGrid(pos, vel, self.t_ref, t_min, t_max)
 
         # Keep only the latest paths
-        if len(self.grid_cache) >= GRID_CACHE_SIZE:
+        if (key not in self.grid_cache) and (len(self.grid_cache) >= GRID_CACHE_SIZE):
             self.grid_cache.pop(next(iter(self.grid_cache)))
 
         self.grid_cache[key] = grid
@@ -784,7 +800,7 @@ class GeocentricFit(object):
             (positions, velocities): [ndarray] Positions (km) and velocities (km/s), shape (N, 3).
         """
 
-        grid_t, grid_pos, grid_vel = self.modelGrid(params)
+        grid_t, grid_pos, grid_vel = self.modelGrid(params, times)
 
         return hermiteInterpolate(grid_t, grid_pos, grid_vel, times)
 
@@ -5132,9 +5148,9 @@ class GeocentricTrajectory(object):
         t_first = self.nominal['first']['jd']
         t_first = (t_first - jd_ref)*86400.0
         speed_first = self.nominal['first']['speed']
-        all_times = np.concatenate([stat['times'] + dt_ref for stat in all_meas.stations])
-        grid_t = np.linspace(min(np.min(all_times), t_first) - MAX_OFFSET, max(np.max(all_times), t_first) \
-            + MAX_OFFSET, 2000)
+        all_times = np.concatenate([stat['times'] + dt_ref - used.get(stat['station_id'], (None, 0.0))[1] \
+            for stat in all_meas.stations])
+        grid_t = np.linspace(min(np.min(all_times), t_first), max(np.max(all_times), t_first), 2000)
         grid_pos, _ = prop.statesAtTimes(pos0, vel0, self.fit.t_ref, grid_t)
         grid_len = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(grid_pos, axis=0), axis=1))])
         grid_len -= np.interp(t_first, grid_t, grid_len)

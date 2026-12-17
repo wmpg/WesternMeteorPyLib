@@ -180,6 +180,22 @@ def testKeptPathGivesTheResidualsOfOtherTimingOffsets():
         np.zeros(len(measurements.stations) - 1)])
     fit.residuals(params)
 
+    # A small clock correction only needs a short extension of the path
+    times = np.array([fit.t_min - 0.005, fit.t_max])
+    fit.modelStates(params, times)
+    grid_t = next(iter(fit.grid_cache.values()))[0]
+    assert fit.t_min - 0.051 < grid_t[0] <= times[0]
+
+    # Reuse the path for small changes of the offsets
+    fit.modelStates(params, times - 0.001)
+    assert next(iter(fit.grid_cache.values()))[0] is grid_t
+
+    # A larger offset must extend the grid on the requested side only
+    fit.modelStates(params, np.array([fit.t_min, fit.t_max + 0.35]))
+    grid_t = next(iter(fit.grid_cache.values()))[0]
+    assert grid_t[0] > fit.t_min - 0.051
+    assert grid_t[-1] >= fit.t_max + 0.35
+
     shifted = params.copy()
     shifted[7:] = [0.3, -0.4][:len(shifted) - 7]
 

@@ -46,6 +46,10 @@ BACKWARD_STEP_FRAC = 0.01
 BACKWARD_STEP_MIN = 2.0
 BACKWARD_STEP_MAX = 600.0
 
+# Limit the radial drop per step (km) when returning to the atmosphere below this height (km)
+BACKWARD_AIR_HT = 220.0
+BACKWARD_AIR_DROP = 2.5
+
 # Interval of the rotations from J2000 to the frame of date of a long series of positions of the Moon and the
 #   Sun, between which the rotation is interpolated (days)
 THIRD_BODY_ROTATION_INTERVAL = 1.0
@@ -464,9 +468,11 @@ class GeocentricPropagator(object):
         sim.G = 1.0
         sim.integrator = "ias15"
 
-        # The smallest step can only be set in REBOUND 4
+        # Set the minimum step of IAS15 in REBOUND 4 and 5
         if hasattr(sim, 'ri_ias15'):
             sim.ri_ias15.min_dt = MIN_STEP
+        elif hasattr(sim.integrator, 'min_dt'):
+            sim.integrator.min_dt = MIN_STEP
 
         sim.t = t0
         sim.add(m=GM_EARTH)
@@ -788,11 +794,19 @@ class GeocentricPropagator(object):
 
             # A step short enough to follow the object close to the Earth, and close to the Moon with the
             #   tides
-            r = np.linalg.norm(positions[-1])
+            earth_dist = np.linalg.norm(positions[-1])
+            r = earth_dist
             if self.third_bodies:
                 r = min(r, np.linalg.norm(positions[-1] - self.moonAt(times[-1])))
             speed = max(np.linalg.norm(velocities[-1]), 1e-3)
             step = min(max(BACKWARD_STEP_FRAC*r/speed, BACKWARD_STEP_MIN), BACKWARD_STEP_MAX)
+
+            # Check for entry before backward drag grows large on a steep return to the atmosphere
+            if (self.atmosphere is not None) and (earth_dist < R_EQ_EARTH + BACKWARD_AIR_HT):
+                radial_speed = np.dot(positions[-1], velocities[-1])/earth_dist
+                if radial_speed > 0:
+                    step = min(step, BACKWARD_AIR_DROP/radial_speed)
+
             t_next = max(times[-1] - step, t_limit)
             with keepSigintHandler():
                 sim.integrate(t_next, exact_finish_time=1)
