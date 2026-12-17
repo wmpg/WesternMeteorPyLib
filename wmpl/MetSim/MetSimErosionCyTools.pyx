@@ -621,6 +621,7 @@ cpdef double luminousEfficiency(int lum_eff_type, double lum_eff, double vel, do
             6 - Celpecha & McCrosky (1976)
             7 - Borovicka et al. (2020) - Two strengths
             8 - Pecina & Ceplecha (1983)
+            9 - Borovicka et al. (2026) - Iron meteoroids (A&A, arXiv:2611.32268, Eq. 1)
         lum_eff: [double] Value of the constant luminous efficiency (percent).
         vel: [double] Velocity (m/s).
         mass: [double] Mass (kg).
@@ -768,6 +769,21 @@ cpdef double luminousEfficiency(int lum_eff_type, double lum_eff, double vel, do
             tau = 10**(lv - 13.70)
             
         return tau*correction_factor
+
+    # Borovicka et al. (2026) - Iron meteoroids, Eq. 1 without a mass term
+    elif lum_eff_type == 9:
+
+        if vel < 6000.0:
+            return 2.12*(vel/6000.0)**6/100.0
+
+        elif vel < 12000.0:
+            return 12.0*(vel/12000.0)**2.5/100.0
+
+        elif vel < 20000.0:
+            return vel/1000.0/100.0
+
+        else:
+            return 20.0*(vel/20000.0)**0.5/100.0
 
 
 

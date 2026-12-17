@@ -1617,6 +1617,11 @@
        <string>Pecina &amp; Ceplecha (1983)</string>
       </property>
      </item>
+     <item>
+      <property name="text">
+       <string>Borovicka et al. (2026) irons</string>
+      </property>
+     </item>
     </widget>
    </widget>
    <widget class="MagnitudeMplWidget" name="magnitudePlot" native="true">

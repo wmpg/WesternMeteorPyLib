@@ -40,6 +40,8 @@ LUM_EFF_MODELS = {
     'borovicka2020':     7,  # Borovicka et al. (2020), Two strengths
     'pecina_ceplecha':   8,  # Pecina & Ceplecha (1983)
     'pc1983':            8,
+    'borovicka2026':     9,  # Borovicka et al. (2026), iron meteoroids
+    'iron':              9,
 }
 
 
@@ -209,7 +211,8 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
             - int (Python or numpy integer): velocity-dependent lum_eff_type code passed to
               wmpl.MetSim.MetSimErosionCyTools.luminousEfficiency() (0 - constant, 1/2/3 - ReVelle &
               Ceplecha 2001 Type I/II/III, 4 - Borovicka 2013, 5 - CAMO, 6 - Ceplecha & McCrosky 1976,
-              7 - Borovicka 2020, 8 - Pecina & Ceplecha 1983). tau is then computed per velocity point.
+              7 - Borovicka 2020, 8 - Pecina & Ceplecha 1983, 9 - Borovicka 2026 irons). tau is then
+              computed per velocity point.
               Code 0 ('constant') is always 0.7%: give another constant efficiency as a float.
             - str: model name mapped to the above codes (see LUM_EFF_MODELS), e.g. 'rc2001'.
         P_0m: [float] Power output of a zero absolute magnitude meteor. 840W by default, as that is the R
@@ -219,9 +222,10 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
             Pecina-Ceplecha models are paired with a zero-magnitude power of P_0m = 1500 W (Borovicka et
             al. 2013, p. 1768, after Ceplecha et al. 1998, p. 365; Borovicka et al. 2022; the cm1976 law
             has 1500 W baked into its unit conversion in luminousEfficiency()); set P_0m accordingly when
-            using those models. A warning is raised if a different P_0m is used with them.
+            using those models. A warning is raised if a different P_0m is used with them. The same holds
+            for the Borovicka 2026 irons model (Borovicka et al. 2026, Sect. 6).
         lum_eff_mass: [float] Meteoroid mass (kg) at which the mass-dependent luminous efficiency models
-            are evaluated. Ignored for a float tau and for the models without a mass term (0, 6 and 8).
+            are evaluated. Ignored for a float tau and for the models without a mass term (0, 6, 8 and 9).
             - -1 (default): the mass is iterated to self-consistency (compute mass -> recompute tau ->
               repeat until convergence).
             - >= 0: the models are evaluated at this fixed mass. 0 does not switch the mass term off, it
@@ -294,7 +298,7 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
 
     # These models are calibrated for a zero-magnitude power of 1500 W (see the P_0m docstring note),
     #   so warn if a different value is used with them
-    if (lum_eff_type in [1, 2, 3, 4, 6, 7, 8]) and (P_0m != 1500.0):
+    if (lum_eff_type in [1, 2, 3, 4, 6, 7, 8, 9]) and (P_0m != 1500.0):
         warnings.warn("The chosen luminous efficiency model (lum_eff_type={:d}) is calibrated for "
             "a zero-magnitude power of P_0m = 1500 W, but P_0m = {:g} W was given. "
             "No correction is applied - the radiated power will be off by a factor of {:.2f} "
