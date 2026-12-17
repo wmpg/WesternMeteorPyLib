@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import scipy.integrate
 
-from wmpl.Rebound.GeocentricRebound import BallisticCoeffModel, GeocentricPropagator, compiledForce
+from wmpl.Rebound.GeocentricRebound import MIN_STEP, BallisticCoeffModel, GeocentricPropagator, compiledForce
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, J2_EARTH, R_EQ_EARTH, AtmosphereProfile, \
     dragAcceleration, dragAccelerationScalar, totalAcceleration
 from wmpl.Trajectory.GeocentricTrajectory import geocentricElements
@@ -179,6 +179,37 @@ def testHeightCrossingIsFoundBackward(atmosphere):
     assert crossing is not None
     assert abs(geodeticHeight(crossing[1]) - 122.0) < 1e-6
     assert abs(crossing[0]) < 0.05
+
+
+
+@requires_rebound
+def testMinimumStepOfIAS15():
+    """ Both versions of REBOUND limit the step of a stiff propagation. """
+
+    pos, vel = reentryState()
+    sim, _extras = GeocentricPropagator().buildSimulation(pos, vel, 0.0)
+    integrator = sim.ri_ias15 if hasattr(sim, 'ri_ias15') else sim.integrator
+    assert integrator.min_dt == MIN_STEP
+
+
+
+@requires_rebound
+def testSteepReturnToTheAtmosphere(atmosphere):
+    """ Stop a steep backward path just below the entry interface before the drag grows large. """
+
+    prop = GeocentricPropagator(atmosphere=atmosphere, ballistic_coeff=0.001)
+    pos = np.array([R_EQ_EARTH + 122.4, 0.0, 0.0])
+    vel = np.array([10.0, 3.0, 0.0])
+
+    def _stop(t, pos, vel):
+        if geodeticHeight(pos) < 122.0:
+            return 'atmosphere'
+
+    # A full orbital step would take the object down to about 60 km
+    times, positions, _, reason = prop.propagateBackward(pos, vel, 0.0, -10.0, _stop)
+    assert reason == 'atmosphere'
+    assert 119.0 < geodeticHeight(positions[-1]) < 122.0
+    assert len(times) == 2
 
 
 

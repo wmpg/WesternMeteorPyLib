@@ -180,6 +180,30 @@ def testKeptPathGivesTheResidualsOfOtherTimingOffsets():
         np.zeros(len(measurements.stations) - 1)])
     fit.residuals(params)
 
+    # A small clock correction only needs a short extension of the path
+    times = np.array([fit.t_min - 0.005, fit.t_max])
+    fit.modelStates(params, times)
+    grid_t = next(iter(fit.grid_cache.values()))[0]
+    assert fit.t_min - 0.051 < grid_t[0] <= times[0]
+
+    # Reuse the path for small changes of the offsets
+    fit.modelStates(params, times - 0.001)
+    assert next(iter(fit.grid_cache.values()))[0] is grid_t
+
+    # Changing one clock must leave the interpolation points of the other stations in place
+    times = np.array([fit.t_min - 0.005, fit.t_max + 0.35])
+    pos, vel = fit.modelStates(params, times)
+    assert np.array_equal(next(iter(fit.grid_cache.values()))[0], grid_t)
+
+    # Extending the path backward keeps the same measurements on exactly the same intervals
+    extended = np.array([fit.t_min - 0.41, times[0], times[1]])
+    new_pos, new_vel = fit.modelStates(params, extended)
+    new_grid = next(iter(fit.grid_cache.values()))[0]
+    assert new_grid[0] <= extended[0]
+    assert np.array_equal(new_grid[-len(grid_t):], grid_t)
+    assert np.allclose(new_pos[1:], pos, rtol=0, atol=1e-10)
+    assert np.allclose(new_vel[1:], vel, rtol=0, atol=1e-10)
+
     shifted = params.copy()
     shifted[7:] = [0.3, -0.4][:len(shifted) - 7]
 
