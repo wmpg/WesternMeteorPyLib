@@ -3525,8 +3525,8 @@ class MetSimGUI(QMainWindow):
             print("No photometry, assuming default mass:", self.const.m_init)
             return 0, self.const.m_init
 
-        # Use the constant luminous efficiency from the GUI
-        if self.const.lum_eff_type == 0:
+        # Use the constant luminous efficiency from the GUI (that at 15 km/s for type 9)
+        if self.const.lum_eff_type in (0, 9):
             tau = self.const.lum_eff/100
             print("NOTE: The mass was computed using the constant luminous efficiency defined in the GUI!")
 
@@ -3603,7 +3603,7 @@ class MetSimGUI(QMainWindow):
         self.lumEffComboBox.blockSignals(False)
 
         # Enable/disable the constant tau box (index 0 = constant tau)
-        self.inputLumEff.setDisabled(self.const.lum_eff_type != 0)
+        self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         ### ###
 
@@ -3743,7 +3743,7 @@ class MetSimGUI(QMainWindow):
         _, photom_mass_new = self.calcPhotometricMass()
 
         # Enable/disable the constant tau box (index 0 = constant tau)
-        self.inputLumEff.setDisabled(self.const.lum_eff_type != 0)
+        self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         # Rescale the initial mass, which does not change without photometry
         self.const.m_init *= photom_mass_new/photom_mass_old

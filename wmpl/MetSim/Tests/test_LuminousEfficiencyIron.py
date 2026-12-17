@@ -1,4 +1,4 @@
-""" Tests of the luminous efficiency of iron meteoroids, lum_eff_type 9 in luminousEfficiency().
+""" Tests of the luminous efficiency of iron meteoroids, lum_eff_type 10 in luminousEfficiency().
 
 Borovicka et al. (2026), The 2026 iron meteorite fall near Zadzim (Poland) and atmospheric ablation of iron
 meteoroids, A&A, arXiv:2611.32268, Eq. 1. The efficiency is given in percent as a function of the velocity in
@@ -22,7 +22,7 @@ from wmpl.Utils.Physics import LUM_EFF_MODELS, calcMass
 
 
 # Code of the iron model
-IRON_TYPE = 9
+IRON_TYPE = 10
 
 # Folder of the MetSim GUI definition
 METSIM_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -621,8 +621,9 @@ cpdef double luminousEfficiency(int lum_eff_type, double lum_eff, double vel, do
             6 - Celpecha & McCrosky (1976)
             7 - Borovicka et al. (2020) - Two strengths
             8 - Pecina & Ceplecha (1983)
-            9 - Borovicka et al. (2026) - Iron meteoroids (A&A, arXiv:2611.32268, Eq. 1)
-        lum_eff: [double] Value of the constant luminous efficiency (percent).
+            9 - Revelle & Ceplecha (2001) velocity function without the mass term, lum_eff at 15 km/s
+            10 - Borovicka et al. (2026) - Iron meteoroids (A&A, arXiv:2611.32268, Eq. 1)
+        lum_eff: [double] Value of the constant luminous efficiency (percent), or of type 9 at 15 km/s.
         vel: [double] Velocity (m/s).
         mass: [double] Mass (kg).
         v_init: [double] Pre-atmospheric velocity (m/s), only used by the Revelle & Ceplecha (2001)
@@ -770,8 +771,12 @@ cpdef double luminousEfficiency(int lum_eff_type, double lum_eff, double vel, do
             
         return tau*correction_factor
 
-    # Borovicka et al. (2026) - Iron meteoroids, Eq. 1 without a mass term
+    # Revelle & Ceplecha (2001) velocity function, scaled to lum_eff at 15 km/s
     elif lum_eff_type == 9:
+        return lum_eff/100.0*exp(revelleCeplechaVelocity(vel) - revelleCeplechaVelocity(15000.0))
+
+    # Borovicka et al. (2026) - Iron meteoroids, Eq. 1 without a mass term
+    elif lum_eff_type == 10:
 
         if vel < 6000.0:
             return 2.12*(vel/6000.0)**6/100.0
@@ -784,6 +789,28 @@ cpdef double luminousEfficiency(int lum_eff_type, double lum_eff, double vel, do
 
         else:
             return 20.0*(vel/20000.0)**0.5/100.0
+
+
+
+@cython.cdivision(True)
+cdef double revelleCeplechaVelocity(double vel):
+    """ Velocity term of the luminous efficiency of Revelle & Ceplecha (2001), ln(tau) without the constant
+    and the mass term (types 1-3 of luminousEfficiency). The constant of the fast branch, above 25.372 km/s,
+    is that of the slow branch minus 2.004, as in the three types.
+
+    Arguments:
+        vel: [double] Velocity (m/s).
+
+    Return:
+        [double] ln(tau) up to a constant.
+    """
+
+    cdef double lv = log(vel/1000.0)
+
+    if vel < 25372:
+        return -10.307*lv + 9.781*lv**2 - 3.0414*lv**3 + 0.3213*lv**4
+
+    return lv - 2.004
 
 
 

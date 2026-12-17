@@ -1619,6 +1619,11 @@
      </item>
      <item>
       <property name="text">
+       <string>R&amp;C (2001) velocity, tau at 15 km/s</string>
+      </property>
+     </item>
+     <item>
+      <property name="text">
        <string>Borovicka et al. (2026) irons</string>
       </property>
      </item>

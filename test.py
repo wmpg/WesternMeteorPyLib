@@ -87,7 +87,7 @@ if __name__ == "__main__":
     masses = [1e-11, 1e-9, 1e-7, 1e-5, 0.001, 0.01, 0.1, 1, 10, 100, 1000]
 
 
-    lum_eff_types = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    lum_eff_types = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     lum_eff_labels = ["Revelle & Ceplecha (2001) - Type I", 
                       "Revelle & Ceplecha (2001) - Type II",
                       "Revelle & Ceplecha (2001) - Type III",
@@ -96,6 +96,7 @@ if __name__ == "__main__":
                       "Ceplecha & McCrosky (1976)",
                       "Borovicka et al. (2020) - Two strengths",
                       "Pecina & Ceplecha (1983)",
+                      "Revelle & Ceplecha (2001) - Velocity term, 0.7% at 15 km/s",
                       "Borovicka et al. (2026) - Iron meteoroids"]
     
     for i, lum_type in enumerate(lum_eff_types):
@@ -104,7 +105,7 @@ if __name__ == "__main__":
 
             lum_list = []
             for vel in vel_range:
-                lum = luminousEfficiency(lum_type, 0.0, vel, mass)
+                lum = luminousEfficiency(lum_type, 0.7, vel, mass)
 
                 lum_list.append(lum)
 
