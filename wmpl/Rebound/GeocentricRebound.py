@@ -579,7 +579,7 @@ class GeocentricPropagator(object):
 
 
 
-    def stateGrid(self, pos, vel, t0, t_min, t_max, step=OUTPUT_STEP):
+    def stateGrid(self, pos, vel, t0, t_min, t_max, step=OUTPUT_STEP, back_step=None):
         """ Propagate a state backward and forward to cover a time range, storing the states at a regular
             step, from which states at any time in the range are interpolated.
 
@@ -592,6 +592,7 @@ class GeocentricPropagator(object):
 
         Keyword arguments:
             step: [float] Step of the stored states (s). OUTPUT_STEP by default.
+            back_step: [float] Step before t0 (s). None by default to use step in both directions.
 
         Return:
             (grid_t, grid_pos, grid_vel): [ndarray] Increasing times (s), positions (km) and velocities
@@ -602,7 +603,9 @@ class GeocentricPropagator(object):
 
         # Propagate backward and forward from the time of the state as far as needed
         if t_min < t0:
-            back_t, back_pos, back_vel = self.propagateGrid(pos, vel, t0, t_min, step=step)
+            if back_step is None:
+                back_step = step
+            back_t, back_pos, back_vel = self.propagateGrid(pos, vel, t0, t_min, step=back_step)
             grid_t = list(back_t[::-1]) + grid_t[1:]
             grid_pos = list(back_pos[::-1]) + grid_pos[1:]
             grid_vel = list(back_vel[::-1]) + grid_vel[1:]

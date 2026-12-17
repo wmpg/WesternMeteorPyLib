@@ -61,8 +61,9 @@ The straight-line solution of the normal solver is only the starting point. The 
 - **The timing offsets** of all stations but the first one, relative to the times of the straight-line
   solution, each with a Gaussian prior of 0.1 s (`--clocksigma`), or held (`--holdclocks`). Free offsets
   trade off against the speed when a station has only a few points. The fit allows offsets up to 1 s
-  and extends the path at each end in 0.05 s increments to cover the corrected times. This limits
-  backward propagation under strong drag before the first measurement.
+  and extends the path backward in steps of 1/32 s to cover the corrected times. The interpolation
+  points stay fixed as a clock changes. This limits propagation under strong drag before the first
+  measurement.
 
 The state is propagated with REBOUND (IAS15) under the central gravity of the Earth, its oblateness (J2 and J4
 from REBOUNDx) and the drag of the air, which rotates with the Earth. The air density comes from the

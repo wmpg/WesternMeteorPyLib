@@ -96,8 +96,8 @@ MAX_ABLATION_DEX = 2.0
 # Largest timing offset of a station (s)
 MAX_OFFSET = 1.0
 
-# Extend the propagated path in increments of this duration for the timing offsets (s)
-GRID_EXTENSION = 0.05
+# Step before the first measurement (s), exactly representable when extending the grid by whole steps
+GRID_EXTENSION = 1.0/32
 
 # Standard deviation of the prior of the timing offset of a station from the times given to the fit (s),
 #   which already include the offsets of the straight-line solver
@@ -761,13 +761,13 @@ class GeocentricFit(object):
         """
 
         # Backward integration with a large trial drag can diverge before the first observation
-        before = after = MAX_OFFSET
+        before = MAX_OFFSET
         if times is not None:
             before = GRID_EXTENSION*max(1, np.ceil((self.t_min - np.min(times))/GRID_EXTENSION))
-            after = GRID_EXTENSION*max(1, np.ceil((np.max(times) - self.t_max)/GRID_EXTENSION))
 
+        # Keep the forward grid fixed so a change of one clock cannot move the other stations' points
         t_min = self.t_min - before
-        t_max = self.t_max + after
+        t_max = self.t_max + MAX_OFFSET
 
         # Use the same interpolation grid for the same request regardless of earlier clock offsets
         key = np.asarray(params[:6 + self.n_coeff_params], dtype=np.float64).tobytes()
@@ -777,7 +777,8 @@ class GeocentricFit(object):
                 return grid
 
         pos, vel, _, _ = self.unpack(params)
-        grid = self.propagator(params).stateGrid(pos, vel, self.t_ref, t_min, t_max)
+        grid = self.propagator(params).stateGrid(pos, vel, self.t_ref, t_min, t_max, \
+            back_step=GRID_EXTENSION)
 
         # Keep only the latest paths
         if (key not in self.grid_cache) and (len(self.grid_cache) >= GRID_CACHE_SIZE):
