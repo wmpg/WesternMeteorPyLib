@@ -85,7 +85,9 @@ def _noAction(geo_traj):
 def _queuedTraj(traj_id="20261203050000_AbCdE"):
     """ A simple solution to queue. """
 
-    return types.SimpleNamespace(traj_id=traj_id, jdt_ref=JDT_REF, obs_ids=['o1', 'o2'], \
+    observations = [types.SimpleNamespace(lat=0.7, lon=lon, ignore_station=False) for lon in (0.0, 0.01)]
+    return types.SimpleNamespace(traj_id=traj_id, observations=observations, jdt_ref=JDT_REF, \
+        obs_ids=['o1', 'o2'], \
         rbeg_ele=100000.0, rend_ele=80000.0)
 
 
@@ -395,6 +397,19 @@ def testInterruptedReplacementIsPutBack(tmp_path):
 
     assert os.listdir(out_dir) == ["20261203_050000_geocentric_report.txt"]
     assert os.listdir(os.path.join(root, QUEUE_DIR, "work")) == []
+
+
+
+def testQueueRejectsColocatedStations(tmp_path, fakeSolver):
+    """ A queued fit supported by two cameras at the same site is rejected before the solve. """
+
+    root = str(tmp_path)
+    traj = _queuedTraj()
+    traj.observations[1].lon = traj.observations[0].lon
+    queueTrajectory(traj, root)
+    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'failed'
+    with open(os.path.join(root, QUEUE_DIR, FAILED_DIR, queueName(traj) + ERROR_SUFFIX)) as f:
+        assert "5.0 km apart" in f.read()
 
 
 

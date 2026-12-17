@@ -11,7 +11,7 @@ from __future__ import print_function, division, absolute_import
 import os
 
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, MCMODE_CANDS, \
-    MCMODE_PHASE1, MCMODE_PHASE2, finalHeightsError
+    MCMODE_PHASE1, MCMODE_PHASE2, finalHeightsError, finalSolutionError
 from wmpl.Trajectory.GeocentricCorrelate import queueItems
 from wmpl.Trajectory.Tests.test_CorrelateDistributed import _addTrajRow, _makeParent
 from wmpl.Trajectory.Tests.test_CorrelateGeocentricRouting import JDT_REF, LONGNAME, _boundTraj, \
@@ -95,6 +95,39 @@ def testHeightLimitsOfTheFinalSolution():
     traj = _heightsTraj('T1', ['a', 'b'], 100.0, 80.0)
     traj.rend_ele = None
     assert finalHeightsError(traj) is not None
+
+
+
+def testFinalStationDistance(tmp_path):
+    """ Only a pair of retained stations at least 5 km apart can support a final solution. """
+
+    dh, saved, failed = _simpleStageHandle(str(tmp_path))
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    traj = _heightsTraj('T_NEAR', ['a', 'b', 'c'], 100.0, 80.0)
+    first, second, distant = traj.observations
+    first.lat = second.lat = 0.0
+    second.lon = 4.99/6371.0
+    distant.ignore_station = True
+
+    assert not tc.solveTrajectory(traj, 10, mcmode=MCMODE_PHASE1, fit_result=('ok', traj))
+    assert failed == ['T_NEAR']
+    assert not saved
+
+    # The minimum distance is inclusive
+    second.lon = 5.0/6371.0
+    assert finalSolutionError(traj) is None
+
+    # The distant station only counts if its measurements are used
+    second.lon = 0.0
+    distant.ignore_station = False
+    distant.ignore_list = [1, 1]
+    assert finalSolutionError(traj) is not None
+
+    distant.ignore_list = [0, 0]
+    traj.traj_id = 'T_FAR'
+    assert tc.solveTrajectory(traj, 10, mcmode=MCMODE_PHASE1, fit_result=('ok', traj))
+
+    _closeDatabases(dh)
 
 
 

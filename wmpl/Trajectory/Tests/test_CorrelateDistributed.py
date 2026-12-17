@@ -1213,6 +1213,8 @@ def testLocalStaleCandidateCannotOverwriteSuperset(tmp_path):
     ab.cand_id = 'cand_ab'
     ab.monte_carlo = False
     ab.mc_runs = 10
+    obs_a.lat, obs_a.lon = 0.7, 0.0
+    obs_b.lat, obs_b.lon = 0.7, 0.01
     ab.observations = [obs_a, obs_b]
     ab.orbit = SimpleNamespace(v_avg=30000.0, ra_g=1.0, dec_g=0.5, v_g=28000.0, v_init=31000.0, \
         la_sun=4.0, L_g=1.0, B_g=0.1, q=0.8, e=0.6, i=0.2, peri=1.0, node=1.0, a=2.0)
@@ -1977,7 +1979,7 @@ def testClaimBlockedRebuildDeferredWithoutRetiringOrBlacklisting(tmp_path):
     traj_abc.observations = [ \
         types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, ignore_list=[0, 0], \
             ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, length=[0.0, 10000.0], \
-            time_data=[0.0, 0.2], jdt_ref=jdt) \
+            time_data=[0.0, 0.2], jdt_ref=jdt, lat=0.7, lon=0.01*int(oid[-1])) \
         for st, oid in (('CA0001', 'o1'), ('CA0002', 'o2'), ('US0001', 'o3'))]
     traj_abc.orbit = types.SimpleNamespace(v_avg=30000.0, ra_g=1.0, dec_g=0.5, v_g=28000.0, \
         v_init=31000.0, la_sun=4.0, L_g=1.0, B_g=0.1, q=0.8, e=0.6, i=0.2, peri=1.0, node=1.0, a=2.0)
@@ -2056,7 +2058,7 @@ def testFailedPairingWithdrawsTheSolutionAndKeepsTheCandidate(tmp_path):
     traj.observations = [ \
         types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, ignore_list=[0, 0], \
             ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, length=[0.0, 10000.0], \
-            time_data=[0.0, 0.2], jdt_ref=jdt) \
+            time_data=[0.0, 0.2], jdt_ref=jdt, lat=0.7, lon=0.01*int(oid[-1])) \
         for st, oid in (('CA0001', 'p1'), ('CA0002', 'p2'), ('US0001', 'p3'))]
     traj.orbit = types.SimpleNamespace(v_avg=30000.0, ra_g=1.0, dec_g=0.5, v_g=28000.0, \
         v_init=31000.0, la_sun=4.0, L_g=1.0, B_g=0.1, q=0.8, e=0.6, i=0.2, peri=1.0, node=1.0, a=2.0)
@@ -2165,7 +2167,7 @@ def testFailedPairingOfAnExtensionKeepsTheOldSolution(tmp_path):
     traj.observations = [ \
         types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, ignore_list=[0, 0], \
             ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, length=[0.0, 10000.0], \
-            time_data=[0.0, 0.2], jdt_ref=jdt) \
+            time_data=[0.0, 0.2], jdt_ref=jdt, lat=0.7, lon=0.01*int(oid[-1])) \
         for st, oid in (('CA0001', 'p1'), ('CA0002', 'p2'), ('US0001', 'p3'))]
     traj.orbit = types.SimpleNamespace(v_avg=30000.0, ra_g=1.0, dec_g=0.5, v_g=28000.0, \
         v_init=31000.0, la_sun=4.0, L_g=1.0, B_g=0.1, q=0.8, e=0.6, i=0.2, peri=1.0, node=1.0, a=2.0)
@@ -4500,7 +4502,8 @@ def testChildCancellationBeforeInputAndDuringMC(tmp_path, monkeypatch):
     tr.phase1_input_name = in_name
     tr.cand_id = None
     tr.orbit = types.SimpleNamespace(ra_g=1.0, dec_g=0.5, v_g=25000.0, v_avg=26000.0)
-    tr.observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=False, obs_id='o1')]
+    tr.observations = [types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, \
+        lat=0.7, lon=0.01*i) for i, (st, oid) in enumerate([('CA0001', 'o1'), ('CA0002', 'o2')])]
 
     class _FakeRunTraj(object):
         def __init__(self):
@@ -6177,7 +6180,8 @@ def testLocalMCDatabaseErrorKeepsPhase1InputAndPairedObs(tmp_path, monkeypatch):
     tr_old.cand_id = None
     tr_old.orbit = types.SimpleNamespace(ra_g=1.0, dec_g=0.5, v_g=25000.0, v_avg=26000.0)
     tr_old.intersection_list = [types.SimpleNamespace(conv_angle=np.radians(25.0))]
-    tr_old.observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=False, obs_id='o1')]
+    tr_old.observations = [types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, \
+        lat=0.7, lon=0.01*i) for i, (st, oid) in enumerate([('CA0001', 'o1'), ('CA0002', 'o2')])]
     savePickle(tr_old, os.path.join(dh.output_dir, os.path.dirname(rel_old)), os.path.basename(rel_old))
     savePickle(tr_old, dh.phase1_dir, pick_name)
 
@@ -6206,7 +6210,7 @@ def testLocalMCDatabaseErrorKeepsPhase1InputAndPairedObs(tmp_path, monkeypatch):
         la_sun=1.0, L_g=1.0, B_g=0.2)
     tr_mc.observations = [types.SimpleNamespace(station_id=st, ignore_station=False, obs_id=oid, \
         ignore_list=[0, 0], ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0, \
-        length=[0.0, 10000.0], time_data=np.array([0.0, 0.5])) \
+        length=[0.0, 10000.0], time_data=np.array([0.0, 0.5]), lat=0.7, lon=0.01*int(oid[-1])) \
         for st, oid in [('CA0001', 'o1'), ('CA0002', 'o2')]]
     tr_mc.generateFileName = lambda: None
     tr_mc.uncertainties = None

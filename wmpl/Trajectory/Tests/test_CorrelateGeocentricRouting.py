@@ -41,7 +41,8 @@ def _boundTraj(traj_id, obs_ids, bound=True):
 
     traj = _fakeTraj(traj_id, LONGNAME, jdt_ref=JDT_REF, obs_ids=obs_ids)
     traj.observations = [types.SimpleNamespace(station_id='CA000{:d}'.format(i + 1), ignore_station=False, \
-        obs_id=obs_id, ignore_list=[0, 0], ang_res_std=1e-4, rbeg_ele=100000.0, rend_ele=90000.0) \
+        obs_id=obs_id, ignore_list=[0, 0], lat=0.7, lon=0.01*i, ang_res_std=1e-4, rbeg_ele=100000.0, \
+        rend_ele=90000.0) \
         for i, obs_id in enumerate(obs_ids)]
     traj.cand_id = None
     traj.file_name = LONGNAME[:15]
