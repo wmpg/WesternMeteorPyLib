@@ -5,6 +5,7 @@ from __future__ import print_function, division, absolute_import
 import bisect
 import copy
 import datetime
+import itertools
 import json
 import multiprocessing
 import logging
@@ -340,6 +341,38 @@ def finalHeightsError(traj, traj_constraints=None):
 
     return "Final solution heights outside the allowed range: begin {:.1f} km, end {:.1f} km".format(ht_beg, \
         ht_end)
+
+
+
+def finalSolutionError(traj, traj_constraints=None):
+    """ Check the heights and the separation of the stations used in the final fit.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory.
+
+    Keyword arguments:
+        traj_constraints: [TrajectoryConstraints object] Limits, or None for the defaults.
+
+    Return:
+        [str] Reason for rejection, or None if the solution passes both checks.
+    """
+
+    if traj_constraints is None:
+        traj_constraints = TrajectoryConstraints()
+
+    error = finalHeightsError(traj, traj_constraints)
+    if error is not None:
+        return error
+
+    # A distant station used in pairing may have been rejected during the fit
+    used = [obs for obs in traj.observations if not obs.ignore_station \
+        and not np.all(getattr(obs, 'ignore_list', False))]
+    for first, second in itertools.combinations(used, 2):
+        dist = greatCircleDistance(first.lat, first.lon, second.lat, second.lon)
+        if dist >= traj_constraints.min_station_dist:
+            return None
+
+    return "No retained stations at least {:.1f} km apart".format(traj_constraints.min_station_dist)
 
 
 
@@ -1779,10 +1812,10 @@ class TrajectoryCorrelator(object):
             # Use the best trajectory solution
             traj = traj_fit
 
-        def rejectFinalHeights(solution):
+        def rejectFinalSolution(solution):
             """ Record a failed fit only when there is no simple solution to keep. """
 
-            error = finalHeightsError(solution, self.traj_constraints)
+            error = finalSolutionError(solution, self.traj_constraints)
             if error is None:
                 return False
 
@@ -1796,7 +1829,7 @@ class TrajectoryCorrelator(object):
             return True
 
         # Check the simple solution before routing it or starting Monte Carlo
-        if rejectFinalHeights(traj):
+        if rejectFinalSolution(traj):
             return False
 
         # if we're only doing the simple solution, then print the results
@@ -1938,7 +1971,7 @@ class TrajectoryCorrelator(object):
                 traj = traj_status
 
                 # Check the Monte Carlo solution before it can replace the simple one
-                if rejectFinalHeights(traj):
+                if rejectFinalSolution(traj):
                     return False
 
                 # Check that the average velocity is within the accepted range

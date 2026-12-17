@@ -686,7 +686,8 @@ rotated at midnight, compressed, and the logs older than a week are deleted.
 
 Before a solve, the queue processor checks the straight-line heights above mean sea level, including for
 objects already in the queue or added by hand. The begin height must be 50-200 km and the end height
-10-200 km, inclusive. Missing or invalid heights and solves that exceed `--timelimit` go directly to
+10-200 km, inclusive. At least one pair of retained stations must be 5 km or more apart.
+Solutions failing either check and solves that exceed `--timelimit` go directly to
 `queue/failed/` with the reason in `<name>.error.txt`. The processor continues with the next object.
 
 **Stopping and restarting.** Stop the job with CTRL-C. The object being solved stays in the queue and is

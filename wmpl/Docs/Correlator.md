@@ -257,11 +257,12 @@ the stage to the file name:
 | `3` | `_simplemc` |
 | `0` or `7` | `_full` |
 
-## Final trajectory heights
+## Final trajectory heights and station separation
 
 The correlator checks the heights above mean sea level of each simple and Monte Carlo solution before
 saving it or sending it to the geocentric pipeline. The begin height must be 50-200 km and the end height
-10-200 km, including the endpoints. These limits are separate from the quick two-station pairing checks.
+10-200 km, including the endpoints. At least two stations used in the final fit must be 5 km or more
+apart. Nearby cameras may still contribute when another retained station provides that separation.
 If adding observations puts a solution outside the limits, the previous solution stays in place. If a
 Monte Carlo result fails the check in mode 2, the simple solution stays in place.
 

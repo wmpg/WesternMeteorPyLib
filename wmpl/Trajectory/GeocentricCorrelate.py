@@ -11,8 +11,7 @@ observations paired:
 The queue processor takes the queued solutions one by one, oldest first, solves them with
 GeocentricTrajectory, writes the report, the pickle and the plots into the dated tree, and moves the queued
 solution to queue/done/, or to queue/failed/ with the error if the solver failed or did not finish within the
-time limit. A solution whose begin or end height is outside the allowed range is moved to queue/failed/
-without a solve:
+time limit. Solutions failing the height or station separation checks go to queue/failed/ without a solve:
 
     geocentric/trajectories/YYYY/YYYYMM/YYYYMMDD/<traj_id>/
 
@@ -566,8 +565,8 @@ def solveGeocentric(traj, root_dir, solver_kwargs=None, plots=True):
 
 
 
-class HeightsOutOfRange(Exception):
-    """ The heights of a queued solution are outside the allowed range, so it is not solved. """
+class InvalidFinalSolution(Exception):
+    """ The queued solution failed the height or station separation check. """
 
     pass
 
@@ -593,8 +592,8 @@ def stopSolver(proc):
 
 
 def solveQueuedFile(root_dir, file_name, solver_kwargs=None, plots=True):
-    """ Load a claimed solution (see claimedPath()) and solve it, see solveGeocentric(). A solution whose
-        heights are outside the allowed range is not solved and raises HeightsOutOfRange.
+    """ Load a claimed solution (see claimedPath()) and solve it, see solveGeocentric(). A failed height or
+        station separation check raises InvalidFinalSolution.
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -613,14 +612,14 @@ def solveQueuedFile(root_dir, file_name, solver_kwargs=None, plots=True):
     """
 
     # Imported here, as the correlator imports this module
-    from wmpl.Trajectory.CorrelateEngine import finalHeightsError
+    from wmpl.Trajectory.CorrelateEngine import finalSolutionError
 
     traj = loadPickle(*os.path.split(claimedPath(root_dir, file_name)))
 
-    # An object whose straight-line heights are outside the allowed range is not solved
-    heights_error = finalHeightsError(traj)
-    if heights_error is not None:
-        raise HeightsOutOfRange(heights_error)
+    # Check the straight-line solution before starting the geocentric fit
+    solution_error = finalSolutionError(traj)
+    if solution_error is not None:
+        raise InvalidFinalSolution(solution_error)
 
     geo_traj, work_dir, out_dir = solveGeocentric(traj, root_dir, solver_kwargs=solver_kwargs, plots=plots)
 
@@ -659,7 +658,7 @@ def solveInProcess(conn, root_dir, file_name, solver_kwargs, plots, log_file):
             result = ('done', ) + solveQueuedFile(root_dir, file_name, solver_kwargs=solver_kwargs, \
                 plots=plots)
 
-    except HeightsOutOfRange as e:
+    except InvalidFinalSolution as e:
         result = ('failed', "{:s}\n".format(str(e)))
 
     except Exception:
@@ -676,9 +675,8 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
         the queue while it is solved (see claimedPath()), so a new input of the same object queued meanwhile
         stays in the queue. A solve which is stopped leaves the solution in the queue, so it is solved again
         later, but one which was started max_attempts times without finishing fails. Only this process, which
-        holds the lock of the queue, moves the solution into the dated tree. A solution whose heights are
-        outside the allowed range is moved to the failed ones without a solve, and so is one whose solve
-        takes longer than the time limit.
+        holds the lock of the queue, moves the solution into the dated tree. Solutions failing the height or
+        station separation check or exceeding the time limit go to the failed ones.
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -766,7 +764,7 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
             try:
                 result = ('done', ) + solveQueuedFile(root_dir, file_name, solver_kwargs=solver_kwargs, \
                     plots=plots)
-            except HeightsOutOfRange as e:
+            except InvalidFinalSolution as e:
                 result = ('failed', "{:s}\n".format(str(e)))
             except Exception:
                 result = ('failed', traceback.format_exc())
