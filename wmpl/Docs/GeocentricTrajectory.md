@@ -669,6 +669,7 @@ After a pass which solved something, and at the start, it rebuilds the summaries
 | `--geocentricdir` | Root folder of the pipeline, if it is not `geocentric/` under `OUTPUT_DIR`. |
 | `-a`, `--auto` | Go through the queue periodically. |
 | `--autofreq` | Minutes between two passes in the auto mode. 10 by default. |
+| `--timelimit` | Maximum minutes per queued object, including solver startup and output. Default 60. |
 | `-c`, `--cores` | Number of processes of the Monte Carlo runs. 1 by default. |
 | `-r`, `--mcruns`, `--densityruns`, `--nodensitymc` | As for the solver; its defaults by default. |
 | `--noplots` | Do not save the plots of the solutions and of the summaries. |
@@ -682,6 +683,11 @@ the escape velocity. With the defaults an object takes about 15 minutes on one c
 `--cores 4`. The log, `geocentric_queue_<YYYYmmdd_HHMMSS>.log`, has a line for each object with its
 interpretation, the time it took and where it was written, and also the progress of the solver. It is
 rotated at midnight, compressed, and the logs older than a week are deleted.
+
+Before a solve, the queue processor checks the straight-line heights above mean sea level, including for
+objects already in the queue or added by hand. The begin height must be 50-200 km and the end height
+10-200 km, inclusive. Missing or invalid heights and solves that exceed `--timelimit` go directly to
+`queue/failed/` with the reason in `<name>.error.txt`. The processor continues with the next object.
 
 **Stopping and restarting.** Stop the job with CTRL-C. The object being solved stays in the queue and is
 solved again from the beginning at the next start. Each object is solved in its own process, which the job

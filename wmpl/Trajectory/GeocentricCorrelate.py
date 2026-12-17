@@ -10,7 +10,9 @@ observations paired:
 
 The queue processor takes the queued solutions one by one, oldest first, solves them with
 GeocentricTrajectory, writes the report, the pickle and the plots into the dated tree, and moves the queued
-solution to queue/done/, or to queue/failed/ with the error if the solver failed:
+solution to queue/done/, or to queue/failed/ with the error if the solver failed or did not finish within the
+time limit. A solution whose begin or end height is outside the allowed range is moved to queue/failed/
+without a solve:
 
     geocentric/trajectories/YYYY/YYYYMM/YYYYMMDD/<traj_id>/
 
@@ -68,6 +70,10 @@ ERROR_SUFFIX = ".error.txt"
 # Number of solves of a solution which may be started before it is moved to the failed ones, so an object
 #   which stops the process (e.g. out of memory) does not block the queue
 MAX_ATTEMPTS = 3
+
+# Time after which the solve of one object is stopped and the object is moved to the failed ones, so an
+#   object which the solver cannot finish does not block the queue (s)
+TIME_LIMIT = 3600.0
 
 # Name of the lock file which lets only one queue processor run on a queue
 LOCK_FILE = ".geocentric_queue.lock"
@@ -560,8 +566,35 @@ def solveGeocentric(traj, root_dir, solver_kwargs=None, plots=True):
 
 
 
+class HeightsOutOfRange(Exception):
+    """ The heights of a queued solution are outside the allowed range, so it is not solved. """
+
+    pass
+
+
+
+def stopSolver(proc):
+    """ Stop the solver and its Monte Carlo workers, even during a native integration.
+
+    Arguments:
+        proc: [Process] Solver started by solveQueueItem().
+    """
+
+    # On POSIX the solver leads its own process group once it starts running solveInProcess
+    if hasattr(os, 'killpg'):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            # The time limit may expire before the solver has set up the group
+            pass
+
+    stopProcess(proc)
+
+
+
 def solveQueuedFile(root_dir, file_name, solver_kwargs=None, plots=True):
-    """ Load a claimed solution (see claimedPath()) and solve it, see solveGeocentric().
+    """ Load a claimed solution (see claimedPath()) and solve it, see solveGeocentric(). A solution whose
+        heights are outside the allowed range is not solved and raises HeightsOutOfRange.
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -579,7 +612,16 @@ def solveQueuedFile(root_dir, file_name, solver_kwargs=None, plots=True):
             - out_dir: [str] Folder of the solution in the dated tree.
     """
 
+    # Imported here, as the correlator imports this module
+    from wmpl.Trajectory.CorrelateEngine import finalHeightsError
+
     traj = loadPickle(*os.path.split(claimedPath(root_dir, file_name)))
+
+    # An object whose straight-line heights are outside the allowed range is not solved
+    heights_error = finalHeightsError(traj)
+    if heights_error is not None:
+        raise HeightsOutOfRange(heights_error)
+
     geo_traj, work_dir, out_dir = solveGeocentric(traj, root_dir, solver_kwargs=solver_kwargs, plots=plots)
 
     return geo_traj.interpretation['label'], geo_traj.runtime, work_dir, out_dir
@@ -599,6 +641,10 @@ def solveInProcess(conn, root_dir, file_name, solver_kwargs, plots, log_file):
         log_file: [str] Path to the log file, or None to log to the terminal only.
     """
 
+    # Keep all workers in a group which the queue processor can stop without signalling itself
+    if hasattr(os, 'setsid'):
+        os.setsid()
+
     log.setLevel(logging.INFO)
     log.propagate = False
     handlers = [logging.StreamHandler(sys.stderr)]
@@ -613,6 +659,9 @@ def solveInProcess(conn, root_dir, file_name, solver_kwargs, plots, log_file):
             result = ('done', ) + solveQueuedFile(root_dir, file_name, solver_kwargs=solver_kwargs, \
                 plots=plots)
 
+    except HeightsOutOfRange as e:
+        result = ('failed', "{:s}\n".format(str(e)))
+
     except Exception:
         result = ('failed', traceback.format_exc())
 
@@ -622,12 +671,14 @@ def solveInProcess(conn, root_dir, file_name, solver_kwargs, plots, log_file):
 
 
 def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_attempts=MAX_ATTEMPTS, \
-    separate_process=True, log_file=None):
+    separate_process=True, log_file=None, time_limit=TIME_LIMIT):
     """ Solve one queued solution, and move it to the done or the failed ones. The solution is renamed out of
         the queue while it is solved (see claimedPath()), so a new input of the same object queued meanwhile
         stays in the queue. A solve which is stopped leaves the solution in the queue, so it is solved again
         later, but one which was started max_attempts times without finishing fails. Only this process, which
-        holds the lock of the queue, moves the solution into the dated tree.
+        holds the lock of the queue, moves the solution into the dated tree. A solution whose heights are
+        outside the allowed range is moved to the failed ones without a solve, and so is one whose solve
+        takes longer than the time limit.
 
     Arguments:
         root_dir: [str] Root folder of the geocentric pipeline.
@@ -641,6 +692,8 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
             not stop the queue processor, and CTRL-C stops it, which REBOUND takes over in a process which
             integrated. True by default.
         log_file: [str] Path to the log file, to which the separate process logs. None by default.
+        time_limit: [float] Time after which the solve is stopped (s), only with a separate process. None
+            for no limit. TIME_LIMIT by default.
 
     Return:
         [str] 'done', 'failed', or 'missing' if it is no longer in the queue.
@@ -678,18 +731,32 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
             proc.start()
             send_conn.close()
 
-            # A process which dies without a result, e.g. out of memory, fails the solve
+            # Allow for the time it takes the solver to exit after sending its result
             try:
-                try:
-                    result = recv_conn.recv()
-                except EOFError:
-                    result = None
+                start = time.monotonic()
+                result = None
+                if recv_conn.poll(time_limit):
+                    try:
+                        result = recv_conn.recv()
+                    except EOFError:
+                        pass
 
-                proc.join()
+                    remaining = None
+                    if time_limit is not None:
+                        remaining = max(0.0, time_limit - (time.monotonic() - start))
+                    proc.join(remaining)
+
+                if proc.is_alive():
+                    stopSolver(proc)
+                    result = ('failed', "Time limit: the solve was stopped after {:.1f} minutes\n".format( \
+                        time_limit/60.0))
 
             except KeyboardInterrupt:
-                stopProcess(proc)
+                stopSolver(proc)
                 raise
+
+            finally:
+                recv_conn.close()
 
             if result is None:
                 result = ('failed', "The process of the solver stopped with the exit code {}\n".format( \
@@ -699,6 +766,8 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
             try:
                 result = ('done', ) + solveQueuedFile(root_dir, file_name, solver_kwargs=solver_kwargs, \
                     plots=plots)
+            except HeightsOutOfRange as e:
+                result = ('failed', "{:s}\n".format(str(e)))
             except Exception:
                 result = ('failed', traceback.format_exc())
 
@@ -731,7 +800,7 @@ def solveQueueItem(root_dir, file_name, solver_kwargs=None, plots=True, max_atte
 
 
 def processQueue(root_dir, solver_kwargs=None, plots=True, max_attempts=MAX_ATTEMPTS, separate_process=True, \
-    log_file=None):
+    log_file=None, time_limit=TIME_LIMIT):
     """ Solve all queued solutions, oldest first.
 
     Arguments:
@@ -743,6 +812,7 @@ def processQueue(root_dir, solver_kwargs=None, plots=True, max_attempts=MAX_ATTE
         max_attempts: [int] Number of solves of a solution which may be started. MAX_ATTEMPTS by default.
         separate_process: [bool] Solve each in a separate process. True by default.
         log_file: [str] Path to the log file, to which the separate processes log. None by default.
+        time_limit: [float] Time after which the solve of one object is stopped (s). TIME_LIMIT by default.
 
     Return:
         [dict] Number of solutions by the result of solveQueueItem().
@@ -759,7 +829,8 @@ def processQueue(root_dir, solver_kwargs=None, plots=True, max_attempts=MAX_ATTE
     for i, file_name in enumerate(items):
         log.info("Solving {:s} ({:d}/{:d})...".format(file_name, i + 1, len(items)))
         result = solveQueueItem(root_dir, file_name, solver_kwargs=solver_kwargs, plots=plots, \
-            max_attempts=max_attempts, separate_process=separate_process, log_file=log_file)
+            max_attempts=max_attempts, separate_process=separate_process, log_file=log_file, \
+            time_limit=time_limit)
         counts[result] += 1
 
     if items:
@@ -854,6 +925,9 @@ if __name__ == "__main__":
     arg_parser.add_argument('--autofreq', metavar='MINUTES', type=float, default=AUTO_FREQUENCY, \
         help="Minutes between two passes of the queue in the auto mode. {:.0f} by default.".format(AUTO_FREQUENCY))
 
+    arg_parser.add_argument('--timelimit', metavar='MINUTES', type=float, default=TIME_LIMIT/60.0, \
+        help="Minutes after which the solve of one object is stopped and the object is moved to the failed ones. {:.0f} by default.".format(TIME_LIMIT/60.0))
+
     arg_parser.add_argument('-c', '--cores', metavar='CORES', type=int, default=1, \
         help="Number of processes of the Monte Carlo runs of the geocentric solver. 1 by default.")
 
@@ -883,6 +957,8 @@ if __name__ == "__main__":
 
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
+    if not np.isfinite(cml_args.timelimit) or (cml_args.timelimit <= 0):
+        arg_parser.error("--timelimit must be a positive number of minutes")
 
     ############################
 
@@ -954,7 +1030,8 @@ if __name__ == "__main__":
             try:
                 with contextlib.redirect_stdout(LogStream(log)):
                     counts = geo_correlate.processQueue(root_dir, solver_kwargs=solver_kwargs, \
-                        plots=(not cml_args.noplots), log_file=log_file)
+                        plots=(not cml_args.noplots), log_file=log_file, \
+                        time_limit=60.0*cml_args.timelimit)
 
                     if (not cml_args.noaggregate) and (counts['done'] or counts['failed']):
                         aggregate_pending = True

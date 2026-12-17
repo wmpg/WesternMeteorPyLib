@@ -276,6 +276,7 @@ def _fakeTraj(traj_id, longname, jdt_ref=2461000.5, obs_ids=None, phase_1_only=T
     t.jdt_ref = jdt_ref
     t.file_name = longname[:15]
     t.phase_1_only = phase_1_only
+    t.rbeg_ele, t.rend_ele = 100000.0, 90000.0
     t.obs_ids = list(obs_ids) if obs_ids is not None else ['a', 'b']
     t.ign_obs_ids = []
     t.observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=False)]

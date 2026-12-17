@@ -307,6 +307,42 @@ def pickBestStations(obslist, max_stns):
     return obslist
 
 
+
+def finalHeightsError(traj, traj_constraints=None):
+    """ Check that the begin and end heights of a final solution are in the allowed range.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory.
+
+    Keyword arguments:
+        traj_constraints: [TrajectoryConstraints object] Constraints with the allowed range. None by default,
+            in which case the default constraints are used.
+
+    Return:
+        [str] Why the solution is rejected, or None if both heights are in range.
+    """
+
+    if traj_constraints is None:
+        traj_constraints = TrajectoryConstraints()
+
+    ht_beg = getattr(traj, 'rbeg_ele', None)
+    ht_end = getattr(traj, 'rend_ele', None)
+    if (ht_beg is None) or (ht_end is None):
+        return "Missing begin or end height of the final solution"
+
+    ht_beg /= 1000.0
+    ht_end /= 1000.0
+
+    if (traj_constraints.final_min_begin_ht <= ht_beg <= traj_constraints.final_max_begin_ht) \
+        and (traj_constraints.final_min_end_ht <= ht_end <= traj_constraints.final_max_end_ht):
+
+        return None
+
+    return "Final solution heights outside the allowed range: begin {:.1f} km, end {:.1f} km".format(ht_beg, \
+        ht_end)
+
+
+
 class TrajectoryConstraints(object):
     def __init__(self):
         """ Container for trajectory constraints. """
@@ -363,6 +399,14 @@ class TrajectoryConstraints(object):
 
         # Force begin height to the higher than the end height
         self.force_hb_gt_he = True
+
+        # Minimum and maximum begin height of the final solution (km)
+        self.final_min_begin_ht = 50.0
+        self.final_max_begin_ht = 200.0
+
+        # Minimum and maximum end height of the final solution (km)
+        self.final_min_end_ht = 10.0
+        self.final_max_end_ht = 200.0
 
         ### ###
 
@@ -1735,6 +1779,26 @@ class TrajectoryCorrelator(object):
             # Use the best trajectory solution
             traj = traj_fit
 
+        def rejectFinalHeights(solution):
+            """ Record a failed fit only when there is no simple solution to keep. """
+
+            error = finalHeightsError(solution, self.traj_constraints)
+            if error is None:
+                return False
+
+            log.info(error)
+            if (mcmode & MCMODE_PHASE1) and not geocentric_only:
+                solution.obs_ids = [obs.obs_id for obs in solution.observations if not obs.ignore_station]
+                solution.ign_obs_ids = [obs.obs_id for obs in solution.observations if obs.ignore_station]
+                solution.cand_id = saved_cand_id
+                self.dh.addTrajectory(solution, failed_jdt_ref=jdt_ref, verbose=verbose)
+
+            return True
+
+        # Check the simple solution before routing it or starting Monte Carlo
+        if rejectFinalHeights(traj):
+            return False
+
         # if we're only doing the simple solution, then print the results
         if mcmode == MCMODE_PHASE1:
             # Only proceed if the orbit could be computed
@@ -1872,7 +1936,10 @@ class TrajectoryCorrelator(object):
 
 
                 traj = traj_status
-                
+
+                # Check the Monte Carlo solution before it can replace the simple one
+                if rejectFinalHeights(traj):
+                    return False
 
                 # Check that the average velocity is within the accepted range
                 if (traj.orbit.v_avg/1000 < self.traj_constraints.v_avg_min) or (traj.orbit.v_avg/1000 > self.traj_constraints.v_avg_max):
