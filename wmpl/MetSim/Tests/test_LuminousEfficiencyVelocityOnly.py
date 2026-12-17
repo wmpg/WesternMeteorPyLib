@@ -43,7 +43,7 @@ def testValueAtFifteenKilometresPerSecond():
 
 def testVelocityDependenceIsThatOfRevelleCeplecha():
     """ The ratio between two speeds is that of the Revelle & Ceplecha (2001) types 1-3, whose mass term
-        cancels, on both branches.
+        cancels, on both branches, and that of type 7 below 25.372 km/s.
     """
 
     for lum_type in [1, 2, 3]:
@@ -55,6 +55,15 @@ def testVelocityDependenceIsThatOfRevelleCeplecha():
 
                 tau = luminousEfficiency(VELOCITY_TYPE, 4.0, v, mass)
                 assert tau == pytest.approx(0.04*ratio, rel=1e-12)
+
+    # Below 25.372 km/s it is also the velocity dependence of Borovicka et al. (2020), type 7
+    for v in [v for v in SPEEDS if v < 25372.0]:
+        for mass in MASSES:
+
+            ratio = luminousEfficiency(7, 0.0, v, mass)/luminousEfficiency(7, 0.0, 15000.0, mass)
+
+            tau = luminousEfficiency(VELOCITY_TYPE, 4.0, v, mass)
+            assert tau == pytest.approx(0.04*ratio, rel=1e-12)
 
 
 

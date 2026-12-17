@@ -622,6 +622,7 @@ cpdef double luminousEfficiency(int lum_eff_type, double lum_eff, double vel, do
             7 - Borovicka et al. (2020) - Two strengths
             8 - Pecina & Ceplecha (1983)
             9 - Revelle & Ceplecha (2001) velocity function without the mass term, lum_eff at 15 km/s
+                (type 7 with one value for all masses, as for 2023 CX1 in Egal et al. 2025, Methods 4.4)
             10 - Borovicka et al. (2026) - Iron meteoroids (A&A, arXiv:2611.32268, Eq. 1)
         lum_eff: [double] Value of the constant luminous efficiency (percent), or of type 9 at 15 km/s.
         vel: [double] Velocity (m/s).
@@ -797,6 +798,15 @@ cdef double revelleCeplechaVelocity(double vel):
     """ Velocity term of the luminous efficiency of Revelle & Ceplecha (2001), ln(tau) without the constant
     and the mass term (types 1-3 of luminousEfficiency). The constant of the fast branch, above 25.372 km/s,
     is that of the slow branch minus 2.004, as in the three types.
+
+    References:
+        ReVelle & Ceplecha (2001) - Bolide physical theory with application to PN and EN fireballs,
+            ESA SP-495, 507-512.
+        Borovicka et al. (2020) - Two strengths of ordinary chondritic meteoroids as derived from their
+            atmospheric fragmentation modeling, AJ 160, 42. Type 7, the same velocity function with 2.5 %
+            at 15 km/s for small masses and 5 % for large ones.
+        Egal et al. (2025) - Catastrophic disruption of asteroid 2023 CX1 and implications for planetary
+            defense, Nature Astronomy, doi:10.1038/s41550-025-02659-8. 4 % for all fragments.
 
     Arguments:
         vel: [double] Velocity (m/s).
