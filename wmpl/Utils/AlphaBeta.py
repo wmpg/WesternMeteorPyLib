@@ -3514,6 +3514,107 @@ def profileAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, lengt
 
 
 
+def fitAlphaEntryLagFixedBeta(time_data, lag_data, ht_normed, station_data, length_scale, beta, entry_fit, \
+    ci=95.0):
+    """ Fit alpha of the entry lag with beta fixed, for a meteor whose lag does not determine beta, e.g. with
+        beta from the bulk ablation coefficient expected for its type (Stevenson et al. 2026, PASA,
+        arXiv:2608.11622). Near entry the model depends on alpha alone, 1 - v^2 = 2*alpha*exp(-y), so the lag
+        of a weakly decelerating arc constrains alpha once beta is fixed.
+
+        The cost is that of profileAlphaBetaEntryLag(), with the weights of the fit with both parameters free
+        and dv and the offsets of the stations fitted in closed form. It is minimized over ln alpha from the
+        best point of a grid over the bounds of alpha of the fit, refined by a bounded minimization. The
+        interval of alpha is where the rise of the cost divided by entry_fit['scale'] stays below the
+        chi-squared threshold of one parameter, so it holds only if beta is exact.
+
+    Arguments:
+        time_data: [ndarray] Time of every point (s), as given to fitAlphaBetaEntryLag().
+        lag_data: [ndarray] Lag of every point (m), as given to fitAlphaBetaEntryLag().
+        ht_normed: [ndarray] Normalized slant column height of every point.
+        station_data: [ndarray] Station of every point.
+        length_scale: [function or float] Length of the path per unit of the normalized column height (m).
+        beta: [float] Fixed mass loss parameter.
+        entry_fit: [dict] The fit with alpha and beta free, from fitAlphaBetaEntryLag().
+
+    Keyword arguments:
+        ci: [float] Confidence level of the interval of alpha (percent). 95 by default.
+
+    Return:
+        (v_init, alpha, alpha_lower, alpha_upper):
+            - v_init: [float] Entry velocity relative to the air (m/s).
+            - alpha: [float] Ballistic coefficient.
+            - alpha_lower: [float] Lower limit of the interval of alpha, NaN if it reaches the bound of the
+                fit.
+            - alpha_upper: [float] Upper limit of the interval of alpha, NaN if it reaches the bound of the
+                fit.
+    """
+
+    time_data = np.asarray(time_data, dtype=np.float64)
+    lag_data = np.asarray(lag_data, dtype=np.float64)
+    ht_normed = np.asarray(ht_normed, dtype=np.float64)
+
+    # Index of the station of every point, as in the fit
+    station_index = np.unique(np.asarray(station_data), return_inverse=True)[1]
+    n_stations = int(np.max(station_index)) + 1
+
+    weights = entry_fit['weights']
+
+    def _cost(log_alpha):
+        """ Cost and the correction of the entry velocity of a model, with dv and the offsets fitted. The
+            models which do not reach the points cost 1e300, which keeps the minimizers finite.
+        """
+
+        lag_model, _, outside = _entryLagModel(np.exp(log_alpha), beta, ht_normed, length_scale)
+        if outside > ENTRY_LAG_MAX_OUTSIDE:
+            return 1e300, np.nan
+
+        dv, _, residuals = _entryLagLinear(lag_data - lag_model, time_data, weights, station_index, \
+            n_stations)
+
+        return np.sum(weights*residuals**2), dv
+
+
+    # Minimize from the best point of a grid over the bounds of alpha
+    lower_bounds, upper_bounds = _logAlphaBetaBounds()
+    log_alpha_grid = np.linspace(lower_bounds[0], upper_bounds[0], 121)
+    grid_costs = np.array([_cost(log_alpha_grid_point)[0] for log_alpha_grid_point in log_alpha_grid])
+    if np.min(grid_costs) >= 1e300:
+        raise ValueError("No model with beta = {:.4g} reaches the points".format(beta))
+
+    k = int(np.argmin(grid_costs))
+    res = scipy.optimize.minimize_scalar(lambda log_alpha_test: _cost(log_alpha_test)[0], method='bounded', \
+        bounds=(log_alpha_grid[max(k - 1, 0)], log_alpha_grid[min(k + 1, len(log_alpha_grid) - 1)]), \
+        options={'xatol': 1e-6})
+    log_alpha = res.x if (res.fun < grid_costs[k]) else log_alpha_grid[k]
+    cost_min, dv = _cost(log_alpha)
+
+    # Limit of the cost, with the rise scaled as in profileAlphaBetaEntryLag()
+    cost_limit = cost_min + entry_fit['scale']*scipy.stats.chi2.ppf(ci/100.0, 1)
+
+    def _rise(log_alpha_test):
+        """ Cost minus its limit. """
+
+        return _cost(log_alpha_test)[0] - cost_limit
+
+
+    # Refine the crossing of the limit on each side of the minimum
+    log_limits = []
+    for side in [-1, 1]:
+
+        above = np.nonzero((side*(log_alpha_grid - log_alpha) > 0) & (grid_costs > cost_limit))[0]
+        if not len(above):
+            log_limits.append(np.nan)
+            continue
+
+        nearest = above[np.argmin(np.abs(log_alpha_grid[above] - log_alpha))]
+        log_limits.append(scipy.optimize.brentq(_rise, log_alpha, log_alpha_grid[nearest]))
+
+    v_init = entry_fit['v_ref'] + dv - entry_fit['air_speed']
+
+    return v_init, np.exp(log_alpha), np.exp(log_limits[0]), np.exp(log_limits[1])
+
+
+
 def _profileCostAt(fixed_value, fixed_idx, free_log_guess, v_normed, ht_normed, sigma_v_normed,
         free_bounds, loss, f_scale, fast=False):
     """ Cost at a fixed alpha or beta value, re-optimizing the other (profiled-out) parameter -
@@ -5566,64 +5667,6 @@ def alphaBetaMasses(
         return m_init, m_final, errors
 
     return m_init, m_final
-
-
-
-def alphaBetaFromEndHeight(ht_end, v_init, sigma_b):
-    """ Estimate alpha and beta of a fireball which decelerates too little for the fit to constrain them,
-        from the height of its end and an assumed bulk ablation coefficient, following Stevenson et al.
-        (2026, PASA, arXiv:2608.11622, Eqs. 4 to 6). The fireball is assumed to ablate completely at its end,
-        where y_t = ln(2*alpha*beta) (Gritsevich & Popelenskaya 2008), and beta = (1 - mu)*sigma_b*v_init^2/2
-        with mu = 2/3.
-
-        y_t = ln(2*alpha*beta) is the limit of the alpha-beta solution for a large beta. The model with these
-        alpha and beta keeps a fraction of the initial velocity at the end which depends only on beta, so with
-        a small beta it decelerates although the fireball did not (see endHeightMinBeta()).
-
-    Arguments:
-        ht_end: [float] Height of the end, mapped to the exponential atmosphere of the model (m).
-        v_init: [float] Initial velocity (m/s).
-        sigma_b: [float] Bulk ablation coefficient derived from beta with mu = 2/3 (s^2/m^2). 1 kg/MJ is
-            1e-6 s^2/m^2.
-
-    Return:
-        (alpha, beta):
-            - alpha: [float] Ballistic coefficient.
-            - beta: [float] Mass loss parameter.
-    """
-
-    # Mass loss parameter from the ablation coefficient
-    beta = sigma_b*v_init**2/6.0
-
-    # Ballistic coefficient from the height of the complete ablation
-    alpha = np.exp(ht_end/HT_NORM_CONST)/(2*beta)
-
-    return alpha, beta
-
-
-
-def endHeightMinBeta(velocity_loss):
-    """ Smallest beta for which the model of alphaBetaFromEndHeight() loses at most the given fraction of
-        its initial velocity by the end. At y_t = ln(2*alpha*beta) the alpha-beta solution gives
-        Ei(beta) - Ei(beta*v_t^2) = exp(beta)/beta, so the normalized velocity v_t at the end depends only
-        on beta and grows with it.
-
-    Arguments:
-        velocity_loss: [float] Fraction of the initial velocity lost by the end, between 0.01 and 0.99.
-
-    Return:
-        beta_min: [float] Smallest beta.
-    """
-
-    v_end = 1.0 - velocity_loss
-
-    def _endCondition(beta):
-        """ Difference between the two sides of the alpha-beta solution at the end. """
-
-        return scipy.special.expi(beta) - scipy.special.expi(beta*v_end**2) - np.exp(beta)/beta
-
-
-    return scipy.optimize.brentq(_endCondition, 1e-3, 500.0)
 
 
 
@@ -8225,11 +8268,10 @@ if __name__ == "__main__":
         "are not used.")
 
     arg_parser.add_argument('--sigmab', metavar='SIGMA_B', type=float, default=None, \
-        help="Bulk ablation coefficient in kg/MJ, derived from beta with mu = 2/3. If the fireball " \
-        "decelerates too little for the fit to constrain alpha and beta, also estimate them from the " \
-        "height of the end, assuming that the fireball ablated completely there (Stevenson et al. 2026). " \
-        "That paper takes 0.025 for asteroidal and 0.050 for cometary sporadic meteoroids, and 0.0743 for " \
-        "small irons. The estimate is not fitted to the data, its beta follows from this value alone.")
+        help="Bulk ablation coefficient in kg/MJ, derived from beta with mu = 2/3. If the profile interval " \
+        "of beta is open, so the lag does not determine beta, also fix beta from this value and the entry " \
+        "velocity and fit alpha to the lag, with the full fit only (Stevenson et al. 2026). That paper " \
+        "takes 0.025 for asteroidal and 0.050 for cometary sporadic meteoroids, and 0.0743 for small irons.")
 
     arg_parser.add_argument('-x', '--hideplots', action="store_true", \
         help="Don't show the plots on the screen. Combine with --saveplots to only write them to disk.")
@@ -8873,59 +8915,75 @@ if __name__ == "__main__":
                 "decelerate usually ablates completely, so the final mass is ~0.".format(velocity_loss, \
                 ht_dyn/1000))
 
-            if cml_args.sigmab is None:
-                print("NOTE: Give the bulk ablation coefficient with --sigmab to estimate alpha and beta " \
-                    "from the height of the end (Stevenson et al. 2026)")
-
         print("-----------------------------------")
 
         ### ###
 
 
-        ### Estimate alpha and beta from the height of the end (Stevenson et al. 2026) ###
+        ### Fit alpha with beta fixed by the bulk ablation coefficient (Stevenson et al. 2026) ###
 
-        if (cml_args.sigmab is not None) and (not little_deceleration):
+        # The lag does not determine beta if its interval reaches a bound
+        beta_undetermined = lag_profile['beta_lower_at_bound'] or lag_profile['beta_upper_at_bound']
+
+        if (cml_args.sigmab is None) and beta_undetermined and (cml_args.lagfit == 'full'):
             print()
-            print("NOTE: --sigmab is not used, as the fireball decelerated enough for the fit to constrain " \
-                "alpha and beta")
+            print("NOTE: The profile interval of beta is open, so the lag does not determine beta. Give " \
+                "the bulk ablation coefficient with --sigmab to fix beta and fit alpha (Stevenson et al. " \
+                "2026)")
 
-        if (cml_args.sigmab is not None) and little_deceleration:
+        if (cml_args.sigmab is not None) and (not beta_undetermined):
+            print()
+            print("NOTE: --sigmab is not used, as the lag determines beta")
 
-            # Alpha and beta of a fireball which ablated completely at the last point
-            ht_end_rescaled = ht_data_rescaled[end_index]
-            alpha_end, beta_end = alphaBetaFromEndHeight(ht_end_rescaled, v_init, cml_args.sigmab*1e-6)
-            m_init_end, _ = alphaBetaMasses(alpha_end, beta_end, slope, dens=cml_args.dens, \
-                shape_coeff=cml_args.ga, gamma=1.0)
+        elif (cml_args.sigmab is not None) and (cml_args.lagfit != 'full'):
+            print()
+            print("NOTE: --sigmab is not used, as it needs the full fit of the lag")
 
-            # Velocity lost by this model by the last point, which depends only on beta
-            velocity_loss_end = 1.0 - alphaBetaVelocity(ht_end_rescaled, alpha_end, beta_end, v_init)/v_init
-            beta_min = endHeightMinBeta(MIN_VELOCITY_LOSS)
+        elif cml_args.sigmab is not None:
+
+            # Beta from the bulk ablation coefficient with mu = 2/3 (Stevenson et al. 2026, Eq. 6)
+            beta_fixed = cml_args.sigmab*1e-6*v_init**2/6.0
+
+            # Fit alpha with this beta, and with beta wrong by a factor of 2
+            v_init_fixed, alpha_fixed, alpha_lower, alpha_upper = fitAlphaEntryLagFixedBeta(time_data, \
+                entry_lag_data, ht_normed_data, station_data, slant_column.lengthScale, beta_fixed, \
+                entry_fit, ci=lag_profile['ci'])
+            alpha_half, alpha_double = [fitAlphaEntryLagFixedBeta(time_data, entry_lag_data, ht_normed_data, \
+                station_data, slant_column.lengthScale, factor*beta_fixed, entry_fit)[1] \
+                for factor in [0.5, 2.0]]
+
+            # Masses with mu = 2/3, as for beta
+            vel_end_fixed = alphaBetaVelocity(ht_data_rescaled[0], alpha_fixed, beta_fixed, v_init_fixed)
+            m_init_fixed, m_final_fixed = alphaBetaMasses(alpha_fixed, beta_fixed, slope, mu=2/3, \
+                dens=cml_args.dens, shape_coeff=cml_args.ga, gamma=1.0, vel_init=v_init_fixed, \
+                vel_end=vel_end_fixed)
 
             print()
-            print("Alpha-beta from the height of the end (Stevenson et al. 2026):")
-            print("--------------------------------------------------------------")
-            print("WARNING: Not fitted to the data. It assumes that the fireball ablated completely at the " \
-                "last point at {:.2f} km and that sigma_b = {:.4f} kg/MJ (--sigmab). Beta follows from " \
-                "sigma_b alone and the initial mass goes as sigma_b^3.".format(ht_dyn/1000, cml_args.sigmab))
-            print("Alpha = {:.3f}".format(alpha_end))
-            print("Beta  = {:.4g}".format(beta_end))
-            print("ln(beta)             = {:.2f}".format(np.log(beta_end)))
-            print("ln(alpha*sin(slope)) = {:.2f}".format(np.log(alpha_end*np.sin(slope))))
-            print("Initial mass = {:.3e} kg (dens = {:d} kg/m^3, Gamma*A = {:.2f})".format(m_init_end, \
-                int(cml_args.dens), cml_args.ga))
-            print("Velocity lost by this model by the last point = {:.1%} (fit {:.1%})".format( \
-                velocity_loss_end, velocity_loss))
+            print("Alpha with beta fixed by the bulk ablation coefficient (Stevenson et al. 2026):")
+            print("------------------------------------------------------------------------------")
+            print("NOTE: Beta is not fitted, it follows from sigma_b = {:.4f} kg/MJ (--sigmab) with " \
+                "mu = 2/3 and the entry velocity, and alpha is fitted to the lag with it".format( \
+                cml_args.sigmab))
+            print("Beta  = {:.4g}".format(beta_fixed))
+            print("Alpha = {:.3f}  [{:.3g}% profile with beta fixed: {:.3f} - {:.3f}]".format(alpha_fixed, \
+                lag_profile['ci'], alpha_lower, alpha_upper))
+            print("Alpha with beta x0.5 and x2 = {:.3f} and {:.3f} ({:+.1%} and {:+.1%})".format(alpha_half, \
+                alpha_double, alpha_half/alpha_fixed - 1, alpha_double/alpha_fixed - 1))
+            print("ln(beta)             = {:.2f}".format(np.log(beta_fixed)))
+            print("ln(alpha*sin(slope)) = {:.2f}".format(np.log(alpha_fixed*np.sin(slope))))
+            print("Masses with mu = 2/3, dens = {:d} kg/m^3, Gamma*A = {:.2f}:".format(int(cml_args.dens), \
+                cml_args.ga))
+            print("    Initial = {:.3e} kg".format(m_init_fixed))
+            print("    Final   = {:.3e} kg".format(m_final_fixed))
 
-            # A model which decelerates by the end contradicts the fireball it describes
-            if velocity_loss_end > MIN_VELOCITY_LOSS:
-                print("WARNING: These alpha and beta are not consistent with the fireball. In the " \
-                    "alpha-beta model, a fireball which ablates completely while losing less than {:.0%} " \
-                    "of its velocity needs beta > {:.1f}, i.e. sigma_b > {:.3f} kg/MJ at {:.2f} km/s. " \
-                    "Either it did not ablate completely at the last point, or its bulk ablation " \
-                    "coefficient is larger, e.g. from fragmentation.".format(MIN_VELOCITY_LOSS, beta_min, \
-                    6.0*beta_min/v_init**2*1e6, v_init/1000))
+            # The lag excludes a beta beyond a closed side of its profile interval
+            if ((not lag_profile['beta_lower_at_bound']) and (beta_fixed < lag_profile['beta_lower'])) \
+                or ((not lag_profile['beta_upper_at_bound']) and (beta_fixed > lag_profile['beta_upper'])):
+                print("WARNING: This beta is outside the {:.3g}% profile interval of beta ({:s}), so the " \
+                    "lag excludes this sigma_b".format(lag_profile['ci'], profileIntervalText(lag_profile, \
+                    'beta')))
 
-            print("--------------------------------------------------------------")
+            print("------------------------------------------------------------------------------")
 
         ### ###
 
