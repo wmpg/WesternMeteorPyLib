@@ -19,7 +19,7 @@ import wmpl.Utils.AlphaBeta as AlphaBeta
 from wmpl.Utils.AlphaBeta import alphaBetaEntryLag, AlphaBetaSlantColumn, \
     slantColumnFromPoints, airSpeedAlongPath, gravityLengthAlongLine, stationLengthNoise, \
     fitAlphaBetaEntryLag, profileAlphaBetaEntryLag, profileRegionAlphaBetaLag, profileIntervalText, \
-    stationJackknifeAlphaBetaEntryLag, _entryLagModel, \
+    stationJackknifeAlphaBetaEntryLag, fitAlphaEntryLagFixedBeta, _entryLagModel, \
     HT_NORM_CONST, RHO_ATM_0, RESCALE_COLUMN_TOP, ENTRY_LAG_MAX_OUTSIDE, ENTRY_LAG_PASS_TOL
 from wmpl.Utils.Physics import EARTH_ROTATION_RATE
 from wmpl.Utils.TrajConversions import EARTH, G
@@ -569,6 +569,34 @@ def testProfileAlphaBetaEntryLagOfAFastArc():
 
 
 
+def testFitAlphaEntryLagFixedBetaOfAFastArc():
+    """ With beta fixed at its true value, the fit of a fast meteor which barely decelerates, whose profile
+        constrains neither alpha nor beta, recovers alpha within its interval, and with beta fixed at the beta
+        of the free fit it gives the alpha and the entry velocity of the free fit.
+    """
+
+    (time_data, lag_data, ht_normed, station_data, slant_column, _), result = _fastArcFit()
+    v_init, alpha, beta, _, entry_fit = result
+
+    # The lag alone does not determine beta
+    profile = profileAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, \
+        slant_column.lengthScale, alpha, beta, entry_fit, n_grid=0)
+    assert profile['beta_lower_at_bound'] and profile['beta_upper_at_bound']
+
+    # With the true beta, alpha is recovered within its interval
+    _, alpha_fixed, alpha_lower, alpha_upper = fitAlphaEntryLagFixedBeta(time_data, lag_data, ht_normed, \
+        station_data, slant_column.lengthScale, 20.0, entry_fit)
+    assert alpha_lower < 3000.0 < alpha_upper
+    assert np.isclose(alpha_fixed, 3000.0, rtol=0.1), alpha_fixed
+
+    # At the beta of the free fit, the fit is the free fit
+    v_init_fixed, alpha_fixed, _, _ = fitAlphaEntryLagFixedBeta(time_data, lag_data, ht_normed, \
+        station_data, slant_column.lengthScale, beta, entry_fit)
+    assert np.isclose(alpha_fixed, alpha, rtol=1e-4), alpha_fixed
+    assert abs(v_init_fixed - v_init) < 0.1, v_init_fixed
+
+
+
 def testProfileAlphaBetaEntryLagEdgeModels():
     """ The models kept for the intervals of derived quantities are at the refined crossings of the
         threshold, so they span the profile intervals.
@@ -745,7 +773,8 @@ if __name__ == "__main__":
         testFitAlphaBetaEntryLagIgnoresClockOffsets, testFitAlphaBetaEntryLagErrors, \
         testFitAlphaBetaEntryLagConverges, testFitAlphaBetaEntryLagReachesAllPoints, \
         testFitAlphaBetaEntryLagInTheAirFrame, testFitAlphaBetaEntryLagWithPreciseDistances, \
-        testProfileAlphaBetaEntryLagOfAFastArc, testProfileAlphaBetaEntryLagEdgeModels, \
+        testProfileAlphaBetaEntryLagOfAFastArc, testFitAlphaEntryLagFixedBetaOfAFastArc, \
+        testProfileAlphaBetaEntryLagEdgeModels, \
         testProfileAlphaBetaEntryLag, testStationLengthNoiseNeedsEnoughPoints, \
         testStationLengthNoiseOfShortStationsIgnoresTheDeceleration, \
         testStationJackknifeFindsABiasedStation, testProfileAlphaBetaEntryLagKeepsAlphaInBounds]
