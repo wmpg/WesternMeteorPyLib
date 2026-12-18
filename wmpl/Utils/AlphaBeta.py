@@ -5569,6 +5569,64 @@ def alphaBetaMasses(
 
 
 
+def alphaBetaFromEndHeight(ht_end, v_init, sigma_b):
+    """ Estimate alpha and beta of a fireball which decelerates too little for the fit to constrain them,
+        from the height of its end and an assumed bulk ablation coefficient, following Stevenson et al.
+        (2026, PASA, arXiv:2608.11622, Eqs. 4 to 6). The fireball is assumed to ablate completely at its end,
+        where y_t = ln(2*alpha*beta) (Gritsevich & Popelenskaya 2008), and beta = (1 - mu)*sigma_b*v_init^2/2
+        with mu = 2/3.
+
+        y_t = ln(2*alpha*beta) is the limit of the alpha-beta solution for a large beta. The model with these
+        alpha and beta keeps a fraction of the initial velocity at the end which depends only on beta, so with
+        a small beta it decelerates although the fireball did not (see endHeightMinBeta()).
+
+    Arguments:
+        ht_end: [float] Height of the end, mapped to the exponential atmosphere of the model (m).
+        v_init: [float] Initial velocity (m/s).
+        sigma_b: [float] Bulk ablation coefficient derived from beta with mu = 2/3 (s^2/m^2). 1 kg/MJ is
+            1e-6 s^2/m^2.
+
+    Return:
+        (alpha, beta):
+            - alpha: [float] Ballistic coefficient.
+            - beta: [float] Mass loss parameter.
+    """
+
+    # Mass loss parameter from the ablation coefficient
+    beta = sigma_b*v_init**2/6.0
+
+    # Ballistic coefficient from the height of the complete ablation
+    alpha = np.exp(ht_end/HT_NORM_CONST)/(2*beta)
+
+    return alpha, beta
+
+
+
+def endHeightMinBeta(velocity_loss):
+    """ Smallest beta for which the model of alphaBetaFromEndHeight() loses at most the given fraction of
+        its initial velocity by the end. At y_t = ln(2*alpha*beta) the alpha-beta solution gives
+        Ei(beta) - Ei(beta*v_t^2) = exp(beta)/beta, so the normalized velocity v_t at the end depends only
+        on beta and grows with it.
+
+    Arguments:
+        velocity_loss: [float] Fraction of the initial velocity lost by the end, between 0.01 and 0.99.
+
+    Return:
+        beta_min: [float] Smallest beta.
+    """
+
+    v_end = 1.0 - velocity_loss
+
+    def _endCondition(beta):
+        """ Difference between the two sides of the alpha-beta solution at the end. """
+
+        return scipy.special.expi(beta) - scipy.special.expi(beta*v_end**2) - np.exp(beta)/beta
+
+
+    return scipy.optimize.brentq(_endCondition, 1e-3, 500.0)
+
+
+
 def profileMassesAlphaBetaLag(profile, alpha, beta, v_init, slope, ht_end, mu=0, dens=3500, \
     shape_coeff=GAMMA_A, gamma=1.0, ci=95.0):
     """ Initial and final masses of the best fit and of the models within the profile interval of one
@@ -8166,6 +8224,13 @@ if __name__ == "__main__":
         "it there is used. A profile that does not reach down to the lowest point is refused. The winds " \
         "are not used.")
 
+    arg_parser.add_argument('--sigmab', metavar='SIGMA_B', type=float, default=None, \
+        help="Bulk ablation coefficient in kg/MJ, derived from beta with mu = 2/3. If the fireball " \
+        "decelerates too little for the fit to constrain alpha and beta, also estimate them from the " \
+        "height of the end, assuming that the fireball ablated completely there (Stevenson et al. 2026). " \
+        "That paper takes 0.025 for asteroidal and 0.050 for cometary sporadic meteoroids, and 0.0743 for " \
+        "small irons. The estimate is not fitted to the data, its beta follows from this value alone.")
+
     arg_parser.add_argument('-x', '--hideplots', action="store_true", \
         help="Don't show the plots on the screen. Combine with --saveplots to only write them to disk.")
 
@@ -8808,7 +8873,59 @@ if __name__ == "__main__":
                 "decelerate usually ablates completely, so the final mass is ~0.".format(velocity_loss, \
                 ht_dyn/1000))
 
+            if cml_args.sigmab is None:
+                print("NOTE: Give the bulk ablation coefficient with --sigmab to estimate alpha and beta " \
+                    "from the height of the end (Stevenson et al. 2026)")
+
         print("-----------------------------------")
+
+        ### ###
+
+
+        ### Estimate alpha and beta from the height of the end (Stevenson et al. 2026) ###
+
+        if (cml_args.sigmab is not None) and (not little_deceleration):
+            print()
+            print("NOTE: --sigmab is not used, as the fireball decelerated enough for the fit to constrain " \
+                "alpha and beta")
+
+        if (cml_args.sigmab is not None) and little_deceleration:
+
+            # Alpha and beta of a fireball which ablated completely at the last point
+            ht_end_rescaled = ht_data_rescaled[end_index]
+            alpha_end, beta_end = alphaBetaFromEndHeight(ht_end_rescaled, v_init, cml_args.sigmab*1e-6)
+            m_init_end, _ = alphaBetaMasses(alpha_end, beta_end, slope, dens=cml_args.dens, \
+                shape_coeff=cml_args.ga, gamma=1.0)
+
+            # Velocity lost by this model by the last point, which depends only on beta
+            velocity_loss_end = 1.0 - alphaBetaVelocity(ht_end_rescaled, alpha_end, beta_end, v_init)/v_init
+            beta_min = endHeightMinBeta(MIN_VELOCITY_LOSS)
+
+            print()
+            print("Alpha-beta from the height of the end (Stevenson et al. 2026):")
+            print("--------------------------------------------------------------")
+            print("WARNING: Not fitted to the data. It assumes that the fireball ablated completely at the " \
+                "last point at {:.2f} km and that sigma_b = {:.4f} kg/MJ (--sigmab). Beta follows from " \
+                "sigma_b alone and the initial mass goes as sigma_b^3.".format(ht_dyn/1000, cml_args.sigmab))
+            print("Alpha = {:.3f}".format(alpha_end))
+            print("Beta  = {:.4g}".format(beta_end))
+            print("ln(beta)             = {:.2f}".format(np.log(beta_end)))
+            print("ln(alpha*sin(slope)) = {:.2f}".format(np.log(alpha_end*np.sin(slope))))
+            print("Initial mass = {:.3e} kg (dens = {:d} kg/m^3, Gamma*A = {:.2f})".format(m_init_end, \
+                int(cml_args.dens), cml_args.ga))
+            print("Velocity lost by this model by the last point = {:.1%} (fit {:.1%})".format( \
+                velocity_loss_end, velocity_loss))
+
+            # A model which decelerates by the end contradicts the fireball it describes
+            if velocity_loss_end > MIN_VELOCITY_LOSS:
+                print("WARNING: These alpha and beta are not consistent with the fireball. In the " \
+                    "alpha-beta model, a fireball which ablates completely while losing less than {:.0%} " \
+                    "of its velocity needs beta > {:.1f}, i.e. sigma_b > {:.3f} kg/MJ at {:.2f} km/s. " \
+                    "Either it did not ablate completely at the last point, or its bulk ablation " \
+                    "coefficient is larger, e.g. from fragmentation.".format(MIN_VELOCITY_LOSS, beta_min, \
+                    6.0*beta_min/v_init**2*1e6, v_init/1000))
+
+            print("--------------------------------------------------------------")
 
         ### ###
 
