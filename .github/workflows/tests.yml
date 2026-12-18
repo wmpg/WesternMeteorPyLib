@@ -17,11 +17,20 @@ permissions:
   contents: read
 
 jobs:
-  pytest:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [interpretation, geocentric, utils, remaining]
+
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     env:
+      # Use the same thread limits in the main process and trajectory workers
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
       MPLBACKEND: Agg
       QT_QPA_PLATFORM: offscreen
       PYTHONPATH: ${{ github.workspace }}
@@ -68,4 +77,27 @@ jobs:
 
       # The Cython modules are compiled by pyximport on the first import of wmpl
       - name: Run the tests
-        run: python -m pytest -v -q -p no:cacheprovider wmpl
+        shell: bash
+        run: |
+          # Balance the longer simulations across runners and include new tests by default
+          interpretation=wmpl/Trajectory/Tests/test_GeocentricInterpretation.py
+          geocentric=(wmpl/Trajectory/Tests/test_*Geocentric*.py
+                      wmpl/Trajectory/Tests/test_CorrelateLongPasses.py)
+          case "${{ matrix.group }}" in
+            interpretation) args=("$interpretation") ;;
+            geocentric) args=("${geocentric[@]}" "--deselect=$interpretation::") ;;
+            utils) args=(wmpl/Utils) ;;
+            remaining) args=(wmpl --ignore=wmpl/Utils "${geocentric[@]/#/--ignore=}") ;;
+            *) exit 1 ;;
+          esac
+
+          python -m pytest --rootdir=. -v -q -p no:cacheprovider --durations=30 "${args[@]}"
+
+  # Keep the original check name for branch protection
+  pytest:
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all test groups passed
+        run: test "${{ needs.tests.result }}" = success
