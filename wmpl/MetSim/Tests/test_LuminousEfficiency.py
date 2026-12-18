@@ -80,7 +80,7 @@ def test_rc2001_correction_is_neutral_at_one_kms(lum_eff_type):
 def test_other_models_ignore_v_init():
     """ Models that are not RC2001 must not react to v_init at all. """
 
-    for lum_eff_type in [0, 4, 5, 6, 7, 8]:
+    for lum_eff_type in [0, 4, 5, 6, 7, 8, 9, 10]:
         assert luminousEfficiency(lum_eff_type, 0.7, VEL, MASS, -1.0) \
             == luminousEfficiency(lum_eff_type, 0.7, VEL, MASS, VEL + 50.0)
 
