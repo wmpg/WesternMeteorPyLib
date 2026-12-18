@@ -3525,8 +3525,8 @@ class MetSimGUI(QMainWindow):
             print("No photometry, assuming default mass:", self.const.m_init)
             return 0, self.const.m_init
 
-        # Use the constant luminous efficiency from the GUI (that at 15 km/s for type 9)
-        if self.const.lum_eff_type in (0, 9):
+        # Use the constant luminous efficiency from the GUI
+        if self.const.lum_eff_type == 0:
             tau = self.const.lum_eff/100
             print("NOTE: The mass was computed using the constant luminous efficiency defined in the GUI!")
 
@@ -3556,7 +3556,7 @@ class MetSimGUI(QMainWindow):
 
         # Compute the photometric mass
         photom_mass = calcMass(np.array(time_arr), np.array(mag_arr), self.traj.orbit.v_avg_norot, \
-            tau=tau, P_0m=self.const.P_0m)
+            tau=tau, P_0m=self.const.P_0m, lum_eff=self.const.lum_eff)
 
         
         return radiated_energy, photom_mass
@@ -3602,7 +3602,7 @@ class MetSimGUI(QMainWindow):
         self.lumEffComboBox.setCurrentIndex(const.lum_eff_type)
         self.lumEffComboBox.blockSignals(False)
 
-        # Enable/disable the constant tau box (index 0 = constant tau)
+        # Allow editing the constant or the type 9 reference efficiency
         self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         ### ###
@@ -3742,7 +3742,7 @@ class MetSimGUI(QMainWindow):
         self.const.lum_eff_type = lum_eff_type
         _, photom_mass_new = self.calcPhotometricMass()
 
-        # Enable/disable the constant tau box (index 0 = constant tau)
+        # Allow editing the constant or the type 9 reference efficiency
         self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         # Rescale the initial mass, which does not change without photometry

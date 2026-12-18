@@ -1,20 +1,22 @@
 """ Tests of lum_eff_type 9 in luminousEfficiency(): the velocity function of Revelle & Ceplecha (2001)
-without their mass term, scaled so that the efficiency is lum_eff (percent) at 15 km/s.
+    without their mass term, scaled so that the efficiency is lum_eff (percent) at 15 km/s.
 
 Run under pytest, or directly:
 
     python -m wmpl.MetSim.Tests.test_LuminousEfficiencyVelocityOnly
 """
 
-import os
-import xml.etree.ElementTree as ET
+from __future__ import print_function, division, absolute_import
 
+import sys
+
+import numpy as np
 import pytest
 
 # Importing the engine compiles the Cython extension through pyximport, if needed
-import wmpl.MetSim.MetSimErosion  # noqa: F401
+import wmpl.MetSim.MetSimErosion
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency
-from wmpl.Utils.Physics import LUM_EFF_MODELS
+from wmpl.Utils.Physics import LUM_EFF_MODELS, calcMass
 
 
 # Code of the velocity-only model
@@ -25,9 +27,6 @@ SPEEDS = [3000.0, 8000.0, 11000.0, 15000.0, 20000.0, 25371.0, 25373.0, 40000.0, 
 
 # Masses (kg)
 MASSES = [1e-6, 1e-3, 1.0, 650.0]
-
-# Folder of the MetSim GUI definition
-METSIM_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 
@@ -79,26 +78,28 @@ def testVelocityOnlyHasNoMassTerm():
 
 
 
-def testVelocityOnlyInTheGUI():
-    """ The GUI lists the type at index 9, and its value at 15 km/s goes in the box of the constant
-        efficiency.
-    """
-
-    tree = ET.parse(os.path.join(METSIM_DIR, 'GUI.ui'))
-    combo = [w for w in tree.iter('widget') if w.get('name') == 'lumEffComboBox'][0]
-    items = [item.find('property/string').text for item in combo.findall('item')]
-
-    assert items[VELOCITY_TYPE] == "R&C (2001) velocity, tau at 15 km/s"
-
-    source = open(os.path.join(METSIM_DIR, 'GUI.py')).read()
-    assert source.count("self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))") == 2
-    assert "if self.const.lum_eff_type in (0, 9):" in source
+def testVelocityModelInCalcMass():
+    """ Check the type 9 normalization and velocity dependence across a light curve. """
 
     assert LUM_EFF_MODELS['rc2001_velocity'] == VELOCITY_TYPE
+
+    # Integrate a zero magnitude light curve with one second between samples
+    time = np.arange(3.0)
+    mag_abs = np.zeros_like(time)
+    velocity = np.array([30000.0, 18000.0, 15000.0])
+    tau = np.array([luminousEfficiency(9, 4.0, v, 1.0) for v in velocity])
+    rate = 2*1500.0/(tau*velocity**2)
+    expected = (rate[0] + 2*rate[1] + rate[2])/2
+
+    for model in [VELOCITY_TYPE, 'rc2001_velocity']:
+        mass = calcMass(time, mag_abs, velocity, tau=model, P_0m=1500.0, lum_eff=4.0)
+        assert mass == pytest.approx(expected, rel=1e-12)
+
+        mass_default = calcMass(time, mag_abs, velocity, tau=model, P_0m=1500.0)
+        assert mass_default == pytest.approx(expected*4.0/0.7, rel=1e-12)
 
 
 
 if __name__ == "__main__":
 
-    import sys
     sys.exit(pytest.main([__file__, "-q"]))

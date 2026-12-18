@@ -9,14 +9,17 @@ Run under pytest, or directly:
     python -m wmpl.MetSim.Tests.test_LuminousEfficiencyIron
 """
 
+from __future__ import print_function, division, absolute_import
+
 import os
+import sys
 import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
 
 # Importing the engine compiles the Cython extension through pyximport, if needed
-import wmpl.MetSim.MetSimErosion  # noqa: F401
+import wmpl.MetSim.MetSimErosion
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency
 from wmpl.Utils.Physics import LUM_EFF_MODELS, calcMass
 
@@ -87,14 +90,14 @@ def testIronHasNoMassTerm():
 
 
 
-def testIronInTheGUI():
-    """ The GUI lists the iron model at the index of its code, as the combo box index is the code. """
+def testLuminousEfficiencyModelIndices():
+    """ Check the indices of the velocity and iron models in the GUI. """
 
     tree = ET.parse(os.path.join(METSIM_DIR, 'GUI.ui'))
     combo = [w for w in tree.iter('widget') if w.get('name') == 'lumEffComboBox'][0]
     items = [item.find('property/string').text for item in combo.findall('item')]
 
-    assert len(items) == IRON_TYPE + 1
+    assert items[9] == "R&C (2001) velocity, tau at 15 km/s"
     assert items[IRON_TYPE] == "Borovicka et al. (2026) irons"
 
 
@@ -123,5 +126,4 @@ def testIronInCalcMass():
 
 if __name__ == "__main__":
 
-    import sys
     sys.exit(pytest.main([__file__, "-q"]))

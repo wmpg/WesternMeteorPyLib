@@ -137,7 +137,7 @@ class Constants(object):
         self.rho_grain = 3000
 
 
-        # Luminous efficiency type (1 - 10, see luminousEfficiency function)
+        # Luminous efficiency type (0 - 10, see luminousEfficiency function)
         self.lum_eff_type = 0
 
         # Constant luminous efficiency (percent), or that of type 9 at 15 km/s
