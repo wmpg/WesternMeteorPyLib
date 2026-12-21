@@ -1,0 +1,17 @@
+# Camera file
+# stations not listed are not used
+
+ID = 1G,2G,1F,2F
+P_0m = 935
+fps = 32
+data = lum
+
+ID = 1K,2K
+P_0m = 840
+fps = 80
+data = lum
+
+ID = 1T,2T
+P_0m = 840
+fps = 80
+data = lag
