@@ -6,6 +6,7 @@ import io
 import os
 import pkgutil
 import sys
+import uuid
 import pickle
 
 
@@ -17,6 +18,12 @@ def savePickle(obj, dir_path, file_name):
     """ Dump the given object into a file using Python 'pickling'. The file can be loaded into Python
         ('unpickled') afterwards for further use.
 
+        The object is written to a temporary file which is then moved onto the target name, so a
+        reader watching for the file never sees a partially written one. This matters for the
+        correlator, where one process writes trajectories that another polls for. The temporary name
+        has no extension, as the correlator looks for "*.pickle*" to find work, and is unique, so two
+        processes writing the same file name do not share a temporary file.
+
     Arguments:
     	obj: [object] Object which will be pickled.
         dir_path: [str] Path of the directory where the pickle file will be stored.
@@ -26,8 +33,15 @@ def savePickle(obj, dir_path, file_name):
 
     mkdirP(dir_path)
 
-    with open(os.path.join(dir_path, file_name), 'wb') as f:
+    # Write to a unique temporary name without an extension
+    tmp_path = os.path.join(dir_path, "_tmp_" + uuid.uuid4().hex)
+
+    with open(tmp_path, 'wb') as f:
         pickle.dump(obj, f, protocol=2)
+
+    # os.replace is atomic on POSIX and Windows alike, and overwrites the target without a separate
+    #   remove, which would otherwise leave a window where the file does not exist at all
+    os.replace(tmp_path, os.path.join(dir_path, file_name))
 
 
 
@@ -54,7 +68,8 @@ class NPCompatUnpickler(pickle.Unpickler):
 
 
 def loadPickle(dir_path, file_name):
-    """ Loads pickle file.
+    """ Loads pickle file. Trajectories pickled by older versions get the attributes added since, e.g. the
+        L-BFGS-B station cutoff, which estimateTimingAndVelocity reads.
 
     Arguments:
         dir_path: [str] Path of the directory where the pickle file will be stored.
@@ -109,6 +124,10 @@ def loadPickle(dir_path, file_name):
         # If v0z is missing, add it
         if not hasattr(p, 'v0z'):
             p.v0z = 0.0
+
+        # If the L-BFGS-B station cutoff is missing, add its default
+        if not hasattr(p, 'l_bfgs_b_cutoff'):
+            p.l_bfgs_b_cutoff = 5
 
     return p
 

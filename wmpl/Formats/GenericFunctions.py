@@ -292,6 +292,9 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
                 meteor.longitude, meteor.height, station_id=meteor.station_id, \
                 magnitudes=meteor.mag_data, comment=comment, radec_jd=radec_jd)
 
+            # Take the refraction scale the file gives, if any (see Trajectory.meteor_refraction)
+            traj.observations[-1].refraction_scale = getattr(meteor, 'refraction_scale', None)
+
         elif solver.lower().startswith('gural'):
 
             ra_data = meteor.ra_data
@@ -489,7 +492,9 @@ def addSolverOptions(arg_parser, skip_velpart=False):
         help='Show the Jacchia exponential deceleration fit on plots with the dynamics.', \
         action="store_true")
 
-    arg_parser.add_argument('-i', '--imgformat', metavar='IMG_FORMAT', nargs=1, \
+    # A single value, not nargs=1: a one-element list would reach the plot file names as a list, which
+    #   stopped the Monte Carlo solver before it saved the report
+    arg_parser.add_argument('-i', '--imgformat', metavar='IMG_FORMAT', \
         help="Plot image format. 'png' by default, can be 'pdf', 'eps',... ", type=str, default='png')
 
     arg_parser.add_argument('-x', '--hideplots', \

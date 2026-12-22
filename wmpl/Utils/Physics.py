@@ -40,6 +40,9 @@ LUM_EFF_MODELS = {
     'borovicka2020':     7,  # Borovicka et al. (2020), Two strengths
     'pecina_ceplecha':   8,  # Pecina & Ceplecha (1983)
     'pc1983':            8,
+    'rc2001_velocity':   9,
+    'borovicka2026':    10,
+    'iron':             10,
 }
 
 
@@ -193,7 +196,7 @@ def calcRadiatedEnergy(time, mag_abs, P_0m=840.0):
     return intens_int
 
 
-def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_init=None):
+def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_init=None, lum_eff=0.7):
     """ Calculates the mass of a meteoroid from the time and absolute magnitude.
 
     Arguments:
@@ -209,8 +212,10 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
             - int (Python or numpy integer): velocity-dependent lum_eff_type code passed to
               wmpl.MetSim.MetSimErosionCyTools.luminousEfficiency() (0 - constant, 1/2/3 - ReVelle &
               Ceplecha 2001 Type I/II/III, 4 - Borovicka 2013, 5 - CAMO, 6 - Ceplecha & McCrosky 1976,
-              7 - Borovicka 2020, 8 - Pecina & Ceplecha 1983). tau is then computed per velocity point.
-              Code 0 ('constant') is always 0.7%: give another constant efficiency as a float.
+              7 - Borovicka 2020, 8 - Pecina & Ceplecha 1983, 9 - ReVelle & Ceplecha 2001 velocity term,
+              10 - Borovicka 2026 irons). tau is then computed per velocity point.
+              Code 0 ('constant') is always 0.7%: give another constant efficiency as a float. Code 9 is
+              scaled to lum_eff at 15 km/s.
             - str: model name mapped to the above codes (see LUM_EFF_MODELS), e.g. 'rc2001'.
         P_0m: [float] Power output of a zero absolute magnitude meteor. 840W by default, as that is the R
             bandpass for a T = 4500K black body meteor. See: Weryk & Brown, 2013 - "Simultaneous radar and
@@ -219,9 +224,10 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
             Pecina-Ceplecha models are paired with a zero-magnitude power of P_0m = 1500 W (Borovicka et
             al. 2013, p. 1768, after Ceplecha et al. 1998, p. 365; Borovicka et al. 2022; the cm1976 law
             has 1500 W baked into its unit conversion in luminousEfficiency()); set P_0m accordingly when
-            using those models. A warning is raised if a different P_0m is used with them.
+            using those models. A warning is raised if a different P_0m is used with them. The same holds
+            for the RC2001 velocity term and the Borovicka 2026 irons model (Borovicka et al. 2026, Sect. 6).
         lum_eff_mass: [float] Meteoroid mass (kg) at which the mass-dependent luminous efficiency models
-            are evaluated. Ignored for a float tau and for the models without a mass term (0, 6 and 8).
+            are evaluated. Ignored for a float tau and for the models without a mass term (0, 6, 8, 9 and 10).
             - -1 (default): the mass is iterated to self-consistency (compute mass -> recompute tau ->
               repeat until convergence).
             - >= 0: the models are evaluated at this fixed mass. 0 does not switch the mass term off, it
@@ -230,7 +236,7 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
               2020, and at 1 mg for CAMO.
         v_init: [float or None] Pre-atmospheric velocity (m/s) used by the ReVelle & Ceplecha (2001)
             deceleration correction in the luminous efficiency calculation. Only affects the RC2001
-            models (tau = 1, 2, 3 or 'rc2001*'). Default is None.
+            models of types 1, 2 and 3. Default is None.
             - None: the deceleration correction is not applied.
             - -1: estimate the pre-atmospheric velocity as the median velocity over the first 25% of
               points (robust to measurement noise). Requires a velocity array.
@@ -239,6 +245,8 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
             v_init or above it (see luminousEfficiency() for details).
             NOTE: the velocity array should represent a fitted deceleration curve (i.e. a physically
             consistent monotonic velocity evolution) rather than individual noisy measurements.
+        lum_eff: [float] Reference efficiency at 15 km/s for type 9 (percent). 0.7 by default.
+            Ignored for the other models and a constant tau.
 
     Return:
         mass: [float] Photometric mass of the meteoroid in kg.
@@ -294,7 +302,7 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
 
     # These models are calibrated for a zero-magnitude power of 1500 W (see the P_0m docstring note),
     #   so warn if a different value is used with them
-    if (lum_eff_type in [1, 2, 3, 4, 6, 7, 8]) and (P_0m != 1500.0):
+    if (lum_eff_type in [1, 2, 3, 4, 6, 7, 8, 9, 10]) and (P_0m != 1500.0):
         warnings.warn("The chosen luminous efficiency model (lum_eff_type={:d}) is calibrated for "
             "a zero-magnitude power of P_0m = 1500 W, but P_0m = {:g} W was given. "
             "No correction is applied - the radiated power will be off by a factor of {:.2f} "
@@ -350,8 +358,10 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
     def _mass_for(mass_assumed):
         """ Compute the photometric mass given an assumed meteoroid mass for the lum. eff. models. """
 
-        # Vectorize the scalar Cython call over the velocity points (lum_eff arg only used for type 0)
-        tau_arr = np.array([luminousEfficiency(lum_eff_type, 0.7, v, mass_assumed, v_init_eff) for v in vel_arr])
+        # Evaluate the efficiency at each speed
+        reference = lum_eff if lum_eff_type == 9 else 0.7
+        tau_arr = np.array([luminousEfficiency(lum_eff_type, reference, v, mass_assumed, v_init_eff) \
+            for v in vel_arr])
 
         # Integrate the instantaneous mass-loss rate dm/dt = 2*I/(tau*v^2)
         dm_dt = 2.0*intens/(tau_arr*vel_arr**2)
@@ -359,7 +369,11 @@ def calcMass(time, mag_abs, velocity, tau=0.007, P_0m=840.0, lum_eff_mass=-1, v_
         return trapezoid(dm_dt, x=time)
 
 
-    # If the mass is given explicitly, evaluate the models at that mass.
+    # Neither the velocity model nor the iron model depends on mass
+    if lum_eff_type in (9, 10):
+        return _mass_for(1.0)
+
+    # Evaluate the model at the given mass
     if lum_eff_mass >= 0:
         return _mass_for(lum_eff_mass)
 

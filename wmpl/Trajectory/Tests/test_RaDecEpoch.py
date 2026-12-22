@@ -67,7 +67,7 @@ def _solve(per_point=True, cams=False, clock_offsets=None, time_shift=0.0, **kwa
     # The pick filtering is off, as on noise-free data it rejects picks by the numerical noise
     traj_kwargs = dict(meastype=1, max_toffset=1.0, estimate_timing_vel=False, gravity_correction=False, \
         filter_picks=False, monte_carlo=False, calc_orbit=False, show_plots=False, save_results=False, \
-        verbose=False)
+        verbose=False, meteor_refraction=False)
     traj_kwargs.update(kwargs)
     traj = Trajectory(STRAIGHT_JDT_REF, **traj_kwargs)
 
@@ -181,7 +181,7 @@ def testObservationsPickledBeforeRadecJdStillInfill():
     obs = traj.observations[0]
     del obs.radec_jd
 
-    new = Trajectory(STRAIGHT_JDT_REF, meastype=1, verbose=False)
+    new = Trajectory(STRAIGHT_JDT_REF, meastype=1, verbose=False, meteor_refraction=False)
     new.infillWithObs(obs)
 
     assert new.observations[0].radec_jd is None

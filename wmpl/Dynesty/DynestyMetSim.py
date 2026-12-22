@@ -3250,6 +3250,10 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
             default_bounds[key] = bound
             # print(f"Updated default_bounds[{key}] = {bound}")
 
+            # Convert the bounds of the log parameters, given as log10, back to linear values
+            if "log" in flags_dict.get(orig_key, []):
+                default_bounds[key] = (10**bound[0], 10**bound[1])
+
             # small fix: if we remapped the name, fetch flags from the original key
             default_flags[key] = flags_dict.get(orig_key, [])
             # print(f"Updated default_flags[{key}] = {flags_dict.get(orig_key, [])}")
@@ -3275,6 +3279,27 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
             return eval(value, {"__builtins__": {}, "np": np, **eval_ctx}, {})
         except Exception:
             return value
+
+    def defaultFixedValue(name):
+        """ Compute the value of a parameter without a prior from the default bounds.
+
+        Arguments:
+            name: [str] Name of the parameter.
+
+        Return:
+            [float] Mean of the distribution if it is given by the spread and the mean, the middle of the
+                bounds in log10 for the log parameters, and the middle of the bounds otherwise.
+        """
+
+        bound_min, bound_max = default_bounds[name]
+
+        if ("norm" in default_flags[name]) or ("invgamma" in default_flags[name]):
+            return float(bound_max)
+
+        if "log" in default_flags[name]:
+            return float(np.sqrt(bound_min*bound_max))
+
+        return float(np.mean([bound_min, bound_max]))
 
     # make indexing per-fragment-type (M0, M1, F0, ...)
     type_counts = defaultdict(int)
@@ -3318,13 +3343,13 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
                 default_val = 2.0
             elif var == "sigma":
                 # Use typical default (mid of bounds, or pick a known canonical if you prefer)
-                default_val = float(np.mean(default_bounds["sigma"]))
+                default_val = defaultFixedValue("sigma")
             elif var == "erosion_coeff":
-                default_val = float(np.mean(default_bounds["erosion_coeff"]))
+                default_val = defaultFixedValue("erosion_coeff")
             elif var == "grain_mass_min":
-                default_val = float(np.mean(default_bounds["grain_mass_min"]))
+                default_val = defaultFixedValue("grain_mass_min")
             elif var == "grain_mass_max":
-                default_val = float(np.mean(default_bounds["grain_mass_max"]))
+                default_val = defaultFixedValue("grain_mass_max")
             else:
                 default_val = 1
 
@@ -3364,7 +3389,7 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
                     elif "height" in var_name:
                         extraprior_fixed[var_name] = float(h_beg)
                     elif name in default_bounds:
-                        extraprior_fixed[var_name] = float(np.mean(default_bounds[name]))
+                        extraprior_fixed[var_name] = defaultFixedValue(name)
                     else:
                         extraprior_fixed[var_name] = 1
                 continue
@@ -4139,28 +4164,23 @@ class ObservationData:
                             except (IndexError, ValueError):
                                 continue
 
-                # Use the default also when the constant model is fixed without a lum_eff line
-                if (not (lum_eff_type_val == 0 and lum_eff_type_fixed)) or (luminous_efficiency is None):
-                    luminous_efficiency = 0.7  # fallback default
-
-            else:
+            # Use the fixed efficiency or the midpoint of its prior for types 0 and 9
+            if (luminous_efficiency is None) or not lum_eff_type_fixed or (lum_eff_type_val not in (0, 9)):
                 luminous_efficiency = 0.7
 
+            # Evaluate the chosen model at the average ground-relative speed
+            if lum_eff_type_val in (None, 0):
+                tau = luminous_efficiency/100
+                print("Computing the mass with a constant luminous efficiency of {:.3g}%".format( \
+                    luminous_efficiency))
 
+            else:
+                tau = lum_eff_type_val
+                print("Computing the mass with luminous efficiency model {:d} at the average speed".format( \
+                    tau))
 
-            print("NOTE: The mass was computing using a constant luminous efficiency",luminous_efficiency,"%")
-
-            # Compute the photometric mass
             photom_mass = calcMass(np.array(time_arr), np.array(mag_arr), traj.orbit.v_avg_norot, \
-                tau=luminous_efficiency/100, P_0m=self.P_0m)
-
-            # Recompute the mass with the luminous efficiency model at the average ground-relative speed,
-            #   iterated by calcMass() to the mass it gives
-            if (lum_eff_type_val is not None) and (lum_eff_type_val != 0):
-                photom_mass = calcMass(np.array(time_arr), np.array(mag_arr), traj.orbit.v_avg_norot, \
-                    tau=int(lum_eff_type_val), P_0m=self.P_0m)
-                print("NOTE: Recomputed the mass with the luminous efficiency model lum_eff_type = {:d} at the " \
-                    "average speed: {:.4e} kg".format(int(lum_eff_type_val), photom_mass))
+                tau=tau, P_0m=self.P_0m, lum_eff=luminous_efficiency)
 
             m_init_list.append(photom_mass)
 

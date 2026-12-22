@@ -94,6 +94,19 @@ def testTheModelIsEvaluatedAtTheAverageSpeed():
 
 
 
+def testVelocityModelUsesThePriorEfficiency():
+    """ Check the type 9 reference efficiency for a default, fixed or fitted prior. """
+
+    model = ['lum_eff_type, 9, fix']
+    default, _ = _photometricMass(model)
+    fixed, _ = _photometricMass(model + ['lum_eff, 4, fix'])
+    fitted, _ = _photometricMass(model + ['lum_eff, 3, 5'])
+
+    assert np.isclose(fixed, default*0.7/4.0, rtol=1e-12, atol=0)
+    assert np.isclose(fitted, fixed, rtol=1e-12, atol=0)
+
+
+
 def testTheConstantModelWithoutAValueTakesTheDefault():
     """ Check that the constant model fixed without a lum_eff line takes the default 0.7 %. Before, it failed
         dividing None.

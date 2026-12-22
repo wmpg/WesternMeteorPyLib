@@ -78,3 +78,69 @@ def valueFormat(value_format, value, unc_format, unc, std_name, multi=None, deg=
 
 
     return ret_str
+
+
+
+def spreadText(value, sigma, value_format):
+    """ A value with its standard deviation, when there is one, in the same format.
+
+    Arguments:
+        value: [float] The value, or None.
+        sigma: [float] The standard deviation, or None.
+        value_format: [str] The format of both, e.g. "{:.3f}".
+
+    Return:
+        [str] The text, e.g. "11.071 +/- 0.034", or "None" without a value.
+    """
+
+    if value is None:
+        return "None"
+
+    if sigma is None:
+        return value_format.format(value)
+
+    return (value_format + " +/- " + value_format).format(value, sigma)
+
+
+
+def valueText(value, value_format):
+    """ A value in its format, or "None" if there is no value.
+
+    Arguments:
+        value: [float] The value, or None.
+        value_format: [str] The format, e.g. "{:.4f}".
+
+    Return:
+        [str] The text.
+    """
+
+    if value is None:
+        return "None"
+
+    return value_format.format(value)
+
+
+
+def precisionText(value, value_format, rel_error=0.01, sig_digits=6):
+    """ A value in its format, or with more significant digits if the format would round away more than the
+        given fraction of the value, e.g. "0.00032" instead of "0.000" for "{:.3f}".
+
+    Arguments:
+        value: [float] The value.
+        value_format: [str] The format, e.g. "{:.3f}".
+
+    Keyword arguments:
+        rel_error: [float] The largest error of the shown value, as a fraction of the value. 0.01 by default.
+        sig_digits: [int] Number of significant digits if the format rounds away more. 6 by default.
+
+    Return:
+        [str] The text.
+    """
+
+    text = value_format.format(value)
+
+    # Show more significant digits if the format rounds away too much of the value
+    if abs(float(text) - value) > rel_error*abs(value):
+        text = "{:.{:d}g}".format(value, sig_digits)
+
+    return text

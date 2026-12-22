@@ -422,12 +422,19 @@ def testReportSummaryPreAtmAndTerminalMassGating(tmp_path):
     assert tm_fall['mass_lo'] <= tm_fall['mass'] <= tm_fall['mass_hi']
     assert 0.05 < tm_fall['mass'] < 50.0
 
-    # Pre-atmospheric air-column correction is applied to orbit.v_inf and improves agreement with 14.5 km/s
+    # Pre-atmospheric air-column correction is applied to orbit.v_inf
     assert traj_fall.pre_atm_info is not None
     assert traj_fall.pre_atm_info['applied']
-    assert traj_fall.dv_pre_atm > 10.0
     assert abs(traj_fall.orbit.v_inf - (traj_fall.v_init + traj_fall.dv_pre_atm)) < 1e-6
-    assert abs(traj_fall.orbit.v_inf - 14500.0) < abs(traj_fall.v_init - 14500.0)
+
+    # The orbit needs the speed the meteor would have at the first point without the air, which includes
+    #   the gravity gain from the top of the simulation, so it is compared with the same meteor without drag
+    meteor_free = DragMeteor(14500.0, 120.0, 45.0, 0.0, 0.0, 5.8, 11.0, duration=6.0)
+    i_beg = np.searchsorted(meteor_fall.time, meteor_fall.t_vis_beg)
+    v_free_beg = np.interp(meteor_fall.length[i_beg], meteor_free.length, meteor_free.vel)
+    dv_true = v_free_beg - meteor_fall.vel[i_beg]
+    assert 0.8 < traj_fall.dv_pre_atm/dv_true < 1.3
+    assert abs(traj_fall.orbit.v_inf - v_free_beg) < abs(traj_fall.v_init - v_free_beg)
 
     # Recomputing the orbit from the saved pickle via Orbit CLI preserves dv_pre_atm when -v is not given,
     #   and resets it when -v overrides the initial velocity

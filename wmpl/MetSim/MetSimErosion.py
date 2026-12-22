@@ -141,10 +141,10 @@ class Constants(object):
         self.rho_grain = 3000
 
 
-        # Luminous efficiency type (1 - 8, see luminousEfficiency function)
+        # Luminous efficiency type (0 - 10, see luminousEfficiency function)
         self.lum_eff_type = 0
 
-        # Constant luminous efficiency (percent)
+        # Constant luminous efficiency (percent), or that of type 9 at 15 km/s
         self.lum_eff = 0.7
 
         # Mean atomic mass of a meteor atom, kg (Jones 1997)
