@@ -272,6 +272,69 @@ def testNameAndParentInTheRunsOfTheGUI(tmp_path, capsys):
 
 
 
+def testMEntryStartsTheErosionOfItsParent():
+    """ Check that an M entry with an erosion coefficient erodes the single-body fragments of the parent, and
+        that the main fragment does not erode.
+    """
+
+    const = fragmentingConstants([
+        FragmentationEntry("F", 60000.0, 2, 50.0, None, None, None, None, None, None, name="G"),
+        FragmentationEntry("M", 50000.0, None, None, None, None, 0.5e-6, 1e-5, 1e-4, 2.0, parent="G")])
+
+    # Keep the fragments of the parent and count the fragments which erode
+    parents = []
+    eroding = []
+    apply_entries = MetSimErosion.applyFragmentationEntries
+    erode_into_grains = MetSimErosion.erodeIntoGrains
+
+    def applyFragmentationEntries(const, frag, *args):
+        apply_entries(const, frag, *args)
+        if (not frag.main) and (id(frag) not in [id(parent) for parent in parents]):
+            parents.append(frag)
+
+    def erodeIntoGrains(const, frag, *args):
+        eroding.append(frag)
+        return erode_into_grains(const, frag, *args)
+
+    MetSimErosion.applyFragmentationEntries = applyFragmentationEntries
+    MetSimErosion.erodeIntoGrains = erodeIntoGrains
+
+    try:
+        MetSimErosion.runSimulation(const)
+
+    finally:
+        MetSimErosion.applyFragmentationEntries = apply_entries
+        MetSimErosion.erodeIntoGrains = erode_into_grains
+
+    # Only the two fragments of the parent erode
+    assert len(parents) == 2
+    assert set([id(frag) for frag in eroding]) == set([id(frag) for frag in parents])
+
+
+
+def testAEntryCannotHaveAParent(capsys):
+    """ Check that an A entry with a parent does not change the main fragment, and that it is skipped when it
+        is read from the fragmentation file.
+    """
+
+    const = fragmentingConstants([
+        FragmentationEntry("F", 60000.0, 2, 50.0, None, None, None, None, None, None, name="G"),
+        FragmentationEntry("A", 50000.0, None, None, 0.1e-6, None, None, None, None, None, parent="G")])
+
+    frag_main, _, _ = MetSimErosion.runSimulation(const)
+
+    assert frag_main.sigma == const.sigma
+    assert not const.fragmentation_entries[1].done
+
+    # The fragmentation file
+    container = FragmentationContainer(types.SimpleNamespace(const=const, simulation_results=None), None)
+    container.loadFromString("    A,      50.000,       ,         ,         0.1000,      ,              , " \
+        + "         ,          ,      ,       ,      G # \n")
+    assert len(container.fragmentation_entries) == 0
+    assert "cannot have a parent" in capsys.readouterr().out
+
+
+
 def testNameAndParentInTheSavedConstants():
     """ Check that the saved constants keep the name and the parent of the entries. """
 
@@ -314,6 +377,7 @@ if __name__ == "__main__":
     testMainFragmentDoesNotTakeTheEntriesOfAParent()
     testEntriesGiveTheDragCoefficient()
     testNameAndParentInTheFragmentationFile()
+    testMEntryStartsTheErosionOfItsParent()
     testNameAndParentInTheSavedConstants()
     testParentEntriesSameAsReference()
 

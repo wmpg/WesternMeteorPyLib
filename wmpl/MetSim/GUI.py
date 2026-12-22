@@ -980,6 +980,12 @@ class FragmentationContainer(object):
             # Create a new fragmentation entry
             frag_entry = FragmentationEntry(*entries[:10], normalize_units=True, name=name, parent=parent)
 
+            # An A entry changes all fragments, so it cannot be applied only to the fragments of a parent
+            if (frag_entry.frag_type == "A") and (frag_entry.parent is not None):
+                print("ERROR! An A entry changes all fragments and cannot have a parent, so it is skipped:")
+                print(line)
+                continue
+
             self.fragmentation_entries.append(frag_entry)
 
         # An entry with a parent is applied to the fragments of the F or EF entry of that name

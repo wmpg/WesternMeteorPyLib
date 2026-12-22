@@ -1120,10 +1120,12 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
             if frag_entry.id == frag.complex_id:
                 frag_name = frag_entry.name
 
-        # Get a list of the entries of this fragment which were not applied to it yet
+        # Get a list of the entries of this fragment which were not applied to it yet, without the A entries,
+        #   which change all fragments
         entries_done = getattr(frag, 'entries_done', ())
         frags_to_do = [frag_entry for frag_entry in const.fragmentation_entries if (frag_name is not None) \
-            and (getattr(frag_entry, 'parent', None) == frag_name) and (frag_entry.id not in entries_done)]
+            and (getattr(frag_entry, 'parent', None) == frag_name) and (frag_entry.frag_type != "A") \
+            and (frag_entry.id not in entries_done)]
 
     if len(frags_to_do):
 
@@ -1173,6 +1175,9 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                     if frag_entry.erosion_coeff is not None:
                         frag.erosion_coeff = frag_entry.erosion_coeff
                         frag.erosion_coeff_fixed = True
+
+                        # Start the erosion of a single-body fragment
+                        frag.erosion_enabled = True
 
                     if frag_entry.mass_index is not None:
                         frag.erosion_mass_index = frag_entry.mass_index

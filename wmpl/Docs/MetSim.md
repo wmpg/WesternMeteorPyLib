@@ -174,7 +174,9 @@ are really active, also after a disruption.
 
 The fragments made by an `F` or `EF` entry with a name can break again. An `M`, `F`, `EF` or `D` entry with
 that name as its parent is applied to each of these fragments, instead of the main fragment, when the fragment
-passes the height of the entry, and its mass percentage is of that fragment. This writes a fragmentation
+passes the height of the entry, and its mass percentage is of that fragment. An `M` entry with an erosion
+coefficient also starts the erosion of the fragments of an `F` entry. An `A` entry changes all fragments, so it
+cannot have a parent. This writes a fragmentation
 cascade like that of the semi-empirical model of Borovička et al. (2013, 2020), in which groups of fragments
 made high up break into dust further down. Their model of the Košice fall (Borovička et al. 2013, MAPS 48,
 1757, Table 5) needs this: 1300 of its 3500 kg go into groups of 5 and 10 kg fragments at 55 km, which break

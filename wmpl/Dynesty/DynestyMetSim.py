@@ -6235,6 +6235,11 @@ def addFragToConst(const_nominal, var_frag_dic):
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "A":
+
+            # An A entry changes all fragments, so it cannot be applied only to the fragments of a parent
+            if parent is not None:
+                raise ValueError("An A entry changes all fragments and cannot have a parent")
+
             if height is None:
                 raise ValueError(f"Missing height for All Fragments change {frag_key}")
             frag_entry = FragmentationEntry(frag_type="A",
