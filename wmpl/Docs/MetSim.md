@@ -176,13 +176,15 @@ The fragments made by an `F` or `EF` entry with a name can break again. An `M`, 
 that name as its parent is applied to each of these fragments, instead of the main fragment, when the fragment
 passes the height of the entry, and its mass percentage is of that fragment. An `M` entry with an erosion
 coefficient also starts the erosion of the fragments of an `F` entry. An `A` entry changes all fragments, so it
-cannot have a parent. This writes a fragmentation
-cascade like that of the semi-empirical model of Borovička et al. (2013, 2020), in which groups of fragments
-made high up break into dust further down. Their model of the Košice fall (Borovička et al. 2013, MAPS 48,
-1757, Table 5) needs this: 1300 of its 3500 kg go into groups of 5 and 10 kg fragments at 55 km, which break
-at 34-37 km. Without them breaking, the 190 fragments would reach the ground as 3 and 6 kg meteorites. The
-entries with a parent are written in the last two columns of the fragmentation file, `Name` and `Parent`,
-which older files without them do not need.
+cannot have a parent. This writes a fragmentation cascade like that of the semi-empirical model of Borovička
+et al. (2013, 2020), in which groups of fragments made high up break into dust further down. Their model of
+the Košice fall (Borovička et al. 2013, MAPS 48, 1757, Table 5) needs this: 1300 of its 3500 kg go into groups
+of 5 and 10 kg fragments at 55 km, which break at 34-37 km. Without them breaking, the 190 fragments would
+reach the ground as 3 and 6 kg meteorites.
+
+The names and the parents are two optional columns of the fragmentation file, `Name` and `Parent`, after the
+mass index. The GUI only writes them if an entry uses them, because older versions of WMPL cannot read a file
+with these columns, and would write it back without its entries.
 
 ## Checks against an exact solution
 

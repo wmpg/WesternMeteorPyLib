@@ -236,6 +236,55 @@ def testNameAndParentInTheFragmentationFile():
 
 
 
+def testColumnsAreOnlyWrittenIfUsed(tmp_path):
+    """ Check that a file without names and parents is written with the 10 inputs which older versions of WMPL
+        read, that all lines have both columns as soon as one entry uses them, and that the parent can be left
+        out of a line which only has a name.
+    """
+
+    def writtenLines(entries):
+        """ Write the entries to a file and return the inputs of its lines and the header of the table. """
+
+        gui = types.SimpleNamespace(const=fragmentingConstants([]), simulation_results=None)
+        container = FragmentationContainer(gui, str(tmp_path/'fragmentation.txt'))
+        container.fragmentation_entries = entries
+        container.writeFragmentationFile()
+
+        with open(container.fragmentation_file_path) as f:
+            lines = f.read().splitlines()
+
+        inputs = [line.replace("# INIT", "INIT").split("#")[0].split(",") for line in lines \
+            if not line.startswith("#")]
+        header = [line for line in lines if line.startswith("# Type, ")]
+
+        return inputs, header[0], container
+
+    # Without names and parents
+    entries = [
+        FragmentationEntry("F", 60000.0, 2, 20.0, None, 0.8, None, None, None, None),
+        FragmentationEntry("D", 45000.0, None, 100.0, None, None, None, 1e-5, 1e-5, None)]
+    inputs, header, container = writtenLines(entries)
+
+    assert all([len(line) == 10 for line in inputs])
+    assert "Parent #" not in header
+
+    container.loadFragmentationFile()
+    assert len(container.fragmentation_entries) == 2
+
+    # One entry with a name
+    entries[0].name = "G"
+    inputs, header, container = writtenLines(entries)
+
+    assert all([len(line) == 12 for line in inputs])
+    assert "Parent #" in header
+
+    # A line with the name and without the parent
+    container.loadFromString("F, 60.0, 3, 30.0, , , , , , , G\n")
+    assert container.fragmentation_entries[0].name == "G"
+    assert container.fragmentation_entries[0].parent is None
+
+
+
 def testNameAndParentInTheRunsOfTheGUI(tmp_path, capsys):
     """ Check that a run of the GUI (load the file, sort it by height, run, write the outputs, load it again)
         keeps the names, the parents and the order of the entries at the same height, and that an entry whose
