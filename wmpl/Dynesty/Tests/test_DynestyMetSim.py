@@ -1,8 +1,8 @@
 """ Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, and
     compares the observations with the simulation only up to the first rise or the end of the leading
     fragment, that the default kill velocity is below the slowest observed velocity, that the prior files are
-    read with spaces around their parts, and that the marginal mode of the results is computed from the finite
-    samples only.
+    read with spaces around their parts, that the fragments take the linear values of the log priors, and that
+    the marginal mode of the results is computed from the finite samples only.
 
 The simulations are stand-ins, so the tests run without MetSim or dynesty.
 
@@ -277,6 +277,47 @@ sigma, 1e-8, fix
 
     _, _, fixed_values = DynestyMetSim.appendExtraPriorsToBounds(obs, [], {}, {}, str(extraprior_path))
     assert fixed_values['height_F0'] == 96000
+
+
+
+def testExtraPriorsUseTheLinearValuesOfTheLogPriors(tmp_path):
+    """ Check that the log priors of the main prior file give positive grain masses and erosion coefficients of
+        the fragments, both if they are fixed and if they take the range of the main prior.
+    """
+
+    obs = makeObs(m_init=1e-5, zenith_angle=0.5, \
+        absolute_magnitudes=np.array([2.0, 1.0, 0.0, 1.0, 2.0]))
+
+    # Bounds of the main prior, as log10 for the log parameters
+    flags_dict = {'sigma': [], 'erosion_coeff': ['log'], 'erosion_mass_min': ['log'], \
+        'erosion_mass_max': ['log']}
+    bounds = [(1e-9, 5e-8), (-12.0, -6.0), (-11.0, -9.0), (-10.0, -7.0)]
+
+    # The dust release has no grain masses, and the eroding fragment no erosion coefficient
+    extraprior_path = tmp_path/'log.extraprior'
+    extraprior_path.write_text("""- D
+height,90000,fix
+mass_percent,10,100
+- EF
+height,85000,fix
+grain_mass_min,nan,nan,log
+grain_mass_max,nan,fix
+""")
+
+    bounds, flags_dict, fixed_values = DynestyMetSim.appendExtraPriorsToBounds(obs, bounds, flags_dict, {}, \
+        str(extraprior_path))
+
+    # The fixed values are in the middle of the log bounds
+    assert np.isclose(fixed_values['grain_mass_min_D0'], 1e-10)
+    assert np.isclose(fixed_values['grain_mass_max_D0'], 10**(-8.5))
+    assert np.isclose(fixed_values['grain_mass_max_EF0'], 10**(-8.5))
+    assert np.isclose(fixed_values['erosion_coeff_EF0'], 1e-9)
+
+    # The range of the main prior is taken as it is
+    assert np.allclose(bounds[list(flags_dict).index('grain_mass_min_EF0')], (-11.0, -9.0))
+
+    # The bounds of the main prior do not change
+    assert bounds[1] == (-12.0, -6.0)
 
 
 
