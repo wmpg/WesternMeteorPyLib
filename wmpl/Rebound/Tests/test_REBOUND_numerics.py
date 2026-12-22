@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from wmpl.Utils.Tests.OptionalModules import requires_astropy, requires_rebound
+
 
 REBOUND_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "REBOUND.py")
 
@@ -579,6 +581,7 @@ def testEquivalentSphereRadiusRejectsUnphysicalInput(reb):
 
 ### Hill-radius table ###
 
+@requires_rebound
 def testHillRadiiAreSelfConsistent(reb):
     """ The tabulated Hill radii must match r_H = a*(m/(3*M_sun))**(1/3) for the code's own masses. """
 
@@ -623,6 +626,7 @@ def testMoonEncounterIsGeometricallyReachableOnlyNearEarth(reb):
     assert (moon_perigee_au - earth_radius_au) > 3.0*reb.HILL_RADII_AU["Luna"]
 
 
+@requires_astropy
 def testIntegrationEpochsAreInTdbAndUtc(reb):
     """ Check that the start in TDB is 69.184 s after the UTC reference time in 2019 (37 leap seconds and
         32.184 s), and that the end is the start in TDB plus the days integrated, also across a leap second.

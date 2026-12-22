@@ -42,12 +42,17 @@ Run any of them with `--help` for the full list of options. The ones that matter
 | `--disableairrot` | Keep the air at rest when computing the drop across the path (see [The drop](#the-drop)). |
 | `--losfit` | Line-of-sight cost function: `huber` (default, signed angles with soft-L1 seed + Huber loss), `least_squares`, or `angles` (legacy Nelder-Mead sum of absolute angles). |
 | `-l`, `--plotallspatial` | Save the full set of diagnostic plots. |
+| `-w`, `--walk` | Find the input files of the event in the given folder and all its subfolders, and solve them together as one event. Each event still needs its own run. Available in `ECSV`, `RMSJSON` and `Fripon`, not in `CAMS` or `Met`. `ECSV` skips folders whose name contains `REJECT`. |
 
 To see the solver working on a synthetic example without any data of your own:
 
 ```
 python -m wmpl.Trajectory.Trajectory
 ```
+
+To run this over a whole archive instead of one event at a time, pairing observations across stations
+automatically, continuously, and optionally across several servers, see
+[the correlator manual](Correlator.md).
 
 ## The trajectory pickle
 
@@ -123,6 +128,29 @@ Nelder-Mead (`angleSumMeasurements2Line()`, `nelderMeadLine()`), preceded by smo
 (`LOS_SMOOTHING` = 10, 1, 0.1, 0.01 arcsec) to avoid stopping at L1 kinks.
 
 ![How far the radiants of 344 fireballs were from the best line, before and after the smoothing](figures/Trajectory_los_smoothing.png)
+
+### Refraction of the meteor
+
+The astrometry of a star-calibrated camera removes the refraction of a star from every pick: RMS by Bennett's
+formula scaled for the station height, or, for a plate fitted to the stars without a refraction model, because
+the plate absorbs it in its distortion. The light of a meteor crosses only the air below it and is bent less,
+so its lines of sight come out too low. For a meteor at 100 km the error at the meteor is about 30 m at 15 deg
+elevation, 70 m at 10 deg and 220 m at 5 deg, and much larger for a fireball low in the atmosphere. No input
+can have corrected for this already, as the distance to the meteor is not known at the calibration.
+
+The solver therefore corrects every station by default (`meteor_refraction=True`). The least squares
+line-of-sight fit takes the distance along each line of sight to its first line (the soft-L1 seed), raises the
+elevation by the part of the star's refraction that the meteor does not get (`meteorRefraction()`), and fits
+the corrected lines of sight. The fraction is integrated to first order along the line of sight over a
+spherical Earth in the ISA atmosphere. Against an exact ray trace it is within 0.5 m at the meteor above 10
+deg elevation and 4 m at 5 deg. It costs about 16 ms per 1000 points.
+
+The refraction of a star is Bennett's formula times the scale which an ECSV file written by RMS gives
+(`refraction_scale`, CroatianMeteorNetwork/RMS#1239), otherwise times the ISA scale of the station height. The
+correction is applied once to each station: each observation remembers it (`meteor_refraction_applied`), so
+the rebuilt observations, the Monte Carlo runs and a saved trajectory solved again are not corrected twice,
+while a station added later and the observations of a pickle from an older version of WMPL are corrected.
+`meteor_refraction=False` turns it off. The `angles` fit and the Gural solver do not apply it.
 
 
 

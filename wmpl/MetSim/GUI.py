@@ -38,6 +38,7 @@ from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensity, atmDensPoly,
     msisModelName, setAtmosphere
 from wmpl.Utils.Math import mergeClosePoints, findClosestPoints, vectMag, vectNorm, lineFunc, meanAngle, \
     weightedMedian
+from wmpl.Utils.Misc import precisionText
 from wmpl.Utils.Physics import calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.Plotting import saveImage
@@ -806,12 +807,12 @@ class FragmentationEntry(object):
             line_entries.append(6*" ")
 
         if self.mass_percent is not None:
-            line_entries.append("{:8.3f}".format(self.mass_percent))
+            line_entries.append("{:>8s}".format(precisionText(self.mass_percent, "{:.3f}")))
         else:
             line_entries.append(8*" ")
 
         if self.sigma is not None:
-            line_entries.append("{:14.4f}".format(1e6*self.sigma))
+            line_entries.append("{:>14s}".format(precisionText(1e6*self.sigma, "{:.4f}")))
         else:
             line_entries.append(14*" ")
 
@@ -821,7 +822,7 @@ class FragmentationEntry(object):
             line_entries.append(5*" ")
 
         if self.erosion_coeff is not None:
-            line_entries.append("{:13.4f}".format(1e6*self.erosion_coeff))
+            line_entries.append("{:>13s}".format(precisionText(1e6*self.erosion_coeff, "{:.4f}")))
         else:
             line_entries.append(13*" ")
 
@@ -3166,6 +3167,9 @@ class MetSimGUI(QMainWindow):
         # Time at which the simulation passes the height of the first observed point (s)
         self.sim_time_offset = 0.0
 
+        # Text shown in each input box and the exact value behind it, see _writeBox()
+        self.input_box_values = {}
+
 
         ### ### ### ###
 
@@ -3598,7 +3602,7 @@ class MetSimGUI(QMainWindow):
 
         # Compute the photometric mass
         photom_mass = calcMass(np.array(time_arr), np.array(mag_arr), self.traj.orbit.v_avg_norot, \
-            tau=tau, P_0m=self.const.P_0m)
+            tau=tau, P_0m=self.const.P_0m, lum_eff=self.const.lum_eff)
 
         
         return radiated_energy, photom_mass
@@ -3616,36 +3620,36 @@ class MetSimGUI(QMainWindow):
         
         ### Simulation params ###
 
-        self.inputTimeStep.setText(str(const.dt))
-        self.inputHtInit.setText("{:.3f}".format(const.h_init/1000))
-        self.inputP0M.setText("{:d}".format(int(const.P_0m)))
-        self.inputMassKill.setText("{:.1e}".format(const.m_kill))
-        self.inputVelKill.setText("{:.3f}".format(const.v_kill/1000))
-        self.inputHtKill.setText("{:.3f}".format(const.h_kill/1000))
-        self.inputLenKill.setText("{:.1f}".format(const.len_kill/1000))
+        self._writeBox(self.inputTimeStep, const.dt, "{}")
+        self._writeBox(self.inputHtInit, const.h_init, "{:.3f}", unit=1000)
+        self._writeBox(self.inputP0M, const.P_0m, "{:d}")
+        self._writeBox(self.inputMassKill, const.m_kill, "{:.1e}")
+        self._writeBox(self.inputVelKill, const.v_kill, "{:.3f}", unit=1000)
+        self._writeBox(self.inputHtKill, const.h_kill, "{:.3f}", unit=1000)
+        self._writeBox(self.inputLenKill, const.len_kill, "{:.1f}", unit=1000)
 
         ### ###
 
 
         ### Meteoroid physical properties ###
 
-        self.inputRho.setText("{:d}".format(int(const.rho)))
-        self.inputRhoGrain.setText("{:d}".format(int(const.rho_grain)))
-        self.inputMassInit.setText("{:.2e}".format(const.m_init))
-        self.inputAblationCoeff.setText("{:.4f}".format(const.sigma*1e6))
-        self.inputVelInit.setText("{:.3f}".format(const.v_init/1000))
-        self.inputShapeFact.setText("{:.2f}".format(const.shape_factor))
-        self.inputGamma.setText("{:.2f}".format(const.gamma))
-        self.inputZenithAngle.setText("{:.3f}".format(np.degrees(const.zenith_angle)))
-        self.inputLumEff.setText("{:.2f}".format(const.lum_eff))
+        self._writeBox(self.inputRho, const.rho, "{:d}")
+        self._writeBox(self.inputRhoGrain, const.rho_grain, "{:d}")
+        self._writeBox(self.inputMassInit, const.m_init, "{:.2e}")
+        self._writeBox(self.inputAblationCoeff, const.sigma, "{:.4f}", unit=1e-6)
+        self._writeBox(self.inputVelInit, const.v_init, "{:.3f}", unit=1000)
+        self._writeBox(self.inputShapeFact, const.shape_factor, "{:.2f}")
+        self._writeBox(self.inputGamma, const.gamma, "{:.2f}")
+        self._writeBox(self.inputZenithAngle, const.zenith_angle, "{:.3f}", unit=np.radians(1.0))
+        self._writeBox(self.inputLumEff, const.lum_eff, "{:.2f}")
         
         # Block the signal so that showing the previous simulation does not change the current model
         self.lumEffComboBox.blockSignals(True)
         self.lumEffComboBox.setCurrentIndex(const.lum_eff_type)
         self.lumEffComboBox.blockSignals(False)
 
-        # Enable/disable the constant tau box (index 0 = constant tau)
-        self.inputLumEff.setDisabled(self.const.lum_eff_type != 0)
+        # Allow editing the constant or the type 9 reference efficiency
+        self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         ### ###
 
@@ -3663,8 +3667,8 @@ class MetSimGUI(QMainWindow):
                 wake_psf_str += ','
 
         self.inputWakePSF.setText(wake_psf_str)
-        self.inputWakeExt.setText("{:d}".format(int(const.wake_extension)))
-        self.inputWakePlotHt.setText("{:.3f}".format(self.wake_plot_ht/1000))
+        self._writeBox(self.inputWakeExt, const.wake_extension, "{:d}")
+        self._writeBox(self.inputWakePlotHt, self.wake_plot_ht, "{:.3f}", unit=1000)
 
         ### ###
 
@@ -3674,20 +3678,20 @@ class MetSimGUI(QMainWindow):
         self.checkBoxErosion.setChecked(const.erosion_on)
         self.checkBoxErosionRhoChange.setChecked(self.erosion_different_rho)
         self.checkBoxErosionAblationCoeffChange.setChecked(self.erosion_different_sigma)
-        self.inputErosionHtStart.setText("{:.3f}".format(const.erosion_height_start/1000))
-        self.inputBinsPer10m.setText("{:d}".format(const.erosion_bins_per_10mass))
-        self.inputErosionCoeff.setText("{:.3f}".format(const.erosion_coeff*1e6))
-        self.inputErosionHtChange.setText("{:.3f}".format(const.erosion_height_change/1000))
-        self.inputErosionCoeffChange.setText("{:.3f}".format(const.erosion_coeff_change*1e6))
-        self.inputErosionMassIndex.setText("{:.2f}".format(const.erosion_mass_index))
-        self.inputErosionMassMin.setText("{:.2e}".format(const.erosion_mass_min))
-        self.inputErosionMassMax.setText("{:.2e}".format(const.erosion_mass_max))
+        self._writeBox(self.inputErosionHtStart, const.erosion_height_start, "{:.3f}", unit=1000)
+        self._writeBox(self.inputBinsPer10m, const.erosion_bins_per_10mass, "{:d}")
+        self._writeBox(self.inputErosionCoeff, const.erosion_coeff, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputErosionHtChange, const.erosion_height_change, "{:.3f}", unit=1000)
+        self._writeBox(self.inputErosionCoeffChange, const.erosion_coeff_change, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputErosionMassIndex, const.erosion_mass_index, "{:.2f}")
+        self._writeBox(self.inputErosionMassMin, const.erosion_mass_min, "{:.2e}")
+        self._writeBox(self.inputErosionMassMax, const.erosion_mass_max, "{:.2e}")
         
         # Set the combo box for the grain model
         self.inputGrainModel.setCurrentIndex(0 if const.erosion_grain_distribution == 'powerlaw' else 1)
 
-        self.inputErosionRhoChange.setText("{:d}".format(int(const.erosion_rho_change)))
-        self.inputErosionAblationCoeffChange.setText("{:.4f}".format(const.erosion_sigma_change*1e6))
+        self._writeBox(self.inputErosionRhoChange, const.erosion_rho_change, "{:d}")
+        self._writeBox(self.inputErosionAblationCoeffChange, const.erosion_sigma_change, "{:.4f}", unit=1e-6)
 
         ### ###
 
@@ -3696,24 +3700,26 @@ class MetSimGUI(QMainWindow):
 
         self.checkBoxDisruption.setChecked(const.disruption_on)
         self.checkBoxDisruptionErosionCoeff.setChecked(self.disruption_different_erosion_coeff)
-        self.inputDisruptionErosionCoeff.setText("{:.3f}".format(const.disruption_erosion_coeff*1e6))
-        self.inputCompressiveStrength.setText("{:.1f}".format(const.compressive_strength/1000))
-        self.inputDisruptionMassGrainRatio.setText("{:.2f}".format(const.disruption_mass_grain_ratio*100))
-        self.inputDisruptionMassIndex.setText("{:.2f}".format(const.disruption_mass_index))
-        self.inputDisruptionMassMinRatio.setText("{:.2f}".format(const.disruption_mass_min_ratio*100))
-        self.inputDisruptionMassMaxRatio.setText("{:.2f}".format(const.disruption_mass_max_ratio*100))
+        self._writeBox(self.inputDisruptionErosionCoeff, const.disruption_erosion_coeff, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputCompressiveStrength, const.compressive_strength, "{:.1f}", unit=1000)
+        self._writeBox(self.inputDisruptionMassGrainRatio, const.disruption_mass_grain_ratio, "{:.2f}", \
+            unit=0.01)
+        self._writeBox(self.inputDisruptionMassIndex, const.disruption_mass_index, "{:.2f}")
+        self._writeBox(self.inputDisruptionMassMinRatio, const.disruption_mass_min_ratio, "{:.2f}", unit=0.01)
+        self._writeBox(self.inputDisruptionMassMaxRatio, const.disruption_mass_max_ratio, "{:.2f}", unit=0.01)
 
         ### ###
 
 
         ### Autofit parameters ###
 
-        self.inputAutoFitPSOIterations.setText("{:d}".format(self.pso_iterations))
-        self.inputAutoFitPSOParticles.setText("{:d}".format(self.pso_particles))
+        self._writeBox(self.inputAutoFitPSOIterations, self.pso_iterations, "{:d}")
+        self._writeBox(self.inputAutoFitPSOParticles, self.pso_particles, "{:d}")
 
-        self.inputAutoFitMagWeight.setText("{:.1f}".format(self.autofit_mag_weight))
-        self.inputAutoFitLagWeightHtChange.setText("{:.2f}".format(self.autofit_lag_weight_ht_change/1000))
-        self.inputAutoFitLagWeights.setText("{:.1f}, {:.2f}".format(*self.autofit_lag_weights))
+        self._writeBox(self.inputAutoFitMagWeight, self.autofit_mag_weight, "{:.1f}")
+        self._writeBox(self.inputAutoFitLagWeightHtChange, self.autofit_lag_weight_ht_change, "{:.2f}", \
+            unit=1000)
+        self._writeBox(self.inputAutoFitLagWeights, self.autofit_lag_weights, ["{:.1f}", "{:.2f}"])
 
         ### ###
 
@@ -3721,7 +3727,6 @@ class MetSimGUI(QMainWindow):
         ### Fragmentation parameters ###
         self.fragmentationGroup.setChecked(const.fragmentation_on)
         self.checkBoxFragmentationShowIndividualLCs.setChecked(const.fragmentation_show_individual_lcs)
-        self.checkBoxDisruptionErosionCoeff.setChecked(const.fragmentation_show_individual_lcs)
 
         ###
 
@@ -3736,10 +3741,11 @@ class MetSimGUI(QMainWindow):
         ### Radar measurements ###
 
         # Height of electron line density measurement
-        self.inputElectronDensityHt.setText("{:.3f}".format(self.const.electron_density_meas_ht/1000))
+        self._writeBox(self.inputElectronDensityHt, self.const.electron_density_meas_ht, "{:.3f}", \
+            unit=1000)
 
         # Electron line density measurement
-        self.inputElectronDensity.setText("{:.2e}".format(self.const.electron_density_meas_q))
+        self._writeBox(self.inputElectronDensity, self.const.electron_density_meas_q, "{:.2e}")
 
         ###
 
@@ -3784,8 +3790,8 @@ class MetSimGUI(QMainWindow):
         self.const.lum_eff_type = lum_eff_type
         _, photom_mass_new = self.calcPhotometricMass()
 
-        # Enable/disable the constant tau box (index 0 = constant tau)
-        self.inputLumEff.setDisabled(self.const.lum_eff_type != 0)
+        # Allow editing the constant or the type 9 reference efficiency
+        self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         # Rescale the initial mass, which does not change without photometry
         self.const.m_init *= photom_mass_new/photom_mass_old
@@ -4022,15 +4028,82 @@ class MetSimGUI(QMainWindow):
 
 
 
-    def _tryReadBox(self, input_box, value, value_type=float):
+    def _writeBox(self, input_box, value, text_format, unit=1.0):
+        """ Show a value in an input box and remember it, so _tryReadBox() returns the exact value instead of
+            the shown digits while the text is not edited.
+
+        Arguments:
+            input_box: [QLineEdit] The input box.
+            value: [float] The value in the units of the model, or a list of values.
+            text_format: [str] Format of the shown value, e.g. "{:.3f}", or a list of formats for a list of
+                values. Values which the format would round away are shown with more significant digits.
+
+        Keyword arguments:
+            unit: [float] Size of the unit the box shows the value in, in the units of the model, e.g. 1000
+                for km. 1.0 by default.
+        """
+
+        # Show integers truncated
+        if text_format == "{:d}":
+            text = text_format.format(int(value/unit))
+
+        # Show the values of a list separated by commas
+        elif isinstance(value, list):
+            text = ", ".join([precisionText(val/unit, val_format) for val, val_format \
+                in zip(value, text_format)])
+
+        else:
+            text = precisionText(value/unit, text_format)
+
+        input_box.setText(text)
+
+        # Remember the shown text and the exact value
+        self.input_box_values[input_box] = (text, copy.copy(value))
+
+
+
+    def _tryReadBox(self, input_box, value, value_type=float, unit=1.0):
+        """ Read the value of an input box. While the box shows the text written by _writeBox(), the exact
+            value is returned, otherwise the text is read as typed.
+
+        Arguments:
+            input_box: [QLineEdit] The input box.
+            value: [float] The value in the units of the model, kept if the text cannot be read.
+
+        Keyword arguments:
+            value_type: [function] Function which reads the value from the text. float by default.
+            unit: [float] Size of the unit the box shows the value in, in the units of the model, e.g. 1000
+                for km. 1.0 by default.
+
+        Return:
+            [float] The value in the units of the model.
+        """
+
+        text_written, value_written = self.input_box_values.get(input_box, (None, None))
+
+        # Return the exact value if the text was not edited
+        if input_box.text() == text_written:
+            return copy.copy(value_written)
+
         try:
-            value = value_type(input_box.text())
-        except:
+            value_read = value_type(input_box.text())
+
+            # Convert the value to the units of the model
+            if unit != 1.0:
+                value_read = unit*value_read
+
+            return value_read
+
+        except ValueError:
+
+            # Give the kept value in the units of the box
+            value_shown = value if (unit == 1.0) else value/unit
+
             msg = QMessageBox()
             msg.setIcon(QMessageBox.Critical)
             msg.setWindowTitle("Input parsing error")
             msg.setText("Error reading input box " + input_box.objectName())
-            msg.setInformativeText("Setting it back to: " + str(value))
+            msg.setInformativeText("Setting it back to: " + str(value_shown))
             msg.exec_()
 
         return value
@@ -4046,11 +4119,11 @@ class MetSimGUI(QMainWindow):
         self.const.dt = self._tryReadBox(self.inputTimeStep, self.const.dt)
         self.const.P_0m = self._tryReadBox(self.inputP0M, self.const.P_0m)
 
-        self.const.h_init   = 1000*self._tryReadBox(self.inputHtInit, self.const.h_init/1000)
+        self.const.h_init   = self._tryReadBox(self.inputHtInit, self.const.h_init, unit=1000)
         self.const.m_kill   = self._tryReadBox(self.inputMassKill, self.const.m_kill)
-        self.const.v_kill   = 1000*self._tryReadBox(self.inputVelKill, self.const.v_kill/1000)
-        self.const.h_kill   = 1000*self._tryReadBox(self.inputHtKill, self.const.h_kill/1000)
-        self.const.len_kill = 1000*self._tryReadBox(self.inputLenKill, self.const.len_kill/1000)
+        self.const.v_kill   = self._tryReadBox(self.inputVelKill, self.const.v_kill, unit=1000)
+        self.const.h_kill   = self._tryReadBox(self.inputHtKill, self.const.h_kill, unit=1000)
+        self.const.len_kill = self._tryReadBox(self.inputLenKill, self.const.len_kill, unit=1000)
 
         ### ###
 
@@ -4060,12 +4133,12 @@ class MetSimGUI(QMainWindow):
         self.const.rho = self._tryReadBox(self.inputRho, self.const.rho)
         self.const.rho_grain = self._tryReadBox(self.inputRhoGrain, self.const.rho_grain)
         self.const.m_init = self._tryReadBox(self.inputMassInit, self.const.m_init)
-        self.const.sigma = self._tryReadBox(self.inputAblationCoeff, self.const.sigma*1e6)/1e6
-        self.const.v_init = 1000*self._tryReadBox(self.inputVelInit, self.const.v_init/1000)
+        self.const.sigma = self._tryReadBox(self.inputAblationCoeff, self.const.sigma, unit=1e-6)
+        self.const.v_init = self._tryReadBox(self.inputVelInit, self.const.v_init, unit=1000)
         self.const.shape_factor = self._tryReadBox(self.inputShapeFact, self.const.shape_factor)
         self.const.gamma = self._tryReadBox(self.inputGamma, self.const.gamma)
-        self.const.zenith_angle = np.radians(self._tryReadBox(self.inputZenithAngle, \
-            np.degrees(self.const.zenith_angle)))
+        self.const.zenith_angle = self._tryReadBox(self.inputZenithAngle, self.const.zenith_angle, \
+            unit=np.radians(1.0))
 
         # If the bulk density is higher than the grain density, set the grain density to the bulk density
         if self.const.rho > self.const.rho_grain:
@@ -4123,22 +4196,23 @@ class MetSimGUI(QMainWindow):
 
         
         self.const.wake_extension = self._tryReadBox(self.inputWakeExt, self.const.wake_extension)
-        self.wake_plot_ht = 1000*self._tryReadBox(self.inputWakePlotHt, self.wake_plot_ht/1000)
+        self.wake_plot_ht = self._tryReadBox(self.inputWakePlotHt, self.wake_plot_ht, unit=1000)
 
         ### ###
 
 
         ### Erosion parameters ###
 
-        self.const.erosion_height_start = 1000*self._tryReadBox(self.inputErosionHtStart, \
-            self.const.erosion_height_start/1000)
+        self.const.erosion_height_start = self._tryReadBox(self.inputErosionHtStart, \
+            self.const.erosion_height_start, unit=1000)
         self.const.erosion_bins_per_10mass = int(self._tryReadBox(self.inputBinsPer10m, \
             self.const.erosion_bins_per_10mass))
-        self.const.erosion_coeff = self._tryReadBox(self.inputErosionCoeff, self.const.erosion_coeff*1e6)/1e6
-        self.const.erosion_height_change = 1000*self._tryReadBox(self.inputErosionHtChange, \
-            self.const.erosion_height_change/1000)
+        self.const.erosion_coeff = self._tryReadBox(self.inputErosionCoeff, self.const.erosion_coeff, \
+            unit=1e-6)
+        self.const.erosion_height_change = self._tryReadBox(self.inputErosionHtChange, \
+            self.const.erosion_height_change, unit=1000)
         self.const.erosion_coeff_change = self._tryReadBox(self.inputErosionCoeffChange, \
-            self.const.erosion_coeff_change*1e6)/1e6
+            self.const.erosion_coeff_change, unit=1e-6)
         self.const.erosion_mass_index = self._tryReadBox(self.inputErosionMassIndex, \
             self.const.erosion_mass_index)
         self.const.erosion_mass_min = self._tryReadBox(self.inputErosionMassMin, self.const.erosion_mass_min)
@@ -4168,7 +4242,7 @@ class MetSimGUI(QMainWindow):
         # If a different ablation coeff value after the change of erosion is used, read it
         if self.erosion_different_sigma:
             self.const.erosion_sigma_change = self._tryReadBox(self.inputErosionAblationCoeffChange, \
-                self.const.erosion_sigma_change*1e6)/1e6
+                self.const.erosion_sigma_change, unit=1e-6)
         else:
             # Otherwise, use the same bulk density value
             self.const.erosion_sigma_change = self.const.sigma
@@ -4179,26 +4253,26 @@ class MetSimGUI(QMainWindow):
 
         ### Disruption parameters ###
 
-        self.const.compressive_strength = 1000*self._tryReadBox(self.inputCompressiveStrength, \
-            self.const.compressive_strength/1000)
+        self.const.compressive_strength = self._tryReadBox(self.inputCompressiveStrength, \
+            self.const.compressive_strength, unit=1000)
 
         # If a different value for erosion coefficient after disruption should be used, read it
         if self.disruption_different_erosion_coeff:
             self.const.disruption_erosion_coeff = self._tryReadBox(self.inputDisruptionErosionCoeff, \
-                self.const.disruption_erosion_coeff*1e6)/1e6
+                self.const.disruption_erosion_coeff, unit=1e-6)
         else:
             # Otherwise, use the same value
             self.const.disruption_erosion_coeff = self.const.erosion_coeff
 
 
         self.const.disruption_mass_grain_ratio = self._tryReadBox(self.inputDisruptionMassGrainRatio, \
-            self.const.disruption_mass_grain_ratio*100)/100
+            self.const.disruption_mass_grain_ratio, unit=0.01)
         self.const.disruption_mass_index = self._tryReadBox(self.inputDisruptionMassIndex, \
             self.const.disruption_mass_index)
         self.const.disruption_mass_min_ratio = self._tryReadBox(self.inputDisruptionMassMinRatio, \
-            self.const.disruption_mass_min_ratio*100)/100
+            self.const.disruption_mass_min_ratio, unit=0.01)
         self.const.disruption_mass_max_ratio = self._tryReadBox(self.inputDisruptionMassMaxRatio, \
-            self.const.disruption_mass_max_ratio*100)/100
+            self.const.disruption_mass_max_ratio, unit=0.01)
 
         ### ###
 
@@ -4211,8 +4285,8 @@ class MetSimGUI(QMainWindow):
             value_type=int)
 
         self.autofit_mag_weight = self._tryReadBox(self.inputAutoFitMagWeight, self.autofit_mag_weight)
-        self.autofit_lag_weight_ht_change = 1000*self._tryReadBox(self.inputAutoFitLagWeightHtChange, \
-            self.autofit_lag_weight_ht_change/1000)
+        self.autofit_lag_weight_ht_change = self._tryReadBox(self.inputAutoFitLagWeightHtChange, \
+            self.autofit_lag_weight_ht_change, unit=1000)
         self.autofit_lag_weights = self._tryReadBox(self.inputAutoFitLagWeights, self.autofit_lag_weights, \
             value_type=lambda x: list(map(float, x.split(","))))
 
@@ -4222,8 +4296,8 @@ class MetSimGUI(QMainWindow):
         ### Radar measurements ###
 
         # Height of electron line density measurement
-        self.const.electron_density_meas_ht = 1000*self._tryReadBox(self.inputElectronDensityHt, \
-            self.const.electron_density_meas_ht/1000)
+        self.const.electron_density_meas_ht = self._tryReadBox(self.inputElectronDensityHt, \
+            self.const.electron_density_meas_ht, unit=1000)
 
         # Electron line density measurement
         self.const.electron_density_meas_q = self._tryReadBox(self.inputElectronDensity, \

@@ -23,6 +23,7 @@ from wmpl.Formats.Tests.StraightMeteorECSV import COLUMNS, writeStraightMeteorEC
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_STATIONS
 from wmpl.Utils.Earth import calcEquationOfEquinoxes
 from wmpl.Utils.Math import angleBetweenSphericalCoords
+from wmpl.Utils.Tests.OptionalModules import requires_astropy
 from wmpl.Utils.TrajConversions import raDec2AltAz_vect
 
 
@@ -163,6 +164,7 @@ def testGuralSolverGetsTheRaDecAtTheReferenceTime():
 
 
 
+@requires_astropy
 def testSavedECSVIsReadBack():
     """ Check that the ECSV files written by saveECSV declare the columns they have, so that astropy can read
         them, and that loadECSVs reads back the same directions.

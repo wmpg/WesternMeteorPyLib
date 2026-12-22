@@ -621,7 +621,10 @@ cpdef double luminousEfficiency(int lum_eff_type, double lum_eff, double vel, do
             6 - Celpecha & McCrosky (1976)
             7 - Borovicka et al. (2020) - Two strengths
             8 - Pecina & Ceplecha (1983)
-        lum_eff: [double] Value of the constant luminous efficiency (percent).
+            9 - Revelle & Ceplecha (2001) velocity function without the mass term, lum_eff at 15 km/s
+                (one value for all masses, as for 2023 CX1 in Egal et al. 2025, Methods 4.4)
+            10 - Borovicka et al. (2026) - Iron meteoroids (A&A, arXiv:2611.32268, Eq. 1)
+        lum_eff: [double] Value of the constant luminous efficiency (percent), or of type 9 at 15 km/s.
         vel: [double] Velocity (m/s).
         mass: [double] Mass (kg).
         v_init: [double] Pre-atmospheric velocity (m/s), only used by the Revelle & Ceplecha (2001)
@@ -768,6 +771,56 @@ cpdef double luminousEfficiency(int lum_eff_type, double lum_eff, double vel, do
             tau = 10**(lv - 13.70)
             
         return tau*correction_factor
+
+    # Revelle & Ceplecha (2001) velocity function, scaled to lum_eff at 15 km/s
+    elif lum_eff_type == 9:
+        return lum_eff/100.0*exp(revelleCeplechaVelocity(vel) - revelleCeplechaVelocity(15000.0))
+
+    # Iron meteoroids from Eq. 1 of Borovicka et al. (2026)
+    elif lum_eff_type == 10:
+
+        if vel < 6000.0:
+            return 2.12*(vel/6000.0)**6/100.0
+
+        elif vel < 12000.0:
+            return 12.0*(vel/12000.0)**2.5/100.0
+
+        elif vel < 20000.0:
+            return vel/1000.0/100.0
+
+        else:
+            return 20.0*(vel/20000.0)**0.5/100.0
+
+
+
+@cython.cdivision(True)
+cdef double revelleCeplechaVelocity(double vel):
+    """ Return the velocity term of ln(tau) for ReVelle & Ceplecha (2001) types 1-3 without the mass
+        term or the additive constant. The fast branch starts at 25.372 km/s and its constant is 2.004
+        below that of the slow branch.
+
+    References:
+        ReVelle & Ceplecha (2001) - Bolide physical theory with application to PN and EN fireballs,
+            ESA SP-495, 507-512.
+        Borovicka et al. (2020) - Two strengths of ordinary chondritic meteoroids as derived from their
+            atmospheric fragmentation modeling, AJ 160, 42. Type 7 uses the same velocity dependence
+            below 25.372 km/s and a different constant on the fast branch.
+        Egal et al. (2025) - Catastrophic disruption of asteroid 2023 CX1 and implications for planetary
+            defense, Nature Astronomy, doi:10.1038/s41550-025-02659-8. 4 % for all fragments.
+
+    Arguments:
+        vel: [double] Velocity (m/s).
+
+    Return:
+        [double] ln(tau) up to a constant.
+    """
+
+    cdef double lv = log(vel/1000.0)
+
+    if vel < 25372:
+        return -10.307*lv + 9.781*lv**2 - 3.0414*lv**3 + 0.3213*lv**4
+
+    return lv - 2.004
 
 
 
@@ -991,7 +1044,7 @@ cdef bint rk4Substep(double dt, double K, double sigma, double m, double v, doub
         dens_co: [ndarray] Coefficients of the density polynomial, used without the table.
         ablation_fraction: [double] Fraction of the mass loss which is ablated, the rest is eroded.
         lum_eff_type: [int] Type of the luminous efficiency (see luminousEfficiency).
-        lum_eff: [double] Constant luminous efficiency, used by the type 0 (%).
+        lum_eff: [double] Constant efficiency or type 9 efficiency at 15 km/s (%).
         mu: [double] Mean mass of an atom of the meteoroid (kg).
         v_kill: [double] Speed below which a fragment gives no light and no ionization (m/s).
         dm, dv, dl: [double *] Changes of the mass (kg), the speed (m/s) and the length (m) over the step.
@@ -1083,7 +1136,7 @@ cdef void ablationStepRK4C(double dt, double K, double sigma, double m, double v
         dens_co: [ndarray] Coefficients of the density polynomial, used without the table.
         ablation_fraction: [double] Fraction of the mass loss which is ablated, the rest is eroded.
         lum_eff_type: [int] Type of the luminous efficiency (see luminousEfficiency).
-        lum_eff: [double] Constant luminous efficiency, used by the type 0 (%).
+        lum_eff: [double] Constant efficiency or type 9 efficiency at 15 km/s (%).
         mu: [double] Mean mass of an atom of the meteoroid (kg).
         v_kill: [double] Speed below which a fragment gives no light and no ionization (m/s).
         out: [double *] Array of 5 doubles, set to the change of the mass (kg), the change of the speed
@@ -1250,7 +1303,7 @@ cpdef tuple ablationStepRK4(double dt, double K, double sigma, double m, double 
         dens_co: [ndarray] Coefficients of the density polynomial, used without the table.
         ablation_fraction: [double] Fraction of the mass loss which is ablated, the rest is eroded.
         lum_eff_type: [int] Type of the luminous efficiency (see luminousEfficiency).
-        lum_eff: [double] Constant luminous efficiency, used by the type 0 (%).
+        lum_eff: [double] Constant efficiency or type 9 efficiency at 15 km/s (%).
         mu: [double] Mean mass of an atom of the meteoroid (kg).
         v_kill: [double] Speed below which a fragment gives no light and no ionization (m/s).
 
@@ -1302,7 +1355,7 @@ cpdef tuple ablationStepRK4Substep(double dt, double K, double sigma, double m, 
         dens_co: [ndarray] Coefficients of the density polynomial, used without the table.
         ablation_fraction: [double] Fraction of the mass loss which is ablated, the rest is eroded.
         lum_eff_type: [int] Type of the luminous efficiency (see luminousEfficiency).
-        lum_eff: [double] Constant luminous efficiency, used by the type 0 (%).
+        lum_eff: [double] Constant efficiency or type 9 efficiency at 15 km/s (%).
         mu: [double] Mean mass of an atom of the meteoroid (kg).
         v_kill: [double] Speed below which a fragment gives no light and no ionization (m/s).
         h_substep: [double] Substep to start with (s), the full time step if 0.

@@ -1,0 +1,42 @@
+# Configuration file for the distributed processing of the RMS correlator (wmpl.Trajectory.CorrelateRMS).
+#
+# Copy this file to wmpl_remote.cfg in the data directory, or anywhere else and give its path with
+# --remotecfg. Every node needs its own copy. The file is read again at the start of every pass, so it
+# can be changed while the correlator runs. See wmpl/Docs/CorrelatorDistributed.md.
+
+
+[mode]
+
+# parent: this computer holds the data and the databases and gives work to the children listed below
+# child: this computer takes work from the parent given in the [sftp] section
+mode = parent
+
+# Read only on the parent: the repository and branch whose code the children must run, unmodified, for
+#   their results to be used. These are the defaults
+# official_repo = https://github.com/wmpg/WesternMeteorPyLib.git
+# official_branch = master
+
+
+[children]
+
+# Read only on the parent. One line per child:
+#
+#   name = home directory on the parent, capacity, stage
+#
+# home directory: the child's home directory on the parent, which has the files/ folder
+# capacity: how many files the child may hold at a time, waiting and in progress together, 0 gives it
+#   no work, -1 means no limit (up to 1000)
+# stage: 1 for the simple solutions (needs a --mcmode 4 parent), 2 for the Monte Carlo solutions,
+#   0 gives it no work
+node1 = /home/node1,500,1
+node2 = /home/node2,200,2
+node3 = /home/node3,200,2
+
+
+[sftp]
+
+# Read only on a child, which uses it to log in to the parent. The port is 22 unless given.
+host = parent.example.com
+user = node1
+key = ~/.ssh/wmpl
+# port = 22

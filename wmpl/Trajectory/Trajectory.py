@@ -17,12 +17,7 @@ import json
 from operator import attrgetter
 import base64
 import hashlib
-
-try:
-    import git
-    HAS_GITPYTHON = True
-except ImportError:
-    HAS_GITPYTHON = False
+import logging
 
 import numpy as np
 import scipy.optimize
@@ -56,7 +51,8 @@ from wmpl.Utils.Math import vectNorm, vectMag, meanAngle, findClosestPoints, fin
     RMSD, angleBetweenSphericalCoords, angleBetweenVectors, lineFunc, normalizeAngleWrap, \
     confidenceInterval, medianStddev, isGraphConnected, integratedAutocorrTime
 from wmpl.Utils.Misc import valueFormat
-from wmpl.Utils.OSTools import mkdirP
+from wmpl.Utils.OSTools import mkdirP, wmplGitCommit, wmplGitInfo
+from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, formatSolverVersion
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, ballisticCoeffMass, \
     earthRotationVelocity, propagateSingleBodyAblation
 from wmpl.Utils.Pickling import savePickle
@@ -72,6 +68,9 @@ from wmpl.Utils.PyDomainParallelizer import parallelComputeGenerator
 
 # Text size of image legends
 LEGEND_TEXT_SIZE = 6
+
+# Create or attach to the module logger (overridden per instance when Trajectory receives parentlogger)
+log = logging.getLogger("wmpl_logger")
 
 
 class ObservedPoints(object):
@@ -203,6 +202,13 @@ class ObservedPoints(object):
 
         # Observations comment (may be the FF file name)
         self.comment = comment
+
+        # Scale of Bennett's formula with which the astrometry removed the refraction of a star, if the file
+        #   says it (refraction_scale of CroatianMeteorNetwork/RMS#1239), or None for the station's height
+        self.refraction_scale = None
+
+        # True if the measurements were already raised to the refraction of the meteor at its distance
+        self.meteor_refraction_applied = False
 
         ######################################################################################################
 
@@ -340,7 +346,7 @@ class ObservedPoints(object):
 
         else:
 
-            print("Measurement type 'meastype' =", meastype, 'invalid!')
+            log.error("Measurement type 'meastype' = {} invalid!".format(meastype))
             sys.exit()
 
         
@@ -402,7 +408,8 @@ class ObservedPoints(object):
 
             else:
 
-                print('Excluded time range', self.excluded_time, 'is outside the observation times!')
+                log.warning('Excluded time range {} is outside the observation times!'.format( \
+                    self.excluded_time))
 
 
         ######################################################################################################
@@ -500,6 +507,33 @@ class ObservedPoints(object):
         # Calculate measurement ECI coordinates for the line of sight method
         self.meas_eci_los = np.ascontiguousarray(np.array(raDec2ECI(self.ra_data_los, self.dec_data_los)).T)
         self.x_eci_los, self.y_eci_los, self.z_eci_los = self.meas_eci_los.T
+
+
+
+    def updateJulianDates(self, jdt_ref, geometry=True):
+        """ Compute the Julian dates of the points from their times, after the timing offsets moved the times,
+            and the lines of sight and the positions of the station in ECI coordinates at those dates.
+
+        Arguments:
+            jdt_ref: [float] Reference Julian date of the times.
+
+        Keyword arguments:
+            geometry: [bool] Also compute the lines of sight and the positions of the station in ECI
+                coordinates. True by default.
+        """
+
+        self.JD_data = jdt_ref + self.time_data/86400.0
+
+        if geometry:
+
+            # The azimuth and the elevation are fixed to the Earth, so the directions in ECI coordinates turn
+            #   with the dates
+            self.calcEquatorial()
+            self.calcECI()
+
+            self.stat_eci_los = np.ascontiguousarray(
+                np.array(geo2Cartesian_vect(self.lat, self.lon, self.ele, self.JD_data)).T
+                )
 
 
 
@@ -1127,9 +1161,14 @@ def calcSpatialResidual(jdt_ref, jd, state_vect, radiant_eci, stat, meas, gravit
     azimy = (azimx - np.pi/2.0)%(2*np.pi)
     elevy = 0.0            
 
-    # If looking towards the radiant, azim z is behind you   
+    # If looking towards the radiant, azim z is behind you
     azimz = (azimx + np.pi)%(2*np.pi)
     elevz = (np.pi/2.0) - elevx
+
+    # Normalize the z axis back into [-pi/2, pi/2] when an ascending radiant drops below the horizon
+    if elevz > np.pi/2.0:
+        elevz = np.pi - elevz
+        azimz = (azimz + np.pi)%(2*np.pi)
 
     # Find RA and Dec points in the sky that the 3 axes point towards.        
     rax,decx = altAz2RADec_vect(azimx, elevx, jd, lat, lon)
@@ -1883,6 +1922,64 @@ LOS_HUBER_K = 1.345
 #   of scipy.optimize.least_squares, which are absolute for the gradient, act at the scale of the residuals
 LOS_LSQ_RESIDUAL_UNIT = np.radians(1.0/3600)
 
+# Points along a line of sight at which its refraction is integrated (m), closely spaced in the dense air near
+#   the station and logarithmically spaced out beyond the air, with their trapezoidal weights
+REFRACTION_PATH = np.r_[np.linspace(0.0, 20e3, 201)[:-1], np.geomspace(20e3, 3000e3, 300)]
+REFRACTION_WEIGHTS = np.convolve(np.diff(REFRACTION_PATH), [0.5, 0.5])
+
+
+
+def meteorRefraction(elev, dist, ele, scale=None):
+    """ Compute how much to raise the elevations of points at finite distances that had the refraction of a
+        star removed, as RMS's astrometry removes it from every pick. The light of a meteor crosses only the
+        air below it, so it is bent less. The straight line to a point at distance D is
+        (1/D) int_0^D (D - s) k ds from the arrival direction, and a star int_0^inf k ds, with k the curvature
+        of the ray at distance s.
+        k is integrated to first order along the apparent line of sight over a spherical Earth, in the ISA
+        atmosphere (troposphere, isothermal above 11 km). The refraction of a star is the one RMS removes:
+        Bennett's formula of the apparent elevation, times a scale for the station's height.
+
+    Arguments:
+        elev: [ndarray] Elevations with the refraction of a star removed (radians).
+        dist: [ndarray] Distances from the station to the points (m).
+        ele: [float] Height of the station above sea level (m).
+
+    Keyword arguments:
+        scale: [float] Scale of Bennett's formula the refraction was removed with, as the ECSV file gives it
+            (refraction_scale). None by default, for the air density at the station's height, as RMS scales
+            it.
+
+    Return:
+        [ndarray] Corrections to add to the elevations (radians).
+    """
+
+    if scale is None:
+        scale = (1 - 2.25577e-5*ele)**4.25588
+
+    # Find the apparent elevation and the refraction of a star there, held below -0.5 deg as RMS holds it, in
+    #   20 steps which give it to double precision as each shrinks the error at least 4 times
+    elev = np.asarray(elev, dtype=np.float64)
+    elev_app = np.copy(elev)
+    for _ in range(20):
+        elev_deg = np.maximum(np.degrees(elev_app), -0.5)
+        refraction = scale*np.radians(1.0/np.tan(np.radians(elev_deg + 7.31/(elev_deg + 4.4)))/60)
+        elev_app = elev + refraction
+    elev_app = elev_app[:, None]
+
+    # Compute the weighted curvature of the ray along the line of sight, as the height gradient of the air
+    #   density times the sine of the zenith angle (r0 cos(elev)/r)
+    r = np.sqrt((6371e3 + ele)**2 + REFRACTION_PATH**2 + 2*(6371e3 + ele)*REFRACTION_PATH*np.sin(elev_app))
+    ht = r - 6371e3
+    density_gradient = np.where(ht < 11e3, 9.6003e-5*np.clip(1 - 2.25577e-5*ht, 0, None)**3.25588, \
+        4.6845e-5*np.exp(-(ht - 11e3)/6341.62))
+    curvature = density_gradient*np.cos(elev_app)/r*REFRACTION_WEIGHTS
+
+    # Take the fraction of the star's refraction which bends the line to each point (all of it at infinity)
+    dist = np.where(np.isfinite(dist) & (np.asarray(dist) > 0), dist, np.inf)[:, None]
+    fraction = np.sum(curvature*np.clip(1 - REFRACTION_PATH/dist, 0, None), axis=1)/np.sum(curvature, axis=1)
+
+    return (1 - fraction)*refraction
+
 
 
 def _resolveLosWeights(observations, weights):
@@ -2081,7 +2178,7 @@ def fitLineFrames(params, args, loss='linear', f_scale=1.0, maxfev=None):
 
 
 
-def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', **kwargs):
+def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', refraction=None, **kwargs):
     """ Fit a line to the lines of sight by least squares of signed across-track angles (see
         angleResidualsMeasurements2Line), with the scipy.optimize.minimize interface of nelderMeadLine. With
         the Huber loss, an initial smooth-L1 (soft_l1) pass at 1 arcsec scale finds a robust seed unaffected
@@ -2101,6 +2198,10 @@ def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', **kwargs):
         args: [tuple] Arguments of the cost, starting with observations and station weights.
         maxfev: [int] Maximum number of residual evaluations per stage. None by default.
         loss: [str] 'linear' for least squares, or 'huber'. 'linear' by default.
+        refraction: [function] Called with the first line (the soft-L1 seed, or the least squares fit) to
+            correct the lines of sight for the refraction of a meteor at their distances, and returns True if
+            it did (see Trajectory.correctMeteorRefraction). The line is then fitted to the corrected lines of
+            sight. None by default.
         kwargs: [dict] Extra arguments passed by scipy.optimize.minimize, unused.
 
     Return:
@@ -2117,11 +2218,26 @@ def leastSquaresLine(fun, x0, args=(), maxfev=None, loss='linear', **kwargs):
     if loss == 'linear':
         params, solution, nit, nfev = fitLineFrames(np.array(x0, dtype=np.float64), fit_args, \
             maxfev=maxfev)
+
+        # Refit the lines of sight corrected for the refraction of a meteor at the distances of this line
+        if (refraction is not None) and refraction(params):
+            params, solution, fit_nit, fit_nfev = fitLineFrames(params, fit_args, maxfev=maxfev)
+            nit += fit_nit
+            nfev += fit_nfev
+
     else:
 
         # Use a smooth-L1 seed at 1 arcsec scale so a miscalibrated station cannot inflate the MAD scale
         params, solution, nit, nfev = fitLineFrames(np.array(x0, dtype=np.float64), fit_args, \
             loss='soft_l1', f_scale=1.0, maxfev=maxfev)
+
+        # Correct the lines of sight for the refraction of a meteor at the distances of the robust seed, and
+        #   refit the seed to the corrected ones so the Huber scale below is not inflated by the correction
+        if (refraction is not None) and refraction(params):
+            params, solution, seed_nit, seed_nfev = fitLineFrames(params, fit_args, loss='soft_l1', \
+                f_scale=1.0, maxfev=maxfev)
+            nit += seed_nit
+            nfev += seed_nfev
 
         # Scale the Huber threshold to LOS_HUBER_K times the MAD standard deviation of Stage-1 residuals
         f_scale = 1.0
@@ -2413,17 +2529,25 @@ class MCUncertainties(object):
         self.Tj = None
         self.Tj_ci = None
 
+        # Fraction of the Monte Carlo runs below the escape velocity, which have no heliocentric orbit
+        self.bound_fraction = None
+
 # Preserve compatibility with pickle files generated before the typo fix
 MCUncertanties = MCUncertainties
 
 
 
-def calcMCUncertainties(traj_list, traj_best):
+def calcMCUncertainties(traj_list, traj_best, nominal_bound=False):
     """ Takes a list of trajectory objects and returns the standard deviation of every parameter. 
 
     Arguments:
         traj_list: [list] A list of Trajectory objects, each is the result of an individual Monte Carlo run.
         traj_best: [Trajectory object] Trajectory which is chosen to the be the best of all MC runs.
+
+    Keyword arguments:
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the uncertainties of the
+            apparent radiant come from all runs with an orbit, also the ones below the escape velocity.
+            Otherwise they come only from the runs with a geocentric orbit. False by default.
 
     Return:
         un: [MCUncertainties object] Object containing the uncertainty of every calculated parameter.
@@ -2511,133 +2635,145 @@ def calcMCUncertainties(traj_list, traj_best):
     un.htmin_ele_wgs84_ci = confidenceInterval([traj.htmin_ele_wgs84 for traj in traj_list], un.ci)
 
 
-    if traj_best.orbit is not None:
+    # Take the apparent radiant of an object bound to the Earth from all runs with an orbit, also the ones
+    #   below the escape velocity, otherwise only from the runs with a geocentric orbit
+    app_list = [traj for traj in traj_list if (traj.orbit is not None) \
+        and (nominal_bound or (traj.orbit.ra_g is not None))]
+
+    if (traj_best.orbit is not None) and (len(app_list) > 1):
 
         # Apparent ECI
-        un.ra = scipy.stats.circstd([traj.orbit.ra for traj in traj_list])
-        un.ra_ci = confidenceInterval([traj.orbit.ra for traj in traj_list], un.ci, angle=True)
-        un.dec = np.std([traj.orbit.dec for traj in traj_list])
-        un.dec_ci = confidenceInterval([traj.orbit.dec for traj in traj_list], un.ci)
-        un.v_avg = np.std([traj.orbit.v_avg for traj in traj_list])
-        un.v_avg_ci = confidenceInterval([traj.orbit.v_avg for traj in traj_list], un.ci)
-        un.v_inf = np.std([traj.orbit.v_inf for traj in traj_list])
-        un.v_inf_ci = confidenceInterval([traj.orbit.v_inf for traj in traj_list], un.ci)
-        un.azimuth_apparent = scipy.stats.circstd([traj.orbit.azimuth_apparent for traj in traj_list])
-        un.azimuth_apparent_ci = confidenceInterval([traj.orbit.azimuth_apparent for traj in traj_list], \
+        un.ra = scipy.stats.circstd([traj.orbit.ra for traj in app_list])
+        un.ra_ci = confidenceInterval([traj.orbit.ra for traj in app_list], un.ci, angle=True)
+        un.dec = np.std([traj.orbit.dec for traj in app_list])
+        un.dec_ci = confidenceInterval([traj.orbit.dec for traj in app_list], un.ci)
+        un.v_avg = np.std([traj.orbit.v_avg for traj in app_list])
+        un.v_avg_ci = confidenceInterval([traj.orbit.v_avg for traj in app_list], un.ci)
+        un.v_inf = np.std([traj.orbit.v_inf for traj in app_list])
+        un.v_inf_ci = confidenceInterval([traj.orbit.v_inf for traj in app_list], un.ci)
+        un.azimuth_apparent = scipy.stats.circstd([traj.orbit.azimuth_apparent for traj in app_list])
+        un.azimuth_apparent_ci = confidenceInterval([traj.orbit.azimuth_apparent for traj in app_list], \
             un.ci, angle=True)
-        un.elevation_apparent = np.std([traj.orbit.elevation_apparent for traj in traj_list])
-        un.elevation_apparent_ci = confidenceInterval([traj.orbit.elevation_apparent for traj in traj_list], \
+        un.elevation_apparent = np.std([traj.orbit.elevation_apparent for traj in app_list])
+        un.elevation_apparent_ci = confidenceInterval([traj.orbit.elevation_apparent for traj in app_list], \
             un.ci)
 
         # Apparent ground-fixed
-        un.ra_norot = scipy.stats.circstd([traj.orbit.ra_norot for traj in traj_list])
-        un.ra_norot_ci = confidenceInterval([traj.orbit.ra_norot for traj in traj_list], un.ci, angle=True)
-        un.dec_norot = np.std([traj.orbit.dec_norot for traj in traj_list])
-        un.dec_norot_ci = confidenceInterval([traj.orbit.dec_norot for traj in traj_list], un.ci)
-        un.v_avg_norot = np.std([traj.orbit.v_avg_norot for traj in traj_list])
-        un.v_avg_norot_ci = confidenceInterval([traj.orbit.v_avg_norot for traj in traj_list], un.ci)
-        un.v_init_norot = np.std([traj.orbit.v_init_norot for traj in traj_list])
-        un.v_init_norot_ci = confidenceInterval([traj.orbit.v_init_norot for traj in traj_list], un.ci)
+        un.ra_norot = scipy.stats.circstd([traj.orbit.ra_norot for traj in app_list])
+        un.ra_norot_ci = confidenceInterval([traj.orbit.ra_norot for traj in app_list], un.ci, angle=True)
+        un.dec_norot = np.std([traj.orbit.dec_norot for traj in app_list])
+        un.dec_norot_ci = confidenceInterval([traj.orbit.dec_norot for traj in app_list], un.ci)
+        un.v_avg_norot = np.std([traj.orbit.v_avg_norot for traj in app_list])
+        un.v_avg_norot_ci = confidenceInterval([traj.orbit.v_avg_norot for traj in app_list], un.ci)
+        un.v_init_norot = np.std([traj.orbit.v_init_norot for traj in app_list])
+        un.v_init_norot_ci = confidenceInterval([traj.orbit.v_init_norot for traj in app_list], un.ci)
         un.azimuth_apparent_norot = scipy.stats.circstd([traj.orbit.azimuth_apparent_norot for traj \
-            in traj_list])
+            in app_list])
         un.azimuth_apparent_norot_ci = confidenceInterval([traj.orbit.azimuth_apparent_norot for traj \
-            in traj_list], un.ci, angle=True)
-        un.elevation_apparent_norot = np.std([traj.orbit.elevation_apparent_norot for traj in traj_list])
+            in app_list], un.ci, angle=True)
+        un.elevation_apparent_norot = np.std([traj.orbit.elevation_apparent_norot for traj in app_list])
         un.elevation_apparent_norot_ci = confidenceInterval([traj.orbit.elevation_apparent_norot for traj \
-            in traj_list], un.ci)
+            in app_list], un.ci)
 
         # Reference point on the meteor trajectory
-        un.lon_ref = scipy.stats.circstd([traj.orbit.lon_ref for traj in traj_list])
-        un.lon_ref_ci = confidenceInterval([traj.orbit.lon_ref for traj in traj_list], un.ci, angle=True)
-        un.lat_ref = np.std([traj.orbit.lat_ref for traj in traj_list])
-        un.lat_ref_ci = confidenceInterval([traj.orbit.lat_ref for traj in traj_list], un.ci)
-        un.lat_geocentric = np.std([traj.orbit.lat_geocentric for traj in traj_list])
-        un.lat_geocentric_ci = confidenceInterval([traj.orbit.lat_geocentric for traj in traj_list], un.ci)
-        un.ht_ref = np.std([traj.orbit.ht_ref for traj in traj_list])
-        un.ht_ref_ci = confidenceInterval([traj.orbit.ht_ref for traj in traj_list], un.ci)
-        un.ht_ref_wgs84 = np.std([traj.orbit.ht_ref_wgs84 for traj in traj_list])
-        un.ht_ref_wgs84_ci = confidenceInterval([traj.orbit.ht_ref_wgs84 for traj in traj_list], un.ci)
+        un.lon_ref = scipy.stats.circstd([traj.orbit.lon_ref for traj in app_list])
+        un.lon_ref_ci = confidenceInterval([traj.orbit.lon_ref for traj in app_list], un.ci, angle=True)
+        un.lat_ref = np.std([traj.orbit.lat_ref for traj in app_list])
+        un.lat_ref_ci = confidenceInterval([traj.orbit.lat_ref for traj in app_list], un.ci)
+        un.lat_geocentric = np.std([traj.orbit.lat_geocentric for traj in app_list])
+        un.lat_geocentric_ci = confidenceInterval([traj.orbit.lat_geocentric for traj in app_list], un.ci)
+        un.ht_ref = np.std([traj.orbit.ht_ref for traj in app_list])
+        un.ht_ref_ci = confidenceInterval([traj.orbit.ht_ref for traj in app_list], un.ci)
+        un.ht_ref_wgs84 = np.std([traj.orbit.ht_ref_wgs84 for traj in app_list])
+        un.ht_ref_wgs84_ci = confidenceInterval([traj.orbit.ht_ref_wgs84 for traj in app_list], un.ci)
+
+
+    # Take the orbit uncertainties only from the runs with a geocentric orbit, which runs below the escape
+    #   velocity do not have
+    orb_list = [traj for traj in traj_list if (traj.orbit is not None) and (traj.orbit.ra_g is not None)]
+
+    if (traj_best.orbit is not None) and (len(orb_list) > 1):
 
         # Geocentric
-        un.ra_g = scipy.stats.circstd([traj.orbit.ra_g for traj in traj_list])
-        un.ra_g_ci = confidenceInterval([traj.orbit.ra_g for traj in traj_list], un.ci, angle=True)
-        un.dec_g = np.std([traj.orbit.dec_g for traj in traj_list])
-        un.dec_g_ci = confidenceInterval([traj.orbit.dec_g for traj in traj_list], un.ci)
-        un.v_g = np.std([traj.orbit.v_g for traj in traj_list])
-        un.v_g_ci = confidenceInterval([traj.orbit.v_g for traj in traj_list], un.ci)
+        un.ra_g = scipy.stats.circstd([traj.orbit.ra_g for traj in orb_list])
+        un.ra_g_ci = confidenceInterval([traj.orbit.ra_g for traj in orb_list], un.ci, angle=True)
+        un.dec_g = np.std([traj.orbit.dec_g for traj in orb_list])
+        un.dec_g_ci = confidenceInterval([traj.orbit.dec_g for traj in orb_list], un.ci)
+        un.v_g = np.std([traj.orbit.v_g for traj in orb_list])
+        un.v_g_ci = confidenceInterval([traj.orbit.v_g for traj in orb_list], un.ci)
 
         # Meteor position in Sun-centred rectangular coordinates
-        meteor_pos_x = np.std([traj.orbit.meteor_pos[0] for traj in traj_list])
-        meteor_pos_x_ci = confidenceInterval([traj.orbit.meteor_pos[0] for traj in traj_list], un.ci)
-        meteor_pos_y = np.std([traj.orbit.meteor_pos[1] for traj in traj_list])
-        meteor_pos_y_ci = confidenceInterval([traj.orbit.meteor_pos[1] for traj in traj_list], un.ci)
-        meteor_pos_z = np.std([traj.orbit.meteor_pos[2] for traj in traj_list])
-        meteor_pos_z_ci = confidenceInterval([traj.orbit.meteor_pos[2] for traj in traj_list], un.ci)
+        meteor_pos_x = np.std([traj.orbit.meteor_pos[0] for traj in orb_list])
+        meteor_pos_x_ci = confidenceInterval([traj.orbit.meteor_pos[0] for traj in orb_list], un.ci)
+        meteor_pos_y = np.std([traj.orbit.meteor_pos[1] for traj in orb_list])
+        meteor_pos_y_ci = confidenceInterval([traj.orbit.meteor_pos[1] for traj in orb_list], un.ci)
+        meteor_pos_z = np.std([traj.orbit.meteor_pos[2] for traj in orb_list])
+        meteor_pos_z_ci = confidenceInterval([traj.orbit.meteor_pos[2] for traj in orb_list], un.ci)
 
         un.meteor_pos = np.array([meteor_pos_x, meteor_pos_y, meteor_pos_z])
         un.meteor_pos_ci = np.array([meteor_pos_x_ci, meteor_pos_y_ci, meteor_pos_z_ci])
 
         # Zenith angles
-        un.zc = np.std([traj.orbit.zc for traj in traj_list])
-        un.zc_ci = confidenceInterval([traj.orbit.zc for traj in traj_list], un.ci)
-        un.zg = np.std([traj.orbit.zg for traj in traj_list])
-        un.zg_ci = confidenceInterval([traj.orbit.zg for traj in traj_list], un.ci)
+        un.zc = np.std([traj.orbit.zc for traj in orb_list])
+        un.zc_ci = confidenceInterval([traj.orbit.zc for traj in orb_list], un.ci)
+        un.zg = np.std([traj.orbit.zg for traj in orb_list])
+        un.zg_ci = confidenceInterval([traj.orbit.zg for traj in orb_list], un.ci)
 
 
         # Ecliptic geocentric
-        un.L_g = scipy.stats.circstd([traj.orbit.L_g for traj in traj_list])
-        un.L_g_ci = confidenceInterval([traj.orbit.L_g for traj in traj_list], un.ci, angle=True)
-        un.B_g = np.std([traj.orbit.B_g for traj in traj_list])
-        un.B_g_ci = confidenceInterval([traj.orbit.B_g for traj in traj_list], un.ci)
-        un.v_h = np.std([traj.orbit.v_h for traj in traj_list])
-        un.v_h_ci = confidenceInterval([traj.orbit.v_h for traj in traj_list], un.ci)
+        un.L_g = scipy.stats.circstd([traj.orbit.L_g for traj in orb_list])
+        un.L_g_ci = confidenceInterval([traj.orbit.L_g for traj in orb_list], un.ci, angle=True)
+        un.B_g = np.std([traj.orbit.B_g for traj in orb_list])
+        un.B_g_ci = confidenceInterval([traj.orbit.B_g for traj in orb_list], un.ci)
+        un.v_h = np.std([traj.orbit.v_h for traj in orb_list])
+        un.v_h_ci = confidenceInterval([traj.orbit.v_h for traj in orb_list], un.ci)
 
         # Ecliptic heliocentric
-        un.L_h = scipy.stats.circstd([traj.orbit.L_h for traj in traj_list])
-        un.L_h_ci = confidenceInterval([traj.orbit.L_h for traj in traj_list], un.ci, angle=True)
-        un.B_h = np.std([traj.orbit.B_h for traj in traj_list])
-        un.B_h_ci = confidenceInterval([traj.orbit.B_h for traj in traj_list], un.ci)
-        un.v_h_x = np.std([traj.orbit.v_h_x for traj in traj_list])
-        un.v_h_x_ci = confidenceInterval([traj.orbit.v_h_x for traj in traj_list], un.ci)
-        un.v_h_y = np.std([traj.orbit.v_h_y for traj in traj_list])
-        un.v_h_y_ci = confidenceInterval([traj.orbit.v_h_y for traj in traj_list], un.ci)
-        un.v_h_z = np.std([traj.orbit.v_h_z for traj in traj_list])
-        un.v_h_z_ci = confidenceInterval([traj.orbit.v_h_z for traj in traj_list], un.ci)
+        un.L_h = scipy.stats.circstd([traj.orbit.L_h for traj in orb_list])
+        un.L_h_ci = confidenceInterval([traj.orbit.L_h for traj in orb_list], un.ci, angle=True)
+        un.B_h = np.std([traj.orbit.B_h for traj in orb_list])
+        un.B_h_ci = confidenceInterval([traj.orbit.B_h for traj in orb_list], un.ci)
+        un.v_h_x = np.std([traj.orbit.v_h_x for traj in orb_list])
+        un.v_h_x_ci = confidenceInterval([traj.orbit.v_h_x for traj in orb_list], un.ci)
+        un.v_h_y = np.std([traj.orbit.v_h_y for traj in orb_list])
+        un.v_h_y_ci = confidenceInterval([traj.orbit.v_h_y for traj in orb_list], un.ci)
+        un.v_h_z = np.std([traj.orbit.v_h_z for traj in orb_list])
+        un.v_h_z_ci = confidenceInterval([traj.orbit.v_h_z for traj in orb_list], un.ci)
 
         # Orbital elements
-        un.la_sun = scipy.stats.circstd([traj.orbit.la_sun for traj in traj_list])
-        un.la_sun_ci = confidenceInterval([traj.orbit.la_sun for traj in traj_list], un.ci, angle=True)
-        un.a = np.std([traj.orbit.a for traj in traj_list])
-        un.a_ci = confidenceInterval([traj.orbit.a for traj in traj_list], un.ci)
-        un.e = np.std([traj.orbit.e for traj in traj_list])
-        un.e_ci = confidenceInterval([traj.orbit.e for traj in traj_list], un.ci)
-        un.i = np.std([traj.orbit.i for traj in traj_list])
-        un.i_ci = confidenceInterval([traj.orbit.i for traj in traj_list], un.ci)
-        un.peri = scipy.stats.circstd([traj.orbit.peri for traj in traj_list])
-        un.peri_ci = confidenceInterval([traj.orbit.peri for traj in traj_list], un.ci, angle=True)
-        un.node = scipy.stats.circstd([traj.orbit.node for traj in traj_list])
-        un.node_ci = confidenceInterval([traj.orbit.node for traj in traj_list], un.ci, angle=True)
-        un.pi = scipy.stats.circstd([traj.orbit.pi for traj in traj_list])
-        un.pi_ci = confidenceInterval([traj.orbit.pi for traj in traj_list], un.ci, angle=True)
-        un.b = np.std([traj.orbit.b for traj in traj_list])
-        un.b_ci = confidenceInterval([traj.orbit.b for traj in traj_list], un.ci)
-        un.q = np.std([traj.orbit.q for traj in traj_list])
-        un.q_ci = confidenceInterval([traj.orbit.q for traj in traj_list], un.ci)
-        un.Q = np.std([traj.orbit.Q for traj in traj_list])
-        un.Q_ci = confidenceInterval([traj.orbit.Q for traj in traj_list], un.ci)
-        un.true_anomaly = scipy.stats.circstd([traj.orbit.true_anomaly for traj in traj_list])
-        un.true_anomaly_ci = confidenceInterval([traj.orbit.true_anomaly for traj in traj_list], un.ci, \
+        un.la_sun = scipy.stats.circstd([traj.orbit.la_sun for traj in orb_list])
+        un.la_sun_ci = confidenceInterval([traj.orbit.la_sun for traj in orb_list], un.ci, angle=True)
+        un.a = np.std([traj.orbit.a for traj in orb_list])
+        un.a_ci = confidenceInterval([traj.orbit.a for traj in orb_list], un.ci)
+        un.e = np.std([traj.orbit.e for traj in orb_list])
+        un.e_ci = confidenceInterval([traj.orbit.e for traj in orb_list], un.ci)
+        un.i = np.std([traj.orbit.i for traj in orb_list])
+        un.i_ci = confidenceInterval([traj.orbit.i for traj in orb_list], un.ci)
+        un.peri = scipy.stats.circstd([traj.orbit.peri for traj in orb_list])
+        un.peri_ci = confidenceInterval([traj.orbit.peri for traj in orb_list], un.ci, angle=True)
+        un.node = scipy.stats.circstd([traj.orbit.node for traj in orb_list])
+        un.node_ci = confidenceInterval([traj.orbit.node for traj in orb_list], un.ci, angle=True)
+        un.pi = scipy.stats.circstd([traj.orbit.pi for traj in orb_list])
+        un.pi_ci = confidenceInterval([traj.orbit.pi for traj in orb_list], un.ci, angle=True)
+        un.b = np.std([traj.orbit.b for traj in orb_list])
+        un.b_ci = confidenceInterval([traj.orbit.b for traj in orb_list], un.ci)
+        un.q = np.std([traj.orbit.q for traj in orb_list])
+        un.q_ci = confidenceInterval([traj.orbit.q for traj in orb_list], un.ci)
+        un.Q = np.std([traj.orbit.Q for traj in orb_list])
+        un.Q_ci = confidenceInterval([traj.orbit.Q for traj in orb_list], un.ci)
+        un.true_anomaly = scipy.stats.circstd([traj.orbit.true_anomaly for traj in orb_list])
+        un.true_anomaly_ci = confidenceInterval([traj.orbit.true_anomaly for traj in orb_list], un.ci, \
             angle=True)
-        un.eccentric_anomaly = scipy.stats.circstd([traj.orbit.eccentric_anomaly for traj in traj_list])
-        un.eccentric_anomaly_ci = confidenceInterval([traj.orbit.eccentric_anomaly for traj in traj_list], \
+        un.eccentric_anomaly = scipy.stats.circstd([traj.orbit.eccentric_anomaly for traj in orb_list])
+        un.eccentric_anomaly_ci = confidenceInterval([traj.orbit.eccentric_anomaly for traj in orb_list], \
             un.ci, angle=True)
-        un.mean_anomaly = scipy.stats.circstd([traj.orbit.mean_anomaly for traj in traj_list])
-        un.mean_anomaly_ci = confidenceInterval([traj.orbit.mean_anomaly for traj in traj_list], un.ci, \
+        un.mean_anomaly = scipy.stats.circstd([traj.orbit.mean_anomaly for traj in orb_list])
+        un.mean_anomaly_ci = confidenceInterval([traj.orbit.mean_anomaly for traj in orb_list], un.ci, \
             angle=True)
 
         # Last perihelion uncertainty (days)
         last_perihelion_list = [datetime2JD(traj.orbit.last_perihelion) for traj \
-            in traj_list if isinstance(traj.orbit.last_perihelion, datetime.datetime)]
+            in orb_list if isinstance(traj.orbit.last_perihelion, datetime.datetime)]
         if len(last_perihelion_list):
             un.last_perihelion = np.std(last_perihelion_list)
             un.last_perihelion_ci = confidenceInterval(last_perihelion_list, un.ci)
@@ -2647,23 +2783,23 @@ def calcMCUncertainties(traj_list, traj_best):
         
 
         # Mean motion in the orbit (rad/day)
-        un.n = np.std([traj.orbit.n for traj in traj_list])
-        un.n_ci = confidenceInterval([traj.orbit.n for traj in traj_list], un.ci)
+        un.n = np.std([traj.orbit.n for traj in orb_list])
+        un.n_ci = confidenceInterval([traj.orbit.n for traj in orb_list], un.ci)
 
         # Orbital period
-        un.T = np.std([traj.orbit.T for traj in traj_list])
-        un.T_ci = confidenceInterval([traj.orbit.T for traj in traj_list], un.ci)
+        un.T = np.std([traj.orbit.T for traj in orb_list])
+        un.T_ci = confidenceInterval([traj.orbit.T for traj in orb_list], un.ci)
 
         # Tisserand's parameter
-        un.Tj = np.std([traj.orbit.Tj for traj in traj_list])
-        un.Tj_ci = confidenceInterval([traj.orbit.Tj for traj in traj_list], un.ci)
+        un.Tj = np.std([traj.orbit.Tj for traj in orb_list])
+        un.Tj_ci = confidenceInterval([traj.orbit.Tj for traj in orb_list], un.ci)
     
 
     return un
 
 
 
-def calcCovMatrices(mc_traj_list):
+def calcCovMatrices(mc_traj_list, nominal_bound=False):
     """ Calculate the covariance matrix between orbital elements, and initial state vector using all Monte 
         Carlo trajectories. The covariance matrix is weighted by the timing residuals.
 
@@ -2673,44 +2809,66 @@ def calcCovMatrices(mc_traj_list):
     Arguments:
         mc_traj_list: [list] A list of Trajectory objects from Monte Carlo runs.
 
+    Keyword arguments:
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the state vector covariance
+            comes from all runs, which mostly have no heliocentric orbit, and the orbital covariance is not
+            computed. False by default.
 
     Return:
         orbit_cov, state_vect_cov: [tuple of ndarrays] Orbital and initial state vector covariance matrices.
     """
 
-    # Filter out those trajectories for which the last perihelion time could not be estimated
-    mc_traj_list = [traj for traj in mc_traj_list if traj.orbit.last_perihelion is not None]
+    def _timingWeights(traj_list):
+        """ Weights of the runs by their timing residuals, relative to the lowest one. """
 
-    # If there are no good orbits, do not estimate the covariance matrix
-    if not mc_traj_list:
+        # Extract timing residuals
+        timing_res_list = np.array([traj.timing_res for traj in traj_list])
+
+        # Make sure the timing residual is not 0
+        timing_res_list[timing_res_list == 0] = 1e-10
+
+        # Calculate the weights using timing residuals
+        return np.min(timing_res_list)/timing_res_list
+
+
+    # Filter out those trajectories for which the last perihelion time could not be estimated
+    orbit_traj_list = [traj for traj in mc_traj_list if traj.orbit.last_perihelion is not None]
+
+    # The state vector covariance of an object bound to the Earth comes from all runs, as most of them have
+    #   no heliocentric orbit, otherwise from the runs with a good orbit
+    if nominal_bound:
+        state_traj_list = mc_traj_list
+        orbit_traj_list = []
+    else:
+        state_traj_list = orbit_traj_list
+
+    # If there are no good runs, do not estimate the covariance matrix
+    if not state_traj_list:
         return np.zeros((6, 6)) - 1, np.zeros((6, 6)) - 1
 
-    # Extract timing residuals
-    timing_res_list = np.array([traj.timing_res for traj in mc_traj_list])
+    orbit_cov = np.zeros((6, 6)) - 1
+    if orbit_traj_list:
 
-    # Make sure the timing residual is not 0
-    timing_res_list[timing_res_list == 0] = 1e-10
+        weights = _timingWeights(orbit_traj_list)
 
-    # Calculate the weights using timing residuals
-    weights = np.min(timing_res_list)/timing_res_list
+        # Extract orbit elements
+        e_list = np.array([traj.orbit.e for traj in orbit_traj_list])
+        q_list = np.array([traj.orbit.q for traj in orbit_traj_list])
+        tp_list = np.array([datetime2JD(traj.orbit.last_perihelion) for traj in orbit_traj_list])
+        node_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.node for traj in orbit_traj_list])))
+        peri_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.peri for traj in orbit_traj_list])))
+        i_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.i for traj in orbit_traj_list])))
 
-    # Extract orbit elements
-    e_list = np.array([traj.orbit.e for traj in mc_traj_list])
-    q_list = np.array([traj.orbit.q for traj in mc_traj_list])
-    tp_list = np.array([datetime2JD(traj.orbit.last_perihelion) for traj in mc_traj_list])
-    node_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.node for traj in mc_traj_list])))
-    peri_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.peri for traj in mc_traj_list])))
-    i_list = np.degrees(normalizeAngleWrap(np.array([traj.orbit.i for traj in mc_traj_list])))
-    
+        # Calculate the orbital covariance (angles in degrees)
+        orbit_input = np.c_[e_list, q_list, tp_list, node_list, peri_list, i_list].T
+        orbit_cov = np.cov(orbit_input, aweights=weights)
 
-    # Calculate the orbital covariance (angles in degrees)
-    orbit_input = np.c_[e_list, q_list, tp_list, node_list, peri_list, i_list].T
-    orbit_cov = np.cov(orbit_input, aweights=weights)
 
+    weights = _timingWeights(state_traj_list)
 
     # Extract initial state vectors
-    state_vect_list = np.array([traj.state_vect_mini for traj in mc_traj_list])
-    initial_vel_vect_list = np.array([traj.v_init*traj.radiant_eci_mini for traj in mc_traj_list])
+    state_vect_list = np.array([traj.state_vect_mini for traj in state_traj_list])
+    initial_vel_vect_list = np.array([traj.v_init*traj.radiant_eci_mini for traj in state_traj_list])
 
     # Calculate initial state vector covariance
     state_vect_input = np.hstack([state_vect_list, initial_vel_vect_list]).T
@@ -2722,7 +2880,7 @@ def calcCovMatrices(mc_traj_list):
 
 
 
-def sampleMCVelocities(traj_list):
+def sampleMCVelocities(traj_list, nominal_bound=False):
     """ Sample the initial velocity of every trajectory within the standard deviation of its direct fit,
         and recompute the orbit. Used for the Monte Carlo uncertainties when the timing is not estimated or
         when the drag-coupled solver is used, as line-of-sight noise perturbations only vary the geometry
@@ -2730,6 +2888,11 @@ def sampleMCVelocities(traj_list):
 
     Arguments:
         traj_list: [list] A list of Trajectory objects.
+
+    Keyword arguments:
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the first positive draw is
+            kept on either side of the escape velocity. False by default, in which case a draw which drops a
+            geocentric orbit below the escape velocity is sampled again.
 
     Return:
         [list] A list of copies of the Trajectory objects, with sampled velocities and orbits.
@@ -2766,7 +2929,7 @@ def sampleMCVelocities(traj_list):
                     traj.rbeg_jd, stations_fixed=(not los_ok), reference_init=los_ok, \
                     v_init_stddev_direct=traj.v_init_stddev, dv_pre_atm=getattr(traj, 'dv_pre_atm', 0.0))
 
-                if (not had_valid_orbit) or (orbit_cand.ra_g is not None):
+                if (not had_valid_orbit) or nominal_bound or (orbit_cand.ra_g is not None):
                     traj_sampled.v_init = v_cand
                     traj_sampled.orbit = orbit_cand
                     break
@@ -2775,6 +2938,55 @@ def sampleMCVelocities(traj_list):
 
 
     return traj_list_sampled
+
+
+
+def sampledVelocityBound(traj, rng):
+    """ Check if a velocity drawn within the standard deviation of the direct fit of the initial velocity
+        of a trajectory, as sampleMCVelocities() draws it, is below the escape velocity.
+
+    Arguments:
+        traj: [Trajectory object] Trajectory with an orbit.
+        rng: [Generator] Random number generator of the draw, apart from the one of the Monte Carlo runs.
+
+    Return:
+        (bound, bound_no_pre_atm):
+            - bound: [bool] True if the drawn velocity is below the escape velocity. Without a valid
+                velocity and standard deviation, or a positive draw, the orbit of the trajectory decides.
+            - bound_no_pre_atm: [bool] The same without the pre-atmospheric velocity correction, which
+                the gate after the Monte Carlo runs may revoke.
+    """
+
+    has_valid_v = (traj.v_init is not None) and np.isfinite(traj.v_init)
+    has_valid_std = (traj.v_init_stddev is not None) and np.isfinite(traj.v_init_stddev) \
+        and (traj.v_init_stddev > 0.0)
+
+    if not (has_valid_v and has_valid_std):
+        return traj.orbit.isBound(), traj.orbit.isBound()
+
+    # Draw a positive velocity
+    v_cand = None
+    for _ in range(10):
+
+        v_draw = traj.v_init + rng.normal(0.0, traj.v_init_stddev)
+        if v_draw > 0.0:
+            v_cand = v_draw
+            break
+
+    if v_cand is None:
+        return traj.orbit.isBound(), traj.orbit.isBound()
+
+    # Compute the orbit with the drawn velocity, with and without the pre-atmospheric correction
+    los_ok = bool(getattr(traj, 'orbit_los_success', traj.los_mini_status))
+    dv_pre_atm = getattr(traj, 'dv_pre_atm', 0.0)
+    bound_list = []
+    for dv in ([dv_pre_atm, 0.0] if dv_pre_atm != 0.0 else [dv_pre_atm]):
+        orbit_cand = calcOrbit(traj.radiant_eci_mini, v_cand, traj.v_avg, traj.state_vect_mini, \
+            traj.rbeg_jd, stations_fixed=(not los_ok), reference_init=los_ok, \
+            v_init_stddev_direct=traj.v_init_stddev, dv_pre_atm=dv)
+        bound_list.append(orbit_cand.isBound())
+
+    return bound_list[0], bound_list[-1]
 
 
 
@@ -2868,6 +3080,12 @@ def trajNoiseGenerator(traj, noise_sigma):
                 ignore_list=obs.ignore_list, magnitudes=obs.magnitudes, fov_beg=obs.fov_beg, \
                 fov_end=obs.fov_end, obs_id=obs.obs_id, comment=obs.comment)
 
+            # Keep the refraction scale and whether the measurements were corrected for the refraction of the
+            #   meteor, so the noisy measurements are not corrected again
+            traj_mc.observations[-1].refraction_scale = getattr(obs, 'refraction_scale', None)
+            traj_mc.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', \
+                False)
+
             
         # Do not show plots or perform additional optimizations
         traj_mc.verbose = False
@@ -2885,7 +3103,8 @@ def trajNoiseGenerator(traj, noise_sigma):
 
 
 
-def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False):
+def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False, nominal_bound=False, \
+    counts=None, sample_rng=None):
     """ Filter out MC computed trajectories and only return successful ones. 
     
     Arguments:
@@ -2896,6 +3115,16 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False):
         geometric_uncert: [bool] If True, all MC runs will be taken to estimate the uncertainty, not just
             the ones with the better cost function value than the pure geometric solution. Use this when
             the lag is not reliable.
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the runs below the escape
+            velocity, which have no geocentric orbit, are kept. False by default, in which case only the
+            runs with a geocentric orbit are kept.
+        counts: [dict] If given, the number of runs which passed the other checks and have an orbit is added
+            to its 'runs' entry, and the number of them below the escape velocity to its 'bound' entry, and
+            without the pre-atmospheric velocity correction to its 'bound_no_pre_atm' entry. None by
+            default.
+        sample_rng: [Generator] If given, a run is counted as below the escape velocity by a velocity drawn
+            within the direct-fit uncertainty of its initial velocity (see sampledVelocityBound()), as the
+            velocities of the runs are sampled later, rather than by its own velocity. None by default.
 
     Returns:
         [list] A filtered list of trajectories.
@@ -2914,11 +3143,30 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False):
     # Reject those solutions for which LoS angle minimization failed
     mc_results = [mc_traj for mc_traj in mc_results if mc_traj.los_mini_status == True]
 
-    # Reject those solutions for which the orbit could not be calculated
-    mc_results = [mc_traj for mc_traj in mc_results if (getattr(mc_traj, 'orbit', None) is not None) \
-        and (mc_traj.orbit.ra_g is not None) and (mc_traj.orbit.dec_g is not None)]
+    # Count the runs below the escape velocity among the ones with an orbit
+    if counts is not None:
+        orbit_runs = [mc_traj for mc_traj in mc_results if getattr(mc_traj, 'orbit', None) is not None]
+        counts['runs'] += len(orbit_runs)
 
-    print("{:d} successful MC runs done...".format(len(mc_results)))
+        if sample_rng is None:
+            bound_list = [(mc_traj.orbit.isBound(), mc_traj.orbit.isBound()) for mc_traj in orbit_runs]
+        else:
+            bound_list = [sampledVelocityBound(mc_traj, sample_rng) for mc_traj in orbit_runs]
+
+        counts['bound'] += sum([int(bound) for bound, _ in bound_list])
+        counts['bound_no_pre_atm'] += sum([int(bound) for _, bound in bound_list])
+
+    # Keep the runs below the escape velocity if the nominal solution is bound to the Earth
+    if nominal_bound:
+        mc_results = [mc_traj for mc_traj in mc_results if (getattr(mc_traj, 'orbit', None) is not None) \
+            and (mc_traj.orbit.isBound() or (mc_traj.orbit.ra_g is not None))]
+
+    # Reject those solutions for which the orbit could not be calculated
+    else:
+        mc_results = [mc_traj for mc_traj in mc_results if (getattr(mc_traj, 'orbit', None) is not None) \
+            and (mc_traj.orbit.ra_g is not None) and (mc_traj.orbit.dec_g is not None)]
+
+    log.info('{} successful MC runs done...'.format(len(mc_results)))
 
     return mc_results
 
@@ -2941,7 +3189,8 @@ def _MCTrajSolve(params):
 
     i, traj, observations = params
 
-    print('Run No.', i + 1)
+    # NOTE: as this is in a spawned or forked child process, no logger is available
+    print('Run No. {}'.format(i + 1))
 
     # Clear nominal solution fields so a failed MC run is never mistaken for a valid clone of traj
     traj.los_mini_status = False
@@ -3049,7 +3298,7 @@ def timingWeightedRun(mc_results, traj):
 
 
 def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1, geometric_uncert=False, \
-    plot_results=True, mc_cores=None, max_runs=None):
+    plot_results=True, mc_cores=None, max_runs=None, cancel_check=None):
     """ Estimates uncertainty in the trajectory solution by doing Monte Carlo runs. The MC runs are done
         in parallel on all available computer cores.
 
@@ -3091,32 +3340,47 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         mc_runs = mc_runs*mc_pick_multiplier
 
 
-    print("Doing", mc_runs, "successful Monte Carlo runs...")
+    log.info("Doing {} successful Monte Carlo runs...".format(mc_runs))
 
 
     # Init the trajectory noise generator
     traj_generator = trajNoiseGenerator(traj, noise_sigma)
 
+    # Keep the runs below the escape velocity if the nominal solution is bound to the Earth
+    nominal_bound = (traj.orbit is not None) and traj.orbit.isBound()
+
+    # The velocities are sampled within their direct-fit uncertainty when the runs only vary the geometry
+    sample_velocities = (not traj.estimate_timing_vel) or (getattr(traj, 'drag_timing_fit', None) is not None)
+
+    # Count the runs below the escape velocity before they are filtered, by a velocity drawn as it is
+    #   sampled later if the velocities are sampled, with a random number generator of its own
+    mc_counts = {'runs': 0, 'bound': 0, 'bound_no_pre_atm': 0}
+    sample_rng = np.random.default_rng(0) if sample_velocities else None
+
     
     # Run the MC solutions
-    results_check_kwagrs = {"timing_res": traj.timing_res, "geometric_uncert": geometric_uncert}
+    results_check_kwagrs = {"timing_res": traj.timing_res, "geometric_uncert": geometric_uncert, \
+        "nominal_bound": nominal_bound, "counts": mc_counts, "sample_rng": sample_rng}
     mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
-        results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs)
+        results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs, \
+        cancel_check=cancel_check)
 
 
     # If there are no MC runs which were successful, recompute using geometric uncertainties
     if len(mc_results) < 2:
-        print("No successful MC runs, computing geometric uncertanties...")
+        log.info("No successful MC runs, computing geometric uncertanties...")
 
         # Run the MC solutions
         geometric_uncert = True
         results_check_kwagrs["geometric_uncert"] = geometric_uncert
+        mc_counts.update(runs=0, bound=0, bound_no_pre_atm=0)
         mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
-            results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs)
+            results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs, \
+            cancel_check=cancel_check)
 
 
     # Add the original trajectory in the Monte Carlo results, if it is the one which has the best length match
-    if traj.orbit.ra_g is not None:
+    if (traj.orbit.ra_g is not None) or nominal_bound:
         mc_results.append(traj)
 
     
@@ -3125,15 +3389,21 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
 
     # Break the function if there are no trajectories to process
     if len(mc_results) < 2:
-        print("!!! Not enough good Monte Carlo runs for uncertainty estimation!")
+        log.warning('!!! Not enough good Monte Carlo runs for uncertaintly estimation!')
         return traj, None
 
 
-    # Choose the run nearest the mean of the runs weighted by their timing residuals
-    best_traj_ind = timingWeightedRun(mc_results, traj)
+    # Choose the run nearest the mean of the runs weighted by their timing residuals, among the runs bound
+    #   to the Earth if the nominal solution is bound, so the chosen run has no heliocentric orbit either
+    if nominal_bound:
+        bound_runs = [mc_traj for mc_traj in mc_results if mc_traj.orbit.isBound()]
+        traj_best = bound_runs[timingWeightedRun(bound_runs, traj)]
 
-    # Choose the best trajectory
-    traj_best = mc_results[best_traj_ind]
+    else:
+        best_traj_ind = timingWeightedRun(mc_results, traj)
+
+        # Choose the best trajectory
+        traj_best = mc_results[best_traj_ind]
 
     # Assign geometric uncertainty flag, if it was changed
     traj_best.geometric_uncert = geometric_uncert
@@ -3143,28 +3413,38 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     traj_best.los_frame = getattr(traj, 'los_frame', None)
 
     # Attach Monte Carlo drag uncertainties and re-evaluate the pre-atmospheric velocity gate
+    pre_atm_revoked = False
     if getattr(traj, 'drag_timing_fit', None) is not None:
-        _updateDragMCResults(traj, traj_best, mc_results)
+        pre_atm_revoked = _updateDragMCResults(traj, traj_best, mc_results)
 
     # Sample the initial velocity within its direct-fit uncertainty when MC runs only vary the geometry
-    if (not traj.estimate_timing_vel) or (getattr(traj, 'drag_timing_fit', None) is not None):
-        mc_results = sampleMCVelocities(mc_results)
+    if sample_velocities:
+        mc_results = sampleMCVelocities(mc_results, nominal_bound=nominal_bound)
 
-    print('Computing uncertainties...')
+    log.info('Computing uncertainties...')
 
     # Calculate the standard deviation of every trajectory parameter
-    uncertainties = calcMCUncertainties(mc_results, traj_best)
+    uncertainties = calcMCUncertainties(mc_results, traj_best, nominal_bound=nominal_bound)
 
-    print('Computing covariance matrices...')
+    # Store the fraction of the runs below the escape velocity, without the pre-atmospheric correction if
+    #   the gate revoked it
+    if mc_counts['runs'] > 0:
+        bound_key = 'bound_no_pre_atm' if pre_atm_revoked else 'bound'
+        uncertainties.bound_fraction = mc_counts[bound_key]/mc_counts['runs']
+
+    log.info('Computing covariance matrices...')
 
     # Calculate orbital and initial state vector covariance matrices (angles in degrees)
-    traj_best.orbit_cov, traj_best.state_vect_cov = calcCovMatrices(mc_results)
+    traj_best.orbit_cov, traj_best.state_vect_cov = calcCovMatrices(mc_results, nominal_bound=nominal_bound)
 
 
     ### PLOT RADIANT SPREAD (Vg color and length stddev) ###
     ##########################################################################################################
 
-    if (traj.orbit is not None) and plot_results:
+    # Plot the spread of the geocentric radiant and the orbit only if the nominal solution has them
+    plot_orbit = (traj.orbit is not None) and (not nominal_bound) and plot_results
+
+    if plot_orbit:
 
         ra_g_list = np.array([traj_temp.orbit.ra_g for traj_temp in mc_results])
         dec_g_list = np.array([traj_temp.orbit.dec_g for traj_temp in mc_results])
@@ -3250,7 +3530,7 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     ### PLOT ORBITAL ELEMENTS SPREAD ###
     ##########################################################################################################
 
-    if (traj.orbit is not None) and plot_results:
+    if plot_orbit:
 
         a_list = np.array([traj_temp.orbit.a for traj_temp in mc_results])
         incl_list = np.array([traj_temp.orbit.i for traj_temp in mc_results])
@@ -3725,6 +4005,9 @@ DRAG_TRAJ_AIR_TOL = 1e-6
 # Default convergence tolerance on incremental station time offsets between coupled passes (s)
 DRAG_TRAJ_DT_TOL = 5e-3
 
+# Convergence tolerance on the largest change of the model speeds between coupled passes (m/s)
+DRAG_TRAJ_DV_TOL = 1.0
+
 # Default maximum number of coupled LoS and drag-timing iterations
 DRAG_TRAJ_MAX_ITER = 4
 
@@ -3791,6 +4074,66 @@ DRAG_TRAJ_DARKFLIGHT_SIGMA = ABLATION_COEFF_CHONDRITE
 
 # Minimum dynamic pressure (Pa) required to report a dynamical K-change episode
 DRAG_TRAJ_CHANGE_MIN_DYN_PRES = 2000.0
+
+# Smallest upper bound of a ramp of ln K where the air thins along the path, which keeps the bounds of the fit
+#   apart
+DRAG_TRAJ_THIN_AIR_RAMP_MIN = 1e-3
+
+
+
+def measurementTypeText(meastype):
+    """ The line of a report which says what the measured coordinates are.
+
+    Arguments:
+        meastype: [int] Type of the measurements, 1 to 4, as in Trajectory.
+
+    Return:
+        [str] The line, ending with a new line.
+    """
+
+    out_str = 'Input measurement type: '
+
+    # Write out measurement type
+    if meastype == 1:
+        out_str += 'Right Ascension for meas1, Declination for meas2, epoch of date\n'
+
+    elif meastype == 2:
+        out_str += 'Azimuth +east of due north for meas1, Elevation angle above the horizon for meas2\n'
+
+    elif meastype == 3:
+        out_str += 'Azimuth +west of due south for meas1, Zenith angle for meas2\n'
+
+    elif meastype == 4:
+        out_str += 'Azimuth +north of due east for meas1, Zenith angle for meas2\n'
+
+    return out_str
+
+
+
+def reportFooter(report_time=None, wmpl_commit=None):
+    """ The last lines of a report: when it was made, and the commit of the WMPL version.
+
+    Keyword arguments:
+        report_time: [datetime] Time at which the report was made. None by default, in which case it is now.
+        wmpl_commit: [str] Commit of the WMPL which computed the solution. None by default, in which case it
+            is the commit of this copy of WMPL, found from the location of the package.
+
+    Return:
+        [str] The lines, each ending with a new line.
+    """
+
+    if report_time is None:
+        report_time = datetime.datetime.now(datetime.timezone.utc)
+
+    out_str = "Report generated by the Western Meteor Physics Library (WMPL) on {:s} UTC\n".format( \
+        str(report_time))
+
+    if wmpl_commit is None:
+        wmpl_commit = wmplGitCommit()
+
+    out_str += "WMPL version commit: {:s}\n".format(wmpl_commit)
+
+    return out_str
 
 
 
@@ -4171,6 +4514,9 @@ class DragTimingFit(object):
             0.0, 1.0)
         self.pen_weights = np.where(self.is_gap_ramp, gap_penalty_factor, 1.0)
 
+        # Limit the growth of ln K where the air thins along the path
+        self.ramp_max = self._thinAirRampLimits()
+
 
         ### Fit the drag model and evaluate final diagnostics ###
 
@@ -4220,7 +4566,12 @@ class DragTimingFit(object):
         self.mc_vel_hi = None
         self.mc_k_lo = None
         self.mc_k_hi = None
+        self.mc_k_lo95 = None
+        self.mc_k_hi95 = None
         self.mc_dlog_k_std = None
+
+        # K of the nominal fit without noise on the length grid, set on the best Monte Carlo run
+        self.nominal_k_grid = None
         self.mc_time_diffs_std = None
 
         # Compute systematic timing and velocity bounds across unobserved gaps
@@ -4273,6 +4624,53 @@ class DragTimingFit(object):
             /np.linalg.norm(eci_grid, axis=1)**3
 
         return rho, g_along, ht_grid
+
+
+
+    def _thinAirRampLimits(self):
+        """ Compute the upper bounds of the ramps of ln K. Past the densest air on the path, as on the
+            ascending part of an Earth-grazer, the air thins along the path. The drag deceleration K*rho*v^2
+            of an ablating body does not grow there, as ablation grows ln K by only sigma*v*dv/3 and the
+            falling dynamic pressure starts no new fragmentation. The growth of ln K across such a ramp is
+            limited to the fall of ln rho across it, which keeps faint picks at the end from blowing K up.
+
+        Return:
+            [ndarray] Upper bound of the increment of ln K of each ramp.
+        """
+
+        ramp_max = np.full(self.n_knots, DRAG_VEL_RAMP_MAX)
+
+        # Find the densest air on the path
+        log_rho = np.log(np.maximum(self.rho, 1e-300))
+        len_densest = float(self.len_grid[np.argmax(log_rho)])
+
+        # Take the fall of ln rho across the ramps which begin after the densest air
+        log_rho_beg = np.interp(self.ramp_beg, self.len_grid, log_rho)
+        log_rho_end = np.interp(self.ramp_beg + self.ramp_len, self.len_grid, log_rho)
+        thin_air = (self.ramp_beg >= len_densest) & (log_rho_end < log_rho_beg)
+
+        ramp_max[thin_air] = np.maximum(log_rho_beg[thin_air] - log_rho_end[thin_air], \
+            DRAG_TRAJ_THIN_AIR_RAMP_MIN)
+
+        return ramp_max
+
+
+
+    def thinAirLimitedRamps(self):
+        """ Find the ramps of ln K whose growth is held at the limit of the thinning air, where the
+            measurements ask for at least as strong a deceleration as the thinning air allows.
+
+        Return:
+            [ndarray] Boolean mask, True for the ramps at the limit.
+        """
+
+        # Fits pickled before the limit was added have no limits
+        ramp_max = getattr(self, 'ramp_max', None)
+        if ramp_max is None:
+            return np.zeros(self.n_knots, dtype=bool)
+
+        # Take the ramps within 1% of their limit, where the fit stops on the bound
+        return (ramp_max < DRAG_VEL_RAMP_MAX) & (self.drag_params[3:] >= 0.99*ramp_max - 1e-4)
 
 
 
@@ -4649,8 +5047,8 @@ class DragTimingFit(object):
         n_total = 3 + n_knots + self.n_free
         lower = np.r_[-np.inf, DRAG_VEL_V_BOUNDS[0], DRAG_VEL_LOG_K_BOUNDS[0], np.zeros(n_knots), \
             np.full(self.n_free, -self.max_toffset)]
-        upper = np.r_[np.inf, DRAG_VEL_V_BOUNDS[1], self.max_log_k0, \
-            np.full(n_knots, DRAG_VEL_RAMP_MAX), np.full(self.n_free, self.max_toffset)]
+        upper = np.r_[np.inf, DRAG_VEL_V_BOUNDS[1], self.max_log_k0, self.ramp_max, \
+            np.full(self.n_free, self.max_toffset)]
 
         # Use the fast warm-start path on Pass 2+ and Monte Carlo runs
         if (params_init is not None) and (len(params_init) == n_total):
@@ -5761,6 +6159,9 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
         traj: [Trajectory object] Nominal solved trajectory.
         traj_best: [Trajectory object] Best Monte Carlo trajectory.
         mc_traj_list: [list] Successful Monte Carlo Trajectory objects (including traj).
+
+    Return:
+        [bool] True if the pre-atmospheric velocity correction was revoked.
     """
 
     ### Attach Monte Carlo ensemble uncertainties on velocity, K and station timings ###
@@ -5783,6 +6184,13 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
             drag_fit.mc_vel_std = np.std(vel_samples, axis=0)
             drag_fit.mc_vel_lo, drag_fit.mc_vel_hi = np.percentile(vel_samples, [15.865, 84.135], axis=0)
             drag_fit.mc_k_lo, drag_fit.mc_k_hi = np.percentile(k_samples, [15.865, 84.135], axis=0)
+            drag_fit.mc_k_lo95, drag_fit.mc_k_hi95 = np.percentile(k_samples, [2.5, 97.5], axis=0)
+
+            # Keep K of the nominal fit, which the report gives, as the best run is chosen by the geometry and
+            #   not by K, so its K may lie at the edge of the Monte Carlo runs
+            nominal_fit = getattr(traj, 'drag_timing_fit', None)
+            if nominal_fit is not None:
+                drag_fit.nominal_k_grid = nominal_fit.ballisticCoeffAtLength(drag_fit.len_grid)
             drag_fit.mc_dlog_k_std = float(np.std(np.log(k_samples[:, -1]/k_samples[:, 0])))
 
             td_list = [t.time_diffs_final for t in mc_traj_list \
@@ -5806,7 +6214,7 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
             revoke = True
 
     if not revoke:
-        return
+        return False
 
     # Revoke dv_pre_atm and recompute affected orbits across the ensemble for consistent MC statistics
     seen = set()
@@ -5829,6 +6237,9 @@ def _updateDragMCResults(traj, traj_best, mc_traj_list):
             t_obj.orbit = calcOrbit(t_obj.radiant_eci_mini, t_obj.v_init, t_obj.v_avg, \
                 t_obj.state_vect_mini, t_obj.rbeg_jd, stations_fixed=(not los_ok), reference_init=los_ok, \
                 v_init_stddev_direct=t_obj.v_init_stddev, dv_pre_atm=0.0)
+
+
+    return True
 
 
 
@@ -6128,6 +6539,22 @@ class Trajectory(object):
     """
 
 
+    @property
+    def log(self):
+        """ The logger this trajectory writes to, resolved from its name.
+
+        A logger is not picklable, deep-copyable or JSON-serialisable, and a Trajectory is all three,
+        so only the name is stored on the instance. Trajectories restored from pickles written before
+        the logger existed have no name either, and fall back to this module's logger.
+
+        Return:
+            [logging.Logger] The logger to use.
+        """
+
+        return logging.getLogger(getattr(self, "logger_name", None) or log.name)
+
+
+
     def __init__(self, jdt_ref, output_dir='.', max_toffset=None, meastype=4, verbose=True, v_init_part=None,\
         v_init_ht=None, estimate_timing_vel=True, monte_carlo=True, mc_runs=None, mc_pick_multiplier=1, \
         mc_noise_std=1.0, geometric_uncert=False, filter_picks=True, calc_orbit=True, show_plots=True, \
@@ -6137,7 +6564,8 @@ class Trajectory(object):
         save_kml=False, kml_measured=False, air_rotation=True, drag_fit_timing=True, \
         pre_atm_correction=True, drag_max_iter=DRAG_TRAJ_MAX_ITER, drag_dt_tol=DRAG_TRAJ_DT_TOL, \
         drag_penalty=1.0, drag_gap_penalty=1.0, drag_n_knots=None, drag_max_k0=DRAG_TRAJ_MAX_K0, \
-        drag_initial_velocity_method='early_decel_from_late_drag', los_fit='huber'):
+        drag_initial_velocity_method='early_decel_from_late_drag', los_fit='huber', l_bfgs_b_cutoff=5, \
+        parentlogger=None, meteor_refraction=True):
         """ Init the Ceplecha trajectory solver.
 
         Arguments:
@@ -6255,8 +6683,38 @@ class Trajectory(object):
                 sandwich covariance (see leastSquaresLine and losFormalUncertainty). 'least_squares' fits
                 signed angles by linear least squares. 'angles' minimizes the weighted sum of absolute angles
                 with Nelder-Mead (see nelderMeadLine).
+            l_bfgs_b_cutoff: [int] Number of stations from which the legacy timing fit uses the L-BFGS-B
+                method. 5 by default.
+            parentlogger: [logging.Logger] Logger of the caller to log to. None by default, in which case
+                this module's logger is used with a single stdout handler attached once. Only the logger name
+                is stored on the instance (resolved via the self.log property) so the logger itself stays out
+                of the instance dictionary for JSON serialization and deep copying, and without rebinding the
+                module global.
+            meteor_refraction: [bool] Raise the measurements, which had the refraction of a star removed, to
+                the refraction of a meteor at its distance, which the first line of the least squares
+                line-of-sight fit gives (see meteorRefraction). The astrometry of a star-calibrated camera
+                removes the refraction of a star from every measurement, by a refraction model or because a
+                plate fitted to the stars without one absorbs it, so every station is corrected. The scale
+                of Bennett's formula is the one the ECSV file gives (ObservedPoints.refraction_scale,
+                CroatianMeteorNetwork/RMS#1239), otherwise the one of the air density at the station's
+                height. Not done by the 'angles' fit. True by default.
 
         """
+
+        # Store only the logger name, using the caller's logger if given or this module's logger otherwise
+        if parentlogger:
+            self.logger_name = parentlogger.name
+
+        else:
+            self.logger_name = log.name
+
+            # Attach a single console handler when logging with this module's logger
+            if not log.handlers:
+                console_handler = logging.StreamHandler(sys.stdout)
+                log_formatter = logging.Formatter()
+                console_handler.setFormatter(log_formatter)
+                log.addHandler(console_handler)
+                log.setLevel(logging.INFO)
 
         # All time data must be given relative to this Julian date
         self.jdt_ref = jdt_ref
@@ -6299,7 +6757,7 @@ class Trajectory(object):
                 self.fixed_time_offsets[station] = float(offset)
                 self.fixed_time_offsets_copy[station] = float(offset)
 
-            print("Fixed timing given:", self.fixed_time_offsets)
+            self.log.info("Fixed timing given: {}".format(self.fixed_time_offsets))
 
             self.estimate_timing_vel = False
 
@@ -6308,6 +6766,8 @@ class Trajectory(object):
         else:
             self.estimate_timing_vel = True
 
+        # Threshold for switching from SLSQP/TNC/None to L-BFGS-B for timing optimisations
+        self.l_bfgs_b_cutoff = l_bfgs_b_cutoff
 
         # Extract the fixed times from the fixed time offsets
         self.fixed_times = fixed_times
@@ -6347,6 +6807,15 @@ class Trajectory(object):
 
         # Cost function of the line-of-sight fit
         self.los_fit = los_fit
+
+        # Correct the measurements once for the refraction of a meteor at its distance
+        self.meteor_refraction = meteor_refraction
+
+        # Version of the solver, and the git commit of WMPL and whether it had local changes, of the code
+        #   which computed the solution, set by run()
+        self.solver_version = None
+        self.wmpl_commit = None
+        self.wmpl_modified = None
 
         # If True, pure geometric uncertainties will be computed and culling of solutions based on cost
         #   function value will not be done
@@ -6632,7 +7101,8 @@ class Trajectory(object):
         # Skip the observation if all points were ignored
         if ignore_list is not None:
             if np.all(ignore_list):
-                print('All points from station {:s} are ignored, not using this station in the solution!'.format(station_id))
+                self.log.info('All points from station {} are ignored, not using this station in the ' \
+                    'solution!'.format(station_id))
 
 
         # Init a new structure which will contain the observed data from the given site
@@ -6741,6 +7211,11 @@ class Trajectory(object):
             station_id=obs.station_id, excluded_time=excluded_time, ignore_list=ignore_list, \
             magnitudes=magnitudes, fov_beg=obs.fov_beg, fov_end=obs.fov_end, obs_id=obs.obs_id, \
             comment=obs.comment, ignore_station=obs.ignore_station, radec_jd=radec_jd)
+
+        # Keep the refraction scale of the station's file, and whether the measurements were already corrected
+        #   for the refraction of the meteor
+        self.observations[-1].refraction_scale = getattr(obs, 'refraction_scale', None)
+        self.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', False)
 
 
 
@@ -7042,8 +7517,9 @@ class Trajectory(object):
 
         # If there are less than 4 points, don't estimate the initial velocity this way!
         if len(all_times) < 4:
-            print('!!! Error, there are less than 4 points for velocity estimation above the given height of {:.2f} km!'.format(bottom_ht/1000))
-            print('Using automated velocity estimation with the sliding fit...')
+            self.log.warning('!!! Error, there are less than 4 points for velocity estimation above the ' \
+                'given height of {:.2f} km!'.format(bottom_ht/1000))
+            self.log.info('Using automated velocity estimation with the sliding fit...')
             return None, None, None
 
         # Take off the length gained from gravity along the path, so the slope is the velocity at the beginning
@@ -7151,7 +7627,8 @@ class Trajectory(object):
             obs.jacchia_fit = np.abs(obs.jacchia_fit)
 
             if self.verbose:
-                print('Jacchia fit params for station:', obs.station_id, ':', obs.jacchia_fit)
+                self.log.info('Jacchia fit params for station: {}: {}'.format(obs.station_id, \
+                    obs.jacchia_fit))
 
 
         # Get the time and lag points from all sites
@@ -7274,9 +7751,8 @@ class Trajectory(object):
             
 
             if self.verbose:
-                print('Initial function evaluation:', timingResiduals(p0, observations, 
-                                                                      self.stations_time_dict, 
-                                                                      weights=weights))
+                self.log.info('Initial function evaluation: {}'.format(timingResiduals(p0, observations, \
+                    self.stations_time_dict, weights=weights)))
 
             # Set bounds for timing to +/- given maximum time offset
             max_toffset = self.max_toffset if _max_toffset is None else _max_toffset
@@ -7287,14 +7763,14 @@ class Trajectory(object):
 
             ### Try different methods of optimization until it is successful ##
 
-            # If there are more than 5 stations, use the advanced L-BFGS-B method by default
-            if len(self.observations) >= 5:
+            # Use L-BFGS-B directly when the station count reaches the cutoff
+            if len(self.observations) >= self.l_bfgs_b_cutoff:
                 methods = [None]
                 opt_list = ['maxiter']
                 maxiter_list = [15000]
 
             else:
-                # If there are less than 5, try faster methods first
+                # If there are less than seven, try faster methods first
                 methods = ['SLSQP', 'TNC', None]
                 opt_list = ['maxiter','maxfun','maxiter']
                 maxiter_list = [1000, None, 15000]
@@ -7314,13 +7790,13 @@ class Trajectory(object):
                     self.timing_res = timing_mini.fun
 
                     if self.verbose:
-                        print('Successful timing optimization with', opt_method)
-                        print("Final function evaluation:", timing_mini.fun)
+                        self.log.info('Successful timing optimization with {}'.format(opt_method))
+                        self.log.info('Final function evaluation: {}'.format(timing_mini.fun))
 
                     break
 
                 else:
-                    print('Unsuccessful timing optimization with', opt_method)
+                    self.log.warning('Unsuccessful timing optimization with {}'.format(opt_method))
 
             ### ###
 
@@ -7414,8 +7890,8 @@ class Trajectory(object):
                         off_obs.ignore_list = np.ones(len(off_obs.time_data), dtype=np.uint8)
 
                         if self.verbose:
-                            print("Station {:s} ignored, its clock is off by more than {:.2f} s".format(\
-                                str(off_obs.station_id), self.max_toffset))
+                            self.log.info("Station {:s} ignored, its clock is off by more than " \
+                                "{:.2f} s".format(str(off_obs.station_id), self.max_toffset))
 
                         return self.estimateTimingAndVelocity(observations, weights, \
                             estimate_timing_vel=estimate_timing_vel)
@@ -7423,9 +7899,10 @@ class Trajectory(object):
 
             if not timing_mini.success:
 
-                print('Timing difference and initial velocity minimization failed with the message:')
-                print(timing_mini.message)
-                print('Try increasing the range of time offsets!')
+                self.log.warning('Timing difference and initial velocity minimization failed with the ' \
+                    'message:')
+                self.log.warning(timing_mini.message)
+                self.log.warning('Try increasing the range of time offsets!')
                 v_init_mini = v_init
 
                 velocity_fit = np.zeros(2)
@@ -7465,7 +7942,8 @@ class Trajectory(object):
                     time_diffs[i] = t_diff_copy
 
                     if self.verbose:
-                        print('STATION ' + str(obs.station_id) + ' TIME OFFSET = ' + str(t_diff_copy) + ' s (fixed offset applied)')
+                        self.log.info('STATION {} TIME OFFSET = {} s (fixed offset applied)'.format( \
+                            str(obs.station_id), str(t_diff_copy)))
 
                 # Otherwise read the estimated offset
                 else:
@@ -7476,7 +7954,8 @@ class Trajectory(object):
                     time_diffs[i] = t_diff
 
                     if self.verbose:
-                        print('STATION ' + str(obs.station_id) + ' TIME OFFSET = ' + str(t_diff) + ' s')
+                        self.log.info('STATION {} TIME OFFSET = {} s'.format(str(obs.station_id), \
+                            str(t_diff)))
 
 
                 # Skip NaN and inf time offsets
@@ -7633,7 +8112,7 @@ class Trajectory(object):
 
 
             if self.verbose:
-                print('ESTIMATED Vinit: {:.2f} +/- {:.2f} m/s'.format(v_init_mini, vel_stddev))
+                self.log.info('ESTIMATED Vinit: {:.2f} +/- {:.2f} m/s'.format(v_init_mini, vel_stddev))
 
             
 
@@ -8228,7 +8707,7 @@ class Trajectory(object):
             date_formatted = ', '.join(map(str, [yyyy, MM, DD, hh, mm, ss]))
             f.write('m->jdt_ref = JulianDate( ' + date_formatted + ');\n')
         
-        print('Measurements dumped into ', os.path.join(dir_path, file_name))
+        self.log.info("Measurements dumped into {}".format(os.path.join(dir_path, file_name)))
 
 
 
@@ -8236,10 +8715,10 @@ class Trajectory(object):
         """ Convert the Trajectory object to a JSON string. """
 
         # Get a list of builtin types
-        try :
+        if sys.version_info.major < 3:
             import __builtin__
             builtin_types = [t for t in __builtin__.__dict__.itervalues() if isinstance(t, type)]
-        except: 
+        else:
             # Python 3.x
             import builtins
             builtin_types = [getattr(builtins, d) for d in dir(builtins) if isinstance(getattr(builtins, d), type)]
@@ -8413,21 +8892,7 @@ class Trajectory(object):
         
         out_str = ''
 
-        out_str += 'Input measurement type: '
-
-        # Write out measurement type
-        if self.meastype == 1:
-            out_str += 'Right Ascension for meas1, Declination for meas2, epoch of date\n'
-
-        elif self.meastype == 2:
-            out_str += 'Azimuth +east of due north for meas1, Elevation angle above the horizon for meas2\n'
-
-        elif self.meastype == 3:
-            out_str += 'Azimuth +west of due south for meas1, Zenith angle for meas2\n'
-
-        elif self.meastype == 4:
-            out_str += 'Azimuth +north of due east for meas1, Zenith angle for meas2\n'
-        
+        out_str += measurementTypeText(self.meastype)
         out_str += "\n"
 
 
@@ -8446,8 +8911,14 @@ class Trajectory(object):
 
 
 
-        out_str += "Reference JD: {:20.12f}\n".format(self.jdt_ref)
-        out_str += "Time: " + str(jd2Date(self.orbit.jd_ref, dt_obj=True)) + " UTC\n"
+        # Write the reference JD, which is t = 0 of all relative times in the report
+        out_str += "Reference JD: {:20.12f} (t = 0 for all relative times in this report)\n".format( \
+            self.jdt_ref)
+        out_str += "Time: " + str(jd2Date(self.jdt_ref, dt_obj=True)) + " UTC\n"
+
+        # Say if the measurements of any station were corrected for the refraction of the meteor
+        if any(getattr(obs, 'meteor_refraction_applied', False) for obs in self.observations):
+            out_str += "Measurements raised from a star's refraction to the meteor's at its distance\n"
 
         out_str += "\n\n"
 
@@ -8535,8 +9006,10 @@ class Trajectory(object):
         out_str += "\n"
 
         if self.orbit is not None:
-            out_str += "Reference point on the trajectory:\n"
-            out_str += "  Time: " + str(jd2Date(self.orbit.jd_ref, dt_obj=True)) + " UTC\n"
+            out_str += "Reference point on the trajectory (epoch of the state vector, radiant and orbit):\n"
+            out_str += "  Time: " + str(jd2Date(self.orbit.jd_ref, dt_obj=True)) \
+                + " UTC (JD {:20.12f}, t = {:.6f} s from the reference JD)\n".format(self.orbit.jd_ref, \
+                86400*(self.orbit.jd_ref - self.jdt_ref))
             out_str += "  Lat      = {:s} deg\n".format(valueFormat("{:>11.6f}", self.orbit.lat_ref, \
                 '{:6.4f}', uncertainties, 'lat_ref', deg=True))
             out_str += "  Lon      = {:s} deg\n".format(valueFormat("{:>11.6f}", self.orbit.lon_ref, \
@@ -8559,8 +9032,8 @@ class Trajectory(object):
             out_str += "\n"
 
 
-            # Write out the orbital covariance matrix
-            if self.state_vect_cov is not None:
+            # Write out the orbital covariance matrix, which an object bound to the Earth does not have
+            if (self.state_vect_cov is not None) and (self.orbit.ra_g is not None):
 
                 out_str += "Orbit covariance matrix:\n"
                 out_str += "             e     ,     q (AU)   ,      Tp (JD) ,   node (deg) ,   peri (deg) ,    i (deg)\n"
@@ -8659,8 +9132,13 @@ class Trajectory(object):
         ######################################################################################################
         if drag_fit is not None:
 
-            k_beg = float(np.exp(drag_fit.log_k_grid[0]))
-            k_end = float(np.exp(drag_fit.log_k_grid[-1]))
+            # Take K of the nominal fit without noise if the Monte Carlo runs kept it
+            k_grid = getattr(drag_fit, 'nominal_k_grid', None)
+            if k_grid is None:
+                k_grid = np.exp(drag_fit.log_k_grid)
+
+            k_beg = float(k_grid[0])
+            k_end = float(k_grid[-1])
             k_ratio = k_end/max(k_beg, 1e-30)
             max_k0 = getattr(drag_fit, 'max_k0', None)
             max_k0_str = "{:.1f} m^2/kg".format(max_k0) if max_k0 is not None else "none"
@@ -8696,8 +9174,12 @@ class Trajectory(object):
                 drag_fit.res_rms_m, drag_fit.res_scale_m, getattr(drag_fit, 'res_tau_int', 1.0))
             out_str += "  Timing RMS      = {:.2f} ms\n".format(1000.0*drag_fit.res_rms_s)
 
-            # Format Monte Carlo 1-sigma bounds on K at the beginning and end when available
-            if (drag_fit.mc_k_lo is not None) and (drag_fit.mc_k_hi is not None):
+            # Format the Monte Carlo 95% range of K at the beginning and the end, or the 1-sigma range of fits
+            #   pickled without it
+            if getattr(drag_fit, 'mc_k_lo95', None) is not None:
+                k_beg_mc = " (MC 95% {:.2e} - {:.2e})".format(drag_fit.mc_k_lo95[0], drag_fit.mc_k_hi95[0])
+                k_end_mc = " (MC 95% {:.2e} - {:.2e})".format(drag_fit.mc_k_lo95[-1], drag_fit.mc_k_hi95[-1])
+            elif (drag_fit.mc_k_lo is not None) and (drag_fit.mc_k_hi is not None):
                 k_beg_mc = " (MC 1 sigma {:.2e} - {:.2e})".format(drag_fit.mc_k_lo[0], drag_fit.mc_k_hi[0])
                 k_end_mc = " (MC 1 sigma {:.2e} - {:.2e})".format(drag_fit.mc_k_lo[-1], drag_fit.mc_k_hi[-1])
             else:
@@ -8709,6 +9191,14 @@ class Trajectory(object):
             out_str += "  End             = {:6.2f} km, {:6.3f} km/s, K = {:.2e} m^2/kg{:s}\n".format( \
                 drag_fit.ht_grid[-1]/1000.0, drag_fit.vel_grid[-1]/1000.0, k_end, k_end_mc)
             out_str += "  K end/beg       = {:.2f}\n".format(k_ratio)
+
+            # Note where the growth of K was held at the limit of the thinning air
+            limited = drag_fit.thinAirLimitedRamps()
+            if np.any(limited):
+                out_str += ("  K growth limit  = reached on {:d} segments ({:.0f} km) where the air thins, " \
+                    + "the deceleration there is held constant\n").format(int(np.sum(limited)), \
+                    np.sum(drag_fit.ramp_len[limited])/1000.0)
+
             out_str += "  Peak dyn. pres. = {:s} at {:.2f} km (v_air = {:.2f} km/s)\n".format( \
                 _formatPressure(peak_p['dyn_pres']), peak_p['ht']/1000.0, peak_p['vel_air']/1000.0)
 
@@ -9039,24 +9529,24 @@ class Trajectory(object):
         if drag_fit is not None:
             out_str += "- The drag fit solves dv/dt = -K*rho*v_air^2 + g_along with non-decreasing K(L) " \
                 + "jointly with station timing offsets.\n"
+            out_str += "- K at the beginning and the end is that of the nominal fit without noise, with the " \
+                + "95% range of the Monte Carlo runs.\n"
+            out_str += "- Where the air thins along the path (ascending Earth-grazers), K may grow only as " \
+                + "much as keeps the drag deceleration from growing. Segments at this limit are listed as " \
+                + "the K growth limit, and K and the speed there are set by the limit, not by the " \
+                + "measurements.\n"
             out_str += "- Terminal dynamic mass uses wmpl.Utils.Physics.ballisticCoeffMass and is reported " \
                 + "only when the meteor decelerates deeply and K is well constrained.\n"
 
-        # Add the wmpl version and the date of the version and the date of the report
+        # Add the date of the report and the commit of the WMPL which computed the solution
         out_str += "\n\n"
-        out_str += "Report generated by the Western Meteor Physics Library (WMPL) on {:s} UTC\n".format(str(datetime.datetime.now(datetime.timezone.utc)))
-
-        if HAS_GITPYTHON:
-            # in the case where WMPL wasn't called from the WMPL home directory, git.Repo() will fail
-            # And in fact, might read version info from a totally different git repo. 
-            try:
-                repo = git.Repo(search_parent_directories=True)
-                out_str += "WMPL version commit: {:s}\n".format(repo.head.object.hexsha)
-                out_str += "WMPL version date: {:s}\n".format(datetime.datetime.fromtimestamp(repo.head.commit.committed_date).strftime('%Y-%m-%d %H:%M:%S'))
-            except Exception:
-                pass
+        out_str += reportFooter(wmpl_commit=getattr(self, 'wmpl_commit', None))
+        solver_version = getattr(self, 'solver_version', None)
+        if solver_version is not None:
+            out_str += "Solver version: {:d} ({:s})\n".format(solver_version, \
+                formatSolverVersion(solver_version))
         if verbose:
-            print(out_str)
+            self.log.info(out_str)
 
         # Save the report to a file
         if save_results:
@@ -10003,7 +10493,7 @@ class Trajectory(object):
                     plt.clf()
                     plt.close()            
             except:
-                print('OSM plots not available')
+                self.log.info('OSM plots not available')
                 pass
         ######################################################################################################
 
@@ -10460,6 +10950,27 @@ class Trajectory(object):
 
 
 
+    def _refreshObservationTimes(self):
+        """ Compute the Julian dates of the points from their times, and, if the dates moved by 1 ms or more,
+            the lines of sight and the positions of the stations in ECI coordinates at those dates, as the
+            second pass of the timing fit moves the times after the geometry was computed.
+
+        Return:
+            [bool] True if the lines of sight and the positions of the stations were computed again.
+        """
+
+        # Find the largest move of the dates (s)
+        jd_shift = max(86400*np.max(np.abs(obs.JD_data - (self.jdt_ref + obs.time_data/86400.0)), \
+            initial=0.0) for obs in self.observations)
+
+        geometry = jd_shift >= 1e-3
+        for obs in self.observations:
+            obs.updateJulianDates(self.jdt_ref, geometry=geometry)
+
+        return geometry
+
+
+
     def _normalizeTimes(self):
         """ Shift all observation times so the earliest used point starts at 0 s, updating jdt_ref,
             meastype 1 RA/Dec measurements and t_ref_station.
@@ -10522,8 +11033,9 @@ class Trajectory(object):
 
                 plane_intersection = PlaneIntersection(obs1, obs2)
                 if self.verbose:
-                    print('Convergence angle between stations', obs1.station_id, 'and', obs2.station_id)
-                    print(' Q =', np.degrees(plane_intersection.conv_angle), 'deg')
+                    self.log.info("Convergence angle between stations {} and {}".format( \
+                        obs1.station_id, obs2.station_id))
+                    self.log.info(" Q = {} deg".format(np.degrees(plane_intersection.conv_angle)))
 
                 self.intersection_list.append(plane_intersection)
 
@@ -10538,7 +11050,7 @@ class Trajectory(object):
         self.radiant_eq = eci2RaDec(self.avg_radiant)
 
         if self.verbose:
-            print('Multi-Track Weighted IP radiant:', np.degrees(self.radiant_eq))
+            self.log.info("Multi-Track Weighted IP radiant: {}".format(np.degrees(self.radiant_eq)))
 
 
         ### Select seed line and compute station weights ###
@@ -10546,7 +11058,8 @@ class Trajectory(object):
         # Choose the pair with the largest convergence angle as the LoS seed
         self.best_conv_inter = max(self.intersection_list, key=attrgetter('conv_angle'))
         if self.verbose:
-            print('Best Convergence Angle IP radiant:', np.degrees(self.best_conv_inter.radiant_eq))
+            self.log.info("Best Convergence Angle IP radiant: {}".format( \
+                np.degrees(self.best_conv_inter.radiant_eq)))
 
         # Place the initial state vector at the beginning of the meteor along the seed line
         self.state_vect = moveStateVector(self.best_conv_inter.cpa_eci, self.best_conv_inter.radiant_eci, \
@@ -10569,10 +11082,10 @@ class Trajectory(object):
             obs.weight = w
 
         if self.verbose:
-            print('LoS statistical weights:')
+            self.log.info("LoS statistical weights:")
             for obs in self.observations:
-                print("{:>12s}, {:.3f}".format(obs.station_id, obs.weight))
-            print('Intersecting planes solution:', self.state_vect)
+                self.log.info("{:>12s}, {:.3f}".format(obs.station_id, obs.weight))
+            self.log.info("Intersecting planes solution: {}".format(self.state_vect))
 
         return weights
 
@@ -10587,16 +11100,72 @@ class Trajectory(object):
 
         los_fit = getattr(self, 'los_fit', 'huber')
 
+        # Correct the lines of sight for the refraction of the meteor with the first line, also for a
+        #   trajectory saved before the option existed
+        options = {}
+        if getattr(self, 'meteor_refraction', True):
+            options['refraction'] = self.correctMeteorRefraction
+
         if los_fit == 'least_squares':
-            return leastSquaresLine, {'loss': 'linear'}
+            return leastSquaresLine, dict(options, loss='linear')
 
         elif los_fit == 'huber':
-            return leastSquaresLine, {'loss': 'huber'}
+            return leastSquaresLine, dict(options, loss='huber')
 
         elif los_fit != 'angles':
-            print("Unknown line-of-sight fit '{:s}', fitting the angles".format(str(los_fit)))
+            self.log.warning("Unknown line-of-sight fit '{:s}', fitting the angles".format(str(los_fit)))
 
         return nelderMeadLine, {}
+
+
+
+    def correctMeteorRefraction(self, params):
+        """ Correct the measurements of all stations once for the refraction of a meteor at its distance (see
+            meteorRefraction), with the distances along the lines of sight to the given line. Every station
+            had the refraction of a star removed, by a refraction model or absorbed by a plate fitted to the
+            stars without one. The scale of Bennett's formula is the one the file of the station gives
+            (ObservedPoints.refraction_scale), otherwise the one of the station's height. The input
+            measurements are corrected too, and each observation remembers it
+            (ObservedPoints.meteor_refraction_applied), so the observations rebuilt from them after a timing
+            update, the Monte Carlo runs and a saved trajectory solved again keep the correction, while a
+            station added later is corrected.
+
+        Arguments:
+            params: [ndarray] Line (ECI state vector and radiant vector joined).
+
+        Return:
+            [bool] True if any measurements were corrected now, False if they all already were.
+        """
+
+        corrected = False
+        for obs in self.observations:
+
+            # Leave the measurements already corrected, e.g. those of a saved trajectory solved again
+            if getattr(obs, 'meteor_refraction_applied', False):
+                continue
+
+            los_cpa, _, _ = findClosestPoints_vect(obs.stat_eci_los, obs.meas_eci_los, params[:3], params[3:])
+            obs.elev_data = obs.elev_data + meteorRefraction(obs.elev_data, \
+                np.linalg.norm(los_cpa - obs.stat_eci_los, axis=1), obs.ele, \
+                scale=getattr(obs, 'refraction_scale', None))
+
+            # Keep the input measurements in their type, the R.A./Dec. at the times they were computed at, or
+            #   at the reference time of the trajectory as _normalizeTimes encodes them
+            if self.meastype == 1:
+                radec_jd = getattr(obs, 'radec_jd', None)
+                jds = radec_jd if (radec_jd is not None) else np.full(len(obs.elev_data), self.jdt_ref)
+                obs.meas1, obs.meas2 = altAz2RADec_vect(obs.azim_data, obs.elev_data, jds, obs.lat, obs.lon)
+            else:
+                obs.meas2 = obs.elev_data if (self.meastype == 2) else np.pi/2 - obs.elev_data
+
+            obs.calcEquatorial()
+            obs.calcECI()
+            obs.plane_N = obs.planeFit()
+
+            obs.meteor_refraction_applied = True
+            corrected = True
+
+        return corrected
 
 
 
@@ -10632,14 +11201,14 @@ class Trajectory(object):
         """
 
         if self.verbose:
-            print('Minimizing angle deviations...')
+            self.log.info("Minimizing angle deviations...")
 
             # Print the initial angular cost before minimization
             angle_sum = angleSumMeasurements2Line(self.observations, self.state_vect, \
                 self.best_conv_inter.radiant_eci, weights=weights, gravity=use_gravity, \
                 gravity_factor=self.gravity_factor, v0z=self.v0z, r0=self.gravity_r0, \
                 gravity_vel=self.gravity_vel, air_rotation=self.air_rotation)
-            print('Initial angle sum:', angle_sum)
+            self.log.info("Initial angle sum: {}".format(angle_sum))
 
         # Seed minimization from the best-convergence intersecting planes solution
         p0 = np.r_[self.state_vect, self.best_conv_inter.radiant_eci]
@@ -10679,8 +11248,8 @@ class Trajectory(object):
         if stateVectorDiverged(minimize_solution.x[:3], self.state_vect):
 
             if self.verbose:
-                print('WARNING! Unbounded state vector optimization failed!')
-                print('Trying bounded minimization to +/-10% of state vector position.')
+                self.log.warning("WARNING! Unbounded state vector optimization failed!")
+                self.log.info("Trying bounded minimization to +/-10% of state vector position.")
 
             bounds = [sorted([0.9*val, 1.1*val]) for val in self.state_vect] \
                 + [sorted([0.75*val, 1.25*val]) for val in self.best_conv_inter.radiant_eci]
@@ -10694,11 +11263,11 @@ class Trajectory(object):
                 minimize_solution = unbounded_solution
 
         if self.verbose:
-            print('Minimization info:')
-            print(' Message:', minimize_solution.message)
-            print(' Iterations:', minimize_solution.nit)
-            print(' Success:', minimize_solution.success)
-            print(' Final function value:', minimize_solution.fun)
+            self.log.info("Minimization info:")
+            self.log.info(" Message: {}".format(minimize_solution.message))
+            self.log.info(" Iterations: {}".format(minimize_solution.nit))
+            self.log.info(" Success: {}".format(minimize_solution.success))
+            self.log.info(" Final function value: {}".format(minimize_solution.fun))
 
         # Keep the formal covariance from the least squares line-of-sight fit when available
         self.los_covariance = getattr(minimize_solution, 'covariance', None)
@@ -10714,13 +11283,14 @@ class Trajectory(object):
             self.radiant_eq_mini = eci2RaDec(self.radiant_eci_mini)
 
             if self.verbose:
-                print('Position and radiant LMS solution:')
-                print(' State vector:', self.state_vect_mini)
-                print(' Ra', np.degrees(self.radiant_eq_mini[0]), 'Dec:', np.degrees(self.radiant_eq_mini[1]))
+                self.log.info("Position and radiant LMS solution:")
+                self.log.info(" State vector: {}".format(self.state_vect_mini))
+                self.log.info(" Ra {} Dec: {}".format( \
+                    np.degrees(self.radiant_eq_mini[0]), np.degrees(self.radiant_eq_mini[1])))
 
         else:
             if self.verbose:
-                print('Angle minimization failed altogether!')
+                self.log.warning("Angle minimization failed altogether!")
 
             self.radiant_eci_mini = vectNorm(self.best_conv_inter.radiant_eci)
             self.radiant_eq_mini = eci2RaDec(self.radiant_eci_mini)
@@ -10852,7 +11422,7 @@ class Trajectory(object):
 
         except ValueError as err:
             if self.verbose:
-                print("Drag timing fit failed: {:s}".format(str(err)))
+                self.log.info("Drag timing fit failed: {:s}".format(str(err)))
             return False, None, np.zeros(len(self.observations)), 0.0, 0.0, [0.0, 0.0]
 
 
@@ -10926,8 +11496,8 @@ class Trajectory(object):
                         off_obs.ignore_station = True
                         off_obs.ignore_list = np.ones(len(off_obs.time_data), dtype=np.uint8)
                         if self.verbose:
-                            print("Station {:s} ignored, its clock is off by more than {:.2f} s".format( \
-                                str(off_obs.station_id), self.max_toffset))
+                            self.log.info("Station {:s} ignored, its clock is off by more than " \
+                                "{:.2f} s".format(str(off_obs.station_id), self.max_toffset))
                         return self.estimateDragTiming(weights, drop_grid_func=drop_grid_func, \
                             penalty=penalty, gap_penalty_factor=gap_penalty_factor, n_knots=n_knots, \
                             check_clock_outliers=True, max_k0=max_k0, zero_drag_frac=zero_drag_frac)
@@ -10939,7 +11509,7 @@ class Trajectory(object):
         for obs, t_diff in zip(self.observations, time_diffs):
 
             if self.verbose and self.estimate_timing_vel:
-                print("STATION {:s} TIME OFFSET = {:.6f} s".format(str(obs.station_id), t_diff))
+                self.log.info("STATION {:s} TIME OFFSET = {:.6f} s".format(str(obs.station_id), t_diff))
 
             if np.isnan(t_diff) or np.isinf(t_diff):
                 continue
@@ -11151,10 +11721,14 @@ class Trajectory(object):
 
         ### Iterate coupled line-of-sight and drag-timing passes ###
 
-        # Cap MC runs to 2 passes (straight and gravity) since clocks are already aligned
+        # Cap MC runs to 2 passes since clocks are already aligned
         n_passes = 2 if _mc_run else max_iter
         drag_fit = None
         dt_step = np.zeros(len(self.observations), dtype=np.float64)
+
+        # Drop MC runs by gravity from their first pass with the speeds of the nominal solution, so that a run
+        #   without noise reproduces the nominal fit instead of refitting the clocks on the straight line
+        mc_gravity = _mc_run and (prev_drag is not None) and (self.gravity_vel is not None)
 
         for it in range(n_passes):
 
@@ -11162,9 +11736,9 @@ class Trajectory(object):
             if (it > 0) and (np.max(np.abs(dt_step)) > 0.0):
                 self._reinitObservations(weights=weights, incident_angles=self.incident_angles)
 
-            use_gravity = (it > 0) and self.gravity_correction
+            use_gravity = ((it > 0) or mc_gravity) and self.gravity_correction
 
-            # Update gravity drop reference point and vertical entry speed on Pass 2+
+            # Update gravity drop reference point and vertical entry speed when the drop is applied
             if use_gravity and (self.gravity_vel is not None):
                 eci0, self.gravity_r0 = gravityDropReference(self.observations, self.state_vect_mini, \
                     self.radiant_eci_mini, v_init=self.v_init)
@@ -11193,16 +11767,18 @@ class Trajectory(object):
 
             # Build gravity drop evaluator along the length grid when gravity is active
             drop_func = None
-            if use_gravity and (self.gravity_vel is not None) and (drag_fit is not None):
+            drop_fit = drag_fit if (drag_fit is not None) else (prev_drag if mc_gravity else None)
+            if use_gravity and (self.gravity_vel is not None) and (drop_fit is not None):
                 t0_drop = dropTimeOrigin(self.observations)
                 eci0_drop = gravityDropOrigin(self.observations, self.state_vect_mini, \
                     self.radiant_eci_mini, self.gravity_vel, t0_drop)
-                prev_fit = drag_fit
+                prev_fit = drop_fit
                 drop_func = lambda lg, pf=prev_fit, e0=eci0_drop, t0=t0_drop: gravityDropVectors(e0, \
                     self.radiant_eci_mini, pf.timeAtLength(lg) - t0, self.gravity_vel, t0, \
                     self.gravity_factor, air_rotation=getattr(self, 'air_rotation', True))
 
             # Fit the physical drag model and free station timing offsets jointly
+            prev_pass_fit = drag_fit
             success, drag_fit, dt_step, v_init, v_init_std, vel_fit = self.estimateDragTiming(weights, \
                 drop_grid_func=drop_func, penalty=penalty, gap_penalty_factor=gap_penalty_factor, \
                 n_knots=n_knots, check_clock_outliers=((it == 0) and (not _mc_run)), \
@@ -11212,7 +11788,7 @@ class Trajectory(object):
             self.timing_minimization_successful = success
             if not success:
                 if self.verbose:
-                    print("Unable to minimize drag-coupled timing")
+                    self.log.info("Unable to minimize drag-coupled timing")
                 return False
 
             # Accumulate station timing offsets and store updated velocity parameters
@@ -11242,9 +11818,16 @@ class Trajectory(object):
             if numStationsNotIgnored(self.observations) < 2:
                 return False
 
-            # Stop once the required passes have run and incremental clock shifts have converged
+            # Compute the largest change of the model speeds since the previous pass, if there was one
+            dv_step = 0.0
+            if prev_pass_fit is not None:
+                dv_step = float(np.max(np.abs(drag_fit.vel_grid \
+                    - prev_pass_fit.velocityAtLength(drag_fit.len_grid))))
+
+            # Stop once the required passes have run and the clock shifts and the speeds have converged, as
+            #   the gravity drop of a pass takes the speeds of the previous one
             min_passes = 2 if (self.gravity_correction or self.estimate_timing_vel) else 1
-            if (it + 1 >= min_passes) and (np.max(np.abs(dt_step)) < dt_tol):
+            if (it + 1 >= min_passes) and (np.max(np.abs(dt_step)) < dt_tol) and (dv_step < DRAG_TRAJ_DV_TOL):
                 break
 
 
@@ -11322,21 +11905,24 @@ class Trajectory(object):
 
             if picks_rejected:
                 if self.verbose:
-                    print()
-                    print("---------------------------------------------------------------------------------")
-                    print("Updating the solution after rejecting", picks_rejected, "bad picks...")
-                    print("---------------------------------------------------------------------------------")
+                    self.log.info("")
+                    self.log.info( \
+                        "---------------------------------------------------------------------------------")
+                    self.log.info("Updating the solution after rejecting {} bad picks...".format( \
+                        picks_rejected))
+                    self.log.info( \
+                        "---------------------------------------------------------------------------------")
                 self._reinitObservations()
                 return self._runDragCoupledCore(_rerun_bad_picks=True, _mc_run=False, _orig_obs=None)
 
             elif self.verbose:
-                print("All picks are within {:.1f} sigma...".format(self.reject_n_sigma_outliers))
+                self.log.info("All picks are within {:.1f} sigma...".format(self.reject_n_sigma_outliers))
 
         return True
 
 
 
-    def _finishRun(self, _mc_run=False):
+    def _finishRun(self, _mc_run=False, mc_cancel_check=None):
         """ Compute the orbit (with optional pre-atmospheric air-column drag correction), run Monte Carlo
             uncertainties, save reports/pickles/KML/plots and return the final trajectory.
 
@@ -11375,7 +11961,7 @@ class Trajectory(object):
                 dv_pre_atm=self.dv_pre_atm)
 
             if self.verbose:
-                print(self.orbit.__repr__(v_init_ht=self.v_init_ht))
+                self.log.info(self.orbit.__repr__(v_init_ht=self.v_init_ht))
 
 
         ######################################################################################################
@@ -11392,7 +11978,7 @@ class Trajectory(object):
             traj_best, uncertainties = monteCarloTrajectory(self, mc_runs=self.mc_runs, \
                 mc_pick_multiplier=self.mc_pick_multiplier, noise_sigma=self.mc_noise_std, \
                 geometric_uncert=self.geometric_uncert, plot_results=self.save_results, \
-                mc_cores=self.mc_cores, max_runs=self.mc_runs_max)
+                mc_cores=self.mc_cores, max_runs=self.mc_runs_max, cancel_check=mc_cancel_check)
 
 
             ### Save uncertainties to the trajectory object ###
@@ -11445,7 +12031,7 @@ class Trajectory(object):
                 if self.save_results:
 
                     if self.verbose:
-                        print('Saving Monte Carlo results...')
+                        self.log.info("Saving Monte Carlo results...")
 
                     # Save the picked trajectory structure with Monte Carlo points
                     savePickle(traj_best, mc_output_dir, mc_file_name + '_trajectory.pickle')
@@ -11465,7 +12051,7 @@ class Trajectory(object):
             if self.save_results:
 
                 if self.verbose:
-                    print('Saving results with original picks...')
+                    self.log.info("Saving results with original picks...")
 
                 # Save the picked trajectory structure with original points
                 savePickle(self, self.output_dir, self.file_name + '_trajectory.pickle')
@@ -11483,7 +12069,7 @@ class Trajectory(object):
                             measured=getattr(self, 'kml_measured', False))
 
                     except Exception as e:
-                        print("WARNING: The 3D KML could not be saved: {:s}".format(repr(e)))
+                        self.log.warning("WARNING: The 3D KML could not be saved: {:s}".format(repr(e)))
 
 
             # Save and show plots
@@ -11641,8 +12227,8 @@ class Trajectory(object):
 
 
 
-    def run(self, _rerun_timing=False, _rerun_bad_picks=False, _mc_run=False, _orig_obs=None, 
-        _prev_toffsets=None):
+    def run(self, _rerun_timing=False, _rerun_bad_picks=False, _mc_run=False, _orig_obs=None, \
+        _prev_toffsets=None, mc_cancel_check=None):
         """ Estimate the trajectory from the given input points. 
         
         Keyword arguments (internal flags, DO NOT SPECIFY MANUALLY!):
@@ -11665,10 +12251,17 @@ class Trajectory(object):
 
         """
 
+        # Record the version of the code which computes this solution
+        wmpl_git = wmplGitInfo()
+        self.solver_version = SOLVER_VERSION
+        self.wmpl_commit = wmpl_git['commit'] or "unknown"
+        self.wmpl_modified = wmpl_git['dirty']
+
         # Make sure there are at least 2 stations
         if numStationsNotIgnored(self.observations) < 2:
             
-            print('At least 2 sets of measurements from 2 stations are needed to estimate the trajectory!')
+            self.log.info('At least 2 sets of measurements from 2 stations are needed to estimate the ' \
+                'trajectory!')
 
             return None
 
@@ -11695,7 +12288,7 @@ class Trajectory(object):
         if getattr(self, 'drag_fit_timing', False) and (not _rerun_timing) and (not _rerun_bad_picks):
             if not self._runDragCoupledCore(_mc_run=_mc_run, _orig_obs=_orig_obs):
                 return None
-            return self._finishRun(_mc_run=_mc_run)
+            return self._finishRun(_mc_run=_mc_run, mc_cancel_check=mc_cancel_check)
 
 
         # Shift earliest observation to t = 0 and update reference JD
@@ -11732,7 +12325,7 @@ class Trajectory(object):
 
 
         if self.verbose and self.estimate_timing_vel:
-            print('Estimating initial velocity and timing differences...')
+            self.log.info('Estimating initial velocity and timing differences...')
 
 
 
@@ -11782,6 +12375,10 @@ class Trajectory(object):
             # Calculate lag
             self.calcLag(self.observations)
             
+        if self.verbose:
+            self.log.info('timing data entering optimisation')
+            for obs in self.observations:
+                self.log.info('{}: {}'.format(obs.station_id, obs.time_data))
 
         # Estimate the timing difference between stations and the initial velocity and update the time
         (
@@ -11791,7 +12388,7 @@ class Trajectory(object):
             self.v_init_stddev,
             self.time_diffs, 
             self.observations 
-        ) = self.estimateTimingAndVelocity(
+        ) = self.estimateTimingAndVelocity( \
             self.observations, 
             weights,
             estimate_timing_vel=self.estimate_timing_vel
@@ -11800,7 +12397,7 @@ class Trajectory(object):
 
         # If estimating the timing failed, skip any further steps
         if not self.timing_minimization_successful:
-            print('unable to minimise timing')
+            self.log.warning('unable to minimise timing')
             return None
 
 
@@ -11855,10 +12452,10 @@ class Trajectory(object):
                 self.observations = []
 
                 if self.verbose:
-                    print()
-                    print("---------------------------------------------------------------------------------")
-                    print("Updating the solution after the timing estimation...")
-                    print("---------------------------------------------------------------------------------")
+                    self.log.info("")
+                    self.log.info("---------------------------------------------------------------------------------")
+                    self.log.info("Updating the solution after the timing estimation...")
+                    self.log.info("---------------------------------------------------------------------------------")
 
                 # Reinitialize the observations with proper timing
                 for obs in temp_observations:
@@ -11905,6 +12502,18 @@ class Trajectory(object):
             for obs, obs_noise in zip(self.observations, self.obs_noisy):
                 obs.time_data = np.copy(obs_noise.time_data)
 
+
+        # Compute the geometry at the times moved by the second pass of the timing fit, and the lengths and
+        #   the lag on it
+        if self._refreshObservationTimes():
+
+            self.calcVelocity(self.state_vect_mini, self.radiant_eci_mini, self.observations, weights, \
+                gravity=self.gravity_correction)
+
+            if self.velocity_fit is not None:
+                for obs in self.observations:
+                    obs.lag = obs.state_vect_dist - self.gravityLengthAlongPath(self.observations, \
+                        obs.time_data) - lineFunc(obs.time_data, *self.velocity_fit)
 
 
         # If the stations have no time overlap at all, skip further computations
@@ -12003,10 +12612,11 @@ class Trajectory(object):
                     self.observations = []
 
                     if self.verbose:
-                        print()
-                        print("---------------------------------------------------------------------------------")
-                        print("Updating the solution after rejecting", picks_rejected, "bad picks...")
-                        print("---------------------------------------------------------------------------------")
+                        self.log.info("")
+                        self.log.info("---------------------------------------------------------------------------------")
+                        self.log.info("Updating the solution after rejecting {} bad picks...".format( \
+                            picks_rejected))
+                        self.log.info("---------------------------------------------------------------------------------")
 
                     # Reinitialize the observations without the bad picks
                     for obs in temp_observations:
@@ -12019,7 +12629,8 @@ class Trajectory(object):
 
                 else:
                     if self.verbose:
-                        print("All picks are within {:.1f} sigma...".format(self.reject_n_sigma_outliers))
+                        self.log.info("All picks are within {:.1f} sigma...".format( \
+                            self.reject_n_sigma_outliers))
 
 
             else:
@@ -12033,7 +12644,7 @@ class Trajectory(object):
         if not self.timing_minimization_successful:
             return None
 
-        return self._finishRun(_mc_run=_mc_run)
+        return self._finishRun(_mc_run=_mc_run, mc_cancel_check=mc_cancel_check)
 
 
 
@@ -12121,6 +12732,12 @@ if __name__ == "__main__":
 
     ###
 
+    console_handler = logging.StreamHandler(sys.stdout)
+    log_formatter = logging.Formatter()
+    console_handler.setFormatter(log_formatter)
+    log.addHandler(console_handler)
+    log.setLevel(logging.INFO)
+
 
     # Init new trajectory solving
     traj_solve = Trajectory(jdt_ref, meastype=meastype, save_results=False, monte_carlo=False, show_plots=False)
@@ -12140,5 +12757,5 @@ if __name__ == "__main__":
     fig_pickle_dict = traj_solve.savePlots(None, None, show_plots=False, ret_figs=True)
 
     for key in fig_pickle_dict:
-        print(key)
+        log.info(str(key))
         fig = pickle.loads(fig_pickle_dict[key])
