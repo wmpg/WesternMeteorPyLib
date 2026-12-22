@@ -2418,7 +2418,7 @@ p, li { white-space: pre-wrap; }
      </property>
      <property name="text">
       <string>Show individual 
-LCs</string>
+fragments</string>
      </property>
     </widget>
    </widget>

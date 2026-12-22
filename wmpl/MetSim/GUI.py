@@ -63,6 +63,10 @@ LEGEND_TEXT_SIZE  = 8
 # Fragmentation file
 FRAG_FILE_NAME = "metsim_fragmentation.txt"
 
+# Colors of the fragments made by the fragmentation entries, and the line styles after all colors are used
+FRAGMENT_COLORS = ['#1b9e77', '#d95f02', '#7570b3', '#e7298a', '#66a61e', '#e6ab02', '#a6761d', '#0072b2']
+FRAGMENT_LINE_STYLES = ['solid', 'dashdot', (0, (1, 1))]
+
 # Simulation output file name
 SIM_RESULTS_CSV = "metsim_results.csv"
 
@@ -137,6 +141,11 @@ class SimulationResults(object):
                     frag_entry.main_tau = np.array(frag_entry.main_tau_over_lum)\
                                             /np.array(frag_entry.main_luminosity)
 
+                    # Convert the motion and the mass of the leading fragment to arrays
+                    for name in ('time', 'length', 'frag_height', 'vel', 'mass'):
+                        setattr(frag_entry, 'main_' + name + '_data', \
+                            np.array(getattr(frag_entry, 'main_' + name + '_data')))
+
 
                 # Compute values for the grains
                 if len(frag_entry.grains_time_data):
@@ -178,6 +187,13 @@ class SimulationResults(object):
                 setattr(self, name + '_length_arr', getattr(self, name + '_length_arr') \
                     + self.v_rotation*self.time_arr)
                 setattr(self, name + '_vel_arr', getattr(self, name + '_vel_arr') + self.v_rotation)
+
+            # Do the same for the fragments of the fragmentation entries
+            for frag_entry in self.const.fragmentation_entries:
+                if len(frag_entry.main_height_data):
+                    frag_entry.main_length_data = frag_entry.main_length_data \
+                        + self.v_rotation*frag_entry.main_time_data
+                    frag_entry.main_vel_data = frag_entry.main_vel_data + self.v_rotation
 
 
     def writeCSV(self, dir_path, file_name):
@@ -756,6 +772,12 @@ class FragmentationEntry(object):
 
         # Absolute magnitude (will be computed after the simulation)
         self.main_abs_mag = []
+
+        # Length, height, speed and mass of the leading fragment of the entry
+        self.main_length_data = []
+        self.main_frag_height_data = []
+        self.main_vel_data = []
+        self.main_mass_data = []
 
         # Luminous efficiency of the main parent divided by luminosity
         self.main_tau_over_lum = []
@@ -1751,6 +1773,121 @@ def fitResiduals(params, fit_input_data, param_string, const_original, traj, min
 # Modify the residuals function so that it takes a list of arguments
 def fitResidualsListArguments(params, *args, **kwargs):
     return [fitResiduals(param_line, *args, **kwargs) for param_line in params]
+
+
+
+def fragmentPlotStyles(frag_entries):
+    """ Choose the color, the line style and the label of the fragments made by every F and EF entry, and give
+        the dust and the grains of the other entries the color of the fragments they are released from.
+
+    Arguments:
+        frag_entries: [list] FragmentationEntry objects.
+
+    Return:
+        [list] A tuple of the color, the line style and the label for every entry. The color of an entry of
+            the main fragment which does not make F or EF fragments is None. The label is the name of the
+            fragments, or the type and the number of the entry among the entries of its type if there is no
+            name, and None if the entry makes no fragments.
+    """
+
+    styles = []
+    n_fragments = 0
+    n_type = {'F': 0, 'EF': 0}
+
+    # Choose the styles of the fragments
+    for frag_entry in frag_entries:
+
+        if frag_entry.frag_type not in n_type:
+            styles.append((None, None, None))
+            continue
+
+        n_type[frag_entry.frag_type] += 1
+
+        label = getattr(frag_entry, 'name', None)
+        if label is None:
+            label = "{:s}{:d}".format(frag_entry.frag_type, n_type[frag_entry.frag_type])
+
+        # Change the line style after all colors are used
+        style_index = (n_fragments//len(FRAGMENT_COLORS))%len(FRAGMENT_LINE_STYLES)
+        styles.append((FRAGMENT_COLORS[n_fragments%len(FRAGMENT_COLORS)], FRAGMENT_LINE_STYLES[style_index], \
+            label))
+
+        n_fragments += 1
+
+
+    # Take the color of the parent for the entries which are applied to fragments and do not make new ones
+    for i, frag_entry in enumerate(frag_entries):
+
+        parent = getattr(frag_entry, 'parent', None)
+
+        if (styles[i][2] is None) and (parent is not None):
+            for frag_entry_parent, style in zip(frag_entries, styles):
+                if (style[2] is not None) and (getattr(frag_entry_parent, 'name', None) == parent):
+                    styles[i] = (style[0], None, None)
+                    break
+
+
+    return styles
+
+
+
+def plotFragments(ax, frag_entries, dataFunc, label=True):
+    """ Plot a line for the fragments of every F and EF entry, and write the label of the fragments at the end
+        of the line. The limits of the plot are not changed.
+
+    Arguments:
+        ax: [Axis object] Plot with the limits already set.
+        frag_entries: [list] FragmentationEntry objects from the simulation results.
+        dataFunc: [function] Returns arrays of X and Y values for the given entry.
+
+    Keyword arguments:
+        label: [bool] Write the labels. True by default.
+    """
+
+    x_lim, y_lim = ax.get_xlim(), ax.get_ylim()
+
+    for frag_entry, (color, line_style, frag_label) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
+
+        # Skip the entries which made no fragments
+        if (frag_label is None) or (not len(frag_entry.main_height_data)):
+            continue
+
+        x, y = dataFunc(frag_entry)
+        ax.plot(x, y, color=color, linestyle=line_style, linewidth=1, alpha=0.8)
+
+        # Write the label at the last point inside the plot
+        inside = (x > min(x_lim)) & (x < max(x_lim)) & (y > min(y_lim)) & (y < max(y_lim))
+        if label and np.any(inside):
+            index = np.where(inside)[0][-1]
+            ax.text(x[index], y[index], frag_label, color=color, size=LEGEND_TEXT_SIZE, va='top', \
+                clip_on=True)
+
+    ax.set_xlim(x_lim)
+    ax.set_ylim(y_lim)
+
+
+
+def plotFragmentGrains(ax, frag_entries, dataFunc):
+    """ Plot a dashed line for the grains of every fragmentation entry, in the color of the fragments they are
+        released from. The grains released from the main fragment are red. The limits of the plot are not
+        changed.
+
+    Arguments:
+        ax: [Axis object] Plot with the limits already set.
+        frag_entries: [list] FragmentationEntry objects from the simulation results.
+        dataFunc: [function] Returns arrays of X and Y values for the given entry.
+    """
+
+    x_lim, y_lim = ax.get_xlim(), ax.get_ylim()
+
+    for frag_entry, (color, _, _) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
+
+        if len(frag_entry.grains_height_data):
+            x, y = dataFunc(frag_entry)
+            ax.plot(x, y, color='red' if color is None else color, linestyle='dashed', linewidth=1, alpha=0.5)
+
+    ax.set_xlim(x_lim)
+    ax.set_ylim(y_lim)
 
 
 
@@ -4699,38 +4836,6 @@ class MetSimGUI(QMainWindow):
                     alpha=0.5)
 
 
-                # Plot magnitudes for every fragmentation entry
-                for frag_entry in sr.const.fragmentation_entries:
-
-                    # Plot magnitude of the main fragment in the fragmentation (not the grains)
-                    if len(frag_entry.main_height_data):
-
-                        # Choose the color of the main fragment depending on the fragmentation type
-                        if frag_entry.frag_type == "F":
-                            line_color = 'blue'
-                        elif frag_entry.frag_type == "EF":
-                            line_color = 'green'
-
-                        self.magnitudePlot.canvas.axes.plot(frag_entry.main_abs_mag, \
-                            frag_entry.main_height_data/1000, color=line_color, linestyle='dashed', \
-                            linewidth=1, alpha=0.5)
-
-
-                    # Plot magnitude of the grains
-                    if len(frag_entry.grains_height_data):
-
-                        # Eroding grains are purple, dust grains as red
-                        if frag_entry.frag_type == "EF":
-                            line_color = 'purple'
-                        elif frag_entry.frag_type == "D":
-                            line_color = 'red'
-
-                        self.magnitudePlot.canvas.axes.plot(frag_entry.grains_abs_mag, \
-                            frag_entry.grains_height_data/1000, color=line_color, linestyle='dashed', \
-                            linewidth=1, alpha=0.5)
-
-
-
 
         # Label for magnitude plot
         self.magnitudePlot.canvas.axes.set_ylabel('Height (km)')
@@ -4773,6 +4878,24 @@ class MetSimGUI(QMainWindow):
 
         self.magnitudePlot.canvas.axes.set_xlim([mag_brightest - 1, mag_faintest + 1])
         self.magnitudePlot.canvas.axes.invert_xaxis()
+
+        # Plot the light curves of the fragments and the grains of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+
+            frag_entries = sr.const.fragmentation_entries
+
+            plotFragmentGrains(self.magnitudePlot.canvas.axes, frag_entries, \
+                lambda frag_entry: (frag_entry.grains_abs_mag, frag_entry.grains_height_data/1000))
+            plotFragments(self.magnitudePlot.canvas.axes, frag_entries, \
+                lambda frag_entry: (frag_entry.main_abs_mag, frag_entry.main_height_data/1000))
+
+            # Mark on the total light curve where the fragments with a name break again
+            for frag_entry, (color, _, _) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
+                if (getattr(frag_entry, 'parent', None) is not None) and frag_entry.done:
+                    self.magnitudePlot.canvas.axes.plot( \
+                        np.interp(frag_entry.time, sr.time_arr, sr.abs_magnitude), \
+                        np.interp(frag_entry.time, sr.time_arr, sr.leading_frag_height_arr)/1000, \
+                        marker='*', markersize=8, linestyle='none', color=color)
 
         # Plot common features across all plots
         self.updateCommonPlotFeatures(self.magnitudePlot.canvas.axes, sr, plot_text=True)
@@ -4990,6 +5113,11 @@ class MetSimGUI(QMainWindow):
 
         self.velocityPlot.canvas.axes.set_ylim([self.plot_end_ht + END_HT_PAD, self.plot_beg_ht + BEG_HT_PAD])
         self.velocityPlot.canvas.axes.set_xlim([vel_min - 1, vel_max + 1])
+
+        # Plot the velocities of the fragments of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+            plotFragments(self.velocityPlot.canvas.axes, sr.const.fragmentation_entries, \
+                lambda frag_entry: (frag_entry.main_vel_data/1000, frag_entry.main_frag_height_data/1000))
 
         # Plot common features across all plots
         self.updateCommonPlotFeatures(self.velocityPlot.canvas.axes, sr)
@@ -5241,6 +5369,19 @@ class MetSimGUI(QMainWindow):
         # Set parameters for the lag plot
         lag_plot.set_ylim([self.plot_end_ht + END_HT_PAD, self.plot_beg_ht + BEG_HT_PAD])
         lag_plot.set_xlim([x_min, x_max])
+
+        # Plot the lags of the fragments of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+
+            def fragmentLag(frag_entry):
+                """ Compute the lag of the leading fragment of the entry as for the whole simulation. """
+
+                norm_time = frag_entry.main_time_data - self.sim_time_beg + self.sim_time_offset
+                lag = frag_entry.main_length_data - self.sim_len_beg - self.sim_vel_beg*norm_time
+
+                return lag, frag_entry.main_frag_height_data/1000
+
+            plotFragments(lag_plot, sr.const.fragmentation_entries, fragmentLag)
 
         lag_plot.set_xlabel('Lag (m)')
         lag_plot.set_ylabel('Height (km)')
@@ -6069,6 +6210,14 @@ class MetSimGUI(QMainWindow):
 
             self.mpw.canvas.axes.set_xlim(xmin=1e-3)
 
+            # Plot the mass of one fragment of every fragmentation entry
+            if self.const.fragmentation_show_individual_lcs:
+                plotFragments(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
+                    lambda frag_entry: (dynamicPressure(lat_mean, lon_mean, \
+                        frag_entry.main_frag_height_data, self.traj.jdt_ref, \
+                        frag_entry.main_vel_data - sr.v_rotation, gamma=self.const.gamma)/1e6, \
+                        frag_entry.main_mass_data))
+
 
             self.mpw.canvas.axes.legend()
 
@@ -6115,56 +6264,6 @@ class MetSimGUI(QMainWindow):
             linestyle='dashed', linewidth=1, alpha=0.5, label="Erosion")
 
 
-        # Plot magnitudes for every fragmentation entry
-        main_f_label = False
-        main_ef_label = False
-        grains_ef_label = False
-        grains_d_label = False
-
-        for frag_entry in self.const.fragmentation_entries:
-
-            label = None
-
-            # Plot magnitude of the main fragment in the fragmentation (not the grains)
-            if len(frag_entry.main_height_data):
-
-                # Choose the color of the main fragment depending on the fragmentation type
-                if frag_entry.frag_type == "F":
-                    line_color = 'blue'
-                    if not main_f_label:
-                        label = "Main F"
-                        main_f_label = True
-                        
-                elif frag_entry.frag_type == "EF":
-                    line_color = 'green'
-                    if not main_ef_label:
-                        label = "Main EF"
-                        main_ef_label = True
-
-                self.mpw.canvas.axes.plot(100*frag_entry.main_tau, frag_entry.main_height_data/1000, \
-                    color=line_color, linestyle='dashed', linewidth=1, alpha=0.5, label=label)
-
-
-            # Plot magnitude of the grains
-            if len(frag_entry.grains_height_data):
-
-                # Eroding grains are purple, dust grains as red
-                if frag_entry.frag_type == "EF":
-                    line_color = 'purple'
-                    if not grains_ef_label:
-                        label = "Grains EF"
-                        grains_ef_label = True
-
-                elif frag_entry.frag_type == "D":
-                    line_color = 'red'
-                    if not grains_d_label:
-                        label = "Grains D"
-                        grains_d_label = True
-
-                self.mpw.canvas.axes.plot(100*frag_entry.grains_tau, frag_entry.grains_height_data/1000, \
-                    color=line_color, linestyle='dashed', linewidth=1, alpha=0.5, label=label)
-
-
         self.mpw.canvas.axes.legend()
 
         self.mpw.canvas.axes.set_ylabel("Height (km)")
@@ -6172,6 +6271,12 @@ class MetSimGUI(QMainWindow):
 
         self.mpw.canvas.axes.set_ylim([self.plot_end_ht + END_HT_PAD, \
             self.plot_beg_ht + BEG_HT_PAD])
+
+        # Plot the luminous efficiencies of the fragments and the grains of every fragmentation entry
+        plotFragmentGrains(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
+            lambda frag_entry: (100*frag_entry.grains_tau, frag_entry.grains_height_data/1000))
+        plotFragments(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
+            lambda frag_entry: (100*frag_entry.main_tau, frag_entry.main_height_data/1000))
 
         self.mpw.canvas.axes.grid()
 

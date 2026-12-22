@@ -1773,6 +1773,24 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
                             luminosity_data[n_data - 1] += frag.lum
                             tau_over_lum_data[n_data - 1] += tau*frag.lum
 
+                        # Keep the motion and the mass of the leading fragment of the entry
+                        if not frag.grain:
+
+                            length_data = frag_entry.main_length_data
+
+                            if len(length_data) < len(time_data):
+                                length_data.append(frag.length)
+                                frag_entry.main_frag_height_data.append(frag.h)
+                                frag_entry.main_vel_data.append(frag.v)
+                                frag_entry.main_mass_data.append(frag.m)
+
+                            elif frag.length > length_data[len(length_data) - 1]:
+                                n_data = len(length_data)
+                                length_data[n_data - 1] = frag.length
+                                frag_entry.main_frag_height_data[n_data - 1] = frag.h
+                                frag_entry.main_vel_data[n_data - 1] = frag.v
+                                frag_entry.main_mass_data[n_data - 1] = frag.m
+
             # Keep track of luminosity of eroded and disrupted fragments ejected directly from the main
             #   fragment (always tracked, also without the light curves of the individual entries)
             else:
