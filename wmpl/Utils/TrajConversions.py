@@ -1311,9 +1311,21 @@ def eclipticRectangularPrecession(start_jd, end_jd, x, y, z):
     """ Precess ecliptic rectangular coordinates from one epoch to the other.
 
         Source: Jean Meeus, Astronomical Algorithms, p. 137
+
+    Arguments:
+        start_jd: [float] Julian date of the equinox of the given coordinates (dynamical time).
+        end_jd: [float] Julian date of the equinox of the returned coordinates (dynamical time).
+        x: [float or ndarray] X component in the ecliptic frame of start_jd.
+        y: [float or ndarray] Y component.
+        z: [float or ndarray] Z component.
+
+    Return:
+        (x, y, z): [tuple of floats or ndarrays] Components in the ecliptic frame of end_jd, in the units of
+            the input.
     """
 
-    T = (start_jd - end_jd)/36525.0
+    # Centuries from J2000 to the starting epoch, and from the starting to the final epoch
+    T = (start_jd - J2000_JD.days)/36525.0
     t = (end_jd - start_jd)/36525.0
 
     eta = np.pi/180.0/3600.0*((47.0029 - 0.06603*T + 0.000598*(T**2))*t + (-0.03302 + 0.000598*T)*(t**2) 
