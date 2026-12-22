@@ -4534,6 +4534,10 @@ class ObservationData:
             restored_dict = restore_data(data_dict)
             self.__dict__.update(restored_dict)
 
+            # The data saved by an older version of wmpl was simulated with the shape kept
+            if isinstance(getattr(self, 'const', None), dict):
+                self.const.setdefault('shape_change_coeff', 2/3.0)
+
             # check if self.fps exist for old version of the code
             if 'fps' in restored_dict.keys():
                 if restored_dict['fps'] == 32:

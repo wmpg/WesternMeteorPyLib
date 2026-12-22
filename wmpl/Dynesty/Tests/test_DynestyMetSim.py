@@ -12,6 +12,7 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import json
 import pathlib
 import tempfile
 import warnings
@@ -308,6 +309,27 @@ def testShapeChangeIsReadFromThePriorFile(tmp_path):
 
 
 
+def testOldSyntheticDataHaveTheShapeKept(tmp_path):
+    """ Check that synthetic data saved without the shape change coefficient are loaded with MetSim's value, and
+        that a saved value is kept.
+    """
+
+    for saved_const, shape_change_coeff in [({'rho': 1000.0}, 2/3.0), \
+        ({'rho': 1000.0, 'shape_change_coeff': 0.0}, 0.0)]:
+
+        json_path = tmp_path/'meteor_with_noise.json'
+        json_path.write_text(json.dumps({'time_lag': [0.0, 0.1], 'const': saved_const}))
+
+        # Load only the file, without the rest of the observations
+        obs = DynestyMetSim.ObservationData.__new__(DynestyMetSim.ObservationData)
+        obs.file_name = str(json_path)
+        obs.loadJSONData(True)
+
+        assert obs.const['shape_change_coeff'] == shape_change_coeff
+        assert obs.const['rho'] == 1000.0
+
+
+
 def testExtraPriorsUseTheLinearValuesOfTheLogPriors(tmp_path):
     """ Check that the log priors of the main prior file give positive grain masses and erosion coefficients of
         the fragments, both if they are fixed and if they take the range of the main prior.
@@ -371,6 +393,7 @@ if __name__ == "__main__":
     testKillVelocityIsBelowTheSlowestVelocity()
     testPriorFileWithSpacesIsRead(pathlib.Path(tempfile.mkdtemp()))
     testShapeChangeIsReadFromThePriorFile(pathlib.Path(tempfile.mkdtemp()))
+    testOldSyntheticDataHaveTheShapeKept(pathlib.Path(tempfile.mkdtemp()))
     testWeightedHistogramMode()
 
     print('All tests passed.')
