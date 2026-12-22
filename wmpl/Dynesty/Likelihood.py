@@ -1,0 +1,648 @@
+""" Run MetSim with the sampled parameters and compute the likelihood of the observations. """
+
+from __future__ import print_function, division, absolute_import
+
+import os
+import re
+import signal
+
+import numpy as np
+
+from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
+    lagTimeOffsetMax
+from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
+
+
+class TimeoutException(Exception):
+    """Custom exception for timeouts."""
+    pass
+
+
+
+def timeout_handler(signum, frame):
+    raise TimeoutException("Function execution timed out")
+
+
+
+def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P_0m):
+    """ Integrate the luminosity over time and create a new luminosity array.
+
+    Arguments:
+        all_simulated_time: [ndarray] Array of all simulated time steps.
+        time_fps: [ndarray] Array of time steps corresponding to the frames (observed time).
+        luminosity_arr: [ndarray] Array of simulated luminosity values corresponding to `all_simulated_time`.
+        dt: [float] Simulation time step (not actively used in simple mean calculation but kept for signature).
+        fps: [float] Frames per second, defining the integration window (1/fps).
+        P_0m: [float] Power of a zero-magnitude meteor (approx 840 W).
+
+    Return:
+        new_luminosity_arr: [ndarray] integrated/averaged luminosity at `time_fps` points.
+        new_abs_magnitude: [ndarray] Calculated absolute magnitude from the new luminosity.
+
+    """
+    
+    # make a copy of the luminosity_arr to make the new_luminosity_arr
+    new_luminosity_arr = np.full(len(time_fps), np.nan) 
+    new_abs_magnitude = np.full(len(time_fps), np.nan)
+    # new_luminosity_arr = self.luminosity_arr
+    for i in range(len(time_fps)):
+        # pick all the self.time_arr between time_sampled_lum[i]-1/fps and time_sampled_lum[i] in self.time_arr
+        mask = (all_simulated_time > time_fps[i]-1/fps) & (all_simulated_time <= time_fps[i])
+        # sum them together and divide by 1/self.fps_lum
+        # new_luminosity_arr[i] = (np.sum(luminosity_arr[mask])*dt)/abs(np.max(all_simulated_time[mask])-np.min(all_simulated_time[mask])) # 1/self.fps_lum
+        # simply take the mean of the luminosity_arr[mask] and assign it to new_luminosity_arr[i]
+        new_luminosity_arr[i] = np.mean(luminosity_arr[mask])
+        new_abs_magnitude[i] = -2.5*np.log10(new_luminosity_arr[i]/P_0m)
+    return new_luminosity_arr, new_abs_magnitude
+
+
+
+def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path="", file_name=""):
+    """ Construct the constants object for the simulation from the input parameters.
+
+    Arguments:
+        parameter_guess: [list/ndarray] List of parameter values (sampled).
+        real_event: [object] Object containing the real event data (e.g. initial velocity, density coeffs).
+        var_names: [list] List of variable names corresponding to `parameter_guess`.
+        fix_var: [dict] Dictionary of fixed variables.
+
+    Keyword arguments:
+        dir_path: [str] Directory path to save the constants. Empty string by default.
+        file_name: [str] Filename to save the constants. Empty string by default.
+
+    Return:
+        const_nominal: [object] Constants object populated with the simulation parameters.
+
+    """
+
+    # Load the nominal simulation parameters
+    const_nominal = Constants()
+    const_nominal.dens_co = np.array(const_nominal.dens_co)
+
+    dens_co=real_event.dens_co
+
+    ### Calculate atmosphere density coeffs (down to the bottom observed height, limit to 15 km) ###
+
+    # Assign the density coefficients
+    const_nominal.dens_co = dens_co
+
+    # Assign the density model and table, where observations saved without them use the legacy polynomial
+    const_nominal.atm_density_model = getattr(real_event, 'atm_density_model', 'polynomial')
+    const_nominal.atm_table_ht = getattr(real_event, 'atm_table_ht', None)
+    const_nominal.atm_table_log10_rho = getattr(real_event, 'atm_table_log10_rho', None)
+    const_nominal.atm_density_info = getattr(real_event, 'atm_density_info', None)
+
+    # # Turn on plotting of LCs of individual fragments 
+    # const_nominal.fragmentation_show_individual_lcs = True
+
+    # if the real_event has an initial velocity lower than 30000 set "dt": 0.005 to "dt": 0.01
+    const_nominal.dt = real_event.dt
+    # const_nominal.erosion_bins_per_10mass = 5
+
+    const_nominal.P_0m = real_event.P_0m
+
+    const_nominal.disruption_on = real_event.disruption_on
+
+    const_nominal.lum_eff_type = real_event.lum_eff_type
+
+    # Minimum height [m]
+    const_nominal.h_kill = real_event.h_kill 
+
+    # minim velocity [m/s]
+    const_nominal.v_kill = real_event.v_kill
+    
+    # # Initial meteoroid height [m]
+    # const_nominal.h_init = 180000
+
+    # create a dictionary for var_names_frag and take the associated parameter_guess[i]
+    var_dic_guess = {var_names: parameter_guess[i] for i, var_names in enumerate(var_names)}
+    # print("var_dic_guess:", var_dic_guess)
+    # regex for fragmentation variables
+    fragmentation_regex = r'_([A-Z]{1,2})\d+'
+    # from var_dic_guess take the variables that match the fragmentation_regex and create a new dictionary
+    var_frag_dic = {var: var_dic_guess[var] for var in var_dic_guess if re.search(fragmentation_regex, var)}
+    # print("var_frag_dic:", var_frag_dic)
+    var_dic = {var: var_dic_guess[var] for var in var_dic_guess if var not in var_frag_dic}
+    # print("var_dic:", var_dic)
+
+    # Separate fragmentation fixed values from fix_var dictionary
+    fix_var_frag_dic = {var: fix_var[var] for var in fix_var if re.search(fragmentation_regex, var)}
+    # print("fix_var_frag_dic:", fix_var_frag_dic)
+    fix_var = {var: fix_var[var] for var in fix_var if var not in fix_var_frag_dic}
+    # print("fix_var:", fix_var)
+
+    # # for loop for the var_cost that also give a number from 0 to the length of the var_cost
+    # for i, var in enumerate(var_names):
+    #     const_nominal.__dict__[var] = parameter_guess[i]
+
+    var_guess_dic = list(var_dic.keys())
+    # for loop for the fix_var that also give a number from 0 to the length of the fix_var
+    for i, var in enumerate(var_guess_dic):
+        const_nominal.__dict__[var] = var_dic[var]
+
+    # first check if fix_var is not {}
+    if fix_var:
+        var_names_fix = list(fix_var.keys())
+        # for loop for the fix_var that also give a number from 0 to the length of the fix_var
+        for i, var in enumerate(var_names_fix):
+            const_nominal.__dict__[var] = fix_var[var]
+
+    # fuse var_frag_dic and fix_var_frag_dic
+    if var_frag_dic or fix_var_frag_dic:
+        combined_frag_dic = {}
+        combined_frag_dic.update(var_frag_dic)       # keep sampled variables (e.g., height_EF0)
+        combined_frag_dic.update(fix_var_frag_dic)   # fixed values override if duplicated
+        # use the function thaht add them in the const_nominal
+        const_nominal = addFragToConst(const_nominal, combined_frag_dic)
+
+    # Convert the sampled inertial v_init and zenith angle to the ground, unless replaying an older run
+    if not getattr(real_event, 'legacy_inertial_frame', False):
+        constantsRelativeToGround(const_nominal, getattr(real_event, 'v_rotation', 0.0))
+
+    if dir_path!="" and file_name!="":
+        # Run the simulation, which completes some fields of the constants that are saved
+        frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=False)
+
+        # Save the time offset of the simulation from the first lag point with the constants
+        const_nominal.fit_lag_time_offset = getattr(real_event, 'fit_lag_time_offset', True)
+        if getattr(real_event, 'length', None) is not None:
+            _, const_nominal.lag_time_offset = simulatedLengthsDynesty(SimulationResults(const_nominal, \
+                frag_main, results_list, wake_results), real_event)
+
+        saveConstants(const_nominal, dir_path, file_name)
+
+    return const_nominal
+
+
+
+def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var):
+    """ Run the MetSim simulation with the given parameters.
+
+    Arguments:
+        parameter_guess: [list/ndarray] List of parameter values (sampled).
+        real_event: [object] Object containing the real event data (e.g. observation data).
+        var_names: [list] List of variable names corresponding to `parameter_guess`.
+        fix_var: [dict] Dictionary of fixed variables.
+
+    Return:
+        simulation_MetSim_object: [object] SimulationResults object containing the simulation results.
+
+    """
+
+    # build the const to run the
+    const_nominal = constructConstants(parameter_guess, real_event, var_names, fix_var)
+
+    # Run the simulation, leaving a ZeroDivisionError of an unphysical draw to the caller to reject
+    frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=False)
+    simulation_MetSim_object = SimulationResults(const_nominal, frag_main, results_list, wake_results)
+
+    return simulation_MetSim_object
+
+
+
+def addFragToConst(const_nominal, var_frag_dic):
+    """ Add fragmentation variables from the dictionary into the constants object.
+
+    Organizes variables by fragmentation type and index, creates FragmentationEntry objects,
+    and appends them to the constants object.
+
+    Arguments:
+        const_nominal: [object] Constants object to be updated.
+        var_frag_dic: [dict] Dictionary of fragmentation variables (e.g. {'height_M0': 90000, ...}).
+
+    Return:
+        const_nominal: [object] Updated Constants object.
+
+    """
+
+    frag_entries = {}
+
+    # Group variables by fragment key (e.g., 'M0', 'EF1')
+    for var_name, value in var_frag_dic.items():
+        match = re.search(r'_([A-Z]{1,2})(\d+)$', var_name)
+        if match:
+            frag_type = match.group(1)  # 'M', 'A', 'EF', 'D', 'F'
+            frag_index = int(match.group(2))
+            frag_key = f"{frag_type}{frag_index}"
+
+            if frag_key not in frag_entries:
+                frag_entries[frag_key] = {"frag_type": frag_type}
+
+            # Remove the suffix to get parameter name (e.g., height_M0 → height)
+            match = re.match(r'^(.*)_([A-Z]{1,2}\d+)$', var_name)
+            base_name = match.group(1)  # 'grain_mass_min'
+            # frag_suffix = match.group(2)  # 'M0'
+            # base_name = var_name[:var_name.rfind('_')] # wrong if there is _ in the base name
+            frag_entries[frag_key][base_name] = value
+
+    frag_entry_list = []
+
+    for frag_key, frag_params in frag_entries.items():
+        frag_type = frag_params["frag_type"]
+
+        # Common parameters (initialize with None)
+        height = frag_params.get("height", None)
+        number = frag_params.get("number", None)
+        mass_percent = frag_params.get("mass_percent", None)
+        sigma = frag_params.get("sigma", None)
+        gamma = frag_params.get("gamma", None)
+        erosion_coeff = frag_params.get("erosion_coeff", None)
+        grain_mass_min = frag_params.get("grain_mass_min", None)
+        grain_mass_max = frag_params.get("grain_mass_max", None)
+        mass_index = frag_params.get("mass_index", None)
+
+        val = frag_params.get("mass_index", None)
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            mass_index = const_nominal.erosion_mass_index
+        else:
+            mass_index = val
+        val = frag_params.get("sigma", None)
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            sigma = const_nominal.sigma
+        else:
+            sigma = val
+        val = frag_params.get("gamma", None)
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            gamma = const_nominal.gamma
+        else:
+            gamma = val
+        val = frag_params.get("erosion_coeff", None)
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            erosion_coeff = const_nominal.erosion_coeff
+        else:
+            erosion_coeff = val
+        val = frag_params.get("grain_mass_min", None)
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            grain_mass_min = const_nominal.erosion_mass_min
+        else:
+            grain_mass_min = val
+        val = frag_params.get("grain_mass_max", None)
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            grain_mass_max = const_nominal.erosion_mass_max
+        else:
+            grain_mass_max = val
+
+        # check if number is not None
+        if number is not None:
+            # round it to the nearest integer
+            number = int(round(number))
+
+        # Drag coefficient of the fragments made or changed by an M, F, EF or D entry, only if given
+        entry_gamma = frag_params.get("gamma", None)
+        if (entry_gamma is not None) and isinstance(entry_gamma, float) and np.isnan(entry_gamma):
+            entry_gamma = None
+
+        # Name of the fragments made by an F or EF entry, and the name of the fragments an entry is applied to
+        name = frag_params.get("name", None)
+        parent = frag_params.get("parent", None)
+
+        # Now depending on frag_type, we validate required variables
+        if frag_type == "M":
+            # REQUIRED: height
+            if height is None:
+                raise ValueError(f"Missing height for Main Fragment {frag_key}")
+            frag_entry = FragmentationEntry(frag_type="M",
+                                            height=height,
+                                            number=None,
+                                            mass_percent=None,
+                                            sigma=sigma,
+                                            gamma=entry_gamma,
+                                            erosion_coeff=erosion_coeff,
+                                            grain_mass_min=grain_mass_min,
+                                            grain_mass_max=grain_mass_max,
+                                            mass_index=mass_index,
+                                            parent=parent)
+            frag_entry.order = frag_params.get("order", None)
+            frag_entry_list.append(frag_entry)
+
+        elif frag_type == "A":
+
+            # An A entry changes all fragments, so it cannot be applied only to the fragments of a parent
+            if parent is not None:
+                raise ValueError("An A entry changes all fragments and cannot have a parent")
+
+            if height is None:
+                raise ValueError(f"Missing height for All Fragments change {frag_key}")
+            frag_entry = FragmentationEntry(frag_type="A",
+                                            height=height,
+                                            number=None,
+                                            mass_percent=None,
+                                            sigma=sigma,
+                                            gamma=gamma,
+                                            erosion_coeff=None,
+                                            grain_mass_min=None,
+                                            grain_mass_max=None,
+                                            mass_index=None)
+            frag_entry.order = frag_params.get("order", None)
+            frag_entry_list.append(frag_entry)
+
+        elif frag_type == "F":
+            if height is None or number is None or mass_percent is None:
+                raise ValueError(f"Missing required parameters for Single Fragment {frag_key}")
+            frag_entry = FragmentationEntry(frag_type="F",
+                                            height=height,
+                                            number=number,
+                                            mass_percent=mass_percent,
+                                            sigma=sigma,
+                                            gamma=entry_gamma,
+                                            erosion_coeff=None,
+                                            grain_mass_min=None,
+                                            grain_mass_max=None,
+                                            mass_index=None,
+                                            name=name,
+                                            parent=parent)
+            frag_entry.order = frag_params.get("order", None)
+            frag_entry_list.append(frag_entry)
+
+        elif frag_type == "EF":
+            if height is None or number is None or mass_percent is None or erosion_coeff is None or grain_mass_min is None or grain_mass_max is None or mass_index is None:
+                raise ValueError(f"Missing required parameters for Eroding Fragment {frag_key}")
+            frag_entry = FragmentationEntry(frag_type="EF",
+                                            height=height,
+                                            number=number,
+                                            mass_percent=mass_percent,
+                                            sigma=sigma,
+                                            gamma=entry_gamma,
+                                            erosion_coeff=erosion_coeff,
+                                            grain_mass_min=grain_mass_min,
+                                            grain_mass_max=grain_mass_max,
+                                            mass_index=mass_index,
+                                            name=name,
+                                            parent=parent)
+            frag_entry.order = frag_params.get("order", None)
+            frag_entry_list.append(frag_entry)
+
+        elif frag_type == "D":
+            if height is None or mass_percent is None or grain_mass_min is None or grain_mass_max is None:
+                raise ValueError(f"Missing required parameters for Dust Release {frag_key}")
+            frag_entry = FragmentationEntry(frag_type="D",
+                                            height=height,
+                                            number=None,
+                                            mass_percent=mass_percent,
+                                            sigma=None,
+                                            gamma=entry_gamma,
+                                            erosion_coeff=None,
+                                            grain_mass_min=grain_mass_min,
+                                            grain_mass_max=grain_mass_max,
+                                            mass_index=mass_index,
+                                            parent=parent)
+            frag_entry.order = frag_params.get("order", None)
+            frag_entry_list.append(frag_entry)
+
+        else:
+            raise ValueError(f"Unknown fragmentation type: {frag_type}")
+
+    # Apply the entries in the order of the file, when it is known
+    if all([frag_entry.order is not None for frag_entry in frag_entry_list]):
+        frag_entry_list = sorted(frag_entry_list, key=lambda frag_entry: frag_entry.order)
+
+    for frag_entry in frag_entry_list:
+        del frag_entry.order
+
+    # An entry with a parent is applied to the fragments of the F or EF entry of that name
+    names = [frag_entry.name for frag_entry in frag_entry_list if frag_entry.frag_type in ("F", "EF")]
+    for frag_entry in frag_entry_list:
+        if (frag_entry.parent is not None) and (frag_entry.parent not in names):
+            raise ValueError("No F or EF entry has the name {:s}, the parent of a {:s} entry".format( \
+                frag_entry.parent, frag_entry.frag_type))
+
+    # Finalize into const_nominal
+    const_nominal.fragmentation_on = True
+    const_nominal.fragmentation_entries = frag_entry_list
+
+    return const_nominal
+
+
+
+def leadingFragmentDescent(simulation_results):
+    """ Count the time steps of the simulation before the first rise of the leading fragment. When the
+        leading fragment ends while fragments behind it still fly, the next one takes the lead higher up. The
+        observed heights are mapped onto the heights of the leading fragment by interpolation, which needs
+        them to fall, so the simulation is compared with the observations only up to the first rise. The
+        height of the leading fragment is NaN if no fragment is active, so the simulation is also taken only
+        up to the first NaN height.
+
+    Arguments:
+        simulation_results: [SimulationResults object] Simulation results.
+
+    Return:
+        n_descent: [int] Number of time steps before the first rise or the end of the leading fragment.
+    """
+
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
+
+    # Find the first time step on which the leading fragment is higher than on the step before, or on which
+    #   there is no leading fragment
+    rises = np.flatnonzero((np.diff(ht_arr) > 0) | np.isnan(ht_arr[1:]))
+    if len(rises):
+        return rises[0] + 1
+
+
+    return len(ht_arr)
+
+
+
+def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
+    """ Compute the simulated lengths of the leading fragment at the times of the observed lag points. The
+        simulation passes the height of the first lag point, where the observed length is zero, at the time
+        offset t0 fitted to all lengths with the squared residuals of the likelihood (see
+        wmpl.MetSim.GUI.fitLagTimeOffset), or at t = 0 if the offset is not fitted.
+
+    Arguments:
+        simulation_results: [SimulationResults object] Simulation results.
+        obs_metsim_obj: [ObservationData object] Observations, with the lengths (m), times (s), heights (m)
+            and stations of the lag points.
+
+    Return:
+        (len_sim, time_offset):
+            - len_sim: [ndarray] Simulated length from the first lag point at the time of every lag point
+                (m), NaN outside of the simulation.
+            - time_offset: [float] Time at which the simulation passes the height of the first lag point (s).
+    """
+
+    # Take the simulation up to the first rise of the leading fragment
+    n_descent = leadingFragmentDescent(simulation_results)
+
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)[:n_descent]
+    len_arr = np.asarray(simulation_results.leading_frag_length_arr, dtype=np.float64)[:n_descent]
+    time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)[:n_descent]
+    vel_arr = np.asarray(simulation_results.leading_frag_vel_arr, dtype=np.float64)[:n_descent]
+
+    time_data = np.asarray(obs_metsim_obj.time_lag, dtype=np.float64)
+    len_data = np.asarray(obs_metsim_obj.length, dtype=np.float64)
+
+    # Find the simulated length and time at the height of the first lag point
+    len_beg = np.interp(obs_metsim_obj.height_lag[0], np.flip(ht_arr), np.flip(len_arr), left=np.nan, \
+        right=np.nan)
+    time_beg = np.interp(obs_metsim_obj.height_lag[0], np.flip(ht_arr), np.flip(time_arr), left=np.nan, \
+        right=np.nan)
+
+    # The simulation does not reach the first point
+    if np.isnan(len_beg) or (len(time_arr) < 2):
+        return np.zeros_like(len_data) + np.nan, 0.0
+
+    # Take the simulated length and time from the first point
+    norm_sim_time = time_arr - time_beg
+    norm_sim_len = len_arr - len_beg
+
+    # Fit the time at which the simulation passes the height of the first point, bounded by the intervals
+    #   between the points of every station
+    time_offset = 0.0
+    if getattr(obs_metsim_obj, 'fit_lag_time_offset', True):
+        stations_lag = np.asarray(obs_metsim_obj.stations_lag)
+        time_offset_max = lagTimeOffsetMax([time_data[stations_lag == station] \
+            for station in np.unique(stations_lag)])
+        time_offset = fitLagTimeOffset(norm_sim_time, norm_sim_len, vel_arr, time_data, len_data, \
+            time_offset_max=time_offset_max)
+
+    # Sample the simulated length at the observed times, shifted by the offset
+    len_sim = np.interp(time_data - time_offset, norm_sim_time, norm_sim_len, left=np.nan, right=np.nan)
+
+    return len_sim, time_offset
+
+
+
+def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+    """ Calculate the log-likelihood for Dynesty.
+
+    Arguments:
+        guess_var: [list/ndarray] List of parameter values (guess).
+        obs_metsim_obj: [object] Observation object containing observed data.
+        flags_dict: [dict] Dictionary of flags defining variable types and transformations.
+        fix_var: [dict] Dictionary of fixed variables.
+
+    Keyword arguments:
+        timeout: [int] Timeout in seconds for the simulation. 20 by default.
+
+    Return:
+        log_likelihood: [float] Calculated log-likelihood (or -np.inf if invalid/timeout).
+
+    """
+
+    var_names = list(flags_dict.keys())
+    # check for each var_name in flags_dict if there is "log" in the flags_dict
+    for i, var_name in enumerate(var_names):
+        if 'log' in flags_dict[var_name]:
+            guess_var[i] = 10 ** guess_var[i]
+        if var_name == 'noise_lag':
+            obs_metsim_obj.noise_lag = guess_var[i]
+        if var_name == 'noise_lum':
+            obs_metsim_obj.noise_lum = guess_var[i]
+
+    # check if among the var_names there is a "erosion_mass_max" and if there is a "erosion_mass_min"
+    if 'erosion_mass_max' in var_names and 'erosion_mass_min' in var_names:
+        # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the erosion_mass_min
+        if guess_var[var_names.index('erosion_mass_max')] < guess_var[var_names.index('erosion_mass_min')]:
+            return -np.inf  # immediately return -np.inf if times out
+
+    # check if among the var_names there is a "erosion_mass_max" and if there is a "erosion_mass_min"
+    if 'disruption_mass_max_ratio' in var_names and 'disruption_mass_min_ratio' in var_names:
+        # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the erosion_mass_min
+        if guess_var[var_names.index('disruption_mass_max_ratio')] < guess_var[var_names.index('disruption_mass_min_ratio')]:
+            return -np.inf  # immediately return -np.inf if times out
+    
+    if 'erosion_mass_max' in var_names and 'm_init' in var_names:
+        # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the m_init
+        if guess_var[var_names.index('erosion_mass_max')] > guess_var[var_names.index('m_init')]:
+            return -np.inf
+
+    if 'erosion_height_start' in var_names and 'erosion_height_change' in var_names:
+        # check if the guess_var of the erosion_height_start is smaller than the guess_var of the erosion_height_change
+        if guess_var[var_names.index('erosion_height_change')] > guess_var[var_names.index('erosion_height_start')]:
+            return -np.inf
+        
+    if 'erosion_rho_change' in var_names and 'rho' in var_names:
+        # check if the guess_var of the erosion_height_start is smaller than the guess_var of the erosion_height_change
+        if guess_var[var_names.index('rho')] > guess_var[var_names.index('erosion_rho_change')]:
+            return -np.inf
+
+    ### ONLY on LINUX ###
+
+    # check if the OS is not Linux
+    if os.name != 'posix':
+        # If not Linux, run the simulation without timeout
+        try:
+            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var)
+
+        # Reject an unphysical draw
+        except ZeroDivisionError:
+            return -np.inf
+    else:
+        # Set timeout handler
+        signal.signal(signal.SIGALRM, timeout_handler)
+        signal.alarm(timeout)  # Start the timer for timeout
+        # get simulated LC intensity on the object
+        try: # try to run the simulation
+            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var)
+        except TimeoutException:
+            print('timeout')
+            return -np.inf  # immediately return -np.inf if times out
+
+        # Reject an unphysical draw
+        except ZeroDivisionError:
+            return -np.inf
+
+        finally:
+            signal.alarm(0)  # Cancel alarm
+        
+    ### LUM CALC ###
+
+    # Map the observed heights onto the simulation up to the first rise of the leading fragment
+    n_descent = leadingFragmentDescent(simulation_results)
+    ht_descent = np.flip(simulation_results.leading_frag_height_arr[:n_descent])
+
+    simulated_time = np.interp(obs_metsim_obj.height_lum,
+                                       ht_descent,
+                                       np.flip(simulation_results.time_arr[:n_descent]),
+                                       left=np.nan, right=np.nan)
+    # check if the length of the lag_sim is the same as the length of the obs_metsim_obj.lag
+    if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(obs_metsim_obj.time_lum)):
+        return -np.inf
+
+    # all simulated time is the time_arr subtract the first time of the simulation
+    all_simulated_time = simulation_results.time_arr- simulated_time[0]#
+    # find the integral of the luminosity in time in between FPS but not valid for CAMO narrowfield cameras as there is no smearing because it follows the meteor
+    if (1/obs_metsim_obj.fps_lum > simulation_results.const.dt): # and (not any('1T' in station for station in obs_metsim_obj.stations_lum) or not any('2T' in station for station in obs_metsim_obj.stations_lum)): # FPS is lower than the simulation time step need to integrate the luminosity
+        simulated_lc_intensity, _ = integrateLuminosity(all_simulated_time,obs_metsim_obj.time_lum,simulation_results.luminosity_arr,simulation_results.const.dt,obs_metsim_obj.fps_lum,obs_metsim_obj.P_0m)
+
+        # Reject the simulation if it does not cover all observed frames
+        if np.sum(~np.isnan(simulated_lc_intensity)) != np.sum(~np.isnan(obs_metsim_obj.luminosity)):
+            return -np.inf
+    else:
+        # too high frame rate, just interpolate the luminosity
+        simulated_lc_intensity = np.interp(obs_metsim_obj.height_lum,
+                                           ht_descent,
+                                           np.flip(simulation_results.luminosity_arr[:n_descent]),
+                                           left=np.nan, right=np.nan)
+        # check if the length of the simulated_lc_intensity is the same as the length of the obs_metsim_obj.luminosity
+        if np.sum(~np.isnan(simulated_lc_intensity)) != np.sum(~np.isnan(obs_metsim_obj.luminosity)):
+            return -np.inf
+
+    ### LAG CALC ###
+
+    # Compare the lengths at the observed times, with the simulation passing the first point at the fitted
+    #   time offset, which is equal to comparing the lags computed with the same velocity
+    len_sim, _ = simulatedLengthsDynesty(simulation_results, obs_metsim_obj)
+
+    # Reject the simulation if it does not cover all observed lag points
+    if np.sum(~np.isnan(len_sim)) != np.sum(~np.isnan(obs_metsim_obj.length)):
+        return -np.inf
+
+    ### Log Likelihood ###
+
+    log_likelihood_lum = np.nansum(-0.5*np.log(2*np.pi*obs_metsim_obj.noise_lum**2) - 0.5/(obs_metsim_obj.noise_lum**2)*(obs_metsim_obj.luminosity - simulated_lc_intensity) ** 2)
+    # print("log_likelihood_lum:", log_likelihood_lum)
+    log_likelihood_lag = np.nansum(-0.5*np.log(2*np.pi*obs_metsim_obj.noise_lag**2) \
+        - 0.5/(obs_metsim_obj.noise_lag**2)*(obs_metsim_obj.length - len_sim)**2)
+    # print("log_likelihood_lag:", log_likelihood_lag)
+
+    log_likelihood_tot = log_likelihood_lum + log_likelihood_lag
+
+    ### Chi Square ###
+
+    # chi_square_lum = - 0.5/(obs_metsim_obj.noise_lum**2)*np.nansum((obs_metsim_obj.luminosity_arr - simulated_lc_intensity) ** 2)  # add the error
+    # chi_square_lag = - 0.5/(obs_metsim_obj.noise_lag**2)*np.nansum((obs_metsim_obj.lag - lag_sim) ** 2)  # add the error
+
+    # log_likelihood_tot = chi_square_lum + chi_square_lag
+
+    return log_likelihood_tot
