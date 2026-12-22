@@ -35,7 +35,8 @@ from wmpl.Dynesty.Priors import loadPriorsAndGenerateBounds, appendExtraPriorsTo
     boundsMinMaxFlags, findStrongestFlare, readSimParams, priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
-    simulatedLengthsDynesty, logLikelihoodDynesty
+    simulatedLengthsDynesty, splitFragmentationName, isPhysicalValue, isPhysicalSample, checkFixedValues, \
+    logLikelihoodDynesty
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
@@ -250,41 +251,20 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                         log_file.write(f"\nError encountered in dynestsy run: {e}\n")
                     print(f"\nError encountered in dynestsy run: {e}\n")
                     # now try and plot the dynesty file results
-                    try:
-                        dsampler = dynesty.DynamicNestedSampler.restore(dynesty_file)
-                        dsampler_results = dsampler.results
-                        ground_frame = os.path.isfile(groundFrameMarkerPath(dynesty_file))
-                        restored_file = dynesty_file
-                        
-                    except Exception as e:
-                        with open(log_file_path, "a") as log_file:
-                            log_file.write(f"\nError encountered loading the dynestsy file : {e}\nNote: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.\n")
-                        print(f"\nError encountered loading the dynestsy file: {e}\nNote: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.\n")
-                    
-                        # try to load the backup dynesty file if present {base_name}_posterior_backup.pkl.gz
-                        backup_dynesty_file = os.path.join(out_folder, f"{base_name}_posterior_backup.pkl.gz")
-                        if os.path.isfile(backup_dynesty_file):
-                            try:
-                                dsampler_results, _ , backup_small = restoreBackupDynesty(backup_dynesty_file)
-                                ground_frame = backup_small['dynesty'].get('ground_frame', False)
-                                restored_file = backup_dynesty_file
-                                print(f"Loaded backup dynesty file: {backup_dynesty_file}")
-                            except Exception as e:
-                                with open(log_file_path, "a") as log_file:
-                                    log_file.write(f"\nError encountered loading the backup dynestsy file : {e}\n")
-                                print(f"\nError encountered loading the backup dynestsy file: {e}\n")
-                        else:
-                            print(f"No backup dynesty file found at: {backup_dynesty_file}\n")
-                        
-                    try:
-                        replayInTheFrameOfTheRun(obs_data, ground_frame, restored_file)
-                        plotDynestyResults(dsampler_results, obs_data, flags_dict, fixed_values, out_folder, base_name,log_file_path,cml_args.cores,save_backup=save_backup)
-                    except Exception as e:
-                        with open(log_file_path, "a") as log_file:
-                            log_file.write(f"\nError encountered plotting the dynestsy results : {e}\n")
-                        print(f"\nError encountered plotting the dynestsy results: {e}\n")
+                    restored_run = restoreRunResults(dynesty_file, os.path.join(out_folder, \
+                        "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path)
 
-                        
+                    if restored_run is not None:
+                        dsampler_results, ground_frame, restored_file = restored_run
+
+                        try:
+                            replayInTheFrameOfTheRun(obs_data, ground_frame, restored_file)
+                            plotDynestyResults(dsampler_results, obs_data, flags_dict, fixed_values, out_folder, base_name,log_file_path,cml_args.cores,save_backup=save_backup)
+                        except Exception as e:
+                            with open(log_file_path, "a") as log_file:
+                                log_file.write(f"\nError encountered plotting the dynestsy results : {e}\n")
+                            print(f"\nError encountered plotting the dynestsy results: {e}\n")
+
                     # take only the name of the log file and the path
                     path_log_file, log_file_name = os.path.split(log_file_path)
                     # change the name log_file_name of the log_file_path to log_file_path_error adding error_ at the beginning
@@ -312,33 +292,14 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             elif cml_args.only_plot and os.path.isfile(dynesty_file): 
                 print("Only plotting requested. Skipping dynesty run.")
 
-                try:
-                    dsampler = dynesty.DynamicNestedSampler.restore(dynesty_file)
-                    dsampler_results = dsampler.results
-                    ground_frame = os.path.isfile(groundFrameMarkerPath(dynesty_file))
-                    restored_file = dynesty_file
+                restored_run = restoreRunResults(dynesty_file, os.path.join(out_folder, \
+                    "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path)
 
-                except Exception as e:
-                    with open(log_file_path, "a") as log_file:
-                        log_file.write(f"\nError encountered loading the dynestsy file : {e}\nNote: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.\n")
-                    print(f"\nError encountered loading the dynestsy file: {e}\nNote: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.\n")
-                
-                    # try to load the backup dynesty file if present {base_name}_posterior_backup.pkl.gz
-                    backup_dynesty_file = os.path.join(out_folder, f"{base_name}_posterior_backup.pkl.gz")
-                    if os.path.isfile(backup_dynesty_file):
-                        try:
-                            dsampler_results, _ , backup_small = restoreBackupDynesty(backup_dynesty_file)
-                            ground_frame = backup_small['dynesty'].get('ground_frame', False)
-                            restored_file = backup_dynesty_file
-                            print(f"Loaded backup dynesty file: {backup_dynesty_file}")
-                        except Exception as e:
-                            with open(log_file_path, "a") as log_file:
-                                log_file.write(f"\nError encountered loading the backup dynestsy file : {e}")
-                            print(f"\nError encountered loading the backup dynestsy file: {e}")
-                    else:
-                        print(f"No backup dynesty file found at: {backup_dynesty_file}")
+                if restored_run is None:
+                    print("The results of {:s} could not be loaded, skipping the plots".format(base_name))
+                    continue
 
-                # dsampler = dynesty oad DynamicNestedSampler by restore(dynesty_file)
+                dsampler_results, ground_frame, restored_file = restored_run
                 replayInTheFrameOfTheRun(obs_data, ground_frame, restored_file)
                 plotDynestyResults(dsampler_results, obs_data, flags_dict, fixed_values, out_folder, base_name,log_file_path,cml_args.cores,save_backup=save_backup)
 
@@ -972,6 +933,48 @@ def groundFrameMarkerPath(dynesty_file):
 
 
 
+def restoreRunResults(dynesty_file, backup_file, log_file_path):
+    """ Load the results of a run from its checkpoint, or from the backup if the checkpoint cannot be read.
+
+    Arguments:
+        dynesty_file: [str] Path to the dynesty checkpoint file.
+        backup_file: [str] Path to the backup file, which does not have to exist.
+        log_file_path: [str] Path to the log file, to which the errors are added.
+
+    Return:
+        [tuple] Results of the run, True if it was simulated relative to the ground, and the path of the file
+            which was loaded. None if no file could be loaded.
+    """
+
+    def _logError(message):
+        print("\n" + message)
+        with open(log_file_path, 'a') as log_file:
+            log_file.write("\n" + message + "\n")
+
+
+    try:
+        results = dynesty.DynamicNestedSampler.restore(dynesty_file).results
+        return results, os.path.isfile(groundFrameMarkerPath(dynesty_file)), dynesty_file
+
+    except Exception as e:
+        _logError("Error loading the dynesty file: {}\nNote: a .dynesty file can only be loaded with the " \
+            "version of dynesty it was made with, the installed one is {:s}.".format(e, dynesty.__version__))
+
+    if not os.path.isfile(backup_file):
+        _logError("No backup dynesty file found at: {:s}".format(backup_file))
+        return None
+
+    try:
+        results, _, backup_small = restoreBackupDynesty(backup_file)
+        print("Loaded backup dynesty file: {:s}".format(backup_file))
+        return results, backup_small['dynesty'].get('ground_frame', False), backup_file
+
+    except Exception as e:
+        _logError("Error loading the backup dynesty file: {}".format(e))
+        return None
+
+
+
 def replayInTheFrameOfTheRun(obs_data, ground_frame, source):
     """ Select the model with which the samples of a restored dynesty run are replayed. Runs made before
         MetSim was simulated relative to the ground are replayed with the inertial speed, and the constants
@@ -1018,7 +1021,10 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
 
     """
 
-    print("Starting dynesty run...")  
+    print("Starting dynesty run...")
+
+    # Stop if no sample could be simulated with the fixed values
+    checkFixedValues(fixed_values)
 
     # Refuse to resume a run made before MetSim was simulated relative to the ground
     marker_file = groundFrameMarkerPath(dynesty_file)
@@ -1051,6 +1057,12 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             obs_data.noise_lag = fixed_values['noise_lag']
             print("Fixed noise in lag to:", fixed_values['noise_lag'])
     
+    # Stop if the noise is not sampled and could not be estimated, as all samples would be equally likely
+    for noise_name in ('noise_lum', 'noise_lag'):
+        if (noise_name not in var_names) and (not isPhysicalValue(noise_name, getattr(obs_data, noise_name))):
+            raise ValueError("{:s} is {}, set it in the prior file".format(noise_name, \
+                getattr(obs_data, noise_name)))
+
     # Master-only: do any setup that requires file I/O
     if (pool_MPI is None) or (pool_MPI.is_master()):
         # e.g. check if dynesty_file exists, remove old logs, etc.
