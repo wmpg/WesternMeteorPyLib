@@ -797,6 +797,9 @@ def testStationJackknifeLeavesOutTheClipsOfACameraTogether():
     assert camerasOfStations(['A', 'A_2', 'A_3'], [here, there, there]) == {'A': 'A', 'A_2': 'A_2', \
         'A_3': 'A_2'}
 
+    # A clip of a clip has two endings
+    assert set(camerasOfStations(['HR0007_1', 'HR0007_1_2', 'HR0007_2'], [here]*3).values()) == {'HR0007_1'}
+
     (time_data, lag_data, ht_normed, station_data, slant_column), result = _syntheticFit()
     sigma_length = stationLengthNoise(time_data, lag_data, station_data)
     args = [slant_column.lengthScale, sigma_length, V_ENTRY_TRUE - 60.0, result[1], result[2]]

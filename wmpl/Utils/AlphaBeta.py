@@ -3163,15 +3163,17 @@ def camerasOfStations(station_ids, station_coords):
             the station if it has no other clips.
     """
 
-    base_names = [re.sub(r"_(\d{1,2}|beg|end)$", "", station_id) for station_id in station_ids]
+    # Names without the endings, of which a clip of a clip has several
+    base_names = [re.sub(r"(_(\d{1,2}|beg|end))+$", "", station_id) for station_id in station_ids]
 
     cameras = {}
     for i, station_id in enumerate(station_ids):
 
-        # Clips of the same camera, within about 10 m
-        clips = [j for j in range(len(station_ids)) if (base_names[j] == base_names[i]) \
+        # First clips of the cameras found so far, with the same name and within about 10 m
+        first_clips = [j for j in range(i) if (cameras[station_ids[j]] == station_ids[j]) \
+            and (base_names[j] == base_names[i]) \
             and np.allclose(station_coords[j], station_coords[i], rtol=0, atol=1.5e-6)]
-        cameras[station_id] = station_ids[clips[0]]
+        cameras[station_id] = station_ids[first_clips[0]] if first_clips else station_id
 
     return cameras
 
