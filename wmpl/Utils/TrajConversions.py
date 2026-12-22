@@ -33,7 +33,7 @@ from __future__ import print_function, division, absolute_import
 
 import math
 import numpy as np
-from datetime import datetime, timedelta, MINYEAR
+from datetime import datetime, timedelta, MINYEAR, MAXYEAR
 
 
 from wmpl.Config import config
@@ -65,6 +65,9 @@ J2000_OBLIQUITY = np.radians(23.4392911111)
 # Define Julian epoch
 JULIAN_EPOCH = datetime(2000, 1, 1, 12) # J2000.0 noon
 J2000_JD = timedelta(2451545) # J2000.0 epoch in julian days
+
+# The Gregorian calendar repeats exactly after 400 years, which is this number of days
+GREGORIAN_CYCLE_DAYS = 146097
 
 class EARTH_CONSTANTS(object):
     """ Holds Earth's shape and physical parameters. """
@@ -184,7 +187,8 @@ def date2JD(year, month, day, hour, minute, second, millisecond=0, UT_corr=0.0):
     """ Convert date and time to Julian Date in J2000.0. 
     
     Arguments:
-        year: [int] year
+        year: [int] year in the Gregorian calendar, which is also used for dates before its introduction. The
+            year 0 is 1 BC, and -1 is 2 BC.
         month: [int] month
         day: [int] day of the date
         hour: [int] hours
@@ -201,6 +205,13 @@ def date2JD(year, month, day, hour, minute, second, millisecond=0, UT_corr=0.0):
 
     # Convert all input arguments to integer (except milliseconds)
     year, month, day, hour, minute, second = map(int, (year, month, day, hour, minute, second))
+
+    # Shift years outside the range of the datetime library by whole Gregorian calendar cycles
+    if not (MINYEAR <= year <= MAXYEAR):
+        cycles = (year - 2000)//400
+
+        return date2JD(year - 400*cycles, month, day, hour, minute, second, millisecond=millisecond, \
+            UT_corr=UT_corr) + GREGORIAN_CYCLE_DAYS*cycles
 
     # Create datetime object of current time
     dt = datetime(year, month, day, hour, minute, second, int(millisecond*1000))
@@ -235,11 +246,13 @@ def jd2Date(jd, UT_corr=0, dt_obj=False, tzinfo=None):
 
     Keyword arguments:
         UT_corr: [float] UT correction in hours (difference from local time to UT)
-        dt_obj: [bool] returns a datetime object if True. False by default.
+        dt_obj: [bool] returns a datetime object if True. False by default. These objects only have the years
+            1 to 9999, and all dates outside of this range become the start of the year 1.
         tzinfo: [timezone object] timezone information for the datetime object
 
     Return:
-        (year, month, day, hour, minute, second, millisecond)
+        (year, month, day, hour, minute, second, millisecond) - In the Gregorian calendar, which is also used
+            for dates before its introduction. The year 0 is 1 BC, and -1 is 2 BC.
 
     """
 
@@ -249,10 +262,19 @@ def jd2Date(jd, UT_corr=0, dt_obj=False, tzinfo=None):
         
         date = dt + JULIAN_EPOCH - J2000_JD + timedelta(hours=UT_corr) 
 
-    # If the date is out of range (i.e. before year 1) use year 1. This is the limitation in the datetime
-    # library. Time handling should be switched to astropy.time
+    # The date is out of the range of the datetime library (years 1 to 9999)
     except OverflowError:
+
+        # Shift the date into this range by whole cycles of the calendar
+        if (not dt_obj) and np.isfinite(jd):
+            cycles = int((jd - J2000_JD.days)//GREGORIAN_CYCLE_DAYS)
+            shifted = jd2Date(jd - GREGORIAN_CYCLE_DAYS*cycles, UT_corr=UT_corr)
+
+            return (shifted[0] + 400*cycles, ) + shifted[1:]
+
+        # The datetime objects cannot have such dates, so use the year 1
         date = datetime(MINYEAR, 1, 1, 0, 0, 0)
+
     # on rare occasions the date might be not-a-number, we need to trap that. 
     except ValueError:
         date = datetime(MINYEAR, 1, 1, 0, 0, 0)
@@ -1009,17 +1031,18 @@ def rectangular2EclipticCoord(x, y, z):
         the ecliptic reference frame, J2000 equinox, and in kilometers.
 
     Arguments:
-        x
-        y
-        z
+        x: [float or ndarray] X coordinate (km).
+        y: [float or ndarray] Y coordinate (km).
+        z: [float or ndarray] Z coordinate (km).
 
     Return:
-        L, B, r_au
+        L, B, r_au: [tuple of floats or ndarrays] Ecliptic longitude and latitude (radians), and the distance
+            (AU).
 
     """
 
-    # Calculate the distance from the Sun to the Earth in km
-    r = vectMag(np.array([x, y, z]))
+    # Calculate the distance from the Sun to the Earth in km, separately for every position
+    r = np.linalg.norm(np.array([x, y, z]), axis=0)
 
     # Calculate the ecliptic latitude
     B = np.arcsin(z/r)
