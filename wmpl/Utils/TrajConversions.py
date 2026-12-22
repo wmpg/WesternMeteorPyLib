@@ -206,7 +206,7 @@ def date2JD(year, month, day, hour, minute, second, millisecond=0, UT_corr=0.0):
     # Convert all input arguments to integer (except milliseconds)
     year, month, day, hour, minute, second = map(int, (year, month, day, hour, minute, second))
 
-    # The datetime library only has the years 1 to 9999. Shift the others into this range by whole cycles
+    # Shift years outside the range of the datetime library by whole Gregorian calendar cycles
     if not (MINYEAR <= year <= MAXYEAR):
         cycles = (year - 2000)//400
 
