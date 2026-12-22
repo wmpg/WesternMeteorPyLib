@@ -31,6 +31,21 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 
 ---
 
+## Code Structure
+
+| Module | Content |
+|---|---|
+| `DynestyMetSim.py` | Command line, input and output folders, sampler run |
+| `Observations.py` | Light curve and lag of the meteor, noise estimates, initial mass |
+| `Priors.py` | `.prior` and `.extraprior` files, prior transform |
+| `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
+| `Results.py` | Results restored from the backup file |
+| `Plots.py` | Plots and tables of the results |
+
+All functions can also be imported from `DynestyMetSim.py`.
+
+---
+
 ## System Requirements
 
 * **Operating System:** **Linux is strongly recommended**.

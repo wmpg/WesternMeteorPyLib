@@ -18,6 +18,7 @@ import warnings
 import numpy as np
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
+import wmpl.Dynesty.Observations as Observations
 from wmpl.Utils.Physics import calcMass
 
 
@@ -52,8 +53,8 @@ def _photometricMass(lum_eff_lines):
         calls.append((args, kwargs, mass))
         return mass
 
-    calc_mass = DynestyMetSim.calcMass
-    DynestyMetSim.calcMass = recordedCalcMass
+    calc_mass = Observations.calcMass
+    Observations.calcMass = recordedCalcMass
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -67,7 +68,7 @@ def _photometricMass(lum_eff_lines):
                 m_init = DynestyMetSim.ObservationData([EXAMPLE_PICKLE], prior_file_path=prior_path).m_init
 
     finally:
-        DynestyMetSim.calcMass = calc_mass
+        Observations.calcMass = calc_mass
 
     return m_init, calls
 
