@@ -8981,8 +8981,15 @@ if __name__ == "__main__":
 
                 print("Alpha = {:.3f}  [{:.3g}% profile with beta fixed: {:s}]".format(alpha_fixed, \
                     lag_profile['ci'], profileIntervalText(alpha_interval, 'alpha')))
-                print("Alpha with beta x0.5 and x2 = {:.3f} and {:.3f} ({:+.1%} and {:+.1%})".format( \
-                    alpha_half, alpha_double, alpha_half/alpha_fixed - 1, alpha_double/alpha_fixed - 1))
+
+                # Alpha with the other values of beta, which can also end at a bound of the fit
+                for label, alpha_test in [("x0.5", alpha_half), ("x2  ", alpha_double)]:
+                    if alphaBetaBoundWarnings(alpha_test, 1.0):
+                        print("Alpha with beta {:s} = not determined by the lag".format(label))
+                    else:
+                        print("Alpha with beta {:s} = {:.3f} ({:+.1%})".format(label, alpha_test, \
+                            alpha_test/alpha_fixed - 1))
+
                 print("ln(beta)             = {:.2f}".format(np.log(beta_fixed)))
                 print("ln(alpha*sin(slope)) = {:.2f}".format(np.log(alpha_fixed*np.sin(slope))))
                 print("Masses with mu = 2/3, dens = {:d} kg/m^3, Gamma*A = {:.2f}:".format( \

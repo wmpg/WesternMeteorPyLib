@@ -83,13 +83,12 @@ def testSigmaBFitsAlphaOfAFireballWhichBarelyDecelerates():
 
     beta_fixed = float(re.search(r"Beta  = ([\d.]+)", fixed_section).group(1))
     alpha_fixed = float(re.search(r"Alpha = ([\d.]+)", fixed_section).group(1))
-    changes = re.search(r"Alpha with beta x0.5 and x2 = [\d.]+ and [\d.]+ \(([-+\d.]+)% and ([-+\d.]+)%\)", \
-        fixed_section)
+    changes = re.findall(r"Alpha with beta x[\d.]+ += [\d.]+ \(([-+\d.]+)%\)", fixed_section)
 
     assert 1.6 < beta_fixed < 1.8, beta_fixed
     assert abs(alpha_fixed/alpha_true - 1) < 0.1, (alpha_fixed, alpha_true)
-    assert abs(float(changes.group(1))) < 1.0
-    assert abs(float(changes.group(2))) < 1.0
+    assert len(changes) == 2
+    assert all([abs(float(change)) < 1.0 for change in changes])
 
     # The mass is that at the last point
     assert "At the last point" in fixed_section
