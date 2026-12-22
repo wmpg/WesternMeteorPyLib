@@ -1031,17 +1031,18 @@ def rectangular2EclipticCoord(x, y, z):
         the ecliptic reference frame, J2000 equinox, and in kilometers.
 
     Arguments:
-        x
-        y
-        z
+        x: [float or ndarray] X coordinate (km).
+        y: [float or ndarray] Y coordinate (km).
+        z: [float or ndarray] Z coordinate (km).
 
     Return:
-        L, B, r_au
+        L, B, r_au: [tuple of floats or ndarrays] Ecliptic longitude and latitude (radians), and the distance
+            (AU).
 
     """
 
-    # Calculate the distance from the Sun to the Earth in km
-    r = vectMag(np.array([x, y, z]))
+    # Calculate the distance from the Sun to the Earth in km, separately for every position
+    r = np.linalg.norm(np.array([x, y, z]), axis=0)
 
     # Calculate the ecliptic latitude
     B = np.arcsin(z/r)

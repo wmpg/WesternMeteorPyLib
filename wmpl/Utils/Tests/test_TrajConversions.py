@@ -14,10 +14,11 @@ import datetime
 import numpy as np
 
 from wmpl.Utils.Earth import calcTrueObliquity
-from wmpl.Utils.TrajConversions import EARTH, J2000_JD, altAz2RADec, cartesian2Geo, date2JD, \
-    ecef2LatLonAlt, eci2Synodic, eciToEcef, ecliptic2RaDec, equatorialCoordPrecession, geo2Cartesian, \
-    geodeticHeight, geodeticHeightScalar, jd2Date, jd2DynamicalTimeJD, jd2DynamicalTimeJDArray, jd2LST, \
-    latLon2UnitECEF, raDec2AltAz, raDec2ECI, raDec2Ecliptic
+from wmpl.Utils.TrajConversions import AU, EARTH, J2000_JD, altAz2RADec, cartesian2Geo, date2JD, \
+    ecef2LatLonAlt, eci2Synodic, eciToEcef, ecliptic2RaDec, ecliptic2RectangularCoord, \
+    equatorialCoordPrecession, geo2Cartesian, geodeticHeight, geodeticHeightScalar, jd2Date, \
+    jd2DynamicalTimeJD, jd2DynamicalTimeJDArray, jd2LST, latLon2UnitECEF, raDec2AltAz, raDec2ECI, \
+    raDec2Ecliptic, rectangular2EclipticCoord
 
 
 # Julian date of 2021-02-28
@@ -353,6 +354,21 @@ def testDatesWhichCannotBeRepresented():
 
 
 
+def testEclipticCoordinatesOfAnArrayMatchEachPosition():
+    """ Several positions at once give the same coordinates as one by one, and the inverse returns them. """
+
+    x, y, z = np.random.default_rng(1).normal(size=(3, 50))*AU
+
+    L, B, r_au = rectangular2EclipticCoord(x, y, z)
+
+    for k in range(len(x)):
+        assert np.allclose(rectangular2EclipticCoord(x[k], y[k], z[k]), (L[k], B[k], r_au[k]), \
+            rtol=1e-14, atol=0)
+
+    assert np.allclose(np.array(ecliptic2RectangularCoord(L, B, r_au))*AU, (x, y, z), rtol=1e-12, atol=1e-3)
+
+
+
 if __name__ == "__main__":
 
     # Run all tests
@@ -362,7 +378,7 @@ if __name__ == "__main__":
         testGeodeticHeightMatchesTheWMPLConversion, testUnitECEFPointsToTheGroundPoint, \
         testEciToEcefKeepsTheGroundPointAndRemovesTheRotation, testDynamicalTimeOfAnArrayMatchesEachDate, \
         testSynodicFrameFollowsTheBody, testDatesOutsideTheRangeOfDatetime, \
-        testDatesWhichCannotBeRepresented]
+        testDatesWhichCannotBeRepresented, testEclipticCoordinatesOfAnArrayMatchEachPosition]
 
     for test in test_list:
         test()
