@@ -4131,28 +4131,23 @@ class ObservationData:
                             except (IndexError, ValueError):
                                 continue
 
-                # Use the default also when the constant model is fixed without a lum_eff line
-                if (not (lum_eff_type_val == 0 and lum_eff_type_fixed)) or (luminous_efficiency is None):
-                    luminous_efficiency = 0.7  # fallback default
-
-            else:
+            # Use the fixed efficiency or the midpoint of its prior for types 0 and 9
+            if (luminous_efficiency is None) or not lum_eff_type_fixed or (lum_eff_type_val not in (0, 9)):
                 luminous_efficiency = 0.7
 
+            # Evaluate the chosen model at the average ground-relative speed
+            if lum_eff_type_val in (None, 0):
+                tau = luminous_efficiency/100
+                print("Computing the mass with a constant luminous efficiency of {:.3g}%".format( \
+                    luminous_efficiency))
 
+            else:
+                tau = lum_eff_type_val
+                print("Computing the mass with luminous efficiency model {:d} at the average speed".format( \
+                    tau))
 
-            print("NOTE: The mass was computing using a constant luminous efficiency",luminous_efficiency,"%")
-
-            # Compute the photometric mass
             photom_mass = calcMass(np.array(time_arr), np.array(mag_arr), traj.orbit.v_avg_norot, \
-                tau=luminous_efficiency/100, P_0m=self.P_0m)
-
-            # Recompute the mass with the luminous efficiency model at the average ground-relative speed,
-            #   iterated by calcMass() to the mass it gives
-            if (lum_eff_type_val is not None) and (lum_eff_type_val != 0):
-                photom_mass = calcMass(np.array(time_arr), np.array(mag_arr), traj.orbit.v_avg_norot, \
-                    tau=int(lum_eff_type_val), P_0m=self.P_0m)
-                print("NOTE: Recomputed the mass with the luminous efficiency model lum_eff_type = {:d} at the " \
-                    "average speed: {:.4e} kg".format(int(lum_eff_type_val), photom_mass))
+                tau=tau, P_0m=self.P_0m, lum_eff=luminous_efficiency)
 
             m_init_list.append(photom_mass)
 
