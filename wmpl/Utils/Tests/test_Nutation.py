@@ -12,7 +12,6 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
-import erfa
 
 import matplotlib
 matplotlib.use('Agg')
@@ -24,6 +23,7 @@ from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_JDT_REF, STRAIGHT
     straightMeteorPoints
 from wmpl.Utils.Earth import calcApparentSiderealEarthRotation, calcEquationOfEquinoxes
 from wmpl.Utils.Math import angleBetweenVectors
+from wmpl.Utils.Tests.OptionalModules import requires_erfa
 from wmpl.Utils.TrajConversions import J2000_JD, nutationMatrix, equatorialCoordJ2000ToDate, \
     equatorialCoordDateToJ2000, equatorialCoordPrecession, jd2DynamicalTimeJD, raDec2ECI, eci2RaDec, \
     geo2Cartesian, cartesian2Geo, raDec2AltAz_vect
@@ -47,8 +47,12 @@ def _angle(ra1, dec1, ra2, dec2):
         [float] Angle between the directions (arcsec).
     """
 
-    return 3600*np.degrees(angleBetweenVectors(np.array(raDec2ECI(ra1, dec1)), \
-        np.array(raDec2ECI(ra2, dec2))))
+    # Convert the directions to Cartesian vectors
+    vect1 = np.array(raDec2ECI(ra1, dec1))
+    vect2 = np.array(raDec2ECI(ra2, dec2))
+
+    # Use the arctangent, as the arccosine of the dot product cannot resolve angles below ~0.004 arcsec
+    return 3600*np.degrees(np.arctan2(np.linalg.norm(np.cross(vect1, vect2)), np.dot(vect1, vect2)))
 
 
 
@@ -62,6 +66,9 @@ def _iauJ2000ToDate(jd):
     Return:
         [3x3 ndarray] Rotation matrix, applied to column vectors.
     """
+
+    # ERFA is an optional module, only needed for the reference
+    import erfa
 
     return erfa.pnm80(2400000.5, jd2DynamicalTimeJD(jd) - 2400000.5)
 
@@ -86,6 +93,7 @@ def testTheNutationMatchesTheApparentSiderealTime():
 
 
 
+@requires_erfa
 def testJ2000ToDateAgreesWithTheIAU():
     """ Check that J2000 to date is within 0.2 arcsec of the IAU over three dates. Precession alone was up
         to 15.8 arcsec away.
@@ -122,6 +130,7 @@ def testTheConversionInverts():
 
 
 
+@requires_erfa
 def testTheJ2000PositionOfAStationMatchesTheIAU():
     """ Check that geo2Cartesian and cartesian2Geo convert a position to J2000 and back like the IAU, in
         both hemispheres. They used to give the colatitude to the precession as the declination, which put
@@ -167,6 +176,7 @@ def testTheLegacyConversionOnlyPrecesses():
 
 
 
+@requires_erfa
 def testATrajectoryFromJ2000LinesOfSightInverts():
     """ Check that a noise-free straight meteor is recovered from its lines of sight converted to J2000 with
         ERFA and read through prepareObservations. With precession alone, the radiant was 9.80 arcsec off

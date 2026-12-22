@@ -30,6 +30,7 @@ from wmpl.Utils.DynamicMassFit import pointOnTrajectory, _robust_linear_fit, fit
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, atmDensPoly, getAtmDensity
 from wmpl.Utils.Math import lineFunc
 from wmpl.Utils.Physics import groundSpeed, earthRotationVelocity
+from wmpl.Utils.Tests.OptionalModules import requires_astropy
 
 
 # A solved trajectory shipped with the repository (2019-10-23, four stations, gravity correction on)
@@ -89,12 +90,11 @@ def _referenceGroundFixedRadiant(lat, lon, ht, v_eci, jd):
     return np.degrees(np.arctan2(radiant @ east, radiant @ north)) % 360, np.degrees(np.arcsin(radiant @ up))
 
 
+@requires_astropy
 def testDerotatedRadiantMatchesAnIndependentFrameTransformation(traj):
     """ Along the whole observed path the helper agrees with an astropy TETE -> ITRS reference to better than
         the double-precession error it replaces (0.1-0.5 deg) by two orders of magnitude.
     """
-
-    pytest.importorskip("astropy")
 
     for length in np.linspace(0.0, 30000.0, 4):
         t = length/traj.v_avg

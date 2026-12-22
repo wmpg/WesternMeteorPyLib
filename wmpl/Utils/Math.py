@@ -847,6 +847,28 @@ def estimateHullOverlapRatio(hull1, hull2, niter=200, volume=False):
 ##############################################################################################################
 
 
+def circularInterval(angles, ci):
+    """ The confidence interval of angles on one continuous arc: the angles are unwrapped to within pi of
+        their circular mean, which puts the cut of the circle opposite the mean, before the percentiles are
+        taken, so the lower end is below the upper one.
+
+    Arguments:
+        angles: [array-like] Angles (radians).
+        ci: [float] Confidence interval, e.g. 95 (%).
+
+    Return:
+        (lower, upper): [float] The ends of the interval (radians), within pi of the circular mean.
+    """
+
+    angles = np.asarray(angles, dtype=float)
+    mean = scipy.stats.circmean(angles)
+    unwrapped = mean + (angles - mean + np.pi)%(2*np.pi) - np.pi
+    lower, upper = np.percentile(unwrapped, [50 - ci/2.0, 50 + ci/2.0])
+
+    return float(lower), float(upper)
+
+
+
 def confidenceInterval(data, ci, angle=False):
     """Compute confidence intervals for the given data.
 
@@ -1336,9 +1358,14 @@ def fitConfidenceInterval(x_data, y_data, conf=0.95, x_array=None, func=None):
 
 
 def generateDatetimeBins(dt_beg, dt_end, bin_days=7, utc_hour_break=12, tzinfo=None, reverse=False):
-    """Given a beginning and end datetime, bin this time range into bins bin_days long. The bin edges will
-        be at utc_hour_break UTC. 12:00 UTC is chosen because at that time it is midnight at the International
-        Date Line, and it is very unlikely that there are any meteor cameras there.
+    """ Given a beginning and end datetime, bin this time range into bins bin_days long. For bins a day or
+        longer, the bin edges will be at utc_hour_break UTC. 12:00 UTC is chosen because at that time it is
+        midnight at the International Date Line, which keeps most nights inside one bin. It does not keep
+        all of them there: 12:00 UTC is local midnight in New Zealand and falls in the evening in Australia,
+        so nights there can straddle an edge. Callers that select data by night folder must therefore also
+        look at the folder from the previous day (CorrelateRMS does). Bins shorter than a day are not
+        snapped, since snapping would collapse them all onto the same hour; their edges fall every bin_days
+        after dt_beg, and they do split nights.
 
     Arguments:
         dt_beg: [datetime] Begin datetime.
@@ -1347,7 +1374,7 @@ def generateDatetimeBins(dt_beg, dt_end, bin_days=7, utc_hour_break=12, tzinfo=N
     Keyword arguments:
         bin_days: [float] Length of bin in days.
         utc_hour_break: [float] UTC hour when the break in time will occur, i.e. this will be the edges of the
-            time bins.
+            time bins. Only applied when bin_days is a day or longer.
         tzinfo: [tz] pytz timezone object used for times. None by default.
 
     Return:
@@ -1372,11 +1399,13 @@ def generateDatetimeBins(dt_beg, dt_end, bin_days=7, utc_hour_break=12, tzinfo=N
 
         else:
             bin_beg = dt_beg + datetime.timedelta(days=i * bin_days)
-            bin_beg = bin_beg.replace(hour=int(utc_hour_break), minute=0, second=0, microsecond=0)
+            if bin_days > 0.999:
+                bin_beg = bin_beg.replace(hour=int(utc_hour_break), minute=0, second=0, microsecond=0)
 
         # Generate the bin ending edge
         bin_end = bin_beg + datetime.timedelta(days=bin_days)
-        bin_end = bin_end.replace(hour=int(utc_hour_break), minute=0, second=0, microsecond=0)
+        if bin_days > 0.999:
+            bin_end = bin_end.replace(hour=int(utc_hour_break), minute=0, second=0, microsecond=0)
 
         # Check that the ending bin is not beyond the end dt
         end_reached = False
@@ -1452,6 +1481,96 @@ def expSegmentIntegral(rho_0, scale, dh):
 
     return rho_0*dh*np.where(x == 0, 1.0, np.expm1(x_safe)/x_safe)
 
+
+
+def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
+    """ Interpolate states between stored ones with cubic Hermite polynomials, which use the positions and the
+        velocities at both ends of an interval.
+
+    Arguments:
+        grid_t: [ndarray] Times of the stored states, at least two.
+        grid_pos: [ndarray] Positions of the stored states, shape (M, 3).
+        grid_vel: [ndarray] Velocities of the stored states, the derivatives of the positions with time, shape
+            (M, 3).
+        times: [ndarray] Times to interpolate at, within the stored ones.
+
+    Return:
+        (positions, velocities): [ndarray] Interpolated positions and velocities, shape (N, 3).
+    """
+
+    # Sort the grid by time, as a backward propagation stores it in reverse
+    order = np.argsort(grid_t)
+    grid_t, grid_pos, grid_vel = grid_t[order], grid_pos[order], grid_vel[order]
+
+    i = np.clip(np.searchsorted(grid_t, times, side='right') - 1, 0, len(grid_t) - 2)
+    h = (grid_t[i + 1] - grid_t[i])[:, None]
+    s = ((times - grid_t[i])[:, None])/h
+
+    p0, p1 = grid_pos[i], grid_pos[i + 1]
+    m0, m1 = grid_vel[i]*h, grid_vel[i + 1]*h
+
+    h00 = 2*s**3 - 3*s**2 + 1
+    h10 = s**3 - 2*s**2 + s
+    h01 = -2*s**3 + 3*s**2
+    h11 = s**3 - s**2
+
+    positions = h00*p0 + h10*m0 + h01*p1 + h11*m1
+
+    # Derivatives of the basis functions give the velocities
+    d00 = 6*s**2 - 6*s
+    d10 = 3*s**2 - 4*s + 1
+    d01 = -6*s**2 + 6*s
+    d11 = 3*s**2 - 2*s
+
+    velocities = (d00*p0 + d10*m0 + d01*p1 + d11*m1)/h
+
+    return positions, velocities
+
+
+
+def percentileSigma(percentiles):
+    """ The standard deviation of a Gaussian from its 16th and 84th percentiles, half the distance between
+        them.
+
+    Arguments:
+        percentiles: [list] The 16th, 50th and 84th percentiles, or None.
+
+    Return:
+        [float] The standard deviation, or None without the percentiles.
+    """
+
+    if percentiles is None:
+        return None
+
+    return 0.5*(percentiles[2] - percentiles[0])
+
+
+
+def boundaryDistance(nominal, values, boundary):
+    """ How far a nominal value is from a boundary of the decision, in units of its Monte Carlo spread, and
+        which runs are on the other side.
+
+    Arguments:
+        nominal: [float] The nominal value.
+        values: [list] The values of the runs, None for a run without one.
+        boundary: [float] The boundary.
+
+    Return:
+        (z, sigma, sides): The distance in sigma [float] (None without a spread), the spread [float], and
+            for each run whether it is on the other side of the boundary from the nominal value [list of bool,
+            None for a run without a value].
+    """
+
+    known = np.array([x for x in values if x is not None], dtype=float)
+    if (nominal is None) or (len(known) < 2):
+        return None, None, None
+
+    sigma = float(np.std(known))
+    sides = [None if x is None else bool(np.sign(x - boundary) != np.sign(nominal - boundary)) \
+        for x in values]
+    z = abs(nominal - boundary)/sigma if sigma > 0 else np.inf
+
+    return float(z), sigma, sides
 
 
 

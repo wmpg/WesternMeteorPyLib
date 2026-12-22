@@ -15,7 +15,7 @@ from wmpl.Utils.Earth import calcEarthRectangularCoordJPL
 from wmpl.Utils.OrbitConstants import GAUSS_K
 from wmpl.Utils.ShowerAssociation import associateShower
 from wmpl.Utils.SolarLongitude import jd2SolLonJPL
-from wmpl.Utils.TrajConversions import J2000_OBLIQUITY, AU, SUN_MU, SUN_MASS, G, SIDEREAL_YEAR, \
+from wmpl.Utils.TrajConversions import J2000_OBLIQUITY, AU, SUN_MU, SUN_MASS, G, SIDEREAL_YEAR, EARTH, \
     jd2LST, jd2Date, jd2DynamicalTimeJD, eci2RaDec, altAz2RADec, raDec2AltAz, raDec2ECI, cartesian2Geo,\
     eclipticToRectangularVelocityVect, correctedEclipticCoord, datetime2JD, \
     geo2Cartesian, equatorialCoordDateToJ2000, equatorialCoordJ2000ToDate, eciDateToJ2000
@@ -106,6 +106,9 @@ class Orbit(object):
         # Velocity at infinity
         self.v_inf = None
 
+        # Escape velocity at the reference point (m/s)
+        self.v_esc = None
+
         # Pre-atmospheric air-column drag velocity correction added to v_init to obtain v_inf (m/s)
         self.dv_pre_atm = 0.0
 
@@ -195,6 +198,20 @@ class Orbit(object):
 
         if (not hasattr(self, 'b')) and (self.v_g is not None):
             self.b = calcLatitudeOfPerihelion(self.peri, self.node, self.i)
+
+
+
+    def isBound(self):
+        """ Check if the object is bound to the Earth, i.e. its velocity at infinity is below the escape
+            velocity, so it has no geocentric radiant and no heliocentric orbit.
+
+        Return:
+            [bool] True if the object is bound to the Earth.
+        """
+
+        # A finite velocity without a geocentric radiant is below the escape velocity
+        return (self.ra_g is None) and (self.v_inf is not None) and bool(np.isfinite(self.v_inf))
+
 
 
     def __repr__(self, uncertainties=None, v_init_ht=None):
@@ -365,6 +382,34 @@ class Orbit(object):
 
             out_str += "  IAU No.  = {:>4d}\n".format(shower_no)
             out_str += "  IAU code = {:>4s}\n".format(shower_code)
+
+            # Flag that a geocentric solution is possible if some Monte Carlo runs are bound to the Earth
+            bound_fraction = getattr(uncertainties, 'bound_fraction', None)
+            if bound_fraction:
+                out_str += "Geocentric solution possible: {:.1f}% of MC runs bound (Vinf < Vesc)\n".format( \
+                    100*bound_fraction)
+
+
+        # Write out the velocity of an object bound to the Earth, which has no orbit around the Sun
+        elif self.isBound():
+
+            out_str += "Bound to the Earth (v < v_esc): no heliocentric orbit, solve with " \
+                "wmpl.Trajectory.GeocentricTrajectory\n"
+
+            # Append the pre-atmospheric air-column drag correction to Vinf when applied
+            dv_pre_atm = getattr(self, 'dv_pre_atm', 0.0)
+            if (dv_pre_atm is not None) and (abs(dv_pre_atm) > 0.0):
+                v_inf_corr_str = ' ({:+.4f} km/s pre-atm drag corr)'.format(dv_pre_atm/1000.0)
+            else:
+                v_inf_corr_str = ''
+
+            out_str += "  Vinf   = {:s} km/s{:s}\n".format(valueFormat("{:>9.5f}", self.v_inf, '{:.5f}', \
+                uncertainties, 'v_inf', multi=1.0/1000), v_inf_corr_str)
+
+            # Write out the escape velocity at the reference point, which old orbits do not have
+            v_esc = getattr(self, 'v_esc', None)
+            if v_esc is not None:
+                out_str += "  Vesc   = {:>9.5f} km/s\n".format(v_esc/1000.0)
 
 
         return out_str
@@ -819,14 +864,17 @@ def calcOrbit(radiant_eci, v_init, v_avg, eci_ref, jd_ref, stations_fixed=False,
     orb.v_inf = v_init_corr
 
 
+    # Square of the escape velocity at the reference point, 2GM/r, with the WGS84 GM of the Earth which the
+    #   geocentric solver uses (wmpl.Trajectory.GeocentricForces)
+    v_esc_sq = 2*EARTH.GM/vectMag(eci_ref)
+    orb.v_esc = np.sqrt(v_esc_sq)
+
     # Make sure the velocity of the meteor is larger than the escape velocity
-    if v_init_corr**2 > (2*6.67408*5.9722)*1e13/vectMag(eci_ref):
+    if v_init_corr**2 > v_esc_sq:
 
         # Calculate the geocentric velocity (sqrt of squared initial velocity minus the square of the Earth escape 
         # velocity at the height of the trajectory), units are m/s.
-        # Square of the escape velocity is: 2GM/r, where G is the 2014 CODATA-recommended value of 
-        # 6.67408e-11 m^3/(kg s^2), and the mass of the Earth is M = 5.9722e24 kg
-        v_g = np.sqrt(v_init_corr**2 - (2*6.67408*5.9722)*1e13/vectMag(eci_ref))
+        v_g = np.sqrt(v_init_corr**2 - v_esc_sq)
 
 
         # Calculate the radiant corrected for Earth's rotation (ONLY if the stations were fixed, otherwise it
@@ -836,9 +884,10 @@ def calcOrbit(radiant_eci, v_init, v_avg, eci_ref, jd_ref, stations_fixed=False,
         # Calculate the Local Sidreal Time of the reference trajectory position
         lst_ref = np.radians(jd2LST(jd_ref, np.degrees(lon_ref))[0])
 
-        # Calculate the apparent zenith angle
-        zc = np.arccos(np.sin(dec_corr)*np.sin(lat_geocentric) \
-            + np.cos(dec_corr)*np.cos(lat_geocentric)*np.cos(lst_ref - ra_corr))
+        # Calculate the apparent zenith angle, keeping the cosine within [-1, 1] as rounding can take it just
+        #   past 1 for a radiant in the zenith
+        zc = np.arccos(np.clip(np.sin(dec_corr)*np.sin(lat_geocentric) \
+            + np.cos(dec_corr)*np.cos(lat_geocentric)*np.cos(lst_ref - ra_corr), -1.0, 1.0))
 
         # Calculate the zenith attraction correction
         delta_zc = 2*np.arctan2((v_init_corr - v_g)*np.tan(zc/2), v_init_corr + v_g)
