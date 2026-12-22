@@ -8270,7 +8270,7 @@ if __name__ == "__main__":
     arg_parser.add_argument('--sigmab', metavar='SIGMA_B', type=float, default=None, \
         help="Bulk ablation coefficient in kg/MJ, derived from beta with mu = 2/3. If the profile interval " \
         "of beta is open, so the lag does not determine beta, also fix beta from this value and the entry " \
-        "velocity and fit alpha to the lag, with the full fit only (Stevenson et al. 2026). That paper " \
+        "velocity (Stevenson et al. 2026) and fit alpha to the lag, with the full fit only. That paper " \
         "takes 0.025 for asteroidal and 0.050 for cometary sporadic meteoroids, and 0.0743 for small irons.")
 
     arg_parser.add_argument('-x', '--hideplots', action="store_true", \
@@ -8920,16 +8920,16 @@ if __name__ == "__main__":
         ### ###
 
 
-        ### Fit alpha with beta fixed by the bulk ablation coefficient (Stevenson et al. 2026) ###
+        ### Fit alpha with beta fixed by the bulk ablation coefficient ###
 
         # The lag does not determine beta if its interval reaches a bound
         beta_undetermined = lag_profile['beta_lower_at_bound'] or lag_profile['beta_upper_at_bound']
 
-        if (cml_args.sigmab is None) and beta_undetermined and (cml_args.lagfit == 'full'):
+        # A beta with an upper limit is a result of the fit, so suggest the option only without one
+        if (cml_args.sigmab is None) and lag_profile['beta_upper_at_bound'] and (cml_args.lagfit == 'full'):
             print()
-            print("NOTE: The profile interval of beta is open, so the lag does not determine beta. Give " \
-                "the bulk ablation coefficient with --sigmab to fix beta and fit alpha (Stevenson et al. " \
-                "2026)")
+            print("NOTE: The lag gives no upper limit of beta. If the type of the meteoroid is known, give " \
+                "its bulk ablation coefficient with --sigmab to fix beta and fit only alpha")
 
         if (cml_args.sigmab is not None) and (not beta_undetermined):
             print()
@@ -8952,38 +8952,57 @@ if __name__ == "__main__":
                 station_data, slant_column.lengthScale, factor*beta_fixed, entry_fit)[1] \
                 for factor in [0.5, 2.0]]
 
-            # Masses with mu = 2/3, as for beta
-            vel_end_fixed = alphaBetaVelocity(ht_data_rescaled[0], alpha_fixed, beta_fixed, v_init_fixed)
-            m_init_fixed, m_final_fixed = alphaBetaMasses(alpha_fixed, beta_fixed, slope, mu=2/3, \
-                dens=cml_args.dens, shape_coeff=cml_args.ga, gamma=1.0, vel_init=v_init_fixed, \
-                vel_end=vel_end_fixed)
+            # Interval of alpha with this beta, with the sides which reach a bound of the fit
+            alpha_interval = {'alpha_lower': alpha_lower, 'alpha_lower_at_bound': np.isnan(alpha_lower), \
+                'alpha_upper': alpha_upper, 'alpha_upper_at_bound': np.isnan(alpha_upper)}
+
+            # An alpha at a bound of the fit or with an interval open on both sides is not a result
+            alpha_undetermined = (len(alphaBetaBoundWarnings(alpha_fixed, 1.0)) > 0) \
+                or (np.isnan(alpha_lower) and np.isnan(alpha_upper))
 
             print()
-            print("Alpha with beta fixed by the bulk ablation coefficient (Stevenson et al. 2026):")
-            print("------------------------------------------------------------------------------")
-            print("NOTE: Beta is not fitted, it follows from sigma_b = {:.4f} kg/MJ (--sigmab) with " \
-                "mu = 2/3 and the entry velocity, and alpha is fitted to the lag with it".format( \
-                cml_args.sigmab))
-            print("Beta  = {:.4g}".format(beta_fixed))
-            print("Alpha = {:.3f}  [{:.3g}% profile with beta fixed: {:.3f} - {:.3f}]".format(alpha_fixed, \
-                lag_profile['ci'], alpha_lower, alpha_upper))
-            print("Alpha with beta x0.5 and x2 = {:.3f} and {:.3f} ({:+.1%} and {:+.1%})".format(alpha_half, \
-                alpha_double, alpha_half/alpha_fixed - 1, alpha_double/alpha_fixed - 1))
-            print("ln(beta)             = {:.2f}".format(np.log(beta_fixed)))
-            print("ln(alpha*sin(slope)) = {:.2f}".format(np.log(alpha_fixed*np.sin(slope))))
-            print("Masses with mu = 2/3, dens = {:d} kg/m^3, Gamma*A = {:.2f}:".format(int(cml_args.dens), \
-                cml_args.ga))
-            print("    Initial = {:.3e} kg".format(m_init_fixed))
-            print("    Final   = {:.3e} kg".format(m_final_fixed))
+            print("Alpha with beta fixed by the bulk ablation coefficient:")
+            print("-------------------------------------------------------")
+            print("NOTE: Beta is not fitted, it is taken from sigma_b = {:.4f} kg/MJ (--sigmab) with " \
+                "mu = 2/3 and the entry velocity (Stevenson et al. 2026, Eq. 6)".format(cml_args.sigmab))
+            print("Beta  = {:.4g} (fixed)".format(beta_fixed))
+
+            if alpha_undetermined:
+                print("Alpha = not determined by the lag with this beta either  [{:.3g}% profile with beta " \
+                    "fixed: {:s}]".format(lag_profile['ci'], profileIntervalText(alpha_interval, 'alpha')))
+
+            else:
+
+                # Masses with mu = 2/3, as for beta
+                vel_end_fixed = alphaBetaVelocity(ht_data_rescaled[0], alpha_fixed, beta_fixed, v_init_fixed)
+                m_init_fixed, m_final_fixed = alphaBetaMasses(alpha_fixed, beta_fixed, slope, mu=2/3, \
+                    dens=cml_args.dens, shape_coeff=cml_args.ga, gamma=1.0, vel_init=v_init_fixed, \
+                    vel_end=vel_end_fixed)
+
+                print("Alpha = {:.3f}  [{:.3g}% profile with beta fixed: {:s}]".format(alpha_fixed, \
+                    lag_profile['ci'], profileIntervalText(alpha_interval, 'alpha')))
+                print("Alpha with beta x0.5 and x2 = {:.3f} and {:.3f} ({:+.1%} and {:+.1%})".format( \
+                    alpha_half, alpha_double, alpha_half/alpha_fixed - 1, alpha_double/alpha_fixed - 1))
+                print("ln(beta)             = {:.2f}".format(np.log(beta_fixed)))
+                print("ln(alpha*sin(slope)) = {:.2f}".format(np.log(alpha_fixed*np.sin(slope))))
+                print("Masses with mu = 2/3, dens = {:d} kg/m^3, Gamma*A = {:.2f}:".format( \
+                    int(cml_args.dens), cml_args.ga))
+                print("    Initial            = {:.3e} kg".format(m_init_fixed))
+                print("    At the last point  = {:.3e} kg ({:.1f} km)".format(m_final_fixed, ht_dyn/1000))
+
+                # The mass at the last point is not the terminal mass of a fireball still at its entry speed
+                if little_deceleration:
+                    print("NOTE: The mass at the last point is the mass still ablating there, not the " \
+                        "mass which reaches the ground")
 
             # The lag excludes a beta beyond a closed side of its profile interval
             if ((not lag_profile['beta_lower_at_bound']) and (beta_fixed < lag_profile['beta_lower'])) \
                 or ((not lag_profile['beta_upper_at_bound']) and (beta_fixed > lag_profile['beta_upper'])):
                 print("WARNING: This beta is outside the {:.3g}% profile interval of beta ({:s}), so the " \
                     "lag excludes this sigma_b".format(lag_profile['ci'], profileIntervalText(lag_profile, \
-                    'beta')))
+                    'beta', notes=False)))
 
-            print("------------------------------------------------------------------------------")
+            print("-------------------------------------------------------")
 
         ### ###
 
