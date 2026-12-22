@@ -190,6 +190,7 @@ noise_lum, 5, n_lum0, invgamma      # Luminosity noise [J/s] (Inverse Gamma)
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).
 * *Warning:* Adding too many variables (>30) may prevent Dynesty from converging on a solution.
+* The fragments made by an `F` or `EF` entry can break again, as in the model of Borovička et al. (2013): give the entry a name (`name,G,fix`) and the entries that break its fragments that name as the parent (`parent,G,fix`). The `gamma` of an `M`, `F`, `EF` or `D` entry is the drag coefficient of the fragments it makes or changes. The entries are applied in the order of the file.
 
 ---
 

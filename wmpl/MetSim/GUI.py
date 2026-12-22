@@ -592,11 +592,15 @@ class WakeContainter(object):
 
 class FragmentationEntry(object):
     def __init__(self, frag_type, height, number, mass_percent, sigma, gamma, erosion_coeff, grain_mass_min, \
-        grain_mass_max, mass_index, normalize_units=False, upward_only=None):
+        grain_mass_max, mass_index, normalize_units=False, upward_only=None, name=None, parent=None):
         """ A container for every fragmentation entry. 
 
         normalize_units: [bool] Convert the units of sigma and erosion coeff from s^2 km^-2 to s^2 m^-2,
             and convert the height to meters from km.
+        name: [str] Name of the fragments made by this entry, which the entries with this name as the parent
+            fragment again. None by default.
+        parent: [str] Name of the fragments this entry is applied to, instead of the main fragment. None by
+            default.
         """
 
         norm = 0.0
@@ -691,6 +695,16 @@ class FragmentationEntry(object):
             else:
                 self.mass_index = None
 
+        # Name of the fragments made by this entry
+        self.name = None
+        if (name is not None) and len(str(name).strip()):
+            self.name = str(name).strip()
+
+        # Name of the fragments this entry is applied to, None for the main fragment
+        self.parent = None
+        if (parent is not None) and len(str(parent).strip()):
+            self.parent = str(parent).strip()
+
         ### ###
 
 
@@ -770,8 +784,19 @@ class FragmentationEntry(object):
 
 
 
-    def toString(self):
-        """ Convert the entry to a string that can be written to a text file. """
+    def toString(self, write_parent=None):
+        """ Convert the entry to a string that can be written to a text file.
+
+        Keyword arguments:
+            write_parent: [bool] Write the columns with the name and the parent. None by default, in which case
+                they are only written if the entry has a name or a parent.
+
+        Return:
+            [str] The line of the fragmentation file.
+        """
+
+        if write_parent is None:
+            write_parent = (self.name is not None) or (self.parent is not None)
 
         line_entries = []
 
@@ -826,6 +851,19 @@ class FragmentationEntry(object):
             line_entries.append("{:5.2f}".format(self.mass_index))
         else:
             line_entries.append(5*" ")
+
+        # Add the name and the parent
+        if write_parent:
+
+            if self.name is not None:
+                line_entries.append("{:>6s}".format(self.name))
+            else:
+                line_entries.append(6*" ")
+
+            if self.parent is not None:
+                line_entries.append("{:>6s}".format(self.parent))
+            else:
+                line_entries.append(6*" ")
 
 
         # Join the entries to one string
@@ -942,16 +980,34 @@ class FragmentationContainer(object):
 
             entries = line.split(',')
 
-            # There need to be exactly 10 entries for every fragmentation
-            if len(entries) != 10:
+            # There need to be 10 entries for every fragmentation, which the name and the parent can follow
+            if len(entries) not in [10, 11, 12]:
                 print("ERROR! Cannot read fragmentation line:")
                 print(line)
                 continue
 
+            # Take the name and the parent if given
+            name, parent = (entries[10:] + [None, None])[:2]
+
             # Create a new fragmentation entry
-            frag_entry = FragmentationEntry(*entries, normalize_units=True)
+            frag_entry = FragmentationEntry(*entries[:10], normalize_units=True, name=name, parent=parent)
+
+            # An A entry changes all fragments, so it cannot be applied only to the fragments of a parent
+            if (frag_entry.frag_type == "A") and (frag_entry.parent is not None):
+                print("ERROR! An A entry changes all fragments and cannot have a parent, so it is skipped:")
+                print(line)
+                continue
 
             self.fragmentation_entries.append(frag_entry)
+
+        # An entry with a parent is applied to the fragments of the F or EF entry of that name
+        names = [frag_entry.name for frag_entry in self.fragmentation_entries \
+            if frag_entry.frag_type in ("F", "EF")]
+        for frag_entry in self.fragmentation_entries:
+            if (frag_entry.parent is not None) and (frag_entry.parent not in names):
+                print("WARNING! No F or EF entry has the name {:s}, the parent of this entry, which is not "\
+                    "applied:".format(frag_entry.parent))
+                print(frag_entry.toString())
 
 
         # Set the fragmentation entries to constants
@@ -973,6 +1029,11 @@ class FragmentationContainer(object):
     def toString(self):
         """ Convert the container to a string. """
 
+        # The columns with the name and the parent are only written if they are used, as versions of WMPL
+        #   without them cannot read such files
+        write_parent = any([(frag_entry.name is not None) or (frag_entry.parent is not None) \
+            for frag_entry in self.fragmentation_entries])
+
         # Write the header
         out_str  = ""
         out_str += """# MetSim fragmentation file.
@@ -981,24 +1042,42 @@ class FragmentationContainer(object):
 #   - *INIT - Initial parameters taken from the GUI. Ready only, cannot be set in this file.
 #   - M    - Main fragment - parameter change.
 #           - REQUIRED: Height.
-#           - Possible: Ablation coeff, Erosion coeff, Grain masses, Mass index.
+#           - Possible: Ablation coeff, Gamma, Erosion coeff, Grain masses, Mass index, Parent.
 #   - A    - All fragments - parameter change.
 #           - REQUIRED: Height.
 #           - Possible: Ablation coeff, Gamma.
 #   - F    - New single-body fragment.
 #           - REQUIRED: Height, Number, Mass (%).
-#           - Possible: Ablation coeff.
+#           - Possible: Ablation coeff, Gamma, Name, Parent.
 #   - EF   - New eroding fragment. A mass index of 2.0 will be assumed if not given.
 #           - REQUIRED: Height, Number, Mass (%), Erosion coeff, Grain masses.
-#           - Possible: Ablation coeff, Mass index.
+#           - Possible: Ablation coeff, Gamma, Mass index, Name, Parent.
 #   - D    - Dust release. Only the grain mass range needs to be specified. A mass index of 2.0 will be assumed if not given.
 #           - REQUIRED: Height, Mass (%), Grain MIN mass, Grain MAX mass.
-#           - Possible: Mass index.
+#           - Possible: Gamma, Mass index, Parent.
 # 
 # If the character "U" is added before the height (e.g. U92.500), the fragmentation will only be applied when the object is going up.
 # This feature is useful for modelling Earth grazers.
 #
-#                             INPUTS (leave unchanged fields empty)                                      #        OUTPUTS  (do not fill in!)                                  #
+# The fragments made by an F or EF entry with a Name are fragmented again by the entries with that name as the Parent.
+# Such an entry is applied to each of these fragments when it passes the height of the entry, and its Mass (%) is
+# of that fragment. The outputs of such an entry are those of one of these fragments.
+# The Name and the Parent are two optional columns after the Mass index, separated by commas. Older versions of WMPL
+# cannot read files with these columns.
+#
+"""
+
+        # Write the header of the table
+        if write_parent:
+            out_str += """#                             INPUTS (leave unchanged fields empty)                                                      #        OUTPUTS  (do not fill in!)                                  #
+# ---------------------------------------------------------------------------------------------------------------------- # ------------------------------------------------------------------ #
+# Type, Height (km), Number, Mass (%), Ablation coeff, Gamma, Erosion coeff, Grain MIN, Grain MAX, Mass , Name  , Parent #  Time (s),  Dyn press, Velocity, Parent mass, Mass (kg), Final mass #
+#     ,            ,       ,         , (s^2 km^-2)   ,      , (s^2 km^-2)  , mass (kg), mass (kg), index,       ,        #          ,  (kPa)   , (km/s)  , (kg)       ,          , (kg)       #
+#-----,------------,-------,---------,---------------,------,--------------,----------,----------,------,-------,--------#----------,----------,---------,------------,----------,----------- #
+"""
+
+        else:
+            out_str += """#                             INPUTS (leave unchanged fields empty)                                      #        OUTPUTS  (do not fill in!)                                  #
 # ------------------------------------------------------------------------------------------------------ # ------------------------------------------------------------------ #
 # Type, Height (km), Number, Mass (%), Ablation coeff, Gamma, Erosion coeff, Grain MIN, Grain MAX, Mass  #  Time (s),  Dyn press, Velocity, Parent mass, Mass (kg), Final mass #
 #     ,            ,       ,         , (s^2 km^-2)   ,      , (s^2 km^-2)  , mass (kg), mass (kg), index #          ,  (kPa)   , (km/s)  , (kg)       ,          , (kg)       #
@@ -1046,7 +1125,7 @@ class FragmentationContainer(object):
 
         # Write fragmentation entries
         for frag_entry in frag_entry_list:
-            out_str += frag_entry.toString() + "\n"
+            out_str += frag_entry.toString(write_parent=write_parent) + "\n"
 
 
         return out_str
