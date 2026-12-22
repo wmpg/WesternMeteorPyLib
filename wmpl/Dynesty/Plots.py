@@ -35,6 +35,7 @@ except ImportError:
 
 from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
     leadingFragmentDescent, simulatedLengthsDynesty, logLikelihoodDynesty
+from wmpl.Dynesty.Priors import FIT_DATA_NOISE
 from wmpl.MetSim.GUI import loadConstants
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
 from wmpl.Utils.Physics import calcRadiatedEnergy
@@ -772,6 +773,26 @@ def _maybe_integrate_luminosity(sim, obs_data):
     except Exception:
         # be silent and keep raw arrays if integration fails for any reason
         pass
+
+
+
+def parameterSamples(name, samples, variables, const):
+    """ Take the values of a parameter in all samples, also if the parameter was not sampled.
+
+    Arguments:
+        name: [str] Name of the parameter.
+        samples: [ndarray] Linear values of the samples, one row per sample.
+        variables: [list of str] Names of the sampled parameters, in the order of the columns.
+        const: [Constants object] Constants of a simulation of the run, with the values which were not sampled.
+
+    Return:
+        [ndarray] Value of the parameter in every sample.
+    """
+
+    if name in variables:
+        return samples[:, variables.index(name)].astype(float)
+
+    return np.full(len(samples), float(getattr(const, name)))
 
 
 
@@ -1771,13 +1792,14 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     _, best_guess_time_offset = simulatedLengthsDynesty(best_guess_obj_plot, obs_data)
     print("Best fit lag time offset t0: {:+.2f} ms".format(1000*best_guess_time_offset))
 
-    # find the index of m_init in variables
-    i_m_init = variables.index('m_init')
+    # Take the initial mass and density of the samples, which can also be fixed
+    m_init_samples = parameterSamples('m_init', samples_equal, variables, best_guess_obj_plot.const)
+    rho_samples = parameterSamples('rho', samples_equal, variables, best_guess_obj_plot.const)
 
     # Compute the luminous efficiency of the samples with the initial speed relative to the ground
     v_init_ground = obs_data.velocities[0] - getattr(obs_data, 'v_rotation', 0.0)
     tau = calcRadiatedEnergy(np.array(obs_data.time_lum), np.array(obs_data.absolute_magnitudes), \
-        P_0m=obs_data.P_0m)*2/(samples_equal[:, i_m_init]*v_init_ground**2)*100
+        P_0m=obs_data.P_0m)*2/(m_init_samples*v_init_ground**2)*100
 
     # calculate the weights calculate the weighted median and the 95 CI for tau
     # tau_low95, tau_median, tau_high95 = _quantile(tau, [0.025, 0.5, 0.975],  weights=weights)
@@ -1791,10 +1813,12 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         colors='olive')
     print(f"Tau: {tau_median:.4f} 95CI ({tau_low95:.4f} - {tau_high95:.4f}) %")
 
-    # find erosion change height
-    if 'erosion_height_change' in variables and 'm_init' in variables:
-        erosion_height_change = best_guess[variables.index('erosion_height_change')]
-        m_init = best_guess[variables.index('m_init')]
+    # Average the density over the mass if the erosion change is sampled, or fixed and reached
+    if ('erosion_height_change' in variables) or \
+        (best_guess_obj_plot.const.mass_at_erosion_change is not None):
+
+        erosion_height_change = best_guess_obj_plot.const.erosion_height_change
+        m_init = best_guess_obj_plot.const.m_init
 
         heights = np.array(best_guess_obj_plot.leading_frag_height_arr, dtype=np.float64)[:-1]
         mass_best = np.array(best_guess_obj_plot.mass_total_active_arr, dtype=np.float64)[:-1]
@@ -1805,10 +1829,13 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         if mass_before is None:
             mass_before = mass_best[np.argmin(np.abs(heights - erosion_height_change))]
         
-        # # precise erosion tal energy calculation ########################
-        rho_total_arr = samples_equal[:, variables.index('rho')].astype(float)*(abs(m_init-mass_before)/m_init) + samples_equal[:, variables.index('erosion_rho_change')].astype(float)*(mass_before/m_init)
+        # Weigh the densities before and after the change with the mass lost in each part
+        rho_change_samples = parameterSamples('erosion_rho_change', samples_equal, variables, \
+            best_guess_obj_plot.const)
+        rho_total_arr = rho_samples*(abs(m_init - mass_before)/m_init) \
+            + rho_change_samples*(mass_before/m_init)
     else:
-        rho_total_arr = samples_equal[:, variables.index('rho')].astype(float)
+        rho_total_arr = rho_samples
 
     rho_median_approx, rho_low95_approx, rho_high95_approx = _plot_distrib_weighted(
         rho_total_arr,
@@ -2038,21 +2065,16 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
     # Take the noise of the best sample, with the parameters sampled in the logarithm as linear values
     best_sample = _apply_log_flags_to_sample(dynesty_run_results.samples[sim_num], variables, flags_dict)
-    if 'noise_lag' in variables:
-        best_noise_lag = best_sample[variables.index('noise_lag')]
-    elif 'noise_lag' in fixed_values.keys():
-        best_noise_lag = fixed_values['noise_lag']
-    else:
-        print('No noise_lag found in variables or fixed_values')
-    if 'noise_lum' in variables:
-        best_noise_lum = best_sample[variables.index('noise_lum')]
-    elif 'noise_lum' in fixed_values.keys():
-        best_noise_lum = fixed_values['noise_lum']
-    else:
-        print('No noise_lum found in variables or fixed_values')
+    best_noise = {}
+    for noise_name in ('noise_lum', 'noise_lag'):
+        if noise_name in variables:
+            best_noise[noise_name] = best_sample[variables.index(noise_name)]
+        else:
+            best_noise[noise_name] = fixed_values.get(noise_name, getattr(obs_data, noise_name))
 
     print('Correct the LogL with the best noise values for the json files (if any):')
-    plotJSONDataVsObs(obs_data,output_folder,best_noise_lum=best_noise_lum,best_noise_lag=best_noise_lag)
+    plotJSONDataVsObs(obs_data, output_folder, best_noise_lum=best_noise['noise_lum'], \
+        best_noise_lag=best_noise['noise_lag'])
 
     ### PLOT posterior bands vs height and save to backup ###
 
@@ -2309,6 +2331,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         f.write(f"Approx. mass weighted $\\rho$ : {rho_median_approx:.2f} 95CI ({rho_low95_approx:.2f} - {rho_high95_approx:.2f}) kg/m^3\n")
         if save_backup:
             f.write(f"Real mass weighted $\\rho$ : {rho_median_real:.2f} 95CI ({rho_lo_real:.2f} - {rho_hi_real:.2f}) kg/m^3\n")
+        f.write("Fitted data: {:s}\n".format(", ".join(getattr(obs_data, 'fit_data', FIT_DATA_NOISE))))
         f.write("\nBest fit Noise:\n")
         f.write("{:<8}|{:>12}|{:>12}|{:>12}|{:>12}|\n".format(
             "Noise:", "Abs.Mag [-]", "Lum [W]", "Vel [km/s]", "Lag [m]"))

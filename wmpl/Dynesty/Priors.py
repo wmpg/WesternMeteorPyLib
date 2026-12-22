@@ -9,6 +9,10 @@ from scipy.optimize import curve_fit
 from scipy.stats import norm, invgamma
 
 
+# Data which can be fitted, with the name of its noise
+FIT_DATA_NOISE = {'lum': 'noise_lum', 'lag': 'noise_lag'}
+
+
 def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
     """ Read the prior file and generate the bounds, flags, and fixed values for the dynesty sampler.
 
@@ -808,6 +812,30 @@ def readSimParams(file_path, user_inputs=None, object_meteor=None):
                 P_0m = chosen
 
     return noise_lag_prior, noise_lum_prior, fps, P_0m
+
+
+
+def removeUnusedNoise(bounds, flags_dict, fixed_values, fit_data):
+    """ Remove the noise of the data which is not fitted from the parameters, as it does not change the
+        likelihood.
+
+    Arguments:
+        bounds: [list] Bounds of the sampled parameters.
+        flags_dict: [dict] Flags of the sampled parameters, in the order of the bounds.
+        fixed_values: [dict] Values of the fixed parameters.
+        fit_data: [tuple of str] Fitted data, lum and lag or one of them.
+
+    Return:
+        bounds, flags_dict, fixed_values: [tuple] The parameters without the unused noise.
+    """
+
+    unused = [noise_name for name, noise_name in FIT_DATA_NOISE.items() if name not in fit_data]
+
+    bounds = [bound for bound, var_name in zip(bounds, flags_dict) if var_name not in unused]
+    flags_dict = {var_name: flags for var_name, flags in flags_dict.items() if var_name not in unused}
+    fixed_values = {var_name: value for var_name, value in fixed_values.items() if var_name not in unused}
+
+    return bounds, flags_dict, fixed_values
 
 
 

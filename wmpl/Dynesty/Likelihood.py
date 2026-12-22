@@ -8,6 +8,7 @@ import signal
 
 import numpy as np
 
+from wmpl.Dynesty.Priors import FIT_DATA_NOISE
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
     lagTimeOffsetMax
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
@@ -633,6 +634,70 @@ def checkFixedValues(fixed_values):
 
 
 
+def logLikelihoodLum(simulation_results, obs_data):
+    """ Compute the log-likelihood of the observed light curve.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [object] Observations.
+
+    Return:
+        [float] Log-likelihood, -np.inf if the simulation does not cover all observed points.
+    """
+
+    # Map the observed heights onto the simulation up to the first rise of the leading fragment
+    n_descent = leadingFragmentDescent(simulation_results)
+    ht_descent = np.flip(simulation_results.leading_frag_height_arr[:n_descent])
+    simulated_time = np.interp(obs_data.height_lum, ht_descent, \
+        np.flip(simulation_results.time_arr[:n_descent]), left=np.nan, right=np.nan)
+
+    # Reject the simulation if it does not cover all observed heights
+    if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(obs_data.time_lum)):
+        return -np.inf
+
+    # Integrate the luminosity over the frames if they are longer than the time step of the simulation
+    if 1/obs_data.fps_lum > simulation_results.const.dt:
+        luminosity_sim, _ = integrateLuminosity(simulation_results.time_arr - simulated_time[0], \
+            obs_data.time_lum, simulation_results.luminosity_arr, simulation_results.const.dt, \
+            obs_data.fps_lum, obs_data.P_0m)
+
+    else:
+        luminosity_sim = np.interp(obs_data.height_lum, ht_descent, \
+            np.flip(simulation_results.luminosity_arr[:n_descent]), left=np.nan, right=np.nan)
+
+    # Reject the simulation if it does not cover all observed frames
+    if np.sum(~np.isnan(luminosity_sim)) != np.sum(~np.isnan(obs_data.luminosity)):
+        return -np.inf
+
+    return np.nansum(-0.5*np.log(2*np.pi*obs_data.noise_lum**2) \
+        - 0.5/(obs_data.noise_lum**2)*(obs_data.luminosity - luminosity_sim)**2)
+
+
+
+def logLikelihoodLag(simulation_results, obs_data):
+    """ Compute the log-likelihood of the observed lag.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [object] Observations.
+
+    Return:
+        [float] Log-likelihood, -np.inf if the simulation does not cover all observed points.
+    """
+
+    # Compare the lengths at the observed times, with the simulation passing the first point at the fitted
+    #   time offset, which is equal to comparing the lags computed with the same velocity
+    len_sim, _ = simulatedLengthsDynesty(simulation_results, obs_data)
+
+    # Reject the simulation if it does not cover all observed lag points
+    if np.sum(~np.isnan(len_sim)) != np.sum(~np.isnan(obs_data.length)):
+        return -np.inf
+
+    return np.nansum(-0.5*np.log(2*np.pi*obs_data.noise_lag**2) \
+        - 0.5/(obs_data.noise_lag**2)*(obs_data.length - len_sim)**2)
+
+
+
 def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
     """ Calculate the log-likelihood for Dynesty.
 
@@ -714,65 +779,13 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
 
         finally:
             signal.alarm(0)  # Cancel alarm
-        
-    ### LUM CALC ###
 
-    # Map the observed heights onto the simulation up to the first rise of the leading fragment
-    n_descent = leadingFragmentDescent(simulation_results)
-    ht_descent = np.flip(simulation_results.leading_frag_height_arr[:n_descent])
-
-    simulated_time = np.interp(obs_metsim_obj.height_lum,
-                                       ht_descent,
-                                       np.flip(simulation_results.time_arr[:n_descent]),
-                                       left=np.nan, right=np.nan)
-    # check if the length of the lag_sim is the same as the length of the obs_metsim_obj.lag
-    if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(obs_metsim_obj.time_lum)):
-        return -np.inf
-
-    # all simulated time is the time_arr subtract the first time of the simulation
-    all_simulated_time = simulation_results.time_arr- simulated_time[0]#
-    # find the integral of the luminosity in time in between FPS but not valid for CAMO narrowfield cameras as there is no smearing because it follows the meteor
-    if (1/obs_metsim_obj.fps_lum > simulation_results.const.dt): # and (not any('1T' in station for station in obs_metsim_obj.stations_lum) or not any('2T' in station for station in obs_metsim_obj.stations_lum)): # FPS is lower than the simulation time step need to integrate the luminosity
-        simulated_lc_intensity, _ = integrateLuminosity(all_simulated_time,obs_metsim_obj.time_lum,simulation_results.luminosity_arr,simulation_results.const.dt,obs_metsim_obj.fps_lum,obs_metsim_obj.P_0m)
-
-        # Reject the simulation if it does not cover all observed frames
-        if np.sum(~np.isnan(simulated_lc_intensity)) != np.sum(~np.isnan(obs_metsim_obj.luminosity)):
-            return -np.inf
-    else:
-        # too high frame rate, just interpolate the luminosity
-        simulated_lc_intensity = np.interp(obs_metsim_obj.height_lum,
-                                           ht_descent,
-                                           np.flip(simulation_results.luminosity_arr[:n_descent]),
-                                           left=np.nan, right=np.nan)
-        # check if the length of the simulated_lc_intensity is the same as the length of the obs_metsim_obj.luminosity
-        if np.sum(~np.isnan(simulated_lc_intensity)) != np.sum(~np.isnan(obs_metsim_obj.luminosity)):
-            return -np.inf
-
-    ### LAG CALC ###
-
-    # Compare the lengths at the observed times, with the simulation passing the first point at the fitted
-    #   time offset, which is equal to comparing the lags computed with the same velocity
-    len_sim, _ = simulatedLengthsDynesty(simulation_results, obs_metsim_obj)
-
-    # Reject the simulation if it does not cover all observed lag points
-    if np.sum(~np.isnan(len_sim)) != np.sum(~np.isnan(obs_metsim_obj.length)):
-        return -np.inf
-
-    ### Log Likelihood ###
-
-    log_likelihood_lum = np.nansum(-0.5*np.log(2*np.pi*obs_metsim_obj.noise_lum**2) - 0.5/(obs_metsim_obj.noise_lum**2)*(obs_metsim_obj.luminosity - simulated_lc_intensity) ** 2)
-    # print("log_likelihood_lum:", log_likelihood_lum)
-    log_likelihood_lag = np.nansum(-0.5*np.log(2*np.pi*obs_metsim_obj.noise_lag**2) \
-        - 0.5/(obs_metsim_obj.noise_lag**2)*(obs_metsim_obj.length - len_sim)**2)
-    # print("log_likelihood_lag:", log_likelihood_lag)
-
-    log_likelihood_tot = log_likelihood_lum + log_likelihood_lag
-
-    ### Chi Square ###
-
-    # chi_square_lum = - 0.5/(obs_metsim_obj.noise_lum**2)*np.nansum((obs_metsim_obj.luminosity_arr - simulated_lc_intensity) ** 2)  # add the error
-    # chi_square_lag = - 0.5/(obs_metsim_obj.noise_lag**2)*np.nansum((obs_metsim_obj.lag - lag_sim) ** 2)  # add the error
-
-    # log_likelihood_tot = chi_square_lum + chi_square_lag
+    # Add up the likelihoods of the fitted data
+    fit_data = getattr(obs_metsim_obj, 'fit_data', tuple(FIT_DATA_NOISE))
+    log_likelihood_tot = 0.0
+    if 'lum' in fit_data:
+        log_likelihood_tot += logLikelihoodLum(simulation_results, obs_metsim_obj)
+    if ('lag' in fit_data) and np.isfinite(log_likelihood_tot):
+        log_likelihood_tot += logLikelihoodLag(simulation_results, obs_metsim_obj)
 
     return log_likelihood_tot

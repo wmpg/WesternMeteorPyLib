@@ -31,21 +31,26 @@ except ImportError:
 # All names stay importable from this module, as they were before it was split
 from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique_sorted, \
     buildGlobalTimeAxis, ObservationData, defaultKillVelocity
-from wmpl.Dynesty.Priors import loadPriorsAndGenerateBounds, appendExtraPriorsToBounds, \
-    boundsMinMaxFlags, findStrongestFlare, readSimParams, priorDynesty
+from wmpl.Dynesty.Priors import FIT_DATA_NOISE, loadPriorsAndGenerateBounds, \
+    appendExtraPriorsToBounds, boundsMinMaxFlags, findStrongestFlare, readSimParams, removeUnusedNoise, \
+    priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, isPhysicalValue, isPhysicalSample, checkFixedValues, \
-    logLikelihoodDynesty
+    logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
-    weightedHistogram, _maybe_integrate_luminosity, _plot_distrib_weighted, \
+    weightedHistogram, parameterSamples, _maybe_integrate_luminosity, _plot_distrib_weighted, \
     posteriorBandsVsHeightParallel, _plot_bands_obs_best, posteriorBandsTopkCheck, plotObsVsHeight, \
     plotDynestyResults
 from wmpl.MetSim.MetSimErosion import Fragment
 from wmpl.Utils.AtmosphereDensity import addAtmosphereArguments, setAtmosphere
 from wmpl.Utils.Pickling import loadPickle
+
+
+# Beginning of the line with the fitted data in the marker file of a run
+FIT_DATA_LABEL = "Fitted data:"
 
 
 # create a txt file where you save everything that has been printed
@@ -103,7 +108,7 @@ def jsonDefault(o):
 
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
-    fit_lag_time_offset=True):
+    fit_lag_time_offset=True, fit_data=None):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -123,6 +128,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         fit_lag_time_offset: [bool] Fit the time at which the simulation passes the height of the first lag
             point to the lengths of every simulation, instead of fixing it to the time of that point. True by
             default.
+        fit_data: [tuple of str] Data to fit, lum (light curve) and lag or one of them. None by default, which
+            fits both, or the same data as before if an existing run is resumed or plotted.
 
     Return:
         None
@@ -194,6 +201,23 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
 
             dynesty_file, pickle_file, bounds, flags_dict, fixed_values = dynesty_info
             obs_data = finder.obsInstance(base_name)
+
+            # Take the fitted data of an existing run, which cannot be changed
+            existing_file = os.path.join(out_folder, os.path.basename(dynesty_file))
+            if not os.path.isfile(existing_file):
+                existing_file = dynesty_file
+            run_fit_data = readFittedData(existing_file)
+
+            if (run_fit_data is not None) and (fit_data is not None) and (run_fit_data != fit_data):
+                print("Skipping {:s}, the existing run fits {:s} and not {:s}. Use the -new option to " \
+                    "start a new run.".format(base_name, ",".join(run_fit_data), ",".join(fit_data)))
+                continue
+
+            obs_data.fit_data = run_fit_data or fit_data or tuple(FIT_DATA_NOISE)
+            bounds, flags_dict, fixed_values = removeUnusedNoise(bounds, flags_dict, fixed_values, \
+                obs_data.fit_data)
+            print("Fitted data:", ", ".join(obs_data.fit_data))
+
             obs_data.file_name = pickle_file # update the file name in the observation data object
 
             # update the log file with the error join out_folder,"log_"+base_name+".txt"
@@ -933,6 +957,52 @@ def groundFrameMarkerPath(dynesty_file):
 
 
 
+def parseFitData(text):
+    """ Read which data is fitted.
+
+    Arguments:
+        text: [str] Names of the data, lum (light curve) and lag, separated by commas.
+
+    Return:
+        [tuple of str] Names of the data, always in the same order.
+    """
+
+    names = [name.strip().lower() for name in text.split(',')]
+
+    for name in names:
+        if name not in FIT_DATA_NOISE:
+            raise ValueError("Unknown data to fit '{:s}', use {:s} or both separated by a comma".format( \
+                name, " or ".join(FIT_DATA_NOISE)))
+
+    return tuple([name for name in FIT_DATA_NOISE if name in names])
+
+
+
+def readFittedData(dynesty_file):
+    """ Read which data was fitted in an existing run.
+
+    Arguments:
+        dynesty_file: [str] Path to the dynesty checkpoint file.
+
+    Return:
+        [tuple of str] Names of the fitted data, None if there is no run.
+    """
+
+    if not os.path.isfile(dynesty_file):
+        return None
+
+    marker_file = groundFrameMarkerPath(dynesty_file)
+    if os.path.isfile(marker_file):
+        with open(marker_file) as f:
+            for line in f:
+                if line.startswith(FIT_DATA_LABEL):
+                    return parseFitData(line[len(FIT_DATA_LABEL):])
+
+    # The older runs fitted all data
+    return tuple(FIT_DATA_NOISE)
+
+
+
 def restoreRunResults(dynesty_file, backup_file, log_file_path):
     """ Load the results of a run from its checkpoint, or from the backup if the checkpoint cannot be read.
 
@@ -1034,9 +1104,17 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         raise ValueError("{:s} was made before MetSim was simulated relative to the ground and cannot be " \
             "resumed. Start a new run.".format(dynesty_file))
 
-    # Mark the run as simulated relative to the ground
+    # Refuse to resume a run which fits other data
+    fit_data = getattr(obs_data, 'fit_data', tuple(FIT_DATA_NOISE))
+    run_fit_data = readFittedData(dynesty_file)
+    if (run_fit_data is not None) and (run_fit_data != fit_data):
+        raise ValueError("{:s} fits {:s} and not {:s}, and cannot be resumed. Start a new run.".format( \
+            dynesty_file, ",".join(run_fit_data), ",".join(fit_data)))
+
+    # Mark the run as simulated relative to the ground, and save which data it fits
     with open(marker_file, 'w') as f:
         f.write("MetSim simulated relative to the ground\n")
+        f.write("{:s} {:s}\n".format(FIT_DATA_LABEL, ",".join(fit_data)))
 
     # get variable names
     var_names = list(flags_dict.keys())
@@ -1058,7 +1136,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             print("Fixed noise in lag to:", fixed_values['noise_lag'])
     
     # Stop if the noise is not sampled and could not be estimated, as all samples would be equally likely
-    for noise_name in ('noise_lum', 'noise_lag'):
+    for noise_name in [FIT_DATA_NOISE[name] for name in fit_data]:
         if (noise_name not in var_names) and (not isPhysicalValue(noise_name, getattr(obs_data, noise_name))):
             raise ValueError("{:s} is {}, set it in the prior file".format(noise_name, \
                 getattr(obs_data, noise_name)))
@@ -1195,6 +1273,10 @@ if __name__ == "__main__":
         help="Fix the simulation to the time of the first lag point, instead of fitting the time at " \
         "which it passes the height of that point to the lengths of every simulation.")
 
+    arg_parser.add_argument('--fit_data', metavar='FIT_DATA', type=str, default=None,
+        help="Data to fit: lum (light curve), lag, or lum,lag. Both by default, and the same as before if " \
+        "an existing run is resumed or plotted.")
+
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
 
@@ -1212,6 +1294,7 @@ if __name__ == "__main__":
         raise ValueError("pick_position must be between 0 and 1, 0 leading edge, 0.5 centroid full meteor, 1 trailing edge.")
 
     setupDirAndRunDynesty(cml_args.input_dir, output_dir=cml_args.output_dir, prior=cml_args.prior, resume=cml_args.new_dynesty, use_all_cameras=cml_args.all_cameras, only_plot=cml_args.only_plot, cores=cml_args.cores, pick_position=cml_args.pick_pos, extraprior_file=cml_args.extraprior, save_backup=cml_args.save_backup, \
-        fit_lag_time_offset=cml_args.fit_lag_time_offset)
+        fit_lag_time_offset=cml_args.fit_lag_time_offset, \
+        fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)))
 
     print("\nDONE: Completed processing of all files in the input directory.\n")
