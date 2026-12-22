@@ -136,6 +136,8 @@ python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_INPUT_FOLDER" -plot
 ### Resuming Runs
 If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `.dynesty` file and resume the calculation.
 
+A `.dynesty` file can only be loaded with the version of dynesty it was made with. If it cannot be loaded, the results are taken from the `_posterior_backup.pkl.gz` file in the output folder if there is one, and otherwise the event is skipped with a message.
+
 ---
 
 ## Configuration
@@ -202,6 +204,12 @@ noise_lum, 5, n_lum0, invgamma      # Luminosity noise [J/s] (Inverse Gamma)
     fps, 20, fix
     ```
 * **Shape change coefficient:** `shape_change_coeff` is the exponent mu of the mass in the cross-section of the main fragment and the fragments, from 0 (the cross-section kept) to MetSim's 2/3 (the shape kept). The name in the prior file is `shape_change_coeff`, as `mu` is MetSim's mean atomic mass. The grains keep 2/3, and a fragment has the shape of the shape factor when it is born. A fragmentation entry which takes mass from a fragment keeps the shape it has then. Fix it (`shape_change_coeff, 0, fix`) or sample it (`shape_change_coeff, 0, 2/3`, or `nan, nan` for the same range). Without the line, or with `shape_change_coeff, nan, fix`, it is 2/3.
+
+### Rejected Samples
+
+Samples MetSim cannot be run with get a likelihood of zero (`-inf` in the logarithm) and are not simulated: values which are not finite, a mass, density or speed which is not positive, a negative ablation or erosion coefficient, an entry angle at or below the horizon, a fragmentation entry with more than 100% of the mass, or a smallest grain mass larger than the largest one, also when one of the two is fixed. A sample is also rejected if the simulation takes more than 20 s, on Linux and macOS.
+
+A fixed value which is not physical stops the run at the start with a message, as no sample could be simulated with it. Any other error also stops the run, so that problems in the code are not hidden.
 
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).

@@ -823,7 +823,11 @@ def priorDynesty(cube, bounds, flags_dict):
         x: [ndarray] Transformed parameter values in the prior space.
 
     """
-    x = np.array(cube)  # Copy u to avoid modifying it directly
+    # Keep the samples inside the unit cube, as the ends of the normal and inverse gamma priors are infinite
+    eps = np.finfo(float).eps
+    cube = np.clip(np.array(cube, dtype=float), eps, 1.0 - eps)
+
+    x = np.array(cube)
     param_names = list(flags_dict.keys())
     i_prior=0
     for (min_or_sigma, MAX_or_mean), param_name in zip(bounds, param_names):

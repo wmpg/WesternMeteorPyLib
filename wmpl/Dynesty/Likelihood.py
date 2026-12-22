@@ -13,6 +13,24 @@ from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
 
 
+# Parameters which have to be larger than zero, without the suffix of the fragmentation entry
+POSITIVE_PARAMETERS = ('v_init', 'm_init', 'rho', 'rho_grain', 'gamma', 'shape_factor', 'lum_eff', \
+    'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'disruption_mass_min_ratio', \
+    'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', 'noise_lum')
+
+# Parameters which can also be zero, which turns the process off
+NON_NEGATIVE_PARAMETERS = ('sigma', 'erosion_coeff', 'erosion_coeff_change', 'erosion_sigma_change', \
+    'compressive_strength', 'disruption_erosion_coeff', 'disruption_mass_grain_ratio', 'shape_change_coeff', \
+    'zenith_angle')
+
+# Limits of the grain masses which cannot be swapped
+ORDERED_PARAMETERS = (('erosion_mass_min', 'erosion_mass_max'), \
+    ('disruption_mass_min_ratio', 'disruption_mass_max_ratio'), ('grain_mass_min', 'grain_mass_max'))
+
+# Parameters of the fragmentation entries which are taken from the main fragment if they are not given
+INHERITED_PARAMETERS = ('sigma', 'gamma', 'erosion_coeff', 'grain_mass_min', 'grain_mass_max', 'mass_index')
+
+
 class TimeoutException(Exception):
     """Custom exception for timeouts."""
     pass
@@ -502,6 +520,119 @@ def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
 
 
 
+def splitFragmentationName(var_name):
+    """ Split the name of a parameter into the name and the fragmentation entry it belongs to.
+
+    Arguments:
+        var_name: [str] Name of the parameter, e.g. erosion_coeff_EF0.
+
+    Return:
+        name, entry: [tuple of str] Name of the parameter and the entry, e.g. erosion_coeff and _EF0. The
+            entry is empty if the parameter does not belong to one.
+    """
+
+    match = re.match(r'^(.*)(_[A-Z]{1,2}\d+)$', var_name)
+
+    if match is None:
+        return var_name, ""
+
+    return match.group(1), match.group(2)
+
+
+
+def isPhysicalValue(var_name, value):
+    """ Check that MetSim can be run with the given value of a parameter.
+
+    Arguments:
+        var_name: [str] Name of the parameter, which can have the suffix of a fragmentation entry.
+        value: [float] Linear value of the parameter.
+
+    Return:
+        [bool] True if the value is finite and inside the physical limits.
+    """
+
+    name, _ = splitFragmentationName(var_name)
+
+    if not np.isfinite(value):
+        return False
+
+    if name in POSITIVE_PARAMETERS and value <= 0:
+        return False
+
+    if name in NON_NEGATIVE_PARAMETERS and value < 0:
+        return False
+
+    # The meteoroid has to move down
+    if name == 'zenith_angle' and value >= np.pi/2:
+        return False
+
+    # A fragmentation entry takes at most the whole mass
+    if name == 'mass_percent' and value > 100:
+        return False
+
+    # The number of fragments is rounded
+    if name == 'number' and round(value) < 1:
+        return False
+
+    return True
+
+
+
+def isPhysicalSample(sampled_values, fixed_values):
+    """ Check that MetSim can be run with the given sample.
+
+    Arguments:
+        sampled_values: [dict] Linear values of the sampled parameters.
+        fixed_values: [dict] Values of the fixed parameters.
+
+    Return:
+        [bool] True if all sampled values are physical, and the smallest grains are not larger than the
+            largest.
+    """
+
+    if not all([isPhysicalValue(var_name, value) for var_name, value in sampled_values.items()]):
+        return False
+
+    # Check the grain masses of the main fragment and of every fragmentation entry
+    values = dict(fixed_values)
+    values.update(sampled_values)
+    for var_name in sampled_values:
+
+        name, entry = splitFragmentationName(var_name)
+
+        for name_min, name_max in ORDERED_PARAMETERS:
+            if name in (name_min, name_max) and (name_min + entry in values) and (name_max + entry in values):
+                if values[name_min + entry] > values[name_max + entry]:
+                    return False
+
+    return True
+
+
+
+def checkFixedValues(fixed_values):
+    """ Check the fixed values of the prior files before the run, as no sample could be simulated with a wrong
+        one.
+
+    Arguments:
+        fixed_values: [dict] Values of the fixed parameters.
+    """
+
+    for var_name, value in fixed_values.items():
+
+        # Skip the names and the options
+        if isinstance(value, (str, bool)) or not np.isscalar(value):
+            continue
+
+        # Skip the values which are taken from the main fragment
+        name, entry = splitFragmentationName(var_name)
+        if entry and (name in INHERITED_PARAMETERS) and np.isnan(value):
+            continue
+
+        if not isPhysicalValue(var_name, value):
+            raise ValueError("The fixed value of {:s} is not physical: {}".format(var_name, value))
+
+
+
 def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
     """ Calculate the log-likelihood for Dynesty.
 
@@ -520,27 +651,26 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
     """
 
     var_names = list(flags_dict.keys())
-    # check for each var_name in flags_dict if there is "log" in the flags_dict
+
+    # Work on a copy, so that the sample of the caller is not changed
+    guess_var = np.array(guess_var, dtype=float)
+
+    # Convert the parameters sampled in the logarithm to linear values
     for i, var_name in enumerate(var_names):
         if 'log' in flags_dict[var_name]:
-            guess_var[i] = 10 ** guess_var[i]
+            guess_var[i] = 10**guess_var[i]
+
+    # Reject the values MetSim cannot be run with
+    if not isPhysicalSample(dict(zip(var_names, guess_var)), fix_var):
+        return -np.inf
+
+    # Take the sampled noise
+    for i, var_name in enumerate(var_names):
         if var_name == 'noise_lag':
             obs_metsim_obj.noise_lag = guess_var[i]
         if var_name == 'noise_lum':
             obs_metsim_obj.noise_lum = guess_var[i]
 
-    # check if among the var_names there is a "erosion_mass_max" and if there is a "erosion_mass_min"
-    if 'erosion_mass_max' in var_names and 'erosion_mass_min' in var_names:
-        # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the erosion_mass_min
-        if guess_var[var_names.index('erosion_mass_max')] < guess_var[var_names.index('erosion_mass_min')]:
-            return -np.inf  # immediately return -np.inf if times out
-
-    # check if among the var_names there is a "erosion_mass_max" and if there is a "erosion_mass_min"
-    if 'disruption_mass_max_ratio' in var_names and 'disruption_mass_min_ratio' in var_names:
-        # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the erosion_mass_min
-        if guess_var[var_names.index('disruption_mass_max_ratio')] < guess_var[var_names.index('disruption_mass_min_ratio')]:
-            return -np.inf  # immediately return -np.inf if times out
-    
     if 'erosion_mass_max' in var_names and 'm_init' in var_names:
         # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the m_init
         if guess_var[var_names.index('erosion_mass_max')] > guess_var[var_names.index('m_init')]:

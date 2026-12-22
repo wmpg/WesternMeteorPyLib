@@ -1722,9 +1722,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     for i in range(len(best_guess)):
         print(variables[i],':\t', best_guess[i])
     # print('logL:', dynesty_run_results.logl[sim_num])
-    # copy the dynesty_run_results results to a variable avoid overwriting the original one
-    dynesty_run_results_new = copy.deepcopy(dynesty_run_results)
-    best_guess_logL = logLikelihoodDynesty(dynesty_run_results_new.samples[sim_num], obs_data, flags_dict, fixed_values, timeout=20)
+    best_guess_logL = logLikelihoodDynesty(dynesty_run_results.samples[sim_num], obs_data, flags_dict, fixed_values, timeout=20)
     print('logL:', best_guess_logL, ' dynesty logL:', dynesty_run_results.logl[sim_num])
 
     real_logL = None
@@ -2038,15 +2036,16 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
     ### PLOT JSON DATA VS OBS ###
 
-    # check if dynesty_run_results_new.samples[sim_num] or fixed_values have noise_lag or noise_lum
+    # Take the noise of the best sample, with the parameters sampled in the logarithm as linear values
+    best_sample = _apply_log_flags_to_sample(dynesty_run_results.samples[sim_num], variables, flags_dict)
     if 'noise_lag' in variables:
-        best_noise_lag = dynesty_run_results_new.samples[sim_num][variables.index('noise_lag')]
+        best_noise_lag = best_sample[variables.index('noise_lag')]
     elif 'noise_lag' in fixed_values.keys():
         best_noise_lag = fixed_values['noise_lag']
     else:
         print('No noise_lag found in variables or fixed_values')
     if 'noise_lum' in variables:
-        best_noise_lum = dynesty_run_results_new.samples[sim_num][variables.index('noise_lum')]
+        best_noise_lum = best_sample[variables.index('noise_lum')]
     elif 'noise_lum' in fixed_values.keys():
         best_noise_lum = fixed_values['noise_lum']
     else:
