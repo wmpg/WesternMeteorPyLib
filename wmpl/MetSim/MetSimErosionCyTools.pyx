@@ -71,8 +71,8 @@ cdef class FragmentCy:
     # Shape-density coeff
     cdef public double K
 
-    # Initial fragment mass, the instantaneous fragment mass, and the mass at which the fragment last had the
-    #   shape of the shape factor (kg)
+    # Initial fragment mass, the instantaneous fragment mass, and the mass at which the fragment had the shape
+    #   of the shape factor, which decreases in proportion when a fragmentation entry takes mass from it (kg)
     cdef public double m_init, m, m_shape
 
     # Density (kg/m^3)

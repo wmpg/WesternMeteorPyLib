@@ -1,11 +1,10 @@
 """ Tests of the shape change coefficient of MetSim.
 
 The cross-section of the main fragment and the fragments goes as m^mu, where the shape change coefficient mu
-is 0 when the cross-section is kept and MetSim's 2/3 when the shape is kept, from the mass at which the
-fragment last had the shape of the shape factor: when it was born, or when a fragmentation entry took mass
-from it. The grains keep the shape. The tests check that a single body follows the equations of motion with
-mu = 0 and 1/3, that the grains keep the shape, and that the fragmentation entries give the shape of the shape
-factor again.
+is 0 when the cross-section is kept and MetSim's 2/3 when the shape is kept, from the mass of the fragment at
+its birth. The grains keep the shape. The tests check that a single body follows the equations of motion with
+mu = 0 and 1/3, that the grains keep the shape, and that the fragmentation entries keep the shape of the main
+fragment, so that a small release of mass does not change its light.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_MetSimShapeChange.py -v
@@ -78,10 +77,9 @@ def testGrainsKeepTheShape():
 
 
 
-def testFragmentationEntriesGiveTheShapeAgain():
+def testFragmentationEntriesKeepTheShape():
     """ Check that the fragments of an entry are born with the shape of the shape factor, and that the main
-        fragment takes it again when an entry takes mass from it, but not when an entry changes its
-        parameters.
+        fragment keeps its shape when an entry takes mass from it or changes its parameters.
     """
 
     for frag_type in ['M', 'A', 'F', 'EF', 'D']:
@@ -102,11 +100,33 @@ def testFragmentationEntriesGiveTheShapeAgain():
         for frag_child in frag_children_all:
             assert frag_child.m_shape == frag_child.m
 
-        # The main fragment takes it again only if the entry took mass from it
-        if frag_type in ['M', 'A']:
-            assert frag.m_shape == 2*frag.m
-        else:
-            assert frag.m_shape == frag.m
+        # The main fragment keeps its shape, also if the entry took mass from it
+        assert np.isclose(frag.m_shape, 2*frag.m, rtol=1e-12, atol=0)
+
+
+
+def testSmallReleaseDoesNotChangeTheLight():
+    """ Check that a fragmentation entry which takes 0.01% of the mass does not change the light of the main
+        fragment by more than 0.1%, also if the cross-section is kept.
+    """
+
+    for shape_change_coeff in [0.0, 1/3.0, 2/3.0]:
+
+        luminosity = []
+        for entries in [[], [FragmentationEntry("F", 50000.0, 1, 0.01, None, None, None, None, None, None)]]:
+
+            const = bodyConstants(1.0, 18000.0, 45.0, 30000.0)
+            const.sigma = 0.03/1e6
+            const.shape_change_coeff = shape_change_coeff
+            const.fragmentation_on = len(entries) > 0
+            const.fragmentation_entries = entries
+
+            _, results_list, _ = MetSimErosion.runSimulation(const)
+
+            # Take the light of the main fragment just below the entry
+            luminosity.append([entry[2] for entry in results_list if entry[17] < 50000.0][2])
+
+        assert np.isclose(luminosity[1], luminosity[0], rtol=1e-3, atol=0), shape_change_coeff
 
 
 
@@ -133,7 +153,8 @@ if __name__ == "__main__":
 
     testShapeChangeFollowsTheEquationsOfMotion()
     testGrainsKeepTheShape()
-    testFragmentationEntriesGiveTheShapeAgain()
+    testFragmentationEntriesKeepTheShape()
+    testSmallReleaseDoesNotChangeTheLight()
     testOldPicklesHaveTheShapeAtTheirMass()
 
     print('All tests passed.')
