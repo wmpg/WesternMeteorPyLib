@@ -57,8 +57,12 @@ def testCliGivesStationJackknifeIntervalsForCorrelatedResiduals():
 
     # The intervals of alpha and beta from these fits, the note, and the intervals of the four masses
     assert "95% intervals from the fits without every station" in res.stdout
-    assert "the profile intervals are too narrow" in res.stdout
+    assert "the profile intervals can be too narrow" in res.stdout
+    assert "use the outer of the limits" in res.stdout
     assert res.stdout.count("[95% jackknife: ") == 4
+
+    # Say that three stations give wide intervals
+    assert "With only 3 cameras these intervals are wide" in res.stdout
 
 
 

@@ -19,7 +19,8 @@ import wmpl.Utils.AlphaBeta as AlphaBeta
 from wmpl.Utils.AlphaBeta import alphaBetaEntryLag, AlphaBetaSlantColumn, \
     slantColumnFromPoints, airSpeedAlongPath, gravityLengthAlongLine, stationLengthNoise, \
     fitAlphaBetaEntryLag, profileAlphaBetaEntryLag, profileRegionAlphaBetaLag, profileIntervalText, \
-    stationJackknifeAlphaBetaEntryLag, stationJackknifeIntervalsAlphaBeta, alphaBetaMasses, _entryLagModel, \
+    stationJackknifeAlphaBetaEntryLag, stationJackknifeIntervalsAlphaBeta, camerasOfStations, \
+    alphaBetaMasses, _entryLagModel, \
     HT_NORM_CONST, RHO_ATM_0, RESCALE_COLUMN_TOP, ENTRY_LAG_MAX_OUTSIDE, ENTRY_LAG_PASS_TOL, \
     ENTRY_LAG_TAU_INT_JACKKNIFE
 from wmpl.Utils.Physics import EARTH_ROTATION_RATE
@@ -737,6 +738,79 @@ def testStationJackknifeIntervalsOfTheInitialMassFollowAlpha():
 
 
 
+def testStationJackknifeGivesNoIntervalsOfFitsAtABound():
+    """ Check that fits at the upper bound of alpha or beta give no intervals, whose width would be zero, that
+        a fit at the lower bound of beta leaves the intervals of alpha and the masses, and that the limits
+        beyond the bounds of the fits are marked.
+    """
+
+    names = ['alpha', 'beta', 'm_init', 'm_final']
+    beta_max = AlphaBeta.ALPHA_BETA_BOUNDS[1][1]
+
+    # All fits at the upper bound of beta, and one fit at the upper bound of alpha
+    for jackknife, alpha, beta in [ \
+        ([('A', 20.0, beta_max), ('B', 21.0, beta_max), ('C', 19.0, beta_max)], 20.0, beta_max), \
+        ([('A', 1e4, 1.0), ('B', 5000.0, 1.2), ('C', 6000.0, 0.9)], 6000.0, 1.0)]:
+
+        intervals = stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, SLOPE, 20000.0)
+        assert all([np.isnan(intervals[name + side]) for name in names for side in ['_lower', '_upper']])
+
+    # One fit at the lower bound of beta, which is consistent with no mass loss
+    jackknife = [('A', 20.0, 1.0), ('B', 21.0, 0.8), ('C', 26.0, 1e-5)]
+    intervals = stationJackknifeIntervalsAlphaBeta(jackknife, 21.0, 0.8, SLOPE, 20000.0)
+    assert np.isnan(intervals['beta_lower']) and np.isnan(intervals['beta_upper'])
+    for name in ['alpha', 'm_init', 'm_final']:
+        assert intervals[name + '_lower'] < intervals[name + '_upper']
+
+    # Fits which scatter so much that both limits of beta are beyond the bounds
+    jackknife = [('A', 20.0, 1e-3), ('B', 21.0, 0.8), ('C', 19.0, 30.0)]
+    intervals = stationJackknifeIntervalsAlphaBeta(jackknife, 21.0, 0.8, SLOPE, 20000.0)
+    assert intervals['beta_lower_at_bound'] and intervals['beta_upper_at_bound']
+    assert profileIntervalText(intervals, 'beta') == "not constrained"
+    assert not (intervals['alpha_lower_at_bound'] or intervals['alpha_upper_at_bound'])
+
+    # The scatter of beta does not give a final mass above the initial mass
+    assert intervals['m_final_upper'] <= intervals['m_init_upper']
+
+    # Without an upper limit of alpha the masses have no intervals
+    jackknife = [('A', 0.1, 1.0), ('B', 21.0, 0.8), ('C', 3000.0, 1.2)]
+    intervals = stationJackknifeIntervalsAlphaBeta(jackknife, 21.0, 0.8, SLOPE, 20000.0)
+    assert intervals['alpha_upper_at_bound']
+    assert np.isnan(intervals['m_init_upper']) and np.isnan(intervals['m_final_upper'])
+
+
+
+def testStationJackknifeLeavesOutTheClipsOfACameraTogether():
+    """ Check that only the clips of one camera at the same place are taken as one camera, and that they are
+        left out of the fit together.
+    """
+
+    here, there = (0.8, 0.2), (0.81, 0.2)
+    cameras = camerasOfStations(['NZ000T', 'NZ000T_2', 'NZ000T_3', 'UK000X_beg', 'UK000X_end', 'CAMS_2034', \
+        'CAMS_2036', 'HR0007_1', 'HR0007_2'], [here]*7 + [here, there])
+
+    assert cameras == {'NZ000T': 'NZ000T', 'NZ000T_2': 'NZ000T', 'NZ000T_3': 'NZ000T', \
+        'UK000X_beg': 'UK000X', 'UK000X_end': 'UK000X', 'CAMS_2034': 'CAMS_2034', \
+        'CAMS_2036': 'CAMS_2036', 'HR0007_1': 'HR0007_1', 'HR0007_2': 'HR0007_2'}
+
+    (time_data, lag_data, ht_normed, station_data, slant_column), result = _syntheticFit()
+    sigma_length = stationLengthNoise(time_data, lag_data, station_data)
+    args = [slant_column.lengthScale, sigma_length, V_ENTRY_TRUE - 60.0, result[1], result[2]]
+
+    # Split every station into two clips, whose fits are those without the whole station
+    split = time_data > np.median(time_data)
+    clip_data = np.array([station_id + ('_2' if late else '_1') \
+        for station_id, late in zip(station_data, split)])
+    jackknife = stationJackknifeAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, *args)
+    jackknife_clips = stationJackknifeAlphaBetaEntryLag(time_data, lag_data, ht_normed, clip_data, *args, \
+        camera_data=station_data)
+
+    assert [camera_id for camera_id, _, _ in jackknife_clips] == ['S1', 'S2', 'S3']
+    for (_, alpha, _), (_, alpha_clips, _) in zip(jackknife, jackknife_clips):
+        assert np.isclose(alpha_clips, alpha, rtol=0.2)
+
+
+
 def testErrorsSmoothWithinEveryStationRaiseTheAutocorrelationTime():
     """ Check that errors of the distances which are smooth within every station, like errors of the
         calibration, give residuals with an integrated autocorrelation time above
@@ -803,6 +877,8 @@ if __name__ == "__main__":
         testProfileAlphaBetaEntryLag, testStationLengthNoiseNeedsEnoughPoints, \
         testStationLengthNoiseOfShortStationsIgnoresTheDeceleration, \
         testStationJackknifeFindsABiasedStation, testStationJackknifeIntervalsOfTheInitialMassFollowAlpha, \
+        testStationJackknifeGivesNoIntervalsOfFitsAtABound, \
+        testStationJackknifeLeavesOutTheClipsOfACameraTogether, \
         testErrorsSmoothWithinEveryStationRaiseTheAutocorrelationTime, \
         testProfileAlphaBetaEntryLagKeepsAlphaInBounds]
 

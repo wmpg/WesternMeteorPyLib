@@ -10,6 +10,7 @@ step (it needs a density/shape/drag assumption fitAlphaBetaLightCurve() itself d
 """
 
 
+import re
 import sys
 import numpy as np
 import scipy.special
@@ -3147,8 +3148,37 @@ def fitAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, length_sc
 
 
 
+def camerasOfStations(station_ids, station_coords):
+    """ Find the stations which are clips of the same camera, e.g. NZ000T, NZ000T_2 and NZ000T_3, or
+        UK000X_beg and UK000X_end. Their names differ only in the ending, a number of up to two digits, "beg"
+        or "end" after an underscore, and they are at the same place. They share the calibration, so their
+        errors are not independent.
+
+    Arguments:
+        station_ids: [list] Names of the stations.
+        station_coords: [list] (latitude, longitude) of every station (radians).
+
+    Return:
+        cameras: [dict] Name of the camera of every station, the name of the station without the ending if
+            another station at the same place has the same one, and the name of the station otherwise.
+    """
+
+    base_names = [re.sub(r"_(\d{1,2}|beg|end)$", "", station_id) for station_id in station_ids]
+
+    cameras = {}
+    for i, station_id in enumerate(station_ids):
+
+        # Clips of the same camera, within about 10 m
+        clips = [j for j in range(len(station_ids)) if (base_names[j] == base_names[i]) \
+            and np.allclose(station_coords[j], station_coords[i], rtol=0, atol=1.5e-6)]
+        cameras[station_id] = base_names[i] if (len(clips) > 1) else station_id
+
+    return cameras
+
+
+
 def stationJackknifeAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, length_scale, \
-    sigma_length, v_ref, alpha, beta):
+    sigma_length, v_ref, alpha, beta, camera_data=None):
     """ Fit the entry lag again without every station in turn (see fitAlphaBetaEntryLag()). The spread of
         these fits follows the errors of the distances which are correlated in time within every station and
         independent between the stations, e.g. of the calibration of a station, which make the profile
@@ -3165,30 +3195,34 @@ def stationJackknifeAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_da
         alpha: [float] Alpha of the fit with all stations, from which the fits start.
         beta: [float] Beta of the fit with all stations, from which the fits start.
 
+    Keyword arguments:
+        camera_data: [ndarray] Camera of every point, see camerasOfStations(). The clips of one camera are
+            left out together, as their errors are not independent. The station of every point by default.
+
     Return:
-        [list] (station, alpha, beta) of the fit without every station, for the stations without which
-            at least two stations are left.
+        [list] (camera, alpha, beta) of the fit without every camera, for the cameras without which at least
+            two cameras are left.
     """
 
     station_data = np.asarray(station_data)
-    station_ids = np.unique(station_data)
+    camera_data = station_data if (camera_data is None) else np.asarray(camera_data)
 
     jackknife = []
-    for station_id in station_ids:
+    for camera_id in np.unique(camera_data):
 
-        # Keep the points of the other stations, if at least two of them are left
-        keep = station_data != station_id
-        if len(np.unique(station_data[keep])) < 2:
+        # Keep the points of the other cameras, if at least two of them are left
+        keep = camera_data != camera_id
+        if len(np.unique(camera_data[keep])) < 2:
             continue
 
-        # Skip the station if no model reaches the points of the others
+        # Skip the camera if no model reaches the points of the others
         try:
             fit_result = fitAlphaBetaEntryLag(time_data[keep], lag_data[keep], ht_normed[keep], \
                 station_data[keep], length_scale, sigma_length[keep], v_ref, x0_alpha_beta=[[alpha, beta]])
         except ValueError:
             continue
 
-        jackknife.append((station_id, fit_result[1], fit_result[2]))
+        jackknife.append((camera_id, fit_result[1], fit_result[2]))
 
     return jackknife
 
@@ -3198,9 +3232,17 @@ def stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, slope, ht_end, mu
     shape_coeff=GAMMA_A, gamma=1.0, ci=95.0):
     """ Intervals of alpha, beta and the masses from the fits without every station in turn, the jackknife
         intervals of their logarithms about the fit with all stations (see jackknifeInterval()). They are
-        used instead of the profile intervals when the residuals of the fit are correlated in time, with an
-        integrated autocorrelation time above ENTRY_LAG_TAU_INT_JACKKNIFE, see
-        stationJackknifeAlphaBetaEntryLag().
+        used together with the profile intervals when the residuals of the fit are correlated in time, with
+        an integrated autocorrelation time above ENTRY_LAG_TAU_INT_JACKKNIFE, see
+        stationJackknifeAlphaBetaEntryLag(). The outer of the two limits is taken on each side, as the fits
+        can also agree by chance.
+
+        A fit at a bound of alpha, or at the upper bound of beta, measures neither of them, and the spread of
+        such fits is not an error, e.g. it is zero if all of them are at the same bound. No intervals are
+        given then. At the lower bound of beta only the interval of beta is not given, as alpha and the
+        masses do not change any more when beta goes to zero. The masses also have no interval if a side of
+        the interval of alpha is open, and the upper limit of the final mass is at most that of the initial
+        mass.
 
     Arguments:
         jackknife: [list] (station, alpha, beta) of the fit without every station, from
@@ -3221,7 +3263,9 @@ def stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, slope, ht_end, mu
         intervals: [dict] With the keys 'ci', 'dof' (degrees of freedom of Student's t, the number of fits
             without a station minus 1) and the limits 'alpha_lower', 'alpha_upper', 'beta_lower',
             'beta_upper', 'm_init_lower', 'm_init_upper', 'm_final_lower' and 'm_final_upper' (kg), which are
-            NaN with fewer than two fits.
+            NaN with fewer than two fits or if a fit is at a bound. The limits of alpha and beta have the
+            flags 'alpha_lower_at_bound', etc. if they are beyond the bounds of the fits, see
+            profileIntervalText().
     """
 
     models = np.array([(alpha, beta)] + [(alpha_jack, beta_jack) for _, alpha_jack, beta_jack in jackknife])
@@ -3239,6 +3283,29 @@ def stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, slope, ht_end, mu
         log_lower, log_upper = jackknifeInterval(np.log(value[0]), np.log(value[1:]), ci=ci)
         intervals[name + '_lower'] = np.exp(log_lower)
         intervals[name + '_upper'] = np.exp(log_upper)
+
+    # Find if any of the fits is at a bound of alpha or at the upper bound of beta, which measures nothing, or
+    #   at the lower bound of beta, which does not measure beta
+    not_measured = any([len(alphaBetaBoundWarnings(a, max(b, 1.0))) for a, b in models])
+    beta_at_zero = any([len(alphaBetaBoundWarnings(1.0, min(b, 1.0))) for b in models[:, 1]])
+
+    # Give no intervals of what these fits do not measure
+    for name in values:
+        if not_measured or (beta_at_zero and (name == 'beta')):
+            intervals[name + '_lower'] = intervals[name + '_upper'] = np.nan
+
+    # Mark the limits of alpha and beta beyond the bounds of the fits
+    for name, bounds in zip(['alpha', 'beta'], ALPHA_BETA_BOUNDS):
+        intervals[name + '_lower_at_bound'] = bool(intervals[name + '_lower'] <= bounds[0])
+        intervals[name + '_upper_at_bound'] = bool(intervals[name + '_upper'] >= bounds[1])
+
+    # The masses go as alpha^-3, so they have no interval if a side of the interval of alpha is open
+    if intervals['alpha_lower_at_bound'] or intervals['alpha_upper_at_bound']:
+        for name in ['m_init', 'm_final']:
+            intervals[name + '_lower'] = intervals[name + '_upper'] = np.nan
+
+    # The final mass is not larger than the initial mass
+    intervals['m_final_upper'] = np.minimum(intervals['m_final_upper'], intervals['m_init_upper'])
 
     return intervals
 
@@ -3258,9 +3325,9 @@ def profileAlphaBetaEntryLag(time_data, lag_data, ht_normed, station_data, lengt
         for independent errors and widens the intervals if the errors are correlated in time, and compared
         with the chi-squared threshold of one parameter. The intervals contain the noise of the distances
         when it is independent between the points. When it is correlated in time, e.g. smooth within every
-        station, they are still too narrow, and the intervals from the fits without every station are used
-        instead, see stationJackknifeIntervalsAlphaBeta(). Each profile starts with steps of half the Wald
-        error, which double after ENTRY_LAG_PROFILE_SLOW_STEPS steps where the cost rises slower than
+        station, they can still be too narrow, and the intervals from the fits without every station are
+        used with them, see stationJackknifeIntervalsAlphaBeta(). Each profile starts with steps of half the
+        Wald error, which double after ENTRY_LAG_PROFILE_SLOW_STEPS steps where the cost rises slower than
         expected, and the crossings of the threshold are refined with Brent's method. A side which reaches a
         bound of the fit gives only a limit.
 
@@ -8288,6 +8355,7 @@ if __name__ == "__main__":
         lag_data = []
         length_data = []
         station_data = []
+        station_coords = {}
         for obs in traj.observations:
             
             if obs.ignore_station:
@@ -8306,6 +8374,7 @@ if __name__ == "__main__":
             length_data += obs.state_vect_dist[filter_mask].tolist()
 
             station_data += [str(obs.station_id)]*int(np.count_nonzero(filter_mask))
+            station_coords[str(obs.station_id)] = (obs.lat, obs.lon)
 
             # Store the data for each station
             ht_data_dict[obs.station_id] = [obs.time_data[filter_mask], obs.model_ht[filter_mask], 
@@ -8726,48 +8795,65 @@ if __name__ == "__main__":
                 "taken from the {:.3g}% profile region, as the Wald uncertainties are not meaningful when " \
                 "beta reaches zero".format(lag_profile['ci']))
 
-        # Fit again without every station, which gives the intervals when the errors are correlated in time
-        n_stations = len(np.unique(station_data))
+        # Camera of every point, as the clips of one camera do not have independent errors
+        cameras = camerasOfStations(station_ids, [station_coords[station_id] for station_id in station_ids])
+        camera_data = np.array([cameras[station_id] for station_id in station_data])
+        n_cameras = len(np.unique(camera_data))
+
+        # Fit again without every camera, which gives the intervals when the errors are correlated in time
         correlated_residuals = (cml_args.lagfit == 'full') \
             and (entry_fit['tau_int'] > ENTRY_LAG_TAU_INT_JACKKNIFE)
         jackknife_intervals = {}
-        if (cml_args.lagfit == 'full') and (n_stations >= 3):
+        if (cml_args.lagfit == 'full') and (n_cameras >= 3):
 
             jackknife = stationJackknifeAlphaBetaEntryLag(time_data, entry_lag_data, ht_normed_data, \
-                station_data, slant_column.lengthScale, sigma_length, traj.v_init, alpha, beta)
+                station_data, slant_column.lengthScale, sigma_length, traj.v_init, alpha, beta, \
+                camera_data=camera_data)
 
             print("Fit without every station:")
-            for station_id, alpha_jack, beta_jack in jackknife:
-                print("  Without {:s}: alpha = {:.3g}, beta = {:.3g}".format(str(station_id), alpha_jack, \
-                    beta_jack))
+            for camera_id, alpha_jack, beta_jack in jackknife:
 
-            # The jackknife needs the fits without every one of the stations
-            if correlated_residuals and (len(jackknife) == n_stations):
+                # Say how many clips are left out together
+                n_clips = list(cameras.values()).count(camera_id)
+                print("  Without {:s}{:s}: alpha = {:.3g}, beta = {:.3g}".format(str(camera_id), \
+                    " ({:d} clips)".format(n_clips) if (n_clips > 1) else "", alpha_jack, beta_jack))
+
+            # The jackknife needs the fits without every one of the cameras
+            if correlated_residuals and (len(jackknife) == n_cameras):
                 for mu in [0, 2/3]:
                     jackknife_intervals[mu] = stationJackknifeIntervalsAlphaBeta(jackknife, alpha, beta, \
                         slope, ht_data_rescaled[0], mu=mu, dens=cml_args.dens, shape_coeff=cml_args.ga, \
                         gamma=1.0, ci=lag_profile['ci'])
 
-        # With errors correlated in time the profile intervals are too narrow, so give the intervals from the
-        #   fits without every station
+        # With errors correlated in time the profile intervals can be too narrow, so give also the intervals
+        #   from the fits without every station
         if jackknife_intervals:
 
             print("{:.3g}% intervals from the fits without every station (jackknife with Student's t of " \
                 "{:d} degrees of freedom):".format(jackknife_intervals[0]['ci'], \
                 jackknife_intervals[0]['dof']))
-            print("  Alpha: {:.3g} - {:.3g}".format(jackknife_intervals[0]['alpha_lower'], \
-                jackknife_intervals[0]['alpha_upper']))
-            print("  Beta:  {:.3g} - {:.3g}".format(jackknife_intervals[0]['beta_lower'], \
-                jackknife_intervals[0]['beta_upper']))
+            for name, label in [('alpha', "Alpha: "), ('beta', "Beta:  ")]:
+
+                if np.isnan(jackknife_intervals[0][name + '_lower']):
+                    print("  {:s}not given, as at least one of the fits is at a bound".format(label))
+                else:
+                    print("  {:s}{:s}".format(label, profileIntervalText(jackknife_intervals[0], name)))
+
             print("NOTE: The integrated autocorrelation time of the residuals is {:.2f}, above {:.1f}, so " \
-                "the residuals are correlated in time and the profile intervals are too narrow. Use the " \
-                "intervals from the fits without every station".format(entry_fit['tau_int'], \
-                ENTRY_LAG_TAU_INT_JACKKNIFE))
+                "the residuals are correlated in time and the profile intervals can be too narrow. On each " \
+                "side, use the outer of the limits of the profile and of the fits without every " \
+                "station".format(entry_fit['tau_int'], ENTRY_LAG_TAU_INT_JACKKNIFE))
+
+            # The quantile of Student's t is large with a few cameras
+            if n_cameras <= 4:
+                print("NOTE: With only {:d} cameras these intervals are wide, as the scatter is known from " \
+                    "{:d} fits (Student's t = {:.2f} instead of 1.96)".format(n_cameras, n_cameras, \
+                    scipy.stats.t.ppf(0.5 + jackknife_intervals[0]['ci']/200.0, n_cameras - 1)))
 
         elif correlated_residuals:
             print("NOTE: The integrated autocorrelation time of the residuals is {:.2f}, above {:.1f}, so " \
-                "the residuals are correlated in time and the profile intervals are too narrow. The " \
-                "intervals from the fits without every station need at least three stations and a fit " \
+                "the residuals are correlated in time and the profile intervals can be too narrow. The " \
+                "intervals from the fits without every station need at least three cameras and a fit " \
                 "without every one of them".format(entry_fit['tau_int'], ENTRY_LAG_TAU_INT_JACKKNIFE))
 
         print("-------------------")
@@ -8803,7 +8889,7 @@ if __name__ == "__main__":
                 print("      {:s}".format(_intervalText(masses, "{:.3e}", no_lower=no_lower, \
                     no_upper=no_upper).strip()))
 
-            if jackknife_intervals is not None:
+            if (jackknife_intervals is not None) and np.isfinite(jackknife_intervals[key + '_lower']):
                 print("      [{:.3g}% jackknife: {:.3e} - {:.3e}]".format(jackknife_intervals['ci'], \
                     jackknife_intervals[key + '_lower'], jackknife_intervals[key + '_upper']))
 
@@ -8824,7 +8910,9 @@ if __name__ == "__main__":
             jackknife_intervals=jackknife_intervals.get(2/3))
 
         # Name the intervals of the masses which were printed
-        if interval_models and jackknife_intervals:
+        jackknife_masses = bool(jackknife_intervals) \
+            and np.isfinite(jackknife_intervals[0]['m_final_lower'])
+        if interval_models and jackknife_masses:
             intervals_name = "profile and jackknife"
         elif interval_models:
             intervals_name = "profile"
@@ -8835,7 +8923,7 @@ if __name__ == "__main__":
             print("  The {:s} intervals include only the uncertainty of the fit, the Wald CIs also " \
                 "--densunc{:s}".format(intervals_name, " and --slopeunc" if cml_args.lagfit == 'simple' \
                 else ""))
-        elif interval_models or jackknife_intervals:
+        elif interval_models or jackknife_masses:
             print("  The {:s} intervals include only the uncertainty of the fit".format(intervals_name))
 
         print("*********************************************")

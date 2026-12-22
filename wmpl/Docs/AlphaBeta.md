@@ -122,11 +122,11 @@ header
 ```
 
 These intervals contain the noise of the distances when it is independent between the points. When it is
-correlated in time, they are too narrow even with the threshold scaled by tau_int (see the tests below). With
-at least three stations, the full fit is therefore repeated without every station in turn, and the fits are
-listed. If tau_int is above 1.5 (`ENTRY_LAG_TAU_INT_JACKKNIFE`), the intervals of alpha, beta and the masses
-are taken from these fits, and a note says to use them instead of the profile intervals. For a synthetic
-meteor seen by three stations with errors smooth within every station:
+correlated in time, they can be too narrow even with the threshold scaled by tau_int (see the tests below).
+With at least three stations, the full fit is therefore repeated without every station in turn, and the fits
+are listed. If tau_int is above 1.5 (`ENTRY_LAG_TAU_INT_JACKKNIFE`), intervals of alpha, beta and the masses
+are also given from these fits. **Use the outer of the two limits on each side.** For a synthetic meteor seen
+by three stations with errors smooth within every station:
 
 ```
 95% profile intervals (threshold scaled by the autocorrelation time of the residuals):
@@ -150,6 +150,20 @@ without one station, and t is the quantile of Student's t distribution with n - 
 independent between the stations, e.g. of the calibration of a station. An error common to all stations moves
 all the fits together and does not widen it. A misfit of the model, e.g. by fragmentation, also makes the
 residuals correlated in time, and is not part of the tests below.
+
+- **The fits can agree by chance**, and these intervals are then narrower than those of the profile. In
+  synthetic tests of three meteors with 3 and 6 stations and errors correlated in time, this happened to beta in
+  up to 68% of the cases, and the intervals then contained the true beta in as few as 56% of them. The outer of
+  the two limits on each side contained the true alpha and beta in 91-100% of all the cases.
+- **Clips of one camera are one station**, as they share the calibration. They are left out together if they
+  are at the same place and their names differ only in the ending, e.g. `NZ000T`, `NZ000T_2` and `NZ000T_3`, or
+  `UK000X_beg` and `UK000X_end`.
+- **Three or four stations give wide intervals**, as the scatter is then known from only three or four fits. A
+  note says so.
+- **A fit at a bound gives no interval.** If one of the fits is at a bound of alpha or at the upper bound of
+  beta, it measures neither of them, and `not given` is printed. If only beta is at its lower bound, alpha and
+  the masses keep their intervals. A limit beyond the bounds of the fit is printed as not constrained, as for the
+  profile, and the masses have no interval if this is a limit of alpha.
 
 These rules were tested on synthetic single-body meteors (8 meteors with 20 realizations each) observed by the
 eight stations of the Winchcombe fall, each of which sees only a part of the path:
@@ -201,7 +215,7 @@ the Wald errors also include `--densunc` and, with `--lagfit simple`, `--slopeun
 `--slopeunc` and prints a note, as alpha*sin(slope) is fixed by the data and the slope does not change its
 masses. If the models within the interval stop decelerating at the end, the dynamic mass has no upper limit.
 With tau_int above 1.5, the masses also get the intervals from the fits without every station, with or without
-`--errors`. The dynamic mass and the peak dynamic pressure get no such intervals, and their profile intervals
+`--errors`, and the outer limit on each side is again the one to use. The dynamic mass and the peak dynamic pressure get no such intervals, and their profile intervals
 come from the region of alpha and beta which is then too narrow.
 
 If the profile finds a better fit than the fit itself, which then ended in a local minimum, the fit is repeated
@@ -315,9 +329,9 @@ pressure are usually still well constrained.
   height of the points before it.
 
 - The profile intervals of the full fit contain the noise of the distances when it is independent between the
-  points, and are too narrow when it is correlated in time. With tau_int above 1.5, use the intervals from the
-  fits without every station, which need at least three stations: with two, a note says that the profile
-  intervals are too narrow. Check the residuals of every station in the summary plot. The intervals of
+  points, and can be too narrow when it is correlated in time. With tau_int above 1.5, use the outer of their
+  limits and of those from the fits without every station, which need at least three stations: with two, a note
+  says that the profile intervals can be too narrow. Check the residuals of every station in the summary plot. The intervals of
   `--lagfit simple` assume that the lag residuals are independent: a station with a timing or a geometric
   offset makes the residuals of all its points correlated, and the real intervals are then wider.
 - The model is a single body with a constant shape and mu. Fragmentation shows as a trend in the lag residuals
