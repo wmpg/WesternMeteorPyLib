@@ -12,6 +12,7 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import json
 import pathlib
 import tempfile
 import warnings
@@ -280,6 +281,55 @@ sigma, 1e-8, fix
 
 
 
+def testShapeChangeIsReadFromThePriorFile(tmp_path):
+    """ The shape change coefficient is sampled from 0 to 2/3 or fixed to 2/3 when the prior file gives no
+        values, and is neither without a prior file.
+    """
+
+    obs = makeObs(zenith_angle=0.7, m_init=1e-5)
+    lines = ["rho,100,4000", "sigma,1e-9,5e-8", "erosion_coeff,1e-12,2e-6,log", \
+        "erosion_height_start,nan,fix"]
+    prior_path = tmp_path/'meteor.prior'
+
+    # Sampled over its default bounds
+    prior_path.write_text("\n".join(lines + ["shape_change_coeff,nan,nan"]) + "\n")
+    bounds, flags, fixed = DynestyMetSim.loadPriorsAndGenerateBounds(obs, str(prior_path))
+    assert np.allclose(bounds[list(flags).index('shape_change_coeff')], (0.0, 2/3.0))
+    assert 'shape_change_coeff' not in fixed
+
+    # Fixed to MetSim's value
+    prior_path.write_text("\n".join(lines + ["shape_change_coeff,nan,fix"]) + "\n")
+    _, flags, fixed = DynestyMetSim.loadPriorsAndGenerateBounds(obs, str(prior_path))
+    assert fixed['shape_change_coeff'] == 2/3.0
+    assert 'shape_change_coeff' not in flags
+
+    # Neither without a prior file
+    _, flags, fixed = DynestyMetSim.loadPriorsAndGenerateBounds(obs)
+    assert ('shape_change_coeff' not in flags) and ('shape_change_coeff' not in fixed)
+
+
+
+def testOldSyntheticDataHaveTheShapeKept(tmp_path):
+    """ Check that synthetic data saved without the shape change coefficient are loaded with MetSim's value, and
+        that a saved value is kept.
+    """
+
+    for saved_const, shape_change_coeff in [({'rho': 1000.0}, 2/3.0), \
+        ({'rho': 1000.0, 'shape_change_coeff': 0.0}, 0.0)]:
+
+        json_path = tmp_path/'meteor_with_noise.json'
+        json_path.write_text(json.dumps({'time_lag': [0.0, 0.1], 'const': saved_const}))
+
+        # Load only the file, without the rest of the observations
+        obs = DynestyMetSim.ObservationData.__new__(DynestyMetSim.ObservationData)
+        obs.file_name = str(json_path)
+        obs.loadJSONData(True)
+
+        assert obs.const['shape_change_coeff'] == shape_change_coeff
+        assert obs.const['rho'] == 1000.0
+
+
+
 def testExtraPriorsUseTheLinearValuesOfTheLogPriors(tmp_path):
     """ Check that the log priors of the main prior file give positive grain masses and erosion coefficients of
         the fragments, both if they are fixed and if they take the range of the main prior.
@@ -342,6 +392,8 @@ if __name__ == "__main__":
     testFirstRiseOfTheLeadingFragmentIsFound()
     testKillVelocityIsBelowTheSlowestVelocity()
     testPriorFileWithSpacesIsRead(pathlib.Path(tempfile.mkdtemp()))
+    testShapeChangeIsReadFromThePriorFile(pathlib.Path(tempfile.mkdtemp()))
+    testOldSyntheticDataHaveTheShapeKept(pathlib.Path(tempfile.mkdtemp()))
     testWeightedHistogramMode()
 
     print('All tests passed.')

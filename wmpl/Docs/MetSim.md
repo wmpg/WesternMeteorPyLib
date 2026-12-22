@@ -49,6 +49,12 @@ dl/dt = v
   factor `A` and the bulk density `rho_m`. A larger `K` means more drag and more mass loss for a given mass.
 - `sigma` is the ablation coefficient, plus the erosion coefficient `eta` while the fragment erodes.
 - `rho_atm` is the air density at the height of the fragment.
+- The cross-section goes as `m^(2/3)`, so the fragments keep their shape. The shape change coefficient `mu`
+  (`shape_change_coeff` in the saved constants, 2/3 by default) changes this for the main fragment and the
+  fragments, down to 0, when the cross-section stays the same while the mass ablates. `K` is then multiplied by
+  `(m/m_s)^(mu - 2/3)`, where `m_s` is the mass of the fragment at its birth. A fragmentation entry which takes
+  mass from a fragment keeps the shape it has then, so `m_s` decreases in proportion to the mass. The grains keep
+  2/3. This `mu` is not the `mu` in the ionization below, which is the mean mass of an atom.
 - `z` is the local zenith angle of the path, and `g` the gravity at the height of the fragment.
 
 The light `I` and the ionization `q` come from the mass loss and from the slowing down by the air:

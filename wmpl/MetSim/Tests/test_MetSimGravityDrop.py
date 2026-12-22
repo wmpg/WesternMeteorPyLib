@@ -79,9 +79,10 @@ def integrateMotion(const):
         v = np.hypot(vx, vy)
         rho_atm = atmDensityPoly(r - r_earth, const.dens_co)
 
-        # Drag deceleration rate and mass loss of MetSim
-        drag_rate = k_shape*m**(-1/3.0)*rho_atm*v
-        dm_dt = -k_shape*const.sigma*m**(2/3.0)*rho_atm*v**3
+        # Drag deceleration rate and mass loss of MetSim, with the shape change coefficient
+        k_mass = k_shape*(m/const.m_init)**(const.shape_change_coeff - 2/3.0)
+        drag_rate = k_mass*m**(-1/3.0)*rho_atm*v
+        dm_dt = -k_mass*const.sigma*m**(2/3.0)*rho_atm*v**3
 
         ax = -drag_rate*vx - gm*x/r**3
         ay = -drag_rate*vy - gm*y/r**3
