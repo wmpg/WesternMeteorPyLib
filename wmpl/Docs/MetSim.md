@@ -186,6 +186,15 @@ The names and the parents are two optional columns of the fragmentation file, `N
 mass index. The GUI only writes them if an entry uses them, because older versions of WMPL cannot read a file
 with these columns, and would write it back without its entries.
 
+With "Show individual fragments" checked in the GUI, a run also keeps the light, the motion and the mass of
+the fragments of every entry. Each `F` and `EF` entry has its own color in the magnitude, velocity and lag
+plots, and in the plots of the mass loss and of the luminous efficiency. The label at the end of a line is the
+name of the fragments, or the type and the number of the entry (e.g. `EF2` for the second `EF` entry) if it has
+no name. The grains and the dust are dashed, in the color of the fragments they come from, and red if they come
+from the main fragment. A star on the light curve marks where fragments with a name break again. If an entry
+makes several fragments, the light is that of all of them, and the velocity, the lag and the mass are those of
+the leading one.
+
 ## Checks against an exact solution
 
 The tests in `wmpl/MetSim/Tests/test_MetSimGravityDrop.py` and `test_MetSimIntegration.py` solve the motion
