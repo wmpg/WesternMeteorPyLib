@@ -265,7 +265,7 @@ def meanOrbitVectorAvg(orb_elem):
 
 
 def meanOrbitVectorLSQ(orb_elem):
-    """ Compute the mean orbit of 7 or more meteors using Jopek's constrained least squares formulated 
+    """ Compute the mean orbit of one or more meteors using Jopek's constrained least squares formulated 
         solution working in heliospheric vectorial space.
 
     Reference: Jopek et al. 2006 "Calculation of the Mean Orbit of a Meteoroid Stream", MNRAS 371, 1367-1372
@@ -288,19 +288,13 @@ def meanOrbitVectorLSQ(orb_elem):
 
     h, ev, E = kepler2vectorial(orb_elem)
     
-    N = np.size(ev)
+    # Number of orbits, ev has three components for each of them
+    N = len(orb_elem)
 
     # Calculate average orbital elements
     evs = np.mean(ev , 0)
     hs = np.mean(h , 0)
     Es = np.mean(E , 0)
-    evs_err = np.std(ev, 0, ddof=1)/np.sqrt(N)
-    hs_err = np.std(h, 0, ddof=1)/np.sqrt(N)
-    Es_err = np.std(E, 0, ddof=1)/np.sqrt(N)
-
-    # There need to be at least 7 orbital elements for this method to work
-    if (N < 7):
-        return evs, hs, Es, evs_err, hs_err, Es_err
 
     he = 1
     max_iter = 20
