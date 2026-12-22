@@ -790,8 +790,12 @@ def testStationJackknifeLeavesOutTheClipsOfACameraTogether():
         'CAMS_2036', 'HR0007_1', 'HR0007_2'], [here]*7 + [here, there])
 
     assert cameras == {'NZ000T': 'NZ000T', 'NZ000T_2': 'NZ000T', 'NZ000T_3': 'NZ000T', \
-        'UK000X_beg': 'UK000X', 'UK000X_end': 'UK000X', 'CAMS_2034': 'CAMS_2034', \
+        'UK000X_beg': 'UK000X_beg', 'UK000X_end': 'UK000X_beg', 'CAMS_2034': 'CAMS_2034', \
         'CAMS_2036': 'CAMS_2036', 'HR0007_1': 'HR0007_1', 'HR0007_2': 'HR0007_2'}
+
+    # The same name at two places gives two cameras
+    assert camerasOfStations(['A', 'A_2', 'A_3'], [here, there, there]) == {'A': 'A', 'A_2': 'A_2', \
+        'A_3': 'A_2'}
 
     (time_data, lag_data, ht_normed, station_data, slant_column), result = _syntheticFit()
     sigma_length = stationLengthNoise(time_data, lag_data, station_data)

@@ -3159,8 +3159,8 @@ def camerasOfStations(station_ids, station_coords):
         station_coords: [list] (latitude, longitude) of every station (radians).
 
     Return:
-        cameras: [dict] Name of the camera of every station, the name of the station without the ending if
-            another station at the same place has the same one, and the name of the station otherwise.
+        cameras: [dict] Name of the camera of every station, the name of the first of its clips, or the name of
+            the station if it has no other clips.
     """
 
     base_names = [re.sub(r"_(\d{1,2}|beg|end)$", "", station_id) for station_id in station_ids]
@@ -3171,7 +3171,7 @@ def camerasOfStations(station_ids, station_coords):
         # Clips of the same camera, within about 10 m
         clips = [j for j in range(len(station_ids)) if (base_names[j] == base_names[i]) \
             and np.allclose(station_coords[j], station_coords[i], rtol=0, atol=1.5e-6)]
-        cameras[station_id] = base_names[i] if (len(clips) > 1) else station_id
+        cameras[station_id] = station_ids[clips[0]]
 
     return cameras
 
