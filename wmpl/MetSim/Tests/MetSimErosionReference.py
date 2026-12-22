@@ -134,6 +134,10 @@ class Fragment(object):
         self.gamma = gamma
         self.zenith_angle = zenith_angle
 
+        # Mass at which the fragment had the shape of the shape factor (kg), which this loop does not use, as
+        #   it keeps the shape
+        self.m_shape = m
+
         # Compute shape-density coeff
         self.updateShapeDensityCoeff()
 
