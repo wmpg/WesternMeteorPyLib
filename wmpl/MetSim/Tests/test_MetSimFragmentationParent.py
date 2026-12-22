@@ -312,6 +312,40 @@ def testMEntryStartsTheErosionOfItsParent():
 
 
 
+def testUpwardEntryOfAParentIsAppliedOnlyGoingUp():
+    """ Check that an upward entry with a parent is applied only when the fragment itself is going up, and not
+        when it is still going down above the lowest height of the main fragment.
+    """
+
+    const = fragmentingConstants([
+        FragmentationEntry("F", 90000.0, 1, 10.0, None, None, None, None, None, None, name="G"),
+        FragmentationEntry("F", 70000.0, 1, 50.0, None, None, None, None, None, None, upward_only=True, \
+            parent="G")])
+
+    for i, frag_entry in enumerate(const.fragmentation_entries):
+        frag_entry.id = i
+
+    # The main fragment is already going up
+    const.main_bottom_ht = 60000.0
+
+    # A fragment of the parent entry
+    frag = MetSimErosion.Fragment()
+    frag.init(const, 1.0, const.rho, const.v_init, const.sigma, const.gamma, const.zenith_angle, 2.0, 1e-5, \
+        1e-4)
+    frag.complex_id = 0
+
+    # Move the fragment down and then up, and take the heights at which the entry was applied
+    applied = []
+    for ht in [80000.0, 75000.0, 65000.0, 68000.0, 71000.0, 74000.0]:
+        frag.h = ht
+        frag_children_all = []
+        MetSimErosion.applyFragmentationEntries(const, frag, [frag], frag_children_all, 0.0)
+        applied += [ht]*len(frag_children_all)
+
+    assert applied == [71000.0]
+
+
+
 def testAEntryCannotHaveAParent(capsys):
     """ Check that an A entry with a parent does not change the main fragment, and that it is skipped when it
         is read from the fragmentation file.
@@ -378,6 +412,7 @@ if __name__ == "__main__":
     testEntriesGiveTheDragCoefficient()
     testNameAndParentInTheFragmentationFile()
     testMEntryStartsTheErosionOfItsParent()
+    testUpwardEntryOfAParentIsAppliedOnlyGoingUp()
     testNameAndParentInTheSavedConstants()
     testParentEntriesSameAsReference()
 

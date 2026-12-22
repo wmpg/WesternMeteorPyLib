@@ -1109,6 +1109,7 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
 
     # Get a list of complex fragmentations of the main fragment that are still to do
     if frag.main:
+        bottom_ht = const.main_bottom_ht
         frags_to_do = [frag_entry for frag_entry in const.fragmentation_entries if (not frag_entry.done) \
             and (getattr(frag_entry, 'parent', None) is None)]
 
@@ -1127,12 +1128,16 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
             and (getattr(frag_entry, 'parent', None) == frag_name) and (frag_entry.frag_type != "A") \
             and (frag_entry.id not in entries_done)]
 
+        # Keep the lowest height of the fragment, above which it is going up
+        bottom_ht = min(getattr(frag, 'bottom_ht', frag.h), frag.h)
+        frag.bottom_ht = bottom_ht
+
     if len(frags_to_do):
 
         # Go through all fragmentations that needs to be performed
         for frag_entry in frags_to_do:
 
-            # Check if the height of the main fragment is right to perform the operation.
+            # Check if the height of the fragment is right to perform the operation.
             # Run if:
             # (a) If the fireball is going down and the fragmentation is for the downward direction
             # (b) If the fireball is going up and the fragmentation is for the upward direction
@@ -1141,7 +1146,7 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
             or (
                 frag_entry.upward_only
                 and (frag.h > frag_entry.height)
-                and (frag.h > const.main_bottom_ht)
+                and (frag.h > bottom_ht)
                 ):
 
                 parent_initial_mass = frag.m

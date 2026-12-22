@@ -3366,7 +3366,7 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
                 current_type = line[2:].strip()
                 current_index = type_counts[current_type]
                 type_counts[current_type] += 1
-                extraprior_fixed[f"order_{current_type}{current_index}"] = block_count
+                extraprior_fixed['order_{:s}{:d}'.format(current_type, current_index)] = block_count
                 block_count += 1
                 continue
 
@@ -6322,8 +6322,8 @@ def addFragToConst(const_nominal, var_frag_dic):
     names = [frag_entry.name for frag_entry in frag_entry_list if frag_entry.frag_type in ("F", "EF")]
     for frag_entry in frag_entry_list:
         if (frag_entry.parent is not None) and (frag_entry.parent not in names):
-            raise ValueError(f"No F or EF entry has the name {frag_entry.parent}, the parent of a "
-                f"{frag_entry.frag_type} entry")
+            raise ValueError("No F or EF entry has the name {:s}, the parent of a {:s} entry".format( \
+                frag_entry.parent, frag_entry.frag_type))
 
     # Finalize into const_nominal
     const_nominal.fragmentation_on = True
