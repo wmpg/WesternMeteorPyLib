@@ -7,10 +7,11 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
+import scipy.stats
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
     isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma, \
-    boundaryDistance, circularInterval
+    boundaryDistance, circularInterval, jackknifeInterval
 
 
 
@@ -177,6 +178,29 @@ def testIntegratedAutocorrTime():
 
 
 
+def testJackknifeIntervalOfTheMeanIsTheStudentInterval():
+    """ The jackknife interval of the mean of a sample is the Student's t interval of the mean, as the
+        jackknife standard error of the mean is the standard error of the sample over sqrt(n).
+    """
+
+    rng = np.random.RandomState(1)
+    sample = rng.normal(10.0, 2.0, 8)
+    n = len(sample)
+
+    # Mean of the sample without every value in turn
+    means_without = np.array([np.mean(np.delete(sample, i)) for i in range(n)])
+
+    half_width = scipy.stats.t.ppf(0.975, n - 1)*np.std(sample, ddof=1)/np.sqrt(n)
+    lower, upper = jackknifeInterval(np.mean(sample), means_without, ci=95.0)
+
+    assert np.isclose(lower, np.mean(sample) - half_width)
+    assert np.isclose(upper, np.mean(sample) + half_width)
+
+    # One value gives no interval
+    assert np.all(np.isnan(jackknifeInterval(10.0, [10.0])))
+
+
+
 def testHermiteInterpolationOfACubicIsExact():
     """ Hermite interpolation reproduces a cubic polynomial and its derivative exactly, also from a grid stored
         in reverse order.
@@ -250,7 +274,8 @@ if __name__ == "__main__":
     test_list = [testMedianStddev, testWeightedMedian, testCircPercentileOfAnglesFrom0To360, \
         testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
         testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
-        testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc]
+        testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc, \
+        testJackknifeIntervalOfTheMeanIsTheStudentInterval]
 
     for test in test_list:
         test()
