@@ -1,0 +1,316 @@
+""" Tests of the last fragmentation and of the single body below it found by wmpl.Utils.SingleBodyFit, and of
+    the use of both by DynamicMassFit when no heights are given. The lengths of the synthetic fireball of
+    SyntheticTrajectory are replaced by those of a body whose drag equation is integrated here, independently
+    of the solution used in the fit.
+
+Run with pytest:
+    python -m pytest wmpl/Utils/Tests/test_SingleBodyFit.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import contextlib
+import copy
+import functools
+import io
+import os
+import re
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import scipy.integrate
+
+import matplotlib
+matplotlib.use('Agg')
+
+from wmpl.Trajectory.Tests.SyntheticTrajectory import DragMeteor, observeMeteor
+from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
+from wmpl.Utils.DragFit import DragFit
+from wmpl.Utils.DynamicMassFit import computeFragEndParams
+from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, ballisticCoeffMass
+from wmpl.Utils.Pickling import savePickle
+from wmpl.Utils.SingleBodyFit import SingleBodyFit
+
+
+# Heights of the fragmentations (m), the last one 5 km above the last point, the growth of the ballistic
+#   coefficient in each of them, and its value at the first point (m^2/kg)
+HT_FRAG_FIRST = 62000.0
+HT_FRAG = 53000.0
+K_GROWTH = 2.0
+K_FIRST = 0.012
+
+# Noise of the lengths (m), and a large ablation coefficient (s^2/m^2)
+LEN_NOISE = 15.0
+SIGMA_LARGE = 2e-8
+
+
+
+@functools.lru_cache(maxsize=None)
+def solvedFireball():
+    """ Simulate, observe and solve the synthetic fireball, seen from 86 to 48 km (computed once).
+
+    Return:
+        (traj, drag_fit): [tuple] Solved trajectory and its drag fit, from which the geometry is taken.
+    """
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj = observeMeteor(DragMeteor(18000.0, 120.0, 45.0, 0.01, 0.05, 2.7, 6.0)).run()
+        drag_fit = DragFit(traj)
+
+    return traj, drag_fit
+
+
+
+def observedBody(ht_frags, sigma, growth=K_GROWTH, noise=LEN_NOISE, noise_time=None, seed=1):
+    """ Give the synthetic fireball the lengths of a body which ablates and fragments at the given heights.
+
+    Arguments:
+        ht_frags: [list] Heights of the fragmentations (m).
+        sigma: [float] Ablation coefficient (s^2/m^2).
+
+    Keyword arguments:
+        growth: [float] Growth of the ballistic coefficient in every fragmentation. K_GROWTH by default.
+        noise: [float] Noise of the lengths (m). LEN_NOISE by default.
+        noise_time: [float] Correlation time of the noise (s). None by default, for independent points.
+        seed: [int] Seed of the noise. 1 by default.
+
+    Return:
+        (traj, k_last): [tuple] Trajectory and the ballistic coefficient at its last point (m^2/kg).
+    """
+
+    traj, geometry = solvedFireball()
+    traj = copy.deepcopy(traj)
+
+    len_frags = geometry.lengthAtHeight(np.array(ht_frags, dtype=np.float64))
+    len_first, time_first = geometry.len_grid[geometry.i_first], np.min(geometry.time_data)
+    vel_first = geometry.velocityAtLength(len_first)[0]
+    vel_air_first = vel_first - geometry.v_rotation
+    ht_grid = geometry.heightAtLength(geometry.len_grid)
+    rho_grid = getAtmDensity_vect(np.full_like(ht_grid, traj.rend_lat), \
+        np.full_like(ht_grid, traj.rend_lon), ht_grid, traj.jdt_ref)
+
+
+    def ballisticCoeff(length, vel):
+        n_frags = np.count_nonzero(length > len_frags)
+        return K_FIRST*growth**n_frags*np.exp(sigma*(vel_air_first**2 - (vel - geometry.v_rotation)**2)/6)
+
+
+    def motion(_, state):
+        length, vel = state
+        drag = ballisticCoeff(length, vel)*np.interp(length, geometry.len_grid, rho_grid) \
+            *(vel - geometry.v_rotation)**2
+        return [vel, np.interp(length, geometry.len_grid, geometry.g_grid) - drag]
+
+
+    time_last = np.max([np.max(obs.time_data) for obs in traj.observations])
+    sol = scipy.integrate.solve_ivp(motion, (time_first, time_last), [len_first, vel_first], max_step=0.005, \
+        dense_output=True)
+
+    rng = np.random.default_rng(seed)
+    for obs in traj.observations:
+
+        time_data = np.array(obs.time_data)
+        errors = rng.normal(0.0, noise, len(time_data))
+        if noise_time is not None:
+            corr = np.exp(-np.abs(time_data[:, None] - time_data[None, :])/noise_time)
+            errors = np.linalg.cholesky(corr).dot(errors)
+
+        obs.state_vect_dist = sol.sol(np.maximum(time_data, time_first))[0] + errors
+        obs.model_ht = geometry.heightAtLength(obs.state_vect_dist)
+
+    return traj, ballisticCoeff(*sol.y[:, -1])
+
+
+
+def fitSingleBody(traj, **kwargs):
+    """ Fit the single body without printing. """
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        return SingleBodyFit(DragFit(traj), **kwargs)
+
+
+
+def testTheWindowBeginsAtTheLastFragmentation():
+    """ With two fragmentations the window begins at the last one, both are found within 1 km, and the
+        ballistic coefficient of the last body is that of the truth.
+    """
+
+    traj, k_last = observedBody([HT_FRAG_FIRST, HT_FRAG], ABLATION_COEFF_CHONDRITE)
+    fit = fitSingleBody(traj)
+    ht_jumps = np.interp(fit.len_jumps, fit.len_grid, fit.ht_grid)
+
+    assert len(ht_jumps) == 2
+    assert np.all(np.abs(ht_jumps - [HT_FRAG_FIRST, HT_FRAG]) < 1000)
+    assert abs(fit.windowHeight() - HT_FRAG) < 300
+    assert abs(np.exp(fit.log_k_end)/k_last - 1) < 0.02
+
+
+
+def testABodyWithoutFragmentationsIsUsedWhole():
+    """ Without fragmentations no jump is found, and the window is the whole observed part. """
+
+    traj, k_last = observedBody([], ABLATION_COEFF_CHONDRITE)
+    fit = fitSingleBody(traj)
+
+    assert len(fit.len_jumps) == 0
+    assert fit.len_window == fit.len_grid[0]
+    assert abs(np.exp(fit.log_k_end)/k_last - 1) < 0.01
+
+
+
+def testNoJumpsAreTriedIfNotAllowed():
+    """ Without any jumps allowed the whole observed part of a meteor which fragmented is a single body. """
+
+    fit = fitSingleBody(observedBody([HT_FRAG], ABLATION_COEFF_CHONDRITE)[0], max_jumps=0)
+
+    assert len(fit.len_jumps) == 0
+    assert fit.len_window == fit.len_grid[0]
+    assert fit.probabilities == pytest.approx([1.0])
+
+
+
+def testStrongAblationIsNotAFragmentation():
+    """ The gradual growth of the ballistic coefficient of a body which ablates four times as strongly as
+        chondrites is not taken for a jump, and the ablation coefficient is found.
+    """
+
+    traj, k_last = observedBody([], SIGMA_LARGE)
+    fit = fitSingleBody(traj)
+
+    assert len(fit.len_jumps) == 0
+    assert np.exp(fit.params[3]) == pytest.approx(SIGMA_LARGE, rel=0.2)
+    assert abs(np.exp(fit.log_k_end)/k_last - 1) < 0.02
+
+
+
+def testCorrelatedNoiseIsNotTakenForFragmentations():
+    """ The drifts of the picks are not taken for fragmentations, but for fewer independent points, which
+        widen the uncertainty of the ballistic coefficient.
+    """
+
+    traj, k_last = observedBody([], ABLATION_COEFF_CHONDRITE, noise_time=0.3)
+    fit = fitSingleBody(traj)
+    fit_white = fitSingleBody(observedBody([], ABLATION_COEFF_CHONDRITE)[0])
+
+    assert len(fit.len_jumps) == 0
+    assert fit.noise_fraction > 0.5
+    assert fit.n_eff < 0.5*fit_white.n_eff
+    assert fit.log_k_std > fit_white.log_k_std
+    assert abs(fit.log_k_end - np.log(k_last)) < 3*fit.log_k_std
+
+
+
+def testTheUncertaintyIncludesThatOfTheWindow():
+    """ When the noise hides where the last fragmentation was, its interval of heights widens and the
+        uncertainty of the mass grows beyond that of the fit with the window fixed.
+    """
+
+    traj, k_last = observedBody([HT_FRAG], ABLATION_COEFF_CHONDRITE, noise=100.0)
+    fit = fitSingleBody(traj)
+    ht_lo, ht_hi = np.interp([fit.len_window_hi, fit.len_window_lo], fit.len_grid, fit.ht_grid)
+
+    assert ht_hi - ht_lo > 500
+    assert ht_lo - 1000 < HT_FRAG < ht_hi + 1000
+    assert fit.log_k_std > 1.2*fit.log_k_std_fit
+    assert abs(fit.log_k_end - np.log(k_last)) < 3*fit.log_k_std
+
+    mass, mass_lo, mass_hi = fit.dynamicMass(3500.0, 0.78, n_sigma=2)
+    assert mass_lo < mass < mass_hi
+    assert np.log(mass_hi/mass) == pytest.approx(6*fit.log_k_std)
+
+
+
+def testTheProfileReplacesTheDensity():
+    """ The ballistic coefficient goes as the inverse of the density of the atmosphere profile. """
+
+    traj, _ = observedBody([], ABLATION_COEFF_CHONDRITE)
+    fit = fitSingleBody(traj)
+    ht_table = np.linspace(20e3, 120e3, 1000)
+    rho_table = np.interp(ht_table, fit.ht_grid[::-1], np.log10(1.1*fit.rho_grid[::-1]))
+    fit_profile = fitSingleBody(traj, atm_table=(ht_table, rho_table))
+
+    assert np.exp(fit.log_k_end - fit_profile.log_k_end) == pytest.approx(1.1, rel=0.005)
+
+
+
+def testTooFewPointsAreRefused():
+    """ A trajectory with less points than the smallest model needs asks for the heights. """
+
+    traj = copy.deepcopy(solvedFireball()[0])
+    traj.observations = traj.observations[:1]
+    traj.observations[0].ignore_list = np.array([0]*10 + [1]*(len(traj.observations[0].time_data) - 10))
+    drag_fit = copy.copy(solvedFireball()[1])
+    drag_fit.traj = traj
+
+    with pytest.raises(ValueError, match="give the heights"):
+        SingleBodyFit(drag_fit)
+
+
+
+def testAHiddenFragmentationIsInTheUncertainty():
+    """ When the noise hides whether the meteor fragmented, the ballistic coefficient is averaged over the
+        numbers of jumps which are not excluded, with an uncertainty larger than that of the best one.
+    """
+
+    traj, k_last = observedBody([HT_FRAG], ABLATION_COEFF_CHONDRITE, growth=1.4, noise=150.0, \
+        noise_time=0.3, seed=2)
+    fit = fitSingleBody(traj)
+
+    assert np.sum(fit.probabilities) == pytest.approx(1.0)
+    assert np.max(fit.probabilities) < 0.95
+    assert fit.log_k_std > 1.2*fit.log_k_std_fit
+    assert abs(fit.log_k_end - np.log(k_last)) < 2*fit.log_k_std
+
+
+
+def testTheDarkFlightBeginsWhereTheSimulatedFragmentEnds():
+    """ A body faster than 3 km/s at the last point begins its dark flight where the simulation which
+        DynamicMassFit runs for given heights ends, and in the same direction.
+    """
+
+    fit = fitSingleBody(observedBody([HT_FRAG_FIRST], ABLATION_COEFF_CHONDRITE, growth=20.0)[0])
+    state = fit.darkFlightState()
+    _, ht, vel_ground, _ = fit.windowMotion()
+
+    # Give the simulation the mass which has this ballistic coefficient with its Gamma*A
+    mass = ballisticCoeffMass(np.exp(fit.log_k_end), 3500.0, 0.7*1.21)
+    with contextlib.redirect_stdout(io.StringIO()):
+        _, _, lat, lon, ht_end, azim, elev = computeFragEndParams(fit.drag_fit.traj, mass, 3500.0, ht[-1], \
+            vel_ground[-1], 0.7*1.21)
+
+    assert state['propagated']
+    assert state['vel_gnd'] == pytest.approx(3000.0, abs=1.0)
+    assert np.degrees([state['lat'], state['lon']]) == pytest.approx([lat, lon], abs=0.001)
+    assert state['ht'] == pytest.approx(1000*ht_end, abs=50.0)
+    assert np.degrees([state['azim'], state['elev']]) == pytest.approx([azim, elev], abs=0.1)
+
+
+
+def testDynamicMassFitFindsTheWindow(tmp_path):
+    """ DynamicMassFit without heights reports the last fragmentation and the ballistic coefficient of the
+        single body, and the last point as the beginning of the dark flight if the body is already slower
+        than 3 km/s there.
+    """
+
+    traj, k_last = observedBody([HT_FRAG_FIRST], ABLATION_COEFF_CHONDRITE, growth=40.0)
+    traj.file_name = "synthetic"
+    savePickle(traj, str(tmp_path), "synthetic_trajectory.pickle")
+
+    res = subprocess.run([sys.executable, "-m", "wmpl.Utils.DynamicMassFit", \
+        str(tmp_path/"synthetic_trajectory.pickle"), "--atmsw", "constant"], stdout=subprocess.PIPE, \
+        stderr=subprocess.PIPE, universal_newlines=True, env=dict(os.environ, MPLBACKEND="Agg"))
+    assert res.returncode == 0, res.stderr
+
+    ht_frag = float(re.search(r"Last fragmentation at ([\d.]+) km", res.stdout).group(1))
+    vel_end, k_end = re.search(r"dark flight at ([\d.]+) km/s, with K = (\S+) m", res.stdout).groups()
+    ht_single, ht_end = re.search(r"Single body from ([\d.]+) km to the last point at ([\d.]+) km", \
+        res.stdout).groups()
+    assert abs(ht_frag - HT_FRAG_FIRST/1000) < 0.3
+    assert ht_single == "{:.2f}".format(ht_frag)
+    assert abs(float(k_end)/k_last - 1) < 0.02
+    assert float(vel_end) < 3
+    assert "nan" not in res.stdout
+    assert res.stdout.count("Ele MSL   = {:s} km".format(ht_end)) == 3
+    assert (tmp_path/"synthetic_dyn_mass_fit.png").exists()

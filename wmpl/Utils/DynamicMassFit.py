@@ -7,10 +7,13 @@ from matplotlib.pyplot import cm
 
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, addAtmosphereArguments, setAtmosphere
 from wmpl.Utils.AtmosphereDensity import loadAtmosphereProfile, atmDensTable, msisModelName
+from wmpl.Utils.DragFit import DragFit
 from wmpl.Utils.Math import lineFunc, vectMag, rotateVector
 from wmpl.Utils.TrajConversions import cartesian2Geo, derotatedRadiantAltAz
-from wmpl.Utils.Physics import GAMMA_A, dynamicMass, groundSpeed, earthRotationVelocity, EARTH_ROTATION_RATE
+from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, dynamicMass, groundSpeed, \
+    earthRotationVelocity, EARTH_ROTATION_RATE
 from wmpl.Utils.Pickling import loadPickle
+from wmpl.Utils.SingleBodyFit import SingleBodyFit
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, G0
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.Trajectory.Trajectory import applyGravityDrop, gravityDropOrigin, gravityDropVectors, \
@@ -539,18 +542,22 @@ if __name__ == "__main__":
     ### COMMAND LINE ARGUMENTS
 
     # Init the command line arguments parser
-    arg_parser = argparse.ArgumentParser(description="Compute the final dynamic mass of a fireball by defining the height range of the final portion where the mass is measured. A simulation is run to propagate the fragment to a speed of 3 km/s and estimate the final mass and location.")
+    arg_parser = argparse.ArgumentParser(description="Compute the final dynamic mass of a fireball. The final portion where the mass is measured begins below the last fragmentation, which is found from the motion, or its height range can be given. A simulation is run to propagate the fragment to a speed of 3 km/s and estimate the final mass and location.")
 
     arg_parser.add_argument('traj_path', metavar='TRAJ_PATH', type=str, \
         help="Path to the trajectory pickle file.")
 
-    arg_parser.add_argument('ht_max', metavar='HT_MAX', \
-        help='Top height in km taken to compute the dynamic mass (it should be close to the end of the fireball). If negative, e.g. -3, the last 3 km will be taken.', \
-        type=float)
+    arg_parser.add_argument('ht_max', metavar='HT_MAX', nargs='?', \
+        help='Top height in km taken to compute the dynamic mass (it should be close to the end of the fireball). If negative, e.g. -3, the last 3 km will be taken. If not given, the last fragmentation is found from the motion and the dynamic mass is that of the single body below it, see wmpl.Utils.SingleBodyFit.', \
+        type=float, default=None)
 
-    arg_parser.add_argument('ht_min', metavar='HT_MIN', \
-        help='Bottom height in km taken to compute the dynamic mass. If set to -1, the last observed point will be taken.', \
-        type=float)
+    arg_parser.add_argument('ht_min', metavar='HT_MIN', nargs='?', \
+        help='Bottom height in km taken to compute the dynamic mass. If set to -1, the last observed point will be taken, which is the default.', \
+        type=float, default=-1)
+
+    arg_parser.add_argument('--sigma', metavar='SIGMA', \
+        help='Ablation coefficient in s^2/km^2 of the single body, with all its gradual loss of mass, if the heights are not given. Default is {:.3f} (chondrites).'.format(1e6*ABLATION_COEFF_CHONDRITE), \
+        type=float, default=1e6*ABLATION_COEFF_CHONDRITE)
 
     arg_parser.add_argument('-d', '--dens', metavar='DENS', \
         help='Bulk density in kg/m^3 used to compute the final dynamic mass. Default is 3500 kg/m^3.', \
@@ -561,7 +568,7 @@ if __name__ == "__main__":
         type=float, default=GAMMA_A)
 
     arg_parser.add_argument('-e', '--eval', metavar='EVAL_PT', \
-        help='Point where to evaluate the dynamic mass (0 = ht_min, 1 = ht_max). Default is 0.5.', \
+        help='Point where to evaluate the dynamic mass (0 = ht_max, 1 = ht_min). Default is 0.5. Not used if the heights are not given, as the mass is then that at the last point.', \
         type=float, default=0.5)
     
     arg_parser.add_argument('--sigma_clip', metavar='SIGMA_CLIP', \
@@ -592,7 +599,7 @@ if __name__ == "__main__":
 
     # INPUTS
 
-    # Point where to evaluate the dynamic mass (0 = ht_min, 1 = ht_max)
+    # Point where to evaluate the dynamic mass (0 = ht_max, 1 = ht_min)
     eval_point = cml_args.eval
 
     # Meteoroid density (kg/m^3)
@@ -621,8 +628,18 @@ if __name__ == "__main__":
     dir_path = os.path.dirname(cml_args.traj_path)
 
 
+    # Find the last fragmentation from the motion if the heights are not given
+    single_body = None
+    if cml_args.ht_max is None:
+
+        single_body = SingleBodyFit(DragFit(traj), sigma=cml_args.sigma/1e6, atm_table=atm_table)
+        print()
+        print(single_body.summary())
+        print()
+        ht_max = single_body.windowHeight()/1000
+
     # Top height (if negative, e.g. -3, the last 3 km from the bottom will be taken)
-    if cml_args.ht_max < 0:
+    elif cml_args.ht_max < 0:
         ht_max = traj.rend_ele/1000 - cml_args.ht_max
     else:
         ht_max = cml_args.ht_max
@@ -714,90 +731,106 @@ if __name__ == "__main__":
     ax2.scatter(vel_data/1000, time_data, s=5, label="Measurements")
     
 
-    # Fit a line to the velocity data in the range
-    popt_final, pcov_final, perr_final, vel_filter = fitVelocity(
-        time_data, vel_data, loss='soft_l1', sigma_clip=cml_args.sigma_clip
-    )
+    # Take the mass of the line through the speeds in the given range of heights
+    if single_body is None:
 
-    vel_fit = popt_final
-    vel_fit_cov = pcov_final
-    vel_fit_std = perr_final
-    decel_std = vel_fit_std[0]
+        # Fit a line to the velocity data in the range
+        popt_final, pcov_final, perr_final, vel_filter = fitVelocity(
+            time_data, vel_data, loss='soft_l1', sigma_clip=cml_args.sigma_clip
+        )
 
-    # Compute the standard deviations of the fit
-    #vel_fit_std = np.sqrt(np.diag(vel_fit_cov))
-    #decel_std = vel_fit_std[0]
+        vel_fit = popt_final
+        vel_fit_cov = pcov_final
+        vel_fit_std = perr_final
+        decel_std = vel_fit_std[0]
 
-    # # Remove 5 sigma outliers from the data and re-fit
-    # vel_filter = np.abs(vel_data - lineFunc(time_data, *vel_fit)) < 5*decel_std
-    # vel_fit, vel_fit_cov = scipy.optimize.curve_fit(lineFunc, time_data[vel_filter], vel_data[vel_filter])
+        # Compute the standard deviations of the fit
+        #vel_fit_std = np.sqrt(np.diag(vel_fit_cov))
+        #decel_std = vel_fit_std[0]
 
-    # Plot the selected outliers as an empty red circle
-    ax2.scatter(vel_data[~vel_filter]/1000, time_data[~vel_filter], s=20, marker='o', facecolors='none', 
-        edgecolors='r', label="${:g}\\sigma$ outliers".format(cml_args.sigma_clip))
+        # # Remove 5 sigma outliers from the data and re-fit
+        # vel_filter = np.abs(vel_data - lineFunc(time_data, *vel_fit)) < 5*decel_std
+        # vel_fit, vel_fit_cov = scipy.optimize.curve_fit(lineFunc, time_data[vel_filter], vel_data[vel_filter])
+
+        # Plot the selected outliers as an empty red circle
+        ax2.scatter(vel_data[~vel_filter]/1000, time_data[~vel_filter], s=20, marker='o', facecolors='none',
+            edgecolors='r', label="${:g}\\sigma$ outliers".format(cml_args.sigma_clip))
 
 
 
-    print("Velocity fit params:", vel_fit)
+        print("Velocity fit params:", vel_fit)
 
-    # Fit a line to the height data
-    ht_fit, _ = scipy.optimize.curve_fit(lineFunc, time_data, ht_data)
+        # Fit a line to the height data
+        ht_fit, _ = scipy.optimize.curve_fit(lineFunc, time_data, ht_data)
 
-    print("Height fit params:", ht_fit)
+        print("Height fit params:", ht_fit)
 
     
-    # Plot the line on the height plot
-    time_arr = np.linspace(np.min(time_data), np.max(time_data), 10)
-    ax1.plot(lineFunc(time_arr, *vel_fit)/1000, lineFunc(time_arr, *ht_fit)/1000, label='Dyn mass fit', color='r')
+        # Plot the line on the height plot
+        time_arr = np.linspace(np.min(time_data), np.max(time_data), 10)
+        ax1.plot(lineFunc(time_arr, *vel_fit)/1000, lineFunc(time_arr, *ht_fit)/1000, label='Dyn mass fit', color='r')
 
 
-    # Plot the line on the velocity plot
-    ax2.plot(lineFunc(time_arr, *vel_fit)/1000, time_arr, label='Dyn mass fit', color='r')
+        # Plot the line on the velocity plot
+        ax2.plot(lineFunc(time_arr, *vel_fit)/1000, time_arr, label='Dyn mass fit', color='r')
 
         
-    # Compute the evaluation point
-    decel = -vel_fit[0]
-    time_eval = np.min(time_data) + eval_point*(np.max(time_data) - np.min(time_data))
-    vel_eval = lineFunc(time_eval, *vel_fit)
+        # Compute the evaluation point
+        decel = -vel_fit[0]
+        time_eval = np.min(time_data) + eval_point*(np.max(time_data) - np.min(time_data))
+        vel_eval = lineFunc(time_eval, *vel_fit)
 
-    # Take the height at the evaluation time from the solver's trajectory model (which includes the gravity
-    #   drop), as computeFragEndParams() does. A line fitted to the measured heights is biased at the window
-    #   centre by the curvature of the decelerating path and by the measurement noise
-    ht_vs_time_interp, _ = interpolateHtVsTimeLen(traj)
-    ht_eval = scipy.optimize.brentq(lambda h: ht_vs_time_interp(h) - time_eval, \
-        *ht_vs_time_interp.x[[0, -1]])
+        # Take the height at the evaluation time from the solver's trajectory model (which includes the gravity
+        #   drop), as computeFragEndParams() does. A line fitted to the measured heights is biased at the window
+        #   centre by the curvature of the decelerating path and by the measurement noise
+        ht_vs_time_interp, _ = interpolateHtVsTimeLen(traj)
+        ht_eval = scipy.optimize.brentq(lambda h: ht_vs_time_interp(h) - time_eval, \
+            *ht_vs_time_interp.x[[0, -1]])
 
-    # Compute +/- 2 sigma deceleartion
-    decel_lo = decel - 2*decel_std
-    decel_hi = decel + 2*decel_std
+        # Compute +/- 2 sigma deceleartion
+        decel_lo = decel - 2*decel_std
+        decel_hi = decel + 2*decel_std
 
-    # Limit the deceleration to a minimum of 0
-    if decel < 0:
-        decel = 0
-    if decel_lo < 0:
-        decel_lo = 0
-    if decel_hi < 0:
-        decel_hi = 0
+        # Limit the deceleration to a minimum of 0
+        if decel < 0:
+            decel = 0
+        if decel_lo < 0:
+            decel_lo = 0
+        if decel_hi < 0:
+            decel_hi = 0
 
-    # Take the air density at the evaluation point from the atmosphere profile, if given
-    atm_dens = None
-    if atm_table is not None:
+        # Take the air density at the evaluation point from the atmosphere profile, if given
+        atm_dens = None
+        if atm_table is not None:
 
-        # Check that the profile reaches the evaluation point
-        if (ht_eval < atm_table[0][0]) or (ht_eval > atm_table[0][-1]):
-            raise ValueError("The atmosphere profile ({:.1f} to {:.1f} km) does not reach the evaluation " \
-                "point at {:.2f} km".format(atm_table[0][0]/1000, atm_table[0][-1]/1000, ht_eval/1000))
+            # Check that the profile reaches the evaluation point
+            if (ht_eval < atm_table[0][0]) or (ht_eval > atm_table[0][-1]):
+                raise ValueError("The atmosphere profile ({:.1f} to {:.1f} km) does not reach the evaluation " \
+                    "point at {:.2f} km".format(atm_table[0][0]/1000, atm_table[0][-1]/1000, ht_eval/1000))
 
-        atm_dens = atmDensTable(ht_eval, *atm_table)
+            atm_dens = atmDensTable(ht_eval, *atm_table)
 
-    # Compute the dynamic mass (and +/- 2 sigma)
-    dyn_mass = dynamicMass(bulk_density, traj.rend_lat, traj.rend_lon, ht_eval, traj.jdt_ref, \
-        vel_eval, decel, gamma=1.0, shape_factor=gamma_a, atm_dens=atm_dens)
-    dyn_mass_hi = dynamicMass(bulk_density, traj.rend_lat, traj.rend_lon, ht_eval, traj.jdt_ref, \
-        vel_eval, decel_lo, gamma=1.0, shape_factor=gamma_a, atm_dens=atm_dens)
-    dyn_mass_lo = dynamicMass(bulk_density, traj.rend_lat, traj.rend_lon, ht_eval, traj.jdt_ref, \
-        vel_eval, decel_hi, gamma=1.0, shape_factor=gamma_a, atm_dens=atm_dens)
-    
+        # Compute the dynamic mass (and +/- 2 sigma)
+        dyn_mass = dynamicMass(bulk_density, traj.rend_lat, traj.rend_lon, ht_eval, traj.jdt_ref, \
+            vel_eval, decel, gamma=1.0, shape_factor=gamma_a, atm_dens=atm_dens)
+        dyn_mass_hi = dynamicMass(bulk_density, traj.rend_lat, traj.rend_lon, ht_eval, traj.jdt_ref, \
+            vel_eval, decel_lo, gamma=1.0, shape_factor=gamma_a, atm_dens=atm_dens)
+        dyn_mass_lo = dynamicMass(bulk_density, traj.rend_lat, traj.rend_lon, ht_eval, traj.jdt_ref, \
+            vel_eval, decel_hi, gamma=1.0, shape_factor=gamma_a, atm_dens=atm_dens)
+
+
+    # Take the mass of the single body at the last point
+    else:
+
+        time_arr, ht_arr, vel_arr, decel_arr = single_body.windowMotion()
+        time_eval, ht_eval, vel_eval, decel = time_arr[-1], ht_arr[-1], vel_arr[-1], decel_arr[-1]
+        decel_std = decel*single_body.log_k_std
+        decel_lo, decel_hi = max(decel - 2*decel_std, 0), decel + 2*decel_std
+        dyn_mass, dyn_mass_lo, dyn_mass_hi = single_body.dynamicMass(bulk_density, gamma_a, n_sigma=2)
+
+        ax1.plot(vel_arr/1000, ht_arr/1000, label='Single body', color='r')
+        ax2.plot(vel_arr/1000, time_arr, label='Single body', color='r')
+
 
     # Limit the dynamic mass to a 0 - maxmass range
     mass_max = cml_args.maxmass
@@ -816,8 +849,21 @@ if __name__ == "__main__":
     final_azim = final_azim_hi = final_azim_lo = np.nan
     final_elev = final_elev_hi = final_elev_lo = np.nan
 
+    # Take the state in which the single body begins its dark flight
+    if single_body is not None:
+
+        states = [single_body.darkFlightState(n_sigma=n_sigma) for n_sigma in (0, -2, 2)]
+        final_mass, final_mass_hi, final_mass_lo = [mass*state['mass_frac'] for mass, state \
+            in zip((dyn_mass, dyn_mass_hi, dyn_mass_lo), states)]
+        final_lat, final_lat_hi, final_lat_lo = [np.degrees(state['lat']) for state in states]
+        final_lon, final_lon_hi, final_lon_lo = [np.degrees(state['lon']) for state in states]
+        final_ele, final_ele_hi, final_ele_lo = [state['ht']/1000 for state in states]
+        final_azim, final_azim_hi, final_azim_lo = [np.degrees(state['azim']) for state in states]
+        final_elev, final_elev_hi, final_elev_lo = [np.degrees(state['elev']) for state in states]
+        final_decel, final_decel_hi, final_decel_lo = [-state['decel'] for state in states]
+
     # Run the fragment until the final velocity of 3 km/s
-    if vel_eval > 3000:
+    elif vel_eval > 3000:
 
         print()
         print("Running simulation down to 3 km/s...")
@@ -903,12 +949,19 @@ if __name__ == "__main__":
     print("Decel = {:.2f} +/- {:.2f} km/s^2".format(decel/1000, decel_std/1000))
     print()
     print("Dynamic mass at {:.2f} km and {:.2f} km/s:".format(ht_eval/1000, vel_eval/1000))
-    print("(+/-2 sigma from the deceleration uncertainty only)")
+    if single_body is None:
+        print("(+/-2 sigma from the deceleration uncertainty only)")
+    else:
+        print("(+/-2 sigma from the uncertainties of the fit and of the beginning of the window)")
     print("-2sigma = {:.3f} kg".format(dyn_mass_lo))
     print("Nominal = {:.3f} kg".format(dyn_mass))
     print("+2sigma    = {:.3f} kg".format(dyn_mass_hi))
     print()
-    print("Simulation down to 3 km/s:")
+    if single_body is None:
+        print("Simulation down to 3 km/s:")
+    else:
+        print("Beginning of the dark flight at {:.3f} km/s, with K = {:.3e} m^2/kg +/- {:.1f}%:".format( \
+            states[0]['vel_gnd']/1000, states[0]['k_end'], 100*single_body.log_k_std))
     print("------------------------------------")
     print("Azim (+E of due N) and Elev: apparent ground-fixed radiant, epoch of date, gravity turn included")
     print("Final end coordinates (-2sigma mass)")
