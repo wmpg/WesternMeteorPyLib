@@ -16,69 +16,13 @@ else:
 
 import time
 
+from wmpl.Utils.OSTools import writeFileAtomic
 
 
 
-def loadLeapSeconds(leap_seconds_file):
-    """ To calculate a proper dynamical time, records of leap seconds are needed. As they are not predictable
-        and are announced by USNO, the data about them have to be pulled from the USNO website.
-        
-    Arguments:
-        leap_seconds_file: [str] Path to the local leap seconds file.
 
-    Return:
-        leap_seconds: [list of tuples] A list of (jd, leap_seconds) pairs.
-
-    """
-
-    # URL where the leap seconds recorded are kept
-    usno_leap_url = "ftp://maia.usno.navy.mil/ser7/tai-utc.dat" 
-
-
-    leap_file_loaded = False
-
-    # Check if a local leap seconds file exists and see if it was downloaded within the last 24 hrs
-    if os.path.isfile(leap_seconds_file):
-
-        # Load the leap seconds info from file is the file is younger than 24 hrs
-        if os.path.getmtime(leap_seconds_file) > (time.time() - 24*60*60):
-
-            with open(leap_seconds_file, encoding='utf-8') as f:
-                leap_string = '\n'.join(f.readlines())
-
-                leap_file_loaded = True
-
-                print('Loaded leap seconds from a local file:', leap_seconds_file)
-            
-
-
-    if not leap_file_loaded:
-
-        # Try reading the leap second file from URL
-        try:
-            leap_string = urllibrary.urlopen(usno_leap_url, timeout=1).read()
-            print('Downloaded leap seconds from:', usno_leap_url)
-
-            # Save the leap seconds file locally
-            with open(leap_seconds_file, 'w') as f:
-                f.write(leap_string)
-
-
-        except:
-
-            # If the URL download failed, use the local file if it exists
-            if os.path.isfile(leap_seconds_file):
-
-                with open(leap_seconds_file, encoding='utf-8') as f:
-                    leap_string = '\n'.join(f.readlines())
-
-            # If the file does not exist, use the hardcoded defaults
-            else:
-
-                print('Leap second data could not be downloaded from', usno_leap_url, 'using default values...')
-
-                # If the data cannot be loaded, use the hardcoded values
-                leap_string = """ 1961 JAN  1 =JD 2437300.5  TAI-UTC=   1.4228180 S + (MJD - 37300.) X 0.001296 S
+# Leap seconds from USNO, used if there is no usable file and the download does not work
+DEFAULT_LEAP_SECONDS = """ 1961 JAN  1 =JD 2437300.5  TAI-UTC=   1.4228180 S + (MJD - 37300.) X 0.001296 S
          1961 AUG  1 =JD 2437512.5  TAI-UTC=   1.3728180 S + (MJD - 37300.) X 0.001296 S
          1962 JAN  1 =JD 2437665.5  TAI-UTC=   1.8458580 S + (MJD - 37665.) X 0.0011232S
          1963 NOV  1 =JD 2438334.5  TAI-UTC=   1.9458580 S + (MJD - 37665.) X 0.0011232S
@@ -120,24 +64,104 @@ def loadLeapSeconds(leap_seconds_file):
          2015 JUL  1 =JD 2457204.5  TAI-UTC=  36.0       S + (MJD - 41317.) X 0.0      S
          2017 JAN  1 =JD 2457754.5  TAI-UTC=  37.0       S + (MJD - 41317.) X 0.0      S"""
 
-        
+
+
+def parseLeapSeconds(leap_string):
+    """ Read the leap seconds from the text of the USNO table.
+
+    Arguments:
+        leap_string: [str] Contents of the file tai-utc.dat.
+
+    Return:
+        [list] A list of [jd, leap_seconds] pairs: the Julian date from which the value applies, and TAI - UTC
+            in seconds. Empty if the text is not such a table.
+    """
+
     leap_data = []
 
-    # Parse leap second data - the first column will be the Julian date when the leap seconds started, the
-    # second column is the difference between TAI and UTC in seconds
-    for line in leap_string.split('\n'):
-        
-        line = line.replace('\n', '').replace('\r', '').split()
+    for line in leap_string.splitlines():
 
-        if line:
+        line = line.split()
 
-            jd = float(line[4])
-            t_diff = float(line[6])
+        if not line:
+            continue
 
-            leap_data.append([jd, t_diff])
+        try:
+            leap_data.append([float(line[4]), float(line[6])])
 
+        # Something else than the table, e.g. an error page
+        except (IndexError, ValueError):
+            return []
 
     return leap_data
+
+
+
+def loadLeapSeconds(leap_seconds_file):
+    """ To calculate a proper dynamical time, records of leap seconds are needed. As they are not predictable
+        and are announced by USNO, the data about them have to be pulled from the USNO website.
+
+        The local file is used if it is younger than 24 hours, otherwise the table is downloaded. If that does
+        not work, the older local file is used, and the hardcoded table if there is no usable file.
+
+    Arguments:
+        leap_seconds_file: [str] Path to the local leap seconds file.
+
+    Return:
+        leap_seconds: [list] A list of [jd, leap_seconds] pairs.
+
+    """
+
+    # URL where the leap seconds recorded are kept
+    usno_leap_url = "https://maia.usno.navy.mil/ser7/tai-utc.dat"
+
+    local_data = []
+
+    # Read the local file, which can be empty or damaged
+    if os.path.isfile(leap_seconds_file):
+
+        with open(leap_seconds_file, encoding='utf-8', errors='replace') as f:
+            local_data = parseLeapSeconds(f.read())
+
+        # Use it if it was downloaded within the last 24 hrs
+        if local_data and (os.path.getmtime(leap_seconds_file) > (time.time() - 24*60*60)):
+
+            print('Loaded leap seconds from a local file:', leap_seconds_file)
+
+            return local_data
+
+
+    # Try reading the leap second file from URL
+    try:
+        leap_string = urllibrary.urlopen(usno_leap_url, timeout=1).read().decode('utf-8')
+        leap_data = parseLeapSeconds(leap_string)
+
+    except Exception:
+        leap_data = []
+
+
+    if leap_data:
+
+        print('Downloaded leap seconds from:', usno_leap_url)
+
+        # Save the leap seconds file locally, the installation can be read-only
+        try:
+            writeFileAtomic(leap_seconds_file, leap_string)
+
+        except OSError:
+            pass
+
+        return leap_data
+
+
+    # If the URL download failed, use the local file if it is usable
+    if local_data:
+        return local_data
+
+
+    print('Leap second data could not be downloaded from', usno_leap_url, 'using default values...')
+
+    return parseLeapSeconds(DEFAULT_LEAP_SECONDS)
 
 
 

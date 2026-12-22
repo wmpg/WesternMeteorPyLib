@@ -9,13 +9,16 @@ or standalone (no pytest required):
 
 from __future__ import print_function, division, absolute_import
 
+import datetime
+
 import numpy as np
 
 from wmpl.Utils.Earth import calcTrueObliquity
-from wmpl.Utils.TrajConversions import J2000_JD, altAz2RADec, ecliptic2RaDec, equatorialCoordPrecession, \
-    geo2Cartesian, jd2LST, raDec2AltAz, raDec2ECI, raDec2Ecliptic, cartesian2Geo, geodeticHeight, \
-    geodeticHeightScalar, eciToEcef, ecef2LatLonAlt, EARTH, latLon2UnitECEF, jd2DynamicalTimeJD, \
-    jd2DynamicalTimeJDArray, eci2Synodic
+from wmpl.Utils.TrajConversions import AU, EARTH, J2000_JD, altAz2RADec, cartesian2Geo, date2JD, \
+    ecef2LatLonAlt, eci2Synodic, eciToEcef, ecliptic2RaDec, ecliptic2RectangularCoord, \
+    equatorialCoordPrecession, geo2Cartesian, geodeticHeight, geodeticHeightScalar, jd2Date, \
+    jd2DynamicalTimeJD, jd2DynamicalTimeJDArray, jd2LST, latLon2UnitECEF, raDec2AltAz, raDec2ECI, \
+    raDec2Ecliptic, rectangular2EclipticCoord
 
 
 # Julian date of 2021-02-28
@@ -318,6 +321,54 @@ def testSynodicFrameFollowsTheBody():
 
 
 
+def testDatesOutsideTheRangeOfDatetime():
+    """ The dates before the year 1 and after 9999 are also correct, and not all in the year 1. """
+
+    # The Julian date 0 is noon on November 24 of the year -4713 (4714 BC) in the Gregorian calendar
+    assert jd2Date(0.0) == (-4713, 11, 24, 12, 0, 0, 0.0)
+    assert date2JD(-4713, 11, 24, 12, 0, 0) == 0.0
+
+    # The year 0 is a leap year, and the day after its end is the first one of the datetime library
+    assert date2JD(1, 1, 1, 0, 0, 0) - date2JD(0, 1, 1, 0, 0, 0) == 366
+    assert jd2Date(date2JD(1, 1, 1, 0, 0, 0) - 1.0)[:3] == (0, 12, 31)
+    assert jd2Date(date2JD(9999, 12, 31, 0, 0, 0) + 1.0)[:3] == (10000, 1, 1)
+
+    # The dates follow each other without gaps, also over the borders of the range
+    for start in (-1000000.25, date2JD(1, 1, 1, 0, 0, 0) - 200.25, date2JD(9999, 12, 31, 0, 0, 0) - 200.25):
+        for jd in start + np.arange(400):
+            date = jd2Date(jd)
+            assert np.isclose(date2JD(*date[:6], millisecond=date[6]), jd, rtol=0, atol=1e-8)
+
+    # The correction of the time is applied once
+    assert jd2Date(0.0, UT_corr=-3.0)[:4] == (-4713, 11, 24, 9)
+    assert date2JD(-4713, 11, 24, 9, 0, 0, UT_corr=-3.0) == 0.0
+
+
+
+def testDatesWhichCannotBeRepresented():
+    """ The datetime objects do not have the year 0, and a missing date is still the start of the year 1. """
+
+    assert jd2Date(0.0, dt_obj=True) == datetime.datetime(1, 1, 1)
+    assert jd2Date(np.nan) == (1, 1, 1, 0, 0, 0, 0.0)
+    assert jd2Date(np.inf) == (1, 1, 1, 0, 0, 0, 0.0)
+
+
+
+def testEclipticCoordinatesOfAnArrayMatchEachPosition():
+    """ Several positions at once give the same coordinates as one by one, and the inverse returns them. """
+
+    x, y, z = np.random.default_rng(1).normal(size=(3, 50))*AU
+
+    L, B, r_au = rectangular2EclipticCoord(x, y, z)
+
+    for k in range(len(x)):
+        assert np.allclose(rectangular2EclipticCoord(x[k], y[k], z[k]), (L[k], B[k], r_au[k]), \
+            rtol=1e-14, atol=0)
+
+    assert np.allclose(np.array(ecliptic2RectangularCoord(L, B, r_au))*AU, (x, y, z), rtol=1e-12, atol=1e-3)
+
+
+
 if __name__ == "__main__":
 
     # Run all tests
@@ -326,7 +377,8 @@ if __name__ == "__main__":
         testRaDec2AltAzPolesAndRoundTrip, testCalcSpatialResidualAscendingEarthgrazer, \
         testGeodeticHeightMatchesTheWMPLConversion, testUnitECEFPointsToTheGroundPoint, \
         testEciToEcefKeepsTheGroundPointAndRemovesTheRotation, testDynamicalTimeOfAnArrayMatchesEachDate, \
-        testSynodicFrameFollowsTheBody]
+        testSynodicFrameFollowsTheBody, testDatesOutsideTheRangeOfDatetime, \
+        testDatesWhichCannotBeRepresented, testEclipticCoordinatesOfAnArrayMatchEachPosition]
 
     for test in test_list:
         test()

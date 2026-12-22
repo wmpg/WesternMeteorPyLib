@@ -74,7 +74,7 @@ def precessOrbit(orb_elem, initial_jde, final_jde=JDE_J2000):
 
     eta = np.radians((t*(47.0029 + T*(-0.06603 + 0.000598*T) + t*(-0.03302 + 0.000598*T + 0.000060*t)))/3600)
     ppi = np.radians(174.876384 + (T*(3289.4789 + 0.60622*T) + t*(-869.8089 - 0.50491*T + 0.03536*t))/3600)
-    p = np.radians((t*(5029.0966 + T*(2.22226 - 0.000042*T) + t*(1.11113 - 0.000042*T + 0.000006*t)))/3600)
+    p = np.radians((t*(5029.0966 + T*(2.22226 - 0.000042*T) + t*(1.11113 - 0.000042*T - 0.000006*t)))/3600)
 
     psi = ppi + p
 
@@ -84,7 +84,10 @@ def precessOrbit(orb_elem, initial_jde, final_jde=JDE_J2000):
     B = -np.sin(eta)*np.cos(i0) + np.cos(eta)*np.sin(i0)*np.cos(o0 - ppi)
 
     o = psi + np.arctan2(A,B)
-    i = np.arcsin(np.sqrt(A*A + B*B))
+
+    # The sine alone does not tell a retrograde orbit from a prograde one, so the cosine is needed as well
+    i = np.arctan2(np.sqrt(A*A + B*B), np.cos(i0)*np.cos(eta) + np.sin(i0)*np.sin(eta)*np.cos(o0 - ppi))
+
     w = w0 + np.arctan2(-np.sin(eta)*np.sin(o0 - ppi), np.sin(i0)*np.cos(eta) \
         - np.cos(i0)*np.sin(eta)*np.cos(o0 - ppi))
 
@@ -262,7 +265,7 @@ def meanOrbitVectorAvg(orb_elem):
 
 
 def meanOrbitVectorLSQ(orb_elem):
-    """ Compute the mean orbit of 7 or more meteors using Jopek's constrained least squares formulated 
+    """ Compute the mean orbit of one or more meteors using Jopek's constrained least squares formulated 
         solution working in heliospheric vectorial space.
 
     Reference: Jopek et al. 2006 "Calculation of the Mean Orbit of a Meteoroid Stream", MNRAS 371, 1367-1372
@@ -285,19 +288,13 @@ def meanOrbitVectorLSQ(orb_elem):
 
     h, ev, E = kepler2vectorial(orb_elem)
     
-    N = np.size(ev)
+    # Number of orbits, ev has three components for each of them
+    N = len(orb_elem)
 
     # Calculate average orbital elements
     evs = np.mean(ev , 0)
     hs = np.mean(h , 0)
     Es = np.mean(E , 0)
-    evs_err = np.std(ev, 0, ddof=1)/np.sqrt(N)
-    hs_err = np.std(h, 0, ddof=1)/np.sqrt(N)
-    Es_err = np.std(E, 0, ddof=1)/np.sqrt(N)
-
-    # There need to be at least 7 orbital elements for this method to work
-    if (N < 7):
-        return evs, hs, Es, evs_err, hs_err, Es_err
 
     he = 1
     max_iter = 20
