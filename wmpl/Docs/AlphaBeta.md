@@ -13,6 +13,7 @@ diagram, and they give the initial and final masses, the dynamic mass at the end
 - [The summary plot and the final masses](#the-summary-plot-and-the-final-masses)
 - [Example: the 2020-01-09 fireball over Croatia](#example-the-2020-01-09-fireball-over-croatia)
 - [When beta only has an upper limit](#when-beta-only-has-an-upper-limit)
+- [When the lag gives no upper limit of beta](#when-the-lag-gives-no-upper-limit-of-beta)
 - [Limits](#limits)
 
 ---
@@ -315,6 +316,34 @@ Report beta as an upper limit in that case. The 95% region on the survival diagr
 towards small ln(beta), and a region reaching beta = 0 in the summary plot, and the Wald uncertainty of beta is
 meaningless (it can be thousands of percent). Alpha, the deceleration, the dynamic mass and the peak dynamic
 pressure are usually still well constrained.
+
+---
+
+## When the lag gives no upper limit of beta
+
+A fireball which barely decelerates does not show its mass loss in the lag, and beta has no upper limit. If the
+type of the meteoroid is known, e.g. from its orbit or its shower, beta can be fixed instead of fitted:
+
+```
+python -m wmpl.Utils.AlphaBeta trajectory.pickle --sigmab 0.025
+```
+
+`--sigmab` is the bulk ablation coefficient sigma_b in kg/MJ. It gives beta = sigma_b*V_e^2/6, with mu = 2/3 and
+V_e the entry velocity of the full fit (Stevenson et al. 2026, PASA, arXiv:2608.11622, Eq. 6). That paper takes
+0.025 for asteroidal and 0.050 for cometary sporadic meteoroids, and 0.0743 for small irons. Alpha is then
+fitted to the lag with this beta, as near the entry the lag depends on alpha alone. This differs from the paper,
+which takes alpha from the end height.
+
+- The option acts only if a side of the profile interval of beta is open, and only with the full fit. The fit
+  with alpha and beta free is printed as before.
+- The interval of alpha holds only for this beta. Alpha is therefore also given with beta halved and doubled. If
+  it changes by more than its interval, it follows from the assumed sigma_b and not from the lag.
+- If the deceleration cannot be measured at all, alpha is not determined with a fixed beta either. This is then
+  printed, without a value of alpha and without masses.
+- The mass at the last point is the mass of the model where the observations end. If the fireball has lost less
+  than 10% of its velocity there, it is not the mass which reaches the ground.
+- If beta only has an upper limit and the fixed beta is above it, a warning says that the lag excludes this
+  sigma_b.
 
 ---
 
