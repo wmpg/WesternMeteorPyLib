@@ -345,8 +345,8 @@ def jd2DynamicalTimeJD(jd):
         [float] Dynamical time Julian date.
     """
 
-    # Leap seconds as of 2017 (default)
-    leap_secs = 37.0
+    # Leap seconds as of 2017 (default). Before the start of the table in 1961, the first value is the closest
+    leap_secs = config.leap_seconds[0][1] if config.leap_seconds else 37.0
 
 
     # Get the relevant number of leap seconds for the given JD
