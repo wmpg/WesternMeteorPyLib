@@ -59,7 +59,7 @@ jobs:
           python -m pip install "numpy<2.0" cython
           python -m pip install -r requirements.txt
           python -m pip install basemap basemap-data-hires cartopy
-          python -m pip install pytest dynesty
+          python -m pip install pytest dynesty nautilus-sampler h5py
 
       # The JPL DE430 ephemeris is 114 MB, so it is downloaded once and kept in the cache
       - name: Restore the DE430 ephemeris

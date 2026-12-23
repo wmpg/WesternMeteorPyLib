@@ -22,12 +22,12 @@
 
 ## Overview
 
-The tool searches a specified input directory for `.pickle` data files. If multiple matching pickle files are found for the same input folder or any other subfolders, unite all the data together in a single dataset and run dynamic nested sampling (implemented via dynesty https://dynesty.readthedocs.io/en/v3.0.0/), each event found in the input directory is one by one process and saved in a separate folder.
+The tool searches a specified input directory for `.pickle` data files. If multiple matching pickle files are found for the same input folder or any other subfolders, unite all the data together in a single dataset and run nested sampling (with nautilus https://nautilus-sampler.readthedocs.io, or dynesty https://dynesty.readthedocs.io/en/v3.0.0/), each event found in the input directory is one by one process and saved in a separate folder.
 
 **Key Features:**
 * **Automated Data Fusion:** Combines .pickle trajectory data automatically based on timestamps.
 * **Robust Execution:** Designed as a "run and forget" tool. If a run fails, it logs the error and proceeds to the next solution without halting (the log file will be called log_error_ ).
-* **Resume Capability:** If interrupted, the code can resume from the existing `.dynesty` file without overwriting previous progress. Note: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.
+* **Resume Capability:** If interrupted, the code can resume from the existing `_nautilus.h5` or `.dynesty` file without overwriting previous progress. Note: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.
 * **MetSim Compatibility:** Supports MetSim JSON data as inputs for model validation if specified as input, the code will introduce noise (if requested) to test how the posteriory distribution is affectd by noise.
 * **LogL for Metsim json files :** The code computes the logL likelihood for the json files in the MetSim format found in the input directory, initially with the first guess of lag and luminoisty noise and later when the simulations are done recomputs them again with the best guess of the noise found.
 
@@ -60,16 +60,13 @@ All functions can also be imported from `DynestyMetSim.py`.
 
 ## installation--setup
 
-Install Dynesty in wmpl conda environment.
+Install nautilus and dynesty in the wmpl conda environment. Nautilus is the default sampler, and dynesty is always needed, as its functions are used for the plots.
 ```text
-pip install dynesty
+pip install nautilus-sampler h5py dynesty
 ```
 specific error with dynsty installation please check : https://dynesty.readthedocs.io/en/v3.0.0/index.html
 
-The nautilus sampler is optional and only needed for `--sampler nautilus`:
-```text
-pip install nautilus-sampler h5py
-```
+WMPL works without these packages, they are only needed for these fits. If only dynesty is installed, use `--sampler dynesty`.
 
 ---
 
@@ -103,15 +100,25 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
 | `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
-| `--sampler` | Sampler: `dynesty` (the default) or `nautilus`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
-| `--nlive` | Number of live points. By default 500 for dynesty (only used at the start of a new run) and 2000 for nautilus, where the same number has to be given again if a run is resumed. |
+| `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
+| `--nlive` | Number of live points. By default 2000 for nautilus, where the same number has to be given again if a run is resumed, and 500 for dynesty, where it is only used at the start of a new run. |
 | `-new` | Forces a new simulation in the output folder does not continue the dynesty simulation if interrupted. Prevents mixing data if a `.dynesty` file already exists (though separate folders are recommended). |
 | `-all` | Merges all available data from multiple cameras, only necessary if using EMCCD and CAMO narrow-field, wide-field data! By default the code will take lightcurve from EMCCD if not present it will combine CAMO narrow-field with wide-field data, while for the deceleration (lag) the code will take first CAMO narrow-field, then if not present EMCCD and if neither are present it will use CAMO wide-field. |
 | `-plot` | Generates plots based on the current state of the `.dynesty` file without running the simulation. Useful to make sure everything is loaded correctly and when .dynesty file is created to check on progress. |
 | `-NoBackup` | Skips the generation of the `posterior_backup.pkl.gz` file (gets overwritten at the end of a run, it must save the backup). Saves ~5-20 minutes if extended data is not needed (if `posterior_backup.pkl.gz` is already present it's not going to generate a new file in any case, only if a run has finished). |
 
 ### Monitoring Progress
-When the simulation is running, the terminal will display a status line (Dynesty progress):
+Nautilus prints a table, the last line of which is updated during the run:
+
+* **`Status`** — `Bounding` while it searches for the region of the next samples, `Sampling` while it draws them, and `Computing` during the simulations.
+* **`Calls`** — Number of simulations so far.
+* **`f_live`** — Fraction of the evidence in the live points. The search for the regions of high likelihood ends when it drops below 0.01. Its samples are then discarded, and the results are made from new ones.
+* **`N_eff`** — Effective number of samples. The run ends when it reaches 10 000.
+* **`log Z`** — Current estimate of the log-evidence.
+
+Most meteors need 50 000 to 100 000 simulations, but some need several times more, and their time cannot be predicted from the first part of the run.
+
+With `--sampler dynesty` the terminal displays this status line instead:
 
 ```text
 328433it [59:38:25,  7.78s/it, batch: 3 | bound: 4 | nc: 97 | ncall: 2878565 | eff(%):  0.971 | loglstar: -437.933 < -436.032 < -432.656 | logz: -472.176 +/-  0.219 | stop:  1.179]
@@ -147,14 +154,14 @@ python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_INPUT_FOLDER" -plot
 * It updates the `log_` file with current stats.
 
 ### Resuming Runs
-If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `.dynesty` file and resume the calculation.
+If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `_nautilus.h5` or `.dynesty` file and resume the calculation with the same sampler. If there are both, nautilus is used unless `--sampler dynesty` is given.
 
 A `.dynesty` file can only be loaded with the version of dynesty it was made with. If it cannot be loaded, the results are taken from the `_posterior_backup.pkl.gz` file in the output folder if there is one, and otherwise the event is skipped with a message.
 
 ### Choosing the Sampler
-[Nautilus](https://nautilus-sampler.readthedocs.io) (Lange 2023, MNRAS 525, 3181) finds the regions of high likelihood with neural networks and needs fewer simulations than dynesty. Use it with:
+[Nautilus](https://nautilus-sampler.readthedocs.io) (Lange 2023, MNRAS 525, 3181) finds the regions of high likelihood with neural networks and needs fewer simulations than dynesty, so it is the default. Dynesty can be used with:
 ```bash
-python -m wmpl.Dynesty.DynestyMetSim /path/to/input --output_dir /path/to/output --prior file.prior --sampler nautilus
+python -m wmpl.Dynesty.DynestyMetSim /path/to/input --output_dir /path/to/output --prior file.prior --sampler dynesty
 ```
 
 The number of simulations needed for synthetic meteors with known parameters:
