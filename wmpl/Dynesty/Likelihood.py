@@ -51,7 +51,8 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
         time_fps: [ndarray] Array of time steps corresponding to the frames (observed time).
         luminosity_arr: [ndarray] Array of simulated luminosity values corresponding to `all_simulated_time`.
         dt: [float] Simulation time step (not actively used in simple mean calculation but kept for signature).
-        fps: [float] Frames per second, defining the integration window (1/fps).
+        fps: [float or ndarray] Frames per second, defining the integration window (1/fps). Either one value
+            or one for every frame.
         P_0m: [float] Power of a zero-magnitude meteor (approx 840 W).
 
     Return:
@@ -64,9 +65,10 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
     new_luminosity_arr = np.full(len(time_fps), np.nan) 
     new_abs_magnitude = np.full(len(time_fps), np.nan)
     # new_luminosity_arr = self.luminosity_arr
+    exposures = np.broadcast_to(1/np.asarray(fps, dtype=float), (len(time_fps), ))
     for i in range(len(time_fps)):
         # pick all the self.time_arr between time_sampled_lum[i]-1/fps and time_sampled_lum[i] in self.time_arr
-        mask = (all_simulated_time > time_fps[i]-1/fps) & (all_simulated_time <= time_fps[i])
+        mask = (all_simulated_time > time_fps[i] - exposures[i]) & (all_simulated_time <= time_fps[i])
         # sum them together and divide by 1/self.fps_lum
         # new_luminosity_arr[i] = (np.sum(luminosity_arr[mask])*dt)/abs(np.max(all_simulated_time[mask])-np.min(all_simulated_time[mask])) # 1/self.fps_lum
         # simply take the mean of the luminosity_arr[mask] and assign it to new_luminosity_arr[i]
@@ -655,15 +657,20 @@ def logLikelihoodLum(simulation_results, obs_data):
     if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(obs_data.time_lum)):
         return -np.inf
 
-    # Integrate the luminosity over the frames if they are longer than the time step of the simulation
-    if 1/obs_data.fps_lum > simulation_results.const.dt:
-        luminosity_sim, _ = integrateLuminosity(simulation_results.time_arr - simulated_time[0], \
-            obs_data.time_lum, simulation_results.luminosity_arr, simulation_results.const.dt, \
-            obs_data.fps_lum, obs_data.P_0m)
+    # Take the frame rate of every point if the cameras are different
+    fps_lum = np.broadcast_to(getattr(obs_data, 'fps_lum_points', obs_data.fps_lum), \
+        np.shape(obs_data.time_lum))
 
-    else:
-        luminosity_sim = np.interp(obs_data.height_lum, ht_descent, \
-            np.flip(simulation_results.luminosity_arr[:n_descent]), left=np.nan, right=np.nan)
+    luminosity_sim = np.interp(obs_data.height_lum, ht_descent, \
+        np.flip(simulation_results.luminosity_arr[:n_descent]), left=np.nan, right=np.nan)
+
+    # Integrate the luminosity over the frames if they are longer than the time step of the simulation
+    long_frames = 1/fps_lum > simulation_results.const.dt
+    if np.any(long_frames):
+        luminosity_sim[long_frames], _ = integrateLuminosity( \
+            simulation_results.time_arr - simulated_time[0], obs_data.time_lum[long_frames], \
+            simulation_results.luminosity_arr, simulation_results.const.dt, \
+            fps_lum[long_frames], obs_data.P_0m)
 
     # Reject the simulation if it does not cover all observed frames
     if np.sum(~np.isnan(luminosity_sim)) != np.sum(~np.isnan(obs_data.luminosity)):

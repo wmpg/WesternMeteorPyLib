@@ -446,6 +446,9 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         # ax0.plot(sim_data.abs_magnitude, sim_data.leading_frag_height_arr/1000,'--', color=color_sim, label='wmpl')
         # ax4.plot(sim_data.luminosity_arr, sim_data.leading_frag_height_arr/1000,'--', color=color_sim, label='wmpl')
 
+        # Keep the light curves of the cameras before the luminosity is replaced
+        cameraLightCurves(sim_data, obs_data)
+
         # integration time step in self.const.dt for luminosity integration and abs_magnitude_integration check if any sim_data.stations_lum does not have '1T' or '2T' in the name as CAMO narrowfield do not have smearing because it follows the meteor
         if ((1/obs_data.fps_lum) > sim_data.const.dt): # and (not any('1T' in station for station in obs_data.stations_lum) or not any('2T' in station for station in obs_data.stations_lum)):
             sim_data.luminosity_arr, sim_data.abs_magnitude = integrateLuminosity(sim_data.time_arr,sim_data.time_arr,sim_data.luminosity_arr,sim_data.const.dt,obs_data.fps_lum,obs_data.P_0m)
@@ -461,6 +464,13 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         sim_mag = np.interp(obs_data.height_lum, 
                                         np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
                                         np.flip(sim_data.abs_magnitude[:n_descent]))
+
+        # inerpoate the luminosity_arr to the leading_frag_height_arr
+        sim_lum = np.interp(obs_data.height_lum, 
+                                        np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
+                                        np.flip(sim_data.luminosity_arr[:n_descent]))
+
+        sim_lum, sim_mag = applyCameraExposures(sim_lum, sim_mag, sim_data, obs_data)
         
         # make the difference between the no_noise_mag and the obs_data.abs_magnitude
         sim_diff_mag = sim_mag - obs_data.absolute_magnitudes
@@ -473,11 +483,6 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
 
         ax4.plot(sim_data.luminosity_arr, sim_data.leading_frag_height_arr/1000, color=color_sim, label=label_sim) 
 
-        # interpolate to make sure they are the same length and discard points after height starts increasing if it does at any point obs_metsim_obj.traj.observations[0].model_ht
-        sim_lum = np.interp(obs_data.height_lum, 
-                                        np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
-                                        np.flip(sim_data.luminosity_arr[:n_descent]))
-        
         # make the difference between the no_noise_intensity and the obs_data.luminosity_arr
         sim_diff_lum = obs_data.luminosity - sim_lum
         # for each station in obs_data_plot
@@ -746,11 +751,73 @@ def weightedHistogram(x_valid, w_valid, smooth):
 
 
 
+def cameraLightCurves(sim_data, obs_data):
+    """ Integrate the simulated luminosity over the exposure of every camera, if the cameras are different.
+
+    The light curves are kept in the simulation, as its luminosity is later replaced by the one integrated
+    over the exposure of the main camera.
+
+    Arguments:
+        sim_data: [SimulationResults object] Simulation.
+        obs_data: [ObservationData object] Observations.
+
+    Return:
+        [dict] Luminosity (W) for every frame rate, empty if all cameras have the same one.
+    """
+
+    fps_lum_points = getattr(obs_data, 'fps_lum_points', None)
+    if fps_lum_points is None:
+        return {}
+
+    if not hasattr(sim_data, 'luminosity_cameras'):
+        sim_data.luminosity_cameras = {}
+        for fps in np.unique(fps_lum_points):
+            luminosity = np.array(sim_data.luminosity_arr)
+            if 1/fps > sim_data.const.dt:
+                luminosity, _ = integrateLuminosity(sim_data.time_arr, sim_data.time_arr, luminosity, \
+                    sim_data.const.dt, fps, obs_data.P_0m)
+            sim_data.luminosity_cameras[fps] = luminosity
+
+    return sim_data.luminosity_cameras
+
+
+
+def applyCameraExposures(sim_lum, sim_mag, sim_data, obs_data):
+    """ Take the simulated light curve with the exposure of the camera of every observed point.
+
+    Arguments:
+        sim_lum: [ndarray] Simulated luminosity at the observed points (W), for the main camera.
+        sim_mag: [ndarray] Simulated magnitude at the observed points, for the main camera.
+        sim_data: [SimulationResults object] Simulation.
+        obs_data: [ObservationData object] Observations.
+
+    Return:
+        sim_lum, sim_mag: [tuple of ndarrays] Luminosity and magnitude, not changed if all cameras have the
+            same frame rate.
+    """
+
+    n_descent = leadingFragmentDescent(sim_data)
+    ht_descent = np.flip(sim_data.leading_frag_height_arr[:n_descent])
+
+    sim_lum, sim_mag = np.array(sim_lum), np.array(sim_mag)
+    for fps, luminosity in cameraLightCurves(sim_data, obs_data).items():
+        mask = obs_data.fps_lum_points == fps
+        sim_lum[mask] = np.interp(obs_data.height_lum[mask], ht_descent, np.flip(luminosity[:n_descent]))
+        sim_mag[mask] = np.interp(obs_data.height_lum[mask], ht_descent, \
+            np.flip(-2.5*np.log10(luminosity[:n_descent]/obs_data.P_0m)))
+
+    return sim_lum, sim_mag
+
+
+
 def _maybe_integrate_luminosity(sim, obs_data):
     """
     If (1/fps_lum) > sim.const.dt, integrate luminosity over fps window and
     recompute abs magnitude using obs_data.P_0m.
     """
+    # Keep the light curves of the cameras before the luminosity is replaced
+    cameraLightCurves(sim, obs_data)
+
     # Pull dt safely
     dt = None
     if hasattr(sim, 'const') and hasattr(sim.const, 'dt'):
@@ -1458,8 +1525,11 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
         n_descent = leadingFragmentDescent(sim_data)
 
         # RESIDUALS (interpolated at obs heights)
-        lum_res = obs_data.luminosity - np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.luminosity_arr[:n_descent]))
-        mag_res = np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.abs_magnitude[:n_descent])) - obs_data.absolute_magnitudes
+        sim_lum = np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.luminosity_arr[:n_descent]))
+        sim_mag = np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.abs_magnitude[:n_descent]))
+        sim_lum, sim_mag = applyCameraExposures(sim_lum, sim_mag, sim_data, obs_data)
+        lum_res = obs_data.luminosity - sim_lum
+        mag_res = sim_mag - obs_data.absolute_magnitudes
         vel_res = (obs_data.velocities - np.interp(obs_data.height_lag, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.leading_frag_vel_arr[:n_descent])))/1000
         lag_res = obs_data.length - len_sim
 
