@@ -842,18 +842,15 @@ def _worker_simulate_and_interp(sample_equal_row):
             sim_lag = _compute_sim_lag(sim, obs_data)
 
 
-        # prepare monotone height for interp
-        h  = np.asarray(sim.leading_frag_height_arr)
-        ok = ~np.isnan(h)
-        if np.count_nonzero(ok) < 4:
+        # Take the simulation up to the first rise of the leading fragment, as in the likelihood
+        n_descent = leadingFragmentDescent(sim)
+        if n_descent < 4:
             return None
-        h  = h[ok]
-        order = np.argsort(h)  # increasing
-        h   = h[order]
-        lum = np.asarray(sim.luminosity_arr)[ok][order]
-        mag = np.asarray(sim.abs_magnitude)[ok][order]
-        vel = np.asarray(sim.leading_frag_vel_arr)[ok][order]
-        lag = np.asarray(sim_lag)[ok][order]
+        h = np.flip(np.asarray(sim.leading_frag_height_arr)[:n_descent])
+        lum = np.flip(np.asarray(sim.luminosity_arr)[:n_descent])
+        mag = np.flip(np.asarray(sim.abs_magnitude)[:n_descent])
+        vel = np.flip(np.asarray(sim.leading_frag_vel_arr)[:n_descent])
+        lag = np.flip(np.asarray(sim_lag)[:n_descent])
 
         hl = np.asarray(obs_data.height_lum)
         hv = np.asarray(obs_data.height_lag)
@@ -1270,16 +1267,20 @@ def posteriorBandsVsHeightParallel(
         best_lag_full = _compute_sim_lag(sim_best, obs_data)
 
 
-    ok = ~np.isnan(sim_best.leading_frag_height_arr)
-    order = np.argsort(sim_best.leading_frag_height_arr[ok])
-    hb = sim_best.leading_frag_height_arr[ok][order]
+    # Take the best simulation up to the first rise of the leading fragment, as in the likelihood
+    n_descent = leadingFragmentDescent(sim_best)
+    hb = np.flip(sim_best.leading_frag_height_arr[:n_descent])
     hl = np.asarray(obs_data.height_lum)
     hv = np.asarray(obs_data.height_lag)
 
-    best_lum = np.interp(hl, hb, np.asarray(sim_best.luminosity_arr)[ok][order], left=np.nan, right=np.nan)
-    best_mag = np.interp(hl, hb, np.asarray(sim_best.abs_magnitude)[ok][order], left=np.nan, right=np.nan)
-    best_vel = np.interp(hv, hb, np.asarray(sim_best.leading_frag_vel_arr)[ok][order], left=np.nan, right=np.nan)
-    best_lag = np.interp(hv, hb, np.asarray(best_lag_full)[ok][order], left=np.nan, right=np.nan)
+    best_lum = np.interp(hl, hb, np.flip(np.asarray(sim_best.luminosity_arr)[:n_descent]), \
+        left=np.nan, right=np.nan)
+    best_mag = np.interp(hl, hb, np.flip(np.asarray(sim_best.abs_magnitude)[:n_descent]), \
+        left=np.nan, right=np.nan)
+    best_vel = np.interp(hv, hb, np.flip(np.asarray(sim_best.leading_frag_vel_arr)[:n_descent]), \
+        left=np.nan, right=np.nan)
+    best_lag = np.interp(hv, hb, np.flip(np.asarray(best_lag_full)[:n_descent]), \
+        left=np.nan, right=np.nan)
 
     # (Optional) call your previous plotting routine here to draw bands + obs + best.
     # You can keep the exact plotting code you already have, just swap in the arrays
