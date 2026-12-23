@@ -20,12 +20,12 @@
 
 ## Overview
 
-The tool searches a specified input directory for `.pickle` data files. If multiple matching pickle files are found for the same input folder or any other subfolders, unite all the data together in a single dataset and run dynamic nested sampling (implemented via dynesty https://dynesty.readthedocs.io/en/v3.0.0/), each event found in the input directory is one by one process and saved in a separate folder.
+The tool searches a specified input directory for `.pickle` data files. If multiple matching pickle files are found for the same input folder or any other subfolders, unite all the data together in a single dataset and run nested sampling (with nautilus https://nautilus-sampler.readthedocs.io, or dynesty https://dynesty.readthedocs.io/en/v3.0.0/), each event found in the input directory is one by one process and saved in a separate folder.
 
 **Key Features:**
 * **Automated Data Fusion:** Combines .pickle trajectory data automatically based on timestamps.
 * **Robust Execution:** Designed as a "run and forget" tool. If a run fails, it logs the error and proceeds to the next solution without halting (the log file will be called log_error_ ).
-* **Resume Capability:** If interrupted, the code can resume from the existing `.dynesty` file without overwriting previous progress. Note: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.
+* **Resume Capability:** If interrupted, the code can resume from the existing `_nautilus.h5` or `.dynesty` file without overwriting previous progress. Note: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.
 * **MetSim Compatibility:** Supports MetSim JSON data as inputs for model validation if specified as input, the code will introduce noise (if requested) to test how the posteriory distribution is affectd by noise.
 * **LogL for Metsim json files :** The code computes the logL likelihood for the json files in the MetSim format found in the input directory, initially with the first guess of lag and luminoisty noise and later when the simulations are done recomputs them again with the best guess of the noise found.
 
@@ -39,6 +39,7 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 | `Observations.py` | Light curve and lag of the meteor, noise estimates, initial mass |
 | `Priors.py` | `.prior` and `.extraprior` files, prior transform |
 | `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
+| `Nautilus.py` | Run and results of the nautilus sampler |
 | `Results.py` | Results restored from the backup file |
 | `Plots.py` | Plots and tables of the results |
 
@@ -56,11 +57,13 @@ All functions can also be imported from `DynestyMetSim.py`.
 
 ## installation--setup
 
-Install Dynesty in wmpl conda environment.
+Install nautilus and dynesty in the wmpl conda environment. Nautilus is the default sampler, and dynesty is always needed, as its functions are used for the plots.
 ```text
-pip install dynesty
+pip install nautilus-sampler h5py dynesty
 ```
 specific error with dynsty installation please check : https://dynesty.readthedocs.io/en/v3.0.0/index.html
+
+WMPL works without these packages, they are only needed for these fits. If only dynesty is installed, use `--sampler dynesty`.
 
 ---
 
@@ -93,13 +96,25 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
 | `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
-| `-new` | Forces a new simulation in the output folder does not continue the dynesty simulation if interrupted. Prevents mixing data if a `.dynesty` file already exists (though separate folders are recommended). |
+| `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
+| `--nlive` | Number of live points. By default 2000 for nautilus and 500 for dynesty. It is only used at the start of a new run, and a resumed run keeps its number. |
+| `-new` | Starts a new run instead of resuming the last one. The runs are numbered, see [Resuming Runs](#resuming-runs). |
 | `-all` | Merges all available data from multiple cameras, only necessary if using EMCCD and CAMO narrow-field, wide-field data! By default the code will take lightcurve from EMCCD if not present it will combine CAMO narrow-field with wide-field data, while for the deceleration (lag) the code will take first CAMO narrow-field, then if not present EMCCD and if neither are present it will use CAMO wide-field. |
-| `-plot` | Generates plots based on the current state of the `.dynesty` file without running the simulation. Useful to make sure everything is loaded correctly and when .dynesty file is created to check on progress. |
+| `-plot` | Generates plots based on the current state of the last run (`_nautilus.h5` or `.dynesty` file) without continuing it. Useful to make sure everything is loaded correctly before a run, and to check on its progress. |
 | `-NoBackup` | Skips the generation of the `posterior_backup.pkl.gz` file (gets overwritten at the end of a run, it must save the backup). Saves ~5-20 minutes if extended data is not needed (if `posterior_backup.pkl.gz` is already present it's not going to generate a new file in any case, only if a run has finished). |
 
 ### Monitoring Progress
-When the simulation is running, the terminal will display a status line (Dynesty progress):
+Nautilus prints a table, the last line of which is updated during the run:
+
+* **`Status`** — `Bounding` while it searches for the region of the next samples, `Sampling` while it draws them, and `Computing` during the simulations.
+* **`Calls`** — Number of simulations so far.
+* **`f_live`** — Fraction of the evidence in the live points. The search for the regions of high likelihood ends when it drops below 0.01. Its samples are then discarded, and the results are made from new ones.
+* **`N_eff`** — Effective number of samples. The run ends when it reaches 10 000.
+* **`log Z`** — Current estimate of the log-evidence.
+
+Most meteors need 50 000 to 100 000 simulations, but some need several times more, and their time cannot be predicted from the first part of the run.
+
+With `--sampler dynesty` the terminal displays this status line instead:
 
 ```text
 328433it [59:38:25,  7.78s/it, batch: 3 | bound: 4 | nc: 97 | ncall: 2878565 | eff(%):  0.971 | loglstar: -437.933 < -436.032 < -432.656 | logz: -472.176 +/-  0.219 | stop:  1.179]
@@ -135,9 +150,36 @@ python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_INPUT_FOLDER" -plot
 * It updates the `log_` file with current stats.
 
 ### Resuming Runs
-If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `.dynesty` file and resume the calculation.
+If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `_nautilus.h5` or `.dynesty` file and resume the calculation with the same sampler.
 
-A `.dynesty` file can only be loaded with the version of dynesty it was made with. If it cannot be loaded, the results are taken from the `_posterior_backup.pkl.gz` file in the output folder if there is one, and otherwise the event is skipped with a message.
+The runs of an event in the same folder are numbered. If there is already a run, `-new` or a first run with the other sampler gets the next number, e.g. `event_n1_nautilus.h5`, and the number is in the names of its plots, tables and backup file too, so nothing of the earlier runs is overwritten. The last run is resumed and plotted, or with `--sampler` the last one of that sampler. To plot an earlier run, copy its files to another folder and give its prior file with `--prior`.
+
+If the prior file was changed but still has the same name, the new version is saved as `prior_EVENT_n1.txt`, with the name of the event and the number of the run. Use separate output folders for runs which are started at the same time.
+
+A `.dynesty` file can only be loaded with the version of dynesty it was made with. If it cannot be loaded, the results are taken from the `_posterior_backup.pkl.gz` file of the run in the output folder if there is one, and otherwise the event is skipped with a message.
+
+### Choosing the Sampler
+[Nautilus](https://nautilus-sampler.readthedocs.io) (Lange 2023, MNRAS 525, 3181) finds the regions of high likelihood with neural networks and needs fewer simulations than dynesty, so it is the default. Dynesty can be used with:
+```bash
+python -m wmpl.Dynesty.DynestyMetSim /path/to/input --output_dir /path/to/output --prior file.prior --sampler dynesty
+```
+
+The number of simulations needed for synthetic meteors with known parameters:
+
+| Model | Fitted parameters | nautilus | dynesty |
+|---|---|---|---|
+| Single body | 6 | 54 000 to 80 000 | 510 000 to 670 000 |
+| One erosion fragment | 11 | 64 000 to 718 000 | 880 000 to 1 130 000 |
+
+The range of nautilus for the erosion model is from 12 meteors, half of which needed fewer than 85 000 simulations. The range of dynesty is only from 5 of those, all of which were easy to fit.
+
+Both samplers give the same parameters and evidence within the scatter between runs. Compared with an independent calculation, the uncertainties of the parameters were within 8% for nautilus and within 20% for dynesty.
+
+* The checkpoint is the file ending with `_nautilus.h5`, and the priors of the run are saved next to it in a `.priors.json` file, and which data is fitted in a `.ground_frame` file. Keep the three files together.
+* The run can only be resumed or plotted with the same priors. If the `.prior` file was changed the event is skipped, and the changed parameters are named.
+* The plots, tables and the backup file are the same as for dynesty, except for the `_dynesty_runplot.png` which needs the live points of dynesty.
+* The plots of a run which is not finished are preliminary, and a note is added to the summary.
+* The checkpoint is written after every batch of simulations. If the computer is switched off while it is written, it can happen that the file cannot be read and a new run is needed, so copy it from time to time during very long runs.
 
 ---
 
@@ -244,7 +286,7 @@ When finished, a `_results` folder is generated (e.g., `20191023_091225_results`
 
 ## Programmatic Data Access
 
-The `posterior_backup.pkl.gz` file contains detailed simulation data stored in a dictionary structure. This way if the .dynesty cannot be open in an other machine is always possible to open the `posterior_backup.pkl.gz` file and load the results. All plots can be recreated from the backup file except for 2 plots from dynesty that require to open the original .dynesty file (i.e. _dynesty_runplot.png and _trace_plot.png).
+The `posterior_backup.pkl.gz` file contains detailed simulation data stored in a dictionary structure. This way the results can still be loaded if the `.dynesty` file cannot be opened on another computer. The results of nautilus are only taken from it if the priors are the same. All plots can be recreated from the backup file except for 2 plots from dynesty that require to open the original .dynesty file (i.e. _dynesty_runplot.png and _trace_plot.png).
 
 ### Structure of Backup Data
 ```python
