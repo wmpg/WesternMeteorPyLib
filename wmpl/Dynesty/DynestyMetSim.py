@@ -289,7 +289,7 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             available_data = getattr(obs_data, 'available_data', tuple(FIT_DATA_NOISE))
             obs_data.fit_data = run_fit_data or fit_data or available_data
             if any([name not in available_data for name in obs_data.fit_data]):
-                print("Skipping {:s}, the camera file only has stations for {:s} and not for {:s}.".format( \
+                print("Skipping {:s}, there are only observations of {:s} and not of {:s}.".format( \
                     base_name, ",".join(available_data), ",".join(obs_data.fit_data)))
                 continue
 
@@ -488,9 +488,9 @@ def simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values):
             simulation.
     """
 
-    # Take the noise and the height of the peak from the observations, which are not in the manual fit
-    values = dict(manual_fit, noise_lag=obs_data.noise_lag, noise_lum=obs_data.noise_lum, \
-        peak_height=getattr(obs_data, 'peak_height', None))
+    # Take the noise from the observations, and the height of the peak if it is not in the manual fit
+    values = dict(manual_fit, noise_lag=obs_data.noise_lag, noise_lum=obs_data.noise_lum)
+    values.setdefault('peak_height', getattr(obs_data, 'peak_height', None))
     sample = [values[name] for name in flags_dict]
 
     return sample, runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values)
@@ -780,7 +780,7 @@ class autoSetupDynestyFiles:
         if os.path.isfile(self.input_dir_or_file):
             # Single file case
             input_file = self.input_dir_or_file
-            root = os.path.dirname(input_file)
+            root = os.path.dirname(input_file) or '.'
             # take all the files in the folder
             files = os.listdir(root)
             self.mainDirConstructor(input_file,root,files)
@@ -1024,7 +1024,8 @@ class autoSetupDynestyFiles:
         # Take the camera file given by the user or the one with the observations
         try:
             input_paths = input_file if isinstance(input_file, list) else [input_file]
-            camera_file = findCameraFile(self.camera_file, [os.path.dirname(path) for path in input_paths])
+            camera_file = findCameraFile(self.camera_file, \
+                [os.path.dirname(path) or '.' for path in input_paths])
             if camera_file:
                 print("Camera file:", camera_file)
 
@@ -1065,7 +1066,7 @@ class autoSetupDynestyFiles:
             file_name_IAU = input_file
         
         # Get the directory where self.file_name is stored
-        file_dir_IAU = os.path.dirname(file_name_IAU)
+        file_dir_IAU = os.path.dirname(file_name_IAU) or '.'
 
         # Define the filenames to look for
         report_file = None
@@ -1111,11 +1112,14 @@ class autoSetupDynestyFiles:
 
         if self.usg_input:
 
-            # Use the luminous efficiency of Brown et al. (2002) if there is none in the prior file
-            if not any([name in values for name in ('lum_eff', 'lum_eff_type') \
-                for values in (flags_dict, fixed_values)]):
-
+            # Use a constant luminous efficiency if its type is not in the prior file
+            if ('lum_eff_type' not in flags_dict) and ('lum_eff_type' not in fixed_values):
                 fixed_values['lum_eff_type'] = 0
+
+            # Take the constant luminous efficiency of Brown et al. (2002) if there is no value
+            if (fixed_values.get('lum_eff_type') == 0) and ('lum_eff' not in flags_dict) \
+                and ('lum_eff' not in fixed_values):
+
                 fixed_values['lum_eff'] = observation_instance.lum_eff_brown
 
         # The camera file has priority over the prior file

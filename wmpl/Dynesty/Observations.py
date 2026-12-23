@@ -419,7 +419,16 @@ class ObservationData:
         # Take the noise from the beginning or the end, where there is the least light of the fireball
         n_edge = min(max(10, len(intensity)//10), len(intensity)//2)
         if np.isnan(self.noise_lum):
-            self.noise_lum = float(min(np.std(self.luminosity[:n_edge]), np.std(self.luminosity[-n_edge:])))
+            edge_noise = [np.std(self.luminosity[:n_edge]), np.std(self.luminosity[-n_edge:])]
+
+            # Skip an edge without any scatter, e.g. filled with zeros
+            edge_noise = [noise for noise in edge_noise if noise > 0]
+            if not edge_noise:
+                print("NOTE: The beginning and the end of the light curve are constant, so the noise is " \
+                    "set to 1% of the peak.")
+                edge_noise = [0.01*np.max(self.luminosity)]
+
+            self.noise_lum = float(min(edge_noise))
             print("Noise of the light curve from its beginning and end: {:.3g} W".format(self.noise_lum))
         self.noise_mag = 0.1
 
@@ -1377,7 +1386,7 @@ class ObservationData:
         else:
             file_name_IAU = self.file_name
         # Get the directory where self.file_name is stored
-        file_dir = os.path.dirname(file_name_IAU)
+        file_dir = os.path.dirname(file_name_IAU) or '.'
         
         # Define the filenames to look for
         report_file = None

@@ -218,7 +218,7 @@ def testPeakHeightPrior(tmp_path):
 
     usg_file, const, _ = makeEvent(tmp_path, noise=NOISE)
     saveConstants(const, str(tmp_path), 'fit.json')
-    obs_data = ObservationData(usg_file, lum_noise_prior=np.nan, usg_input=True)
+    obs_data, _ = loadEvent(usg_file, PEAK_HEIGHT, const)
 
     prior_file, _, _ = writePriorsFromFit(str(tmp_path/'fit.json'), str(tmp_path), usg_input=True)
     bounds, flags_dict, _ = loadPriorsAndGenerateBounds(obs_data, prior_file)
@@ -226,6 +226,17 @@ def testPeakHeightPrior(tmp_path):
     assert bounds[list(flags_dict).index('peak_height')] == pytest.approx((1000, PEAK_HEIGHT))
     assert flags_dict['peak_height'] == ['norm']
     assert 'noise_lag' not in flags_dict
+
+    # The fitted height of an earlier run is a value of the manual fit, but the prior stays the same
+    const.peak_height = PEAK_HEIGHT - 1500.0
+    saveConstants(const, str(tmp_path), 'earlier.json')
+    prior_file, _, manual_fit = writePriorsFromFit(str(tmp_path/'earlier.json'), str(tmp_path), \
+        usg_input=True)
+    bounds, flags_dict, fixed_values = loadPriorsAndGenerateBounds(obs_data, prior_file)
+    assert bounds[list(flags_dict).index('peak_height')] == pytest.approx((1000, PEAK_HEIGHT))
+
+    sample, _ = DynestyMetSim.simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
+    assert sample[list(flags_dict).index('peak_height')] == PEAK_HEIGHT - 1500.0
 
     # The height of the peak is not in the priors of other observations
     prior_file, _, _ = writePriorsFromFit(str(tmp_path/'fit.json'), str(tmp_path))
@@ -263,6 +274,33 @@ def testLuminousEfficiency(tmp_path, capsys):
     fixed_values = finder.input_folder_file[0][4]
     assert (fixed_values['lum_eff_type'] == 7) and ('lum_eff' not in fixed_values)
 
+    # A value without a type is a constant luminous efficiency, also if it is sampled
+    for line, is_fixed in (("lum_eff,5,fix", True), ("lum_eff,1,20", False)):
+        prior_file.write_text("\n".join(lines + [line]) + "\n")
+        finder = DynestyMetSim.autoSetupDynestyFiles(usg_file, prior_file=str(prior_file), usg_input=True)
+        flags_dict, fixed_values = finder.input_folder_file[0][3:5]
+        assert fixed_values['lum_eff_type'] == 0
+        assert ('lum_eff' in flags_dict) != is_fixed
+        assert fixed_values.get('lum_eff') == (5 if is_fixed else None)
+
+
+
+def testConstantEdges(tmp_path, capsys):
+    """ Check that the noise is not zero if the light curve is filled with zeros. """
+
+    # The simulated light curve has no noise, and there is no light after the fireball
+    usg_file, _, _ = makeEvent(tmp_path)
+    obs_data = ObservationData(usg_file, lum_noise_prior=np.nan, usg_input=True)
+    assert obs_data.noise_lum > 0
+
+    # Both edges are constant
+    time_data = np.arange(0, 5.0, 0.02)
+    luminosity = np.where(np.abs(time_data - 2.5) < 0.5, 1e10, 0.0)
+    usg_file = writeUSGFile(tmp_path/'zeros.txt', time_data, luminosity)
+    obs_data = ObservationData(usg_file, lum_noise_prior=np.nan, usg_input=True)
+    assert obs_data.noise_lum == pytest.approx(0.01*np.max(obs_data.luminosity))
+    assert "are constant" in capsys.readouterr().out
+
 
 
 def testPlots(tmp_path):
@@ -292,8 +330,12 @@ def testRunUSG(tmp_path, monkeypatch):
 
     runs = []
     monkeypatch.setattr(DynestyMetSim, 'dynestyMainRun', lambda *args, **kwargs: runs.append(args))
-    DynestyMetSim.runFromManualFit(str(tmp_path/'fit'/'fit.json'), usg_file, fit_params=['m_init'], \
-        output_dir=str(tmp_path/'out'), sampler='dynesty', cores=1, only_plot=False, usg_input=True)
+
+    # Run it from the folder of the file, only with its name
+    monkeypatch.chdir(tmp_path)
+    DynestyMetSim.runFromManualFit(os.path.join('fit', 'fit.json'), os.path.basename(usg_file), \
+        fit_params=['m_init'], output_dir=str(tmp_path/'out'), sampler='dynesty', cores=1, \
+        only_plot=False, usg_input=True)
 
     assert len(runs) == 1
     obs_data, flags_dict = runs[0][1], runs[0][3]

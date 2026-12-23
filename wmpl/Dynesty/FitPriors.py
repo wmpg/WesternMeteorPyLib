@@ -421,6 +421,10 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False
     if usg_input:
         prior_lines.append(USG_PEAK_LINE)
 
+        # Keep the height of the peak of an earlier fit
+        if getattr(const, 'peak_height', None):
+            sampled['peak_height'] = float(const.peak_height)
+
     name = os.path.splitext(os.path.basename(metsim_json))[0]
     file_paths = []
     for lines, extension in ((prior_lines, '.prior'), (extraprior_lines, '.extraprior')):
