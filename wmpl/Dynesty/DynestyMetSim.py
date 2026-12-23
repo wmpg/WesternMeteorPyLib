@@ -9,6 +9,7 @@ Date: 2025-02-25
 
 from __future__ import print_function, division, absolute_import
 
+import copy
 import datetime
 import filecmp
 import json
@@ -17,6 +18,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -39,6 +41,7 @@ from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrate
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, isPhysicalValue, isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
+from wmpl.Dynesty.FitPriors import FitPriorsError, writePriorsFromFit
 from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, nautilusFilePath, \
     isNautilusFile, priorsRecordPath, checkPriorsOfTheRun, runNautilus, restoreNautilusResults
@@ -115,7 +118,7 @@ def jsonDefault(o):
 
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
-    fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file=""):
+    fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file="", manual_fit=None):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -142,6 +145,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         n_live: [int] Number of live points of a new run. None by default, which uses the one of the sampler.
         camera_file: [str] Path to a camera file, which chooses the stations. Empty string by default, which
             looks for one in the folder of the observations.
+        manual_fit: [dict] Values of the sampled parameters in the manual fit the priors were made from, see
+            runFromManualFit(). The input can then only have one event. None by default.
 
     Return:
         None
@@ -211,6 +216,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         if not finder.base_names:
             print("No files found in the input directory.")
             continue
+
+        if (manual_fit is not None) and (len(cml_args.input_dir) > 1 or len(finder.base_names) > 1):
+            sys.exit("The priors are only for one event, but the input has more than one.")
 
         # Each discovered or created .dynesty is in input_folder_file
         # with its matching prior info
@@ -307,6 +315,14 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             # Stop the simulated fragments below the slowest observed velocity
             obs_data.v_kill = defaultKillVelocity(obs_data.velocities, obs_data.time_lag, obs_data.v_init)
 
+            # Check that the manual fit can be compared with all observations
+            if (manual_fit is not None) and (not only_plot):
+                messages = checkManualFit(manual_fit, obs_data, flags_dict, fixed_values)
+                print("\n".join(messages))
+
+                with open(log_file_path, "a") as log_file:
+                    log_file.write("\n" + "\n".join(messages) + "\n")
+
             ##################################################################################################
             if save_backup:
                 print("NOTE: Saving backup of dynesty files restuls.")
@@ -389,6 +405,85 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             else:
                 print("Fail to generate dynesty plots, dynasty file not found:",dynesty_file)
                 print("If you want to run the dynasty file set only_plot to False")
+
+
+
+def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
+    """ Compare the simulation of the manual fit with the observations, and warn if they do not belong
+        together or if the likelihood of the manual fit is zero.
+
+    Arguments:
+        manual_fit: [dict] Values of the sampled parameters in the manual fit.
+        obs_data: [ObservationData object] Observations.
+        flags_dict: [dict] Flags of the sampled parameters.
+        fixed_values: [dict] Values of the fixed parameters.
+
+    Return:
+        messages: [list of str] Differences and warnings.
+    """
+
+    messages = []
+
+    # The likelihood changes the noise of the observations
+    obs_data = copy.deepcopy(obs_data)
+
+    # Take the noise of the observations, which is not in the manual fit
+    values = dict(manual_fit, noise_lag=obs_data.noise_lag, noise_lum=obs_data.noise_lum)
+    sample = [values[name] for name in flags_dict]
+
+    simulation_results = runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values)
+
+    # The light curve of the manual fit can be from a separate file, which is not in the trajectory
+    if 'lum' in obs_data.fit_data:
+
+        mag_diff = 2.5*np.log10(np.max(simulation_results.luminosity_arr)/np.max(obs_data.luminosity))
+        messages.append("Peak magnitude of the manual fit minus the observed one: {:+.1f}".format( \
+            -mag_diff))
+
+        if abs(mag_diff) > 3:
+            messages.append("WARNING: The manual fit was not made to the light curve in the trajectory file. If the " \
+                "light curve was loaded from another file, only fit the lag with --fit_data lag.")
+
+    if 'lag' in obs_data.fit_data:
+        len_sim, _ = simulatedLengthsDynesty(simulation_results, obs_data)
+        if not np.all(np.isnan(len_sim)):
+            messages.append("RMS of the lag of the manual fit: {:.0f} m".format( \
+                np.sqrt(np.nanmean((obs_data.length - len_sim)**2))))
+
+    log_likelihood = logLikelihoodDynesty([np.log10(value) if 'log' in flags_dict[name] else value \
+        for name, value in zip(flags_dict, sample)], obs_data, flags_dict, fixed_values)
+
+    if not np.isfinite(log_likelihood):
+        messages.append("WARNING: The likelihood of the manual fit is zero, as its simulation does not " \
+            "cover all observed points. If this is also so for the other values in the ranges, the run will " \
+            "not end. Meteors which go up again after the lowest point cannot be fitted.")
+
+    return messages
+
+
+
+def runFromManualFit(metsim_json, input_dir, fit_params=None, **kwargs):
+    """ Run the sampler with the priors made around the values of a manual MetSim fit of the event. The prior
+        files are saved in the output folder with the other files of the run.
+
+    Arguments:
+        metsim_json: [str] Path to the JSON file saved by the MetSim GUI.
+        input_dir: [str] Path to the folder or the file with the observations of the event.
+
+    Keyword arguments:
+        fit_params: [list of str] Parameters to fit, see FitPriors.priorsFromConstants. None by default, which
+            fits the usual ones.
+        **kwargs: Other options of setupDirAndRunDynesty.
+    """
+
+    # The files are copied to the output folder at the start of the run
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        prior_file, extraprior_file, manual_fit = writePriorsFromFit(metsim_json, temp_dir, \
+            fit_params=fit_params)
+
+        setupDirAndRunDynesty(input_dir, prior=prior_file, extraprior_file=extraprior_file, \
+            manual_fit=manual_fit, **kwargs)
 
 
 
@@ -1483,6 +1578,15 @@ if __name__ == "__main__":
         help="Path to a .camera file with the zero-magnitude power, the frame rate and the use of every " \
         "station. If not given, the .camera file in the folder of the pickle file is used if there is one.")
 
+    arg_parser.add_argument('--metsim_json', metavar='METSIM_JSON', type=str, default="",
+        help="Path to a JSON file saved by the MetSim GUI. The priors are made around the values of this " \
+        "manual fit, instead of taking them from the prior files.")
+
+    arg_parser.add_argument('--fit_params', metavar='FIT_PARAMS', type=str, default=None,
+        help="Parameters to fit with --metsim_json, separated by commas, e.g. m_init,rho,height_EF0. The " \
+        "name of a fragmentation entry, e.g. EF0, takes all its parameters. The other parameters are fixed " \
+        "to the manual fit.")
+
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
 
@@ -1499,9 +1603,34 @@ if __name__ == "__main__":
     if cml_args.pick_pos < 0 or cml_args.pick_pos > 1:
         raise ValueError("pick_position must be between 0 and 1, 0 leading edge, 0.5 centroid full meteor, 1 trailing edge.")
 
-    setupDirAndRunDynesty(cml_args.input_dir, output_dir=cml_args.output_dir, prior=cml_args.prior, resume=cml_args.new_dynesty, use_all_cameras=cml_args.all_cameras, only_plot=cml_args.only_plot, cores=cml_args.cores, pick_position=cml_args.pick_pos, extraprior_file=cml_args.extraprior, save_backup=cml_args.save_backup, \
+    run_options = dict(output_dir=cml_args.output_dir, resume=cml_args.new_dynesty, \
+        use_all_cameras=cml_args.all_cameras, only_plot=cml_args.only_plot, cores=cml_args.cores, \
+        pick_position=cml_args.pick_pos, save_backup=cml_args.save_backup, \
         fit_lag_time_offset=cml_args.fit_lag_time_offset, \
         fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)), \
         sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera)
+
+    # Take the priors from the manual fit
+    if cml_args.metsim_json:
+
+        if cml_args.prior or cml_args.extraprior:
+            arg_parser.error("Give either --metsim_json or the prior files, not both.")
+
+        fit_params = None
+        if cml_args.fit_params is not None:
+            fit_params = [name.strip() for name in cml_args.fit_params.split(',')]
+
+        try:
+            runFromManualFit(cml_args.metsim_json, cml_args.input_dir, fit_params=fit_params, **run_options)
+        except FitPriorsError as e:
+            sys.exit(str(e))
+
+    else:
+
+        if cml_args.fit_params is not None:
+            arg_parser.error("--fit_params can only be used with --metsim_json.")
+
+        setupDirAndRunDynesty(cml_args.input_dir, prior=cml_args.prior, extraprior_file=cml_args.extraprior, \
+            **run_options)
 
     print("\nDONE: Completed processing of all files in the input directory.\n")

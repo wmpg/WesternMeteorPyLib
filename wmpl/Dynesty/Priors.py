@@ -13,6 +13,46 @@ from scipy.stats import norm, invgamma
 FIT_DATA_NOISE = {'lum': 'noise_lum', 'lag': 'noise_lag'}
 
 
+
+def splitPriorLine(line):
+    """ Split a line of a prior file at the commas, but not at the ones inside brackets or quotes.
+
+    Arguments:
+        line: [str] Line of the file.
+
+    Return:
+        [list of str] Parts of the line, without the comment and the spaces around them.
+    """
+
+    parts = [""]
+    depth = 0
+    quote = None
+    for char in line:
+
+        # Find the ends of the quotes and brackets
+        if quote is not None:
+            quote = None if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+
+        # Skip the comment
+        elif char == '#':
+            break
+
+        elif (char == ',') and (depth == 0):
+            parts.append("")
+            continue
+
+        parts[-1] += char
+
+    return [part.strip() for part in parts]
+
+
+
 def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
     """ Read the prior file and generate the bounds, flags, and fixed values for the dynesty sampler.
 
@@ -168,6 +208,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         eval_ctx = {
             "h_beg": h_beg, "h_end": h_end, "h_peak": h_peak,
             "v_0": v_0, "m_0": m_0, "zc_0": zc_0, "n_lag0": n_lag0, "n_lum0": n_lum0,
+            "lum_max": float(np.max(object_meteor.luminosity)),
             "np": np
         }
 
@@ -184,7 +225,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
                     continue
 
                 # Split the line into its parts, without the spaces around them
-                parts = [part.strip() for part in line.split('#')[0].split(',')]
+                parts = splitPriorLine(line)
                 name = parts[0].strip()
 
                 if "fix" in parts:
@@ -282,10 +323,6 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
     n_lag0 = user_inputs.get("n_lag0", getattr(object_meteor, "noise_lag", np.nan))
     n_lum0 = user_inputs.get("n_lum0", getattr(object_meteor, "noise_lum", np.nan))
 
-    if not file_path.endswith(".extraprior"):
-        print("WARNING: Provided file is not an .extraprior file, return bounds, flags and fixed parameters")
-        return bounds, flags_dict, fixed_values
-
     flare_start_end, flare_start_init = findStrongestFlare(object_meteor.height_lum, object_meteor.absolute_magnitudes)
 
     default_bounds = {
@@ -349,6 +386,7 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
         "h_beg": h_beg, "h_end": h_end, "h_peak": h_peak,
         "flare_start_init": flare_start_init, "flare_start_end": flare_start_end,
         "v_0": v_0, "m_0": m_0, "zc_0": zc_0, "n_lag0": n_lag0, "n_lum0": n_lum0,
+        "lum_max": float(np.max(object_meteor.luminosity)),
         "np": np
     }
 
@@ -457,7 +495,7 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
                 continue
 
             # Split the line into its parts, without the spaces around them
-            parts = [part.strip() for part in line.split('#')[0].split(',')]
+            parts = splitPriorLine(line)
             name = parts[0].strip()
             var_name = f"{name}_{current_type}{current_index}"
 
@@ -766,7 +804,7 @@ def readSimParams(file_path, user_inputs=None, object_meteor=None):
                 continue
 
             # Split the line into its parts, without the spaces around them
-            parts = [part.strip() for part in line.split('#')[0].split(',')]
+            parts = splitPriorLine(line)
             name = parts[0].strip()
 
             if name not in ["noise_lag", "noise_lum", "fps", "P_0m"]:
