@@ -1319,9 +1319,10 @@ def posteriorBandsVsHeightParallel(
             rho_mass_weighted_list.append(np.nan)
             rho_volume_weighted_list.append(np.nan)
     
-    # from list to numpy array
+    # Compute the quantiles without weights, as the samples are already resampled to equal weights
     rho_mass_weighted_list = np.array(rho_mass_weighted_list)
-    rho_low95_real, rho_median_real, rho_high95_real = _quantile(rho_mass_weighted_list, [0.025, 0.5, 0.975], weights=w)
+    rho_low95_real, rho_median_real, rho_high95_real = _quantile(rho_mass_weighted_list, \
+        [0.025, 0.5, 0.975])
 
     return {
         'samples_eq': samples_eq,
@@ -2532,15 +2533,10 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         rho_median_real, rho_lo_real, rho_hi_real = backup_small['dynesty']['rho_mass_weighted_estimate']['median'], backup_small['dynesty']['rho_mass_weighted_estimate']['low95'], backup_small['dynesty']['rho_mass_weighted_estimate']['high95']
         rho_total_arr = backup_small['dynesty']['rho_array']
 
-        # If all the weights are available, run the full weights:
-        if len(weights) != len(rho_total_arr):
-            weights_plot = None
-        else:
-            weights_plot = weights
-
+        # The samples of the bands are already resampled to equal weights
         _plot_distrib_weighted(
             rho_total_arr,
-            weights=weights_plot,
+            weights=None,
             output_folder=output_folder,
             file_name=file_name,
             var_name='rho_mass_weighted',
