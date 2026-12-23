@@ -9,7 +9,9 @@ from __future__ import print_function, division, absolute_import
 import json
 import os
 import shutil
+import signal
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -248,8 +250,18 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
         [RestoredDynestyResults] Results in the format of dynesty.
     """
 
-    sampler = makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_values, \
-        pool=(n_core if pool_MPI is None else pool_MPI), n_live=n_live, seed=seed)
+    # Let the processes of the simulations ignore Ctrl-C, as the run could wait forever for the ended ones
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    if is_main_thread:
+        signal_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    try:
+        sampler = makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_values, \
+            pool=(n_core if pool_MPI is None else pool_MPI), n_live=n_live, seed=seed)
+
+    finally:
+        if is_main_thread:
+            signal.signal(signal.SIGINT, signal_handler or signal.default_int_handler)
 
     # Draw new samples in the final regions, as the ones which were used to find the regions are biased
     try:

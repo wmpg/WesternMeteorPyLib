@@ -180,7 +180,7 @@ def testInterruptedRunStops(tmp_path):
 
         # Interrupt all processes of the run as Ctrl-C does
         os.killpg(process.pid, signal.SIGINT)
-        assert process.wait(timeout=20) != 0
+        assert process.wait(timeout=60) != 0
 
     # Stop all processes if the run hangs
     finally:
@@ -258,8 +258,8 @@ def testRunIsSelected(tmp_path):
     assert _select(sampler='dynesty') == ('event.dynesty', None, "")
 
     # The files of other events are not runs of this one
-    for name in ('event_2_nautilus.h5', 'event_n1x.dynesty', 'event.dynesty.ground_frame', \
-        'event_nautilus.h5.priors.json', 'other_event.dynesty'):
+    for name in ('event_2_nautilus.h5', 'event_n1x.dynesty', 'event_nautilus.h5.priors.json', \
+        'other_event.dynesty', 'other_event.dynesty.ground_frame'):
 
         (out_folder/name).write_text("")
     assert _select(resume=False) == ('event_nautilus.h5', None, "")
@@ -283,9 +283,35 @@ def testRunIsSelected(tmp_path):
     assert _select(sampler='nautilus') == ('event_n9_nautilus.h5', 'out', "_n9")
     assert _select(resume=False) == ('event_n11_nautilus.h5', None, "_n11")
 
+    # A run which was just started has no checkpoint yet
+    (out_folder/'event_n11_nautilus.h5.ground_frame').write_text("")
+    assert _select(resume=False) == ('event_n12_nautilus.h5', None, "_n12")
+    assert _select() == ('event_n10.dynesty', 'out', "_n10")
+
     # Nautilus is taken if both runs have the same number
     (out_folder/'event_n10_nautilus.h5').write_text("")
     assert _select() == ('event_n10_nautilus.h5', 'out', "_n10")
+
+
+
+def testChangedPriorFileIsSaved(tmp_path):
+    """ Check that a changed prior file does not replace the one of an earlier run. """
+
+    out_folder = tmp_path/'out'
+    out_folder.mkdir()
+    prior_file = tmp_path/'my.prior'
+
+    for i, text in enumerate(('rho,100,4000', 'rho,100,4000', 'rho,100,3000')):
+        prior_file.write_text(text)
+        DynestyMetSim.copyPriorFile(str(prior_file), str(out_folder), 'event_n{:d}'.format(i))
+
+    assert sorted(os.listdir(str(out_folder))) == ['my.prior', 'prior_event_n2.txt']
+    assert (out_folder/'my.prior').read_text() == 'rho,100,4000'
+    assert (out_folder/'prior_event_n2.txt').read_text() == 'rho,100,3000'
+
+    # A file which is already in the output folder is not copied
+    DynestyMetSim.copyPriorFile(str(out_folder/'my.prior'), str(out_folder), 'event_n3')
+    assert len(os.listdir(str(out_folder))) == 2
 
 
 

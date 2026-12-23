@@ -156,7 +156,9 @@ python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_INPUT_FOLDER" -plot
 ### Resuming Runs
 If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `_nautilus.h5` or `.dynesty` file and resume the calculation with the same sampler.
 
-The runs of an event in the same folder are numbered. If there is already a run, `-new` or a first run with the other sampler gets the next number, e.g. `event_n1_nautilus.h5`, and the number is in the names of its plots, tables and backup file too, so nothing of the earlier runs is overwritten. The last run is resumed and plotted, or with `--sampler` the last one of that sampler. To plot an earlier run, copy its files to another folder.
+The runs of an event in the same folder are numbered. If there is already a run, `-new` or a first run with the other sampler gets the next number, e.g. `event_n1_nautilus.h5`, and the number is in the names of its plots, tables and backup file too, so nothing of the earlier runs is overwritten. The last run is resumed and plotted, or with `--sampler` the last one of that sampler. To plot an earlier run, copy its files to another folder and give its prior file with `--prior`.
+
+If the prior file was changed but still has the same name, the new version is saved as `prior_EVENT_n1.txt`, with the name of the event and the number of the run. Use separate output folders for runs which are started at the same time.
 
 A `.dynesty` file can only be loaded with the version of dynesty it was made with. If it cannot be loaded, the results are taken from the `_posterior_backup.pkl.gz` file of the run in the output folder if there is one, and otherwise the event is skipped with a message.
 
