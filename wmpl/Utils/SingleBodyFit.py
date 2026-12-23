@@ -627,8 +627,9 @@ class SingleBodyFit(object):
             crossed, along which the logarithm of the speed of a single body falls with the slope -K.
 
         Return:
-            (vel_ground, air_column):
-                - vel_ground: [ndarray] Speeds relative to the ground along the grid of lengths (m/s).
+            (time, vel_ground, air_column):
+                - time: [ndarray] Times along the grid of lengths, relative to the reference Julian date (s).
+                - vel_ground: [ndarray] Speeds relative to the ground (m/s).
                 - air_column: [ndarray] Masses of the air crossed per unit of cross-section (kg/m^2).
         """
 
@@ -638,39 +639,57 @@ class SingleBodyFit(object):
         mass_flux = self.rho_grid*vel_ground
         air_column = np.r_[0.0, np.cumsum(0.5*(mass_flux[1:] + mass_flux[:-1])*np.diff(time))]
 
-        return vel_ground, air_column
+        return time, vel_ground, air_column
 
 
 
-    def meanSpeeds(self, obs):
-        """ Compute the speeds of a station averaged over SINGLE_BODY_SPEED_TIME, as the noise of the
-            point-to-point speeds hides the kinks.
+    def speedInliers(self, time_data, vel_ground, n_sigma):
+        """ Find the point-to-point speeds of a station which are not outliers from the most probable motion.
 
         Arguments:
-            obs: [ObservedPoints object] Observations of the station.
+            time_data: [ndarray] Times of the speeds (s).
+            vel_ground: [ndarray] Speeds relative to the ground (m/s).
+            n_sigma: [float] Largest residual, in units of the robust standard deviation of all residuals.
 
         Return:
-            (vel_ground, air_column):
-                - vel_ground: [ndarray] Mean speeds relative to the ground (m/s).
+            [ndarray] Mask of the speeds which are not outliers.
+        """
+
+        time, vel_model, _ = self.airColumnMotion()
+        residuals = np.abs(vel_ground - np.interp(time_data, time, vel_model))
+
+        return residuals <= n_sigma*1.4826*np.median(residuals if len(residuals) else [0.0])
+
+
+
+    def meanSpeeds(self, time_data, vel_ground):
+        """ Average the point-to-point speeds of a station over SINGLE_BODY_SPEED_TIME, as their noise hides
+            the kinks.
+
+        Arguments:
+            time_data: [ndarray] Times of the second points of the speeds (s).
+            vel_ground: [ndarray] Speeds relative to the ground (m/s).
+
+        Return:
+            (vel_mean, air_column):
+                - vel_mean: [ndarray] Mean speeds relative to the ground (m/s).
                 - air_column: [ndarray] Masses of the air crossed per unit of cross-section (kg/m^2).
         """
 
-        used = (np.array(obs.ignore_list) == 0) & (not obs.ignore_station)
-        time_data, len_data = np.array(obs.time_data)[used], np.array(obs.state_vect_dist)[used]
-        intervals = np.floor(time_data/SINGLE_BODY_SPEED_TIME)
+        if len(time_data) < 2:
+            return np.empty(0), np.empty(0)
 
-        # Fit a line to the lengths in every interval with enough points
-        fits = []
-        for interval in np.unique(intervals):
-            in_interval = intervals == interval
-            if np.count_nonzero(in_interval) > 2:
-                time_mean = np.mean(time_data[in_interval])
-                fits.append(np.polyfit(time_data[in_interval] - time_mean, len_data[in_interval], 1))
+        # Take the intervals of which the speeds cover at least a half
+        time_step = np.median(np.diff(np.sort(time_data)))
+        _, ind = np.unique(np.floor(time_data/SINGLE_BODY_SPEED_TIME), return_inverse=True)
+        n_speeds = np.bincount(ind)
+        covered = n_speeds*time_step >= 0.5*SINGLE_BODY_SPEED_TIME
 
-        vel, length = np.reshape(fits, (-1, 2)).T
-        vel_ground = groundSpeed(self.drag_fit.traj, self.drag_fit.eciAtLength(length), vel)
+        vel_mean = np.bincount(ind, weights=vel_ground)/n_speeds
+        time_mean = np.bincount(ind, weights=time_data)/n_speeds - 0.5*time_step
+        time, _, air_column = self.airColumnMotion()
 
-        return vel_ground, np.interp(length, self.len_grid, self.airColumnMotion()[1])
+        return vel_mean[covered], np.interp(time_mean[covered], time, air_column)
 
 
 

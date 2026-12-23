@@ -573,7 +573,7 @@ if __name__ == "__main__":
         type=float, default=0.5)
     
     arg_parser.add_argument('--sigma_clip', metavar='SIGMA_CLIP', \
-        help='Sigma threshold for outlier rejection in the velocity fit. Default is 3.0.', \
+        help='Sigma threshold for outlier rejection in the velocity fit. If the heights are not given, the outliers are only left out of the plots. Default is 3.0.', \
         type=float, default=3.0)
     
     arg_parser.add_argument('--maxvel', metavar='MAX_VEL', \
@@ -673,6 +673,9 @@ if __name__ == "__main__":
 
     # Generate a list of colors to use for markers
     colors = cm.viridis(np.linspace(0, 0.8, len(traj.observations)))
+
+    # Number of outliers which are left out of the plots
+    n_outliers = 0
     
     for i, obs in enumerate(traj.observations):
 
@@ -692,6 +695,12 @@ if __name__ == "__main__":
         ht = ht[vel_filter]
         t = t[vel_filter]
 
+        # Leave the outliers out of the plots, as the single body is fitted to the lengths
+        if single_body is not None:
+            inliers = single_body.speedInliers(t, vel, cml_args.sigma_clip)
+            n_outliers += np.count_nonzero(~inliers)
+            vel, ht, t = vel[inliers], ht[inliers], t[inliers]
+
         # Store all data
         vel_data += vel.tolist()
         ht_data += ht.tolist()
@@ -703,7 +712,7 @@ if __name__ == "__main__":
 
         # Plot the mean velocities vs the mass of the air crossed
         if single_body is not None:
-            vel_mean, air_column = single_body.meanSpeeds(obs)
+            vel_mean, air_column = single_body.meanSpeeds(t, vel)
             ax3.scatter(vel_mean/1000, air_column, marker=markers[i%len(markers)], c=colors[i].reshape(1,-1))
 
 
@@ -839,16 +848,20 @@ if __name__ == "__main__":
         dyn_mass, dyn_mass_lo, dyn_mass_hi = single_body.dynamicMass(bulk_density, gamma_a, n_sigma=2)
 
         ax1.plot(vel_arr/1000, ht_arr/1000, label='Single body', color='r')
+        ax1.plot([], [], label="{:d} outliers not shown".format(n_outliers), linestyle='none')
         ax2.plot(vel_arr/1000, time_arr, label='Single body', color='r')
 
-        # Plot the whole motion vs the mass of the air crossed, along which the single body is almost a line
-        vel_arr, air_column = single_body.airColumnMotion()
+        # Widen the velocity axis so that the legend with the stations does not cover the points
+        ax1.set_xlim(right=1.9*ax1.get_xlim()[1])
+
+        # Plot the motion vs the mass of the air crossed, along which the single body is almost a line
+        _, vel_arr, air_column = single_body.airColumnMotion()
         window = single_body.len_grid >= single_body.len_window
-        ax3.plot(vel_arr/1000, air_column, label='Fit', color='k')
+        if len(single_body.len_jumps):
+            ax3.plot(vel_arr/1000, air_column, label='Before the last fragmentation', color='k')
+            ax3.axhline(y=air_column[window][0], color='k', linestyle='dashed', label='Last fragmentation')
         ax3.plot(vel_arr[window]/1000, air_column[window], color='r', \
             label="Single body, $K$ = {:.2e} m$^2$/kg".format(np.exp(single_body.log_k_end)))
-        if len(single_body.len_jumps):
-            ax3.axhline(y=air_column[window][0], color='k', linestyle='dashed', label='Last fragmentation')
 
         # Label the logarithmic axis with plain numbers
         ax3.set_xscale('log')
@@ -1030,7 +1043,10 @@ if __name__ == "__main__":
 
     # Add padding to the simulation axis so the legend fits
     ax2_y_min, ax2_y_max = ax2.get_ylim()
-    ax2.set_ylim(ax2_y_min, 0.75*ax2_y_max)
+    if single_body is None:
+        ax2.set_ylim(ax2_y_min, 0.75*ax2_y_max)
+    else:
+        ax2.set_ylim(ax2_y_min, ax2_y_max - 0.55*(ax2_y_min - ax2_y_max))
 
 
     plt.tight_layout()

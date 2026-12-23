@@ -31,7 +31,7 @@ from wmpl.Utils.DragFit import DragFit
 from wmpl.Utils.DynamicMassFit import computeFragEndParams
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, ballisticCoeffMass
 from wmpl.Utils.Pickling import savePickle
-from wmpl.Utils.SingleBodyFit import SingleBodyFit
+from wmpl.Utils.SingleBodyFit import SINGLE_BODY_SPEED_TIME, SingleBodyFit
 
 
 # Heights of the fragmentations (m), the last one 5 km above the last point, the growth of the ballistic
@@ -129,6 +129,23 @@ def fitSingleBody(traj, **kwargs):
 
     with contextlib.redirect_stdout(io.StringIO()):
         return SingleBodyFit(DragFit(traj), **kwargs)
+
+
+
+def pointToPointSpeeds(fit, obs):
+    """ Compute the speeds of a station relative to the ground between its consecutive points.
+
+    Arguments:
+        fit: [SingleBodyFit object] Fit, from which the speed of the air is taken.
+        obs: [ObservedPoints object] Observations of the station.
+
+    Return:
+        (time_data, vel_ground): [tuple of ndarrays] Times of the second points (s) and speeds (m/s).
+    """
+
+    time_data = np.array(obs.time_data)
+
+    return time_data[1:], np.diff(obs.state_vect_dist)/np.diff(time_data) - fit.v_rotation
 
 
 
@@ -282,11 +299,11 @@ def testAHiddenFragmentationIsInTheUncertainty():
 
 def testTheSpeedIsALineAgainstTheAirCrossed():
     """ Against the mass of the air crossed the logarithm of the speed falls with the slope -K above and below
-        a fragmentation, which is a kink, and the mean speeds of the used stations follow it.
+        a fragmentation, which is a kink, and the mean speeds of the stations follow it.
     """
 
     fit = fitSingleBody(observedBody([HT_FRAG], ABLATION_COEFF_CHONDRITE)[0])
-    vel_ground, air_column = fit.airColumnMotion()
+    _, vel_ground, air_column = fit.airColumnMotion()
     slope = np.gradient(np.log(vel_ground), air_column)
     k_grid = np.exp(fit._solve(fit.params)[2])
 
@@ -295,13 +312,37 @@ def testTheSpeedIsALineAgainstTheAirCrossed():
     assert slope[dense] == pytest.approx(-k_grid[dense], rel=0.03)
 
     for obs in fit.drag_fit.traj.observations:
-        vel_mean, column_mean = fit.meanSpeeds(obs)
+        time_data, vel_data = pointToPointSpeeds(fit, obs)
+        vel_mean, column_mean = fit.meanSpeeds(time_data, vel_data)
         assert len(vel_mean) > 5
         assert vel_mean == pytest.approx(np.interp(column_mean, air_column, vel_ground), rel=0.03)
 
-    obs = copy.copy(fit.drag_fit.traj.observations[0])
-    obs.ignore_station = True
-    assert len(fit.meanSpeeds(obs)[0]) == 0
+
+
+def testOutliersAreLeftOutOfTheSpeeds():
+    """ The two speeds next to a bad pick are outliers from the motion, and an interval of which the speeds
+        left cover less than a half has no mean speed.
+    """
+
+    traj = observedBody([HT_FRAG], ABLATION_COEFF_CHONDRITE)[0]
+    fit = fitSingleBody(traj)
+    obs = copy.deepcopy(traj.observations[0])
+    obs.state_vect_dist[20] += 1000.0
+
+    time_data, vel_data = pointToPointSpeeds(fit, obs)
+    inliers = fit.speedInliers(time_data, vel_data, 5.0)
+    assert np.where(~inliers)[0].tolist() == [19, 20]
+
+    # Leave a single speed in one of the intervals
+    intervals = np.floor(time_data/SINGLE_BODY_SPEED_TIME)
+    kept = intervals != intervals[20]
+    kept[20] = True
+    n_all, n_kept = [len(fit.meanSpeeds(time_data[mask], vel_data[mask])[0]) for mask \
+        in (np.full(len(kept), True), kept)]
+    assert n_kept == n_all - 1
+
+    assert len(fit.speedInliers(np.empty(0), np.empty(0), 3.0)) == 0
+    assert len(fit.meanSpeeds(np.empty(0), np.empty(0))[0]) == 0
 
 
 
