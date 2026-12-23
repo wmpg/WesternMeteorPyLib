@@ -7033,25 +7033,13 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('-c', '--lc', metavar='LIGHT_CURVE', \
         help="""Additional light curve given in a comma-separated CSV file. The beginning of every station \
-        entry should start with 'Station: Name', followed by the height in km and the absolute magnitude. E.g.
+        entry should start with '# Station: Name', followed by the time in s, the height in km and the \
+        absolute magnitude. E.g.
         # Station: XX0001
-        # Height (km), Abs Magnitude
-          102.3996248,  -8.021
-          101.2172498,  -8.036
-          100.0348748,  -8.142
-           98.8524998,  -8.607
-           97.6701248,  -8.703
-           96.4877498,  -8.788
-           95.3053748,  -9.084
-           94.1229998,  -9.399
-           92.9406248   -9.475
-           91.7582498,  -9.671
-           90.5758747,  -9.956
-           89.3934997, -10.061
-           88.2111247, -10.227
-           87.0287497, -10.412
-           85.8463747, -10.588
-           84.6639997, -10.763
+        # Time (s), Height (km), Abs Magnitude
+        0.5672, 102.3996248, -8.021
+        0.6006, 101.2172498, -8.036
+        0.6339, 100.0348748, -8.142
         """, type=str)
 
     arg_parser.add_argument('-w', '--wid', metavar='WID_FILES', \

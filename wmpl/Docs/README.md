@@ -23,6 +23,8 @@ and what the options are for.
 - [The MetSim ablation model](MetSim.md) — what the erosion simulation computes, gravity, stepping through
   time, erosion into grains, the fragmentation entries, checks against an exact solution, old fits run again,
   and how to choose the time step.
+- [Fitting a meteor by hand with the MetSim GUI](MetSimGUI.md) — the options, the formats of the light curve
+  and USG/CNEOS input files, the saved files, and how to go on from a manual fit to the uncertainties.
 - [DynestyMetSim](../Dynesty/README.md) — nested-sampling fits of the erosion ablation model to a
   meteor light curve and dynamics.
 - [Orbit dissimilarity criteria](OrbitSimilarity.md) — measuring how similar two orbits are, which

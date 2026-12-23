@@ -46,6 +46,7 @@ the larger tools live in [wmpl/Docs](wmpl/Docs):
  * [Distributed processing of RMS data](wmpl/Docs/CorrelatorDistributed.md) - spreading the work of the correlator over a parent and several child computers
  * [REBOUND orbital integration](wmpl/Docs/REBOUND.md) - integrating a meteoroid orbit back or forward in time, close encounters and impacts, Monte Carlo clones, radiation forces and chaos indicators
  * [DynestyMetSim](wmpl/Dynesty/README.md) - nested-sampling fits of the erosion ablation model to a meteor light curve and dynamics
+ * [MetSim GUI](wmpl/Docs/MetSimGUI.md) - fitting the light curve and dynamics of a meteor by hand with the erosion ablation model
  * [Orbit dissimilarity criteria](wmpl/Docs/OrbitSimilarity.md) - measuring how similar two orbits are, which criterion to pick, and why their thresholds are not interchangeable
  * [Classifying a single orbit](wmpl/Docs/OrbitClassification.md) - the Tisserand parameter, the cometary tests, and the Tancredi scheme for asteroids in cometary orbits
  * [Choosing a D-criterion threshold](wmpl/Docs/DThresholds.md) - the other half of a stream search, and why the traditional threshold is too permissive to use
