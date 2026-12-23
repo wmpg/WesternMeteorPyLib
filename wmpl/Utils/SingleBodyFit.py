@@ -12,6 +12,14 @@ two bodies. The beginning of the window is therefore a parameter of the model an
 jumps at unknown lengths, and the single body begins at the last jump. The window ends at the last point, as
 nothing below the last jump belongs to another body.
 
+Against the mass of the air crossed, the integral of rho*v_air*dt, the drag equation without gravity is
+
+    d(ln v_air) = -K*rho*v_air*dt
+
+so the logarithm of the speed of a single body falls along a line with the slope -K, which its ablation bends
+a little, and a fragmentation is a kink. Against the time a single body does not follow a line, as its
+deceleration changes with the air density and with the speed.
+
 Between the jumps the body loses mass gradually with the ablation coefficient sigma, so K grows as m**(-1/3):
 
     K = K_jump*exp(sigma*(v_jump**2 - v_air**2)/6)
@@ -72,6 +80,9 @@ SINGLE_BODY_MAX_DELTA_BIC = 6.0
 # Correlated fractions of the variance of the noise and correlation times (s) which are compared
 SINGLE_BODY_NOISE_FRACTIONS = (0.0, 0.25, 0.5, 0.7, 0.85, 0.95)
 SINGLE_BODY_NOISE_TIMES = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
+
+# Time over which the speeds are averaged for plotting (s)
+SINGLE_BODY_SPEED_TIME = 0.25
 
 
 
@@ -602,6 +613,58 @@ class SingleBodyFit(object):
         k = np.exp(log_k[window] - log_k[-1] + self.log_k_end)
 
         return time[window], self.ht_grid[window], vel_ground, k*self.rho_grid[window]*vel_ground**2
+
+
+
+    def airColumnMotion(self):
+        """ Compute the most probable motion from the first to the last point against the mass of the air
+            crossed, along which the logarithm of the speed of a single body falls with the slope -K.
+
+        Return:
+            (vel_ground, air_column):
+                - vel_ground: [ndarray] Speeds relative to the ground along the grid of lengths (m/s).
+                - air_column: [ndarray] Masses of the air crossed per unit of cross-section (kg/m^2).
+        """
+
+        vel, time, _ = self._solve(self.params)
+        vel_ground = groundSpeed(self.drag_fit.traj, self.drag_fit.eciAtLength(self.len_grid), vel)
+
+        mass_flux = self.rho_grid*vel_ground
+        air_column = np.r_[0.0, np.cumsum(0.5*(mass_flux[1:] + mass_flux[:-1])*np.diff(time))]
+
+        return vel_ground, air_column
+
+
+
+    def meanSpeeds(self, obs):
+        """ Compute the speeds of a station averaged over SINGLE_BODY_SPEED_TIME, as the noise of the
+            point-to-point speeds hides the kinks.
+
+        Arguments:
+            obs: [ObservedPoints object] Observations of the station.
+
+        Return:
+            (vel_ground, air_column):
+                - vel_ground: [ndarray] Mean speeds relative to the ground (m/s).
+                - air_column: [ndarray] Masses of the air crossed per unit of cross-section (kg/m^2).
+        """
+
+        used = (np.array(obs.ignore_list) == 0) & (not obs.ignore_station)
+        time_data, len_data = np.array(obs.time_data)[used], np.array(obs.state_vect_dist)[used]
+        intervals = np.floor(time_data/SINGLE_BODY_SPEED_TIME)
+
+        # Fit a line to the lengths in every interval with enough points
+        fits = []
+        for interval in np.unique(intervals):
+            in_interval = intervals == interval
+            if np.count_nonzero(in_interval) > 2:
+                time_mean = np.mean(time_data[in_interval])
+                fits.append(np.polyfit(time_data[in_interval] - time_mean, len_data[in_interval], 1))
+
+        vel, length = np.reshape(fits, (-1, 2)).T
+        vel_ground = groundSpeed(self.drag_fit.traj, self.drag_fit.eciAtLength(length), vel)
+
+        return vel_ground, np.interp(length, self.len_grid, self.airColumnMotion()[1])
 
 
 

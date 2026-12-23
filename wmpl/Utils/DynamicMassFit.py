@@ -4,6 +4,7 @@ import numpy as np
 import scipy.optimize
 import matplotlib.pyplot as plt
 from matplotlib.pyplot import cm
+from matplotlib.ticker import MaxNLocator, NullLocator, ScalarFormatter
 
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, addAtmosphereArguments, setAtmosphere
 from wmpl.Utils.AtmosphereDensity import loadAtmosphereProfile, atmDensTable, msisModelName
@@ -13,7 +14,7 @@ from wmpl.Utils.TrajConversions import cartesian2Geo, derotatedRadiantAltAz
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, dynamicMass, groundSpeed, \
     earthRotationVelocity, EARTH_ROTATION_RATE
 from wmpl.Utils.Pickling import loadPickle
-from wmpl.Utils.SingleBodyFit import SingleBodyFit
+from wmpl.Utils.SingleBodyFit import SINGLE_BODY_SPEED_TIME, SingleBodyFit
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, G0
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.Trajectory.Trajectory import applyGravityDrop, gravityDropOrigin, gravityDropVectors, \
@@ -660,7 +661,11 @@ if __name__ == "__main__":
 
 
 
-    fig, (ax1, ax2) = plt.subplots(ncols=2, figsize=(10,6))
+    # Add a plot in which the fragmentations are kinks if the last one was found from the motion
+    if single_body is None:
+        fig, (ax1, ax2) = plt.subplots(ncols=2, figsize=(10,6))
+    else:
+        fig, (ax1, ax2, ax3) = plt.subplots(ncols=3, figsize=(15,6))
 
 
     # Possible markers for the plot
@@ -695,6 +700,11 @@ if __name__ == "__main__":
         # Plot all velocities vs height
         ax1.scatter(vel/1000, ht/1000, label=obs.station_id, marker=markers[i%len(markers)], 
                 c=colors[i].reshape(1,-1))
+
+        # Plot the mean velocities vs the mass of the air crossed
+        if single_body is not None:
+            vel_mean, air_column = single_body.meanSpeeds(obs)
+            ax3.scatter(vel_mean/1000, air_column, marker=markers[i%len(markers)], c=colors[i].reshape(1,-1))
 
 
     # Mark the range of heights used
@@ -830,6 +840,27 @@ if __name__ == "__main__":
 
         ax1.plot(vel_arr/1000, ht_arr/1000, label='Single body', color='r')
         ax2.plot(vel_arr/1000, time_arr, label='Single body', color='r')
+
+        # Plot the whole motion vs the mass of the air crossed, along which the single body is almost a line
+        vel_arr, air_column = single_body.airColumnMotion()
+        window = single_body.len_grid >= single_body.len_window
+        ax3.plot(vel_arr/1000, air_column, label='Fit', color='k')
+        ax3.plot(vel_arr[window]/1000, air_column[window], color='r', \
+            label="Single body, $K$ = {:.2e} m$^2$/kg".format(np.exp(single_body.log_k_end)))
+        if len(single_body.len_jumps):
+            ax3.axhline(y=air_column[window][0], color='k', linestyle='dashed', label='Last fragmentation')
+
+        # Label the logarithmic axis with plain numbers
+        ax3.set_xscale('log')
+        ax3.xaxis.set_major_locator(MaxNLocator(nbins=6))
+        ax3.xaxis.set_major_formatter(ScalarFormatter())
+        ax3.xaxis.set_minor_locator(NullLocator())
+
+        ax3.invert_yaxis()
+        ax3.set_xlabel("Velocity relative to the ground, mean over {:.2f} s (km/s)".format( \
+            SINGLE_BODY_SPEED_TIME))
+        ax3.set_ylabel("Mass of the air crossed (kg/m$^2$)")
+        ax3.legend()
 
 
     # Limit the dynamic mass to a 0 - maxmass range

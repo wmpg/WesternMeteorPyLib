@@ -265,6 +265,31 @@ def testAHiddenFragmentationIsInTheUncertainty():
 
 
 
+def testTheSpeedIsALineAgainstTheAirCrossed():
+    """ Against the mass of the air crossed the logarithm of the speed falls with the slope -K above and below
+        a fragmentation, which is a kink, and the mean speeds of the used stations follow it.
+    """
+
+    fit = fitSingleBody(observedBody([HT_FRAG], ABLATION_COEFF_CHONDRITE)[0])
+    vel_ground, air_column = fit.airColumnMotion()
+    slope = np.gradient(np.log(vel_ground), air_column)
+    k_grid = np.exp(fit._solve(fit.params)[2])
+
+    # Leave out the thin air, in which gravity is not negligible, and the nodes next to the jump
+    dense = (fit.ht_grid < 65000) & (np.abs(fit.len_grid - fit.len_window) > 500)
+    assert slope[dense] == pytest.approx(-k_grid[dense], rel=0.03)
+
+    for obs in fit.drag_fit.traj.observations:
+        vel_mean, column_mean = fit.meanSpeeds(obs)
+        assert len(vel_mean) > 5
+        assert vel_mean == pytest.approx(np.interp(column_mean, air_column, vel_ground), rel=0.03)
+
+    obs = copy.copy(fit.drag_fit.traj.observations[0])
+    obs.ignore_station = True
+    assert len(fit.meanSpeeds(obs)[0]) == 0
+
+
+
 def testTheDarkFlightBeginsWhereTheSimulatedFragmentEnds():
     """ A body faster than 3 km/s at the last point begins its dark flight where the simulation which
         DynamicMassFit runs for given heights ends, and in the same direction.
