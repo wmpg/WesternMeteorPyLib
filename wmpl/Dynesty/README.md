@@ -14,6 +14,7 @@
 - [Configuration](#configuration)
   - [The Prior File](#the-prior-file)
   - [The Camera File](#the-camera-file)
+  - [The Light Curve File](#the-light-curve-file)
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
   - [Advanced Configuration](#advanced-configuration)
 - [Output Description](#output-description)
@@ -101,6 +102,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--metsim_json` | Path to a JSON file saved by the MetSim GUI. The priors are made around this manual fit, see [Starting from a Manual Fit](#starting-from-a-manual-fit). |
 | `--fit_params` | Parameters to fit with `--metsim_json`, separated by commas. |
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
+| `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
 | `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
 | `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
@@ -290,6 +292,19 @@ Samples MetSim cannot be run with get a likelihood of zero (`-inf` in the logari
 
 A fixed value which is not physical stops the run at the start with a message, as no sample could be simulated with it. Any other error also stops the run, so that problems in the code are not hidden.
 
+### The Light Curve File
+The light curve of a fireball is often measured separately, as the cameras used for the trajectory are saturated. It can be given with `--lc` in the same CSV format as in the MetSim GUI, with the time (s), the height (km) and the absolute magnitude of every point:
+```
+# Station: XX0001
+0.10,85.2,-3.2
+0.14,84.6,-3.4
+```
+The file can have several stations. It replaces the whole light curve of the pickle file, and the lag is still taken from the pickle file. This also works if the pickle file has no light curve at all.
+* The clocks of the stations are aligned by the heights, so the times do not have to agree with the trajectory. Stations with less than 3 points are not used.
+* The zero-magnitude power is taken from the prior file (`P_0m,1500,fix`) or from the manual fit. A `.camera` file only chooses the stations of the lag.
+* The initial noise is computed from the scatter between the points next to each other.
+* It can only be used for one event at a time, and a run cannot be resumed with another light curve.
+
 ### Starting from a Manual Fit
 If you have already fitted the event by hand in the MetSim GUI, the priors can be made from the saved JSON file:
 ```
@@ -311,7 +326,7 @@ Every parameter gets a range around its value in the manual fit, including the p
 
 The zenith angle, the drag coefficient of the main fragment and the grain density are fixed if they are not chosen, and so are the number of fragments and the values which are zero or empty in the manual fit. The other settings, e.g. the luminous efficiency model, are taken from the manual fit, with these exceptions:
 * The run always uses the tabulated atmosphere of the observations. Manual fits saved by older versions used a polynomial one, so their simulated light curve and lag are slightly different (up to about 0.5 mag and 500 m for the fireballs this was tested on).
-* The simulation is only stopped below 1 km/s, so that it covers the last observed points.
+* The simulation is only stopped below 1 km/s and below the lowest fitted observation, so that it covers all observed points.
 
 Parameters which are equal in the manual fit stay equal: the density, the ablation and the erosion coefficient after the erosion change and the erosion coefficient of the disruption follow the main ones, and fragmentation entries at the same height stay together. They are only fitted separately if they are named in `--fit_params`, e.g. `erosion_rho_change` or `height_D0`. In the prior files this is written as the name of the other parameter in place of a value, e.g. `erosion_rho_change,rho,fix`.
 
@@ -324,7 +339,7 @@ A fireball with many fragmentation entries has too many parameters to fit all of
 
 The noise of the lag and the light curve is always fitted. The priors are saved in the output folder as a `.prior` and an `.extraprior` file with the name of the JSON file. To change the ranges, edit copies of them and use them with `--prior` and `--extraprior`.
 
-At the start the manual fit is compared with the observations. The run does not use a light curve which was loaded into the GUI from a separate file, only the one in the trajectory file. There is a warning if they are different, and then only the lag should be fitted (`--fit_data lag`). An event is skipped if its trajectory file has no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
+At the start the manual fit is compared with the observations. If a light curve was loaded into the GUI from a separate file, the same file has to be given with `--lc`. There is a warning if the light curves are different. An event is skipped if there is no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
 
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).

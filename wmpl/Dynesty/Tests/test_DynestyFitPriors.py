@@ -345,7 +345,7 @@ def testRunFromManualFit(tmp_path):
     assert {'fit.prior', 'fit.extraprior'} <= set(out_files)
 
     with open(out_files['log_20191023_091225.txt']) as f:
-        assert "WARNING: The manual fit was not made to the light curve" in f.read()
+        assert "WARNING: The manual fit was not made to this light curve" in f.read()
 
     with patch.object(DynestyMetSim, 'dynestyMainRun', side_effect=AssertionError("started")):
         with pytest.raises(SystemExit):

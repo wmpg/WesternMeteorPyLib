@@ -520,7 +520,7 @@ class LightCurveContainer(object):
                     time_data = []
                     height_data = []
                     abs_mag_data = []
-                    current_station = line.strip(station_label).strip().replace(',', '')
+                    current_station = line[len(station_label):].strip().replace(',', '')
 
                     continue
 
