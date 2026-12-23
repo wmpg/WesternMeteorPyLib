@@ -11,7 +11,8 @@ import numpy as np
 import scipy
 from scipy.optimize import minimize
 
-from wmpl.Dynesty.Cameras import CAMERA_DATA, readCameraFile, matchCamera, medianFrameRate
+from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, matchCamera, \
+    medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
 from wmpl.MetSim.GUI import SimulationResults, loadConstants
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
@@ -314,7 +315,7 @@ class ObservationData:
                 # print('Station:', obs.station_id)
 
                 # check that fps is not nan and P_0m is not nan
-                if np.isnan(P_0m_prior):
+                if np.isnan(P_0m_prior) or (cameras is not None):
                     # print('P_0m is not set, consider it as CAMO-narrowfield if 1 and 2 in camera station (i.e. output from .Met file)')
                     # check if the station_id is in the old format from .Met solution normally is CAMO narrow-field
                     if "1" == obs.station_id:
@@ -337,11 +338,13 @@ class ObservationData:
                 #     print(obs.station_id,'Station unknown\nMake sure the station is either EMCCD or CAMO (i.e. contains in the name 1T, 2T, 1K, 2K, 1G, 2G, 1F, 2F)')
                 #     continue
 
-                # Take the zero-magnitude power from the camera file
+                # Take the zero-magnitude power from the camera file, or from the prior file
                 if cameras is not None:
                     camera = matchCamera(obs.station_id, cameras)
                     if (camera is not None) and (camera['P_0m'] is not None):
                         P_0m = camera['P_0m']
+                    elif not np.isnan(P_0m_prior):
+                        P_0m = P_0m_prior
 
                 P_0m_stations[obs.station_id] = P_0m
 
@@ -663,7 +666,7 @@ class ObservationData:
             for obs in traj.observations:
                 # print('Station:', obs.station_id)
 
-                if np.isnan(P_0m_prior):
+                if np.isnan(P_0m_prior) or (cameras is not None):
                     # check if the station_id is in the old format from .Met solution
                     if "1" == obs.station_id:
                         obs.station_id = obs.station_id.replace("1", "01T")
@@ -788,7 +791,7 @@ class ObservationData:
         """ Choose the stations of the light curve and the lag from the camera file.
 
         The zero-magnitude power and the frame rate of the event are taken from the station with the most
-        points, and the magnitudes of the other stations are converted to that power.
+        points in the light curve, and the magnitudes of the other stations are converted to that power.
 
         Arguments:
             combined_obs_dict: [dict] Observations of all stations.
@@ -809,24 +812,25 @@ class ObservationData:
         """
 
         stations = {name: [] for name in CAMERA_DATA}
-        stations_with_mag = []
+        n_lum_points = {}
+        n_lag_points = {}
         fps_stations = {}
-        n_points = {}
 
         print("Stations from the camera file:")
         for station in np.unique(combined_obs_dict['flag_station']):
             camera = matchCamera(station, cameras)
             mask = combined_obs_dict['flag_station'] == station
-            n_points[station] = np.sum(mask)
+            n_lag_points[station] = np.sum(mask)
 
             # The points fainter than magnitude 8 are not used
-            if np.any(combined_obs_dict['absolute_magnitudes'][mask] < 8):
-                stations_with_mag.append(station)
+            n_lum_points[station] = np.sum(combined_obs_dict['absolute_magnitudes'][mask] < 8)
 
             # Compute the frame rate if it is not given
             fps = None if camera is None else camera['fps']
             if fps is None:
-                fps = medianFrameRate(combined_obs_dict['time'][mask]) if np.isnan(fps_prior) else fps_prior
+                fps = fps_prior
+            if np.isnan(fps):
+                fps = medianFrameRate(combined_obs_dict['time'][mask], combined_obs_dict['flag_file'][mask])
             fps_stations[station] = float(fps)
 
             if (camera is None) or (not camera['data']):
@@ -834,8 +838,8 @@ class ObservationData:
                 continue
 
             if np.isnan(fps):
-                raise ValueError("The frame rate of station {:s} cannot be computed from one point, set it " \
-                    "in the camera file".format(station))
+                raise CameraFileError("The frame rate of station {:s} cannot be computed from one point, set " \
+                    "it in the camera file".format(station))
 
             for name in camera['data']:
                 stations[name].append(station)
@@ -846,7 +850,7 @@ class ObservationData:
         # Leave out the data without a station
         self.available_data = tuple([name for name in CAMERA_DATA if stations[name]])
         if not self.available_data:
-            raise ValueError("None of the stations {:s} is used in the camera file".format( \
+            raise CameraFileError("None of the stations {:s} is used in the camera file".format( \
                 ", ".join(np.unique(combined_obs_dict['flag_station']))))
 
         # Save the choice with the run
@@ -855,20 +859,25 @@ class ObservationData:
             fps_stations[station]) for station in sorted(set(stations['lum'] + stations['lag']))])
 
         # Load data which is not fitted too, as the light curve is needed for the initial mass
-        lum_stations = stations['lum'] or stations_with_mag
         lag_stations = stations['lag'] or stations['lum']
-        if not any([station in stations_with_mag for station in lum_stations]):
-            raise ValueError("None of the stations {:s} has magnitudes brighter than 8".format( \
-                ", ".join(lum_stations or stations['lag'])))
+        lum_stations = stations['lum'] or [station for station in lag_stations if n_lum_points[station]] \
+            or [station for station in n_lum_points if n_lum_points[station]]
+        if not any([n_lum_points[station] for station in lum_stations]):
+            raise CameraFileError("None of the stations {:s} has magnitudes brighter than 8".format( \
+                ", ".join(stations['lum'] or n_lum_points)))
+
+        if not stations['lum']:
+            print("  No station for the light curve, the initial mass is computed from: {:s}".format( \
+                ", ".join(lum_stations)))
 
         lum_data, lum_files = self.extractLumData(combined_obs_dict, lum_stations)
         lag_data, lag_files = self.extractLagData(combined_obs_dict, lag_stations)
 
         # Take the settings of the event from the station with the most points
-        main_station = max(lum_stations, key=n_points.get)
+        main_station = max(lum_stations, key=n_lum_points.get)
         self.P_0m = P_0m_stations[main_station]
         self.fps_lum = fps_stations[main_station]
-        self.fps_lag = fps_stations[max(lag_stations, key=n_points.get)]
+        self.fps_lag = fps_stations[max(lag_stations, key=n_lag_points.get)]
         self.fps_stations_lum = {station: fps_stations[station] for station in lum_stations}
 
         # Convert the magnitudes to the zero-magnitude power of the event

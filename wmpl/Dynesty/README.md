@@ -248,7 +248,7 @@ noise_lum, 5, n_lum0, invgamma      # Luminosity noise [J/s] (Inverse Gamma)
 * **Shape change coefficient:** `shape_change_coeff` is the exponent mu of the mass in the cross-section of the main fragment and the fragments, from 0 (the cross-section kept) to MetSim's 2/3 (the shape kept). The name in the prior file is `shape_change_coeff`, as `mu` is MetSim's mean atomic mass. The grains keep 2/3, and a fragment has the shape of the shape factor when it is born. A fragmentation entry which takes mass from a fragment keeps the shape it has then. Fix it (`shape_change_coeff, 0, fix`) or sample it (`shape_change_coeff, 0, 2/3`, or `nan, nan` for the same range). Without the line, or with `shape_change_coeff, nan, fix`, it is 2/3.
 
 ### The Camera File
-By default the stations are chosen by their names, which is made for the EMCCD (`1G`, `2G`, `1F`, `2F`) and CAMO cameras (`1T`, `2T`, `1K`, `2K`). For other cameras, or for another choice of stations, put a file ending with `.camera` in the folder of the observations, or give it with `--camera`:
+By default the stations are chosen by their names, which is made for the EMCCD (`1G`, `2G`, `1F`, `2F`) and CAMO cameras (`1T`, `2T`, `1K`, `2K`). For other cameras, or for another choice of stations, put a file ending with `.camera` in the folder of the pickle file, or give it with `--camera`:
 
 ```text
 # Light curve from the EMCCD cameras
@@ -265,13 +265,13 @@ data = lag
 ```
 
 * `ID` starts a new block. It lists full station names or parts of them, so `1T` stands for `01T`. A full name goes before a part of a name, and a station which matches two blocks otherwise is an error. Short parts can match other stations too, e.g. `1F` is a part of the GMN station `HR001F`, so check the list of stations printed at the start.
-* `P_0m` is the power of a zero-magnitude meteor (W) in the band of the camera. If it is not given it is 935 W for the EMCCD cameras, and otherwise the value in the prior file or 840 W.
+* `P_0m` is the power of a zero-magnitude meteor (W) in the band of the camera. If it is not given it is taken from the prior file, and otherwise it is 935 W for the EMCCD cameras and 840 W for all others.
 * `fps` is the number of frames per second. If it is not given it is taken from the prior file, or computed from the times of the frames.
-* `data` is what the stations are used for: `lum` (light curve), `lag`, `lum,lag` (both, the default) or `none`. If no station has one of them, only the other one is fitted.
+* `data` is what the stations are used for: `lum` (light curve), `lag`, `lum,lag` (both, the default) or `none`. If no station has one of them, only the other one is fitted. A light curve is always needed for the initial mass, so if no station has `lum` it is computed from the other stations with magnitudes, and this is printed.
 
-The stations which are not in the file are not used. The file has priority over `-all` and over `P_0m` and `fps` in the prior file. It is copied to the output folder, and a run can only be resumed and plotted with the same stations and settings.
+The stations which are not in the file are not used. The file has priority over `-all` and over `P_0m` and `fps` in the prior file. It is copied to the output folder, and a run can only be resumed and plotted with the same stations and settings. An event which cannot be used with the file is skipped with a message.
 
-Every station keeps its own `P_0m` and exposure in the comparison with the simulation. If `P_0m` is different, the magnitudes are converted to the `P_0m` of the station with the most points in the light curve. All stations have the same noise.
+Every station keeps its own `P_0m` and exposure in the comparison with the simulation. If `P_0m` is different, the magnitudes are converted to the `P_0m` of the station with the most points in the light curve. The simulated curves in the plots have the exposure of this station, and the residuals the exposure of the camera of each point. All stations have the same noise.
 
 The file `cameras/EMCCD_CAMO.camera` has the settings which are used by default if there are both EMCCD and CAMO narrow-field cameras.
 

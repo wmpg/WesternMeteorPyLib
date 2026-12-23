@@ -17,6 +17,11 @@ CAMERA_KEYS = ('id', 'p_0m', 'fps', 'data')
 
 
 
+class CameraFileError(ValueError):
+    """ Mistake in a camera file, or an event which cannot be used with it. """
+
+
+
 def cameraFromBlock(block):
     """ Check the settings of one block of a camera file.
 
@@ -33,7 +38,7 @@ def cameraFromBlock(block):
 
     ids = [name.strip() for name in block.get('id', "").split(',') if name.strip()]
     if not ids:
-        raise ValueError("a block has no ID")
+        raise CameraFileError("a block has no ID")
 
     camera = {'ids': ids, 'P_0m': None, 'fps': None}
 
@@ -46,7 +51,7 @@ def cameraFromBlock(block):
                 value = np.nan
 
             if not (np.isfinite(value) and (value > 0)):
-                raise ValueError("{:s} of {:s} is '{:s}' and not a positive number".format(name, \
+                raise CameraFileError("{:s} of {:s} is '{:s}' and not a positive number".format(name, \
                     ",".join(ids), block[key]))
 
             camera[name] = value
@@ -54,7 +59,7 @@ def cameraFromBlock(block):
     # Read what the stations are used for
     names = [name.strip().lower() for name in block.get('data', ",".join(CAMERA_DATA)).split(',')]
     if (names != ['none']) and any([name not in CAMERA_DATA for name in names]):
-        raise ValueError("data of {:s} is '{:s}', use lum, lag, lum,lag or none".format(",".join(ids), \
+        raise CameraFileError("data of {:s} is '{:s}', use lum, lag, lum,lag or none".format(",".join(ids), \
             block['data']))
 
     camera['data'] = tuple([name for name in CAMERA_DATA if name in names])
@@ -87,7 +92,7 @@ def readCameraFile(file_path):
             key = key.strip().lower()
 
             if (not separator) or (key not in CAMERA_KEYS):
-                raise ValueError("{:s}: cannot read the line '{:s}', use ID, P_0m, fps or data " \
+                raise CameraFileError("{:s}: cannot read the line '{:s}', use ID, P_0m, fps or data " \
                     "= value".format(file_path, line))
 
             # Every ID starts a new block
@@ -95,22 +100,22 @@ def readCameraFile(file_path):
                 blocks.append({})
 
             if not blocks:
-                raise ValueError("{:s}: the line '{:s}' is before the first ID".format(file_path, line))
+                raise CameraFileError("{:s}: the line '{:s}' is before the first ID".format(file_path, line))
 
             if key in blocks[-1]:
-                raise ValueError("{:s}: {:s} is given twice for {:s}".format(file_path, key, \
+                raise CameraFileError("{:s}: {:s} is given twice for {:s}".format(file_path, key, \
                     blocks[-1]['id']))
 
             blocks[-1][key] = value.strip()
 
     if not blocks:
-        raise ValueError("{:s}: there are no cameras in the file".format(file_path))
+        raise CameraFileError("{:s}: there are no cameras in the file".format(file_path))
 
     try:
         return [cameraFromBlock(block) for block in blocks]
 
-    except ValueError as e:
-        raise ValueError("{:s}: {}".format(file_path, e))
+    except CameraFileError as e:
+        raise CameraFileError("{:s}: {}".format(file_path, e))
 
 
 
@@ -134,21 +139,20 @@ def matchCamera(station_id, cameras):
         matches = [camera for camera in cameras if any([name.upper() in station for name in camera['ids']])]
 
     if len(matches) > 1:
-        raise ValueError("Station {:s} matches several blocks in the camera file: {:s}. Give its full name " \
-            "in one of them.".format(str(station_id), " and ".join([",".join(camera['ids']) \
+        raise CameraFileError("Station {:s} matches several blocks in the camera file: {:s}. Give its full " \
+            "name in one of them.".format(str(station_id), " and ".join([",".join(camera['ids']) \
             for camera in matches])))
 
     return matches[0] if matches else None
 
 
 
-def findCameraFile(camera_file, folder, files):
+def findCameraFile(camera_file, folders):
     """ Find the camera file of an event.
 
     Arguments:
         camera_file: [str] Path given by the user, an empty string if there is none.
-        folder: [str] Folder of the observations.
-        files: [list of str] Names of the files in the folder.
+        folders: [list of str] Folders of the observations.
 
     Return:
         [str] Path to the camera file, an empty string if there is none.
@@ -156,30 +160,43 @@ def findCameraFile(camera_file, folder, files):
 
     if camera_file:
         if not os.path.isfile(camera_file):
-            raise ValueError("Camera file {:s} not found".format(camera_file))
+            raise CameraFileError("Camera file {:s} not found".format(camera_file))
 
         return camera_file
 
-    camera_files = sorted([name for name in files if name.endswith('.camera')])
+    # Take the files with the same content only once
+    camera_files = {}
+    for folder in folders:
+        if os.path.isdir(folder):
+            for name in sorted(os.listdir(folder)):
+                if name.endswith('.camera'):
+                    file_path = os.path.join(folder, name)
+                    with open(file_path) as f:
+                        camera_files.setdefault(f.read(), file_path)
 
     if len(camera_files) > 1:
-        raise ValueError("There are several camera files in {:s}: {:s}. Choose one with --camera.".format( \
-            folder, ", ".join(camera_files)))
+        raise CameraFileError("There are several camera files: {:s}. Choose one with --camera.".format( \
+            ", ".join(camera_files.values())))
 
-    return os.path.join(folder, camera_files[0]) if camera_files else ""
+    return list(camera_files.values())[0] if camera_files else ""
 
 
 
-def medianFrameRate(time_data):
+def medianFrameRate(time_data, files):
     """ Compute the frame rate from the times of the frames, which can have gaps.
 
     Arguments:
         time_data: [ndarray] Times of the frames (s).
+        files: [ndarray] File of every frame. The clocks of the files can be different.
 
     Return:
-        [float] Frames per second, NaN if there are fewer than two different times.
+        [float] Frames per second, NaN if no file has two different times.
     """
 
-    time_diffs = np.diff(np.unique(time_data))
+    time_steps = []
+    for file_name in np.unique(files):
+        time_diffs = np.diff(np.unique(time_data[files == file_name]))
+        if len(time_diffs):
+            time_steps.append(np.median(time_diffs))
 
-    return 1.0/np.median(time_diffs) if len(time_diffs) else np.nan
+    return 1.0/np.median(time_steps) if time_steps else np.nan

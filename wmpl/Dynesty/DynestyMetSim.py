@@ -38,7 +38,7 @@ from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrate
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, isPhysicalValue, isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
-from wmpl.Dynesty.Cameras import findCameraFile
+from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, nautilusFilePath, isNautilusFile, \
     priorsRecordPath, checkPriorsOfTheRun, runNautilus, restoreNautilusResults
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
@@ -177,6 +177,13 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         print(f"File {cml_args.prior} not found.")
         print("Specify a valid .prior path or leave it empty.")
         sys.exit()
+
+    # Stop at the start if there is a mistake in the camera file
+    if camera_file:
+        try:
+            readCameraFile(findCameraFile(camera_file, []))
+        except CameraFileError as e:
+            sys.exit(str(e))
 
     # Handle comma-separated input paths
     if ',' in cml_args.input_dir:
@@ -468,9 +475,10 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
             #     shutil.copy(prior_path, os.path.dirname(pickle_file))
             #     print("prior file copied to input folder:", prior_file_input)
 
-    # Copy the camera file
+    # Copy the camera file, but not next to the observations where it would be used in the next runs
     camera_file = getattr(obs_data, 'camera_file', "")
-    if camera_file and not os.path.exists(os.path.join(out_folder, os.path.basename(camera_file))):
+    input_folders = [os.path.realpath(os.path.dirname(path)) for path in [camera_file] + list(pickle_files)]
+    if os.path.isfile(camera_file) and (os.path.realpath(out_folder) not in input_folders):
         shutil.copy(camera_file, out_folder)
         print("camera file copied to output folder:", out_folder)
 
@@ -828,13 +836,19 @@ class autoSetupDynestyFiles:
                 # default
                 prior_path = ""
 
-        # Take the camera file given by the user or the one in the folder
-        camera_file = findCameraFile(self.camera_file, root, files)
-        if camera_file:
-            print("Camera file:", camera_file)
+        # Take the camera file given by the user or the one with the observations
+        try:
+            input_paths = input_file if isinstance(input_file, list) else [input_file]
+            camera_file = findCameraFile(self.camera_file, [os.path.dirname(path) for path in input_paths])
+            if camera_file:
+                print("Camera file:", camera_file)
 
-        observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
-            lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file)
+            observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
+                lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file)
+
+        except CameraFileError as e:
+            print("Skipping {}: {}".format(input_file, e))
+            return
 
        # check if any camera was found if not return
         if not hasattr(observation_instance,'stations_lag'):
@@ -1460,7 +1474,7 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('--camera', metavar='CAMERA_FILE', type=str, default="",
         help="Path to a .camera file with the zero-magnitude power, the frame rate and the use of every " \
-        "station. If not given, the .camera file in the folder of the observations is used if there is one.")
+        "station. If not given, the .camera file in the folder of the pickle file is used if there is one.")
 
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')

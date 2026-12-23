@@ -13,27 +13,34 @@ import numpy as np
 import pytest
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
-from wmpl.Dynesty.Cameras import readCameraFile, matchCamera, findCameraFile, medianFrameRate
+from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, matchCamera, findCameraFile, medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity
 from wmpl.Dynesty.Observations import ObservationData
+from wmpl.Dynesty.Plots import applyCameraExposures
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE
 from wmpl.Dynesty.Tests.test_DynestyMetSim import makeObs
 from wmpl.Dynesty.Tests.test_DynestySampleChecks import SAMPLE, logLikelihood
+from wmpl.Utils.Pickling import loadPickle, savePickle
 
 
 # Camera file with the settings used without a camera file
 EMCCD_CAMO_FILE = os.path.join(os.path.dirname(os.path.abspath(DynestyMetSim.__file__)), 'cameras', \
     'EMCCD_CAMO.camera')
 
+# Prior file with a value for all parameters
+PRIOR_FILE = os.path.join(os.path.dirname(os.path.dirname(EMCCD_CAMO_FILE)), 'priors', \
+    'stony_meteoroid_SingleBody.prior')
 
 
-def loadExample(tmp_path=None, text=None, camera_file="", **kwargs):
+
+def loadExample(tmp_path=None, text=None, camera_file="", folder=EXAMPLE_DIR, **kwargs):
     """ Load the example event with the given camera file.
 
     Keyword arguments:
         tmp_path: [Path object] Folder for the camera file. None by default.
         text: [str] Content of the camera file. None by default, when camera_file is used.
         camera_file: [str] Path to a camera file. Empty string by default.
+        folder: [str] Folder of the pickle file. The example of the repository by default.
         **kwargs: Options of ObservationData.
 
     Return:
@@ -45,7 +52,7 @@ def loadExample(tmp_path=None, text=None, camera_file="", **kwargs):
         with open(camera_file, 'w') as f:
             f.write(text)
 
-    obs = ObservationData([os.path.join(EXAMPLE_DIR, EXAMPLE_PICKLE)], camera_file=camera_file, **kwargs)
+    obs = ObservationData([os.path.join(folder, EXAMPLE_PICKLE)], camera_file=camera_file, **kwargs)
 
     # Set the options of a run
     obs.dt = 0.005
@@ -115,29 +122,47 @@ def testMatchCamera():
 
 
 def testFindCameraFile(tmp_path):
-    """ Check that the given file is taken first, then the only one in the folder. """
+    """ Check that the given file is taken first, then the only one in the folders. """
 
-    folder = str(tmp_path)
+    folders = [str(tmp_path/'emccd'), str(tmp_path/'camo')]
+    for folder in folders:
+        os.mkdir(folder)
+
     given = tmp_path/'given.txt'
     given.write_text("")
+    assert findCameraFile("", folders) == ""
 
-    assert findCameraFile("", folder, ['a.prior']) == ""
-    assert findCameraFile("", folder, ['a.prior', 'a.camera']) == os.path.join(folder, 'a.camera')
-    assert findCameraFile(str(given), folder, ['a.camera']) == str(given)
+    camera_file = tmp_path/'camo'/'a.camera'
+    camera_file.write_text("ID = 1T")
+    assert findCameraFile("", folders) == str(camera_file)
+    assert findCameraFile(str(given), folders) == str(given)
 
-    with pytest.raises(ValueError, match="several camera files"):
-        findCameraFile("", folder, ['a.camera', 'b.camera'])
+    # The same file in both folders is not a problem
+    (tmp_path/'emccd'/'b.camera').write_text("ID = 1T")
+    assert findCameraFile("", folders) == str(tmp_path/'emccd'/'b.camera')
 
-    with pytest.raises(ValueError, match="not found"):
-        findCameraFile(os.path.join(folder, 'missing.camera'), folder, [])
+    (tmp_path/'emccd'/'b.camera').write_text("ID = 2T")
+    with pytest.raises(CameraFileError, match="several camera files"):
+        findCameraFile("", folders)
+
+    with pytest.raises(CameraFileError, match="not found"):
+        findCameraFile(str(tmp_path/'missing.camera'), folders)
 
 
 
 def testMedianFrameRate():
-    """ Check that missing and repeated frames do not change the frame rate. """
+    """ Check that missing and repeated frames, and files with other clocks do not change the frame rate. """
 
-    assert np.isclose(medianFrameRate(np.array([0, 1, 2, 2, 3, 9, 10, 11])/25.0), 25.0)
-    assert np.isnan(medianFrameRate(np.array([1.0])))
+    time_data = np.array([0, 1, 2, 2, 3, 9, 10, 11])/25.0
+    files = np.array(['a']*len(time_data))
+    assert np.isclose(medianFrameRate(time_data, files), 25.0)
+
+    for offset in (0, 1e-9, 0.003):
+        assert np.isclose(medianFrameRate(np.concatenate([time_data, time_data + offset]), \
+            np.concatenate([files, np.array(['b']*len(time_data))])), 25.0)
+
+    # A file with one frame is not used
+    assert np.isnan(medianFrameRate(np.array([1.0, 1.01]), np.array(['a', 'b'])))
 
 
 
@@ -167,11 +192,14 @@ def testChosenStations(tmp_path):
     assert np.isclose(obs.fps_lag, obs.fps_lum)
     assert np.allclose(obs.luminosity, 1000*10**(-0.4*obs.absolute_magnitudes))
 
-    # The camera file goes before the prior file
-    obs = loadExample(tmp_path, "ID = 02T\nfps = 50\n", fps_prior=25.0, P_0m_prior=500.0)
-    assert obs.fps_lum == 50.0
+    # The camera file goes before the prior file, and the prior file before the name of the station
+    obs = loadExample(tmp_path, "ID = 02T\nfps = 50\nP_0m = 1000\n", fps_prior=25.0, P_0m_prior=500.0)
+    assert (obs.fps_lum, obs.P_0m) == (50.0, 1000.0)
+    obs = loadExample(tmp_path, "ID = 02T\n", fps_prior=25.0, P_0m_prior=500.0)
+    assert (obs.fps_lum, obs.P_0m) == (25.0, 500.0)
+    assert loadExample(tmp_path, "ID = 02T\n").P_0m == 840.0
 
-    with pytest.raises(ValueError, match="None of the stations"):
+    with pytest.raises(CameraFileError, match="None of the stations"):
         loadExample(tmp_path, "ID = US0001\n")
 
 
@@ -202,6 +230,130 @@ def testDifferentCamerasInTheLightCurve(tmp_path):
     obs_points.fps_lum_points = np.full(len(obs_points.time_lum), 32.0)
     assert logLikelihood(SAMPLE, obs_points) == logLikelihood(SAMPLE, obs_equal)
     assert logLikelihood(SAMPLE, obs_equal) != log_likelihood
+
+
+
+def testMainStationHasMagnitudes(tmp_path):
+    """ Check that a station without magnitudes does not give the settings of the light curve. """
+
+    # 01T has more points than 01G, but no magnitudes
+    obs = loadExample(tmp_path, "ID = 01G\nP_0m = 935\nfps = 32\nID = 01T\nP_0m = 840\nfps = 100\n")
+
+    assert set(obs.stations_lum) == {'01G'}
+    assert (obs.P_0m, obs.fps_lum, obs.fps_lag) == (935.0, 32.0, 100.0)
+
+    obs_emccd = loadExample(tmp_path, "ID = 01G\nP_0m = 935\nfps = 32\n")
+    assert np.array_equal(obs.absolute_magnitudes, obs_emccd.absolute_magnitudes)
+
+
+
+def testInitialMassOfDifferentCameras(tmp_path):
+    """ Check that the same luminosity given with another zero-magnitude power gives the same mass. """
+
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+    text = "ID = 1G,2G\nP_0m = 840\nfps = 32\ndata = lum\nID = 02T\nP_0m = {:d}\nfps = 100\n"
+    m_init = loadExample(tmp_path, text.format(840)).m_init
+
+    for obs in traj.observations:
+        if obs.station_id == '02T':
+            obs.absolute_magnitudes = np.array(obs.absolute_magnitudes) + 2.5*np.log10(2)
+    savePickle(traj, str(tmp_path), EXAMPLE_PICKLE)
+
+    obs = loadExample(tmp_path, text.format(1680), folder=str(tmp_path))
+    assert np.isclose(obs.m_init, m_init)
+
+
+
+def testOldStationNames(tmp_path):
+    """ Check that the old CAMO names are matched with and without the power in the prior file. """
+
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+    for obs in traj.observations:
+        obs.station_id = obs.station_id.replace('01T', '1').replace('02T', '2')
+    savePickle(traj, str(tmp_path), EXAMPLE_PICKLE)
+
+    for P_0m_prior in (np.nan, 840.0):
+        obs = loadExample(tmp_path, "ID = 1T,2T\n", folder=str(tmp_path), P_0m_prior=P_0m_prior)
+        assert set(obs.stations_lag) == {'01T', '02T'}
+
+
+
+def testSameStationInTwoFiles(tmp_path):
+    """ Check that the frame rate is right if two files with the same station have different clocks. """
+
+    file_paths = []
+    for name, other_station, offset in (('a', '01G', 0.0), ('b', '02G', 0.003)):
+        traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+        traj.observations = [obs for obs in traj.observations if obs.station_id in (other_station, '02T')]
+        for obs in traj.observations:
+            obs.time_data = np.array(obs.time_data) + offset
+
+        savePickle(traj, str(tmp_path), name + '.pickle')
+        file_paths.append(str(tmp_path/(name + '.pickle')))
+
+    camera_file = tmp_path/'test.camera'
+    camera_file.write_text("ID = 02T\n")
+    obs = ObservationData(file_paths, camera_file=str(camera_file))
+    assert np.isclose(obs.fps_lum, 99.82, atol=0.01)
+    assert np.isclose(obs.fps_lag, 99.82, atol=0.01)
+
+
+
+def testExposuresInThePlots(tmp_path):
+    """ Check that the simulated points of the plots are the ones of the likelihood, also after the luminosity
+        of the simulation was replaced.
+    """
+
+    obs = loadExample(tmp_path, "ID = 01G\nP_0m = 935\nfps = 32\ndata = lum\nID = 02T\nfps = 100\n")
+    sim = DynestyMetSim.runSimulationDynesty(list(SAMPLE.values()), obs, list(SAMPLE), {})
+
+    # Compute the points with each camera alone
+    expected = np.zeros(len(obs.height_lum))
+    for fps in (32.0, 100.0):
+        luminosity, _ = integrateLuminosity(sim.time_arr, sim.time_arr, sim.luminosity_arr, sim.const.dt, \
+            fps, obs.P_0m)
+        mask = obs.fps_lum_points == fps
+        n_descent = DynestyMetSim.leadingFragmentDescent(sim)
+        expected[mask] = np.interp(obs.height_lum[mask], \
+            np.flip(sim.leading_frag_height_arr[:n_descent]), np.flip(luminosity[:n_descent]))
+
+    for _ in range(2):
+        DynestyMetSim._maybe_integrate_luminosity(sim, obs)
+        sim_lum, sim_mag = applyCameraExposures(np.zeros_like(expected), np.zeros_like(expected), sim, obs)
+        assert np.allclose(sim_lum, expected)
+        assert np.allclose(sim_mag, -2.5*np.log10(expected/obs.P_0m), atol=0.01)
+
+    # Nothing changes if all cameras are the same
+    del obs.fps_lum_points
+    sim_lum, _ = applyCameraExposures(expected + 1, expected, sim, obs)
+    assert np.array_equal(sim_lum, expected + 1)
+
+
+
+def testEventsOfABatch(tmp_path):
+    """ Check that the camera file is found next to the observations and goes before the prior file, and that
+        an event which cannot be used with it does not stop the others.
+    """
+
+    pytest.importorskip('dynesty')
+
+    for name, text in (('good', "ID = 02T\nP_0m = 1000\n"), ('other', "ID = US0001\n")):
+        folder = tmp_path/name
+        folder.mkdir()
+        traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+        traj.jdt_ref += 1.0*(name == 'other')
+        savePickle(traj, str(folder), name + '.pickle')
+        (folder/'event.camera').write_text(text)
+
+    prior_file = tmp_path/'test.prior'
+    with open(PRIOR_FILE) as f:
+        prior_file.write_text(f.read() + "\nP_0m,500,fix\n")
+
+    finder = DynestyMetSim.autoSetupDynestyFiles(str(tmp_path), prior_file=str(prior_file))
+    assert len(finder.base_names) == 1
+
+    fixed_values = finder.input_folder_file[0][4]
+    assert fixed_values['P_0m'] == 1000.0
 
 
 
