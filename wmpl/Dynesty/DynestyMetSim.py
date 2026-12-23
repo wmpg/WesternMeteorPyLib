@@ -250,7 +250,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             run_cameras = readRunCameras(existing_file)
             if (run_cameras is not None) and (run_cameras != getattr(obs_data, 'camera_settings', "")):
                 print("Skipping {:s}, the existing run uses other stations or camera settings ({:s}). Use " \
-                    "the -new option to start a new run.".format(base_name, run_cameras or "no camera file"))
+                    "the -new option to start a new run. Only the last run is used, to plot an earlier one " \
+                    "copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
                 continue
 
             # Fit the data which has a station in the camera file
@@ -479,10 +480,12 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
             #     shutil.copy(prior_path, os.path.dirname(pickle_file))
             #     print("prior file copied to input folder:", prior_file_input)
 
-    # Copy the camera file, but not next to the observations where it would be used in the next runs
+    # Copy the camera file, but not into the folder of the observations or a folder in it, where it would be
+    #   used in the next runs
     camera_file = getattr(obs_data, 'camera_file', "")
-    input_folders = [os.path.realpath(os.path.dirname(path)) for path in [camera_file] + list(pickle_files)]
-    if os.path.isfile(camera_file) and (os.path.realpath(out_folder) not in input_folders):
+    if os.path.isfile(camera_file) and (not isInInputFolder(out_folder, pickle_files)) \
+        and (os.path.realpath(out_folder) != os.path.realpath(os.path.dirname(camera_file))):
+
         shutil.copy(camera_file, out_folder)
         print("camera file copied to output folder:", out_folder)
 
@@ -984,6 +987,27 @@ class autoSetupDynestyFiles:
             if f.endswith(".prior"):
                 return os.path.join(folder, f)
         return None
+
+
+
+def isInInputFolder(folder, input_files):
+    """ Check if a folder is the common folder of the input files, or is inside it.
+
+    Arguments:
+        folder: [str] Path to the folder.
+        input_files: [list of str] Paths to the input files.
+
+    Return:
+        [bool] True if the folder is searched when the input folder is given again.
+    """
+
+    if not input_files:
+        return False
+
+    folder = os.path.realpath(folder)
+    input_folder = os.path.commonpath([os.path.realpath(os.path.dirname(path)) for path in input_files])
+
+    return os.path.commonpath([folder, input_folder]) == input_folder
 
 
 

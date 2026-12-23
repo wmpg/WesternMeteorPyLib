@@ -264,6 +264,38 @@ def testInitialMassOfDifferentCameras(tmp_path):
 
 
 
+def testInitialMassOfTheLagStations(tmp_path):
+    """ Check that the initial mass is not computed from the lag stations if they have few magnitudes. """
+
+    text = "ID = 02T\ndata = lag\n"
+    assert set(loadExample(tmp_path, text).stations_lum) == {'02T'}
+
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+    for obs in traj.observations:
+        if obs.station_id == '02T':
+            obs.absolute_magnitudes = np.array(obs.absolute_magnitudes)
+            obs.absolute_magnitudes[2:] = 9.0
+    savePickle(traj, str(tmp_path), EXAMPLE_PICKLE)
+
+    obs = loadExample(tmp_path, text, folder=str(tmp_path))
+    assert set(obs.stations_lag) == {'02T'}
+    assert {'01G', '02G'} <= set(obs.stations_lum)
+
+
+
+def testFolderOfTheCopy(tmp_path):
+    """ Check that a folder which is searched for observations in the next run is recognized. """
+
+    files = [str(tmp_path/'in'/'emccd'/'a.pickle'), str(tmp_path/'in'/'camo'/'b.pickle')]
+
+    for folder, files_used, expected in (('in/event_combined', files, True), ('in/emccd', files[:1], True), \
+        ('in/emccd/out', files[:1], True), ('in/out', files[:1], False), ('out', files, False), \
+        ('in2', files, False), ('out', [], False)):
+
+        assert DynestyMetSim.isInInputFolder(str(tmp_path/folder), files_used) == expected
+
+
+
 def testOldStationNames(tmp_path):
     """ Check that the old CAMO names are matched with and without the power in the prior file. """
 

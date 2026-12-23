@@ -860,8 +860,14 @@ class ObservationData:
 
         # Load data which is not fitted too, as the light curve is needed for the initial mass
         lag_stations = stations['lag'] or stations['lum']
-        lum_stations = stations['lum'] or [station for station in lag_stations if n_lum_points[station]] \
-            or [station for station in n_lum_points if n_lum_points[station]]
+        lum_stations = stations['lum']
+        if not lum_stations:
+
+            # Take the light curve of the lag stations if it is not much shorter than the ones of the others
+            lum_stations = [station for station in n_lum_points if n_lum_points[station]]
+            if 2*max([n_lum_points[station] for station in lag_stations]) >= max(n_lum_points.values()):
+                lum_stations = [station for station in lag_stations if n_lum_points[station]] or lum_stations
+
         if not any([n_lum_points[station] for station in lum_stations]):
             raise CameraFileError("None of the stations {:s} has magnitudes brighter than 8".format( \
                 ", ".join(stations['lum'] or n_lum_points)))
