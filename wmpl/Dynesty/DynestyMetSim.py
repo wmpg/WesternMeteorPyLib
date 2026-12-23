@@ -10,6 +10,7 @@ Date: 2025-02-25
 from __future__ import print_function, division, absolute_import
 
 import datetime
+import filecmp
 import json
 import multiprocessing
 import os
@@ -424,30 +425,10 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
             shutil.copy(report_txt, out_folder)
             print("report file copied to output folder:", report_txt_in_output_path)
 
-    # check if prior path is an array or a string
-    if isinstance(prior_path, list):
-        for prior_or_extra in prior_path:
-            # add the prior pr
-            if prior_or_extra != "":
-                # check if there is a prior file with the same name in the output_folder
-                prior_file_output = os.path.join(out_folder,os.path.basename(prior_or_extra))
-                if not os.path.exists(prior_file_output):
-                    shutil.copy(prior_or_extra, out_folder)
-                    print("prior or extraprior file copied to output folder:", prior_file_output)
-               
-    else:
-        # add the prior pr
-        if prior_path != "":
-            # check if there is a prior file with the same name in the output_folder
-            prior_file_output = os.path.join(out_folder,os.path.basename(prior_path))
-            if not os.path.exists(prior_file_output):
-                shutil.copy(prior_path, out_folder)
-                print("prior file copied to output folder:", prior_file_output)
-            # # folder where is stored the pickle_file
-            # prior_file_input = os.path.join(os.path.dirname(pickle_file),os.path.basename(prior_path))
-            # if not os.path.exists(prior_file_input):
-            #     shutil.copy(prior_path, os.path.dirname(pickle_file))
-            #     print("prior file copied to input folder:", prior_file_input)
+    # Copy the prior files
+    for prior_file in (prior_path if isinstance(prior_path, list) else [prior_path]):
+        if prior_file:
+            copyPriorFile(prior_file, out_folder, base_name)
 
     # Dictionary to track count of each base name
     base_name_counter = {}
@@ -932,6 +913,30 @@ class autoSetupDynestyFiles:
 
 
 
+def copyPriorFile(prior_file, out_folder, run_name):
+    """ Copy a prior file to the output folder. If the folder has another file with the same name, which was
+        used by an earlier run, the file is saved as a text file with the name of the run. It is then not taken
+        by mistake in the next runs.
+
+    Arguments:
+        prior_file: [str] Path to the prior or extraprior file.
+        out_folder: [str] Path to the output folder.
+        run_name: [str] Name of the event with the number of the run.
+    """
+
+    out_file = os.path.join(out_folder, os.path.basename(prior_file))
+    if os.path.exists(out_file):
+        if filecmp.cmp(prior_file, out_file, shallow=False):
+            return
+
+        kind = os.path.splitext(prior_file)[1].lstrip('.') or 'prior'
+        out_file = os.path.join(out_folder, "{:s}_{:s}.txt".format(kind, run_name))
+
+    shutil.copy(prior_file, out_file)
+    print("prior file copied to output folder:", out_file)
+
+
+
 def groundFrameMarkerPath(dynesty_file):
     """ Compute the path of the file that marks a dynesty run as simulated relative to the ground.
 
@@ -1018,22 +1023,26 @@ def selectRunFile(dynesty_file, out_folder, sampler=None, resume=True):
     base_path = os.path.splitext(dynesty_file)[0]
     in_folder, event_name = os.path.split(base_path)
 
-    # Find the numbers of all runs of the event, nautilus is taken if both have the same number
+    # Find the numbers of all runs of the event, nautilus is taken if both have the same number. A run which
+    #   was just started has no checkpoint yet, only the marker file
     runs = []
-    pattern = re.escape(event_name) + r"(?:_n(\d+))?({:s}|\.dynesty)$".format(re.escape(NAUTILUS_SUFFIX))
+    numbers = []
+    pattern = re.escape(event_name) + r"(?:_n(\d+))?({:s}|\.dynesty)({:s})?$".format( \
+        re.escape(NAUTILUS_SUFFIX), re.escape(groundFrameMarkerPath("")))
     for folder in (in_folder or '.', out_folder):
         for name in (os.listdir(folder) if os.path.isdir(folder) else []):
             match = re.match(pattern, name)
             if match:
-                runs.append((int(match.group(1) or 0), \
-                    'nautilus' if match.group(2) == NAUTILUS_SUFFIX else 'dynesty'))
+                numbers.append(int(match.group(1) or 0))
+                if match.group(3) is None:
+                    runs.append((numbers[-1], 'nautilus' if match.group(2) == NAUTILUS_SUFFIX else 'dynesty'))
 
     # Take the last run of the sampler, or the next number for a new run
     sampler_runs = [run for run in runs if sampler in (None, run[1])]
     if resume and sampler_runs:
         number, sampler = max(sampler_runs)
     else:
-        number = max(runs)[0] + 1 if runs else 0
+        number = max(numbers) + 1 if numbers else 0
         sampler = sampler or 'nautilus'
 
     run_suffix = "_n{:d}".format(number) if number else ""
