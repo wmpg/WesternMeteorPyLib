@@ -561,7 +561,13 @@ class SingleBodyFit(object):
         log_k = np.sum(weights*log_k_arr)
         log_k_var_fit = np.sum(weights*log_k_std_arr**2)
         log_k_std = np.sqrt(log_k_var_fit + np.sum(weights*(log_k_arr - log_k)**2))
-        len_lim = np.min(len_arr[delta_chi2 <= 1.0]), np.max(len_arr[delta_chi2 <= 1.0])
+
+        # Take the limits where chi2 grows by 1, between the steps, which are coarse against the window, and
+        #   interpolate the root of its growth, which is a line for a parabola
+        root = np.sqrt(delta_chi2)
+        inside = np.where(root <= 1)[0]
+        lo, hi = [max(inside[0] - 1, 0), inside[0]], [inside[-1], min(inside[-1] + 1, len(root) - 1)]
+        len_lim = np.interp(-1, -root[lo], len_arr[lo]), np.interp(1, root[hi], len_arr[hi])
 
         return log_k, log_k_std, np.sqrt(log_k_var_fit), len_lim
 

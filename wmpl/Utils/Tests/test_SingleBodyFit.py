@@ -222,6 +222,21 @@ def testTheUncertaintyIncludesThatOfTheWindow():
 
 
 
+def testTheLimitsOfTheWindowAreWhereTheChiSquaredGrowsByOne():
+    """ The lengths of the last jump within 1 sigma have to end where chi2 is larger by 1, and not at the last
+        step of the scan before it.
+    """
+
+    fit = fitSingleBody(observedBody([HT_FRAG], ABLATION_COEFF_CHONDRITE, noise=100.0)[0])
+    free = np.arange(len(fit.params)) < len(fit.params) - 1
+
+    for len_lim in (fit.len_window_lo, fit.len_window_hi):
+
+        _, cost = fit._fit(np.r_[fit.params[:-1], len_lim], free=free, len_max=len_lim)
+        assert (cost - fit.cost)/fit.chi2_red == pytest.approx(1, abs=0.05)
+
+
+
 def testTheProfileReplacesTheDensity():
     """ The ballistic coefficient goes as the inverse of the density of the atmosphere profile. """
 
