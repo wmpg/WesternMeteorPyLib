@@ -158,7 +158,9 @@ The number of simulations needed for synthetic meteors with known parameters:
 | Model | Fitted parameters | nautilus | dynesty |
 |---|---|---|---|
 | Single body | 6 | 54 000 to 80 000 | 510 000 to 670 000 |
-| One erosion fragment | 11 | 64 000 to over 300 000 | 880 000 to 1 130 000 |
+| One erosion fragment | 11 | 64 000 to 718 000 | 880 000 to 1 130 000 |
+
+The range of nautilus for the erosion model is from 12 meteors, half of which needed fewer than 85 000 simulations. The range of dynesty is only from 5 of those, all of which were easy to fit.
 
 Both samplers give the same parameters and evidence within the scatter between runs. Compared with an independent calculation, the uncertainties of the parameters were within 8% for nautilus and within 20% for dynesty.
 
