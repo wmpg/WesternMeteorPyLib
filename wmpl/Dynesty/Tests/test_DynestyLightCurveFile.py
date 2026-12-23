@@ -95,9 +95,49 @@ def testLoadLightCurveFile(tmp_path):
 
 
 
+@pytest.mark.parametrize("n_points", [3, 20])
+def testClocksOfTheStations(tmp_path, n_points):
+    """ Check that stations with different clocks are aligned, also if one has only a few points. """
+
+    time_data = np.linspace(0, 2, 60)
+    heights = 110e3 - 10e3*time_data
+    points = np.linspace(20, 50, n_points).astype(int)
+    lc_file = writeLightCurve(tmp_path/'lc.csv', {'A': (time_data, heights, 0*time_data - 2.0), \
+        'B': (time_data[points] + 5.0, heights[points] - 1.0, 0*time_data[points] - 2.0)})
+
+    obs = loadExample(lc_file=lc_file, P_0m_prior=1500.0)
+    assert set(obs.stations_lum) == {'A', 'B'}
+    assert np.allclose(obs.height_lum, 110e3 - 10e3*obs.time_lum, atol=5.0)
+
+
+
+def testStationWithoutCommonHeights(tmp_path, capsys):
+    """ Check that there is a warning if the clock of a station cannot be compared. """
+
+    lc_file = writeLightCurve(tmp_path/'lc.csv', {'A': ([0, 1, 2], [9e4, 8e4, 7e4], [0, 0, 0]), \
+        'B': ([3, 4, 5], [6e4, 5e4, 4e4], [0, 0, 0])})
+    loadLightCurveFile(lc_file, 1000.0)
+
+    assert "B has no heights in common with A" in capsys.readouterr().out
+
+
+
+def testPickPositionAtGaps(tmp_path):
+    """ Check that the pick position moves a point after a gap by a part of one frame, and not of the gap. """
+
+    time_data = np.delete(np.arange(0, 2, 0.04), np.arange(10, 30))
+    heights = 110e3 - 10e3*time_data
+    lc_file = writeLightCurve(tmp_path/'lc.csv', {'A': (time_data, heights, 0*time_data - 2.0)})
+
+    obs = loadExample(lc_file=lc_file, P_0m_prior=1500.0, pick_position=0.5)
+    assert np.allclose(obs.height_lum - heights, 0.5*400, atol=0.1)
+
+
+
 @pytest.mark.parametrize("text, message", [("# Station: A\n1,2\n", "could not be read"), \
     ("# Station: A\n1,90,x\n", "could not be read"), ("1,90,0\n2,80,0\n3,70,0\n", "at least 3 points"), \
-    ("# Station: A\n1,90,0\n2,80,0\n", "at least 3 points")])
+    ("# Station: A\n1,90,0\n2,80,0\n", "at least 3 points"), \
+    (2*"# Station: A\n1,90,0\n2,80,0\n3,70,0\n", "more than once")])
 def testErrorsInLightCurveFile(tmp_path, text, message):
     """ Check that a file which cannot be used gives a message. """
 
@@ -181,17 +221,24 @@ def testCameraFileAndLightCurveFile(tmp_path):
     assert set(obs.stations_lag) == {'02T'} and obs.fps_lag == 90.0
     assert set(obs.stations_lum) == {'01G', '02G'}
     assert obs.available_data == ('lum', 'lag')
-    assert "02T lag" in obs.camera_settings and "lc.csv" in obs.camera_settings
+    assert "02T lag" in obs.camera_settings and "light curve file" in obs.camera_settings
+
+    # The power of the camera does not belong to the light curve in the file
+    assert obs.P_0m == 840
+    assert "P_0m=840" in obs.camera_settings
 
 
 
 def testChangedFileIsAnotherRun(tmp_path):
-    """ Check that a run is not resumed if the content of the light curve file changes. """
+    """ Check that a run is only resumed with the same content of the light curve file, under any name. """
 
     settings = [loadExample(lc_file=exampleLightCurve(tmp_path, offset)).camera_settings \
         for offset in (0.0, 0.0, 0.1)]
 
     assert settings[0] == settings[1] != settings[2]
+
+    renamed_file = shutil.copy(str(tmp_path/'lc.csv'), str(tmp_path/'other.txt'))
+    assert loadExample(lc_file=renamed_file).camera_settings == settings[2]
 
 
 
@@ -201,7 +248,7 @@ def testKillHeight():
     obs = makeObs(height_lum=np.array([9e4, 3e4]), height_lag=np.array([9e4, 4e4]), fit_data=('lum', 'lag'))
 
     assert DynestyMetSim.lowerKillHeight(obs, {'h_kill': 35e3, 'rho': 1.0}) == {'h_kill': 29e3, 'rho': 1.0}
-    assert DynestyMetSim.lowerKillHeight(obs, {'h_kill': 20e3}) == {'h_kill': 20e3}
+    assert DynestyMetSim.lowerKillHeight(obs, {'h_kill': 29.9e3}) == {'h_kill': 29.9e3}
     assert DynestyMetSim.lowerKillHeight(obs, {'rho': 1.0}) == {'rho': 1.0}
 
     obs.fit_data = ('lag',)

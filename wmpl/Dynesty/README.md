@@ -344,10 +344,10 @@ The light curve of a fireball is often measured separately, as the cameras used 
 0.14,84.6,-3.4
 ```
 The file can have several stations. It replaces the whole light curve of the pickle file, and the lag is still taken from the pickle file. This also works if the pickle file has no light curve at all.
-* The clocks of the stations are aligned by the heights, so the times do not have to agree with the trajectory. Stations with less than 3 points are not used.
-* The zero-magnitude power is taken from the prior file (`P_0m,1500,fix`) or from the manual fit. A `.camera` file only chooses the stations of the lag.
+* The clocks of the stations are aligned by the heights to the station which begins the highest, so the times do not have to agree with the trajectory. If a station has no heights in common with that one, its times are used as they are, with a warning. Stations with less than 3 points are not used.
+* The zero-magnitude power is taken from the prior file (`P_0m,1500,fix`) or from the manual fit. Without it 840 W is used, with a warning, as the mass depends directly on it. A `.camera` file only chooses the stations of the lag.
 * The initial noise is computed from the scatter between the points next to each other.
-* It can only be used for one event at a time, and a run cannot be resumed with another light curve.
+* It can only be used for one event at a time, and a run cannot be resumed with another light curve. The file can be renamed or moved, only its content is checked.
 
 ### Starting from a Manual Fit
 If you have already fitted the event by hand in the MetSim GUI, the priors can be made from the saved JSON file:

@@ -270,9 +270,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             # An existing run can only be continued with the same stations
             run_cameras = readRunCameras(existing_file)
             if (run_cameras is not None) and (run_cameras != getattr(obs_data, 'camera_settings', "")):
-                print("Skipping {:s}, the existing run uses other stations or camera settings ({:s}). Use " \
-                    "the -new option to start a new run. Only the last run is used, to plot an earlier one " \
-                    "copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
+                print("Skipping {:s}, the existing run uses other stations, camera settings or light curve " \
+                    "({:s}). Use the -new option to start a new run. Only the last run is used, to plot an " \
+                    "earlier one copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
                 continue
 
             # Fit the data which has a station in the camera file
@@ -437,9 +437,10 @@ def lowerKillHeight(obs_data, fixed_values):
     """
 
     heights = {'lum': obs_data.height_lum, 'lag': obs_data.height_lag}
-    h_kill = max(1.0, float(min([np.min(heights[name]) for name in obs_data.fit_data])) - 1000)
+    lowest_height = float(min([np.min(heights[name]) for name in obs_data.fit_data]))
 
-    if fixed_values.get('h_kill', 0) > h_kill:
+    if fixed_values.get('h_kill', 0) > lowest_height:
+        h_kill = max(1.0, lowest_height - 1000)
         print("The kill height is lowered from {:.1f} to {:.1f} km, below the lowest observation".format( \
             fixed_values['h_kill']/1000, h_kill/1000))
         fixed_values = dict(fixed_values, h_kill=h_kill)
@@ -601,7 +602,7 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
             copyPriorFile(prior_file, out_folder, base_name)
 
     # Copy the light curve file
-    if getattr(obs_data, 'lc_file', ""):
+    if os.path.isfile(getattr(obs_data, 'lc_file', "")):
         copyPriorFile(obs_data.lc_file, out_folder, base_name)
 
     # Copy the camera file, but not into the folder of the observations or a folder in it, where it would be
@@ -1435,8 +1436,8 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
     camera_settings = getattr(obs_data, 'camera_settings', "")
     run_cameras = readRunCameras(dynesty_file)
     if (run_cameras is not None) and (run_cameras != camera_settings):
-        raise ValueError("{:s} uses other stations or camera settings ({:s}) and cannot be resumed. Start " \
-            "a new run.".format(dynesty_file, run_cameras or "no camera file"))
+        raise ValueError("{:s} uses other stations, camera settings or light curve ({:s}) and cannot be " \
+            "resumed. Start a new run.".format(dynesty_file, run_cameras or "no camera file"))
 
     # Mark the run as simulated relative to the ground, and save which data it fits
     with open(marker_file, 'w') as f:
@@ -1611,7 +1612,7 @@ if __name__ == "__main__":
         help="If active only plot the results of the dynesty run, if not run dynesty and then plot all when finish.", 
         action="store_true")
 
-    arg_parser.add_argument('--pick_pos', metavar='PICK_POSITION_REAL', type=int, default=0,
+    arg_parser.add_argument('--pick_pos', metavar='PICK_POSITION_REAL', type=float, default=0,
         help="correction for pick position in the meteor frame raging from from 0 to 1, " \
         "for leading edge picks is 0 for the centroid on the entire meteor is 0.5.")
 

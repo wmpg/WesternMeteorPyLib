@@ -231,6 +231,10 @@ def loadLightCurveFile(lc_file, P_0m):
     except ValueError as e:
         raise NoLightCurveError("The light curve file {:s} could not be read: {}".format(lc_file, e))
 
+    if len(set(light_curves.sites)) < len(light_curves.sites):
+        raise NoLightCurveError("The light curve file {:s} has the same station more than once".format( \
+            lc_file))
+
     lum_data_stations = []
     fps_stations = {}
     for station in light_curves.sites:
@@ -260,6 +264,13 @@ def loadLightCurveFile(lc_file, P_0m):
     if not fps_stations:
         raise NoLightCurveError("The light curve file {:s} has no station with at least 3 points".format( \
             lc_file))
+
+    # The clocks are aligned to the station which begins the highest
+    ref_data = max(lum_data_stations, key=lambda station_data: np.max(station_data['height']))
+    for station_data in lum_data_stations:
+        if np.max(station_data['height']) <= np.min(ref_data['height']):
+            print("WARNING: {:s} has no heights in common with {:s}, so its times are used as they are".format( \
+                station_data['flag_station'][0], ref_data['flag_station'][0]))
 
     lum_data = {key: np.concatenate([station_data[key] for station_data in lum_data_stations]) \
         for key in lum_data_stations[0]}
@@ -561,8 +572,12 @@ class ObservationData:
         # Replace the light curve by the one from the file, with the stations and the frame rates in it
         if lc_file:
 
-            if not np.isnan(P_0m_prior):
-                self.P_0m = P_0m_prior
+            # The power of the cameras in the trajectory does not belong to this light curve
+            self.P_0m = P_0m_prior
+            if np.isnan(P_0m_prior):
+                self.P_0m = 840
+                print("WARNING: The prior file has no P_0m for the light curve file, 840 W is used. The mass " \
+                    "depends directly on it.")
 
             lum_data, self.fps_stations_lum = loadLightCurveFile(lc_file, self.P_0m)
             stations, n_points = np.unique(lum_data['flag_station'], return_counts=True)
@@ -570,11 +585,11 @@ class ObservationData:
             lum_files = lag_files
             mag_offsets = {}
 
-            # Save the choice with the run, also if the content of the file changes
+            # Save the content of the file with the run, so that a renamed copy can be used to resume it
             self.lc_file = lc_file
             with open(lc_file, 'rb') as f:
-                description = "light curve file {:s} ({:d} points, {:s})".format(os.path.basename(lc_file), \
-                    len(lum_data['time']), hashlib.md5(f.read()).hexdigest()[:8])
+                description = "light curve file with {:d} points, {:s}, P_0m={:g}".format( \
+                    len(lum_data['time']), hashlib.md5(f.read()).hexdigest()[:8], self.P_0m)
 
             self.camera_settings = "; ".join([text for text in (getattr(self, 'camera_settings', ""), \
                 description) if text])
@@ -606,6 +621,12 @@ class ObservationData:
             _, first, inverse = np.unique(lum_data['time'][indices], return_index=True, return_inverse=True)
             if len(first) > 1:
                 diffs = np.diff(lum_data['height'][indices][first])
+
+                # Take the step of one frame at the gaps, which are not marked in a light curve file
+                if lc_file:
+                    time_diffs = np.diff(lum_data['time'][indices][first])
+                    diffs = diffs*np.minimum(1.0, 1.0/(self.fps_stations_lum[station]*time_diffs))
+
                 height_step[indices] = np.concatenate(([diffs[0]], diffs))[inverse.ravel()]
         lum_data['height_step'] = height_step
 
@@ -651,8 +672,10 @@ class ObservationData:
             offset_tol_use=0.2*(1/self.fps_lum)
         else:
             offset_tol_use=0.2*(1/80.0)
+
+        # The stations of a light curve file can have few points and any clock, so all are aligned
         lum_data, lum_aligned = buildGlobalTimeAxis(lum_data,offset_tol=offset_tol_use, \
-            mag_key='absolute_magnitudes')
+            mag_key='absolute_magnitudes', min_overlap_pts=(1 if lc_file else 8))
         if lum_aligned:
             print('Luminosity data aligned to global time axis.')
 
@@ -961,7 +984,6 @@ class ObservationData:
         # Choose only the lag if the light curve is from another file
         if not use_light_curve:
 
-            self.P_0m = P_0m_stations[max(n_lag_points, key=n_lag_points.get)]
             lag_stations = stations['lag'] or stations['lum']
             if not lag_stations:
                 raise CameraFileError("None of the stations {:s} is used in the camera file".format( \
