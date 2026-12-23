@@ -443,6 +443,14 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         # ax0.plot(sim_data.abs_magnitude, sim_data.leading_frag_height_arr/1000,'--', color=color_sim, label='wmpl')
         # ax4.plot(sim_data.luminosity_arr, sim_data.leading_frag_height_arr/1000,'--', color=color_sim, label='wmpl')
 
+        # Integrate the light curve over the exposure of every camera if they are different
+        sim_lum_cameras = {}
+        for fps in np.unique(getattr(obs_data, 'fps_lum_points', [])):
+            sim_lum_cameras[fps] = sim_data.luminosity_arr
+            if 1/fps > sim_data.const.dt:
+                sim_lum_cameras[fps], _ = integrateLuminosity(sim_data.time_arr, sim_data.time_arr, \
+                    sim_data.luminosity_arr, sim_data.const.dt, fps, obs_data.P_0m)
+
         # integration time step in self.const.dt for luminosity integration and abs_magnitude_integration check if any sim_data.stations_lum does not have '1T' or '2T' in the name as CAMO narrowfield do not have smearing because it follows the meteor
         if ((1/obs_data.fps_lum) > sim_data.const.dt): # and (not any('1T' in station for station in obs_data.stations_lum) or not any('2T' in station for station in obs_data.stations_lum)):
             sim_data.luminosity_arr, sim_data.abs_magnitude = integrateLuminosity(sim_data.time_arr,sim_data.time_arr,sim_data.luminosity_arr,sim_data.const.dt,obs_data.fps_lum,obs_data.P_0m)
@@ -458,6 +466,13 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         sim_mag = np.interp(obs_data.height_lum, 
                                         np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
                                         np.flip(sim_data.abs_magnitude[:n_descent]))
+
+        # Take the exposure of the camera of every point
+        for fps, sim_lum_camera in sim_lum_cameras.items():
+            mask = obs_data.fps_lum_points == fps
+            sim_mag[mask] = np.interp(obs_data.height_lum[mask], \
+                np.flip(sim_data.leading_frag_height_arr[:n_descent]), \
+                np.flip(-2.5*np.log10(sim_lum_camera[:n_descent]/obs_data.P_0m)))
         
         # make the difference between the no_noise_mag and the obs_data.abs_magnitude
         sim_diff_mag = sim_mag - obs_data.absolute_magnitudes
@@ -474,6 +489,12 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         sim_lum = np.interp(obs_data.height_lum, 
                                         np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
                                         np.flip(sim_data.luminosity_arr[:n_descent]))
+
+        # Take the exposure of the camera of every point
+        for fps, sim_lum_camera in sim_lum_cameras.items():
+            mask = obs_data.fps_lum_points == fps
+            sim_lum[mask] = np.interp(obs_data.height_lum[mask], \
+                np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_lum_camera[:n_descent]))
         
         # make the difference between the no_noise_intensity and the obs_data.luminosity_arr
         sim_diff_lum = obs_data.luminosity - sim_lum

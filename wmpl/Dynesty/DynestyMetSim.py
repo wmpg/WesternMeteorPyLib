@@ -38,6 +38,7 @@ from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrate
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, isPhysicalValue, isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
+from wmpl.Dynesty.Cameras import findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, nautilusFilePath, isNautilusFile, priorsRecordPath, \
     checkPriorsOfTheRun, runNautilus, restoreNautilusResults
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
@@ -53,6 +54,9 @@ from wmpl.Utils.Pickling import loadPickle
 
 # Beginning of the line with the fitted data in the marker file of a run
 FIT_DATA_LABEL = "Fitted data:"
+
+# Beginning of the line with the stations from the camera file in the marker file of a run
+CAMERAS_LABEL = "Cameras:"
 
 
 # create a txt file where you save everything that has been printed
@@ -110,7 +114,7 @@ def jsonDefault(o):
 
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
-    fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None):
+    fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file=""):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -135,6 +139,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         sampler: [str] Sampler, dynesty or nautilus. None by default, which takes the sampler of an existing
             run, and dynesty for a new one.
         n_live: [int] Number of live points of a new run. None by default, which uses the one of the sampler.
+        camera_file: [str] Path to a camera file, which chooses the stations. Empty string by default, which
+            looks for one in the folder of the observations.
 
     Return:
         None
@@ -191,7 +197,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             output_dir=cml_args.output_dir,
             use_all_cameras=cml_args.use_all_cameras,
             pick_position=pick_position,
-            extraprior_file=cml_args.extraprior_file
+            extraprior_file=cml_args.extraprior_file,
+            camera_file=camera_file
         )
 
         # check if finder is empty
@@ -220,7 +227,21 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                     "start a new run.".format(base_name, ",".join(run_fit_data), ",".join(fit_data)))
                 continue
 
-            obs_data.fit_data = run_fit_data or fit_data or tuple(FIT_DATA_NOISE)
+            # An existing run can only be continued with the same stations
+            run_cameras = readRunCameras(existing_file)
+            if (run_cameras is not None) and (run_cameras != getattr(obs_data, 'camera_settings', "")):
+                print("Skipping {:s}, the existing run uses other stations or camera settings ({:s}). Use " \
+                    "the -new option to start a new run.".format(base_name, run_cameras or "no camera file"))
+                continue
+
+            # Fit the data which has a station in the camera file
+            available_data = getattr(obs_data, 'available_data', tuple(FIT_DATA_NOISE))
+            obs_data.fit_data = run_fit_data or fit_data or available_data
+            if any([name not in available_data for name in obs_data.fit_data]):
+                print("Skipping {:s}, the camera file only has stations for {:s} and not for {:s}.".format( \
+                    base_name, ",".join(available_data), ",".join(obs_data.fit_data)))
+                continue
+
             bounds, flags_dict, fixed_values = removeUnusedNoise(bounds, flags_dict, fixed_values, \
                 obs_data.fit_data)
             print("Fitted data:", ", ".join(obs_data.fit_data))
@@ -375,6 +396,8 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
     print("  Report file: ", report_txt)
     print("  Dynesty file: ", dynesty_file)
     print("  Prior file:   ", prior_path)
+    if getattr(obs_data, 'camera_settings', ""):
+        print("  Cameras:      ", obs_data.camera_settings)
     print("  Output folder:", out_folder)
     print("  Bounds:")
     param_names = list(flags_dict.keys())
@@ -436,6 +459,12 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
             # if not os.path.exists(prior_file_input):
             #     shutil.copy(prior_path, os.path.dirname(pickle_file))
             #     print("prior file copied to input folder:", prior_file_input)
+
+    # Copy the camera file
+    camera_file = getattr(obs_data, 'camera_file', "")
+    if camera_file and not os.path.exists(os.path.join(out_folder, os.path.basename(camera_file))):
+        shutil.copy(camera_file, out_folder)
+        print("camera file copied to output folder:", out_folder)
 
     # Dictionary to track count of each base name
     base_name_counter = {}
@@ -514,7 +543,7 @@ class autoSetupDynestyFiles:
     """
 
     def __init__(self, input_dir_or_file, prior_file="", resume=False, output_dir="", use_all_cameras=False,
-                 pick_position=0, extraprior_file=""):
+                 pick_position=0, extraprior_file="", camera_file=""):
         """ Initialize the autoSetupDynestyFiles class.
 
         Arguments:
@@ -527,6 +556,8 @@ class autoSetupDynestyFiles:
             use_all_cameras: [bool] Flag to use all cameras. False by default.
             pick_position: [int] Index to pick specific position/station data. 0 by default.
             extraprior_file: [str] Path to an extra prior file. Empty string by default.
+            camera_file: [str] Path to a camera file. Empty string by default, which looks for one in the
+                folder of the observations.
 
         """
         self.input_dir_or_file = input_dir_or_file
@@ -536,6 +567,7 @@ class autoSetupDynestyFiles:
         self.use_all_cameras = use_all_cameras
         self.pick_position = pick_position
         self.extraprior_file = extraprior_file  # to be filled if found
+        self.camera_file = camera_file
 
         # Prepare placeholders
         self.base_names = []        # [base_name, ...] (no extension)
@@ -788,8 +820,13 @@ class autoSetupDynestyFiles:
                 # default
                 prior_path = ""
 
+        # Take the camera file given by the user or the one in the folder
+        camera_file = findCameraFile(self.camera_file, root, files)
+        if camera_file:
+            print("Camera file:", camera_file)
+
         observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
-            lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path)
+            lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file)
 
        # check if any camera was found if not return
         if not hasattr(observation_instance,'stations_lag'):
@@ -879,6 +916,10 @@ class autoSetupDynestyFiles:
                 print(f"Take the first extraprior file found in the same folder as the observation file: {extraprior_path}")
                 bounds, flags_dict, fixed_values = appendExtraPriorsToBounds(observation_instance,bounds, flags_dict, fixed_values, file_path=extraprior_path)
                 prior_path = [prior_path, extraprior_path]
+
+        # The camera file has priority over the prior file
+        if hasattr(observation_instance, 'camera_settings') and ('P_0m' in fixed_values):
+            fixed_values['P_0m'] = observation_instance.P_0m
 
         if base_name == "":
             base_name = self.extractBaseName(input_file)
@@ -1021,6 +1062,31 @@ def readFittedData(dynesty_file):
 
     # The older runs fitted all data
     return tuple(FIT_DATA_NOISE)
+
+
+
+def readRunCameras(dynesty_file):
+    """ Read which stations and camera settings were used in an existing run.
+
+    Arguments:
+        dynesty_file: [str] Path to the dynesty checkpoint file.
+
+    Return:
+        [str] Stations and their settings, an empty string if the run was made without a camera file, None if
+            there is no run.
+    """
+
+    if not os.path.isfile(dynesty_file):
+        return None
+
+    marker_file = groundFrameMarkerPath(dynesty_file)
+    if os.path.isfile(marker_file):
+        with open(marker_file) as f:
+            for line in f:
+                if line.startswith(CAMERAS_LABEL):
+                    return line[len(CAMERAS_LABEL):].strip()
+
+    return ""
 
 
 
@@ -1191,10 +1257,19 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         raise ValueError("{:s} fits {:s} and not {:s}, and cannot be resumed. Start a new run.".format( \
             dynesty_file, ",".join(run_fit_data), ",".join(fit_data)))
 
+    # Refuse to resume a run with other stations or camera settings
+    camera_settings = getattr(obs_data, 'camera_settings', "")
+    run_cameras = readRunCameras(dynesty_file)
+    if (run_cameras is not None) and (run_cameras != camera_settings):
+        raise ValueError("{:s} uses other stations or camera settings ({:s}) and cannot be resumed. Start " \
+            "a new run.".format(dynesty_file, run_cameras or "no camera file"))
+
     # Mark the run as simulated relative to the ground, and save which data it fits
     with open(marker_file, 'w') as f:
         f.write("MetSim simulated relative to the ground\n")
         f.write("{:s} {:s}\n".format(FIT_DATA_LABEL, ",".join(fit_data)))
+        if camera_settings:
+            f.write("{:s} {:s}\n".format(CAMERAS_LABEL, camera_settings))
 
     # get variable names
     var_names = list(flags_dict.keys())
@@ -1375,6 +1450,10 @@ if __name__ == "__main__":
     arg_parser.add_argument('--nlive', metavar='N_LIVE', type=int, default=None,
         help="Number of live points of a new run. By default 500 for dynesty and 2000 for nautilus.")
 
+    arg_parser.add_argument('--camera', metavar='CAMERA_FILE', type=str, default="",
+        help="Path to a .camera file with the zero-magnitude power, the frame rate and the use of every " \
+        "station. If not given, the .camera file in the folder of the observations is used if there is one.")
+
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
 
@@ -1394,6 +1473,6 @@ if __name__ == "__main__":
     setupDirAndRunDynesty(cml_args.input_dir, output_dir=cml_args.output_dir, prior=cml_args.prior, resume=cml_args.new_dynesty, use_all_cameras=cml_args.all_cameras, only_plot=cml_args.only_plot, cores=cml_args.cores, pick_position=cml_args.pick_pos, extraprior_file=cml_args.extraprior, save_backup=cml_args.save_backup, \
         fit_lag_time_offset=cml_args.fit_lag_time_offset, \
         fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)), \
-        sampler=cml_args.sampler, n_live=cml_args.nlive)
+        sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera)
 
     print("\nDONE: Completed processing of all files in the input directory.\n")

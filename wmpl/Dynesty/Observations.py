@@ -11,6 +11,7 @@ import numpy as np
 import scipy
 from scipy.optimize import minimize
 
+from wmpl.Dynesty.Cameras import CAMERA_DATA, readCameraFile, matchCamera, medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
 from wmpl.MetSim.GUI import SimulationResults, loadConstants
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
@@ -216,10 +217,12 @@ class ObservationData:
         P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
         pick_position: [int] Index to pick specific position/station data. 0 by default.
         prior_file_path: [str] Path to a prior file. Empty string by default.
+        camera_file: [str] Path to a camera file, which chooses the stations and has priority over
+            use_all_cameras, fps_prior and P_0m_prior. Only used for pickle files. Empty string by default.
 
     """
     def __init__(self, obs_file_path, use_all_cameras=False, lag_noise_prior=40, lum_noise_prior=2.5, 
-                 fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path=""):
+                 fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", camera_file=""):
         self.noise_lag = lag_noise_prior
         self.noise_lum = lum_noise_prior
         self.file_name = obs_file_path
@@ -230,8 +233,11 @@ class ObservationData:
 
         # check if the file is a json file
         if obs_file_path.endswith('.pickle'):
-            self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior)
+            self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior, \
+                camera_file)
         elif obs_file_path.endswith('.json'):
+            if camera_file:
+                print("The camera file is only used for pickle files, not for:", obs_file_path)
             self.loadJSONData(use_all_cameras)
         else:
             # file type not supported
@@ -257,7 +263,7 @@ class ObservationData:
         print(f"Saved object state to {filepath}")
 
     def loadPickleData(self, use_all_cameras=False, pick_position=0, prior_file_path="", fps_prior=np.nan, 
-                       P_0m_prior=np.nan):
+                       P_0m_prior=np.nan, camera_file=""):
         """ Load the pickle file(s) and create a dictionary keyed by each file name.
 
         Each file's data (e.g., list of station IDs, dens_co, zenith_angle, etc.) goes into a sub-dict.
@@ -268,6 +274,7 @@ class ObservationData:
             prior_file_path: [str] Path to a prior file. Empty string by default.
             fps_prior: [float] Prior override for FPS. np.nan by default.
             P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
+            camera_file: [str] Path to a camera file. Empty string by default.
 
         """
         
@@ -279,6 +286,15 @@ class ObservationData:
         # check if it is not an array
         if not isinstance(self.file_name, list):
             self.file_name = [self.file_name]     
+
+        # Read the settings of the stations
+        cameras = None
+        if camera_file:
+            cameras = readCameraFile(camera_file)
+            self.camera_file = camera_file
+
+        P_0m_stations = {}
+        mag_offsets = {}
 
         obs_dict = []  # accumulates everything from all files   
         # Loop over each pickle file
@@ -320,6 +336,14 @@ class ObservationData:
                 # else:
                 #     print(obs.station_id,'Station unknown\nMake sure the station is either EMCCD or CAMO (i.e. contains in the name 1T, 2T, 1K, 2K, 1G, 2G, 1F, 2F)')
                 #     continue
+
+                # Take the zero-magnitude power from the camera file
+                if cameras is not None:
+                    camera = matchCamera(obs.station_id, cameras)
+                    if (camera is not None) and (camera['P_0m'] is not None):
+                        P_0m = camera['P_0m']
+
+                P_0m_stations[obs.station_id] = P_0m
 
                 # check if obs.absolute_magnitudes is a 'NoneType' object
                 if obs.absolute_magnitudes is None:
@@ -365,7 +389,7 @@ class ObservationData:
         print('Unique stations:', unique_stations)
 
         # check if 1T 2T 1G 2G 1F 2F 1K 2K are present in unique_stations
-        if not any(("1T" in station) or 
+        if (cameras is None) and not any(("1T" in station) or 
                 ("2T" in station) or 
                 ("1G" in station) or 
                 ("2G" in station) or 
@@ -377,8 +401,13 @@ class ObservationData:
             print('Not EMCCD nor CAMO station found! Use all cameras since it is not known which one is best for luminosity or lag')
             use_all_cameras = True
 
+        # Choose the stations from the camera file
+        if cameras is not None:
+            lum_data, lum_files, lag_data, lag_files, mag_offsets = self.selectCameras(combined_obs_dict, \
+                cameras, P_0m_stations, fps_prior)
+
         # check if among the unique_stations there is one of the following 01T or 02T
-        if use_all_cameras==False:
+        elif use_all_cameras==False:
 
             # check if among unique_stations there is one of the following 01G or 02G or 01F or 02F
             if any(("1G" in station) or ("2G" in station) or ("1F" in station) or ("2F" in station) for station in unique_stations):
@@ -562,6 +591,10 @@ class ObservationData:
         self.stations_lum = lum_data['flag_station']
         self.apparent_magnitudes = lum_data['apparent_magnitudes']
 
+        # Keep the frame rate of every point if the cameras are different
+        if (cameras is not None) and (len(np.unique(list(self.fps_stations_lum.values()))) > 1):
+            self.fps_lum_points = np.array([self.fps_stations_lum[station] for station in self.stations_lum])
+
         # adjusy the pick position to the leading edge of the luminosity if already leading edge useless
         unique_stations = np.unique(self.stations_lum)
         # for each station in unique_stations find the index of the first value of self.height_lum
@@ -652,7 +685,7 @@ class ObservationData:
                     obs.absolute_magnitudes[obs.ignore_list == 0]):
 
                     if (mag is not None) and (not np.isnan(mag)) and (not np.isinf(mag)):
-                        time_mag_arr.append([t, mag])
+                        time_mag_arr.append([t, mag + mag_offsets.get(obs.station_id, 0.0)])
 
             
 
@@ -751,6 +784,106 @@ class ObservationData:
         #     json_file_path = json_file_path.replace('.pickle', '.json')
         # self.saveToJSON(json_file_path)
                     
+    def selectCameras(self, combined_obs_dict, cameras, P_0m_stations, fps_prior=np.nan):
+        """ Choose the stations of the light curve and the lag from the camera file.
+
+        The zero-magnitude power and the frame rate of the event are taken from the station with the most
+        points, and the magnitudes of the other stations are converted to that power.
+
+        Arguments:
+            combined_obs_dict: [dict] Observations of all stations.
+            cameras: [list of dict] Settings from the camera file.
+            P_0m_stations: [dict] Power of a zero-magnitude meteor (W) of every station.
+
+        Keyword arguments:
+            fps_prior: [float] Frames per second of the stations without it in the camera file. NaN by
+                default, which computes it from the times of the frames.
+
+        Return:
+            lum_data, lum_files, lag_data, lag_files, mag_offsets:
+                - lum_data: [dict] Light curve.
+                - lum_files: [list] File of every station of the light curve.
+                - lag_data: [dict] Lag.
+                - lag_files: [list] File of every station of the lag.
+                - mag_offsets: [dict] Correction of the magnitudes of every station of the light curve.
+        """
+
+        stations = {name: [] for name in CAMERA_DATA}
+        stations_with_mag = []
+        fps_stations = {}
+        n_points = {}
+
+        print("Stations from the camera file:")
+        for station in np.unique(combined_obs_dict['flag_station']):
+            camera = matchCamera(station, cameras)
+            mask = combined_obs_dict['flag_station'] == station
+            n_points[station] = np.sum(mask)
+
+            # The points fainter than magnitude 8 are not used
+            if np.any(combined_obs_dict['absolute_magnitudes'][mask] < 8):
+                stations_with_mag.append(station)
+
+            # Compute the frame rate if it is not given
+            fps = None if camera is None else camera['fps']
+            if fps is None:
+                fps = medianFrameRate(combined_obs_dict['time'][mask]) if np.isnan(fps_prior) else fps_prior
+            fps_stations[station] = float(fps)
+
+            if (camera is None) or (not camera['data']):
+                print("  {:s}: not used{:s}".format(station, ", not in the file" if camera is None else ""))
+                continue
+
+            if np.isnan(fps):
+                raise ValueError("The frame rate of station {:s} cannot be computed from one point, set it " \
+                    "in the camera file".format(station))
+
+            for name in camera['data']:
+                stations[name].append(station)
+
+            print("  {:s}: {:s}, P_0m = {:.1f} W, {:.2f} fps".format(station, ",".join(camera['data']), \
+                P_0m_stations[station], fps))
+
+        # Leave out the data without a station
+        self.available_data = tuple([name for name in CAMERA_DATA if stations[name]])
+        if not self.available_data:
+            raise ValueError("None of the stations {:s} is used in the camera file".format( \
+                ", ".join(np.unique(combined_obs_dict['flag_station']))))
+
+        # Save the choice with the run
+        self.camera_settings = "; ".join(["{:s} {:s} P_0m={:g} fps={:.4g}".format(station, \
+            ",".join([name for name in CAMERA_DATA if station in stations[name]]), P_0m_stations[station], \
+            fps_stations[station]) for station in sorted(set(stations['lum'] + stations['lag']))])
+
+        # Load data which is not fitted too, as the light curve is needed for the initial mass
+        lum_stations = stations['lum'] or stations_with_mag
+        lag_stations = stations['lag'] or stations['lum']
+        if not any([station in stations_with_mag for station in lum_stations]):
+            raise ValueError("None of the stations {:s} has magnitudes brighter than 8".format( \
+                ", ".join(lum_stations or stations['lag'])))
+
+        lum_data, lum_files = self.extractLumData(combined_obs_dict, lum_stations)
+        lag_data, lag_files = self.extractLagData(combined_obs_dict, lag_stations)
+
+        # Take the settings of the event from the station with the most points
+        main_station = max(lum_stations, key=n_points.get)
+        self.P_0m = P_0m_stations[main_station]
+        self.fps_lum = fps_stations[main_station]
+        self.fps_lag = fps_stations[max(lag_stations, key=n_points.get)]
+        self.fps_stations_lum = {station: fps_stations[station] for station in lum_stations}
+
+        # Convert the magnitudes to the zero-magnitude power of the event
+        mag_offsets = {}
+        for station in lum_stations:
+            if P_0m_stations[station] != self.P_0m:
+                mag_offsets[station] = -2.5*np.log10(P_0m_stations[station]/self.P_0m)
+                lum_data['absolute_magnitudes'][lum_data['flag_station'] == station] += mag_offsets[station]
+                print("  {:s}: magnitudes corrected by {:+.3f} to P_0m = {:.1f} W".format(station, \
+                    mag_offsets[station], self.P_0m))
+
+        return lum_data, lum_files, lag_data, lag_files, mag_offsets
+
+
+
     def extractLagData(self, combined_obs_dict, camera_name_lag):
         """ Extract lag data from the combined observation dictionary. """
 
