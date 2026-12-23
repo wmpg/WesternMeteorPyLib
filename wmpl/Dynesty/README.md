@@ -160,7 +160,7 @@ The number of simulations needed for synthetic meteors with known parameters:
 | Single body | 6 | 54 000 to 80 000 | 510 000 to 670 000 |
 | One erosion fragment | 11 | 64 000 to over 300 000 | 880 000 to 1 130 000 |
 
-Both samplers give the same parameters and evidence within the scatter between runs. Compared with an independent calculation, the uncertainties of the parameters were within 7% for nautilus and within 20% for dynesty.
+Both samplers give the same parameters and evidence within the scatter between runs. Compared with an independent calculation, the uncertainties of the parameters were within 8% for nautilus and within 20% for dynesty.
 
 * The checkpoint is the file ending with `_nautilus.h5`, and the priors of the run are saved next to it in a `.priors.json` file. Keep both files together.
 * The run can only be resumed or plotted with the same priors. If the `.prior` file was changed the event is skipped, and the changed parameters are named.
