@@ -14,6 +14,7 @@
 - [Configuration](#configuration)
   - [The Prior File](#the-prior-file)
   - [The Camera File](#the-camera-file)
+  - [Starting from a Manual Fit](#starting-from-a-manual-fit)
   - [Advanced Configuration](#advanced-configuration)
 - [Output Description](#output-description)
 - [Programmatic Data Access](#programmatic-data-access)
@@ -41,6 +42,7 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 | `Observations.py` | Light curve and lag of the meteor, noise estimates, initial mass |
 | `Cameras.py` | `.camera` files, which choose the stations and their settings |
 | `Priors.py` | `.prior` and `.extraprior` files, prior transform |
+| `FitPriors.py` | Prior files made from a manual MetSim fit |
 | `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
 | `Nautilus.py` | Run and results of the nautilus sampler |
 | `Results.py` | Results restored from the backup file |
@@ -96,6 +98,8 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--output_dir` | Specifies the directory where results and logs will be saved. |
 | `--prior` | Path to the `.prior` configuration file. |
 | `--extraprior` | Path to an `.extraprior` file for advanced tuning (e.g., dust release, erosion heights). |
+| `--metsim_json` | Path to a JSON file saved by the MetSim GUI. The priors are made around this manual fit, see [Starting from a Manual Fit](#starting-from-a-manual-fit). |
+| `--fit_params` | Parameters to fit with `--metsim_json`, separated by commas. |
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
 | `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
@@ -180,7 +184,7 @@ The range of nautilus for the erosion model is from 12 meteors, half of which ne
 Both samplers give the same parameters and evidence within the scatter between runs. Compared with an independent calculation, the uncertainties of the parameters were within 8% for nautilus and within 20% for dynesty.
 
 * The checkpoint is the file ending with `_nautilus.h5`, and the priors of the run are saved next to it in a `.priors.json` file, and which data is fitted in a `.ground_frame` file. Keep the three files together.
-* The run can only be resumed or plotted with the same priors. If the `.prior` file was changed the event is skipped, and the changed parameters are named.
+* The run can only be resumed or plotted with the same priors. If the `.prior` file was changed the event is skipped, and the changed parameters are named. This is also checked for new dynesty runs, but not for the ones made before their priors were saved.
 * The plots, tables and the backup file are the same as for dynesty, except for the `_dynesty_runplot.png` which needs the live points of dynesty.
 * The plots of a run which is not finished are preliminary, and a note is added to the summary.
 * The checkpoint is written after every batch of simulations. If the computer is switched off while it is written, it can happen that the file cannot be read and a new run is needed, so copy it from time to time during very long runs.
@@ -196,7 +200,7 @@ The `.prior` file defines the range and distribution of parameters for the simul
 `Variable_Name, Min/Sigma/Alpha, Max/Mean/Mode, Option`
 
 * Lines starting with `#` are comments.
-* Numpy functions (e.g., `np.pi`) are supported in expressions, and you can also reference observation-based helper variables in expressions: h_beg (begin height, default=max(height)), h_end (end height, default=min(height)), h_peak (peak luminosity height), plus v_0/m_0/zc_0 (initial speed/mass/zenith-angle guesses) and n_lag0/n_lum0 (initial noise guesses for lag/lum)
+* Numpy functions (e.g., `np.pi`) are supported in expressions, and you can also reference observation-based helper variables in expressions: h_beg (begin height, default=max(height)), h_end (end height, default=min(height)), h_peak (peak luminosity height), plus v_0/m_0/zc_0 (initial speed/mass/zenith-angle guesses) and n_lag0/n_lum0 (initial noise guesses for lag/lum) and lum_max (peak observed luminosity, W). Expressions can have commas inside brackets, e.g. `np.maximum(n_lum0,10)`
 
 **Distribution Options:**
 * **(default)**: Uniform distribution between Min and Max.
@@ -285,6 +289,42 @@ The file `cameras/EMCCD_CAMO.camera` has the settings which are used by default 
 Samples MetSim cannot be run with get a likelihood of zero (`-inf` in the logarithm) and are not simulated: values which are not finite, a mass, density or speed which is not positive, a negative ablation or erosion coefficient, an entry angle at or below the horizon, a fragmentation entry with more than 100% of the mass, or a smallest grain mass larger than the largest one, also when one of the two is fixed. A sample is also rejected if the simulation takes more than 20 s, on Linux and macOS.
 
 A fixed value which is not physical stops the run at the start with a message, as no sample could be simulated with it. Any other error also stops the run, so that problems in the code are not hidden.
+
+### Starting from a Manual Fit
+If you have already fitted the event by hand in the MetSim GUI, the priors can be made from the saved JSON file:
+```
+python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE"
+```
+Every parameter gets a range around its value in the manual fit, including the parameters of every fragmentation entry:
+
+| Parameters | Range |
+| :--- | :--- |
+| Initial speed, zenith angle | normal distribution, 500 m/s and 0.01 rad |
+| Mass | 1/5 to 5 times the value |
+| Bulk densities | 1/2 to 2 times, 100 to 8000 kg/m^3 |
+| Ablation coefficients | 1/5 to 5 times |
+| Drag coefficients | 1/1.5 to 1.5 times |
+| Erosion coefficients, grain masses | 1/10 to 10 times |
+| Mass indices | +/- 0.5, 1 to 3 |
+| Heights | +/- 3 km, for the fragmentation entries only to the middle between two entries |
+| Mass percentage of a fragmentation entry | 1/2 to 2 times, up to 100% |
+
+The zenith angle, the drag coefficient of the main fragment and the grain density are fixed if they are not chosen, and so are the number of fragments and the values which are zero or empty in the manual fit. The other settings, e.g. the luminous efficiency model, are taken from the manual fit, with these exceptions:
+* The run always uses the tabulated atmosphere of the observations. Manual fits saved by older versions used a polynomial one, so their simulated light curve and lag are slightly different (up to about 0.5 mag and 500 m for the fireballs this was tested on).
+* The simulation is only stopped below 1 km/s, so that it covers the last observed points.
+
+Parameters which are equal in the manual fit stay equal: the density, the ablation and the erosion coefficient after the erosion change and the erosion coefficient of the disruption follow the main ones, and fragmentation entries at the same height stay together. They are only fitted separately if they are named in `--fit_params`, e.g. `erosion_rho_change` or `height_D0`. In the prior files this is written as the name of the other parameter in place of a value, e.g. `erosion_rho_change,rho,fix`.
+
+If the density decreases at the erosion change, the second density is fixed when the first one is fitted, as the sampler only allows a density which increases.
+
+A fireball with many fragmentation entries has too many parameters to fit all of them at once. Choose them with `--fit_params`, and the others are fixed to the manual fit:
+* `--fit_params m_init,v_init,rho` fits the mass, the speed and the density.
+* `--fit_params EF1` fits all parameters of the second `EF` entry. The entries are counted from 0 for every type.
+* `--fit_params height_EF0,mass_percent_EF0` fits only these two parameters.
+
+The noise of the lag and the light curve is always fitted. The priors are saved in the output folder as a `.prior` and an `.extraprior` file with the name of the JSON file. To change the ranges, edit copies of them and use them with `--prior` and `--extraprior`.
+
+At the start the manual fit is compared with the observations. The run does not use a light curve which was loaded into the GUI from a separate file, only the one in the trajectory file. There is a warning if they are different, and then only the lag should be fitted (`--fit_data lag`). An event is skipped if its trajectory file has no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
 
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).

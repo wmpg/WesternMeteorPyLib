@@ -24,6 +24,11 @@ from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensityTable, atmDens
 from wmpl.Utils.Pickling import loadPickle
 
 
+class NoLightCurveError(ValueError):
+    """ The trajectory has no light curve which can be used. """
+
+
+
 def meteorAbsMagnitudeToApparent(abs_mag, distance):
     """ Calculate apparent magnitude from absolute magnitude and distance.
 
@@ -496,6 +501,9 @@ class ObservationData:
             #   arrays, keeping the points without a magnitude (NaN) until the station clocks are aligned
             keep = (lum_data['absolute_magnitudes'] < 8) | np.isnan(lum_data['absolute_magnitudes'])
             lum_data = {key: lum_data[key][keep] for key in lum_data.keys()}
+
+        if not np.any(lum_data['absolute_magnitudes'] < 8):
+            raise NoLightCurveError("The trajectory has no light curve brighter than magnitude +8")
 
         # Compute the height step of every point between the frames of its station (in the order of time),
         #   before the points without a magnitude are removed, for the pick position adjustment below

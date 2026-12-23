@@ -34,7 +34,7 @@ except ImportError:
     DYNESTY_FOUND = False
 
 from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
-    leadingFragmentDescent, simulatedLengthsDynesty, logLikelihoodDynesty
+    leadingFragmentDescent, simulatedLengthsDynesty, resolveTiedValues, logLikelihoodDynesty
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE
 from wmpl.Dynesty.Results import RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants
@@ -1796,10 +1796,11 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         if variable in constjson_bestfit.__dict__.keys():
             constjson_bestfit.__dict__[variable] = best_guess[variables.index(variable)]
 
-    # do the same for the fixed values
+    # do the same for the fixed values, which can be tied to a sampled parameter
+    best_fit_values = resolveTiedValues(dict(zip(variables, best_guess), **fixed_values))
     for variable in fixed_values.keys():
         if variable in constjson_bestfit.__dict__.keys():
-            constjson_bestfit.__dict__[variable] = fixed_values[variable]
+            constjson_bestfit.__dict__[variable] = best_fit_values[variable]
             print(f"Fixed value for {variable}: {fixed_values[variable]}")
 
     def convertToSerializable(obj):

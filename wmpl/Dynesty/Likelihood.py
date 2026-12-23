@@ -135,6 +135,10 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
     # # Initial meteoroid height [m]
     # const_nominal.h_init = 180000
 
+    # Take the values of the parameters which are tied to another one
+    values = resolveTiedValues(dict(zip(var_names, parameter_guess), **fix_var))
+    fix_var = {var_name: values[var_name] for var_name in fix_var}
+
     # create a dictionary for var_names_frag and take the associated parameter_guess[i]
     var_dic_guess = {var_names: parameter_guess[i] for i, var_names in enumerate(var_names)}
     # print("var_dic_guess:", var_dic_guess)
@@ -265,43 +269,22 @@ def addFragToConst(const_nominal, var_frag_dic):
         height = frag_params.get("height", None)
         number = frag_params.get("number", None)
         mass_percent = frag_params.get("mass_percent", None)
-        sigma = frag_params.get("sigma", None)
-        gamma = frag_params.get("gamma", None)
-        erosion_coeff = frag_params.get("erosion_coeff", None)
-        grain_mass_min = frag_params.get("grain_mass_min", None)
-        grain_mass_max = frag_params.get("grain_mass_max", None)
-        mass_index = frag_params.get("mass_index", None)
 
-        val = frag_params.get("mass_index", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            mass_index = const_nominal.erosion_mass_index
-        else:
-            mass_index = val
-        val = frag_params.get("sigma", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            sigma = const_nominal.sigma
-        else:
-            sigma = val
-        val = frag_params.get("gamma", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            gamma = const_nominal.gamma
-        else:
-            gamma = val
-        val = frag_params.get("erosion_coeff", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            erosion_coeff = const_nominal.erosion_coeff
-        else:
-            erosion_coeff = val
-        val = frag_params.get("grain_mass_min", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            grain_mass_min = const_nominal.erosion_mass_min
-        else:
-            grain_mass_min = val
-        val = frag_params.get("grain_mass_max", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            grain_mass_max = const_nominal.erosion_mass_max
-        else:
-            grain_mass_max = val
+        # Take the values which are not given from the main fragment. The ones given as None are kept, for which
+        #   MetSim does not change the fragment.
+        inherited = {}
+        for param_name, main_name in (('sigma', 'sigma'), ('gamma', 'gamma'), \
+            ('erosion_coeff', 'erosion_coeff'), ('grain_mass_min', 'erosion_mass_min'), \
+            ('grain_mass_max', 'erosion_mass_max'), ('mass_index', 'erosion_mass_index')):
+
+            value = frag_params.get(param_name, np.nan)
+            if isinstance(value, float) and np.isnan(value):
+                value = getattr(const_nominal, main_name)
+            inherited[param_name] = value
+
+        sigma, gamma = inherited['sigma'], inherited['gamma']
+        erosion_coeff, mass_index = inherited['erosion_coeff'], inherited['mass_index']
+        grain_mass_min, grain_mass_max = inherited['grain_mass_min'], inherited['grain_mass_max']
 
         # check if number is not None
         if number is not None:
@@ -334,6 +317,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             mass_index=mass_index,
                                             parent=parent)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "A":
@@ -355,6 +339,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             grain_mass_max=None,
                                             mass_index=None)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "F":
@@ -373,6 +358,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             name=name,
                                             parent=parent)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "EF":
@@ -391,6 +377,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             name=name,
                                             parent=parent)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "D":
@@ -408,6 +395,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             mass_index=mass_index,
                                             parent=parent)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         else:
@@ -543,6 +531,22 @@ def splitFragmentationName(var_name):
 
 
 
+def resolveTiedValues(values):
+    """ Replace the fixed values given as the name of another parameter by the value of that parameter.
+
+    Arguments:
+        values: [dict] Values of all parameters, e.g. {'rho': 400, 'erosion_rho_change': 'rho'}.
+
+    Return:
+        [dict] Values of all parameters.
+    """
+
+    return {var_name: values[value] if isinstance(value, str) and (value in values) \
+        and (splitFragmentationName(var_name)[0] not in ('name', 'parent')) else value \
+        for var_name, value in values.items()}
+
+
+
 def isPhysicalValue(var_name, value):
     """ Check that MetSim can be run with the given value of a parameter.
 
@@ -597,15 +601,17 @@ def isPhysicalSample(sampled_values, fixed_values):
         return False
 
     # Check the grain masses of the main fragment and of every fragmentation entry
-    values = dict(fixed_values)
-    values.update(sampled_values)
+    values = resolveTiedValues(dict(fixed_values, **sampled_values))
     for var_name in sampled_values:
 
         name, entry = splitFragmentationName(var_name)
 
         for name_min, name_max in ORDERED_PARAMETERS:
-            if name in (name_min, name_max) and (name_min + entry in values) and (name_max + entry in values):
-                if values[name_min + entry] > values[name_max + entry]:
+            if name in (name_min, name_max):
+
+                # A value given as None is not changed by the entry
+                value_min, value_max = values.get(name_min + entry), values.get(name_max + entry)
+                if (value_min is not None) and (value_max is not None) and (value_min > value_max):
                     return False
 
     return True
