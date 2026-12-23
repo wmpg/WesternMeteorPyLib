@@ -10,6 +10,27 @@ from typing import Any, Iterator
 import numpy as np
 
 
+def priorVolumeFromWeights(logl, logwt):
+    """ Compute the prior volume above the likelihood of every sample from the weights of the samples.
+
+    Arguments:
+        logl: [ndarray] Logarithm of the likelihood, in increasing order.
+        logwt: [ndarray] Logarithm of the weight of every sample, not normalized.
+
+    Return:
+        [ndarray] Logarithm of the prior volume.
+    """
+
+    # Take no volume for the samples without a likelihood
+    log_volume = np.full(len(logl), -np.inf)
+    valid = np.isfinite(logl) & np.isfinite(logwt)
+    log_volume[valid] = logwt[valid] - logl[valid]
+
+    # Add up the volume from the highest likelihood
+    return np.logaddexp.accumulate(log_volume[::-1])[::-1]
+
+
+
 @dataclass
 class RestoredDynestyResults:
     """Small 'dynesty Results-like' wrapper."""
@@ -114,6 +135,10 @@ def restoreBackupDynesty(backup_file: str):
         eff=d.get("eff"),
         _summary_text=d.get("summary"),
     )
+
+    # Add the values which are needed for the trace plot
+    dynesty_res._extra['logvol'] = priorVolumeFromWeights(dynesty_res.logl, dynesty_res.logwt)
+    dynesty_res._extra['sampler'] = d.get('sampler', 'dynesty')
 
     bands = backup_small.get("bands", {})
     bands_lum = bands.get("lum", {})

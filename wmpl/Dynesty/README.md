@@ -39,6 +39,7 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 | `Observations.py` | Light curve and lag of the meteor, noise estimates, initial mass |
 | `Priors.py` | `.prior` and `.extraprior` files, prior transform |
 | `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
+| `Nautilus.py` | Run and results of the nautilus sampler |
 | `Results.py` | Results restored from the backup file |
 | `Plots.py` | Plots and tables of the results |
 
@@ -61,6 +62,11 @@ Install Dynesty in wmpl conda environment.
 pip install dynesty
 ```
 specific error with dynsty installation please check : https://dynesty.readthedocs.io/en/v3.0.0/index.html
+
+The nautilus sampler is optional and only needed for `--sampler nautilus`:
+```text
+pip install nautilus-sampler h5py
+```
 
 ---
 
@@ -93,6 +99,8 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
 | `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
+| `--sampler` | Sampler: `dynesty` (the default) or `nautilus`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
+| `--nlive` | Number of live points. By default 500 for dynesty (only used at the start of a new run) and 2000 for nautilus, where the same number has to be given again if a run is resumed. |
 | `-new` | Forces a new simulation in the output folder does not continue the dynesty simulation if interrupted. Prevents mixing data if a `.dynesty` file already exists (though separate folders are recommended). |
 | `-all` | Merges all available data from multiple cameras, only necessary if using EMCCD and CAMO narrow-field, wide-field data! By default the code will take lightcurve from EMCCD if not present it will combine CAMO narrow-field with wide-field data, while for the deceleration (lag) the code will take first CAMO narrow-field, then if not present EMCCD and if neither are present it will use CAMO wide-field. |
 | `-plot` | Generates plots based on the current state of the `.dynesty` file without running the simulation. Useful to make sure everything is loaded correctly and when .dynesty file is created to check on progress. |
@@ -138,6 +146,26 @@ python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_INPUT_FOLDER" -plot
 If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `.dynesty` file and resume the calculation.
 
 A `.dynesty` file can only be loaded with the version of dynesty it was made with. If it cannot be loaded, the results are taken from the `_posterior_backup.pkl.gz` file in the output folder if there is one, and otherwise the event is skipped with a message.
+
+### Choosing the Sampler
+[Nautilus](https://nautilus-sampler.readthedocs.io) (Lange 2023, MNRAS 525, 3181) finds the regions of high likelihood with neural networks and needs fewer simulations than dynesty. Use it with:
+```bash
+python -m wmpl.Dynesty.DynestyMetSim /path/to/input --output_dir /path/to/output --prior file.prior --sampler nautilus
+```
+
+The number of simulations needed for synthetic meteors with known parameters:
+
+| Model | Fitted parameters | nautilus | dynesty |
+|---|---|---|---|
+| Single body | 6 | 54 000 to 80 000 | 510 000 to 670 000 |
+| One erosion fragment | 11 | 64 000 to over 300 000 | 880 000 to 1 130 000 |
+
+Both samplers give the same parameters and evidence within the scatter between runs. Compared with an independent calculation, the uncertainties of the parameters were within 7% for nautilus and within 20% for dynesty.
+
+* The checkpoint is the file ending with `_nautilus.h5`, and the priors of the run are saved next to it in a `.priors.json` file. Keep both files together.
+* The run can only be resumed or plotted with the same priors. If the `.prior` file was changed the event is skipped, and the changed parameters are named.
+* The plots, tables and the backup file are the same as for dynesty, except for the `_dynesty_runplot.png` which needs the live points of dynesty.
+* Use separate output folders to compare the samplers, as the plots have the same names.
 
 ---
 

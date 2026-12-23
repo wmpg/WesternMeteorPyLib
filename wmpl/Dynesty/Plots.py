@@ -36,6 +36,7 @@ except ImportError:
 from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
     leadingFragmentDescent, simulatedLengthsDynesty, logLikelihoodDynesty
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE
+from wmpl.Dynesty.Results import RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
 from wmpl.Utils.Physics import calcRadiatedEnergy
@@ -1549,19 +1550,27 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     summary_str = summary_str.replace('None', '')
     # print the summary to screen
     print(summary_str)
-    try:
-        fig, axes = dyplot.runplot(dynesty_run_results,
-                                    label_kwargs={"fontsize": 15},  # Reduce axis label size
-                                    )
-        # save the figure
-        plt.savefig(output_folder +os.sep+ file_name +'_dynesty_runplot.png', 
-                    bbox_inches='tight',
-                    pad_inches=0.1,       # a little padding around the edge
-                    dpi=300)
-        plt.close(fig)
-    except Exception as e:
-        print(f"\nError generating dynesty runplot: {e}\nSkipping dynesty runplot generation, only possible when .dynesty is correctly read.\n")
-        
+
+    # The samples of nautilus have no live points, so there is no plot of the run
+    is_nautilus = isinstance(dynesty_run_results, RestoredDynestyResults) \
+        and (dynesty_run_results.get('sampler') == 'nautilus')
+
+    # Only connect the samples of the same live point in the trace plot if the live points are known
+    has_live_points = 'samples_id' in dynesty_run_results.keys()
+
+    if not is_nautilus:
+        try:
+            fig, axes = dyplot.runplot(dynesty_run_results, label_kwargs={'fontsize': 15})
+
+            # Save the figure
+            plt.savefig(os.path.join(output_folder, "{:s}_dynesty_runplot.png".format(file_name)), \
+                bbox_inches='tight', pad_inches=0.1, dpi=300)
+            plt.close(fig)
+
+        except Exception as e:
+            print("\nError generating dynesty runplot: {}\nSkipping dynesty runplot generation, only " \
+                "possible when .dynesty is correctly read.\n".format(e))
+
     variables = list(flags_dict.keys())
 
     # logwt = dynesty_run_results.logwt
@@ -2149,6 +2158,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                     "ncall": dynesty_run_results.ncall,
                     "eff": dynesty_run_results.eff,
                     "summary": dynesty_run_results.summary(),
+                    "sampler": 'nautilus' if is_nautilus else 'dynesty',
                     "variables": variables,
                     "flags_dict": flags_dict,
                     "fixed_values": fixed_values,
@@ -2471,7 +2481,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                                         title_kwargs={"fontsize": 15},  # Reduce title font size
                                         title_fmt='.2e',  # Scientific notation for titles
                                         truth_color='black', show_titles=True,
-                                        trace_cmap='viridis', connect=True,
+                                        trace_cmap='viridis', connect=has_live_points,
                                         connect_highlight=range(5))
             # # make a super title
             # fig.suptitle(f"Simulated Test case {file_name}", fontsize=16, fontweight='bold')  # Adjust y for better spacing
@@ -2483,7 +2493,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                                         title_kwargs={"fontsize": 15},  # Reduce title font size
                                         title_fmt='.2e',  # Scientific notation for titles
                                         show_titles=True,
-                                        trace_cmap='viridis', connect=True,
+                                        trace_cmap='viridis', connect=has_live_points,
                                         connect_highlight=range(5))
             # # make a super title
             # fig.suptitle(f"{file_name}", fontsize=16, fontweight='bold')  # Adjust y for better spacing

@@ -38,6 +38,8 @@ from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrate
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, isPhysicalValue, isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
+from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, nautilusFilePath, isNautilusFile, priorsRecordPath, \
+    checkPriorsOfTheRun, runNautilus, restoreNautilusResults
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
@@ -108,7 +110,7 @@ def jsonDefault(o):
 
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
-    fit_lag_time_offset=True, fit_data=None):
+    fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -130,6 +132,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             default.
         fit_data: [tuple of str] Data to fit, lum (light curve) and lag or one of them. None by default, which
             fits both, or the same data as before if an existing run is resumed or plotted.
+        sampler: [str] Sampler, dynesty or nautilus. None by default, which takes the sampler of an existing
+            run, and dynesty for a new one.
+        n_live: [int] Number of live points of a new run. None by default, which uses the one of the sampler.
 
     Return:
         None
@@ -138,6 +143,10 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
 
     if not DYNESTY_FOUND:
         print("Dynesty package not found. Install dynesty to use the Dynesty functions.")
+        return
+
+    if (sampler == 'nautilus') and (not NAUTILUS_FOUND):
+        print("Nautilus not found, install it with: pip install nautilus-sampler h5py")
         return
 
     # initlize cml_args
@@ -202,10 +211,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             dynesty_file, pickle_file, bounds, flags_dict, fixed_values = dynesty_info
             obs_data = finder.obsInstance(base_name)
 
-            # Take the fitted data of an existing run, which cannot be changed
-            existing_file = os.path.join(out_folder, os.path.basename(dynesty_file))
-            if not os.path.isfile(existing_file):
-                existing_file = dynesty_file
+            # Take the checkpoint of the sampler and the fitted data of an existing run
+            dynesty_file, existing_file = selectRunFile(dynesty_file, out_folder, sampler, resume)
             run_fit_data = readFittedData(existing_file)
 
             if (run_fit_data is not None) and (fit_data is not None) and (run_fit_data != fit_data):
@@ -217,6 +224,14 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             bounds, flags_dict, fixed_values = removeUnusedNoise(bounds, flags_dict, fixed_values, \
                 obs_data.fit_data)
             print("Fitted data:", ", ".join(obs_data.fit_data))
+
+            # The priors of an existing nautilus run cannot be changed
+            if isNautilusFile(existing_file) and os.path.isfile(existing_file):
+                try:
+                    checkPriorsOfTheRun(existing_file, bounds, flags_dict, fixed_values)
+                except ValueError as e:
+                    print("Skipping {:s}: {}. Use the -new option to start a new run.".format(base_name, e))
+                    continue
 
             obs_data.file_name = pickle_file # update the file name in the observation data object
 
@@ -268,7 +283,7 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                 start_time = time.time()
                 # Run dynesty
                 try:
-                    dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, cml_args.cores, output_folder=out_folder, base_name=base_name, log_file_path=log_file_path, pool_MPI=pool_MPI, save_backup=save_backup)
+                    dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, cml_args.cores, output_folder=out_folder, base_name=base_name, log_file_path=log_file_path, pool_MPI=pool_MPI, save_backup=save_backup, n_live=n_live)
                 except Exception as e:
                     # Open the file in append mode and write the error message
                     with open(log_file_path, "a") as log_file:
@@ -276,7 +291,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                     print(f"\nError encountered in dynestsy run: {e}\n")
                     # now try and plot the dynesty file results
                     restored_run = restoreRunResults(dynesty_file, os.path.join(out_folder, \
-                        "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path)
+                        "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path, bounds, flags_dict, \
+                        fixed_values)
 
                     if restored_run is not None:
                         dsampler_results, ground_frame, restored_file = restored_run
@@ -317,7 +333,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                 print("Only plotting requested. Skipping dynesty run.")
 
                 restored_run = restoreRunResults(dynesty_file, os.path.join(out_folder, \
-                    "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path)
+                    "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path, bounds, flags_dict, \
+                    fixed_values)
 
                 if restored_run is None:
                     print("The results of {:s} could not be loaded, skipping the plots".format(base_name))
@@ -383,6 +400,10 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
         # Copy the ground-frame marker with the checkpoint
         if os.path.isfile(groundFrameMarkerPath(dynesty_file)):
             shutil.copy(groundFrameMarkerPath(dynesty_file), out_folder)
+
+        # Copy the priors of a nautilus run with the checkpoint
+        if os.path.isfile(priorsRecordPath(dynesty_file)):
+            shutil.copy(priorsRecordPath(dynesty_file), out_folder)
 
     if os.path.isfile(report_txt):
         # copy the report file to the output folder if not already there
@@ -1003,13 +1024,64 @@ def readFittedData(dynesty_file):
 
 
 
-def restoreRunResults(dynesty_file, backup_file, log_file_path):
+def selectRunFile(dynesty_file, out_folder, sampler=None, resume=True):
+    """ Select the checkpoint file of the sampler.
+
+    Arguments:
+        dynesty_file: [str] Path to the dynesty checkpoint file of the event.
+        out_folder: [str] Path to the output folder, where the checkpoint is if the run was started before.
+
+    Keyword arguments:
+        sampler: [str] Sampler, dynesty or nautilus. None by default, which takes the sampler of an existing
+            run, and dynesty for a new one.
+        resume: [bool] Resume an existing nautilus run instead of starting a new one. True by default.
+
+    Return:
+        run_file, existing_file: [tuple of str] Path to the checkpoint of the sampler, and the path where it
+            already exists, which can be in the output folder.
+    """
+
+    def _findExisting(run_file):
+        out_file = os.path.join(out_folder, os.path.basename(run_file))
+        return out_file if os.path.isfile(out_file) else run_file
+
+
+    nautilus_file = nautilusFilePath(dynesty_file)
+
+    # Take the sampler of the existing run
+    if sampler is None:
+        only_nautilus = os.path.isfile(_findExisting(nautilus_file)) \
+            and (not os.path.isfile(_findExisting(dynesty_file)))
+        sampler = 'nautilus' if only_nautilus else 'dynesty'
+
+    if sampler == 'dynesty':
+        return dynesty_file, _findExisting(dynesty_file)
+
+    # Number the new runs in the same way as the ones of dynesty
+    if not resume:
+        base_path = os.path.splitext(dynesty_file)[0]
+        counter = 1
+        while os.path.isfile(_findExisting(nautilus_file)):
+            nautilus_file = nautilusFilePath("{:s}_n{:d}.dynesty".format(base_path, counter))
+            counter += 1
+
+    return nautilus_file, _findExisting(nautilus_file)
+
+
+
+def restoreRunResults(dynesty_file, backup_file, log_file_path, bounds=None, flags_dict=None, \
+    fixed_values=None):
     """ Load the results of a run from its checkpoint, or from the backup if the checkpoint cannot be read.
 
     Arguments:
         dynesty_file: [str] Path to the dynesty checkpoint file.
         backup_file: [str] Path to the backup file, which does not have to exist.
         log_file_path: [str] Path to the log file, to which the errors are added.
+
+    Keyword arguments:
+        bounds: [list] Bounds of the sampled parameters, only needed for nautilus. None by default.
+        flags_dict: [dict] Flags of the sampled parameters, only needed for nautilus. None by default.
+        fixed_values: [dict] Values of the fixed parameters, only needed for nautilus. None by default.
 
     Return:
         [tuple] Results of the run, True if it was simulated relative to the ground, and the path of the file
@@ -1023,12 +1095,18 @@ def restoreRunResults(dynesty_file, backup_file, log_file_path):
 
 
     try:
-        results = dynesty.DynamicNestedSampler.restore(dynesty_file).results
+        if isNautilusFile(dynesty_file):
+            results = restoreNautilusResults(dynesty_file, bounds, flags_dict, fixed_values)
+        else:
+            results = dynesty.DynamicNestedSampler.restore(dynesty_file).results
+
         return results, os.path.isfile(groundFrameMarkerPath(dynesty_file)), dynesty_file
 
     except Exception as e:
-        _logError("Error loading the dynesty file: {}\nNote: a .dynesty file can only be loaded with the " \
-            "version of dynesty it was made with, the installed one is {:s}.".format(e, dynesty.__version__))
+        _logError("Error loading the results of the run: {}".format(e))
+        if not isNautilusFile(dynesty_file):
+            _logError("Note: a .dynesty file can only be loaded with the version of dynesty it was made " \
+                "with, the installed one is {:s}.".format(dynesty.__version__))
 
     if not os.path.isfile(backup_file):
         _logError("No backup dynesty file found at: {:s}".format(backup_file))
@@ -1069,8 +1147,8 @@ def replayInTheFrameOfTheRun(obs_data, ground_frame, source):
 
 
 def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_core=1, output_folder="", 
-                    base_name="",log_file_path="", pool_MPI=None, save_backup=True):
-    """ Main function to run the Dynesty nested sampling.
+                    base_name="",log_file_path="", pool_MPI=None, save_backup=True, n_live=None):
+    """ Main function to run the nested sampling with dynesty, or with nautilus for a nautilus checkpoint.
 
     Arguments:
         dynesty_file: [str] Path to the Dynesty checkpoint file.
@@ -1085,13 +1163,15 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         file_name: [str] Base name of the file (used for logging/naming). Empty string by default.
         log_file_path: [str] Full path to the log file. Empty string by default.
         pool_MPI: [object] MPI pool object for parallel execution. None by default.
+        save_backup: [bool] Save a backup of the results. True by default.
+        n_live: [int] Number of live points of a new run. None by default, which uses the one of the sampler.
 
     Return:
         None
 
     """
 
-    print("Starting dynesty run...")
+    print("Starting {:s} run...".format('nautilus' if isNautilusFile(dynesty_file) else 'dynesty'))
 
     # Stop if no sample could be simulated with the fixed values
     checkFixedValues(fixed_values)
@@ -1146,8 +1226,14 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         # e.g. check if dynesty_file exists, remove old logs, etc.
         pass
 
+    # Start or resume a run with nautilus
+    if isNautilusFile(dynesty_file):
+        print("Resuming previous run:" if os.path.exists(dynesty_file) else "Starting new run:")
+        results = runNautilus(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_core=n_core, \
+            pool_MPI=pool_MPI, n_live=n_live)
+
     # If using MPI, set up the dynamic sampler with the pool
-    if pool_MPI is not None:
+    elif pool_MPI is not None:
         print("Using MPI for parallelization of multiple nodes")
         # =============== MPI branch ==================
 
@@ -1162,7 +1248,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
                                                     ptform_args=(bounds, flags_dict),
                                                     sample='rslice', # nlive=1000,
                                                     pool = pool_MPI)
-            dsampler.run_nested(print_progress=True, checkpoint_file=dynesty_file)
+            dsampler.run_nested(print_progress=True, checkpoint_file=dynesty_file, nlive_init=n_live)
             # dlogz_init=0.001,
         else:
             print("Resuming previous run:")
@@ -1190,7 +1276,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
                                                         pool.prior_transform, ndim,
                                                         sample='rslice', # nlive=1000,
                                                         pool = pool)
-                dsampler.run_nested(print_progress=True, checkpoint_file=dynesty_file) #  dlogz_init=0.001,
+                dsampler.run_nested(print_progress=True, checkpoint_file=dynesty_file, nlive_init=n_live) #  dlogz_init=0.001,
 
         else:
             print("Resuming previous run:")
@@ -1204,16 +1290,21 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
                                                                 pool = pool)
                 dsampler.run_nested(resume=True, print_progress=True, checkpoint_file=dynesty_file) # dlogz_init=0.001,
 
-    print('SUCCESS: dynesty results ready!\n')
+    if not isNautilusFile(dynesty_file):
+        results = dsampler.results
+
+    print("SUCCESS: results ready!\n")
 
     # check if output_folder is different from the dynesty_file folder
     if output_folder != os.path.dirname(dynesty_file):
         print("Copying dynesty file to output folder...")
         shutil.copy(dynesty_file, output_folder)
         shutil.copy(marker_file, output_folder)
+        if isNautilusFile(dynesty_file):
+            shutil.copy(priorsRecordPath(dynesty_file), output_folder)
         print("dynesty file copied to:", output_folder)
     
-    plotDynestyResults(dsampler.results, obs_data, flags_dict, fixed_values, output_folder, base_name, log_file_path, n_core, save_backup=save_backup, finish_run=True)
+    plotDynestyResults(results, obs_data, flags_dict, fixed_values, output_folder, base_name, log_file_path, n_core, save_backup=save_backup, finish_run=True)
 
 
 
@@ -1277,6 +1368,13 @@ if __name__ == "__main__":
         help="Data to fit: lum (light curve), lag, or lum,lag. Both by default, and the same as before if " \
         "an existing run is resumed or plotted.")
 
+    arg_parser.add_argument('--sampler', metavar='SAMPLER', type=str, choices=('dynesty', 'nautilus'), \
+        default=None, help="Sampler, dynesty or nautilus. The sampler of an existing run by default, and " \
+        "dynesty for a new one.")
+
+    arg_parser.add_argument('--nlive', metavar='N_LIVE', type=int, default=None,
+        help="Number of live points of a new run. By default 500 for dynesty and 2000 for nautilus.")
+
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
 
@@ -1295,6 +1393,7 @@ if __name__ == "__main__":
 
     setupDirAndRunDynesty(cml_args.input_dir, output_dir=cml_args.output_dir, prior=cml_args.prior, resume=cml_args.new_dynesty, use_all_cameras=cml_args.all_cameras, only_plot=cml_args.only_plot, cores=cml_args.cores, pick_position=cml_args.pick_pos, extraprior_file=cml_args.extraprior, save_backup=cml_args.save_backup, \
         fit_lag_time_offset=cml_args.fit_lag_time_offset, \
-        fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)))
+        fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)), \
+        sampler=cml_args.sampler, n_live=cml_args.nlive)
 
     print("\nDONE: Completed processing of all files in the input directory.\n")
