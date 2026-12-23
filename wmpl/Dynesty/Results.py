@@ -21,9 +21,9 @@ def priorVolumeFromWeights(logl, logwt):
         [ndarray] Logarithm of the prior volume.
     """
 
-    # Take no volume for the samples without a likelihood
+    # Take no volume for the samples without a likelihood, which is -1e300 in dynesty
     log_volume = np.full(len(logl), -np.inf)
-    valid = np.isfinite(logl) & np.isfinite(logwt)
+    valid = (np.asarray(logl) > -1e200) & np.isfinite(logwt)
     log_volume[valid] = logwt[valid] - logl[valid]
 
     # Add up the volume from the highest likelihood

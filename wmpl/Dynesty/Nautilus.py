@@ -8,10 +8,15 @@ from __future__ import print_function, division, absolute_import
 
 import json
 import os
+import shutil
+import tempfile
+import time
 
 import numpy as np
 
+# The checkpoints need h5py, which is not installed with nautilus
 try:
+    import h5py
     import nautilus
     NAUTILUS_FOUND = True
 except ImportError:
@@ -31,6 +36,12 @@ NAUTILUS_SUFFIX = '_nautilus.h5'
 
 # Timeout of a simulation in seconds
 SIMULATION_TIMEOUT = 20
+
+# Number of live points
+N_LIVE = 2000
+
+# Number of effective samples at which a run is finished
+N_EFFECTIVE = 10000
 
 
 
@@ -100,6 +111,28 @@ def describePriors(bounds, flags_dict, fixed_values):
 
 
 
+def sameValues(value1, value2):
+    """ Check if two priors are the same. The numbers computed from the observations can have different last
+        digits on another computer.
+
+    Arguments:
+        value1: [list, str, float or None] Prior, or a part of it.
+        value2: [list, str, float or None] Prior, or a part of it.
+
+    Return:
+        [bool] True if the priors are the same, where NaN is equal to NaN.
+    """
+
+    if isinstance(value1, (list, tuple)) and isinstance(value2, (list, tuple)):
+        return (len(value1) == len(value2)) and all([sameValues(*values) for values in zip(value1, value2)])
+
+    if isinstance(value1, float) and isinstance(value2, float):
+        return bool(np.isclose(value1, value2, rtol=1e-6, atol=0, equal_nan=True))
+
+    return value1 == value2
+
+
+
 def checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, fixed_values):
     """ Check that an existing run was made with the given priors. The checkpoint has the samples in the unit
         cube, so other priors would give wrong parameters without an error.
@@ -121,13 +154,15 @@ def checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, fixed_values):
 
     priors = describePriors(bounds, flags_dict, fixed_values)
 
-    # Find the parameters which are different, where a fixed NaN is equal to a NaN
+    # Find the parameters which are different
     different = []
     run_sampled = {name: [bound, flags] for name, bound, flags in run_priors['sampled']}
     sampled = {name: [bound, flags] for name, bound, flags in priors['sampled']}
     for run_values, values in ((run_sampled, sampled), (run_priors['fixed'], priors['fixed'])):
         for var_name in sorted(set(run_values) | set(values)):
-            if repr(run_values.get(var_name)) != repr(values.get(var_name)):
+            if (var_name not in run_values) or (var_name not in values) \
+                or (not sameValues(run_values[var_name], values[var_name])):
+
                 different.append(var_name)
 
     if different:
@@ -153,7 +188,7 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
 
     Keyword arguments:
         pool: [int or object] Number of processes, or an MPI pool. None by default, which uses one process.
-        n_live: [int] Number of live points. None by default, which uses the 2000 of nautilus.
+        n_live: [int] Number of live points of a new run. None by default, which uses 2000.
         seed: [int] Seed of the random numbers. None by default.
 
     Return:
@@ -163,19 +198,31 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
     if not NAUTILUS_FOUND:
         raise ImportError(NAUTILUS_MISSING)
 
+    if len(flags_dict) < 2:
+        raise ValueError("Nautilus needs at least 2 sampled parameters, use dynesty with '--sampler dynesty'")
+
     if os.path.isfile(nautilus_file):
         checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, fixed_values)
-    else:
-        with open(priorsRecordPath(nautilus_file), 'w') as f:
-            json.dump(describePriors(bounds, flags_dict, fixed_values), f, indent=4)
 
-    options = {} if n_live is None else {'n_live': n_live}
+        # Keep the number of live points of the run
+        with open(priorsRecordPath(nautilus_file)) as f:
+            run_n_live = json.load(f).get('n_live', n_live or N_LIVE)
+
+        if (n_live is not None) and (n_live != run_n_live):
+            print("NOTE: The run is continued with its {:d} live points, not {:d}".format(run_n_live, n_live))
+
+        n_live = run_n_live
+
+    else:
+        n_live = n_live or N_LIVE
+        with open(priorsRecordPath(nautilus_file), 'w') as f:
+            json.dump(dict(describePriors(bounds, flags_dict, fixed_values), n_live=n_live), f, indent=4)
 
     return nautilus.Sampler(priorDynesty, logLikelihoodDynesty, n_dim=len(flags_dict), \
         prior_kwargs={'bounds': bounds, 'flags_dict': flags_dict}, \
         likelihood_kwargs={'obs_metsim_obj': obs_data, 'flags_dict': flags_dict, 'fix_var': fixed_values, \
             'timeout': SIMULATION_TIMEOUT}, \
-        pool=pool, seed=seed, filepath=nautilus_file, resume=True, **options)
+        pool=pool, seed=seed, filepath=nautilus_file, resume=True, n_live=n_live)
 
 
 
@@ -193,7 +240,7 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
     Keyword arguments:
         n_core: [int] Number of processes. 1 by default.
         pool_MPI: [object] MPI pool. None by default.
-        n_live: [int] Number of live points. None by default, which uses the 2000 of nautilus.
+        n_live: [int] Number of live points of a new run. None by default, which uses 2000.
         seed: [int] Seed of the random numbers. None by default.
         verbose: [bool] Print the progress. True by default.
 
@@ -206,12 +253,12 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
 
     # Draw new samples in the final regions, as the ones which were used to find the regions are biased
     try:
-        sampler.run(discard_exploration=True, verbose=verbose)
+        sampler.run(n_eff=N_EFFECTIVE, discard_exploration=True, verbose=verbose)
 
-    # Close the processes started by nautilus
+    # Stop the processes started by nautilus, without waiting for simulations which were interrupted
     finally:
         if (pool_MPI is None) and (sampler.pool_l is not None):
-            sampler.pool_l.pool.close()
+            sampler.pool_l.pool.terminate()
             sampler.pool_l.pool.join()
 
     return nautilusToResults(sampler)
@@ -227,6 +274,11 @@ def nautilusToResults(sampler):
     Return:
         [RestoredDynestyResults] Results in the format of dynesty, sorted by the likelihood.
     """
+
+    # Use the samples of the search until there are new ones in all regions, as the first new samples are only
+    #   from the regions of low likelihood
+    if sampler.explored and np.any(sampler.shell_n == 0):
+        sampler.discard_exploration = False
 
     samples, log_weights, log_likelihoods = sampler.posterior()
 
@@ -251,6 +303,9 @@ def nautilusToResults(sampler):
         "logz: {:.3f} +/- {:.3f}\n".format(len(samples), n_calls, 100*n_eff/max(n_calls, 1), n_eff, \
         log_evidence, logz_err)
 
+    if (not sampler.explored) or (n_eff < N_EFFECTIVE):
+        summary += "NOTE: The run is not finished, the results are preliminary\n"
+
     return RestoredDynestyResults(samples=np.array(samples, dtype=float), logl=log_likelihoods, logwt=logwt, \
         logz=logz, logzerr=np.full(len(logz), logz_err), niter=len(samples), ncall=n_calls, \
         eff=100*n_eff/max(n_calls, 1), _summary_text=summary, \
@@ -260,7 +315,8 @@ def nautilusToResults(sampler):
 
 
 def restoreNautilusResults(nautilus_file, bounds, flags_dict, fixed_values):
-    """ Load the results of a nautilus run without running simulations.
+    """ Load the results of a nautilus run without running simulations. A copy of the checkpoint is read, as
+        the run would stop if it cannot write to the checkpoint because another process reads it.
 
     Arguments:
         nautilus_file: [str] Path to the nautilus checkpoint file.
@@ -272,4 +328,24 @@ def restoreNautilusResults(nautilus_file, bounds, flags_dict, fixed_values):
         [RestoredDynestyResults] Results in the format of dynesty.
     """
 
-    return nautilusToResults(makeNautilusSampler(nautilus_file, None, bounds, flags_dict, fixed_values))
+    n_tries = 3
+    for i in range(n_tries):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for file_path in (nautilus_file, priorsRecordPath(nautilus_file)):
+                if os.path.isfile(file_path):
+                    shutil.copy(file_path, temp_dir)
+
+            temp_file = os.path.join(temp_dir, os.path.basename(nautilus_file))
+            if not os.path.isfile(temp_file):
+                raise FileNotFoundError("{:s} not found".format(nautilus_file))
+
+            # Copy the file again if it was being written
+            try:
+                return nautilusToResults(makeNautilusSampler(temp_file, None, bounds, flags_dict, \
+                    fixed_values))
+
+            except (OSError, KeyError):
+                if i == n_tries - 1:
+                    raise
+
+        time.sleep(1)

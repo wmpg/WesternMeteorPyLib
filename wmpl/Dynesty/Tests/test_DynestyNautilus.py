@@ -8,7 +8,12 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import json
 import os
+import signal
+import subprocess
+import sys
+import time
 from unittest.mock import patch
 
 import numpy as np
@@ -16,6 +21,7 @@ import pytest
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 import wmpl.Dynesty.Nautilus as Nautilus
+import wmpl.Dynesty.Plots as Plots
 from wmpl.Dynesty.Results import priorVolumeFromWeights
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE
 
@@ -79,6 +85,120 @@ def testPriorVolumeFromWeights():
 
     assert np.allclose(np.exp(priorVolumeFromWeights(logl, logwt)), [1.0, 1.0, 0.5, 0.2])
 
+    # Dynesty has -1e300 instead of -inf
+    logl[0] = -1e300
+    logwt[0] = logl[0]
+    assert np.allclose(np.exp(priorVolumeFromWeights(logl, logwt)), [1.0, 1.0, 0.5, 0.2])
+
+
+
+def testUnfinishedRun(tmp_path):
+    """ Check that a run interrupted after the search still has the right posterior, and that it can be loaded
+        while another process has the checkpoint open, which does not change the checkpoint.
+    """
+
+    nautilus = pytest.importorskip('nautilus')
+
+    nautilus_file = str(tmp_path/'event_nautilus.h5')
+    original_run = nautilus.Sampler.run
+
+    def runTheSearch(sampler, **kwargs):
+        """ Stop the run when the search ends, and continue it with a few samples. """
+
+        kwargs.update(n_eff=0, n_shell=0)
+        original_run(sampler, **kwargs)
+        kwargs.update(n_eff=Nautilus.N_EFFECTIVE, n_like_max=sampler.n_like + 1)
+        original_run(sampler, **kwargs)
+
+        # There are regions without a new sample
+        assert sampler.explored
+        assert np.any(sampler.shell_n == 0)
+
+
+    with patch.object(Nautilus, 'logLikelihoodDynesty', gaussianLogLikelihood), \
+        patch.object(nautilus.Sampler, 'run', runTheSearch):
+
+        Nautilus.runNautilus(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=500, seed=1, verbose=False)
+
+    with open(nautilus_file, 'rb') as f:
+        checkpoint = f.read()
+
+    # Load the results while the run writes to the checkpoint
+    with Nautilus.h5py.File(nautilus_file, 'r+'):
+        results = Nautilus.restoreNautilusResults(nautilus_file, BOUNDS, FLAGS, {})
+
+    with open(nautilus_file, 'rb') as f:
+        assert f.read() == checkpoint
+
+    mean = results.importance_weights().dot(results.samples)
+    assert np.allclose(mean, [1800, -5.2], rtol=0, atol=[10.0, 0.01])
+    assert np.isclose(results.logz[-1], np.log(2*np.pi*50*0.05/(2000*2)), rtol=0, atol=0.2)
+    assert "not finished" in results.summary()
+
+
+
+def slowLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+    """ Take 0.3 s for every sample, and make the file given as the observations at the start. """
+
+    with open(obs_metsim_obj, 'w'):
+        pass
+
+    time.sleep(0.3)
+
+    return 0.0
+
+
+
+@pytest.mark.skipif(os.name == 'nt', reason="the signals are different on Windows")
+def testInterruptedRunStops(tmp_path):
+    """ Check that a run with several processes ends when it is interrupted once with Ctrl-C. """
+
+    pytest.importorskip('nautilus')
+
+    started_file = str(tmp_path/'started')
+    code = "\n".join([
+        "import wmpl.Dynesty.Nautilus as Nautilus",
+        "import wmpl.Dynesty.Tests.test_DynestyNautilus as T",
+        "Nautilus.logLikelihoodDynesty = T.slowLogLikelihood",
+        "Nautilus.runNautilus({!r}, {!r}, T.BOUNDS, T.FLAGS, {{}}, n_core=3, verbose=False)".format( \
+            str(tmp_path/'event_nautilus.h5'), started_file),
+        ])
+
+    # Start the run in its own process group, so that the test is not interrupted
+    process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, \
+        stderr=subprocess.DEVNULL, start_new_session=True)
+
+    try:
+        # Wait for the first simulations
+        for _ in range(600):
+            if os.path.isfile(started_file) or (process.poll() is not None):
+                break
+            time.sleep(0.1)
+
+        assert process.poll() is None
+        time.sleep(0.5)
+
+        # Interrupt all processes of the run as Ctrl-C does
+        os.killpg(process.pid, signal.SIGINT)
+        assert process.wait(timeout=20) != 0
+
+    # Stop all processes if the run hangs
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
+
+def testPriorsOfTheRunAreNotPlotted(tmp_path):
+    """ Check that the file with the priors is not simulated as a MetSim solution. """
+
+    (tmp_path/'event_nautilus.h5.priors.json').write_text("{}")
+
+    with patch.object(Plots, 'loadConstants', side_effect=AssertionError("loaded")) as load:
+        Plots.plotJSONDataVsObs(None, str(tmp_path))
+        assert not load.called
+
 
 
 def testRunKeepsItsPriors(tmp_path):
@@ -111,9 +231,9 @@ def testRunKeepsItsPriors(tmp_path):
 
 
 
-def testSamplerOfTheRunIsSelected(tmp_path):
-    """ Check that an existing run is found in both folders, that nautilus is the default, that a dynesty
-        run is continued with dynesty, and that a new run of nautilus gets a new name.
+def testRunIsSelected(tmp_path):
+    """ Check that the last run is found in both folders, that nautilus is the default for a new run, and that
+        every new run gets a new number.
     """
 
     in_folder = tmp_path/'in'
@@ -121,34 +241,97 @@ def testSamplerOfTheRunIsSelected(tmp_path):
     in_folder.mkdir()
     out_folder.mkdir()
 
-    dynesty_file = str(in_folder/'event.dynesty')
-    nautilus_file = str(in_folder/'event_nautilus.h5')
+    def _select(**kwargs):
+        run_file, existing_file, run_suffix = DynestyMetSim.selectRunFile(str(in_folder/'event.dynesty'), \
+            str(out_folder), **kwargs)
 
-    assert DynestyMetSim.selectRunFile(dynesty_file, str(out_folder)) == (nautilus_file, nautilus_file)
-    assert DynestyMetSim.selectRunFile(dynesty_file, str(out_folder), sampler='dynesty') == \
-        (dynesty_file, dynesty_file)
+        assert os.path.dirname(run_file) == str(in_folder)
+        assert os.path.basename(existing_file) == os.path.basename(run_file)
 
-    # Only a dynesty run exists, in the output folder
-    out_dynesty_file = out_folder/'event.dynesty'
-    out_dynesty_file.write_text("")
-    assert DynestyMetSim.selectRunFile(dynesty_file, str(out_folder)) == (dynesty_file, str(out_dynesty_file))
-    assert DynestyMetSim.selectRunFile(dynesty_file, str(out_folder), resume=False)[0] == nautilus_file
-    out_dynesty_file.unlink()
+        # Return the folder of the existing file too
+        folder = os.path.basename(os.path.dirname(existing_file)) if os.path.isfile(existing_file) else None
+        return os.path.basename(run_file), folder, run_suffix
 
-    # Only a nautilus run exists, in the output folder
-    out_file = out_folder/'event_nautilus.h5'
-    out_file.write_text("")
-    assert DynestyMetSim.selectRunFile(dynesty_file, str(out_folder)) == (nautilus_file, str(out_file))
-    assert DynestyMetSim.selectRunFile(dynesty_file, str(out_folder), sampler='dynesty')[0] == dynesty_file
 
-    # Start a new run next to it
-    run_file, _ = DynestyMetSim.selectRunFile(dynesty_file, str(out_folder), sampler='nautilus', resume=False)
-    assert os.path.basename(run_file) == 'event_n1_nautilus.h5'
+    assert _select() == ('event_nautilus.h5', None, "")
+    assert _select(resume=False) == ('event_nautilus.h5', None, "")
+    assert _select(sampler='dynesty') == ('event.dynesty', None, "")
 
-    # Both runs exist
-    out_dynesty_file.write_text("")
-    assert DynestyMetSim.selectRunFile(dynesty_file, str(out_folder))[0] == nautilus_file
-    assert DynestyMetSim.selectRunFile(dynesty_file, str(out_folder), sampler='dynesty')[0] == dynesty_file
+    # The files of other events are not runs of this one
+    for name in ('event_2_nautilus.h5', 'event_n1x.dynesty', 'event.dynesty.ground_frame', \
+        'event_nautilus.h5.priors.json', 'other_event.dynesty'):
+
+        (out_folder/name).write_text("")
+    assert _select(resume=False) == ('event_nautilus.h5', None, "")
+
+    # Only a dynesty run exists, a run with nautilus is a new one
+    (in_folder/'event.dynesty').write_text("")
+    assert _select() == ('event.dynesty', 'in', "")
+    assert _select(sampler='nautilus') == ('event_n1_nautilus.h5', None, "_n1")
+    assert _select(resume=False) == ('event_n1_nautilus.h5', None, "_n1")
+
+    # The new run is resumed after it was started
+    (out_folder/'event_n1_nautilus.h5').write_text("")
+    assert _select() == ('event_n1_nautilus.h5', 'out', "_n1")
+    assert _select(sampler='dynesty') == ('event.dynesty', 'in', "")
+    assert _select(sampler='dynesty', resume=False) == ('event_n2.dynesty', None, "_n2")
+
+    # The numbers are not compared as text
+    (out_folder/'event_n10.dynesty').write_text("")
+    (out_folder/'event_n9_nautilus.h5').write_text("")
+    assert _select() == ('event_n10.dynesty', 'out', "_n10")
+    assert _select(sampler='nautilus') == ('event_n9_nautilus.h5', 'out', "_n9")
+    assert _select(resume=False) == ('event_n11_nautilus.h5', None, "_n11")
+
+    # Nautilus is taken if both runs have the same number
+    (out_folder/'event_n10_nautilus.h5').write_text("")
+    assert _select() == ('event_n10_nautilus.h5', 'out', "_n10")
+
+
+
+def testPriorsOnAnotherComputer(tmp_path):
+    """ Check that a run can be loaded if the last digits of the priors are different, but not if a prior was
+        changed, and that a nautilus run without the marker file is relative to the ground.
+    """
+
+    nautilus_file = str(tmp_path/'event_nautilus.h5')
+    fixed_values = {'noise_lum': np.nan, 'rho': 1000.0}
+    with open(Nautilus.priorsRecordPath(nautilus_file), 'w') as f:
+        json.dump(Nautilus.describePriors(BOUNDS, FLAGS, fixed_values), f)
+
+    new_bounds = [(low*(1 + 1e-14), high*(1 - 1e-14)) for low, high in BOUNDS]
+    Nautilus.checkPriorsOfTheRun(nautilus_file, new_bounds, FLAGS, dict(fixed_values, rho=1000.0 + 1e-10))
+
+    with pytest.raises(ValueError, match="rho"):
+        Nautilus.checkPriorsOfTheRun(nautilus_file, BOUNDS, FLAGS, dict(fixed_values, rho=1000.1))
+
+    with pytest.raises(ValueError, match="noise_lum"):
+        Nautilus.checkPriorsOfTheRun(nautilus_file, BOUNDS, FLAGS, dict(fixed_values, noise_lum=1.0))
+
+    with pytest.raises(ValueError, match="sigma"):
+        Nautilus.checkPriorsOfTheRun(nautilus_file, BOUNDS, FLAGS, dict(fixed_values, sigma=np.nan))
+
+    with patch.object(DynestyMetSim, 'restoreNautilusResults', return_value='results'):
+        assert DynestyMetSim.restoreRunResults(nautilus_file, "", "") == ('results', True, nautilus_file)
+
+
+
+def testLivePointsOfTheRun(tmp_path, capsys):
+    """ Check that a resumed run keeps its number of live points. """
+
+    pytest.importorskip('nautilus')
+
+    nautilus_file = str(tmp_path/'event_nautilus.h5')
+    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}).n_live == Nautilus.N_LIVE
+
+    with patch.object(Nautilus, 'logLikelihoodDynesty', gaussianLogLikelihood):
+        sampler = Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=300, seed=1)
+        sampler.run(n_like_max=1000)
+
+    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}).n_live == 300
+    assert capsys.readouterr().out == ""
+    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=500).n_live == 300
+    assert "300 live points, not 500" in capsys.readouterr().out
 
 
 
