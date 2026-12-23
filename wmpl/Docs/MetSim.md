@@ -2,8 +2,8 @@
 
 **`wmpl.MetSim.MetSimErosion`** simulates a meteoroid entering the atmosphere: it slows down, loses mass,
 erodes into small grains, can break into fragments, and gives off light. It follows the erosion model of
-Borovička et al. (2007) as used in Vida et al. (2023). The MetSim GUI (`wmpl.MetSim.GUI`) and the
-nested-sampling fits (`wmpl.Dynesty`) both run it.
+Borovička et al. (2007) as used in Vida et al. (2023). The [MetSim GUI](MetSimGUI.md) (`wmpl.MetSim.GUI`) and
+the [nested-sampling fits](../Dynesty/README.md) (`wmpl.Dynesty`) both run it.
 
 This page explains, in plain terms, what the simulation computes at every step, how the grains and the
 fragmentation entries work, and how the simulation was checked against an exact solution of the equations

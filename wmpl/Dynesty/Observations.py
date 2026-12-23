@@ -3,6 +3,7 @@
 from __future__ import print_function, division, absolute_import
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from scipy.optimize import minimize
 from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, matchCamera, \
     medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
-from wmpl.MetSim.GUI import SimulationResults, loadConstants
+from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
 from wmpl.Utils.Math import meanAngle, mergeClosePoints
@@ -209,6 +210,75 @@ def buildGlobalTimeAxis(
 
 
 
+def loadLightCurveFile(lc_file, P_0m):
+    """ Load the light curve from a CSV file of the MetSim GUI, with the time (s), the height (km) and the
+        absolute magnitude of every station.
+
+    Arguments:
+        lc_file: [str] Path to the CSV file.
+        P_0m: [float] Power of a zero-magnitude meteor (W).
+
+    Return:
+        lum_data, fps_stations: [tuple of dict] Light curve of all stations, and the frames per second of
+            every station.
+    """
+
+    if not os.path.isfile(lc_file):
+        raise NoLightCurveError("The light curve file {:s} was not found".format(lc_file))
+
+    try:
+        light_curves = LightCurveContainer(*os.path.split(os.path.abspath(lc_file)))
+    except ValueError as e:
+        raise NoLightCurveError("The light curve file {:s} could not be read: {}".format(lc_file, e))
+
+    if len(set(light_curves.sites)) < len(light_curves.sites):
+        raise NoLightCurveError("The light curve file {:s} has the same station more than once".format( \
+            lc_file))
+
+    lum_data_stations = []
+    fps_stations = {}
+    for station in light_curves.sites:
+
+        time_data, height_data = light_curves.time_data[station], light_curves.height_data[station]
+        mag_data = light_curves.abs_mag_data[station]
+
+        # Take only the points with all values
+        good = np.isfinite(time_data) & np.isfinite(height_data) & np.isfinite(mag_data)
+        time_data, height_data, mag_data = time_data[good], height_data[good], mag_data[good]
+
+        # The clock of a station cannot be compared with the others from its beginning and end only
+        if len(np.unique(time_data)) < 3:
+            print("  {:s} is not used, it has less than 3 points".format(station))
+            continue
+
+        fps_stations[station] = float(medianFrameRate(time_data, np.zeros(len(time_data))))
+
+        lum_data_stations.append({
+            'height': height_data,
+            'absolute_magnitudes': mag_data,
+            'luminosity': P_0m*10**(-0.4*mag_data),
+            'time': time_data,
+            'flag_station': np.array([station]*len(time_data)),
+            'apparent_magnitudes': np.full(len(time_data), np.nan)})
+
+    if not fps_stations:
+        raise NoLightCurveError("The light curve file {:s} has no station with at least 3 points".format( \
+            lc_file))
+
+    # The clocks are aligned to the station which begins the highest
+    ref_data = max(lum_data_stations, key=lambda station_data: np.max(station_data['height']))
+    for station_data in lum_data_stations:
+        if np.max(station_data['height']) <= np.min(ref_data['height']):
+            print("WARNING: {:s} has no heights in common with {:s}, so its times are used as they are".format( \
+                station_data['flag_station'][0], ref_data['flag_station'][0]))
+
+    lum_data = {key: np.concatenate([station_data[key] for station_data in lum_data_stations]) \
+        for key in lum_data_stations[0]}
+
+    return lum_data, fps_stations
+
+
+
 class ObservationData:
     """ Class to load the observation data and create an object.
 
@@ -225,10 +295,13 @@ class ObservationData:
         prior_file_path: [str] Path to a prior file. Empty string by default.
         camera_file: [str] Path to a camera file, which chooses the stations and has priority over
             use_all_cameras, fps_prior and P_0m_prior. Only used for pickle files. Empty string by default.
+        lc_file: [str] Path to a CSV file with the light curve, which is used in place of the one in the
+            pickle file. Empty string by default.
 
     """
     def __init__(self, obs_file_path, use_all_cameras=False, lag_noise_prior=40, lum_noise_prior=2.5, 
-                 fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", camera_file=""):
+                 fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", camera_file="",
+                 lc_file=""):
         self.noise_lag = lag_noise_prior
         self.noise_lum = lum_noise_prior
         self.file_name = obs_file_path
@@ -240,10 +313,12 @@ class ObservationData:
         # check if the file is a json file
         if obs_file_path.endswith('.pickle'):
             self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior, \
-                camera_file)
+                camera_file, lc_file)
         elif obs_file_path.endswith('.json'):
             if camera_file:
                 print("The camera file is only used for pickle files, not for:", obs_file_path)
+            if lc_file:
+                print("The light curve file is only used for pickle files, not for:", obs_file_path)
             self.loadJSONData(use_all_cameras)
         else:
             # file type not supported
@@ -269,7 +344,7 @@ class ObservationData:
         print(f"Saved object state to {filepath}")
 
     def loadPickleData(self, use_all_cameras=False, pick_position=0, prior_file_path="", fps_prior=np.nan, 
-                       P_0m_prior=np.nan, camera_file=""):
+                       P_0m_prior=np.nan, camera_file="", lc_file=""):
         """ Load the pickle file(s) and create a dictionary keyed by each file name.
 
         Each file's data (e.g., list of station IDs, dens_co, zenith_angle, etc.) goes into a sub-dict.
@@ -281,6 +356,7 @@ class ObservationData:
             fps_prior: [float] Prior override for FPS. np.nan by default.
             P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
             camera_file: [str] Path to a camera file. Empty string by default.
+            lc_file: [str] Path to a CSV file with the light curve. Empty string by default.
 
         """
         
@@ -412,7 +488,7 @@ class ObservationData:
         # Choose the stations from the camera file
         if cameras is not None:
             lum_data, lum_files, lag_data, lag_files, mag_offsets = self.selectCameras(combined_obs_dict, \
-                cameras, P_0m_stations, fps_prior)
+                cameras, P_0m_stations, fps_prior, use_light_curve=(not lc_file))
 
         # check if among the unique_stations there is one of the following 01T or 02T
         elif use_all_cameras==False:
@@ -493,6 +569,35 @@ class ObservationData:
                     self.fps_lum = fps_prior
                     self.fps_lag = fps_prior
 
+        # Replace the light curve by the one from the file, with the stations and the frame rates in it
+        if lc_file:
+
+            # The power of the cameras in the trajectory does not belong to this light curve
+            self.P_0m = P_0m_prior
+            if np.isnan(P_0m_prior):
+                self.P_0m = 840
+                print("WARNING: The prior file has no P_0m for the light curve file, 840 W is used. The mass " \
+                    "depends directly on it.")
+
+            lum_data, self.fps_stations_lum = loadLightCurveFile(lc_file, self.P_0m)
+            stations, n_points = np.unique(lum_data['flag_station'], return_counts=True)
+            self.fps_lum = self.fps_stations_lum[stations[np.argmax(n_points)]]
+            lum_files = lag_files
+            mag_offsets = {}
+
+            # Save the content of the file with the run, so that a renamed copy can be used to resume it
+            self.lc_file = lc_file
+            with open(lc_file, 'rb') as f:
+                description = "light curve file with {:d} points, {:s}, P_0m={:g}".format( \
+                    len(lum_data['time']), hashlib.md5(f.read()).hexdigest()[:8], self.P_0m)
+
+            self.camera_settings = "; ".join([text for text in (getattr(self, 'camera_settings', ""), \
+                description) if text])
+
+            print("Light curve from {:s}, P_0m = {:.1f} W".format(lc_file, self.P_0m))
+            for station in stations:
+                print("  {:s}: {:.2f} fps".format(station, self.fps_stations_lum[station]))
+
         # for the lum data delete all the keys that have values above 8
         if np.any(lum_data['absolute_magnitudes'] > 8):
             print(obs.station_id,'Found values below 8 absolute magnitudes :', lum_data['absolute_magnitudes'][lum_data['absolute_magnitudes'] > 8])
@@ -503,7 +608,8 @@ class ObservationData:
             lum_data = {key: lum_data[key][keep] for key in lum_data.keys()}
 
         if not np.any(lum_data['absolute_magnitudes'] < 8):
-            raise NoLightCurveError("The trajectory has no light curve brighter than magnitude +8")
+            raise NoLightCurveError("There is no light curve brighter than magnitude +8, which can also be " \
+                "given in a separate file with --lc")
 
         # Compute the height step of every point between the frames of its station (in the order of time),
         #   before the points without a magnitude are removed, for the pick position adjustment below
@@ -515,6 +621,12 @@ class ObservationData:
             _, first, inverse = np.unique(lum_data['time'][indices], return_index=True, return_inverse=True)
             if len(first) > 1:
                 diffs = np.diff(lum_data['height'][indices][first])
+
+                # Take the step of one frame at the gaps, which are not marked in a light curve file
+                if lc_file:
+                    time_diffs = np.diff(lum_data['time'][indices][first])
+                    diffs = diffs*np.minimum(1.0, 1.0/(self.fps_stations_lum[station]*time_diffs))
+
                 height_step[indices] = np.concatenate(([diffs[0]], diffs))[inverse.ravel()]
         lum_data['height_step'] = height_step
 
@@ -560,8 +672,10 @@ class ObservationData:
             offset_tol_use=0.2*(1/self.fps_lum)
         else:
             offset_tol_use=0.2*(1/80.0)
+
+        # The stations of a light curve file can have few points and any clock, so all are aligned
         lum_data, lum_aligned = buildGlobalTimeAxis(lum_data,offset_tol=offset_tol_use, \
-            mag_key='absolute_magnitudes')
+            mag_key='absolute_magnitudes', min_overlap_pts=(1 if lc_file else 8))
         if lum_aligned:
             print('Luminosity data aligned to global time axis.')
 
@@ -603,7 +717,7 @@ class ObservationData:
         self.apparent_magnitudes = lum_data['apparent_magnitudes']
 
         # Keep the frame rate of every point if the cameras are different
-        if (cameras is not None) and (len(np.unique(list(self.fps_stations_lum.values()))) > 1):
+        if hasattr(self, 'fps_stations_lum') and (len(np.unique(list(self.fps_stations_lum.values()))) > 1):
             self.fps_lum_points = np.array([self.fps_stations_lum[station] for station in self.stations_lum])
 
         # adjusy the pick position to the leading edge of the luminosity if already leading edge useless
@@ -629,8 +743,12 @@ class ObservationData:
 
         # usually noise_lum = 2.5
         if np.isnan(self.noise_lum):
-            self.noise_lum = self.fitLumNoise()
-            print('Assumed Noise in luminosity based on SNR:',self.noise_lum)
+            if lc_file:
+                self.noise_lum = self.fitLumScatter()
+                print('Assumed Noise in luminosity based on the scatter:',self.noise_lum)
+            else:
+                self.noise_lum = self.fitLumNoise()
+                print('Assumed Noise in luminosity based on SNR:',self.noise_lum)
         self.noise_mag = 0.1
         
         # usually noise_lag = 40 or 5 for CAMO
@@ -699,6 +817,11 @@ class ObservationData:
                         time_mag_arr.append([t, mag + mag_offsets.get(obs.station_id, 0.0)])
 
             
+
+            # Take the light curve from the file
+            if lc_file:
+                time_mag_arr = np.c_[self.time_lum, self.absolute_magnitudes]
+                avg_t_diff_max = 1.0/min(self.fps_stations_lum.values())
 
             # Sort array by time
             time_mag_arr = np.array(sorted(time_mag_arr, key=lambda x: x[0]))
@@ -795,7 +918,8 @@ class ObservationData:
         #     json_file_path = json_file_path.replace('.pickle', '.json')
         # self.saveToJSON(json_file_path)
                     
-    def selectCameras(self, combined_obs_dict, cameras, P_0m_stations, fps_prior=np.nan):
+    def selectCameras(self, combined_obs_dict, cameras, P_0m_stations, fps_prior=np.nan, \
+        use_light_curve=True):
         """ Choose the stations of the light curve and the lag from the camera file.
 
         The zero-magnitude power and the frame rate of the event are taken from the station with the most
@@ -809,6 +933,8 @@ class ObservationData:
         Keyword arguments:
             fps_prior: [float] Frames per second of the stations without it in the camera file. NaN by
                 default, which computes it from the times of the frames.
+            use_light_curve: [bool] Take the light curve of the stations. If False it is from another file,
+                and only the stations of the lag are chosen. True by default.
 
         Return:
             lum_data, lum_files, lag_data, lag_files, mag_offsets:
@@ -854,6 +980,23 @@ class ObservationData:
 
             print("  {:s}: {:s}, P_0m = {:.1f} W, {:.2f} fps".format(station, ",".join(camera['data']), \
                 P_0m_stations[station], fps))
+
+        # Choose only the lag if the light curve is from another file
+        if not use_light_curve:
+
+            lag_stations = stations['lag'] or stations['lum']
+            if not lag_stations:
+                raise CameraFileError("None of the stations {:s} is used in the camera file".format( \
+                    ", ".join(n_lag_points)))
+
+            self.available_data = tuple([name for name in CAMERA_DATA if (name == 'lum') or stations[name]])
+            self.camera_settings = "; ".join(["{:s} lag fps={:.4g}".format(station, fps_stations[station]) \
+                for station in sorted(lag_stations)])
+            self.fps_lag = fps_stations[max(lag_stations, key=n_lag_points.get)]
+
+            lag_data, lag_files = self.extractLagData(combined_obs_dict, lag_stations)
+
+            return None, lag_files, lag_data, lag_files, {}
 
         # Leave out the data without a station
         self.available_data = tuple([name for name in CAMERA_DATA if stations[name]])
@@ -1042,6 +1185,37 @@ class ObservationData:
 
         return rmsd_lag_polyn
     
+    def fitLumScatter(self):
+        """ Compute the noise of the light curve from the difference of every point to the line between its
+            neighbours, for light curves without apparent magnitudes.
+
+        Return:
+            [float] Noise of the luminosity (W).
+        """
+
+        residuals = []
+        for station in np.unique(self.stations_lum):
+
+            mask = self.stations_lum == station
+            time_data, lum = self.time_lum[mask], self.luminosity[mask]
+            if len(time_data) < 3:
+                continue
+
+            # Compute the weights of both neighbours
+            w = (time_data[2:] - time_data[1:-1])/(time_data[2:] - time_data[:-2])
+            diff = lum[1:-1] - w*lum[:-2] - (1.0 - w)*lum[2:]
+
+            # Take out the noise of the neighbours
+            residuals.append(diff/np.sqrt(1.0 + w**2 + (1.0 - w)**2))
+
+        # Take the median, as flares are not noise
+        lum_noise = 1.4826*np.median(np.abs(np.concatenate(residuals))) if residuals else 0.0
+
+        # Use 10% of the typical luminosity if there is no scatter
+        return lum_noise if lum_noise > 0 else 0.1*np.median(self.luminosity)
+
+
+
     def fitLumNoise(self):
         ''' Define the SNR luminosity noise '''
 

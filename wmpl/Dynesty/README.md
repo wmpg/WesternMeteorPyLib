@@ -7,13 +7,16 @@
 - [System Requirements](#system-requirements)
 - [Installation & Setup](#installation--setup)
 - [Usage](#usage)
+  - [Step by Step: from a Manual Fit to the Uncertainties](#step-by-step-from-a-manual-fit-to-the-uncertainties)
   - [Basic Command](#basic-command)
   - [Monitoring Progress](#monitoring-progress)
   - [Resuming Runs](#resuming-runs)
   - [Choosing the Sampler](#choosing-the-sampler)
+- [How the Simulation is Compared with the Observations](#how-the-simulation-is-compared-with-the-observations)
 - [Configuration](#configuration)
   - [The Prior File](#the-prior-file)
   - [The Camera File](#the-camera-file)
+  - [The Light Curve File](#the-light-curve-file)
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
   - [Advanced Configuration](#advanced-configuration)
 - [Output Description](#output-description)
@@ -57,8 +60,9 @@ All functions can also be imported from `DynestyMetSim.py`.
 * **Operating System:** **Linux is strongly recommended**.
     * *Note:* Running on Windows is possible but discouraged, as the process may hang or freeze during long simulations.
 * **Hardware:** These simulations are computationally intensive.
-    * Typical runtime: **1 to 2 days** on 96 cores per meteor.
-    * Complex cases (bright fireballs or bad data): Up to **6 days** per event.
+    * With nautilus, synthetic faint meteors with one erosion fragment took a bit more than an hour on one core if they were easy to fit, and 7 hours or more if not. More cores make it faster.
+    * Simulations of fireballs with many fragments are slower. Fit only some of the parameters first (`--fit_params`).
+    * With dynesty: typically **1 to 2 days** on 96 cores per meteor, and up to **6 days** for bright fireballs or bad data.
 
 ## installation--setup
 
@@ -73,6 +77,31 @@ WMPL works without these packages, they are only needed for these fits. If only 
 ---
 
 ## Usage
+
+### Step by Step: from a Manual Fit to the Uncertainties
+1. Fit the meteor by hand in the MetSim GUI until the simulation is close to the observations, and save the fit (see [the guide of the GUI](../Docs/MetSimGUI.md)). Without a manual fit, start from one of the prior files in `wmpl/Dynesty/priors` with `--prior`.
+2. Check that everything is loaded correctly, without starting the fit:
+    ```
+    python -m wmpl.Dynesty.DynestyMetSim event_trajectory.pickle --output_dir results --metsim_json event_sim_fit.json --lc light_curve.csv -plot
+    ```
+    Look at the `_LumLag_plot.png` in the output folder. Leave out `--lc` if the light curve is in the trajectory file.
+3. Fit a few parameters first, with fewer live points. This shows if the manual fit is a good start:
+    ```
+    python -m wmpl.Dynesty.DynestyMetSim event_trajectory.pickle --output_dir results --metsim_json event_sim_fit.json --lc light_curve.csv --fit_params m_init,v_init,sigma --nlive 400
+    ```
+    The start of the output compares the manual fit with the observations. Stop if it warns that they do not match.
+4. Start a new run (`-new`) with more parameters, or without `--fit_params` to fit all of them, and without `--nlive` for the final results.
+5. Look at the results in the `_results` folder. In `_correlation_plot.png`, a parameter whose distribution fills its whole range is not constrained by the observations, and one which piles up at the edge needs a wider range. Compare the best fit in `fit_plots` with the observations before you trust any uncertainty.
+
+Which options are needed depends on the observations:
+
+| Observations | Options |
+| :--- | :--- |
+| Faint meteor with EMCCD or CAMO | none, the stations are chosen by their names |
+| Other cameras, or a choice of stations | [`--camera`](#the-camera-file) |
+| Fireball with a separate light curve | [`--lc`](#the-light-curve-file) |
+| Fireball with a manual fit | [`--metsim_json`](#starting-from-a-manual-fit), and `--fit_params` if it has many fragments |
+| Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
 
 ### Basic Command
 To run the simulation, provide the path to the input folder containing your data and the path to the configuration files (if the configuration files are already in the input folder no need to specify).
@@ -101,9 +130,11 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--metsim_json` | Path to a JSON file saved by the MetSim GUI. The priors are made around this manual fit, see [Starting from a Manual Fit](#starting-from-a-manual-fit). |
 | `--fit_params` | Parameters to fit with `--metsim_json`, separated by commas. |
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
+| `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
 | `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
 | `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
+| `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |
 | `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
 | `--nlive` | Number of live points. By default 2000 for nautilus and 500 for dynesty. It is only used at the start of a new run, and a resumed run keeps its number. |
 | `-new` | Starts a new run instead of resuming the last one. The runs are numbered, see [Resuming Runs](#resuming-runs). |
@@ -188,6 +219,21 @@ Both samplers give the same parameters and evidence within the scatter between r
 * The plots, tables and the backup file are the same as for dynesty, except for the `_dynesty_runplot.png` which needs the live points of dynesty.
 * The plots of a run which is not finished are preliminary, and a note is added to the summary.
 * The checkpoint is written after every batch of simulations. If the computer is switched off while it is written, it can happen that the file cannot be read and a new run is needed, so copy it from time to time during very long runs.
+
+---
+
+## How the Simulation is Compared with the Observations
+
+Every sample of the parameters is run with the [MetSim ablation model](../Docs/MetSim.md), and its likelihood is the product of two parts:
+
+* **Light curve:** the simulated luminosity (W) is compared with the observed one at the same heights. If the exposure of the camera is longer than the time step of the simulation, the luminosity is averaged over the exposure.
+* **Lag:** the length along the path of the leading fragment is compared with the observed one at the same times (m). The observed and the simulated lag use the same speed.
+
+The noise of both parts is a normal distribution with one width for all points, `noise_lum` in W and `noise_lag` in m. Both are fitted together with the other parameters. This has some consequences:
+
+* The noise of the light curve is the same for the bright and the faint points. For a fireball which brightens by many magnitudes the brightest part decides the fit, and the faint beginning has almost no weight.
+* A simulation which ends before the last observed point is rejected.
+* The uncertainties only include the noise of the observations. They do not include errors of the model, of the zero-magnitude power or of the luminous efficiency. The mass depends directly on the last two.
 
 ---
 
@@ -290,6 +336,19 @@ Samples MetSim cannot be run with get a likelihood of zero (`-inf` in the logari
 
 A fixed value which is not physical stops the run at the start with a message, as no sample could be simulated with it. Any other error also stops the run, so that problems in the code are not hidden.
 
+### The Light Curve File
+The light curve of a fireball is often measured separately, as the cameras used for the trajectory are saturated. It can be given with `--lc` in the same CSV format as in the MetSim GUI, with the time (s), the height (km) and the absolute magnitude of every point:
+```
+# Station: XX0001
+0.10,85.2,-3.2
+0.14,84.6,-3.4
+```
+The file can have several stations. It replaces the whole light curve of the pickle file, and the lag is still taken from the pickle file. This also works if the pickle file has no light curve at all.
+* The clocks of the stations are aligned by the heights to the station which begins the highest, so the times do not have to agree with the trajectory. If a station has no heights in common with that one, its times are used as they are, with a warning. Stations with less than 3 points are not used.
+* The zero-magnitude power is taken from the prior file (`P_0m,1500,fix`) or from the manual fit. Without it 840 W is used, with a warning, as the mass depends directly on it. A `.camera` file only chooses the stations of the lag.
+* The initial noise is computed from the scatter between the points next to each other.
+* It can only be used for one event at a time, and a run cannot be resumed with another light curve. The file can be renamed or moved, only its content is checked.
+
 ### Starting from a Manual Fit
 If you have already fitted the event by hand in the MetSim GUI, the priors can be made from the saved JSON file:
 ```
@@ -311,7 +370,7 @@ Every parameter gets a range around its value in the manual fit, including the p
 
 The zenith angle, the drag coefficient of the main fragment and the grain density are fixed if they are not chosen, and so are the number of fragments and the values which are zero or empty in the manual fit. The other settings, e.g. the luminous efficiency model, are taken from the manual fit, with these exceptions:
 * The run always uses the tabulated atmosphere of the observations. Manual fits saved by older versions used a polynomial one, so their simulated light curve and lag are slightly different (up to about 0.5 mag and 500 m for the fireballs this was tested on).
-* The simulation is only stopped below 1 km/s, so that it covers the last observed points.
+* The simulation is only stopped below 1 km/s and below the lowest fitted observation, so that it covers all observed points.
 
 Parameters which are equal in the manual fit stay equal: the density, the ablation and the erosion coefficient after the erosion change and the erosion coefficient of the disruption follow the main ones, and fragmentation entries at the same height stay together. They are only fitted separately if they are named in `--fit_params`, e.g. `erosion_rho_change` or `height_D0`. In the prior files this is written as the name of the other parameter in place of a value, e.g. `erosion_rho_change,rho,fix`.
 
@@ -324,11 +383,11 @@ A fireball with many fragmentation entries has too many parameters to fit all of
 
 The noise of the lag and the light curve is always fitted. The priors are saved in the output folder as a `.prior` and an `.extraprior` file with the name of the JSON file. To change the ranges, edit copies of them and use them with `--prior` and `--extraprior`.
 
-At the start the manual fit is compared with the observations. The run does not use a light curve which was loaded into the GUI from a separate file, only the one in the trajectory file. There is a warning if they are different, and then only the lag should be fitted (`--fit_data lag`). An event is skipped if its trajectory file has no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
+At the start the manual fit is compared with the observations. If a light curve was loaded into the GUI from a separate file, the same file has to be given with `--lc`. There is a warning if the light curves are different. An event is skipped if there is no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
 
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).
-* *Warning:* Adding too many variables (>30) may prevent Dynesty from converging on a solution.
+* *Warning:* Adding too many variables (>30) may prevent the sampler from converging on a solution.
 * The fragments made by an `F` or `EF` entry can break again, as in the model of Borovička et al. (2013): give the entry a name (`name,G,fix`) and the entries that break its fragments that name as the parent (`parent,G,fix`). The `gamma` of an `M`, `F`, `EF` or `D` entry is the drag coefficient of the fragments it makes or changes. The entries are applied in the order of the file.
 
 ---

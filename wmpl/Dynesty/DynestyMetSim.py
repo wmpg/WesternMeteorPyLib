@@ -120,7 +120,8 @@ def jsonDefault(o):
 
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
-    fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file="", manual_fit=None):
+    fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file="", manual_fit=None, \
+    lc_file=""):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -149,6 +150,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             looks for one in the folder of the observations.
         manual_fit: [dict] Values of the sampled parameters in the manual fit the priors were made from, see
             runFromManualFit(). The input can then only have one event. None by default.
+        lc_file: [str] Path to a CSV file with the light curve of the event, which is used in place of the one
+            in the trajectory file. The input can then only have one event. Empty string by default.
 
     Return:
         None
@@ -192,6 +195,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         except CameraFileError as e:
             sys.exit(str(e))
 
+    if lc_file and (not os.path.isfile(lc_file)):
+        sys.exit("The light curve file {:s} was not found".format(lc_file))
+
     # Handle comma-separated input paths
     if ',' in cml_args.input_dir:
         cml_args.input_dir = cml_args.input_dir.split(',')
@@ -211,7 +217,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             use_all_cameras=cml_args.use_all_cameras,
             pick_position=pick_position,
             extraprior_file=cml_args.extraprior_file,
-            camera_file=camera_file
+            camera_file=camera_file,
+            lc_file=lc_file
         )
 
         # check if finder is empty
@@ -219,8 +226,11 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             print("No files found in the input directory.")
             continue
 
-        if (manual_fit is not None) and (len(cml_args.input_dir) > 1 or len(finder.base_names) > 1):
-            sys.exit("The priors are only for one event, but the input has more than one.")
+        if ((manual_fit is not None) or lc_file) \
+            and (len(cml_args.input_dir) > 1 or len(finder.base_names) > 1):
+
+            sys.exit("The manual fit or the light curve file is only for one event, but the input has more " \
+                "than one.")
 
         # Each discovered or created .dynesty is in input_folder_file
         # with its matching prior info
@@ -260,9 +270,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             # An existing run can only be continued with the same stations
             run_cameras = readRunCameras(existing_file)
             if (run_cameras is not None) and (run_cameras != getattr(obs_data, 'camera_settings', "")):
-                print("Skipping {:s}, the existing run uses other stations or camera settings ({:s}). Use " \
-                    "the -new option to start a new run. Only the last run is used, to plot an earlier one " \
-                    "copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
+                print("Skipping {:s}, the existing run uses other stations, camera settings or light curve " \
+                    "({:s}). Use the -new option to start a new run. Only the last run is used, to plot an " \
+                    "earlier one copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
                 continue
 
             # Fit the data which has a station in the camera file
@@ -276,6 +286,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             bounds, flags_dict, fixed_values = removeUnusedNoise(bounds, flags_dict, fixed_values, \
                 obs_data.fit_data)
             print("Fitted data:", ", ".join(obs_data.fit_data))
+
+            fixed_values = lowerKillHeight(obs_data, fixed_values)
 
             # The priors of an existing run cannot be changed, which older dynesty runs have no record of
             if os.path.isfile(existing_file) and (isNautilusFile(existing_file) \
@@ -412,6 +424,31 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
 
 
 
+def lowerKillHeight(obs_data, fixed_values):
+    """ Lower a fixed kill height which is above the lowest fitted observation. The simulations would
+        otherwise end before the observations and all be rejected.
+
+    Arguments:
+        obs_data: [object] Observations, with the fitted data in fit_data.
+        fixed_values: [dict] Values of the parameters which are not sampled.
+
+    Return:
+        fixed_values: [dict] Values of the parameters with the corrected kill height.
+    """
+
+    heights = {'lum': obs_data.height_lum, 'lag': obs_data.height_lag}
+    lowest_height = float(min([np.min(heights[name]) for name in obs_data.fit_data]))
+
+    if fixed_values.get('h_kill', 0) > lowest_height:
+        h_kill = max(1.0, lowest_height - 1000)
+        print("The kill height is lowered from {:.1f} to {:.1f} km, below the lowest observation".format( \
+            fixed_values['h_kill']/1000, h_kill/1000))
+        fixed_values = dict(fixed_values, h_kill=h_kill)
+
+    return fixed_values
+
+
+
 def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
     """ Compare the simulation of the manual fit with the observations, and warn if they do not belong
         together or if the likelihood of the manual fit is zero.
@@ -449,8 +486,8 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
             -mag_diff))
 
         if abs(mag_diff) > 3:
-            messages.append("WARNING: The manual fit was not made to the light curve in the trajectory file. If the " \
-                "light curve was loaded from another file, only fit the lag with --fit_data lag.")
+            messages.append("WARNING: The manual fit was not made to this light curve. If another one was " \
+                "loaded in the GUI, give the file with --lc, or only fit the lag with --fit_data lag.")
 
     if 'lag' in obs_data.fit_data:
         len_sim, _ = simulatedLengthsDynesty(simulation_results, obs_data)
@@ -564,6 +601,10 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
         if prior_file:
             copyPriorFile(prior_file, out_folder, base_name)
 
+    # Copy the light curve file
+    if os.path.isfile(getattr(obs_data, 'lc_file', "")):
+        copyPriorFile(obs_data.lc_file, out_folder, base_name)
+
     # Copy the camera file, but not into the folder of the observations or a folder in it, where it would be
     #   used in the next runs
     camera_file = getattr(obs_data, 'camera_file', "")
@@ -648,7 +689,7 @@ class autoSetupDynestyFiles:
     """
 
     def __init__(self, input_dir_or_file, prior_file="", output_dir="", use_all_cameras=False,
-                 pick_position=0, extraprior_file="", camera_file=""):
+                 pick_position=0, extraprior_file="", camera_file="", lc_file=""):
         """ Initialize the autoSetupDynestyFiles class.
 
         Arguments:
@@ -662,6 +703,7 @@ class autoSetupDynestyFiles:
             extraprior_file: [str] Path to an extra prior file. Empty string by default.
             camera_file: [str] Path to a camera file. Empty string by default, which looks for one in the
                 folder of the observations.
+            lc_file: [str] Path to a CSV file with the light curve. Empty string by default.
 
         """
         self.input_dir_or_file = input_dir_or_file
@@ -671,6 +713,7 @@ class autoSetupDynestyFiles:
         self.pick_position = pick_position
         self.extraprior_file = extraprior_file  # to be filled if found
         self.camera_file = camera_file
+        self.lc_file = lc_file
 
         # Prepare placeholders
         self.base_names = []        # [base_name, ...] (no extension)
@@ -931,7 +974,8 @@ class autoSetupDynestyFiles:
                 print("Camera file:", camera_file)
 
             observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
-                lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file)
+                lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
+                self.lc_file)
 
         except (CameraFileError, NoLightCurveError) as e:
             print("Skipping {}: {}".format(input_file, e))
@@ -1096,12 +1140,12 @@ def isInInputFolder(folder, input_files):
 
 
 def copyPriorFile(prior_file, out_folder, run_name):
-    """ Copy a prior file to the output folder. If the folder has another file with the same name, which was
-        used by an earlier run, the file is saved as a text file with the name of the run. It is then not taken
-        by mistake in the next runs.
+    """ Copy a prior or a light curve file to the output folder. If the folder has another file with the same
+        name, which was used by an earlier run, the file is saved as a text file with the name of the run. It
+        is then not taken by mistake in the next runs.
 
     Arguments:
-        prior_file: [str] Path to the prior or extraprior file.
+        prior_file: [str] Path to the prior, extraprior or light curve file.
         out_folder: [str] Path to the output folder.
         run_name: [str] Name of the event with the number of the run.
     """
@@ -1115,7 +1159,7 @@ def copyPriorFile(prior_file, out_folder, run_name):
         out_file = os.path.join(out_folder, "{:s}_{:s}.txt".format(kind, run_name))
 
     shutil.copy(prior_file, out_file)
-    print("prior file copied to output folder:", out_file)
+    print("Input file copied to output folder:", out_file)
 
 
 
@@ -1392,8 +1436,8 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
     camera_settings = getattr(obs_data, 'camera_settings', "")
     run_cameras = readRunCameras(dynesty_file)
     if (run_cameras is not None) and (run_cameras != camera_settings):
-        raise ValueError("{:s} uses other stations or camera settings ({:s}) and cannot be resumed. Start " \
-            "a new run.".format(dynesty_file, run_cameras or "no camera file"))
+        raise ValueError("{:s} uses other stations, camera settings or light curve ({:s}) and cannot be " \
+            "resumed. Start a new run.".format(dynesty_file, run_cameras or "no camera file"))
 
     # Mark the run as simulated relative to the ground, and save which data it fits
     with open(marker_file, 'w') as f:
@@ -1568,7 +1612,7 @@ if __name__ == "__main__":
         help="If active only plot the results of the dynesty run, if not run dynesty and then plot all when finish.", 
         action="store_true")
 
-    arg_parser.add_argument('--pick_pos', metavar='PICK_POSITION_REAL', type=int, default=0,
+    arg_parser.add_argument('--pick_pos', metavar='PICK_POSITION_REAL', type=float, default=0,
         help="correction for pick position in the meteor frame raging from from 0 to 1, " \
         "for leading edge picks is 0 for the centroid on the entire meteor is 0.5.")
 
@@ -1594,6 +1638,10 @@ if __name__ == "__main__":
     arg_parser.add_argument('--camera', metavar='CAMERA_FILE', type=str, default="",
         help="Path to a .camera file with the zero-magnitude power, the frame rate and the use of every " \
         "station. If not given, the .camera file in the folder of the pickle file is used if there is one.")
+
+    arg_parser.add_argument('--lc', metavar='LIGHT_CURVE', type=str, default="",
+        help="Path to a CSV file with the light curve, in the format of the MetSim GUI. It is used in place " \
+        "of the light curve in the pickle file.")
 
     arg_parser.add_argument('--metsim_json', metavar='METSIM_JSON', type=str, default="",
         help="Path to a JSON file saved by the MetSim GUI. The priors are made around the values of this " \
@@ -1625,7 +1673,8 @@ if __name__ == "__main__":
         pick_position=cml_args.pick_pos, save_backup=cml_args.save_backup, \
         fit_lag_time_offset=cml_args.fit_lag_time_offset, \
         fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)), \
-        sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera)
+        sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera, \
+        lc_file=cml_args.lc)
 
     # Take the priors from the manual fit
     if cml_args.metsim_json:
