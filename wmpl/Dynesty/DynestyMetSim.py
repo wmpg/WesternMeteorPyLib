@@ -33,18 +33,20 @@ except ImportError:
 
 # All names stay importable from this module, as they were before it was split
 from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique_sorted, \
-    buildGlobalTimeAxis, ObservationData, defaultKillVelocity
+    buildGlobalTimeAxis, ObservationData, NoLightCurveError, defaultKillVelocity
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE, loadPriorsAndGenerateBounds, \
     appendExtraPriorsToBounds, boundsMinMaxFlags, findStrongestFlare, readSimParams, removeUnusedNoise, \
     priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
-    simulatedLengthsDynesty, splitFragmentationName, isPhysicalValue, isPhysicalSample, checkFixedValues, \
+    simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
+    isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
 from wmpl.Dynesty.FitPriors import FitPriorsError, writePriorsFromFit
 from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, nautilusFilePath, \
-    isNautilusFile, priorsRecordPath, checkPriorsOfTheRun, runNautilus, restoreNautilusResults
+    isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, runNautilus, \
+    restoreNautilusResults
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
@@ -275,8 +277,10 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                 obs_data.fit_data)
             print("Fitted data:", ", ".join(obs_data.fit_data))
 
-            # The priors of an existing nautilus run cannot be changed
-            if isNautilusFile(existing_file) and os.path.isfile(existing_file):
+            # The priors of an existing run cannot be changed, which older dynesty runs have no record of
+            if os.path.isfile(existing_file) and (isNautilusFile(existing_file) \
+                or os.path.isfile(priorsRecordPath(existing_file))):
+
                 try:
                     checkPriorsOfTheRun(existing_file, bounds, flags_dict, fixed_values)
                 except ValueError as e:
@@ -423,6 +427,10 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
     """
 
     messages = []
+
+    if not np.isclose(obs_data.P_0m, fixed_values['P_0m']):
+        messages.append("WARNING: The light curve of the observations uses P_0m = {:g} W, and the manual fit " \
+            "{:g} W. Set it with a .camera file.".format(obs_data.P_0m, fixed_values['P_0m']))
 
     # The likelihood changes the noise of the observations
     obs_data = copy.deepcopy(obs_data)
@@ -925,7 +933,7 @@ class autoSetupDynestyFiles:
             observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file)
 
-        except CameraFileError as e:
+        except (CameraFileError, NoLightCurveError) as e:
             print("Skipping {}: {}".format(input_file, e))
             return
 
@@ -1394,6 +1402,15 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         if camera_settings:
             f.write("{:s} {:s}\n".format(CAMERAS_LABEL, camera_settings))
 
+    # Save the priors of a new dynesty run, and do not resume a run with other priors
+    if not isNautilusFile(dynesty_file):
+        if not os.path.exists(dynesty_file):
+            with open(priorsRecordPath(dynesty_file), 'w') as f:
+                json.dump(describePriors(bounds, flags_dict, fixed_values), f, indent=4)
+
+        elif os.path.isfile(priorsRecordPath(dynesty_file)):
+            checkPriorsOfTheRun(dynesty_file, bounds, flags_dict, fixed_values)
+
     # get variable names
     var_names = list(flags_dict.keys())
     # get the number of parameters
@@ -1498,7 +1515,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         print("Copying dynesty file to output folder...")
         shutil.copy(dynesty_file, output_folder)
         shutil.copy(marker_file, output_folder)
-        if isNautilusFile(dynesty_file):
+        if os.path.isfile(priorsRecordPath(dynesty_file)):
             shutil.copy(priorsRecordPath(dynesty_file), output_folder)
         print("dynesty file copied to:", output_folder)
     

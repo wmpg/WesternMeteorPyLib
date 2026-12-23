@@ -75,17 +75,17 @@ def isNautilusFile(file_path):
 
 
 
-def priorsRecordPath(nautilus_file):
-    """ Compute the path of the file with the priors of a nautilus run.
+def priorsRecordPath(run_file):
+    """ Compute the path of the file with the priors of a run.
 
     Arguments:
-        nautilus_file: [str] Path to the nautilus checkpoint file.
+        run_file: [str] Path to the checkpoint file of the sampler.
 
     Return:
         [str] Path to the file with the priors.
     """
 
-    return nautilus_file + '.priors.json'
+    return run_file + '.priors.json'
 
 
 

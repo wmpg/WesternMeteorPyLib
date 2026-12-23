@@ -135,6 +135,10 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
     # # Initial meteoroid height [m]
     # const_nominal.h_init = 180000
 
+    # Take the values of the parameters which are tied to another one
+    values = resolveTiedValues(dict(zip(var_names, parameter_guess), **fix_var))
+    fix_var = {var_name: values[var_name] for var_name in fix_var}
+
     # create a dictionary for var_names_frag and take the associated parameter_guess[i]
     var_dic_guess = {var_names: parameter_guess[i] for i, var_names in enumerate(var_names)}
     # print("var_dic_guess:", var_dic_guess)
@@ -527,6 +531,22 @@ def splitFragmentationName(var_name):
 
 
 
+def resolveTiedValues(values):
+    """ Replace the fixed values given as the name of another parameter by the value of that parameter.
+
+    Arguments:
+        values: [dict] Values of all parameters, e.g. {'rho': 400, 'erosion_rho_change': 'rho'}.
+
+    Return:
+        [dict] Values of all parameters.
+    """
+
+    return {var_name: values[value] if isinstance(value, str) and (value in values) \
+        and (splitFragmentationName(var_name)[0] not in ('name', 'parent')) else value \
+        for var_name, value in values.items()}
+
+
+
 def isPhysicalValue(var_name, value):
     """ Check that MetSim can be run with the given value of a parameter.
 
@@ -581,8 +601,7 @@ def isPhysicalSample(sampled_values, fixed_values):
         return False
 
     # Check the grain masses of the main fragment and of every fragmentation entry
-    values = dict(fixed_values)
-    values.update(sampled_values)
+    values = resolveTiedValues(dict(fixed_values, **sampled_values))
     for var_name in sampled_values:
 
         name, entry = splitFragmentationName(var_name)

@@ -14,7 +14,7 @@ from wmpl.MetSim.MetSimErosion import constantsToInertial
 
 # Settings which are taken from the manual fit and are never sampled
 FIT_SETTINGS = ('shape_factor', 'shape_change_coeff', 'mu', 'lum_eff_type', 'lum_eff', 'dt', 'h_init', \
-    'm_kill', 'v_kill', 'h_kill', 'len_kill', 'P_0m', 'erosion_on', 'erosion_bins_per_10mass', \
+    'r_earth', 'm_kill', 'v_kill', 'h_kill', 'len_kill', 'P_0m', 'erosion_on', 'erosion_bins_per_10mass', \
     'erosion_grain_distribution', 'disruption_on')
 
 # Highest speed at which the simulation is stopped (m/s)
@@ -64,6 +64,10 @@ FRAGMENTATION_RANGES = {
     'grain_mass_min': ('factor', 10, None, None),
     'grain_mass_max': ('factor', 10, None, None),
     'mass_index': ('width', 0.5, 1, 3)}
+
+# Parameters which are kept equal to another one if they are equal in the manual fit
+TIED_PARAMETERS = {'erosion_rho_change': 'rho', 'erosion_sigma_change': 'sigma', \
+    'erosion_coeff_change': 'erosion_coeff', 'disruption_erosion_coeff': 'erosion_coeff'}
 
 # Parameters which are only sampled if they are chosen
 SAMPLED_IF_CHOSEN = ('zenith_angle', 'gamma', 'rho_grain')
@@ -149,7 +153,7 @@ def fixedPriorLine(name, value):
 
 def fragmentationHeightRanges(entries):
     """ Compute the ranges of the heights of the fragmentation entries. The range of an entry ends in the
-        middle to the next entry, so that the entries keep their order.
+        middle to the next entry at another height, so that these entries keep their order.
 
     Arguments:
         entries: [list] Fragmentation entries of the manual fit.
@@ -163,9 +167,8 @@ def fragmentationHeightRanges(entries):
     height_ranges = []
     for entry in entries:
 
-        # Take the entries in the same direction, without the ones at the same height
-        heights = [other.height for other in entries if (other.upward_only == entry.upward_only) \
-            and (abs(other.height - entry.height) > 1)]
+        # Take the entries in the same direction
+        heights = [other.height for other in entries if other.upward_only == entry.upward_only]
 
         limit_min = max([(height + entry.height)/2 for height in heights if height < entry.height], \
             default=None)
@@ -271,9 +274,10 @@ def priorsFromConstants(const, fit_params=None):
     sampled = {}
     available = []
 
-    def _priorLine(name, value, value_range, entry_name=""):
+    def _priorLine(name, value, value_range, entry_name="", tied_name=None):
 
         full_name = "{:s}_{:s}".format(name, entry_name) if entry_name else name
+        tied = (tied_name is not None) and (full_name not in (fit_params or []))
 
         limits = None
         if (value_range is not None) and (value is not None):
@@ -282,11 +286,15 @@ def priorsFromConstants(const, fit_params=None):
         if limits is not None:
             available.append(full_name)
 
-            if isChosen(name, entry_name, fit_params):
+            if isChosen(name, entry_name, fit_params) and (not tied):
                 sampled[full_name] = value
                 range_min, range_max, flag = limits
                 return "{:s},{!r},{!r}{:s}".format(name, float(range_min), float(range_max), \
                     "," + flag if flag else "")
+
+        # The name of the other parameter is used in place of a value
+        if tied:
+            return "{:s},{:s},fix".format(name, tied_name)
 
         return fixedPriorLine(name, value)
 
@@ -300,13 +308,21 @@ def priorsFromConstants(const, fit_params=None):
         const.erosion_height_change = 1
 
     # A density which decreases at the second height would be rejected if both densities are sampled
-    if const.erosion_rho_change < const.rho:
-        ranges.pop('erosion_rho_change', None)
+    if hasErosionChange(const) and (const.erosion_rho_change < const.rho) and isChosen('rho', "", fit_params):
+        print("NOTE: erosion_rho_change is fixed, as it is lower than rho in the manual fit. To fit it, do " \
+            "not fit rho.")
+        ranges.pop('erosion_rho_change')
 
     prior_lines = []
     for all_ranges in (MAIN_RANGES, EROSION_RANGES, EROSION_CHANGE_RANGES, DISRUPTION_RANGES):
         for name in all_ranges:
-            prior_lines.append(_priorLine(name, getattr(const, name), ranges.get(name)))
+
+            value = getattr(const, name)
+            tied_name = TIED_PARAMETERS.get(name)
+            if (tied_name is not None) and ((name not in ranges) or (value != getattr(const, tied_name))):
+                tied_name = None
+
+            prior_lines.append(_priorLine(name, value, ranges.get(name), tied_name=tied_name))
 
     prior_lines += [fixedPriorLine(name, getattr(const, name)) for name in FIT_SETTINGS]
     prior_lines += list(NOISE_LINES)
@@ -318,6 +334,7 @@ def priorsFromConstants(const, fit_params=None):
     entry_names = []
     entries = const.fragmentation_entries if const.fragmentation_on else []
     entry_count = defaultdict(int)
+    first_heights = {}
     for entry, height_range in zip(entries, fragmentationHeightRanges(entries)):
 
         # Number the entries as they are when the file is read
@@ -326,7 +343,12 @@ def priorsFromConstants(const, fit_params=None):
         entry_names.append(entry_name)
 
         extraprior_lines += ["", "# {:s}".format(entry_name), "- {:s}".format(entry.frag_type)]
-        extraprior_lines.append(_priorLine('height', entry.height, height_range, entry_name))
+
+        # Keep the entries at the same height together, as they are applied in their order
+        tied_name = first_heights.get((entry.height, entry.upward_only))
+        first_heights.setdefault((entry.height, entry.upward_only), "height_{:s}".format(entry_name))
+        extraprior_lines.append(_priorLine('height', entry.height, height_range, entry_name, \
+            tied_name=tied_name))
 
         for name in FRAGMENTATION_PARAMETERS[entry.frag_type]:
 
@@ -383,6 +405,10 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None):
     const_values = const_json.get('const', const_json)
     if any([name not in const_values for name in ('m_init', 'v_init', 'rho', 'sigma')]):
         raise FitPriorsError("{:s} is not a fit saved by the MetSim GUI".format(metsim_json))
+
+    if const.atm_density_model == 'polynomial':
+        print("NOTE: The run uses the tabulated atmosphere of the observations and not the polynomial one " \
+            "of the manual fit, so the simulations are slightly different.")
 
     prior_lines, extraprior_lines, sampled = priorsFromConstants(const, fit_params=fit_params)
 

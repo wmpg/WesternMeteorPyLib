@@ -17,11 +17,13 @@ import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 from wmpl.Dynesty.FitPriors import FitPriorsError, fragmentationHeightRanges, priorsFromConstants, \
     writePriorsFromFit
 from wmpl.Dynesty.Likelihood import addFragToConst, checkFixedValues, constructConstants
+from wmpl.Dynesty.Observations import NoLightCurveError
 from wmpl.Dynesty.Priors import appendExtraPriorsToBounds, loadPriorsAndGenerateBounds, splitPriorLine
 from wmpl.Dynesty.Tests.test_DynestyCameras import loadExample
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE
 from wmpl.MetSim.GUI import FragmentationEntry, saveConstants
 from wmpl.MetSim.MetSimErosion import Constants, constantsRelativeToGround
+from wmpl.Utils.Pickling import loadPickle, savePickle
 
 
 # Values of a fragmentation entry
@@ -150,7 +152,7 @@ def testOnlyTheChosenParametersAreSampled(tmp_path):
     _, _, flags_dict, fixed_values, _ = loadManualFit(tmp_path, manualFit(), \
         fit_params=['zenith_angle', 'EF1', 'height_EF0'])
 
-    assert set(flags_dict) == {'zenith_angle', 'height_EF0', 'height_EF1', 'sigma_EF1', 'erosion_coeff_EF1', \
+    assert set(flags_dict) == {'zenith_angle', 'height_EF0', 'sigma_EF1', 'erosion_coeff_EF1', \
         'grain_mass_min_EF1', 'grain_mass_max_EF1', 'mass_index_EF1', 'noise_lag', 'noise_lum'}
 
     # The other parameters are fixed to the manual fit
@@ -161,6 +163,48 @@ def testOnlyTheChosenParametersAreSampled(tmp_path):
     for name in ('mass_percent_EF1', 'gamma_EF0', 'EF2', 'density'):
         with pytest.raises(FitPriorsError, match=name):
             priorsFromConstants(manualFit(), fit_params=['rho', name])
+
+
+
+def testEqualParametersStayEqual(tmp_path):
+    """ Check that the parameters after the erosion change follow the main ones if they are equal in the
+        manual fit, unless they are chosen.
+    """
+
+    const = manualFit(erosion_rho_change=225.0, erosion_sigma_change=3.8e-8)
+    obs, _, flags_dict, fixed_values, manual_fit = loadManualFit(tmp_path, const)
+
+    assert not {'erosion_rho_change', 'erosion_sigma_change', 'height_EF1'} & set(flags_dict)
+    assert 'erosion_coeff_change' in flags_dict
+
+    # Simulate another density and another height of the first of the two entries at the same height
+    values = dict(manual_fit, rho=400.0, height_A0=108500.0)
+    const_run = constructConstants(list(values.values()), obs, list(values), fixed_values)
+
+    assert const_run.erosion_rho_change == const_run.rho == 400.0
+    assert const_run.erosion_sigma_change == const_run.sigma
+    assert [entry.height for entry in const_run.fragmentation_entries[3:5]] == [108500.0, 108500.0]
+    assert const_run.fragmentation_entries[0].name == 'G'
+
+    _, _, flags_dict, _, _ = loadManualFit(tmp_path, const, fit_params=['rho', 'erosion_rho_change', \
+        'height_EF1'])
+    assert {'rho', 'erosion_rho_change', 'height_EF1'} <= set(flags_dict)
+
+
+
+def testDecreasingDensityIsFittedAlone(tmp_path):
+    """ Check that a density which decreases at the erosion change is only fitted if the first one is fixed,
+        as the likelihood does not allow it otherwise.
+    """
+
+    const = manualFit(erosion_rho_change=200.0)
+
+    _, _, flags_dict, fixed_values, _ = loadManualFit(tmp_path, const)
+    assert 'rho' in flags_dict
+    assert fixed_values['erosion_rho_change'] == 200.0
+
+    _, _, flags_dict, _, _ = loadManualFit(tmp_path, const, fit_params=['erosion_rho_change'])
+    assert 'erosion_rho_change' in flags_dict
 
 
 
@@ -231,6 +275,49 @@ def testMissingEntryValuesAreTakenFromTheMainFragment():
     assert entry.sigma is None
     assert entry.erosion_coeff == const.erosion_coeff
     assert entry.mass_index == const.erosion_mass_index
+
+
+
+def testDynestyRunIsNotPlottedWithOtherPriors(tmp_path):
+    """ Check that the priors of a dynesty run are saved, and that the run is skipped with other ones. """
+
+    in_dir, out_dir = str(tmp_path/'in'), str(tmp_path/'out')
+    os.makedirs(in_dir)
+    shutil.copy(os.path.join(EXAMPLE_DIR, EXAMPLE_PICKLE), in_dir)
+    saveConstants(manualFit(), str(tmp_path), 'fit.json')
+
+    # Stop the run after its priors were saved, and leave a file in place of the checkpoint
+    with patch.object(DynestyMetSim.dynesty.pool, 'Pool', side_effect=RuntimeError("stopped")):
+        DynestyMetSim.runFromManualFit(str(tmp_path/'fit.json'), in_dir, fit_params=['rho', 'sigma'], \
+            output_dir=out_dir, only_plot=False, cores=1, sampler='dynesty')
+
+    record_files = [os.path.join(folder, name) for folder, _, files in os.walk(str(tmp_path)) \
+        for name in files if name.endswith('.dynesty.priors.json')]
+    assert len(record_files) == 1
+    open(record_files[0].replace('.priors.json', ''), 'w').close()
+
+    for fit_params, n_plots in ((['m_init', 'rho'], 0), (['rho', 'sigma'], 1)):
+        with patch.object(DynestyMetSim, 'restoreRunResults', return_value=None) as restore:
+            DynestyMetSim.runFromManualFit(str(tmp_path/'fit.json'), in_dir, fit_params=fit_params, \
+                output_dir=out_dir, only_plot=True, cores=1, sampler='dynesty')
+
+        assert restore.call_count == n_plots
+
+
+
+def testTrajectoryWithoutALightCurveIsSkipped(tmp_path):
+    """ Check that an event without a light curve is skipped, and does not stop the script. """
+
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+    for obs in traj.observations:
+        obs.absolute_magnitudes = np.full(len(obs.model_ht), 9.0)
+    savePickle(traj, str(tmp_path), EXAMPLE_PICKLE)
+
+    with pytest.raises(NoLightCurveError):
+        loadExample(folder=str(tmp_path))
+
+    finder = DynestyMetSim.autoSetupDynestyFiles(str(tmp_path/EXAMPLE_PICKLE), use_all_cameras=True)
+    assert not finder.base_names
 
 
 
