@@ -1,5 +1,5 @@
-""" Nested sampling of the MetSim parameters with nautilus, an alternative to dynesty which finds the regions
-    of high likelihood with neural networks and needs fewer simulations.
+""" Nested sampling of the MetSim parameters with nautilus, the default sampler, which finds the regions of
+    high likelihood with neural networks and needs fewer simulations than dynesty.
 
 Lange (2023), MNRAS 525, 3181, https://nautilus-sampler.readthedocs.io
 """
@@ -21,6 +21,10 @@ from wmpl.Dynesty.Likelihood import logLikelihoodDynesty
 from wmpl.Dynesty.Priors import priorDynesty
 from wmpl.Dynesty.Results import RestoredDynestyResults, priorVolumeFromWeights
 
+
+# Message if nautilus is needed but not installed
+NAUTILUS_MISSING = "Nautilus not found, install it with 'pip install nautilus-sampler h5py' or use dynesty " \
+    "with '--sampler dynesty'"
 
 # End of the name of the nautilus checkpoint files, which have to be HDF5 files
 NAUTILUS_SUFFIX = '_nautilus.h5'
@@ -157,7 +161,7 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
     """
 
     if not NAUTILUS_FOUND:
-        raise ImportError("Nautilus not found, install it with: pip install nautilus-sampler h5py")
+        raise ImportError(NAUTILUS_MISSING)
 
     if os.path.isfile(nautilus_file):
         checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, fixed_values)

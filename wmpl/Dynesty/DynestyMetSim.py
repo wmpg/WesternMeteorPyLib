@@ -38,8 +38,8 @@ from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrate
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, isPhysicalValue, isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
-from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, nautilusFilePath, isNautilusFile, priorsRecordPath, \
-    checkPriorsOfTheRun, runNautilus, restoreNautilusResults
+from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, nautilusFilePath, isNautilusFile, \
+    priorsRecordPath, checkPriorsOfTheRun, runNautilus, restoreNautilusResults
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
@@ -133,7 +133,7 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         fit_data: [tuple of str] Data to fit, lum (light curve) and lag or one of them. None by default, which
             fits both, or the same data as before if an existing run is resumed or plotted.
         sampler: [str] Sampler, dynesty or nautilus. None by default, which takes the sampler of an existing
-            run, and dynesty for a new one.
+            run, and nautilus for a new one.
         n_live: [int] Number of live points of a new run. None by default, which uses the one of the sampler.
 
     Return:
@@ -146,7 +146,7 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         return
 
     if (sampler == 'nautilus') and (not NAUTILUS_FOUND):
-        print("Nautilus not found, install it with: pip install nautilus-sampler h5py")
+        print(NAUTILUS_MISSING)
         return
 
     # initlize cml_args
@@ -213,6 +213,14 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
 
             # Take the checkpoint of the sampler and the fitted data of an existing run
             dynesty_file, existing_file = selectRunFile(dynesty_file, out_folder, sampler, resume)
+
+            # Stop if nautilus is needed, but still show the observations if there is no run to plot
+            if isNautilusFile(dynesty_file) and (not NAUTILUS_FOUND) \
+                and ((not only_plot) or os.path.isfile(existing_file)):
+
+                print("Skipping {:s}: {:s}".format(base_name, NAUTILUS_MISSING))
+                continue
+
             run_fit_data = readFittedData(existing_file)
 
             if (run_fit_data is not None) and (fit_data is not None) and (run_fit_data != fit_data):
@@ -1033,7 +1041,7 @@ def selectRunFile(dynesty_file, out_folder, sampler=None, resume=True):
 
     Keyword arguments:
         sampler: [str] Sampler, dynesty or nautilus. None by default, which takes the sampler of an existing
-            run, and dynesty for a new one.
+            run, and nautilus for a new one.
         resume: [bool] Resume an existing nautilus run instead of starting a new one. True by default.
 
     Return:
@@ -1048,11 +1056,11 @@ def selectRunFile(dynesty_file, out_folder, sampler=None, resume=True):
 
     nautilus_file = nautilusFilePath(dynesty_file)
 
-    # Take the sampler of the existing run
+    # Continue with dynesty if there is only a run of dynesty
     if sampler is None:
-        only_nautilus = os.path.isfile(_findExisting(nautilus_file)) \
-            and (not os.path.isfile(_findExisting(dynesty_file)))
-        sampler = 'nautilus' if only_nautilus else 'dynesty'
+        only_dynesty = os.path.isfile(_findExisting(dynesty_file)) \
+            and (not os.path.isfile(_findExisting(nautilus_file)))
+        sampler = 'dynesty' if (resume and only_dynesty) else 'nautilus'
 
     if sampler == 'dynesty':
         return dynesty_file, _findExisting(dynesty_file)
@@ -1368,9 +1376,9 @@ if __name__ == "__main__":
         help="Data to fit: lum (light curve), lag, or lum,lag. Both by default, and the same as before if " \
         "an existing run is resumed or plotted.")
 
-    arg_parser.add_argument('--sampler', metavar='SAMPLER', type=str, choices=('dynesty', 'nautilus'), \
-        default=None, help="Sampler, dynesty or nautilus. The sampler of an existing run by default, and " \
-        "dynesty for a new one.")
+    arg_parser.add_argument('--sampler', metavar='SAMPLER', type=str, choices=('nautilus', 'dynesty'), \
+        default=None, help="Sampler, nautilus or dynesty. The sampler of an existing run by default, and " \
+        "nautilus for a new one.")
 
     arg_parser.add_argument('--nlive', metavar='N_LIVE', type=int, default=None,
         help="Number of live points of a new run. By default 500 for dynesty and 2000 for nautilus.")
