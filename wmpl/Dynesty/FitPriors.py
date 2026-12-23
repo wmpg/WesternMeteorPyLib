@@ -89,6 +89,9 @@ NOISE_LINES = ('noise_lag,n_lag0/3,n_lag0*100,log', 'noise_lum,n_lum0/3,np.maxim
 # The reported height of the peak of a USG light curve is not exact, 1 km is used as its standard deviation
 USG_PEAK_LINE = 'peak_height,1000,h_peak,norm'
 
+# Noise of the USG light curve, with a constant noise floor and an error relative to the luminosity
+USG_NOISE_LINES = ('noise_lum,n_lum0,fix', 'noise_lum_rel,0.001,1,log')
+
 
 
 class FitPriorsError(ValueError):
@@ -419,7 +422,8 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False
     prior_lines, extraprior_lines, sampled = priorsFromConstants(const, fit_params=fit_params)
 
     if usg_input:
-        prior_lines.append(USG_PEAK_LINE)
+        prior_lines = [line for line in prior_lines if line not in NOISE_LINES]
+        prior_lines += list(USG_NOISE_LINES) + [USG_PEAK_LINE]
 
         # Keep the height of the peak of an earlier fit
         if getattr(const, 'peak_height', None):

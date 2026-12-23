@@ -8,14 +8,17 @@ from __future__ import print_function, division, absolute_import
 
 import json
 import os
+import types
 
 import numpy as np
 import pytest
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 from wmpl.Dynesty.FitPriors import writePriorsFromFit
-from wmpl.Dynesty.Likelihood import logLikelihoodDynesty, runSimulationDynesty, simulatedLuminosityUSG
-from wmpl.Dynesty.Observations import KT_TNT, ObservationData, USG_ZERO_MAG_INTENSITY
+from wmpl.Dynesty.Likelihood import logLikelihoodDynesty, luminosityVariance, runSimulationDynesty, \
+    simulatedLuminosityUSG
+from wmpl.Dynesty.Observations import KT_TNT, ObservationData, USG_ZERO_MAG_INTENSITY, \
+    fireballAboveNoise
 from wmpl.Dynesty.Plots import plotUSGLightCurve, plotUSGSimulation
 from wmpl.Dynesty.Priors import loadPriorsAndGenerateBounds
 from wmpl.MetSim.GUI import SimulationResults, loadUSGInputFile, saveConstants
@@ -211,6 +214,76 @@ def testLikelihoodInTime(tmp_path):
 
 
 
+def testNoiseFloor(tmp_path):
+    """ Check that the light curve is only fitted where the fireball is above the noise, and that the points
+        around it are an upper limit.
+    """
+
+    usg_file, const, peak_height = makeEvent(tmp_path, noise=NOISE)
+    obs_data, fixed_values = loadEvent(usg_file, peak_height, const)
+    assert obs_data.noise_floor == pytest.approx(NOISE, rel=0.3)
+
+    # All bright points are fitted, and those long after the fireball are not
+    fitted = obs_data.lum_fitted
+    assert np.all(fitted[obs_data.luminosity > 6*NOISE])
+    assert not np.any(fitted[-20:])
+
+    log_likelihood = lambda: logLikelihoodDynesty([const.m_init], obs_data, {'m_init': []}, fixed_values)
+    best = log_likelihood()
+
+    # The noise around the fireball does not change the likelihood
+    luminosity = obs_data.luminosity.copy()
+    obs_data.luminosity = np.where(fitted, luminosity, -5*luminosity)
+    assert log_likelihood() == best
+    obs_data.luminosity = luminosity
+
+    # A simulation which is bright where nothing was seen is less likely
+    obs_data.lum_fitted = fitted & (obs_data.time_lum < 0)
+    obs_data.luminosity = np.where(obs_data.lum_fitted, luminosity, 0.0)
+    assert log_likelihood() < best - 100
+
+
+
+def testFaintPartBetweenFlares():
+    """ Check that a faint part between two flares is fitted, and that a single noisy point is not. """
+
+    luminosity = np.random.default_rng(3).normal(0, 1.0, 600)
+    luminosity[200:250] += 30.0
+    luminosity[350:400] += 30.0
+    luminosity[500] = 10.0
+
+    fireball = np.flatnonzero(fireballAboveNoise(luminosity, 1.0))
+    assert abs(fireball[0] - 200) < 8
+    assert abs(fireball[-1] - 399) < 8
+    assert len(fireball) == fireball[-1] - fireball[0] + 1
+
+    # All points are used if nothing is above the noise
+    assert np.all(fireballAboveNoise(np.zeros(100), 1.0))
+
+
+
+def testRelativeNoise(tmp_path):
+    """ Check that the relative noise is added to the constant one, also for other light curves. """
+
+    obs_data = types.SimpleNamespace(noise_lum=3.0)
+    luminosity = np.array([0.0, 40.0])
+    assert np.all(luminosityVariance(luminosity, obs_data) == 9.0)
+    obs_data.noise_lum_rel = 0.1
+    assert luminosityVariance(luminosity, obs_data) == pytest.approx([9.0, 25.0])
+
+    # The likelihood is the highest for the true relative noise
+    usg_file, const, peak_height = makeEvent(tmp_path, noise=NOISE)
+    obs_data, fixed_values = loadEvent(usg_file, peak_height, const)
+    results = runSimulationDynesty([const.m_init], obs_data, ['m_init'], fixed_values)
+    luminosity, _ = simulatedLuminosityUSG(results, obs_data)
+    obs_data.luminosity += np.random.default_rng(2).normal(0, 0.1, len(luminosity))*luminosity
+
+    log_likelihoods = [logLikelihoodDynesty([noise], obs_data, {'noise_lum_rel': []}, \
+        dict(fixed_values, m_init=const.m_init)) for noise in (0.01, 0.1, 0.5)]
+    assert np.argmax(log_likelihoods) == 1
+
+
+
 def testPeakHeightPrior(tmp_path):
     """ Check that the height of the peak is sampled around the reported one with a manual fit, and that the
         noise of the lag is left out.
@@ -340,7 +413,7 @@ def testRunUSG(tmp_path, monkeypatch):
     assert len(runs) == 1
     obs_data, flags_dict = runs[0][1], runs[0][3]
     assert obs_data.fit_data == ('lum', )
-    assert list(flags_dict) == ['m_init', 'noise_lum', 'peak_height']
+    assert list(flags_dict) == ['m_init', 'noise_lum_rel', 'peak_height']
 
     # The manual fit is plotted at the start, and the observations are saved with the run
     out_dir = tmp_path/'out'/'usg_event'

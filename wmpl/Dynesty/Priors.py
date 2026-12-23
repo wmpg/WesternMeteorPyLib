@@ -875,6 +875,8 @@ def removeUnusedNoise(bounds, flags_dict, fixed_values, fit_data):
     """
 
     unused = [noise_name for name, noise_name in FIT_DATA_NOISE.items() if name not in fit_data]
+    if 'lum' not in fit_data:
+        unused.append('noise_lum_rel')
 
     bounds = [bound for bound, var_name in zip(bounds, flags_dict) if var_name not in unused]
     flags_dict = {var_name: flags for var_name, flags in flags_dict.items() if var_name not in unused}

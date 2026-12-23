@@ -7,6 +7,7 @@ import re
 import signal
 
 import numpy as np
+from scipy.special import log_ndtr
 
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
@@ -17,7 +18,8 @@ from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativ
 # Parameters which have to be larger than zero, without the suffix of the fragmentation entry
 POSITIVE_PARAMETERS = ('v_init', 'm_init', 'rho', 'rho_grain', 'gamma', 'shape_factor', 'lum_eff', \
     'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'peak_height', 'disruption_mass_min_ratio', \
-    'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', 'noise_lum')
+    'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', \
+    'noise_lum', 'noise_lum_rel')
 
 # Parameters which can also be zero, which turns the process off
 NON_NEGATIVE_PARAMETERS = ('sigma', 'erosion_coeff', 'erosion_coeff_change', 'erosion_sigma_change', \
@@ -679,6 +681,22 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
 
 
 
+def luminosityVariance(luminosity_sim, obs_data):
+    """ Compute the variance of the observed luminosity around the simulated one. It has a constant part, and
+        one relative to the luminosity if noise_lum_rel is used.
+
+    Arguments:
+        luminosity_sim: [ndarray] Simulated luminosity (W).
+        obs_data: [object] Observations, with the noise.
+
+    Return:
+        [ndarray] Variance of every point (W^2).
+    """
+
+    return obs_data.noise_lum**2 + (getattr(obs_data, 'noise_lum_rel', 0.0)*luminosity_sim)**2
+
+
+
 def logLikelihoodLum(simulation_results, obs_data):
     """ Compute the log-likelihood of the observed light curve.
 
@@ -696,8 +714,16 @@ def logLikelihoodLum(simulation_results, obs_data):
         if luminosity_sim is None:
             return -np.inf
 
-        return np.sum(-0.5*np.log(2*np.pi*obs_data.noise_lum**2) \
-            - 0.5/(obs_data.noise_lum**2)*(obs_data.luminosity - luminosity_sim)**2)
+        variance = luminosityVariance(luminosity_sim, obs_data)
+        log_likelihood = -0.5*np.log(2*np.pi*variance) \
+            - 0.5/variance*(obs_data.luminosity - luminosity_sim)**2
+
+        # Only use the noise floor as an upper limit of the light before and after the fireball
+        outside = ~np.asarray(obs_data.lum_fitted)
+        log_likelihood[outside] = log_ndtr((obs_data.lum_upper_limit - luminosity_sim[outside]) \
+            /np.sqrt(variance[outside]))
+
+        return np.sum(log_likelihood)
 
     # Map the observed heights onto the simulation up to the first rise of the leading fragment
     n_descent = leadingFragmentDescent(simulation_results)
@@ -728,8 +754,10 @@ def logLikelihoodLum(simulation_results, obs_data):
     if np.sum(~np.isnan(luminosity_sim)) != np.sum(~np.isnan(obs_data.luminosity)):
         return -np.inf
 
-    return np.nansum(-0.5*np.log(2*np.pi*obs_data.noise_lum**2) \
-        - 0.5/(obs_data.noise_lum**2)*(obs_data.luminosity - luminosity_sim)**2)
+    variance = luminosityVariance(luminosity_sim, obs_data)
+
+    return np.nansum(-0.5*np.log(2*np.pi*variance) \
+        - 0.5/variance*(obs_data.luminosity - luminosity_sim)**2)
 
 
 
@@ -794,6 +822,9 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
             obs_metsim_obj.noise_lag = guess_var[i]
         if var_name == 'noise_lum':
             obs_metsim_obj.noise_lum = guess_var[i]
+
+    # Take the relative noise, which is not used if it is not in the prior file
+    obs_metsim_obj.noise_lum_rel = dict(fix_var, **dict(zip(var_names, guess_var))).get('noise_lum_rel', 0.0)
 
     if 'erosion_mass_max' in var_names and 'm_init' in var_names:
         # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the m_init

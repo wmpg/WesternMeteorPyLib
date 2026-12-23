@@ -33,6 +33,9 @@ USG_ZERO_MAG_INTENSITY = 248.0
 # Energy of a kiloton of TNT (J)
 KT_TNT = 4.185e12
 
+# Points over which the USG light curve is smoothed to find the beginning and the end of the fireball
+USG_SMOOTHING_POINTS = 9
+
 # Lowest height and speed simulated for USG fireballs (m and m/s), as their end is not measured
 USG_H_KILL = 1000.0
 USG_V_KILL = 3000.0
@@ -292,6 +295,41 @@ def loadLightCurveFile(lc_file, P_0m):
 
 
 
+def fireballAboveNoise(luminosity, noise_floor):
+    """ Find the part of a light curve where the fireball is above the noise. All points between its beginning
+        and end are taken, so that faint parts between the flares are kept.
+
+    Arguments:
+        luminosity: [ndarray] Observed luminosity (W), sorted by time.
+        noise_floor: [float] Standard deviation of the luminosity without the fireball (W).
+
+    Return:
+        [ndarray] True for the points of the fireball. All are True if no point is above the noise.
+    """
+
+    # Smooth the light curve, so that single noisy points are not taken as the fireball
+    n_half = USG_SMOOTHING_POINTS//2
+    smooth = np.convolve(np.pad(luminosity, n_half, mode='edge'), \
+        np.ones(USG_SMOOTHING_POINTS)/USG_SMOOTHING_POINTS, mode='valid')
+
+    significant = np.flatnonzero(smooth > 3*noise_floor)
+    if len(significant) == 0:
+        return np.ones(len(luminosity), dtype=bool)
+
+    # Extend the clearly visible part to where the light drops to the noise floor
+    first, last = significant[0], significant[-1]
+    while (first > 0) and (smooth[first - 1] > noise_floor):
+        first -= 1
+    while (last < len(luminosity) - 1) and (smooth[last + 1] > noise_floor):
+        last += 1
+
+    fireball = np.zeros(len(luminosity), dtype=bool)
+    fireball[first:last + 1] = True
+
+    return fireball
+
+
+
 class ObservationData:
     """ Class to load the observation data and create an object.
 
@@ -416,21 +454,29 @@ class ObservationData:
         self.v_init = float(traj.orbit.v_init)
         self.v_rotation = 0.0
 
-        # Take the noise from the beginning or the end, where there is the least light of the fireball
+        # Take the noise floor from the beginning or the end, where there is the least light of the fireball
         n_edge = min(max(10, len(intensity)//10), len(intensity)//2)
+        edge_noise = [np.std(self.luminosity[:n_edge]), np.std(self.luminosity[-n_edge:])]
+
+        # Skip an edge without any scatter, e.g. filled with zeros
+        edge_noise = [noise for noise in edge_noise if noise > 0]
+        if not edge_noise:
+            print("NOTE: The beginning and the end of the light curve are constant, so the noise is " \
+                "set to 1% of the peak.")
+            edge_noise = [0.01*np.max(self.luminosity)]
+
+        self.noise_floor = float(min(edge_noise))
         if np.isnan(self.noise_lum):
-            edge_noise = [np.std(self.luminosity[:n_edge]), np.std(self.luminosity[-n_edge:])]
-
-            # Skip an edge without any scatter, e.g. filled with zeros
-            edge_noise = [noise for noise in edge_noise if noise > 0]
-            if not edge_noise:
-                print("NOTE: The beginning and the end of the light curve are constant, so the noise is " \
-                    "set to 1% of the peak.")
-                edge_noise = [0.01*np.max(self.luminosity)]
-
-            self.noise_lum = float(min(edge_noise))
-            print("Noise of the light curve from its beginning and end: {:.3g} W".format(self.noise_lum))
+            self.noise_lum = self.noise_floor
         self.noise_mag = 0.1
+
+        # Only fit the fireball, and use the points around it as an upper limit
+        self.lum_fitted = fireballAboveNoise(self.luminosity, self.noise_floor)
+        self.lum_upper_limit = 3*self.noise_floor
+        print("Noise floor {:.3g} W ({:+.1f} mag), the fireball is above it from {:.2f} s to {:.2f} s, " \
+            "{:d} of {:d} points are fitted".format(self.noise_floor, \
+            -2.5*np.log10(self.noise_floor/self.P_0m), self.time_lum[self.lum_fitted][0], \
+            self.time_lum[self.lum_fitted][-1], np.sum(self.lum_fitted), len(intensity)))
 
         # Compute the luminous efficiency for the total optical energy (Brown et al. 2002)
         optical_energy = float(trapezoid(self.luminosity, x=self.time_lum))

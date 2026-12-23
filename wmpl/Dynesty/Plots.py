@@ -43,7 +43,7 @@ from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
 from wmpl.Utils.Physics import calcRadiatedEnergy, trapezoid
 
 
-def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
+def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, best_noise_lum_rel=0):
     """ Plot data from json files in the output folder against observations.
     
     The real LogL is computed with the best noise levels if provided. Initially is defined as guess.
@@ -55,6 +55,7 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
     Keyword arguments:
         best_noise_lum: [float] Best noise level for luminosity. 0 by default.
         best_noise_lag: [float] Best noise level for lag. 0 by default.
+        best_noise_lum_rel: [float] Best noise relative to the luminosity, for USG light curves. 0 by default.
 
     Return:
         None
@@ -113,6 +114,7 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
             if getattr(obs_data, 'usg_input', False):
                 guess_manual.append(best_noise_lum or obs_data.noise_lum)
                 flags_dict_manual["noise_lum"] = ["invgamma"]
+                fixed_values_manual["noise_lum_rel"] = best_noise_lum_rel
                 manual_logL = logLikelihoodDynesty(guess_manual, copy.copy(obs_data), flags_dict_manual, \
                     fixed_values_manual)
                 simulation_manual = runSimulationDynesty(guess_manual, obs_data, list(flags_dict_manual), \
@@ -168,8 +170,8 @@ def luminosityToMagnitude(luminosity, P_0m):
 
 
 
-def plotUSGLightCurve(obs_data, luminosity_sim=None, height_sim=None, bands_lum=None, output_folder='', \
-    file_name='', color_sim='black', label_sim='Best Fit'):
+def plotUSGLightCurve(obs_data, luminosity_sim=None, height_sim=None, bands_lum=None, noise=None, \
+    output_folder='', file_name='', color_sim='black', label_sim='Best Fit'):
     """ Plot the observed USG light curve and the simulated one in time, and their residuals.
 
     Arguments:
@@ -182,6 +184,8 @@ def plotUSGLightCurve(obs_data, luminosity_sim=None, height_sim=None, bands_lum=
             default.
         bands_lum: [dict] Quantiles of the simulated luminosity (W), see posteriorBandsVsHeightParallel. None
             by default.
+        noise: [tuple of float] Constant (W) and relative noise of the simulation. None by default, which only
+            shows the noise floor.
         output_folder: [str] Path to the output folder. Empty string by default.
         file_name: [str] Name of the plot. Empty string by default.
         color_sim: [str] Color of the simulation. 'black' by default.
@@ -203,9 +207,19 @@ def plotUSGLightCurve(obs_data, luminosity_sim=None, height_sim=None, bands_lum=
                 linewidth=0)
 
     # Plot the observed light curve
-    label_obs = str(obs_data.stations_lum[0])
-    ax_lum.plot(time, obs_data.luminosity, '.', markersize=3, color='tab:blue', label=label_obs)
-    ax_mag.plot(time, obs_data.absolute_magnitudes, '.', markersize=3, color='tab:blue', label=label_obs)
+    fitted = np.asarray(obs_data.lum_fitted)
+    for points, color, label in ((fitted, 'tab:blue', str(obs_data.stations_lum[0])), \
+        (~fitted, 'darkgray', "Not above the noise")):
+
+        ax_lum.plot(time[points], obs_data.luminosity[points], '.', markersize=3, color=color, label=label)
+        ax_mag.plot(time[points], obs_data.absolute_magnitudes[points], '.', markersize=3, color=color)
+
+    # Show the noise floor and the upper limit for the light around the fireball
+    ax_mag.axhline(luminosityToMagnitude(obs_data.noise_floor, obs_data.P_0m), color='gray', \
+        linestyle='--', linewidth=1, label="Noise floor")
+    ax_mag.axhline(luminosityToMagnitude(obs_data.lum_upper_limit, obs_data.P_0m), color='gray', \
+        linestyle=':', linewidth=1, label="Upper limit")
+    ax_mag.legend(loc='lower center', fontsize=8)
 
     # Keep the magnitudes in the range of the observations
     mag_min, mag_max = np.nanmin(obs_data.absolute_magnitudes), np.nanmax(obs_data.absolute_magnitudes)
@@ -215,12 +229,17 @@ def plotUSGLightCurve(obs_data, luminosity_sim=None, height_sim=None, bands_lum=
     if luminosity_sim is not None:
         magnitude_sim = luminosityToMagnitude(luminosity_sim, obs_data.P_0m)
         ax_lum.plot(time, luminosity_sim, color=color_sim, label=label_sim)
-        ax_mag.plot(time, magnitude_sim, color=color_sim, label=label_sim)
+        ax_mag.plot(time, magnitude_sim, color=color_sim)
         ax_lum_res.plot(time, obs_data.luminosity - luminosity_sim, '.', markersize=3, color=color_sim)
-        ax_mag_res.plot(time, obs_data.absolute_magnitudes - magnitude_sim, '.', markersize=3, \
-            color=color_sim)
+        ax_mag_res.plot(time[fitted], (obs_data.absolute_magnitudes - magnitude_sim)[fitted], '.', \
+            markersize=3, color=color_sim)
 
-    ax_lum_res.axhspan(-obs_data.noise_lum, obs_data.noise_lum, color='gray', alpha=0.2)
+    # Show the noise, which can also depend on the simulated luminosity
+    noise_lum, noise_lum_rel = noise if noise is not None else (obs_data.noise_floor, 0.0)
+    noise_lum = np.full(len(time), float(noise_lum))
+    if luminosity_sim is not None:
+        noise_lum = np.hypot(noise_lum, noise_lum_rel*luminosity_sim)
+    ax_lum_res.fill_between(time, -noise_lum, noise_lum, color='gray', alpha=0.2, linewidth=0)
     ax_mag_res.set_ylim(2, -2)
 
     ax_lum.set_ylabel("Luminosity (W)")
@@ -257,6 +276,22 @@ def plotUSGLightCurve(obs_data, luminosity_sim=None, height_sim=None, bands_lum=
 
 
 
+def noiseOfSimulation(sim_data, obs_data):
+    """ Get the noise of the light curve with which a simulation was made.
+
+    Arguments:
+        sim_data: [SimulationResults object] The simulation.
+        obs_data: [object] Observations loaded from a USG input file.
+
+    Return:
+        noise_lum, noise_lum_rel: [tuple of float] Constant (W) and relative noise.
+    """
+
+    return getattr(sim_data.const, 'noise_lum', obs_data.noise_floor), \
+        getattr(sim_data.const, 'noise_lum_rel', 0.0)
+
+
+
 def plotUSGSimulation(obs_data, sim_data, output_folder, file_name, color_sim='black', label_sim='Best Fit'):
     """ Plot the USG light curve and a simulation, if it reaches the peak height.
 
@@ -278,7 +313,8 @@ def plotUSGSimulation(obs_data, sim_data, output_folder, file_name, color_sim='b
             label_sim))
         return
 
-    plotUSGLightCurve(obs_data, luminosity_sim, height_sim=height_sim, output_folder=output_folder, \
+    plotUSGLightCurve(obs_data, luminosity_sim, height_sim=height_sim, \
+        noise=noiseOfSimulation(sim_data, obs_data), output_folder=output_folder, \
         file_name=file_name, color_sim=color_sim, label_sim=label_sim)
 
 
@@ -1250,6 +1286,7 @@ def posteriorBandsVsHeightParallel(
         best_lum, best_ht = simulatedLuminosityUSG(sim_best, obs_data)
         best_mag = luminosityToMagnitude(best_lum, obs_data.P_0m)
         plotUSGLightCurve(obs_data, best_lum, height_sim=best_ht, bands_lum=bands_lum, \
+            noise=noiseOfSimulation(sim_best, obs_data), \
             output_folder=output_folder, file_name="{:s}_posterior_bands".format(file_name), \
             color_sim=color_best, label_sim=label_best)
     else:
@@ -1868,7 +1905,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'mass_index': r"$s$",
         'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
-        'noise_lum': r"$\sigma_{lum}$ [W]"
+        'noise_lum': r"$\sigma_{lum}$ [W]",
+        'noise_lum_rel': r"$\sigma_{rel}$"
     }
 
     # Mapping of original variable names to LaTeX-style labels
@@ -1903,7 +1941,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'mass_index': r"$s$",
         'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
-        'noise_lum': r"$\sigma_{lum}$ [W]"
+        'noise_lum': r"$\sigma_{lum}$ [W]",
+        'noise_lum_rel': r"$\sigma_{rel}$"
     }
 
     # check if there are variables in the flags_dict that are not in the variable_map
@@ -2119,7 +2158,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
         # Compare the points above the noise, as the others have no useful magnitude
         best_guess_lum, best_guess_ht = simulatedLuminosityUSG(best_guess_obj_plot, obs_data)
-        above_noise = (obs_data.luminosity > 3*obs_data.noise_lum) & (best_guess_lum > 0)
+        above_noise = (obs_data.luminosity > obs_data.lum_upper_limit) & obs_data.lum_fitted \
+            & (best_guess_lum > 0)
         if np.any(above_noise):
             obs_data.noise_mag = np.std(luminosityToMagnitude(best_guess_lum[above_noise], obs_data.P_0m) \
                 - obs_data.absolute_magnitudes[above_noise])
@@ -2361,15 +2401,15 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     # Take the noise of the best sample, with the parameters sampled in the logarithm as linear values
     best_sample = _apply_log_flags_to_sample(dynesty_run_results.samples[sim_num], variables, flags_dict)
     best_noise = {}
-    for noise_name in ('noise_lum', 'noise_lag'):
+    for noise_name in ('noise_lum', 'noise_lag', 'noise_lum_rel'):
         if noise_name in variables:
             best_noise[noise_name] = best_sample[variables.index(noise_name)]
         else:
-            best_noise[noise_name] = fixed_values.get(noise_name, getattr(obs_data, noise_name))
+            best_noise[noise_name] = fixed_values.get(noise_name, getattr(obs_data, noise_name, 0.0))
 
     print('Correct the LogL with the best noise values for the json files (if any):')
     plotJSONDataVsObs(obs_data, output_folder, best_noise_lum=best_noise['noise_lum'], \
-        best_noise_lag=best_noise['noise_lag'])
+        best_noise_lag=best_noise['noise_lag'], best_noise_lum_rel=best_noise['noise_lum_rel'])
 
     ### PLOT posterior bands vs height and save to backup ###
 
@@ -2399,6 +2439,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
             if usg_input:
                 plotUSGLightCurve(obs_data, best_lum, height_sim=best_guess_ht, bands_lum=bands_lum, \
+                    noise=noiseOfSimulation(best_guess_obj_plot, obs_data), \
                     output_folder=output_folder, file_name="{:s}_posterior_bands".format(file_name))
             else:
                 _plot_bands_obs_best(

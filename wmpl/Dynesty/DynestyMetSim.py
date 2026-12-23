@@ -491,6 +491,7 @@ def simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values):
     # Take the noise from the observations, and the height of the peak if it is not in the manual fit
     values = dict(manual_fit, noise_lag=obs_data.noise_lag, noise_lum=obs_data.noise_lum)
     values.setdefault('peak_height', getattr(obs_data, 'peak_height', None))
+    values.setdefault('noise_lum_rel', 0.1)
     sample = [values[name] for name in flags_dict]
 
     return sample, runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values)
