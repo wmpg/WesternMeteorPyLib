@@ -68,6 +68,9 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
 
     # delete any json file that ends with _with_noise.json
     json_files = [f for f in json_files if not f.endswith('_with_noise.json')]
+
+    # Skip the priors saved with the nautilus runs
+    json_files = [f for f in json_files if not f.endswith('.priors.json')]
     
     for const_json_name in json_files:
         print(f"Plotting simulation from json file: {const_json_name}")
@@ -2332,9 +2335,11 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     with open(log_file, "a") as f:
         f.write('\n'+summary_str)
         # f.write("H info.gain: "+str(np.round(dynesty_run_results.information[-1],3))+'\n')
-        f.write("niter i.e number of metsim simulated events\n")
+        f.write("niter i.e number of samples in the results\n" if is_nautilus \
+            else "niter i.e number of metsim simulated events\n")
         f.write("ncall i.e. number of likelihood evaluations\n")
-        f.write("eff(%) i.e. (niter/ncall)*100 eff. of the logL call \n")
+        f.write("eff(%) i.e. (n_eff/ncall)*100, where n_eff is the number of effective samples\n" \
+            if is_nautilus else "eff(%) i.e. (niter/ncall)*100 eff. of the logL call \n")
         f.write("logz i.e. final estimated evidence\n")
         # f.write("H info.gain i.e. big H very small peak posterior, low H broad posterior distribution no need for a lot of live points\n")
         f.write(f"\nTau: {tau_median:.2f} 95CI ({tau_low95:.2f} - {tau_high95:.2f}) %\n")
