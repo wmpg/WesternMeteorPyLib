@@ -121,6 +121,9 @@ The magnitude is computed from the intensity `I` as `-2.5*log10(I/248)`, and the
 speed, so they are too low after the fireball starts to slow down. The lag and the deceleration are not known
 either, and the GUI shows them as zero.
 
+The [nested sampling](../Dynesty/README.md#usgcneos-fireballs) reads the same file with its `--usg` option. It
+compares the light curve in time and not at these heights, so it is not affected by the constant speed.
+
 As the file is run as Python code, only open files you trust.
 
 ## Making the fit

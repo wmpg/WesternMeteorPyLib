@@ -1,0 +1,307 @@
+""" Tests the nested sampling of the USG/CNEOS fireballs, of which only the light curve is measured.
+
+Run with pytest:
+    python -m pytest wmpl/Dynesty/Tests/test_DynestyUSG.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import json
+import os
+
+import numpy as np
+import pytest
+
+import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
+from wmpl.Dynesty.FitPriors import writePriorsFromFit
+from wmpl.Dynesty.Likelihood import logLikelihoodDynesty, runSimulationDynesty, simulatedLuminosityUSG
+from wmpl.Dynesty.Observations import KT_TNT, ObservationData, USG_ZERO_MAG_INTENSITY
+from wmpl.Dynesty.Plots import plotUSGLightCurve, plotUSGSimulation
+from wmpl.Dynesty.Priors import loadPriorsAndGenerateBounds
+from wmpl.MetSim.GUI import SimulationResults, loadUSGInputFile, saveConstants
+from wmpl.MetSim.MetSimErosion import Constants, runSimulation
+from wmpl.Utils.AtmosphereDensity import getAtmDensityTable, ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX
+from wmpl.Utils.TrajConversions import date2JD
+
+
+# Height of the peak (m), speed (m/s) and power of a zero-magnitude meteor (W) of the synthetic fireball
+PEAK_HEIGHT = 30000.0
+SPEED = 18000.0
+P_0M = 3030.0
+
+# Noise of the synthetic light curve (W)
+NOISE = 2e8
+
+
+
+def makeFireball():
+    """ Make the constants of a fireball which slows down strongly before the end.
+
+    Return:
+        [Constants object] Constants of the simulation.
+    """
+
+    const = Constants()
+    const.v_init, const.m_init, const.rho, const.sigma = SPEED, 1000.0, 3300.0, 0.01/1e6
+    const.zenith_angle, const.erosion_on, const.disruption_on = np.radians(45), False, False
+    const.lum_eff_type, const.lum_eff, const.P_0m, const.dt = 0, 5.0, P_0M, 0.01
+    const.h_kill, const.v_kill = 1000.0, 3000.0
+
+    # Take the atmosphere at the location and the time in the USG file
+    const.atm_density_model = 'table'
+    const.atm_table_ht, const.atm_table_log10_rho = getAtmDensityTable(np.radians(20), np.radians(30), \
+        ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX, date2JD(2020, 1, 1, 10, 0, 0))
+
+    return const
+
+
+
+def writeUSGFile(file_path, time_data, luminosity, additional_lcs=False):
+    """ Write a USG input file in the format of the MetSim GUI.
+
+    Arguments:
+        file_path: [str] Path to the file.
+        time_data: [ndarray] Times (s).
+        luminosity: [ndarray] Luminosity (W).
+
+    Keyword arguments:
+        additional_lcs: [bool] Write another light curve too. False by default.
+
+    Return:
+        [str] Path to the file.
+    """
+
+    intensity = luminosity/P_0M*USG_ZERO_MAG_INTENSITY
+    with open(file_path, 'w') as f:
+        f.write('time = "2020-01-01 10:00:00"\nlat, lon, ht = 20.0, 30.0, {:f}\n'.format(PEAK_HEIGHT/1000))
+        f.write("azimuth, entry_angle, v = 120.0, 45.0, {:f}\nP_0m_bolo = {:f}\n".format(SPEED/1000, P_0M))
+        f.write("usg_intensity_data = {!r}\n".format([(float(t), float(value)) \
+            for t, value in zip(time_data, intensity)]))
+        if additional_lcs:
+            f.write("additional_lcs = {'GLM': [(-0.1, -15.0), (0.0, -16.0), (0.1, -15.0)]}\n")
+
+    return str(file_path)
+
+
+
+def makeEvent(tmp_path, noise=0.0, **kwargs):
+    """ Simulate a fireball and write its light curve to a USG file, with the time counted from an arbitrary
+        zero.
+
+    Arguments:
+        tmp_path: [Path object] Folder for the file.
+
+    Keyword arguments:
+        noise: [float] Standard deviation of the noise (W). 0 by default.
+        **kwargs: Options of writeUSGFile.
+
+    Return:
+        usg_file, const, peak_height: [tuple] Path to the file, constants of the fireball and the height at
+            the brightest point (m).
+    """
+
+    const = makeFireball()
+    results = SimulationResults(const, *runSimulation(const, compute_wake=False))
+    luminosity = np.nan_to_num(np.array(results.luminosity_arr, dtype=float))
+    peak = np.argmax(luminosity)
+
+    # Take the points around the peak, also after the end of the fireball
+    time_data = np.arange(-2.0, 3.0, 0.02)
+    observed = np.interp(time_data + results.time_arr[peak], results.time_arr, luminosity, right=0.0)
+    observed += np.random.default_rng(1).normal(0, noise, len(observed))
+
+    usg_file = writeUSGFile(tmp_path/'usg_event.txt', time_data + 5.0, observed, **kwargs)
+
+    return usg_file, const, float(results.leading_frag_height_arr[peak])
+
+
+
+def loadEvent(usg_file, peak_height, const):
+    """ Load the light curve of a synthetic fireball for the likelihood.
+
+    Arguments:
+        usg_file: [str] Path to the USG file.
+        peak_height: [float] Height at the peak (m).
+        const: [Constants object] Constants of the fireball.
+
+    Return:
+        obs_data, fixed_values: [tuple] Observations, and all parameters of the fireball (dictionary).
+    """
+
+    obs_data = ObservationData(usg_file, lum_noise_prior=np.nan, usg_input=True)
+    obs_data.fit_data, obs_data.disruption_on, obs_data.lum_eff_type = ('lum', ), False, 0
+    obs_data.dt, obs_data.h_kill, obs_data.v_kill = const.dt, const.h_kill, const.v_kill
+
+    fixed_values = {name: getattr(const, name) for name in ('v_init', 'rho', 'sigma', 'zenith_angle', \
+        'erosion_on', 'lum_eff', 'gamma')}
+    fixed_values['peak_height'] = peak_height
+
+    return obs_data, fixed_values
+
+
+
+def testLoadUSGFile(tmp_path):
+    """ Check the loaded light curve, that the motion is not made up, and that no files are written next to
+        the input file.
+    """
+
+    usg_file, const, _ = makeEvent(tmp_path, noise=NOISE, additional_lcs=True)
+    obs_data = ObservationData(usg_file, lum_noise_prior=np.nan, usg_input=True)
+
+    # The files of the loader are not written next to the input file
+    assert os.listdir(str(tmp_path)) == ['usg_event.txt']
+
+    # The time is zero at the peak
+    assert obs_data.time_lum[np.argmax(obs_data.luminosity)] == 0
+    assert obs_data.peak_height == pytest.approx(PEAK_HEIGHT)
+    assert set(obs_data.stations_lum) == {'CNEOS'}
+
+    # A file loaded after another one does not take its light curves
+    other_file = writeUSGFile(tmp_path/'other.txt', obs_data.time_lum, obs_data.luminosity)
+    _, traj = loadUSGInputFile(str(tmp_path), os.path.basename(other_file))
+    assert [obs.station_id for obs in traj.observations] == ['CNEOS']
+
+    # The points below zero are kept as noise, but have no magnitude
+    assert np.any(obs_data.luminosity < 0)
+    assert np.array_equal(np.isnan(obs_data.absolute_magnitudes), obs_data.luminosity <= 0)
+    assert obs_data.noise_lum == pytest.approx(NOISE, rel=0.4)
+
+    assert obs_data.available_data == ('lum', )
+    assert np.all(np.isnan(obs_data.velocities)) and np.all(np.isnan(obs_data.lag))
+    # Check the luminous efficiency from the total energy
+    energy = np.sum(obs_data.luminosity)*0.02
+    assert obs_data.lum_eff_brown == pytest.approx(12.12*(energy/KT_TNT)**0.115, rel=1e-3)
+
+
+
+def testLikelihoodInTime(tmp_path):
+    """ Check that the true fireball reproduces the light curve in time, which it does not with the heights
+        computed at a constant speed, and that a wrong height of the peak or mass is less likely.
+    """
+
+    usg_file, const, peak_height = makeEvent(tmp_path)
+    obs_data, fixed_values = loadEvent(usg_file, peak_height, const)
+
+    results = runSimulationDynesty([const.m_init], obs_data, ['m_init'], fixed_values)
+    luminosity, height = simulatedLuminosityUSG(results, obs_data)
+
+    peak_luminosity = np.max(obs_data.luminosity)
+    assert np.max(np.abs(luminosity - obs_data.luminosity)) < 0.02*peak_luminosity
+
+    # There is no light after the end of the simulation
+    assert (luminosity[-1] == 0) and np.isnan(height[-1])
+
+    # The fireball is higher than it would be at a constant speed
+    bright = np.isfinite(height) & (luminosity > 0.1*peak_luminosity) & (obs_data.time_lum > 0)
+    height_constant_speed = obs_data.height_lum - PEAK_HEIGHT + peak_height
+    assert np.max((height - height_constant_speed)[bright]) > 500
+
+
+    obs_data.noise_lum = NOISE
+    log_likelihood = lambda mass, **values: logLikelihoodDynesty([mass], obs_data, {'m_init': []}, \
+        dict(fixed_values, **values))
+
+    best = log_likelihood(const.m_init)
+    assert np.isfinite(best)
+    assert best > log_likelihood(1.1*const.m_init) + 10
+    assert best > log_likelihood(const.m_init, peak_height=peak_height + 1000) + 10
+
+    # A fireball which does not reach the height of the peak is rejected
+    assert log_likelihood(const.m_init, peak_height=2000.0) == -np.inf
+
+
+
+def testPeakHeightPrior(tmp_path):
+    """ Check that the height of the peak is sampled around the reported one with a manual fit, and that the
+        noise of the lag is left out.
+    """
+
+    usg_file, const, _ = makeEvent(tmp_path, noise=NOISE)
+    saveConstants(const, str(tmp_path), 'fit.json')
+    obs_data = ObservationData(usg_file, lum_noise_prior=np.nan, usg_input=True)
+
+    prior_file, _, _ = writePriorsFromFit(str(tmp_path/'fit.json'), str(tmp_path), usg_input=True)
+    bounds, flags_dict, _ = loadPriorsAndGenerateBounds(obs_data, prior_file)
+
+    assert bounds[list(flags_dict).index('peak_height')] == pytest.approx((1000, PEAK_HEIGHT))
+    assert flags_dict['peak_height'] == ['norm']
+    assert 'noise_lag' not in flags_dict
+
+    # The height of the peak is not in the priors of other observations
+    prior_file, _, _ = writePriorsFromFit(str(tmp_path/'fit.json'), str(tmp_path))
+    with open(prior_file) as f:
+        assert 'peak_height' not in f.read()
+
+
+
+def testLuminousEfficiency(tmp_path, capsys):
+    """ Check that the luminous efficiency of Brown et al. (2002) is used only if there is none in the prior
+        file, and that a USG file is not fitted without a prior file.
+    """
+
+    usg_file, const, _ = makeEvent(tmp_path, noise=NOISE)
+
+    # There is no default prior for fireballs
+    finder = DynestyMetSim.autoSetupDynestyFiles(usg_file, usg_input=True)
+    assert not finder.base_names
+    assert "needs a prior file" in capsys.readouterr().out
+
+    lines = ["m_init,100,10000,log", "noise_lum,1e7,1e10,log"] + ["{:s},{!r},fix".format(name, \
+        float(getattr(const, name))) for name in ('v_init', 'zenith_angle', 'rho', 'sigma', 'rho_grain', \
+        'gamma', 'shape_factor', 'erosion_height_start', 'erosion_coeff', 'erosion_mass_index')]
+    prior_file = tmp_path/'test.prior'
+    prior_file.write_text("\n".join(lines) + "\n")
+
+    finder = DynestyMetSim.autoSetupDynestyFiles(usg_file, prior_file=str(prior_file), usg_input=True)
+    fixed_values = finder.input_folder_file[0][4]
+    obs_data = finder.obsInstance(finder.base_names[0])
+    assert fixed_values['lum_eff_type'] == 0
+    assert fixed_values['lum_eff'] == obs_data.lum_eff_brown
+
+    prior_file.write_text("\n".join(lines + ["lum_eff_type,7,fix"]) + "\n")
+    finder = DynestyMetSim.autoSetupDynestyFiles(usg_file, prior_file=str(prior_file), usg_input=True)
+    fixed_values = finder.input_folder_file[0][4]
+    assert (fixed_values['lum_eff_type'] == 7) and ('lum_eff' not in fixed_values)
+
+
+
+def testPlots(tmp_path):
+    """ Check that the plots are made with and without a simulation. """
+
+    usg_file, const, peak_height = makeEvent(tmp_path, noise=NOISE)
+    obs_data, fixed_values = loadEvent(usg_file, peak_height, const)
+    results = runSimulationDynesty([const.m_init], obs_data, ['m_init'], fixed_values)
+
+    plotUSGLightCurve(obs_data, output_folder=str(tmp_path), file_name='data')
+    plotUSGSimulation(obs_data, results, str(tmp_path), 'fit')
+    assert (tmp_path/'data_USG_light_curve.png').exists() and (tmp_path/'fit_USG_light_curve.png').exists()
+
+    # There is no plot of a simulation which does not reach the peak
+    results.const.peak_height = 2000.0
+    plotUSGSimulation(obs_data, results, str(tmp_path), 'high')
+    assert not (tmp_path/'high_USG_light_curve.png').exists()
+
+
+
+def testRunUSG(tmp_path, monkeypatch):
+    """ Check that a USG file and a manual fit are passed to the sampler, and only the light curve is. """
+
+    usg_file, const, _ = makeEvent(tmp_path, noise=NOISE)
+    os.makedirs(str(tmp_path/'fit'))
+    saveConstants(const, str(tmp_path/'fit'), 'fit.json')
+
+    runs = []
+    monkeypatch.setattr(DynestyMetSim, 'dynestyMainRun', lambda *args, **kwargs: runs.append(args))
+    DynestyMetSim.runFromManualFit(str(tmp_path/'fit'/'fit.json'), usg_file, fit_params=['m_init'], \
+        output_dir=str(tmp_path/'out'), sampler='dynesty', cores=1, only_plot=False, usg_input=True)
+
+    assert len(runs) == 1
+    obs_data, flags_dict = runs[0][1], runs[0][3]
+    assert obs_data.fit_data == ('lum', )
+    assert list(flags_dict) == ['m_init', 'noise_lum', 'peak_height']
+
+    # The manual fit is plotted at the start, and the observations are saved with the run
+    out_dir = tmp_path/'out'/'usg_event'
+    assert (out_dir/'usg_event_manual_fit_USG_light_curve.png').exists()
+    with open(str(out_dir/'obs_data_usg_event.json')) as f:
+        assert json.load(f)['usg_input']

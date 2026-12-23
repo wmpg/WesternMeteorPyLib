@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import tempfile
 
 import numpy as np
 import scipy
@@ -15,14 +17,25 @@ from scipy.optimize import minimize
 from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, matchCamera, \
     medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
-from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants
+from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
 from wmpl.Utils.Math import meanAngle, mergeClosePoints
-from wmpl.Utils.Physics import calcMass, earthRotationSpeed
+from wmpl.Utils.Physics import calcMass, earthRotationSpeed, trapezoid
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensityTable, atmDensityTableInfo, \
     ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX
 from wmpl.Utils.Pickling import loadPickle
+
+
+# Intensity of a zero magnitude meteor in the USG light curves (W/sr), see MetSim.GUI.loadUSGInputFile
+USG_ZERO_MAG_INTENSITY = 248.0
+
+# Energy of a kiloton of TNT (J)
+KT_TNT = 4.185e12
+
+# Lowest height and speed simulated for USG fireballs (m and m/s), as their end is not measured
+USG_H_KILL = 1000.0
+USG_V_KILL = 3000.0
 
 
 class NoLightCurveError(ValueError):
@@ -297,11 +310,12 @@ class ObservationData:
             use_all_cameras, fps_prior and P_0m_prior. Only used for pickle files. Empty string by default.
         lc_file: [str] Path to a CSV file with the light curve, which is used in place of the one in the
             pickle file. Empty string by default.
+        usg_input: [bool] The file is a USG/CNEOS input file of the MetSim GUI. False by default.
 
     """
     def __init__(self, obs_file_path, use_all_cameras=False, lag_noise_prior=40, lum_noise_prior=2.5, 
                  fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", camera_file="",
-                 lc_file=""):
+                 lc_file="", usg_input=False):
         self.noise_lag = lag_noise_prior
         self.noise_lum = lum_noise_prior
         self.file_name = obs_file_path
@@ -311,7 +325,9 @@ class ObservationData:
             obs_file_path = obs_file_path[0]
 
         # check if the file is a json file
-        if obs_file_path.endswith('.pickle'):
+        if usg_input:
+            self.loadUSGData(obs_file_path, P_0m_prior)
+        elif obs_file_path.endswith('.pickle'):
             self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior, \
                 camera_file, lc_file)
         elif obs_file_path.endswith('.json'):
@@ -342,6 +358,97 @@ class ObservationData:
             json.dump(data, f, indent=2)
         
         print(f"Saved object state to {filepath}")
+
+    def loadUSGData(self, usg_file, P_0m_prior=np.nan):
+        """ Load the light curve of a USG/CNEOS input file. The motion of the fireball is not measured, only
+            its speed, its direction and the height at the peak brightness.
+
+        Arguments:
+            usg_file: [str] Path to the input file.
+
+        Keyword arguments:
+            P_0m_prior: [float] Power of a zero-magnitude meteor (W). NaN by default, which takes it from the
+                input file.
+        """
+
+        print("Loading USG file:", usg_file)
+
+        # Load a copy, as files are written next to the input file
+        with tempfile.TemporaryDirectory() as temp_dir:
+            shutil.copy(usg_file, temp_dir)
+            usg_data, traj = loadUSGInputFile(temp_dir, os.path.basename(usg_file))
+
+        station = traj.observations[0].station_id
+        if len(traj.observations) > 1:
+            print("Only the {:s} light curve is used, and not: {:s}".format(station, \
+                ", ".join([obs.station_id for obs in traj.observations[1:]])))
+
+        self.usg_input = True
+        self.available_data = ('lum', )
+        self.P_0m = float(usg_data.P_0m_bolo) if np.isnan(P_0m_prior) else P_0m_prior
+
+        # Sort by time, which is zero at the peak, and keep the negative points as they are a part of the noise
+        order = np.argsort(traj.observations[0].time_data)
+        self.time_lum = np.array(traj.observations[0].time_data, dtype=float)[order]
+        self.height_lum = np.array(traj.observations[0].model_ht, dtype=float)[order]
+        intensity = np.array(usg_data.usg_intensity_data, dtype=float)[order, 1]
+        self.luminosity = self.P_0m*intensity/USG_ZERO_MAG_INTENSITY
+        self.absolute_magnitudes = np.full(len(intensity), np.nan)
+        positive = intensity > 0
+        self.absolute_magnitudes[positive] = -2.5*np.log10(intensity[positive]/USG_ZERO_MAG_INTENSITY)
+        self.apparent_magnitudes = np.full(len(intensity), np.nan)
+        self.stations_lum = np.array([station]*len(intensity))
+        self.lum_files = self.lag_files = [usg_file]
+        self.fps_lum = self.fps_lag = float(1.0/np.median(np.diff(self.time_lum)))
+        self.peak_height = 1000.0*usg_data.ht
+
+        # Mark the motion as not measured
+        self.height_lag = self.height_lum.copy()
+        self.time_lag = self.time_lum.copy()
+        self.stations_lag = self.stations_lum.copy()
+        self.velocities = np.full(len(intensity), np.nan)
+        self.lag = np.full(len(intensity), np.nan)
+        self.length = None
+        self.noise_lag = np.nan
+        self.noise_vel = np.nan
+
+        # The speed of the input file is relative to the ground
+        self.v_init = float(traj.orbit.v_init)
+        self.v_rotation = 0.0
+
+        # Take the noise from the beginning or the end, where there is the least light of the fireball
+        n_edge = min(max(10, len(intensity)//10), len(intensity)//2)
+        if np.isnan(self.noise_lum):
+            self.noise_lum = float(min(np.std(self.luminosity[:n_edge]), np.std(self.luminosity[-n_edge:])))
+            print("Noise of the light curve from its beginning and end: {:.3g} W".format(self.noise_lum))
+        self.noise_mag = 0.1
+
+        # Compute the luminous efficiency for the total optical energy (Brown et al. 2002)
+        optical_energy = float(trapezoid(self.luminosity, x=self.time_lum))
+        self.lum_eff_brown = 100*0.1212*(optical_energy/KT_TNT)**0.115
+        print("Optical energy {:.3g} kt, luminous efficiency of Brown et al. (2002) {:.2f}%".format( \
+            optical_energy/KT_TNT, self.lum_eff_brown))
+        self.m_init = 2*optical_energy/(self.lum_eff_brown/100*self.v_init**2)
+
+        # Compute the atmosphere and the zenith angle at the beginning of the simulation
+        const = Constants()
+        lat_mean, lon_mean = np.radians(usg_data.lat), np.radians(usg_data.lon)
+        self.dens_co = fitAtmPoly(lat_mean, lon_mean, 14000, 180000, traj.jdt_ref)
+        self.atm_table_ht, self.atm_table_log10_rho = getAtmDensityTable(lat_mean, lon_mean, \
+            ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX, traj.jdt_ref)
+        self.atm_density_info = atmDensityTableInfo(lat_mean, lon_mean, traj.jdt_ref, \
+            height_max=ATM_TABLE_HT_MAX)
+        self.atm_density_model = 'table'
+        self.zenith_angle = zenithAngleAtSimulationBegin(const.h_init, self.peak_height, traj.orbit.zc, \
+            const.r_earth)
+        print(atmDensityDescription(self))
+
+        # Save the content of the file with the run
+        with open(usg_file, 'rb') as f:
+            self.camera_settings = "USG file with {:d} points, {:s}, P_0m={:g}".format(len(intensity), \
+                hashlib.md5(f.read()).hexdigest()[:8], self.P_0m)
+
+
 
     def loadPickleData(self, use_all_cameras=False, pick_position=0, prior_file_path="", fps_prior=np.nan, 
                        P_0m_prior=np.nan, camera_file="", lc_file=""):

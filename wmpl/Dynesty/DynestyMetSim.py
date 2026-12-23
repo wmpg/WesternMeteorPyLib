@@ -33,7 +33,7 @@ except ImportError:
 
 # All names stay importable from this module, as they were before it was split
 from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique_sorted, \
-    buildGlobalTimeAxis, ObservationData, NoLightCurveError, defaultKillVelocity
+    buildGlobalTimeAxis, ObservationData, NoLightCurveError, defaultKillVelocity, USG_H_KILL, USG_V_KILL
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE, loadPriorsAndGenerateBounds, \
     appendExtraPriorsToBounds, boundsMinMaxFlags, findStrongestFlare, readSimParams, removeUnusedNoise, \
     priorDynesty
@@ -52,7 +52,7 @@ from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_w
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
     weightedHistogram, parameterSamples, _maybe_integrate_luminosity, _plot_distrib_weighted, \
     posteriorBandsVsHeightParallel, _plot_bands_obs_best, posteriorBandsTopkCheck, plotObsVsHeight, \
-    plotDynestyResults
+    plotUSGLightCurve, plotUSGSimulation, plotDynestyResults
 from wmpl.MetSim.MetSimErosion import Fragment
 from wmpl.Utils.AtmosphereDensity import addAtmosphereArguments, setAtmosphere
 from wmpl.Utils.Pickling import loadPickle
@@ -121,7 +121,7 @@ def jsonDefault(o):
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
     fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file="", manual_fit=None, \
-    lc_file=""):
+    lc_file="", usg_input=False):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -152,6 +152,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             runFromManualFit(). The input can then only have one event. None by default.
         lc_file: [str] Path to a CSV file with the light curve of the event, which is used in place of the one
             in the trajectory file. The input can then only have one event. Empty string by default.
+        usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI, of which only the light curve
+            is fitted. False by default.
 
     Return:
         None
@@ -198,6 +200,13 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
     if lc_file and (not os.path.isfile(lc_file)):
         sys.exit("The light curve file {:s} was not found".format(lc_file))
 
+    # Check the options which cannot be used with a USG file
+    if usg_input:
+        if not os.path.isfile(input_dir):
+            sys.exit("The USG input file {:s} was not found".format(input_dir))
+        if lc_file or camera_file:
+            sys.exit("A light curve or a camera file cannot be used with a USG input file.")
+
     # Handle comma-separated input paths
     if ',' in cml_args.input_dir:
         cml_args.input_dir = cml_args.input_dir.split(',')
@@ -218,7 +227,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             pick_position=pick_position,
             extraprior_file=cml_args.extraprior_file,
             camera_file=camera_file,
-            lc_file=lc_file
+            lc_file=lc_file,
+            usg_input=usg_input
         )
 
         # check if finder is empty
@@ -329,7 +339,18 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                 obs_data.h_kill = 1
 
             # Stop the simulated fragments below the slowest observed velocity
-            obs_data.v_kill = defaultKillVelocity(obs_data.velocities, obs_data.time_lag, obs_data.v_init)
+            if not usg_input:
+                obs_data.v_kill = defaultKillVelocity(obs_data.velocities, obs_data.time_lag, obs_data.v_init)
+
+            # The end of a USG fireball is not measured
+            else:
+                obs_data.h_kill, obs_data.v_kill = USG_H_KILL, USG_V_KILL
+
+            # Show the manual fit in time, as it was made by the heights computed at a constant speed
+            if usg_input and (manual_fit is not None):
+                _, manual_results = simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
+                plotUSGSimulation(obs_data, manual_results, out_folder, base_name + '_manual_fit', \
+                    label_sim='Manual fit')
 
             # Check that the manual fit can be compared with all observations
             if (manual_fit is not None) and (not only_plot):
@@ -439,6 +460,10 @@ def lowerKillHeight(obs_data, fixed_values):
     heights = {'lum': obs_data.height_lum, 'lag': obs_data.height_lag}
     lowest_height = float(min([np.min(heights[name]) for name in obs_data.fit_data]))
 
+    # Only the height of the peak is measured for the USG fireballs
+    if getattr(obs_data, 'usg_input', False):
+        lowest_height = obs_data.peak_height
+
     if fixed_values.get('h_kill', 0) > lowest_height:
         h_kill = max(1.0, lowest_height - 1000)
         print("The kill height is lowered from {:.1f} to {:.1f} km, below the lowest observation".format( \
@@ -446,6 +471,29 @@ def lowerKillHeight(obs_data, fixed_values):
         fixed_values = dict(fixed_values, h_kill=h_kill)
 
     return fixed_values
+
+
+
+def simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values):
+    """ Run the simulation of the manual fit with the settings of the observations.
+
+    Arguments:
+        manual_fit: [dict] Values of the sampled parameters in the manual fit.
+        obs_data: [ObservationData object] Observations.
+        flags_dict: [dict] Flags of the sampled parameters.
+        fixed_values: [dict] Values of the fixed parameters.
+
+    Return:
+        sample, simulation_results: [tuple] Linear values of all sampled parameters (list), and the
+            simulation.
+    """
+
+    # Take the noise and the height of the peak from the observations, which are not in the manual fit
+    values = dict(manual_fit, noise_lag=obs_data.noise_lag, noise_lum=obs_data.noise_lum, \
+        peak_height=getattr(obs_data, 'peak_height', None))
+    sample = [values[name] for name in flags_dict]
+
+    return sample, runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values)
 
 
 
@@ -472,11 +520,7 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
     # The likelihood changes the noise of the observations
     obs_data = copy.deepcopy(obs_data)
 
-    # Take the noise of the observations, which is not in the manual fit
-    values = dict(manual_fit, noise_lag=obs_data.noise_lag, noise_lum=obs_data.noise_lum)
-    sample = [values[name] for name in flags_dict]
-
-    simulation_results = runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values)
+    sample, simulation_results = simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
 
     # The light curve of the manual fit can be from a separate file, which is not in the trajectory
     if 'lum' in obs_data.fit_data:
@@ -525,7 +569,7 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, **kwargs):
     with tempfile.TemporaryDirectory() as temp_dir:
 
         prior_file, extraprior_file, manual_fit = writePriorsFromFit(metsim_json, temp_dir, \
-            fit_params=fit_params)
+            fit_params=fit_params, usg_input=kwargs.get('usg_input', False))
 
         setupDirAndRunDynesty(input_dir, prior=prior_file, extraprior_file=extraprior_file, \
             manual_fit=manual_fit, **kwargs)
@@ -573,7 +617,10 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
 
     # create output folder and put the image
     os.makedirs(out_folder, exist_ok=True)
-    plotSimVsObsResiduals(obs_data, output_folder=out_folder, file_name=base_name)
+    if getattr(obs_data, 'usg_input', False):
+        plotUSGLightCurve(obs_data, output_folder=out_folder, file_name=base_name)
+    else:
+        plotSimVsObsResiduals(obs_data, output_folder=out_folder, file_name=base_name)
     
     dynesty_file_in_output_path = os.path.join(out_folder,os.path.basename(dynesty_file))
     # copy the dynesty file to the output folder if not already there
@@ -689,7 +736,7 @@ class autoSetupDynestyFiles:
     """
 
     def __init__(self, input_dir_or_file, prior_file="", output_dir="", use_all_cameras=False,
-                 pick_position=0, extraprior_file="", camera_file="", lc_file=""):
+                 pick_position=0, extraprior_file="", camera_file="", lc_file="", usg_input=False):
         """ Initialize the autoSetupDynestyFiles class.
 
         Arguments:
@@ -704,6 +751,7 @@ class autoSetupDynestyFiles:
             camera_file: [str] Path to a camera file. Empty string by default, which looks for one in the
                 folder of the observations.
             lc_file: [str] Path to a CSV file with the light curve. Empty string by default.
+            usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI. False by default.
 
         """
         self.input_dir_or_file = input_dir_or_file
@@ -714,6 +762,7 @@ class autoSetupDynestyFiles:
         self.extraprior_file = extraprior_file  # to be filled if found
         self.camera_file = camera_file
         self.lc_file = lc_file
+        self.usg_input = usg_input
 
         # Prepare placeholders
         self.base_names = []        # [base_name, ...] (no extension)
@@ -966,6 +1015,12 @@ class autoSetupDynestyFiles:
                 # default
                 prior_path = ""
 
+        # The default priors are for faint meteors
+        if self.usg_input and (not prior_path):
+            print("Skipping {:s}: a USG fireball needs a prior file or a manual fit (--metsim_json)".format( \
+                input_file))
+            return
+
         # Take the camera file given by the user or the one with the observations
         try:
             input_paths = input_file if isinstance(input_file, list) else [input_file]
@@ -975,7 +1030,7 @@ class autoSetupDynestyFiles:
 
             observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
-                self.lc_file)
+                self.lc_file, usg_input=self.usg_input)
 
         except (CameraFileError, NoLightCurveError) as e:
             print("Skipping {}: {}".format(input_file, e))
@@ -1053,6 +1108,15 @@ class autoSetupDynestyFiles:
                 print(f"Take the first extraprior file found in the same folder as the observation file: {extraprior_path}")
                 bounds, flags_dict, fixed_values = appendExtraPriorsToBounds(observation_instance,bounds, flags_dict, fixed_values, file_path=extraprior_path)
                 prior_path = [prior_path, extraprior_path]
+
+        if self.usg_input:
+
+            # Use the luminous efficiency of Brown et al. (2002) if there is none in the prior file
+            if not any([name in values for name in ('lum_eff', 'lum_eff_type') \
+                for values in (flags_dict, fixed_values)]):
+
+                fixed_values['lum_eff_type'] = 0
+                fixed_values['lum_eff'] = observation_instance.lum_eff_brown
 
         # The camera file has priority over the prior file
         if hasattr(observation_instance, 'camera_settings') and ('P_0m' in fixed_values):
@@ -1643,6 +1707,10 @@ if __name__ == "__main__":
         help="Path to a CSV file with the light curve, in the format of the MetSim GUI. It is used in place " \
         "of the light curve in the pickle file.")
 
+    arg_parser.add_argument('--usg', action="store_true", \
+        help="The input is a USG/CNEOS input file, in the format of the MetSim GUI. Only its light curve is " \
+        "fitted, and a prior file or --metsim_json is needed.")
+
     arg_parser.add_argument('--metsim_json', metavar='METSIM_JSON', type=str, default="",
         help="Path to a JSON file saved by the MetSim GUI. The priors are made around the values of this " \
         "manual fit, instead of taking them from the prior files.")
@@ -1674,7 +1742,7 @@ if __name__ == "__main__":
         fit_lag_time_offset=cml_args.fit_lag_time_offset, \
         fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)), \
         sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera, \
-        lc_file=cml_args.lc)
+        lc_file=cml_args.lc, usg_input=cml_args.usg)
 
     # Take the priors from the manual fit
     if cml_args.metsim_json:

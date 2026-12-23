@@ -16,7 +16,7 @@ from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativ
 
 # Parameters which have to be larger than zero, without the suffix of the fragmentation entry
 POSITIVE_PARAMETERS = ('v_init', 'm_init', 'rho', 'rho_grain', 'gamma', 'shape_factor', 'lum_eff', \
-    'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'disruption_mass_min_ratio', \
+    'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'peak_height', 'disruption_mass_min_ratio', \
     'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', 'noise_lum')
 
 # Parameters which can also be zero, which turns the process off
@@ -642,6 +642,43 @@ def checkFixedValues(fixed_values):
 
 
 
+def simulatedLuminosityUSG(simulation_results, obs_data):
+    """ Compute the simulated luminosity at the times of a USG light curve. The simulation is placed in time
+        so that its leading fragment passes the peak height at time zero, which is the time of the observed
+        peak. The heights of the other points are not measured, so they are not used.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [object] Observations loaded from a USG input file.
+
+    Return:
+        luminosity, height: [tuple of ndarray] Simulated luminosity (W), which is zero before and after the
+            simulation, and the height of the leading fragment (m), NaN if there is none. None and None if no
+            fragment reaches the peak height.
+    """
+
+    time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
+    luminosity_arr = np.nan_to_num(np.asarray(simulation_results.luminosity_arr, dtype=np.float64))
+
+    # The peak height is a parameter if it is in the prior file
+    peak_height = getattr(simulation_results.const, 'peak_height', obs_data.peak_height)
+
+    # Find the first step at which the leading fragment is below the peak height
+    below = np.flatnonzero(ht_arr <= peak_height)
+    if (len(below) == 0) or (below[0] == 0) or np.isnan(ht_arr[below[0] - 1]):
+        return None, None
+
+    i = below[0]
+    time_peak = np.interp(peak_height, [ht_arr[i], ht_arr[i - 1]], [time_arr[i], time_arr[i - 1]])
+
+    time_obs = np.asarray(obs_data.time_lum) + time_peak
+
+    return np.interp(time_obs, time_arr, luminosity_arr, left=0.0, right=0.0), \
+        np.interp(time_obs, time_arr, ht_arr, left=np.nan, right=np.nan)
+
+
+
 def logLikelihoodLum(simulation_results, obs_data):
     """ Compute the log-likelihood of the observed light curve.
 
@@ -652,6 +689,15 @@ def logLikelihoodLum(simulation_results, obs_data):
     Return:
         [float] Log-likelihood, -np.inf if the simulation does not cover all observed points.
     """
+
+    # Compare the USG light curves in time, as their heights are not measured
+    if getattr(obs_data, 'usg_input', False):
+        luminosity_sim, _ = simulatedLuminosityUSG(simulation_results, obs_data)
+        if luminosity_sim is None:
+            return -np.inf
+
+        return np.sum(-0.5*np.log(2*np.pi*obs_data.noise_lum**2) \
+            - 0.5/(obs_data.noise_lum**2)*(obs_data.luminosity - luminosity_sim)**2)
 
     # Map the observed heights onto the simulation up to the first rise of the leading fragment
     n_descent = leadingFragmentDescent(simulation_results)

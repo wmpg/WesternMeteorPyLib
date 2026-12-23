@@ -86,6 +86,10 @@ FRAGMENTATION_PARAMETERS = {
 NOISE_LINES = ('noise_lag,n_lag0/3,n_lag0*100,log', 'noise_lum,n_lum0/3,np.maximum(n_lum0*100,lum_max),log')
 
 
+# The reported height of the peak of a USG light curve is not exact, 1 km is used as its standard deviation
+USG_PEAK_LINE = 'peak_height,1000,h_peak,norm'
+
+
 
 class FitPriorsError(ValueError):
     """ The priors cannot be made from the manual fit. """
@@ -376,7 +380,7 @@ def priorsFromConstants(const, fit_params=None):
 
 
 
-def writePriorsFromFit(metsim_json, output_dir, fit_params=None):
+def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False):
     """ Write the prior and the extraprior file from a manual MetSim fit.
 
     Arguments:
@@ -386,6 +390,8 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None):
     Keyword arguments:
         fit_params: [list of str] Parameters to sample, see priorsFromConstants. None by default, which
             samples the usual ones.
+        usg_input: [bool] The observations are a USG light curve, so the height of its peak is also sampled.
+            False by default.
 
     Return:
         prior_file, extraprior_file, sampled: [tuple] Paths to the files, and the values of the sampled
@@ -411,6 +417,9 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None):
             "of the manual fit, so the simulations are slightly different.")
 
     prior_lines, extraprior_lines, sampled = priorsFromConstants(const, fit_params=fit_params)
+
+    if usg_input:
+        prior_lines.append(USG_PEAK_LINE)
 
     name = os.path.splitext(os.path.basename(metsim_json))[0]
     file_paths = []
