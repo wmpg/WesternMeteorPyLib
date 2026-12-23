@@ -20,7 +20,7 @@ from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
 from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
-from wmpl.Utils.Math import meanAngle, mergeClosePoints
+from wmpl.Utils.Math import meanAngle, mergeClosePoints, movingAverage
 from wmpl.Utils.Physics import calcMass, earthRotationSpeed, trapezoid
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensityTable, atmDensityTableInfo, \
     ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX
@@ -33,8 +33,12 @@ USG_ZERO_MAG_INTENSITY = 248.0
 # Energy of a kiloton of TNT (J)
 KT_TNT = 4.185e12
 
-# Points over which the USG light curve is smoothed to find the beginning and the end of the fireball
+# Points over which the USG light curve is smoothed to find the fireball, and its faint beginning and end
 USG_SMOOTHING_POINTS = 9
+USG_SMOOTHING_POINTS_ENDS = 31
+
+# Lowest noise floor of a USG light curve, relative to its peak
+USG_MIN_NOISE_FLOOR = 0.001
 
 # Lowest height and speed simulated for USG fireballs (m and m/s), as their end is not measured
 USG_H_KILL = 1000.0
@@ -307,16 +311,19 @@ def fireballAboveNoise(luminosity, noise_floor):
         [ndarray] True for the points of the fireball. All are True if no point is above the noise.
     """
 
-    # Smooth the light curve, so that single noisy points are not taken as the fireball
-    n_half = USG_SMOOTHING_POINTS//2
-    smooth = np.convolve(np.pad(luminosity, n_half, mode='edge'), \
-        np.ones(USG_SMOOTHING_POINTS)/USG_SMOOTHING_POINTS, mode='valid')
+    # Average the neighbouring points, and repeat the first and the last one at the edges
+    smoothLuminosity = lambda n_points: movingAverage(np.pad(luminosity, n_points//2, mode='edge'), \
+        n=n_points)
 
-    significant = np.flatnonzero(smooth > 3*noise_floor)
+    # Find where the smoothed light is clearly visible, so that single noisy points are not taken
+    significant = np.flatnonzero(smoothLuminosity(USG_SMOOTHING_POINTS) > 3*noise_floor)
     if len(significant) == 0:
         return np.ones(len(luminosity), dtype=bool)
 
-    # Extend the clearly visible part to where the light drops to the noise floor
+    # Extend the clearly visible part to where the light drops to the noise floor, and average more points so
+    #   that the end does not depend on a few noisy ones
+    n_points = min(USG_SMOOTHING_POINTS_ENDS, max(USG_SMOOTHING_POINTS, 2*(len(luminosity)//20) + 1))
+    smooth = smoothLuminosity(n_points)
     first, last = significant[0], significant[-1]
     while (first > 0) and (smooth[first - 1] > noise_floor):
         first -= 1
@@ -466,6 +473,18 @@ class ObservationData:
             edge_noise = [0.01*np.max(self.luminosity)]
 
         self.noise_floor = float(min(edge_noise))
+
+        # Add the error of the zero level, which shows as negative light before or after the fireball
+        zero_level = min(0.0, np.mean(self.luminosity[:n_edge]), np.mean(self.luminosity[-n_edge:]))
+        if abs(zero_level) > 3*self.noise_floor:
+            print("WARNING: The light curve goes down to {:.3g} W before or after the fireball, which is " \
+                "much more than its noise of {:.3g} W. Its zero level is uncertain, so the noise floor is " \
+                "increased.".format(zero_level, self.noise_floor))
+        self.noise_floor = float(np.hypot(self.noise_floor, zero_level))
+
+        # Do not trust an unrealistically small scatter, e.g. of a digitized light curve
+        self.noise_floor = float(max(self.noise_floor, USG_MIN_NOISE_FLOOR*np.max(self.luminosity)))
+
         if np.isnan(self.noise_lum):
             self.noise_lum = self.noise_floor
         self.noise_mag = 0.1
@@ -477,6 +496,9 @@ class ObservationData:
             "{:d} of {:d} points are fitted".format(self.noise_floor, \
             -2.5*np.log10(self.noise_floor/self.P_0m), self.time_lum[self.lum_fitted][0], \
             self.time_lum[self.lum_fitted][-1], np.sum(self.lum_fitted), len(intensity)))
+        if np.all(self.lum_fitted):
+            print("WARNING: The light curve has no part without the fireball, so the noise floor can be " \
+                "wrong. If you know the noise, give it as noise_lum in a prior file.")
 
         # Compute the luminous efficiency for the total optical energy (Brown et al. 2002)
         optical_energy = float(trapezoid(self.luminosity, x=self.time_lum))

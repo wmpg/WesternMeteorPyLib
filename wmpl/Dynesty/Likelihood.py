@@ -681,19 +681,51 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
 
 
 
-def luminosityVariance(luminosity_sim, obs_data):
-    """ Compute the variance of the observed luminosity around the simulated one. It has a constant part, and
-        one relative to the luminosity if noise_lum_rel is used.
+def scaleLuminosity(luminosity, noise_lum, noise_lum_rel):
+    """ Convert the luminosity to a scale on which the noise is 1 at any brightness. The scale is linear for
+        faint points, where the constant noise dominates, and logarithmic for bright ones, where the relative
+        noise does. A simulation which is too bright by some factor is thus as unlikely as one which is too
+        faint by the same factor.
 
     Arguments:
-        luminosity_sim: [ndarray] Simulated luminosity (W).
-        obs_data: [object] Observations, with the noise.
+        luminosity: [float or ndarray] Luminosity (W).
+        noise_lum: [float] Constant noise (W).
+        noise_lum_rel: [float] Noise relative to the luminosity, 0 if there is only the constant noise.
 
     Return:
-        [ndarray] Variance of every point (W^2).
+        [float or ndarray] Scaled luminosity.
     """
 
-    return obs_data.noise_lum**2 + (getattr(obs_data, 'noise_lum_rel', 0.0)*luminosity_sim)**2
+    if noise_lum_rel == 0:
+        return luminosity/noise_lum
+
+    return np.arcsinh(noise_lum_rel*luminosity/noise_lum)/noise_lum_rel
+
+
+
+def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=0.0):
+    """ Compute the log-likelihood of every point of a light curve.
+
+    Arguments:
+        luminosity: [ndarray] Observed luminosity (W).
+        luminosity_sim: [ndarray] Simulated luminosity (W).
+        noise_lum: [float] Constant noise (W).
+
+    Keyword arguments:
+        noise_lum_rel: [float] Noise relative to the luminosity. 0 by default, which gives the normal
+            distribution.
+
+    Return:
+        [ndarray] Log-likelihood of every point.
+    """
+
+    variance = noise_lum**2 + (noise_lum_rel*luminosity)**2
+
+    if noise_lum_rel == 0:
+        return -0.5*np.log(2*np.pi*variance) - 0.5/variance*(luminosity - luminosity_sim)**2
+
+    return -0.5*np.log(2*np.pi*variance) - 0.5*(scaleLuminosity(luminosity, noise_lum, noise_lum_rel) \
+        - scaleLuminosity(luminosity_sim, noise_lum, noise_lum_rel))**2
 
 
 
@@ -708,20 +740,22 @@ def logLikelihoodLum(simulation_results, obs_data):
         [float] Log-likelihood, -np.inf if the simulation does not cover all observed points.
     """
 
+    noise_lum_rel = getattr(obs_data, 'noise_lum_rel', 0.0)
+
     # Compare the USG light curves in time, as their heights are not measured
     if getattr(obs_data, 'usg_input', False):
         luminosity_sim, _ = simulatedLuminosityUSG(simulation_results, obs_data)
         if luminosity_sim is None:
             return -np.inf
 
-        variance = luminosityVariance(luminosity_sim, obs_data)
-        log_likelihood = -0.5*np.log(2*np.pi*variance) \
-            - 0.5/variance*(obs_data.luminosity - luminosity_sim)**2
+        log_likelihood = logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
+            noise_lum_rel)
 
         # Only use the noise floor as an upper limit of the light before and after the fireball
         outside = ~np.asarray(obs_data.lum_fitted)
-        log_likelihood[outside] = log_ndtr((obs_data.lum_upper_limit - luminosity_sim[outside]) \
-            /np.sqrt(variance[outside]))
+        log_likelihood[outside] = log_ndtr( \
+            scaleLuminosity(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
+            - scaleLuminosity(luminosity_sim[outside], obs_data.noise_floor, noise_lum_rel))
 
         return np.sum(log_likelihood)
 
@@ -754,10 +788,8 @@ def logLikelihoodLum(simulation_results, obs_data):
     if np.sum(~np.isnan(luminosity_sim)) != np.sum(~np.isnan(obs_data.luminosity)):
         return -np.inf
 
-    variance = luminosityVariance(luminosity_sim, obs_data)
-
-    return np.nansum(-0.5*np.log(2*np.pi*variance) \
-        - 0.5/variance*(obs_data.luminosity - luminosity_sim)**2)
+    return np.nansum(logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
+        noise_lum_rel))
 
 
 

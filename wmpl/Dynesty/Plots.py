@@ -43,6 +43,10 @@ from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
 from wmpl.Utils.Physics import calcRadiatedEnergy, trapezoid
 
 
+# Largest typical difference between the simulations and a USG light curve for which the mass can be used
+USG_MAX_NOISE_LUM_REL = 0.3
+
+
 def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, best_noise_lum_rel=0):
     """ Plot data from json files in the output folder against observations.
     
@@ -2697,6 +2701,18 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
     # Print LaTeX code for quick copy-pasting
     print(latex_str)
+
+    # Warn if the simulations do not follow the light curve
+    if usg_input and ('noise_lum_rel' in variables):
+        noise_lum_rel = _quantile(samples_equal[:, variables.index('noise_lum_rel')], [0.5], \
+            weights=weights)[0]
+        if noise_lum_rel > USG_MAX_NOISE_LUM_REL:
+            noise_warning = "WARNING: The simulations typically differ from the light curve by {:.0f}%, so " \
+                "do not use the mass and the uncertainties. Start from a manual fit which follows all " \
+                "flares, or fit more parameters.".format(100*noise_lum_rel)
+            print(noise_warning)
+            with open(log_file, "a") as f:
+                f.write("\n" + noise_warning + "\n")
 
     ### Plot distribution of samples ###
 

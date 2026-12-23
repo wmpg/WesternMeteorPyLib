@@ -12,11 +12,12 @@ import types
 
 import numpy as np
 import pytest
+import scipy.stats
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 from wmpl.Dynesty.FitPriors import writePriorsFromFit
-from wmpl.Dynesty.Likelihood import logLikelihoodDynesty, luminosityVariance, runSimulationDynesty, \
-    simulatedLuminosityUSG
+from wmpl.Dynesty.Likelihood import logLikelihoodDynesty, logLikelihoodLumPoints, \
+    runSimulationDynesty, scaleLuminosity, simulatedLuminosityUSG
 from wmpl.Dynesty.Observations import KT_TNT, ObservationData, USG_ZERO_MAG_INTENSITY, \
     fireballAboveNoise
 from wmpl.Dynesty.Plots import plotUSGLightCurve, plotUSGSimulation
@@ -24,6 +25,7 @@ from wmpl.Dynesty.Priors import loadPriorsAndGenerateBounds
 from wmpl.MetSim.GUI import SimulationResults, loadUSGInputFile, saveConstants
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.AtmosphereDensity import getAtmDensityTable, ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX
+from wmpl.Utils.Physics import trapezoid
 from wmpl.Utils.TrajConversions import date2JD
 
 
@@ -253,8 +255,8 @@ def testFaintPartBetweenFlares():
     luminosity[500] = 10.0
 
     fireball = np.flatnonzero(fireballAboveNoise(luminosity, 1.0))
-    assert abs(fireball[0] - 200) < 8
-    assert abs(fireball[-1] - 399) < 8
+    assert abs(fireball[0] - 200) < 17
+    assert abs(fireball[-1] - 399) < 17
     assert len(fireball) == fireball[-1] - fireball[0] + 1
 
     # All points are used if nothing is above the noise
@@ -262,14 +264,64 @@ def testFaintPartBetweenFlares():
 
 
 
+def testNoiseFloorOfUnusualLightCurves(tmp_path, capsys):
+    """ Check the noise floor if the zero level is wrong, the light curve is smooth, or it
+        is cut at both sides.
+    """
+
+    time_data = np.arange(-2.0, 2.0, 0.01)
+    fireball = 1e10*np.exp(-0.5*(time_data/0.3)**2)
+    noise = np.random.default_rng(4).normal(0, 1e7, len(time_data))
+
+    def load(times, luminosity):
+        obs_data = ObservationData(writeUSGFile(tmp_path/'usg.txt', times, luminosity), usg_input=True, \
+            lum_noise_prior=np.nan)
+        return obs_data, capsys.readouterr().out
+
+    # Without problems, the noise floor is the scatter
+    obs_data, output = load(time_data, fireball + noise)
+    assert obs_data.noise_floor == pytest.approx(1e7, rel=0.3)
+    assert "WARNING" not in output
+
+    # Light below zero after the fireball
+    obs_data, output = load(time_data, fireball + noise - 1e8*(time_data > 1.0))
+    assert obs_data.noise_floor == pytest.approx(1e8, rel=0.1)
+    assert "zero level" in output
+
+    # Almost no scatter at the edges
+    obs_data, _ = load(time_data, fireball + 1e-6*noise)
+    assert obs_data.noise_floor == pytest.approx(1e7, rel=0.01)
+
+    # Only the bright part
+    bright = np.abs(time_data) < 0.3
+    obs_data, output = load(time_data[bright], (fireball + noise)[bright])
+    assert np.all(obs_data.lum_fitted)
+    assert "no part without the fireball" in output
+
+
+
 def testRelativeNoise(tmp_path):
     """ Check that the relative noise is added to the constant one, also for other light curves. """
 
-    obs_data = types.SimpleNamespace(noise_lum=3.0)
-    luminosity = np.array([0.0, 40.0])
-    assert np.all(luminosityVariance(luminosity, obs_data) == 9.0)
-    obs_data.noise_lum_rel = 0.1
-    assert luminosityVariance(luminosity, obs_data) == pytest.approx([9.0, 25.0])
+    # Without a relative noise, the distribution is normal
+    luminosity = np.array([-2.0, 0.0, 40.0])
+    luminosity_sim = np.array([1.0, 0.0, 44.0])
+    assert logLikelihoodLumPoints(luminosity, luminosity_sim, 3.0) \
+        == pytest.approx(scipy.stats.norm.logpdf(luminosity, luminosity_sim, 3.0))
+
+    # Faint points have the constant noise, and bright ones the relative noise
+    assert logLikelihoodLumPoints(np.array([1.0]), np.array([0.0]), 3.0, 0.1) \
+        == pytest.approx(scipy.stats.norm.logpdf(1.0, 0.0, 3.0), abs=1e-3)
+    assert np.diff(scaleLuminosity(np.array([1e6, 1.1e6]), 3.0, 0.1)) == pytest.approx(np.log(1.1)/0.1)
+
+    # A simulation which is too bright is as likely as one which is too faint by the same factor
+    too_bright, too_faint = logLikelihoodLumPoints(np.array([1e6, 1e6]), np.array([2e6, 5e5]), 3.0, 0.1)
+    assert too_bright == pytest.approx(too_faint)
+
+    # The likelihood is a probability density
+    luminosity = np.linspace(-200, 1500, 100001)
+    probability = np.exp(logLikelihoodLumPoints(luminosity, 100.0, 3.0, 0.3))
+    assert trapezoid(probability, x=luminosity) == pytest.approx(1.0, abs=1e-3)
 
     # The likelihood is the highest for the true relative noise
     usg_file, const, peak_height = makeEvent(tmp_path, noise=NOISE)
