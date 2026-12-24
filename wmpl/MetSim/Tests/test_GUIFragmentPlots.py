@@ -70,8 +70,9 @@ def testMotionOfTheLeadingFragment():
         # All outputs are given at the same times
         n_data = len(frag_entry.main_time_data)
         assert n_data > 10
-        for data in (frag_entry.main_length_data, frag_entry.main_frag_height_data, \
-            frag_entry.main_vel_data, frag_entry.main_mass_data, frag_entry.main_abs_mag):
+        for data in (frag_entry.main_motion_time_data, frag_entry.main_length_data, \
+            frag_entry.main_frag_height_data, frag_entry.main_vel_data, frag_entry.main_mass_data, \
+            frag_entry.main_abs_mag):
             assert len(data) == n_data
 
         # The fragments move forward, go down, and lose mass
@@ -79,11 +80,13 @@ def testMotionOfTheLeadingFragment():
         assert np.all(np.diff(frag_entry.main_frag_height_data) < 0)
         assert np.all(np.diff(frag_entry.main_mass_data) < 0)
 
-        # The speed is the change of the length with time, without the last step, within which the fragments
-        #   of the group end
-        speed = np.diff(frag_entry.main_length_data)/np.diff(frag_entry.main_time_data)
-        speed_mean = (frag_entry.main_vel_data[1:] + frag_entry.main_vel_data[:-1])/2
-        assert np.allclose(speed[:-1], speed_mean[:-1], rtol=1e-3)
+        # The speed is the change of the length with time
+        speed = np.diff(frag_entry.main_length_data)/np.diff(frag_entry.main_motion_time_data)
+        assert np.allclose(speed, (frag_entry.main_vel_data[1:] + frag_entry.main_vel_data[:-1])/2, rtol=1e-3)
+
+    # The fragments of the group end within a time step
+    assert np.all(group.main_motion_time_data[:-1] == group.main_time_data[:-1])
+    assert group.main_time_data[-2] < group.main_motion_time_data[-1] < group.main_time_data[-1]
 
     # The mass is that of one fragment, not of the group
     assert np.isclose(group.main_mass_data[0], group.mass/2, rtol=1e-2)
@@ -113,7 +116,7 @@ def testFragmentsAreInTheFrameOfTheMainFragment():
 
         assert np.allclose(frag_inertial.main_vel_data - frag_ground.main_vel_data, v_rotation)
         assert np.allclose(frag_inertial.main_length_data - frag_ground.main_length_data, \
-            v_rotation*frag_ground.main_time_data)
+            v_rotation*frag_ground.main_motion_time_data)
         assert np.allclose(frag_inertial.main_mass_data, frag_ground.main_mass_data)
 
 

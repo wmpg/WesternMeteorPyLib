@@ -160,6 +160,31 @@ def testPartEndsAtTheHeightsOnTheWayUp():
 
 
 
+def testPartEndsAtTheHeightsOnAShallowPath():
+    """ Check that a part of a step ends just below the heights also on a slow and shallow path, on which
+        gravity bends the path as much as the curvature of the Earth.
+    """
+
+    # Fragment the fireball at heights where up to half of its descent is due to gravity
+    heights = np.arange(90000.0, 55000.0, -3001.0)
+    entries = [FragmentationEntry("F", height, 1, 5.0, None, None, None, None, None, None) \
+        for height in heights]
+
+    const = fragmentingConstants(entries)
+    const.m_init = 100.0
+    const.h_kill = 30000.0
+    const.v_init = 12000.0
+    const.zenith_angle = np.radians(84.0)
+    const.len_kill = 2e6
+    const.dt = 0.005
+    _, _, applied = runAndTrackEntries(const)
+
+    assert len(applied) == len(heights)
+    for height, (_, applied_height, _, _, _, _) in zip(heights, applied):
+        assert 0 < height - applied_height < 0.01
+
+
+
 def testStepsInTheResultsAreEqual():
     """ Check that the results are given after every full time step, that the parts add up to it, and that a
         simulation which passes no such height has only full steps.

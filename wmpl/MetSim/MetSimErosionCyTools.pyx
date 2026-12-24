@@ -1454,36 +1454,34 @@ cdef double timeToHeight(double ht, double dt, double K, double m, double v, dou
         atm_table, dens_co), v)
     cdef double accel = decel_air + gv*cos_z
 
-    # Closest distance of the straight path to the centre of the Earth, squared
-    cdef double r_min_sq = r_init*r_init*(1.0 - cos_zc*cos_zc)
+    # Acceleration of the gravity drop
+    cdef double accel_drop = gv*sin_z + decel_air*v_drop/v
 
+    cdef double ht_target = ht + (HEIGHT_MARGIN if upward else -HEIGHT_MARGIN)
     cdef double t = 0.0
-    cdef double drop, r_target, reach_sq, distance, v_end_sq
+    cdef double length_t, r_t, ht_t, ht_rate
     cdef int i
 
-    # Repeat the computation with the gravity drop at the time found before
-    for i in range(3):
+    # Find the time with Newton's method, on the height with the gravity drop included
+    for i in range(4):
 
-        # Take the distance of the point on the straight path which has the given height after the drop
-        drop = h_drop + (v_drop + (gv*sin_z + decel_air*v_drop/v)*t)*sin_z*t
-        r_target = ht + drop + r_earth + (HEIGHT_MARGIN if upward else -HEIGHT_MARGIN)
-        reach_sq = r_target*r_target - r_min_sq
+        # Compute the height and its rate of change at the time
+        length_t = length + (v + 0.5*accel*t)*t
+        r_t = sqrt(r_init*r_init - 2*length_t*cos_zc*r_init + length_t*length_t)
+        ht_t = r_t - r_earth - h_drop - (v_drop + accel_drop*t)*sin_z*t
+        ht_rate = -(v + accel*t)*(r_init*cos_zc - length_t)/r_t - (v_drop + 2*accel_drop*t)*sin_z
 
-        # The path does not reach the height
-        if reach_sq < 0:
+        # The fragment does not move towards the height
+        if (ht_rate <= 0) if upward else (ht_rate >= 0):
             return dt
 
-        # Take the length to the point, on the way down or on the way up
-        distance = r_init*cos_zc + (sqrt(reach_sq) if upward else -sqrt(reach_sq)) - length
+        t = min(t + (ht_target - ht_t)/ht_rate, dt)
 
-        # The fragment stops before the height or it has already passed it
-        v_end_sq = v*v + 2*accel*distance
-        if (distance <= 0) or (v_end_sq <= 0):
+        # The fragment has already passed the height
+        if t <= 0:
             return dt
 
-        t = 2*distance/(v + sqrt(v_end_sq))
-
-    return min(t, dt)
+    return t
 
 
 
@@ -1544,8 +1542,12 @@ def timeStepToNextHeight(list fragments, const_obj, double dt, set fragmented_en
 
         if active and (v > 0) and (m > 0):
 
+            # Check if the fragment is going up, with the gravity drop included, as on a shallow path it can
+            #   still be falling after the lowest point of the straight line
+            upward = v*(length - (h_init + r_earth)*cos_zc) \
+                > frag.v_grav_drop*(h + frag.h_grav_drop_total + r_earth)
+
             # Limit the search to the heights which can be passed within the time step
-            upward = length > (h_init + r_earth)*cos_zc
             h_limit = h + v*dt if upward else h - v*dt
             ht_next = h_limit
 
@@ -2015,6 +2017,7 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
                             length_data = frag_entry.main_length_data
 
                             if len(length_data) < len(time_data):
+                                frag_entry.main_motion_time_data.append(const_obj.total_time)
                                 length_data.append(frag.length)
                                 frag_entry.main_frag_height_data.append(frag.h)
                                 frag_entry.main_vel_data.append(frag.v)
@@ -2022,6 +2025,7 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
 
                             elif frag.length > length_data[len(length_data) - 1]:
                                 n_data = len(length_data)
+                                frag_entry.main_motion_time_data[n_data - 1] = const_obj.total_time
                                 length_data[n_data - 1] = frag.length
                                 frag_entry.main_frag_height_data[n_data - 1] = frag.h
                                 frag_entry.main_vel_data[n_data - 1] = frag.v

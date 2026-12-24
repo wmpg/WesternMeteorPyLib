@@ -119,7 +119,8 @@ nothing, and moving it a little more would change the light curve in a jump, whi
 The results are still given once per step, at its end, so their times are equally spaced by `dt`. The light of
 a step taken in parts is the average of the parts. A fragment which ends in one of the parts, e.g. one that
 turns completely into dust, keeps the height and the length at which it ended. The time saved for a
-fragmentation entry is the exact time at which it was applied.
+fragmentation entry is the exact time at which it was applied. If an entry is at the same height as the entry
+of its parent fragments, it is applied up to one step after it.
 
 The loop which takes every fragment through a step is written in Cython (`ablateAllCy()` in
 `MetSimErosionCyTools.pyx`, called by `ablateAll()` in `MetSimErosion.py`), and the fragments are a Cython
@@ -280,6 +281,14 @@ The light of a step is its average over the step, but it is given at the height 
 light curve against height is `v*cos(z)*dt/2` too low, e.g. 110 m at 60 km/s, 45 degrees and 5 ms. The
 nested-sampling fits do not have this offset where the exposure of the camera is longer than the step, as the
 light is averaged over the time of every frame.
+
+The grains eroded during a step are released at its end, so the light of an eroding meteor is about `0.3*dt`
+late (1.5 ms at the default step). This is most of the error which is left at the default step, also in the
+nested-sampling fits.
+
+A flare which is shorter than a few steps, e.g. of fine dust, needs a smaller step. Its light is averaged over
+every step, so its peak changes with the time at which the flare starts within a step, by up to 0.2 mag for a
+flare as short as one step. The total light of the flare does not change.
 
 ## Limits of the model
 

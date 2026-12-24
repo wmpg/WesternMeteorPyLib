@@ -68,7 +68,7 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
     new_luminosity_arr = np.full(len(time_fps), np.nan) 
     new_abs_magnitude = np.full(len(time_fps), np.nan)
 
-    # Take the beginnings of the time steps, as some are shorter so that they end at a fragmentation
+    # Take the beginnings of the time steps
     step_beginnings = np.append(all_simulated_time[0] - dt, all_simulated_time[:-1])
 
     exposures = np.broadcast_to(1/np.asarray(fps, dtype=float), (len(time_fps), ))
@@ -79,9 +79,11 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
             - np.maximum(step_beginnings, time_fps[i] - exposures[i])
         mask = step_times > 0
 
-        # Take the mean luminosity of the steps, weighted by their times in the frame
+        # Take the mean luminosity over the frame from the beginning of the simulation, with no light after
+        #   its end
         if np.any(mask):
-            new_luminosity_arr[i] = np.sum(luminosity_arr[mask]*step_times[mask])/np.sum(step_times[mask])
+            frame_time = time_fps[i] - max(step_beginnings[0], time_fps[i] - exposures[i])
+            new_luminosity_arr[i] = np.sum(luminosity_arr[mask]*step_times[mask])/frame_time
 
         new_abs_magnitude[i] = -2.5*np.log10(new_luminosity_arr[i]/P_0m)
     return new_luminosity_arr, new_abs_magnitude

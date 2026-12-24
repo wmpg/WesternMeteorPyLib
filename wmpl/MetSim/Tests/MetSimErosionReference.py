@@ -482,6 +482,7 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
                                 frag_entry.main_time_data.append(time_end)
                                 frag_entry.main_luminosity.append(frag.lum*(dt/const.dt))
                                 frag_entry.main_tau_over_lum.append(tau*frag.lum*(dt/const.dt))
+                                frag_entry.main_motion_time_data.append(const.total_time)
                                 frag_entry.main_length_data.append(frag.length)
                                 frag_entry.main_frag_height_data.append(frag.h)
                                 frag_entry.main_vel_data.append(frag.v)
@@ -494,6 +495,7 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
 
                                 # Take the motion and the mass of the leading fragment
                                 if frag.length > frag_entry.main_length_data[-1]:
+                                    frag_entry.main_motion_time_data[-1] = const.total_time
                                     frag_entry.main_length_data[-1] = frag.length
                                     frag_entry.main_frag_height_data[-1] = frag.h
                                     frag_entry.main_vel_data[-1] = frag.v

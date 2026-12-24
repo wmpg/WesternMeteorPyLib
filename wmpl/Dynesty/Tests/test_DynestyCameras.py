@@ -429,10 +429,13 @@ def testLightOfAFrameWithUnevenSteps():
     assert np.allclose(luminosity, averageLight(step_ends, time_frames), atol=5e-4)
     assert np.allclose(np.diff(luminosity), 0.001, atol=3e-4)
 
-    # A frame which is partly after the end of the simulation has the light until the end, one after it none
-    luminosity = averageLight(step_ends, np.array([1.02, 1.05]))
-    assert np.isclose(luminosity[0], 0.99)
-    assert np.isnan(luminosity[1])
+    # Half of the frame is before the beginning of the simulation, or after its end where there is no light
+    luminosity = averageLight(step_ends, np.array([0.02, 1.02, 1.05]))
+    assert np.isclose(luminosity[0], 0.01)
+    assert np.isclose(luminosity[1], 0.99/2)
+
+    # The whole frame is after the end
+    assert np.isnan(luminosity[2])
 
 
 
