@@ -48,6 +48,10 @@ N_EFFECTIVE = 10000
 # Range of the parameters with a normal prior in standard deviations, the same as in priorDynesty
 NORMAL_PRIOR_RANGE = 8.0
 
+# Flag of the normal priors in the record of a run whose samples were made with priorNautilus. An older
+#   version of the code, which would read these samples wrongly, takes it as another prior and refuses the run
+UNIFORM_SAMPLES_FLAG = 'sampled uniformly'
+
 
 
 def nautilusFilePath(dynesty_file):
@@ -156,6 +160,11 @@ def checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, fixed_values):
 
     with open(record_file) as f:
         run_priors = json.load(f)
+
+    # Leave out how the priors were sampled, as it does not change them
+    for _, _, flags in run_priors['sampled']:
+        if UNIFORM_SAMPLES_FLAG in flags:
+            flags.remove(UNIFORM_SAMPLES_FLAG)
 
     priors = describePriors(bounds, flags_dict, fixed_values)
 
@@ -290,19 +299,30 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
             run_record = json.load(f)
 
         run_n_live = run_record.get('n_live', n_live or N_LIVE)
-        uniform_normal_priors = run_record.get('uniform_normal_priors', False)
+        uniform_normal_priors = any([UNIFORM_SAMPLES_FLAG in flags for _, _, flags in run_record['sampled']])
 
         if (n_live is not None) and (n_live != run_n_live):
             print("NOTE: The run is continued with its {:d} live points, not {:d}".format(run_n_live, n_live))
 
         n_live = run_n_live
 
+        if (not uniform_normal_priors) and any(['norm' in flags for flags in flags_dict.values()]):
+            print("NOTE: The run was started with an older version, which can give too narrow ranges if " \
+                "the data do not limit the parameters with a normal prior, e.g. without the lag. " \
+                "Repeat such a run with -new.")
+
     else:
         n_live = n_live or N_LIVE
         uniform_normal_priors = True
+
+        # Save the priors, and mark the normal ones which are sampled uniformly
+        run_record = dict(describePriors(bounds, flags_dict, fixed_values), n_live=n_live)
+        for _, _, flags in run_record['sampled']:
+            if 'norm' in flags:
+                flags.append(UNIFORM_SAMPLES_FLAG)
+
         with open(priorsRecordPath(nautilus_file), 'w') as f:
-            json.dump(dict(describePriors(bounds, flags_dict, fixed_values), n_live=n_live, \
-                uniform_normal_priors=uniform_normal_priors), f, indent=4)
+            json.dump(run_record, f, indent=4)
 
     likelihood_kwargs = {'obs_metsim_obj': obs_data, 'flags_dict': flags_dict, 'fix_var': fixed_values, \
         'timeout': SIMULATION_TIMEOUT}
