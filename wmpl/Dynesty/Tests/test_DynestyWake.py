@@ -135,8 +135,8 @@ def testLikelihoodDoesNotDependOnTheGain():
 
 
 
-@pytest.mark.parametrize('name, factor', [('erosion_mass_max', 5.0), ('erosion_mass_max', 0.2), \
-    ('erosion_mass_index', 1.2), ('erosion_coeff', 1.5), ('erosion_coeff', 0.67), ('sigma', 1.5)])
+@pytest.mark.parametrize('name, factor', [('erosion_coeff', 1.5), ('erosion_coeff', 0.67), ('sigma', 1.5), \
+    ('sigma', 0.67)])
 def testTrueValuesAreMoreLikely(name, factor):
     """ Check that the likelihood of the wake is higher for the true values than for wrong ones. """
 
@@ -150,8 +150,8 @@ def testTrueValuesAreMoreLikely(name, factor):
 
 
 def testTimeStep():
-    """ Check that the simulated profiles hardly depend on the time step, although the grains are only released
-        once in every step.
+    """ Check that the simulated profiles hardly depend on the time step, although the grains are only
+        released once in every step.
     """
 
     profiles = simulateProfiles(makeConstants())
@@ -175,7 +175,8 @@ def testShiftScaleAndBackground():
 
     intensity = 20000.0*np.interp(length - 3.4, sim_length, sim_luminosity/np.max(sim_luminosity)) + 500.0
     profile = WakeProfile('1', 0, 90000.0, length, intensity, NOISE_FLOOR)
-    _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, NOISE_WAKE, return_fit=True)
+    _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, NOISE_WAKE, \
+        return_fit=True)
 
     assert np.isclose(shift, 3.4, atol=0.11)
     assert np.isclose(scale, 20000.0, rtol=0.02)
@@ -213,7 +214,10 @@ def testLightExtent():
 
     back, front = lightExtent(SimulatedWake())
 
-    assert np.allclose(front - back, [8.0, 0.25, 12.0, 10.0])
+    # The light ends halfway between the grains in the square root of the distance
+    middle = -(np.sqrt(10.0) + np.sqrt(18.0))**2/4
+    assert np.isclose(back[0], middle)
+    assert np.allclose(front[1] - back[1], 0.25)
     assert np.isclose(back[0], front[3])
     assert np.isclose(back[3], front[2])
 

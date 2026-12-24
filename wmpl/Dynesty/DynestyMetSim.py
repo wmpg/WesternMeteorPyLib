@@ -35,8 +35,8 @@ except ImportError:
 from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique_sorted, \
     buildGlobalTimeAxis, ObservationData, NoLightCurveError, defaultKillVelocity, USG_H_KILL, USG_V_KILL
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, loadPriorsAndGenerateBounds, \
-    addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, findStrongestFlare, readSimParams, removeUnusedNoise, \
-    priorDynesty
+    addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, findStrongestFlare, readSimParams, \
+    removeUnusedNoise, priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
@@ -244,8 +244,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         if ((manual_fit is not None) or lc_file or wake_dir) \
             and (len(cml_args.input_dir) > 1 or len(finder.base_names) > 1):
 
-            sys.exit("The manual fit, the light curve file or the wake is only for one event, but the input " \
-                "has more than one.")
+            sys.exit("The manual fit, the light curve file or the wake is only for one event, but the " \
+                "input has more than one.")
 
         # Each discovered or created .dynesty is in input_folder_file
         # with its matching prior info
@@ -1735,8 +1735,8 @@ if __name__ == "__main__":
         "of the light curve in the pickle file.")
 
     arg_parser.add_argument('--wake', metavar='WAKE_DIR', type=str, default="",
-        help="Path to the folder with the wake profiles measured with mirfit (wid_<site>_<frame>.txt), which " \
-        "are fitted together with the light curve and the lag.")
+        help="Path to the folder with the wake profiles measured with mirfit (wid_<site>_<frame>.txt), " \
+        "which are fitted together with the light curve and the lag.")
 
     arg_parser.add_argument('--usg', action="store_true", \
         help="The input is a USG/CNEOS input file, in the format of the MetSim GUI. Only its light curve is " \

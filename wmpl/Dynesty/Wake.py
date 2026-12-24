@@ -32,8 +32,8 @@ WAKE_WHITE_NOISE = 0.8
 # Fewest points of a profile
 WAKE_MIN_POINTS = 20
 
-# Widths of the narrow and the wide part of the point spread function (m), and the part of the light in the wide
-#   one, used if they cannot be measured
+# Widths of the narrow and the wide part of the point spread function (m), and the part of the light in the
+#   wide one, used if they cannot be measured
 WAKE_PSF = (3.5, 20.0, 0.4)
 
 # Length of the wake which MetSim has to save, with the light which is blurred into the compared part (m)
@@ -88,6 +88,7 @@ class WakeProfile(object):
         self.whitening = None
 
 
+
     def __getstate__(self):
         """ Leave out the whitening matrices, which are computed again when they are needed. """
 
@@ -97,12 +98,14 @@ class WakeProfile(object):
         return state
 
 
+
     def toDict(self):
         """ Return the measurements as a dictionary which can be saved to JSON. """
 
         return {'site_id': self.site_id, 'frame_n': self.frame_n, 'height': self.height, \
             'length': self.length.tolist(), 'intensity': self.intensity.tolist(), \
             'noise_floor': self.noise_floor, 'psf': list(self.psf)}
+
 
 
     def smoothIntensity(self):
@@ -118,12 +121,13 @@ class WakeProfile(object):
         return np.clip(weights.dot(self.intensity)/np.sum(weights, axis=1), 0, None)
 
 
+
     def prepare(self):
         """ Compute the matrix which makes the noise of the points independent.
 
-        The covariance of the points is F + r^2*G, where F is the noise of the background, G the relative error
-        of the wake and r its size. Both are diagonal after the same transformation, so r can be sampled
-        without computing the matrices again.
+        The covariance of the points is F + r^2*G, where F is the noise of the background, G the relative
+        error of the wake and r its size. Both are diagonal after the same transformation, so r can be
+        sampled without computing the matrices again.
         """
 
         distance = np.abs(self.length[:, np.newaxis] - self.length)
@@ -141,8 +145,9 @@ class WakeProfile(object):
         error_variance = np.clip(error_variance, 0, None)
         log_det_floor = np.linalg.slogdet(floor_cov)[1]
 
-        self.whitening = (vectors.T, vectors.T.dot(self.intensity), vectors.T.dot(np.ones(len(self.length))), \
-            error_variance, log_det_floor)
+        self.whitening = (vectors.T, vectors.T.dot(self.intensity), np.sum(vectors, axis=0), error_variance, \
+            log_det_floor)
+
 
 
     def logLikelihood(self, sim_length, sim_luminosity, noise_wake, return_fit=False):
@@ -161,8 +166,8 @@ class WakeProfile(object):
             return_fit: [bool] Also return the most likely simulated profile. False by default.
 
         Return:
-            log_likelihood: [float] Logarithm of the likelihood. If return_fit is True, a tuple is returned with
-                the shift of the simulated wake (m), the brightness scale and the background.
+            log_likelihood: [float] Logarithm of the likelihood. If return_fit is True, a tuple is returned
+                with the shift of the simulated wake (m), the brightness scale and the background.
         """
 
         if self.whitening is None:
@@ -192,7 +197,8 @@ class WakeProfile(object):
         def shiftLikelihood(shifts):
 
             # Transform the simulated profile for every shift
-            model = np.interp(self.length[:, np.newaxis] - shifts, sim_length, sim_luminosity, left=0, right=0)
+            model = np.interp(self.length[:, np.newaxis] - shifts, sim_length, sim_luminosity, left=0, \
+                right=0)
             model = vectors.dot(model)
 
             # Solve for the brightness scale and the background
@@ -241,8 +247,9 @@ class WakeProfile(object):
             return None, None
 
         # Make a fine grid along the track
-        begin = np.min(self.length) - WAKE_MAX_SHIFT - 3*self.psf[1]
-        n_grid = int(np.ceil((np.max(self.length) + WAKE_MAX_SHIFT + 3*self.psf[1] - begin)/WAKE_GRID_STEP)) + 1
+        margin = WAKE_MAX_SHIFT + 3*self.psf[1]
+        begin = np.min(self.length) - margin
+        n_grid = int(np.ceil((np.max(self.length) + margin - begin)/WAKE_GRID_STEP)) + 1
 
         # Add the change of the luminosity per unit length at both ends of the light of every fragment
         change = np.zeros(n_grid)
@@ -294,8 +301,10 @@ def lightExtent(wake):
     gap = np.where(same, np.diff(root[order]), 0.0)
     back_gap[order[1:]], front_gap[order[:-1]] = gap, gap
 
-    # Use the gap of the other side for the first and the last group, and do not bridge the breaks in the erosion
-    back_gap, front_gap = np.where(back_gap > 0, back_gap, front_gap), np.where(front_gap > 0, front_gap, back_gap)
+    # Use the gap of the other side for the first and the last group, and do not bridge the breaks in the
+    #   erosion
+    back_gap, front_gap = np.where(back_gap > 0, back_gap, front_gap), \
+        np.where(front_gap > 0, front_gap, back_gap)
     back_gap, front_gap = np.minimum(back_gap, 2*front_gap), np.minimum(front_gap, 2*back_gap)
 
     back_root, front_root = root - back_gap/2, root + front_gap/2
@@ -334,8 +343,8 @@ def measurePointSpread(profiles):
         profiles: [list of WakeProfile objects] Profiles of one site, with the background noise.
 
     Return:
-        psf: [tuple] Widths of the narrow and the wide part (m), and the part of the light in the wide one. None
-            if it cannot be measured.
+        psf: [tuple] Widths of the narrow and the wide part (m), and the part of the light in the wide one.
+            None if it cannot be measured.
     """
 
     psf_list = []
@@ -402,8 +411,8 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
         wake_dir: [str] Path to the folder with the wid_<site>_<frame>.txt files.
 
     Keyword arguments:
-        psf: [tuple] Widths of the narrow and the wide part of the point spread function (m), and the part of the
-            light in the wide one. None by default, in which case it is measured for every site.
+        psf: [tuple] Widths of the narrow and the wide part of the point spread function (m), and the part of
+            the light in the wide one. None by default, in which case it is measured for every site.
 
     Return:
         [list of WakeProfile objects] Profiles, from the highest to the lowest.
@@ -433,7 +442,8 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
         if np.sum(used) < WAKE_MIN_POINTS:
             continue
 
-        profiles.append(WakeProfile(container.site_id, container.frame_n, height, length[used], intensity[used]))
+        profiles.append(WakeProfile(container.site_id, container.frame_n, height, length[used], \
+            intensity[used]))
 
     # Measure the noise and the point spread function of every site
     for site_id in sorted(set([profile.site_id for profile in profiles])):
@@ -451,8 +461,8 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
                     "default.".format(site_id))
                 site_psf = WAKE_PSF
 
-        print("Wake of site {:s}: {:d} profiles, noise {:.0f}, point spread function {:.1f} m and {:.0f} m with " \
-            "{:.0f}% of the light".format(site_id, len(site_profiles), noise_floor, site_psf[0], site_psf[1], \
+        print("Wake of site {:s}: {:d} profiles, noise {:.0f}, point spread function {:.1f} m and {:.0f} m " \
+            "with {:.0f}% of the light".format(site_id, len(site_profiles), noise_floor, site_psf[0], site_psf[1], \
             100*site_psf[2]))
         for profile in site_profiles:
             profile.psf = tuple(site_psf)
@@ -488,8 +498,8 @@ def matchWakes(profiles, simulation_results):
         simulation_results: [SimulationResults object] Simulation with the wakes.
 
     Return:
-        [list] For every profile a list of simulated wakes and their weights, which add up to 1. The list is empty
-            if the simulated meteoroid did not reach the height.
+        [list] For every profile a list of simulated wakes and their weights, which add up to 1. The list is
+            empty if the simulated meteoroid did not reach the height.
     """
 
     # Take the heights in the middle of the steps, where the light comes from

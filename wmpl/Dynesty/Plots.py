@@ -1852,21 +1852,22 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     n_columns = min(8, len(chosen))
     n_rows = int(np.ceil(len(chosen)/n_columns))
-    fig, axes = plt.subplots(n_rows, n_columns, figsize=(2.8*n_columns, 2.4*n_rows), sharex=True, squeeze=False)
+    fig, axes = plt.subplots(n_rows, n_columns, figsize=(2.8*n_columns, 2.4*n_rows), sharex=True, \
+        squeeze=False)
 
     for ax, index in zip(axes.ravel(), chosen):
 
         profile = profiles[index]
         sim_length, sim_luminosity = profile.simulatedProfile(matched[index])
-        _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, obs_data.noise_wake, \
-            return_fit=True)
+        _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, \
+            obs_data.noise_wake, return_fit=True)
 
         # Plot everything relative to the peak of the measured profile, without the background
         signal = profile.smoothIntensity()
         peak = np.max(signal)
         error = np.hypot(profile.noise_floor, obs_data.noise_wake*signal)
-        ax.fill_between(profile.length, (signal - background - error)/peak, (signal - background + error)/peak, \
-            color='0.85', linewidth=0)
+        ax.fill_between(profile.length, (signal - background - error)/peak, \
+            (signal - background + error)/peak, color='0.85', linewidth=0)
         ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
 
         if sim_length is not None:
