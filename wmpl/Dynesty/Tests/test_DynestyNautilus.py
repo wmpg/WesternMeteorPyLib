@@ -77,6 +77,124 @@ def testKnownPosteriorAndEvidence(tmp_path):
 
 
 
+def testParametersWhichDependOnEachOther(tmp_path):
+    """ Check the width and the evidence if a parameter with a normal prior and one with a uniform prior are
+        only known relative to each other.
+    """
+
+    pytest.importorskip('nautilus')
+
+    # Use a speed and a height which are not measured, but the speed is known to 1 m/s if the height is known
+    bounds, flags_dict = [(500.0, 20000.0), (80000.0, 100000.0)], {'v_init': ['norm'], 'height': []}
+
+    def _ridgeLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+        return -0.5*((guess_var[0] - 20000.0) - 0.2*(guess_var[1] - 90000.0))**2
+
+
+    with patch.object(Nautilus, 'logLikelihoodDynesty', _ridgeLogLikelihood):
+        results = Nautilus.runNautilus(str(tmp_path/'event_nautilus.h5'), None, bounds, flags_dict, {}, \
+            n_live=300, seed=1, verbose=False)
+
+    weights = results.importance_weights()
+    mean = weights.dot(results.samples)
+    stddev = np.sqrt(weights.dot((results.samples - mean)**2))
+
+    assert np.allclose(mean, [20000.0, 90000.0], rtol=0, atol=[25.0, 125.0])
+    assert np.allclose(stddev, [500.0, 2500.0], rtol=0.04)
+    assert np.isclose(results.logz[-1], np.log(5.0*np.sqrt(2*np.pi)/20000.0), rtol=0, atol=0.05)
+
+    # The likelihood is the one of the simulation, without the normal prior
+    assert np.allclose(results.logl, [_ridgeLogLikelihood(sample, None, None, None) for sample in \
+        results.samples], rtol=1e-6, atol=1e-6)
+
+
+
+def testNormalPriorsInTheLikelihood():
+    """ Check that the uniform samples have the normal priors with the weights from the likelihood. """
+
+    bounds, flags_dict = [(500.0, 20000.0), (-6.0, -4.0)], {'v_init': ['norm'], 'm_init': ['log']}
+
+    # Integrate the weights over the unit cube
+    cube = (np.arange(20000) + 0.5)/20000
+    params = np.array([Nautilus.priorNautilus(np.array([value, 0.25]), bounds, flags_dict) \
+        for value in cube])
+    weights = np.exp(Nautilus.logNormalPriors(params, bounds, flags_dict))/len(cube)
+
+    assert np.isclose(np.sum(weights), 1.0)
+    assert np.isclose(np.sum(weights*params[:, 0]), 20000.0)
+    assert np.isclose(np.sum(weights*(params[:, 0] - 20000.0)**2), 500.0**2)
+    assert np.allclose(params[:, 1], -5.5)
+
+
+
+def testOlderVersionRefusesUniformSamples(tmp_path):
+    """ Check that the record of a new run has another prior for an older version of the code, which compared
+        the flags as they are, and the same prior for this version.
+    """
+
+    pytest.importorskip('nautilus')
+
+    nautilus_file = str(tmp_path/'event_nautilus.h5')
+    bounds, flags_dict = [(500.0, 20000.0), (-6.0, -4.0)], {'v_init': ['norm'], 'm_init': ['log']}
+
+    # Start a run, which writes the record
+    _, uniform_normal_priors = Nautilus.makeNautilusSampler(nautilus_file, None, bounds, flags_dict, {})
+    assert uniform_normal_priors
+
+    # Compare the flags with the ones an older version expects
+    with open(Nautilus.priorsRecordPath(nautilus_file)) as f:
+        run_sampled = json.load(f)['sampled']
+
+    sampled = Nautilus.describePriors(bounds, flags_dict, {})['sampled']
+    assert run_sampled[0] != sampled[0]
+    assert run_sampled[1] == sampled[1]
+
+    # This version takes the priors as the same
+    Nautilus.checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, {})
+
+
+
+def testRunWithoutTheNormalPriorsInTheLikelihood(tmp_path, capsys):
+    """ Check that a run which was started before the normal priors were in the likelihood is continued and
+        loaded in its own way.
+    """
+
+    pytest.importorskip('nautilus')
+
+    nautilus_file = str(tmp_path/'event_nautilus.h5')
+    bounds, flags_dict = [(500.0, 20000.0), (-6.0, -4.0)], {'v_init': ['norm'], 'm_init': ['log']}
+
+    # Write the record of the priors as it was written before
+    with open(Nautilus.priorsRecordPath(nautilus_file), 'w') as f:
+        json.dump(dict(Nautilus.describePriors(bounds, flags_dict, {}), n_live=300), f)
+
+    def _logLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+        return -0.5*((guess_var[0] - 20500.0)/500.0)**2 - 0.5*((guess_var[1] + 5.2)/0.05)**2
+
+
+    with patch.object(Nautilus, 'logLikelihoodDynesty', _logLikelihood):
+
+        # Start the run as it was started before, so that there is a checkpoint
+        Nautilus.nautilus.Sampler(Nautilus.priorDynesty, _logLikelihood, n_dim=2, \
+            prior_kwargs={'bounds': bounds, 'flags_dict': flags_dict}, \
+            likelihood_kwargs={'obs_metsim_obj': None, 'flags_dict': flags_dict, 'fix_var': {}}, \
+            seed=1, filepath=nautilus_file, n_live=300).run(n_like_max=1000)
+
+        results = Nautilus.runNautilus(nautilus_file, None, bounds, flags_dict, {}, verbose=False)
+
+    assert "started with an older version" in capsys.readouterr().out
+
+    weights = results.importance_weights()
+    mean = weights.dot(results.samples)
+    stddev = np.sqrt(weights.dot((results.samples - mean)**2))
+
+    assert np.allclose(mean, [20250.0, -5.2], rtol=0, atol=[15.0, 0.003])
+    assert np.allclose(stddev, [500.0/np.sqrt(2), 0.05], rtol=0.04)
+    assert np.allclose(results.logl, [_logLikelihood(sample, None, None, None) for sample in \
+        results.samples], rtol=1e-6, atol=1e-6)
+
+
+
 def testPriorVolumeFromWeights():
     """ Check the prior volume of three samples, and that a sample without a likelihood has no volume. """
 
@@ -348,15 +466,15 @@ def testLivePointsOfTheRun(tmp_path, capsys):
     pytest.importorskip('nautilus')
 
     nautilus_file = str(tmp_path/'event_nautilus.h5')
-    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}).n_live == Nautilus.N_LIVE
+    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {})[0].n_live == Nautilus.N_LIVE
 
     with patch.object(Nautilus, 'logLikelihoodDynesty', gaussianLogLikelihood):
-        sampler = Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=300, seed=1)
+        sampler, _ = Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=300, seed=1)
         sampler.run(n_like_max=1000)
 
-    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}).n_live == 300
+    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {})[0].n_live == 300
     assert capsys.readouterr().out == ""
-    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=500).n_live == 300
+    assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=500)[0].n_live == 300
     assert "300 live points, not 500" in capsys.readouterr().out
 
 

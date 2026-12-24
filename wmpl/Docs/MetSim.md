@@ -161,8 +161,30 @@ the bins are released as fragments that stand for a fraction of a grain. This wa
 - all of the eroded mass ends up in grains, and
 - the grains have the same masses whatever the time step.
 
+The grains eroded in a step leave the fragment all through it. They are released together in the middle of the
+step, with the motion which the fragment has there, and they ablate for the other half of the step. If they
+were released at the end of the step, all of their light would come late, by about a third of the step
+(`0.34*dt`, or 1.7 ms at 5 ms).
+
+| Eroding meteoroid | Error of the light curve at 5 ms, released at the end | Released in the middle |
+|---|---|---|
+| 2e-5 kg at 40 km/s | 0.07 mag | 0.001 mag |
+| 2e-5 kg at 65 km/s | 0.10 mag | 0.001 mag |
+| 100 kg at 15 km/s | 0.02 mag | below 0.001 mag |
+
+The errors are the 95th percentiles of the difference from a simulation with a step of 0.2 ms (0.5 ms for the
+100 kg meteoroid), averaged over frames of 20 ms, for the part of the light curve within 4 mag of the peak. A
+disruption by the dynamic pressure (`disruption_on`) still happens at the end of a step, one to two steps after
+the pressure exceeds the strength.
+
 A fragment which ends because it is too slow (`v_kill`), too low (`h_kill`) or too far (`len_kill`) does not
-release them, as grains with its speed and height would end in their first step.
+release the grains of its last step, as grains with its speed and height would end soon after.
+
+The wake (`compute_wake`) has the light of all fragments which shine in the step, also of the grains which are
+released or end in it, so the light of the wake adds up to the light curve. As the luminosity is the average
+over the step, the fragments are placed where they were in the middle of it. This works for meteors, but very
+fine grains (below about 1e-9 kg) of a fireball below 45 km slow down and end within one step. Their wake needs
+a smaller step.
 
 The figure shows it for a 1e-7 kg meteoroid. On the left, the share of the eroded mass that goes into
 grains of each mass, at a 5 ms and a 0.5 ms step. If every step rounds the number of grains in a bin down
@@ -274,17 +296,14 @@ Use a larger step only for long, slow events such as earthgrazers, and check the
 10 times smaller.
 
 The start and the change of the erosion and the fragmentation entries do not depend on the step, as they are
-made at their heights. The disruption at a dynamic pressure (`compressive_strength`) and the end of a fragment
-still happen at the end of a step, up to `v*dt` further along the path.
+made at their heights. The end of a fragment is still at the end of a step, up to `v*dt` further along the
+path, and the disruption at a dynamic pressure (`compressive_strength`) one to two steps after the pressure
+exceeds the strength.
 
 The light of a step is its average over the step, but it is given at the height at the end of the step, so a
 light curve against height is `v*cos(z)*dt/2` too low, e.g. 110 m at 60 km/s, 45 degrees and 5 ms. The
 nested-sampling fits do not have this offset where the exposure of the camera is longer than the step, as the
 light is averaged over the time of every frame.
-
-The grains eroded during a step are released at its end, so the light of an eroding meteor is about `0.3*dt`
-late (1.5 ms at the default step). This is most of the error which is left at the default step, also in the
-nested-sampling fits.
 
 A flare which is shorter than a few steps, e.g. of fine dust, needs a smaller step. Its light is averaged over
 every step, so its peak changes with the time at which the flare starts within a step, by up to 0.2 mag for a

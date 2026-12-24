@@ -2,7 +2,8 @@
 
 The time step in which a fragment passes the start or the change of the erosion, or the height of a
 fragmentation entry, is taken in parts which end at these heights, so that a simulation is a smooth function
-of the heights and does not depend on the time step.
+of the heights and does not depend on the time step. The grains are released in the middle of the step, and
+the light of all fragments is in the light curves and in the wake.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_MetSimReleaseHeights.py -v
@@ -290,6 +291,133 @@ def testReleaseDoesNotDependOnTheTimeStep():
     # Compare the time to 0.1 ms, and the speed and the mass to 1 part in 10^5
     assert abs(releases[0][0] - releases[1][0]) < 1e-4
     assert np.allclose(releases[0][1:], releases[1][1:], rtol=1e-5)
+
+
+
+def testLightOfErodedGrainsIsNotLate():
+    """ Check that the light which an eroding meteoroid gives until any time does not depend on the time step,
+        as the grains are released in the middle of the step in which they erode.
+    """
+
+    energy_list = []
+    time_data = np.arange(0, 12, 0.01)
+
+    for dt in [0.01, 0.001]:
+
+        const = erodingConstants()
+        const.dt = dt
+        _, results_list, _ = MetSimErosion.runSimulation(const)
+
+        # Add up the light until the end of every step
+        times, luminosity = np.array([results[:2] for results in results_list]).T
+        energy_list.append(np.interp(time_data, times, np.cumsum(luminosity)*dt))
+
+    # With the grains released at the end of the step, the difference is 0.7 % of all light
+    assert np.max(np.abs(energy_list[0] - energy_list[1])) < 0.002*energy_list[1][-1]
+
+
+
+def testGrainsKeepTheAblationCoefficientFromBeforeTheChange():
+    """ Check that the grains eroded above the height of the erosion change do not get the ablation
+        coefficient from after the change, wherever in a step this height is.
+    """
+
+    time_data = np.arange(0, 12, 0.02)
+
+    for shift in (0.0, 100.0):
+
+        frame_light = []
+        for dt in (0.01, 0.002):
+
+            const = erodingConstants()
+            const.dt = dt
+            const.erosion_height_change = 50000.0 + shift
+            const.erosion_coeff = const.erosion_coeff_change = 0.1/1e6
+            const.erosion_sigma_change = 5*const.sigma
+            frame_light.append(np.diff(lightAtTimes(const, time_data)))
+
+        # With the new coefficient for the grains of the last step before the change, the light of a frame is
+        #   up to 7 % of the peak wrong
+        assert np.max(np.abs(frame_light[0] - frame_light[1])) < 0.01*np.max(frame_light[1])
+
+
+
+def testLightOfTheFragmentsAddsUp():
+    """ Check that the light of the main fragment, of the eroded grains and of the fragmentation entries adds
+        up to all light, also in the steps in which the fragments end.
+    """
+
+    entries = [FragmentationEntry("EF", 55000.0, 1, 30.0, None, None, 0.3e-6, 1e-10, 1e-8, 2.0)]
+    const = fragmentingConstants(entries)
+    const.fragmentation_show_individual_lcs = True
+
+    # Erode into very fine grains, which end soon after they are released
+    const.erosion_on = True
+    const.erosion_height_start = 50000.0
+    const.erosion_height_change = 45000.0
+    const.erosion_coeff = const.erosion_coeff_change = 0.05/1e6
+    const.erosion_mass_index = 2.0
+    const.erosion_mass_min = 1e-10
+    const.erosion_mass_max = 1e-8
+
+    sr = SimulationResults(const, *MetSimErosion.runSimulation(const))
+    frag_entry = sr.const.fragmentation_entries[0]
+
+    # Add the light of the entry to the main fragment and the eroded grains
+    luminosity = sr.luminosity_main_arr + sr.luminosity_eroded_arr
+    for time_data, lum_data in ((frag_entry.main_time_data, frag_entry.main_luminosity), \
+        (frag_entry.grains_time_data, frag_entry.grains_luminosity)):
+
+        luminosity[np.searchsorted(sr.time_arr, np.array(time_data) - 1e-9)] += lum_data
+
+    assert np.allclose(luminosity, sr.luminosity_arr, rtol=1e-6)
+
+
+
+def testWakeHasAllLight():
+    """ Check that the light of the fragments in the wake adds up to the light curve, also of the grains which
+        are released or which end in the same step.
+    """
+
+    const = erodingConstants()
+    const.dt = 0.02
+    const.wake_extension = 1e6
+
+    # Include the fractions of a grain which fly far in front of the leading fragment
+    const.wake_psf, const.wake_psf_weights = [1e5], [1.0]
+    _, results_list, wake_results = MetSimErosion.runSimulation(const, compute_wake=True)
+
+    luminosity = np.array([row[1] for row in results_list])
+    wake_luminosity = np.array([0.0 if wake is None else np.sum(wake.luminosity_points) \
+        for wake in wake_results])
+
+    # Leave out the steps which are taken in parts, where the wake is from the last part
+    same = np.isclose(luminosity, wake_luminosity, rtol=1e-3, atol=1e-3*np.max(luminosity))
+    assert np.sum(~same) <= 2
+
+
+
+def testWakeDoesNotDependOnTheTimeStep():
+    """ Check that the wake is the same with a long and a short time step, as it has the light of the grains
+        of all ages where they are at the mean time of the light.
+    """
+
+    profiles = []
+    for dt in (0.01, 0.001):
+
+        const = erodingConstants()
+        const.dt = dt
+        const.erosion_mass_min = 1e-7
+        const.erosion_mass_max = 1e-5
+        const.wake_psf, const.wake_psf_weights = [10.0], [1.0]
+        const.wake_extension = 500.0
+        const.wake_heights = [48000.0]
+        _, _, wake_results = MetSimErosion.runSimulation(const, compute_wake=True)
+        wake = [wake for wake in wake_results if wake is not None][0]
+        profiles.append(wake.wake_luminosity_profile)
+
+    # Without the grains released in the last step, the difference is 27 % of the peak
+    assert np.max(np.abs(profiles[0] - profiles[1])) < 0.03*np.max(profiles[1])
 
 
 
