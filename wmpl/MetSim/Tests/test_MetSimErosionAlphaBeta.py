@@ -615,3 +615,37 @@ def testShapeChangeRunsWithEveryEvent():
         assert np.all(np.isfinite(results[:, 1])), "{:s}: the light is not finite".format(kind)
         assert np.max(results[:, 1]) > 0, "{:s}: no light".format(kind)
         assert np.all(np.isfinite(results[:, 12])), "{:s}: the leading fragment is not finite".format(kind)
+
+
+
+def testSmallReleaseKeepsTheShape():
+    """ An F or D entry which takes 0.01% of the mass does not change the ablation of the main body by more
+        than 0.1%, also if the cross-section is kept. The reference is an M entry which changes nothing, so
+        that all runs start a new segment of the closed form at the same height.
+    """
+
+    for mu in (0.0, 1/3.0, 2/3.0):
+
+        runs = []
+        for entry in (FragmentationEntry('M', 90000.0, *[None]*8), \
+            FragmentationEntry('F', 90000.0, 1, 0.01, *[None]*6), \
+            FragmentationEntry('D', 90000.0, None, 0.01, None, None, None, 1e-10, 1e-9, 2.0)):
+
+            # The single body with the entry at 90 km
+            const = scenarioConstants('single')
+            const.shape_change_coeff = mu
+            const.fragmentation_on = True
+            const.fragmentation_entries = [entry]
+            _, results, _ = runSimulation(const)
+            runs.append(results)
+
+        # Main body from the entry until it keeps 10% of its mass
+        ref = runs[0]
+        body = (ref[:, 17] < 90000.0) & (ref[:, 16] > 0.1*const.m_init)
+        assert np.any(body)
+
+        # Mass of the main body at the same times
+        for frag_type, results in zip(('F', 'D'), runs[1:]):
+            mass = np.interp(ref[body, 0], results[:, 0], results[:, 16])
+            assert np.max(np.abs(mass/ref[body, 16] - 1)) < 1e-3, "{:s}, mu = {:g}: the release changes " \
+                "the ablation".format(frag_type, mu)

@@ -1559,8 +1559,9 @@ def shapeChangeCoeff(const):
 
 def startTerms(K, sigma_eff, v_s, m_s, m_0, mu):
     """ Compute the K of the closed form at the start of bodies and their mass loss parameter, for a
-        cross-section that is MetSim's times (m/m_0)^(mu - 2/3), m_0 being the mass at which the body took
-        MetSim's shape. The arrays broadcast.
+        cross-section that is MetSim's times (m/m_0)^(mu - 2/3), m_0 being the mass at which the body had
+        MetSim's shape, which decreases in proportion when a fragmentation entry takes mass from it. The
+        arrays broadcast.
 
     Arguments:
         K: [float or ndarray] MetSim's shape-density coefficient, gamma A rho^(-2/3).
@@ -1638,7 +1639,7 @@ class Bodies(object):
             eta_floor: [float] Lowest column of the nodes in the log of the column (kg/m^2). The second point
                 of the path by default.
             mu: [float] Shape change coefficient. MetSim's 2/3 by default.
-            m_0: [ndarray] Masses at which the bodies took MetSim's shape (kg). m_s by default.
+            m_0: [ndarray] Masses at which the bodies had MetSim's shape (kg). m_s by default.
         """
 
         # Rows of the bodies, the scalars spread to all of them
@@ -2512,10 +2513,11 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
 
                 # Mass of every fragment, taken from the main body
                 m_one = m_s*(entry.mass_percent/100.0)/number
-                m_s = m_s - number*m_one
+                m_left = m_s - number*m_one
                 if m_one > 0:
-                    # The main body takes MetSim's shape again
-                    m_0 = m_s
+                    # The main body keeps the shape it has then
+                    m_0 *= m_left/m_s
+                    m_s = m_left
 
                     # Sigma of the fragments, that of the main body when not given
                     sig_c = sigmaOf(entry.sigma) if entry.sigma is not None else sigma
@@ -2536,11 +2538,11 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
 
             # Dust released at once
             elif ft == 'D':
-                # Dust taken from the main body, which takes MetSim's shape again
+                # Dust taken from the main body, which keeps the shape it has then
                 dust = m_s*(entry.mass_percent/100.0)
-                m_s = m_s - dust
                 if dust > 0:
-                    m_0 = m_s
+                    m_0 *= (m_s - dust)/m_s
+                    m_s = m_s - dust
                 if with_grains and (dust > 0):
                     # Whole grains of the dust in MetSim's bins
                     m_b, n_b = massBins(const, dust, massIndex(entry.mass_index), entry.grain_mass_min, \
