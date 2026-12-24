@@ -109,6 +109,18 @@ which would change the mass or the speed by more than 30 % is split into two hal
 until every piece resolves the motion, and the pieces get longer again once it does. Larger fragments are
 never split, as they change by much less than that in a step.
 
+The erosion starts and changes at given heights, and the fragmentation entries are applied at given heights.
+The step in which a fragment passes such a height is taken in parts: the first part ends a millimetre below
+the height, the change is made there, and the next part takes all fragments to the end of the step
+(`splitTimeStep()` in `MetSimErosion.py`). Without it, the change would be made at the end of the step, up to
+`v*dt` further along the path (75 m at 15 km/s and 5 ms). Moving the height by less than that could then change
+nothing, and moving it a little more would change the light curve in a jump, which a fit cannot follow.
+
+The results are still given once per step, at its end, so their times are equally spaced by `dt`. The light of
+a step taken in parts is the average of the parts. A fragment which ends in one of the parts, e.g. one that
+turns completely into dust, keeps the height and the length at which it ended. The time saved for a
+fragmentation entry is the exact time at which it was applied.
+
 The loop which takes every fragment through a step is written in Cython (`ablateAllCy()` in
 `MetSimErosionCyTools.pyx`, called by `ablateAll()` in `MetSimErosion.py`), and the fragments are a Cython
 class with typed fields, so that a step of a fragment runs without Python objects. The rare events, the
@@ -232,9 +244,10 @@ eroding CAMO meteors changed a lot with the time step: the end height by up to 2
 light-curve residuals of two Orionids went from 0.15 and 0.26 mag to 1.9 and 1.5 mag. The lag at the end of
 a US fireball of 2025 moved by 1.2 km. These fits had been tuned, without anyone knowing, to the numerical
 error of the time step. With the coupled steps and the grain bins (blue), the largest changes are 0.14 km
-in the end height and 0.13 mag in the RMS of the residuals, 15 times smaller. What is left comes from things
+in the end height and 0.13 mag in the RMS of the residuals, 15 times smaller. What was left came from things
 which happen at the end of a step: the start of the erosion, a fragmentation entry, or the end of a
-fragment. The largest change left in the lag, 0.3 km for the CAMO Lyrid, is of that kind: once the main
+fragment. The first two now happen at their heights (see [Stepping through time](#stepping-through-time)).
+The largest change left in the lag, 0.3 km for the CAMO Lyrid, is of that kind: once the main
 fragment is gone, the leading fragment is the leading grain, and the step in which it ends sets where the
 lag stops (at 75 % of the path the two steps agree to 0.3 m).
 
@@ -259,8 +272,14 @@ for meteors and fireballs, and the grains do not depend on it, so a smaller step
 Use a larger step only for long, slow events such as earthgrazers, and check the result once with a step
 10 times smaller.
 
-The erosion starts at the end of the step in which the fragment passes `erosion_height_start`, so the start
-can be late by up to `v*dt`, which is under a kilometre.
+The start and the change of the erosion and the fragmentation entries do not depend on the step, as they are
+made at their heights. The disruption at a dynamic pressure (`compressive_strength`) and the end of a fragment
+still happen at the end of a step, up to `v*dt` further along the path.
+
+The light of a step is its average over the step, but it is given at the height at the end of the step, so a
+light curve against height is `v*cos(z)*dt/2` too low, e.g. 110 m at 60 km/s, 45 degrees and 5 ms. The
+nested-sampling fits do not have this offset where the exposure of the camera is longer than the step, as the
+light is averaged over the time of every frame.
 
 ## Limits of the model
 

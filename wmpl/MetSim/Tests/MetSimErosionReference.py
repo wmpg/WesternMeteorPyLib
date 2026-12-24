@@ -17,7 +17,7 @@ import numpy as np
 
 from wmpl.MetSim.MetSimErosion import G0, Wake, heightCurvature, erodeIntoGrains, generateFragments, \
     getErosionCoeff, erosionBinMass, killFragment, prepareAtmDensityTable, atmDensityTableCy
-from wmpl.MetSim.MetSimErosion import applyFragmentationEntries, fragmentedEntryIds
+from wmpl.MetSim.MetSimErosion import applyFragmentationEntries, splitTimeStep
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, atmDensityPoly, ablationStepRK4Substep
 
 
@@ -178,26 +178,25 @@ class Fragment(object):
 
 
 
-def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm_table=None):
-    """ Perform single body ablation of all fragments using the 4th order Runge-Kutta method.
+def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wake, wake_heights_queue, \
+    atm_table, dens_co):
+    """ Perform single body ablation of all fragments over one time step or a part of it, using the 4th order
+        Runge-Kutta method.
 
     Arguments:
         fragments: [list] A list of Fragment instances.
         const: [object] Constants instance.
-
-    Keyword arguments:
-        compute_wake: [bool] If True, the wake profile will be computed. False by default.
-        wake_heights_queue: [list] A list of heights at which the wake should be computed. None by default.
-        atm_table: [AtmDensityTableCy object] Atmosphere density table from atmDensityTableCy(), to avoid
-            converting the table on every time step. None by default, in which case it is made from the
-            constants.
+        dt: [float] Length of the step or of its part (s).
+        time_end: [float] Time at the end of the full step (s).
+        fragmented_entry_ids: [set] IDs of the fragmentation entries whose fragments are fragmented again.
+        compute_wake: [bool] If True, the wake profile will be computed.
+        wake_heights_queue: [list] A list of heights at which the wake should be computed, or None.
+        atm_table: [AtmDensityTableCy object] Atmosphere density table, or None to use the polynomial.
+        dens_co: [ndarray] The 7 coefficients of the density polynomial.
 
     Return:
         ...
 
-    Note:
-        const.dt is fixed for every fragment, including grains. A small grain deep in the atmosphere whose
-        mass or speed changes within a fraction of a step is integrated in substeps (see ablationStepRK4).
     """
 
     # Keep track of the total luminosity
@@ -246,30 +245,13 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
     #   of a linear scan of all entries for every complex grain on every tick
     fragmentation_entry_by_id = {frag_entry.id: frag_entry for frag_entry in const.fragmentation_entries}
 
-    # Find the entries whose fragments are fragmented again, to apply the entries also to these fragments
-    fragmented_entry_ids = set()
-    if const.fragmentation_on:
-        fragmented_entry_ids = fragmentedEntryIds(const)
-
     # Total active mass (grain-weighted), accumulated inside the loop below instead of a separate
     #   post-loop scan of the whole fragment list
     mass_total_active = 0.0
 
-    # Take the atmosphere density table once, not for every fragment
-    if atm_table is None:
-        atm_table = atmDensityTableCy(const)
-
     # Distance of the beginning from the centre of the Earth times the cosine of the zenith angle, from which
     #   the local zenith angle of the path is computed
     r_cos_zc = (const.h_init + const.r_earth)*math.cos(const.zenith_angle)
-
-    # Take the density polynomial as a contiguous array of its 7 coefficients, used without the table
-    if atm_table is None:
-        dens_co = np.ascontiguousarray(const.dens_co, dtype=np.float64)
-        if len(dens_co) != 7:
-            raise ValueError("The density polynomial needs 7 coefficients, got {:d}".format(len(dens_co)))
-    else:
-        dens_co = np.zeros(7)
 
     # Go through all active fragments
     for frag in fragments:
@@ -298,11 +280,15 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         #   height of every stage, as the density changes by about 1% in a step of a fast meteor, and add up
         #   the radiated energy and the ionization over the step, starting from the substep which resolved the
         #   motion in the previous step
-        mass_loss_total, velocity_change, length_change, energy_step, electrons_step, frag.rk4_substep \
-            = ablationStepRK4Substep(const.dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, \
+        mass_loss_total, velocity_change, length_change, energy_step, electrons_step, rk4_substep \
+            = ablationStepRK4Substep(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, \
             frag.length, const.h_init, const.zenith_angle, const.r_earth, frag.h_grav_drop_total, atm_table, \
             dens_co, frag.sigma/(frag.sigma + erosion_coeff) if (frag.sigma + erosion_coeff) > 0 else 1.0, \
             const.lum_eff_type, const.lum_eff, const.mu, const.v_kill, frag.rk4_substep)
+
+        # Remember the substep for the next time step of the fragment, if this one was not shortened
+        if dt == const.dt:
+            frag.rk4_substep = rk4_substep
 
         # Split the mass loss into erosion and ablation, which have the same form, so that a fragment which
         #   does not erode loses no mass to erosion
@@ -315,7 +301,7 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         m_new = frag.m + mass_loss_total
 
         # Take the average deceleration by the air over the step
-        deceleration_total = velocity_change/const.dt
+        deceleration_total = velocity_change/dt
 
         # Compute g at given height
         gv = G0/((1 + frag.h/const.r_earth)**2)
@@ -337,17 +323,17 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
         # Gravity across the path drops the meteoroid below it, and the drag slows the speed of the drop
         #   as it slows the meteoroid
-        frag.v_grav_drop += (gv*sin_z + deceleration_total*frag.v_grav_drop/frag.v)*const.dt
+        frag.v_grav_drop += (gv*sin_z + deceleration_total*frag.v_grav_drop/frag.v)*dt
 
         # Track the total drop of the height, the vertical part of the drop across the path
-        frag.h_grav_drop_total += frag.v_grav_drop*sin_z*const.dt
+        frag.h_grav_drop_total += frag.v_grav_drop*sin_z*dt
 
         # Add the length gained from gravity along the path in this step
-        length_change += 0.5*gv*cos_z*const.dt**2
+        length_change += 0.5*gv*cos_z*dt**2
 
         # Update the velocity
-        frag.vv -= av*const.dt
-        frag.vh -= ah*const.dt
+        frag.vv -= av*dt
+        frag.vh -= ah*dt
         frag.v = math.sqrt(frag.vh**2 + frag.vv**2)
 
         # Only allow the meteoroid to go down, and stop the ablation if it stars going up
@@ -375,10 +361,10 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
         # Compute the luminosity for one grain/fragment, from the ablated mass and the deceleration by the
         #   air, as the energy radiated over the step (from its substeps) divided by the step
-        lum = energy_step/const.dt
+        lum = energy_step/dt
 
         # Compute the electron line density
-        q = electrons_step/const.dt
+        q = electrons_step/dt
 
         # Compute the total luminosity
         frag.lum = lum*frag.n_grains
@@ -466,19 +452,19 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
                             # Check if the last time entry corresponds to the current time, and add to it
                             if not len(frag_entry.grains_time_data):
                                 add_new_entry = True
-                            elif const.total_time != frag_entry.grains_time_data[-1]:
+                            elif time_end != frag_entry.grains_time_data[-1]:
                                 add_new_entry = True
 
                             # Add the current integration time
                             if add_new_entry:
-                                frag_entry.grains_time_data.append(const.total_time)
-                                frag_entry.grains_luminosity.append(frag.lum)
-                                frag_entry.grains_tau_over_lum.append(tau*frag.lum)
+                                frag_entry.grains_time_data.append(time_end)
+                                frag_entry.grains_luminosity.append(frag.lum*(dt/const.dt))
+                                frag_entry.grains_tau_over_lum.append(tau*frag.lum*(dt/const.dt))
 
                             # Add to the total luminosity at the current time step that's already been added
                             else:
-                                frag_entry.grains_luminosity[-1] += frag.lum
-                                frag_entry.grains_tau_over_lum[-1] += tau*frag.lum
+                                frag_entry.grains_luminosity[-1] += frag.lum*(dt/const.dt)
+                                frag_entry.grains_tau_over_lum[-1] += tau*frag.lum*(dt/const.dt)
 
                         # Store parameters of the main fragment
                         else:
@@ -488,14 +474,14 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
                             # Check if the last time entry corresponds to the current time, and add to it
                             if not len(frag_entry.main_time_data):
                                 add_new_entry = True
-                            elif const.total_time != frag_entry.main_time_data[-1]:
+                            elif time_end != frag_entry.main_time_data[-1]:
                                 add_new_entry = True
 
                             # Add the current integration time
                             if add_new_entry:
-                                frag_entry.main_time_data.append(const.total_time)
-                                frag_entry.main_luminosity.append(frag.lum)
-                                frag_entry.main_tau_over_lum.append(tau*frag.lum)
+                                frag_entry.main_time_data.append(time_end)
+                                frag_entry.main_luminosity.append(frag.lum*(dt/const.dt))
+                                frag_entry.main_tau_over_lum.append(tau*frag.lum*(dt/const.dt))
                                 frag_entry.main_length_data.append(frag.length)
                                 frag_entry.main_frag_height_data.append(frag.h)
                                 frag_entry.main_vel_data.append(frag.v)
@@ -503,8 +489,8 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
                             # Add to the total luminosity at the current time step that's already been added
                             else:
-                                frag_entry.main_luminosity[-1] += frag.lum
-                                frag_entry.main_tau_over_lum[-1] += tau*frag.lum
+                                frag_entry.main_luminosity[-1] += frag.lum*(dt/const.dt)
+                                frag_entry.main_tau_over_lum[-1] += tau*frag.lum*(dt/const.dt)
 
                                 # Take the motion and the mass of the leading fragment
                                 if frag.length > frag_entry.main_length_data[-1]:
@@ -734,9 +720,6 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
     #   after the run to find the main fragment and to aggregate per-fragmentation final masses.
     fragments = [frag for frag in fragments if frag.active or (not frag.grain)]
 
-    # Increment the running time
-    const.total_time += const.dt
-
     # Weigh the tau by luminosity
     if luminosity_total > 0:
         tau_total /= luminosity_total
@@ -752,6 +735,53 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         tau_total, tau_main, tau_eroded, brightest_height, brightest_length, brightest_vel, \
         leading_frag_height, leading_frag_length, leading_frag_vel, leading_frag_dyn_press, \
         mass_total_active, main_mass, main_height, main_length, main_vel, main_dyn_press, wake
+
+
+
+def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm_table=None):
+    """ Perform single body ablation of all fragments using the 4th order Runge-Kutta method.
+
+    Arguments:
+        fragments: [list] A list of Fragment instances.
+        const: [object] Constants instance.
+
+    Keyword arguments:
+        compute_wake: [bool] If True, the wake profile will be computed. False by default.
+        wake_heights_queue: [list] A list of heights at which the wake should be computed. None by default.
+        atm_table: [AtmDensityTableCy object] Atmosphere density table from atmDensityTableCy(), to avoid
+            converting the table on every time step. None by default, in which case it is made from the
+            constants.
+
+    Return:
+        ...
+
+    Note:
+        const.dt is fixed for every fragment, including grains. If a fragment passes a height at which it
+        changes, the step is taken in parts which end at these heights (see splitTimeStep). A small grain
+        deep in the atmosphere whose mass or speed changes within a fraction of a step is integrated in
+        substeps (see ablationStepRK4).
+    """
+
+    # Take the atmosphere density table once, not for every fragment
+    if atm_table is None:
+        atm_table = atmDensityTableCy(const)
+
+    # Take the density polynomial as a contiguous array of its 7 coefficients, used without the table
+    if atm_table is None:
+        dens_co = np.ascontiguousarray(const.dens_co, dtype=np.float64)
+        if len(dens_co) != 7:
+            raise ValueError("The density polynomial needs 7 coefficients, got {:d}".format(len(dens_co)))
+    else:
+        dens_co = np.zeros(7)
+
+    def ablatePart(fragments, dt, time_end, fragmented_entry_ids):
+        """ Ablate all fragments over a part of the time step. """
+
+        return ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wake, \
+            wake_heights_queue, atm_table, dens_co)
+
+
+    return splitTimeStep(ablatePart, fragments, const, atm_table, dens_co)
 
 
 

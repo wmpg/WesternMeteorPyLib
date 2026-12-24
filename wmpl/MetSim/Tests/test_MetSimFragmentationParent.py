@@ -171,7 +171,8 @@ def testMainFragmentDoesNotTakeTheEntriesOfAParent():
     entries_parent = entries + [ \
         FragmentationEntry("D", 50000.0, None, 100.0, None, None, None, 1e-5, 1e-5, None, parent="G")]
 
-    assert mainFragmentPath(entries_parent) == mainFragmentPath(entries)
+    # Compare to the accuracy of the integration, as the entry splits a time step
+    assert np.allclose(mainFragmentPath(entries_parent), mainFragmentPath(entries), rtol=1e-6)
 
 
 

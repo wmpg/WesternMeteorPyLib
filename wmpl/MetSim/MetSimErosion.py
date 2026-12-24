@@ -28,7 +28,7 @@ from wmpl.Utils.CythonBuild import installPyximport
 installPyximport()
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, \
     ionizationEfficiency, atmDensityPoly, atmDensityTable, AtmDensityTableCy, ablationStepRK4, Fragment, \
-    ablateAllCy
+    ablateAllCy, timeStepToNextHeight
 
 
 ### DEFINE CONSTANTS
@@ -1384,6 +1384,93 @@ def computeWake(const, fragments, leading_frag_length, leading_frag_height, comp
 
 
 
+def joinTimeSteps(parts, const):
+    """ Join the results of the parts of a time step. The luminosity and the electron line density are
+        averaged over the step, and the motion and the mass are those at its end.
+
+    Arguments:
+        parts: [list] Length of every part (s) and its results from ablateAll, in the order of time.
+        const: [Constants object] Simulation constants.
+
+    Return:
+        [tuple] Results of the whole step, as from ablateAll.
+    """
+
+    # Take the results at the end of the step
+    results = list(parts[-1][1])
+
+    # Average the light and the electron line density, and weigh the luminous efficiency by the luminosity
+    weights = [dt/const.dt for dt, _ in parts]
+    for i in range(2, 6):
+        results[i] = sum([weight*part[i] for weight, (_, part) in zip(weights, parts)])
+
+    for i in range(6, 9):
+        energy_over_tau = sum([weight*part[i - 4]*part[i] for weight, (_, part) in zip(weights, parts)])
+        results[i] = energy_over_tau/results[i - 4] if (results[i - 4] > 0) else 0
+
+    # Take the last height, length and speed of the brightest, the leading and the main fragment and the last
+    #   wake, as a fragment can end in one of the parts
+    for i, j, i_check in [(9, 12, 9), (12, 16, 12), (17, 22, 18), (22, 23, 22)]:
+        for _, part in parts:
+            if part[i_check]:
+                results[i:j] = part[i:j]
+
+    return tuple(results)
+
+
+
+def splitTimeStep(ablate_step, fragments, const, atm_table, dens_co):
+    """ Take all fragments through one time step, in parts which end where a fragment passes a height at which
+        it changes: the start and the change of the erosion, and the fragmentation entries. Without this, the
+        change would happen at the end of the step, so the results would change in jumps with the height.
+
+    Arguments:
+        ablate_step: [function] Function which ablates all fragments over a part of the step. It takes the
+            fragments, the length of the part (s), the time at the end of the whole step (s) and the IDs of
+            the entries whose fragments are fragmented again, and returns the same as ablateAll.
+        fragments: [list] A list of Fragment instances.
+        const: [Constants object] Simulation constants.
+        atm_table: [AtmDensityTableCy object] Atmosphere density table, or None to use the polynomial.
+        dens_co: [ndarray] The 7 coefficients of the density polynomial, used without the table.
+
+    Return:
+        [tuple] Results of the whole step, as from ablateAll.
+    """
+
+    # Find the entries whose fragments are fragmented again, to apply the entries also to these fragments
+    fragmented_entry_ids = fragmentedEntryIds(const) if const.fragmentation_on else set()
+
+    time_end = const.total_time + const.dt
+
+    # Take the whole step if no fragment passes such a height, as in most steps
+    dt = timeStepToNextHeight(fragments, const, const.dt, fragmented_entry_ids, atm_table, dens_co, G0)
+    if dt == const.dt:
+        const.total_time = time_end
+        return ablate_step(fragments, dt, time_end, fragmented_entry_ids)
+
+    # Take the parts of the step until its end or until all fragments stop
+    parts = []
+    dt_left = const.dt
+    while True:
+
+        const.total_time = time_end if (dt == dt_left) else (const.total_time + dt)
+
+        parts.append((dt, ablate_step(fragments, dt, time_end, fragmented_entry_ids)))
+        fragments = parts[-1][1][0]
+
+        dt_left -= dt
+        if (dt_left <= 0) or (const.n_active == 0):
+            break
+
+        # End the next part at the next height at which a fragment changes
+        dt = timeStepToNextHeight(fragments, const, dt_left, fragmented_entry_ids, atm_table, dens_co, G0)
+
+    const.total_time = time_end
+
+    return joinTimeSteps(parts, const)
+
+
+
 def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm_table=None):
     """ Perform single body ablation of all fragments using the 4th order Runge-Kutta method. 
 
@@ -1434,8 +1521,10 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
             - wake: [Wake object] The wake, None if it was not computed in this step.
 
     Note:
-        const.dt is fixed for every fragment, including grains. A small grain deep in the atmosphere whose
-        mass or speed changes within a fraction of a step is integrated in substeps (see ablationStepRK4).
+        const.dt is fixed for every fragment, including grains. If a fragment passes a height at which it
+        changes, the step is taken in parts which end at these heights (see splitTimeStep). A small grain
+        deep in the atmosphere whose mass or speed changes within a fraction of a step is integrated in
+        substeps (see ablationStepRK4).
 
         The loop over the fragments is ablateAllCy() in MetSimErosionCyTools.pyx. It calls the functions of
         this module for the rare events: the erosion into grains, the disruption, the fragmentation entries,
@@ -1455,10 +1544,16 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
     else:
         dens_co = np.zeros(7)
 
-    # Ablate all fragments over the step in the loop in Cython, which takes the functions of the rare events
-    #   from this module
-    return ablateAllCy(fragments, const, compute_wake, wake_heights_queue, atm_table, dens_co, \
-        sys.modules[__name__])
+    def ablateStep(fragments, dt, time_end, fragmented_entry_ids):
+        """ Ablate all fragments over a time step in the loop in Cython, which takes the functions of the rare
+            events from this module.
+        """
+
+        return ablateAllCy(fragments, const, dt, time_end, fragmented_entry_ids, compute_wake, \
+            wake_heights_queue, atm_table, dens_co, sys.modules[__name__])
+
+
+    return splitTimeStep(ablateStep, fragments, const, atm_table, dens_co)
 
 
 

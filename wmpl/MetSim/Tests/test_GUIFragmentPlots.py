@@ -79,9 +79,11 @@ def testMotionOfTheLeadingFragment():
         assert np.all(np.diff(frag_entry.main_frag_height_data) < 0)
         assert np.all(np.diff(frag_entry.main_mass_data) < 0)
 
-        # The speed is the change of the length with time
+        # The speed is the change of the length with time, without the last step, within which the fragments
+        #   of the group end
         speed = np.diff(frag_entry.main_length_data)/np.diff(frag_entry.main_time_data)
-        assert np.allclose(speed, (frag_entry.main_vel_data[1:] + frag_entry.main_vel_data[:-1])/2, rtol=1e-3)
+        speed_mean = (frag_entry.main_vel_data[1:] + frag_entry.main_vel_data[:-1])/2
+        assert np.allclose(speed[:-1], speed_mean[:-1], rtol=1e-3)
 
     # The mass is that of one fragment, not of the group
     assert np.isclose(group.main_mass_data[0], group.mass/2, rtol=1e-2)
@@ -89,9 +91,9 @@ def testMotionOfTheLeadingFragment():
     # Each fragment of the group released one lighter fragment, which is slowed down more
     assert len(child.fragments) == 2
     assert child.main_mass_data[0] < group.main_mass_data[-1]
-    index = np.searchsorted(child.main_time_data, group.main_time_data[-1])
-    assert child.main_time_data[index] == group.main_time_data[-1]
-    assert child.main_length_data[index] < group.main_length_data[-1]
+    index = np.searchsorted(child.main_time_data, group.main_time_data[-2])
+    assert child.main_time_data[index] == group.main_time_data[-2]
+    assert child.main_length_data[index] < group.main_length_data[-2]
 
 
 
