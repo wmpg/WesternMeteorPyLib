@@ -3,6 +3,7 @@
 
 import os
 import sys
+import types
 import copy
 import argparse
 import time
@@ -2003,9 +2004,11 @@ def loadUSGInputFile(dir_path, usg_file):
     """ Load the USG input file into a trajectory. """
 
 
-    # Load the file data
+    # Load the file data into a new module, so that nothing is left from a file loaded before
     loader = importlib.machinery.SourceFileLoader('data', os.path.join(dir_path, usg_file))
-    data = loader.load_module()
+    data = types.ModuleType('data')
+    data.__file__ = loader.path
+    loader.exec_module(data)
 
     # Convert time from string to datetime
     try:

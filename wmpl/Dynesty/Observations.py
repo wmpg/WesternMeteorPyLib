@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import tempfile
 
 import numpy as np
 import scipy
@@ -15,14 +17,32 @@ from scipy.optimize import minimize
 from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, matchCamera, \
     medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
-from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants
+from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
-from wmpl.Utils.Math import meanAngle, mergeClosePoints
-from wmpl.Utils.Physics import calcMass, earthRotationSpeed
+from wmpl.Utils.Math import meanAngle, mergeClosePoints, movingAverage
+from wmpl.Utils.Physics import calcMass, earthRotationSpeed, trapezoid
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensityTable, atmDensityTableInfo, \
     ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX
 from wmpl.Utils.Pickling import loadPickle
+
+
+# Intensity of a zero magnitude meteor in the USG light curves (W/sr), see MetSim.GUI.loadUSGInputFile
+USG_ZERO_MAG_INTENSITY = 248.0
+
+# Energy of a kiloton of TNT (J)
+KT_TNT = 4.185e12
+
+# Points over which the USG light curve is smoothed to find the fireball, and its faint beginning and end
+USG_SMOOTHING_POINTS = 9
+USG_SMOOTHING_POINTS_ENDS = 31
+
+# Lowest noise floor of a USG light curve, relative to its peak
+USG_MIN_NOISE_FLOOR = 0.001
+
+# Lowest height and speed simulated for USG fireballs (m and m/s), as their end is not measured
+USG_H_KILL = 1000.0
+USG_V_KILL = 3000.0
 
 
 class NoLightCurveError(ValueError):
@@ -279,6 +299,44 @@ def loadLightCurveFile(lc_file, P_0m):
 
 
 
+def fireballAboveNoise(luminosity, noise_floor):
+    """ Find the part of a light curve where the fireball is above the noise. All points between its beginning
+        and end are taken, so that faint parts between the flares are kept.
+
+    Arguments:
+        luminosity: [ndarray] Observed luminosity (W), sorted by time.
+        noise_floor: [float] Standard deviation of the luminosity without the fireball (W).
+
+    Return:
+        [ndarray] True for the points of the fireball. All are True if no point is above the noise.
+    """
+
+    # Average the neighbouring points, and repeat the first and the last one at the edges
+    smoothLuminosity = lambda n_points: movingAverage(np.pad(luminosity, n_points//2, mode='edge'), \
+        n=n_points)
+
+    # Find where the smoothed light is clearly visible, so that single noisy points are not taken
+    significant = np.flatnonzero(smoothLuminosity(USG_SMOOTHING_POINTS) > 3*noise_floor)
+    if len(significant) == 0:
+        return np.ones(len(luminosity), dtype=bool)
+
+    # Extend the clearly visible part to where the light drops to the noise floor, and average more points so
+    #   that the end does not depend on a few noisy ones
+    n_points = min(USG_SMOOTHING_POINTS_ENDS, max(USG_SMOOTHING_POINTS, 2*(len(luminosity)//20) + 1))
+    smooth = smoothLuminosity(n_points)
+    first, last = significant[0], significant[-1]
+    while (first > 0) and (smooth[first - 1] > noise_floor):
+        first -= 1
+    while (last < len(luminosity) - 1) and (smooth[last + 1] > noise_floor):
+        last += 1
+
+    fireball = np.zeros(len(luminosity), dtype=bool)
+    fireball[first:last + 1] = True
+
+    return fireball
+
+
+
 class ObservationData:
     """ Class to load the observation data and create an object.
 
@@ -297,11 +355,12 @@ class ObservationData:
             use_all_cameras, fps_prior and P_0m_prior. Only used for pickle files. Empty string by default.
         lc_file: [str] Path to a CSV file with the light curve, which is used in place of the one in the
             pickle file. Empty string by default.
+        usg_input: [bool] The file is a USG/CNEOS input file of the MetSim GUI. False by default.
 
     """
     def __init__(self, obs_file_path, use_all_cameras=False, lag_noise_prior=40, lum_noise_prior=2.5, 
                  fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", camera_file="",
-                 lc_file=""):
+                 lc_file="", usg_input=False):
         self.noise_lag = lag_noise_prior
         self.noise_lum = lum_noise_prior
         self.file_name = obs_file_path
@@ -311,7 +370,9 @@ class ObservationData:
             obs_file_path = obs_file_path[0]
 
         # check if the file is a json file
-        if obs_file_path.endswith('.pickle'):
+        if usg_input:
+            self.loadUSGData(obs_file_path, P_0m_prior)
+        elif obs_file_path.endswith('.pickle'):
             self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior, \
                 camera_file, lc_file)
         elif obs_file_path.endswith('.json'):
@@ -342,6 +403,129 @@ class ObservationData:
             json.dump(data, f, indent=2)
         
         print(f"Saved object state to {filepath}")
+
+    def loadUSGData(self, usg_file, P_0m_prior=np.nan):
+        """ Load the light curve of a USG/CNEOS input file. The motion of the fireball is not measured, only
+            its speed, its direction and the height at the peak brightness.
+
+        Arguments:
+            usg_file: [str] Path to the input file.
+
+        Keyword arguments:
+            P_0m_prior: [float] Power of a zero-magnitude meteor (W). NaN by default, which takes it from the
+                input file.
+        """
+
+        print("Loading USG file:", usg_file)
+
+        # Load a copy, as files are written next to the input file
+        with tempfile.TemporaryDirectory() as temp_dir:
+            shutil.copy(usg_file, temp_dir)
+            usg_data, traj = loadUSGInputFile(temp_dir, os.path.basename(usg_file))
+
+        station = traj.observations[0].station_id
+        if len(traj.observations) > 1:
+            print("Only the {:s} light curve is used, and not: {:s}".format(station, \
+                ", ".join([obs.station_id for obs in traj.observations[1:]])))
+
+        self.usg_input = True
+        self.available_data = ('lum', )
+        self.P_0m = float(usg_data.P_0m_bolo) if np.isnan(P_0m_prior) else P_0m_prior
+
+        # Sort by time, which is zero at the peak, and keep the negative points as they are a part of the noise
+        order = np.argsort(traj.observations[0].time_data)
+        self.time_lum = np.array(traj.observations[0].time_data, dtype=float)[order]
+        self.height_lum = np.array(traj.observations[0].model_ht, dtype=float)[order]
+        intensity = np.array(usg_data.usg_intensity_data, dtype=float)[order, 1]
+        self.luminosity = self.P_0m*intensity/USG_ZERO_MAG_INTENSITY
+        self.absolute_magnitudes = np.full(len(intensity), np.nan)
+        positive = intensity > 0
+        self.absolute_magnitudes[positive] = -2.5*np.log10(intensity[positive]/USG_ZERO_MAG_INTENSITY)
+        self.apparent_magnitudes = np.full(len(intensity), np.nan)
+        self.stations_lum = np.array([station]*len(intensity))
+        self.lum_files = self.lag_files = [usg_file]
+        self.fps_lum = self.fps_lag = float(1.0/np.median(np.diff(self.time_lum)))
+        self.peak_height = 1000.0*usg_data.ht
+
+        # Mark the motion as not measured
+        self.height_lag = self.height_lum.copy()
+        self.time_lag = self.time_lum.copy()
+        self.stations_lag = self.stations_lum.copy()
+        self.velocities = np.full(len(intensity), np.nan)
+        self.lag = np.full(len(intensity), np.nan)
+        self.length = None
+        self.noise_lag = np.nan
+        self.noise_vel = np.nan
+
+        # The speed of the input file is relative to the ground
+        self.v_init = float(traj.orbit.v_init)
+        self.v_rotation = 0.0
+
+        # Take the noise floor from the beginning or the end, where there is the least light of the fireball
+        n_edge = min(max(10, len(intensity)//10), len(intensity)//2)
+        edge_noise = [np.std(self.luminosity[:n_edge]), np.std(self.luminosity[-n_edge:])]
+
+        # Skip an edge without any scatter, e.g. filled with zeros
+        edge_noise = [noise for noise in edge_noise if noise > 0]
+        if not edge_noise:
+            print("NOTE: The beginning and the end of the light curve are constant, so the noise is " \
+                "set to 1% of the peak.")
+            edge_noise = [0.01*np.max(self.luminosity)]
+
+        self.noise_floor = float(min(edge_noise))
+
+        # Add the error of the zero level, which shows as negative light before or after the fireball
+        zero_level = min(0.0, np.mean(self.luminosity[:n_edge]), np.mean(self.luminosity[-n_edge:]))
+        if abs(zero_level) > 3*self.noise_floor:
+            print("WARNING: The light curve goes down to {:.3g} W before or after the fireball, which is " \
+                "much more than its noise of {:.3g} W. Its zero level is uncertain, so the noise floor is " \
+                "increased.".format(zero_level, self.noise_floor))
+        self.noise_floor = float(np.hypot(self.noise_floor, zero_level))
+
+        # Do not trust an unrealistically small scatter, e.g. of a digitized light curve
+        self.noise_floor = float(max(self.noise_floor, USG_MIN_NOISE_FLOOR*np.max(self.luminosity)))
+
+        if np.isnan(self.noise_lum):
+            self.noise_lum = self.noise_floor
+        self.noise_mag = 0.1
+
+        # Only fit the fireball, and use the points around it as an upper limit
+        self.lum_fitted = fireballAboveNoise(self.luminosity, self.noise_floor)
+        self.lum_upper_limit = 3*self.noise_floor
+        print("Noise floor {:.3g} W ({:+.1f} mag), the fireball is above it from {:.2f} s to {:.2f} s, " \
+            "{:d} of {:d} points are fitted".format(self.noise_floor, \
+            -2.5*np.log10(self.noise_floor/self.P_0m), self.time_lum[self.lum_fitted][0], \
+            self.time_lum[self.lum_fitted][-1], np.sum(self.lum_fitted), len(intensity)))
+        if np.all(self.lum_fitted):
+            print("WARNING: The light curve has no part without the fireball, so the noise floor can be " \
+                "wrong. If you know the noise, give it as noise_lum in a prior file.")
+
+        # Compute the luminous efficiency for the total optical energy (Brown et al. 2002)
+        optical_energy = float(trapezoid(self.luminosity, x=self.time_lum))
+        self.lum_eff_brown = 100*0.1212*(optical_energy/KT_TNT)**0.115
+        print("Optical energy {:.3g} kt, luminous efficiency of Brown et al. (2002) {:.2f}%".format( \
+            optical_energy/KT_TNT, self.lum_eff_brown))
+        self.m_init = 2*optical_energy/(self.lum_eff_brown/100*self.v_init**2)
+
+        # Compute the atmosphere and the zenith angle at the beginning of the simulation
+        const = Constants()
+        lat_mean, lon_mean = np.radians(usg_data.lat), np.radians(usg_data.lon)
+        self.dens_co = fitAtmPoly(lat_mean, lon_mean, 14000, 180000, traj.jdt_ref)
+        self.atm_table_ht, self.atm_table_log10_rho = getAtmDensityTable(lat_mean, lon_mean, \
+            ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX, traj.jdt_ref)
+        self.atm_density_info = atmDensityTableInfo(lat_mean, lon_mean, traj.jdt_ref, \
+            height_max=ATM_TABLE_HT_MAX)
+        self.atm_density_model = 'table'
+        self.zenith_angle = zenithAngleAtSimulationBegin(const.h_init, self.peak_height, traj.orbit.zc, \
+            const.r_earth)
+        print(atmDensityDescription(self))
+
+        # Save the content of the file with the run
+        with open(usg_file, 'rb') as f:
+            self.camera_settings = "USG file with {:d} points, {:s}, P_0m={:g}".format(len(intensity), \
+                hashlib.md5(f.read()).hexdigest()[:8], self.P_0m)
+
+
 
     def loadPickleData(self, use_all_cameras=False, pick_position=0, prior_file_path="", fps_prior=np.nan, 
                        P_0m_prior=np.nan, camera_file="", lc_file=""):
@@ -1270,7 +1454,7 @@ class ObservationData:
         else:
             file_name_IAU = self.file_name
         # Get the directory where self.file_name is stored
-        file_dir = os.path.dirname(file_name_IAU)
+        file_dir = os.path.dirname(file_name_IAU) or '.'
         
         # Define the filenames to look for
         report_file = None

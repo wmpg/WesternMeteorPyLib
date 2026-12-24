@@ -218,6 +218,10 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
             except Exception:
                 return value
 
+        # Skip the noise of the data which was not observed, as it cannot be estimated
+        available_data = getattr(object_meteor, 'available_data', tuple(FIT_DATA_NOISE))
+        unused_noise = [FIT_DATA_NOISE[data] for data in FIT_DATA_NOISE if data not in available_data]
+
         with open(file_path, 'r') as file:
             for line in file:
                 line = line.strip()
@@ -227,6 +231,9 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
                 # Split the line into its parts, without the spaces around them
                 parts = splitPriorLine(line)
                 name = parts[0].strip()
+
+                if name in unused_noise:
+                    continue
 
                 if "fix" in parts:
                     val = parts[1].strip() if len(parts) > 1 else "nan"
@@ -868,6 +875,8 @@ def removeUnusedNoise(bounds, flags_dict, fixed_values, fit_data):
     """
 
     unused = [noise_name for name, noise_name in FIT_DATA_NOISE.items() if name not in fit_data]
+    if 'lum' not in fit_data:
+        unused.append('noise_lum_rel')
 
     bounds = [bound for bound, var_name in zip(bounds, flags_dict) if var_name not in unused]
     flags_dict = {var_name: flags for var_name, flags in flags_dict.items() if var_name not in unused}

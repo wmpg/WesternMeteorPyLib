@@ -7,6 +7,7 @@ import re
 import signal
 
 import numpy as np
+from scipy.special import log_ndtr
 
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
@@ -16,8 +17,9 @@ from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativ
 
 # Parameters which have to be larger than zero, without the suffix of the fragmentation entry
 POSITIVE_PARAMETERS = ('v_init', 'm_init', 'rho', 'rho_grain', 'gamma', 'shape_factor', 'lum_eff', \
-    'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'disruption_mass_min_ratio', \
-    'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', 'noise_lum')
+    'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'peak_height', 'disruption_mass_min_ratio', \
+    'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', \
+    'noise_lum', 'noise_lum_rel')
 
 # Parameters which can also be zero, which turns the process off
 NON_NEGATIVE_PARAMETERS = ('sigma', 'erosion_coeff', 'erosion_coeff_change', 'erosion_sigma_change', \
@@ -654,6 +656,102 @@ def checkFixedValues(fixed_values):
 
 
 
+def simulatedLuminosityUSG(simulation_results, obs_data):
+    """ Compute the simulated luminosity at the times of a USG light curve. The simulation is placed in time
+        so that its leading fragment passes the peak height at time zero, which is the time of the observed
+        peak. The heights of the other points are not measured, so they are not used.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [object] Observations loaded from a USG input file.
+
+    Return:
+        luminosity, height: [tuple of ndarray] Simulated luminosity (W), averaged over the time between the
+            points or over a time step if it is longer, which is zero before and after the simulation, and
+            the height of the leading fragment (m), NaN if there is none. None and None if no fragment
+            reaches the peak height.
+    """
+
+    time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
+    luminosity_arr = np.nan_to_num(np.asarray(simulation_results.luminosity_arr, dtype=np.float64))
+
+    # The peak height is a parameter if it is in the prior file
+    peak_height = getattr(simulation_results.const, 'peak_height', obs_data.peak_height)
+
+    # Find the first step at which the leading fragment is below the peak height
+    below = np.flatnonzero(ht_arr <= peak_height)
+    if (len(below) == 0) or (below[0] == 0) or np.isnan(ht_arr[below[0] - 1]):
+        return None, None
+
+    i = below[0]
+    time_peak = np.interp(peak_height, [ht_arr[i], ht_arr[i - 1]], [time_arr[i], time_arr[i - 1]])
+
+    time_obs = np.asarray(obs_data.time_lum) + time_peak
+
+    # Integrate the light until the end of every step, as the luminosity is the average over the step
+    time_step = simulation_results.const.dt
+    time_edges = np.append(time_arr[0] - time_step, time_arr)
+    energy = np.append(0, np.cumsum(luminosity_arr*np.diff(time_edges)))
+
+    # Average the light over the time between the points, but at least over one step
+    exposure = max(np.median(np.diff(time_obs)), time_step)
+    energy_beg, energy_end = [np.interp(time_obs + shift, time_edges, energy) \
+        for shift in (-exposure/2, exposure/2)]
+
+    return (energy_end - energy_beg)/exposure, \
+        np.interp(time_obs, time_arr, ht_arr, left=np.nan, right=np.nan)
+
+
+
+def scaleLuminosity(luminosity, noise_lum, noise_lum_rel):
+    """ Convert the luminosity to a scale on which the noise is 1 at any brightness. The scale is linear for
+        faint points, where the constant noise dominates, and logarithmic for bright ones, where the relative
+        noise does. A simulation which is too bright by some factor is thus as unlikely as one which is too
+        faint by the same factor.
+
+    Arguments:
+        luminosity: [float or ndarray] Luminosity (W).
+        noise_lum: [float] Constant noise (W).
+        noise_lum_rel: [float] Noise relative to the luminosity, 0 if there is only the constant noise.
+
+    Return:
+        [float or ndarray] Scaled luminosity.
+    """
+
+    if noise_lum_rel == 0:
+        return luminosity/noise_lum
+
+    return np.arcsinh(noise_lum_rel*luminosity/noise_lum)/noise_lum_rel
+
+
+
+def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=0.0):
+    """ Compute the log-likelihood of every point of a light curve.
+
+    Arguments:
+        luminosity: [ndarray] Observed luminosity (W).
+        luminosity_sim: [ndarray] Simulated luminosity (W).
+        noise_lum: [float] Constant noise (W).
+
+    Keyword arguments:
+        noise_lum_rel: [float] Noise relative to the luminosity. 0 by default, which gives the normal
+            distribution.
+
+    Return:
+        [ndarray] Log-likelihood of every point.
+    """
+
+    variance = noise_lum**2 + (noise_lum_rel*luminosity)**2
+
+    if noise_lum_rel == 0:
+        return -0.5*np.log(2*np.pi*variance) - 0.5/variance*(luminosity - luminosity_sim)**2
+
+    return -0.5*np.log(2*np.pi*variance) - 0.5*(scaleLuminosity(luminosity, noise_lum, noise_lum_rel) \
+        - scaleLuminosity(luminosity_sim, noise_lum, noise_lum_rel))**2
+
+
+
 def logLikelihoodLum(simulation_results, obs_data):
     """ Compute the log-likelihood of the observed light curve.
 
@@ -664,6 +762,25 @@ def logLikelihoodLum(simulation_results, obs_data):
     Return:
         [float] Log-likelihood, -np.inf if the simulation does not cover all observed points.
     """
+
+    noise_lum_rel = getattr(obs_data, 'noise_lum_rel', 0.0)
+
+    # Compare the USG light curves in time, as their heights are not measured
+    if getattr(obs_data, 'usg_input', False):
+        luminosity_sim, _ = simulatedLuminosityUSG(simulation_results, obs_data)
+        if luminosity_sim is None:
+            return -np.inf
+
+        log_likelihood = logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
+            noise_lum_rel)
+
+        # Only use the noise floor as an upper limit of the light before and after the fireball
+        outside = ~np.asarray(obs_data.lum_fitted)
+        log_likelihood[outside] = log_ndtr( \
+            scaleLuminosity(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
+            - scaleLuminosity(luminosity_sim[outside], obs_data.noise_floor, noise_lum_rel))
+
+        return np.sum(log_likelihood)
 
     # Map the observed heights onto the simulation up to the first rise of the leading fragment
     n_descent = leadingFragmentDescent(simulation_results)
@@ -694,8 +811,8 @@ def logLikelihoodLum(simulation_results, obs_data):
     if np.sum(~np.isnan(luminosity_sim)) != np.sum(~np.isnan(obs_data.luminosity)):
         return -np.inf
 
-    return np.nansum(-0.5*np.log(2*np.pi*obs_data.noise_lum**2) \
-        - 0.5/(obs_data.noise_lum**2)*(obs_data.luminosity - luminosity_sim)**2)
+    return np.nansum(logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
+        noise_lum_rel))
 
 
 
@@ -760,6 +877,9 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
             obs_metsim_obj.noise_lag = guess_var[i]
         if var_name == 'noise_lum':
             obs_metsim_obj.noise_lum = guess_var[i]
+
+    # Take the relative noise, which is not used if it is not in the prior file
+    obs_metsim_obj.noise_lum_rel = dict(fix_var, **dict(zip(var_names, guess_var))).get('noise_lum_rel', 0.0)
 
     if 'erosion_mass_max' in var_names and 'm_init' in var_names:
         # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the m_init

@@ -17,6 +17,7 @@
   - [The Prior File](#the-prior-file)
   - [The Camera File](#the-camera-file)
   - [The Light Curve File](#the-light-curve-file)
+  - [USG/CNEOS Fireballs](#usgcneos-fireballs)
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
   - [Advanced Configuration](#advanced-configuration)
 - [Output Description](#output-description)
@@ -100,6 +101,7 @@ Which options are needed depends on the observations:
 | Faint meteor with EMCCD or CAMO | none, the stations are chosen by their names |
 | Other cameras, or a choice of stations | [`--camera`](#the-camera-file) |
 | Fireball with a separate light curve | [`--lc`](#the-light-curve-file) |
+| Fireball seen by US government sensors (CNEOS) | [`--usg`](#usgcneos-fireballs) with a manual fit or a prior file |
 | Fireball with a manual fit | [`--metsim_json`](#starting-from-a-manual-fit), and `--fit_params` if it has many fragments |
 | Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
 
@@ -131,6 +133,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--fit_params` | Parameters to fit with `--metsim_json`, separated by commas. |
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
 | `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
+| `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
 | `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
 | `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
@@ -231,7 +234,9 @@ Every sample of the parameters is run with the [MetSim ablation model](../Docs/M
 * **Light curve:** the simulated luminosity (W) is compared with the observed one at the same heights. If the exposure of the camera is longer than the time step of the simulation, the luminosity is averaged over the exposure, and a step at the edge of a frame counts with the part of it which is in the frame.
 * **Lag:** the length along the path of the leading fragment is compared with the observed one at the same times (m). The observed and the simulated lag use the same speed.
 
-The noise of both parts is a normal distribution with one width for all points, `noise_lum` in W and `noise_lag` in m. Both are fitted together with the other parameters. This has some consequences:
+The light curves of USG/CNEOS fireballs are compared in time instead of in height, see [USG/CNEOS Fireballs](#usgcneos-fireballs).
+
+The noise of both parts is a normal distribution with one width for all points, `noise_lum` in W and `noise_lag` in m (for USG/CNEOS fireballs [there is also a relative noise](#usgcneos-fireballs)). Both are fitted together with the other parameters. This has some consequences:
 
 * The noise of the light curve is the same for the bright and the faint points. For a fireball which brightens by many magnitudes the brightest part decides the fit, and the faint beginning has almost no weight.
 * A simulation which ends before the last observed point is rejected.
@@ -351,6 +356,31 @@ The file can have several stations. It replaces the whole light curve of the pic
 * The initial noise is computed from the scatter between the points next to each other.
 * It can only be used for one event at a time, and a run cannot be resumed with another light curve. The file can be renamed or moved, only its content is checked.
 
+### USG/CNEOS Fireballs
+Fireballs seen by US government sensors have a light curve, but their motion is not measured. There is only one speed, one direction and the height at the peak brightness. They are given in the same input file as in the MetSim GUI, see [its format](../Docs/MetSimGUI.md#usgcneos-input-file). Start with a manual fit in the GUI, and then run:
+```
+python -m wmpl.Dynesty.DynestyMetSim usg_input.txt --usg --output_dir results --metsim_json usg_input_sim_fit.json --fit_params m_init,v_init,EF0
+```
+The input is one file and not a folder. Without a manual fit, give a prior file made for fireballs with `--prior`. The default priors are for faint meteors, so they are not used.
+
+How it is compared with the simulation:
+* Only the light curve is fitted, and there is no lag. **The light curve is compared in time**, because the heights in the GUI are computed at a constant speed and are too low after the fireball slows down. A manual fit made by these heights can therefore be shifted in time, so look at `*_manual_fit_USG_light_curve.png`, which is made at the start and also with `-plot`.
+* The time is zero at the brightest point. The simulation is placed in time so that its leading fragment passes the peak height at time zero. A simulation which does not reach this height is rejected, and before and after the simulation there is no light. The simulated light is averaged over the time between the points, or over a time step if it is longer.
+* Use a time step `dt` of 5 ms or less, which is the default of the GUI. With 10 ms, the simulated light curve of a well measured fireball with sharp flares can differ by more than the noise.
+* The reported height of the peak is not exact. With a manual fit it is fitted too, as `peak_height`, with a normal distribution of 1 km around the reported height. The 1 km is our choice and not a published uncertainty. In a prior file, use e.g. `peak_height,2000,h_peak,norm` for 2 km. Without this line the reported height is used as it is.
+* **Only the fireball is fitted, and not the noise around it.** The noise floor of the sensor is the scatter of the first or the last tenth of the points, whichever is smaller but not zero, so the light curve should have some points before or after the fireball. If the light goes below zero there, the zero level is uncertain, and this error is added to the noise floor. The noise floor is at least 0.1% of the peak. There is a warning if the zero level is far off, or if there are no points without the fireball. In the light curves we have tried it is between -15 and -17 mag, and -19 mag for one with a wrong zero level. The fireball is first found where the light curve, smoothed over 9 points, is clearly (3 sigma) above the noise floor. It is then extended to where the light curve, smoothed over 31 points, meets the noise floor. All points in between are fitted, also the faint ones between two flares. The range is printed at the start, and the points which are not fitted are gray in the plots.
+* The points before and after the fireball are only an upper limit. The simulation can have any brightness well below 3 sigma of the noise floor there, but it is less likely if it is brighter, as this light would have been seen.
+* The noise of the fitted points has two parts, the constant `noise_lum` (W) for the faint points and `noise_lum_rel` for the bright ones, which is relative to the luminosity. The difference to the simulation is computed as `(asinh(r*L_obs/n) - asinh(r*L_sim/n))/r`, where `n` is `noise_lum` and `r` is `noise_lum_rel`. This is the difference in watts for faint points and in magnitudes for bright ones, so a simulation which is two times too bright is as unlikely as one which is two times too faint. With a manual fit, `noise_lum` is fixed to the noise floor, and `noise_lum_rel` is fitted between 0.001 and 1. It is mostly the error of the model, e.g. 0.05 means that the simulation is typically within 5% of the light curve. This way, the faint parts of the fireball are also fitted, and not only the peak. In a prior file, add `noise_lum,n_lum0,fix` and `noise_lum_rel,0.001,1,log`. Without `noise_lum_rel`, there is one constant noise for all points, and the brightest part dominates the fit.
+* **Check `noise_lum_rel` in the results.** If it is above about 0.3, the simulation does not follow the light curve, e.g. because the manual fit misses a flare. There is a warning then. The mass and its uncertainties are wrong in this case, even if the range is narrow. Start from a better manual fit, or fit more parameters.
+* The zero-magnitude power is `P_0m_bolo` of the input file, if there is none in the prior file or the manual fit.
+* The luminous efficiency is taken from the manual fit or the prior file. A `lum_eff` without a `lum_eff_type` is a constant one, in percent. If the prior file has neither, a constant one is computed from the total optical energy `E` in kilotons of TNT as `12.12*E^0.115` percent (Brown et al., 2002, Nature 420, 294).
+* With a prior file, the simulation is stopped at 3 km/s and at a height of 1 km, unless the file gives `v_kill` and `h_kill`. With a manual fit, it is stopped at the `h_kill` of the fit, and at its `v_kill` but at most 1 km/s.
+* Only the USG light curve is fitted. Other light curves in the input file (`additional_lcs`) are not used.
+
+The plots show the light curve in time, with the simulated heights above them (`*_USG_light_curve.png` and `*_posterior_bands_USG_light_curve.png`). There are no plots of the lag and the speed.
+
+**What can be learned from it:** the light curve gives the times of the fragmentations and how much light every part made. The mass depends directly on the assumed luminous efficiency, and it also depends on the speed, which is only known from the one reported value. Different densities and ablation coefficients can give almost the same light curve, so fix the values which you know from elsewhere, and check in `_correlation_plot.png` which parameters are constrained.
+
 ### Starting from a Manual Fit
 If you have already fitted the event by hand in the MetSim GUI, the priors can be made from the saved JSON file:
 ```
@@ -411,6 +441,7 @@ When finished, a `_results` folder is generated (e.g., `20191023_091225_results`
 * **`*.json`**: Solution files compatible with the MetSim GUI.
 * **`*_correlation_plot.png`**: Parameter correlations.
 * **`*_posterior_bands_vs_height.png`**: Shows the range where most solutions lie (generated only if the backup file is created).
+* **`*_USG_light_curve.png`**: Light curve of a USG/CNEOS fireball in time, in place of the plots in height.
 * **`*_rho_mass_weighted_distribution.png`**: Useful for multiple fragmentations; shows mass-weighted density.
 * **`*_tau_distribution.png`**: Luminous efficiency ($\tau$) derived from photometric mass ($\tau = 2 E_{rad} / (m_{init} v_0^2)$).
 * **`posterior_backup.pkl.gz`**: A compressed archive containing comprehensive simulation data (samples, weights, best guesses, erosion dynamics).
