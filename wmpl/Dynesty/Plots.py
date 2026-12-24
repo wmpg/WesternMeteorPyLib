@@ -59,7 +59,8 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, 
     Keyword arguments:
         best_noise_lum: [float] Best noise level for luminosity. 0 by default.
         best_noise_lag: [float] Best noise level for lag. 0 by default.
-        best_noise_lum_rel: [float] Best noise relative to the luminosity, for USG light curves. 0 by default.
+        best_noise_lum_rel: [float] Best noise relative to the luminosity, 0 if it is not fitted. 0 by
+            default.
 
     Return:
         None
@@ -126,6 +127,9 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, 
                 plotUSGSimulation(obs_data, simulation_manual, json_plots_folder, json_name, \
                     color_sim='slategray', label_sim="LogL = {:.1f}".format(manual_logL))
                 continue
+
+            # Use the relative noise only if it was fitted
+            fixed_values_manual["noise_lum_rel"] = best_noise_lum_rel
 
             if best_noise_lum!=0 and best_noise_lag!=0:
                 guess_manual.extend([best_noise_lum, best_noise_lag])
@@ -296,6 +300,38 @@ def noiseOfSimulation(sim_data, obs_data):
 
 
 
+def plotLuminosityNoise(ax, obs_data, sim_data=None):
+    """ Show 1 and 2 sigma of the noise of the light curve around the zero line of the residuals.
+
+    Arguments:
+        ax: [Axes object] Plot of the residuals of the luminosity (W) against the height (km).
+        obs_data: [object] Observations.
+
+    Keyword arguments:
+        sim_data: [SimulationResults object] Simulation, with the relative noise in its constants if it is
+            fitted. None by default.
+    """
+
+    const = getattr(sim_data, 'const', None)
+    noise_lum_rel = getattr(const, 'noise_lum_rel', 0.0)
+
+    if noise_lum_rel > 0:
+
+        # The noise follows the brightness
+        order = np.argsort(obs_data.height_lum)
+        height = obs_data.height_lum[order]/1000
+        noise_lum = np.hypot(getattr(const, 'noise_lum', obs_data.noise_lum), \
+            noise_lum_rel*obs_data.luminosity[order])
+
+    else:
+        height = np.array([np.min(obs_data.height_lum), np.max(obs_data.height_lum)])/1000
+        noise_lum = np.full(2, float(obs_data.noise_lum))
+
+    ax.fill_betweenx(height, -noise_lum, noise_lum, color='darkgray', alpha=0.2)
+    ax.fill_betweenx(height, -2*noise_lum, 2*noise_lum, color='lightgray', alpha=0.2)
+
+
+
 def plotUSGSimulation(obs_data, sim_data, output_folder, file_name, color_sim='black', label_sim='Best Fit'):
     """ Plot the USG light curve and a simulation, if it reaches the peak height.
 
@@ -448,8 +484,7 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
     # fix the y-axis limits to ylim_lum
     ax4.set_ylim(ylim_lum)
 
-    ax5.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_lum, obs_data.noise_lum, color='darkgray', alpha=0.2)
-    ax5.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_lum*2, obs_data.noise_lum*2, color='lightgray', alpha=0.2)
+    plotLuminosityNoise(ax5, obs_data, sim_data)
     ax5.plot([0, 0], [np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000],color='lightgray')
     ax5.set_xlabel('Res.Lum [J/s]')
     # ax5.tick_params(axis='x', rotation=45)
@@ -1639,8 +1674,7 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
     ax_lum.set_ylabel("Height [km]")
     ax_lum.grid(True, linestyle='--', color='lightgray')
 
-    ax_lum_res.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_lum, obs_data.noise_lum, color='darkgray', alpha=0.2)
-    ax_lum_res.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -2*obs_data.noise_lum, 2*obs_data.noise_lum, color='lightgray', alpha=0.2)
+    plotLuminosityNoise(ax_lum_res, obs_data, sim_data)
     ax_lum_res.plot([0, 0], ax_lum.get_ylim(), color='lightgray')
     ax_lum_res.set_xlabel("Res. Lum")
     ax_lum_res.grid(True, linestyle='--', color='lightgray')

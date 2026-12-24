@@ -16,7 +16,8 @@ import pytest
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 from wmpl.Dynesty.FitPriors import FitPriorsError, fragmentationHeightRanges, priorsFromConstants, \
     writePriorsFromFit
-from wmpl.Dynesty.Likelihood import addFragToConst, checkFixedValues, constructConstants
+from wmpl.Dynesty.Likelihood import addFragToConst, checkFixedValues, constructConstants, \
+    logLikelihoodDynesty
 from wmpl.Dynesty.Observations import NoLightCurveError
 from wmpl.Dynesty.Priors import appendExtraPriorsToBounds, loadPriorsAndGenerateBounds, splitPriorLine
 from wmpl.Dynesty.Tests.test_DynestyCameras import loadExample
@@ -163,6 +164,32 @@ def testOnlyTheChosenParametersAreSampled(tmp_path):
     for name in ('mass_percent_EF1', 'gamma_EF0', 'EF2', 'density'):
         with pytest.raises(FitPriorsError, match=name):
             priorsFromConstants(manualFit(), fit_params=['rho', name])
+
+
+
+def testRelativeNoise(tmp_path):
+    """ Check that the relative noise is only sampled if it is chosen, that the constant noise can then be as
+        low as that of the faintest point, and that the relative noise is used in the likelihood.
+    """
+
+    const = manualFit()
+    _, _, flags_dict, _, _ = loadManualFit(tmp_path, const)
+    assert 'noise_lum_rel' not in flags_dict
+
+    obs, bounds, flags_dict, fixed_values, manual_fit = loadManualFit(tmp_path, const, rel_noise=True)
+    bounds = dict(zip(flags_dict, bounds))
+    assert np.allclose(bounds['noise_lum_rel'], [-3, 0])
+    assert 10**bounds['noise_lum'][0] <= np.min(obs.luminosity)/10*(1 + 1e-9)
+    assert len([name for name in flags_dict if name == 'noise_lum']) == 1
+
+    # Compute the likelihood of the manual fit with different relative noise
+    fixed_values = dict(fixed_values, **manual_fit)
+    fixed_values.update(noise_lum=obs.noise_lum, noise_lag=obs.noise_lag)
+    obs.disruption_on, obs.fit_data = False, ('lum', )
+    log_likelihood = [logLikelihoodDynesty([noise], obs, {'noise_lum_rel': []}, fixed_values) \
+        for noise in (0.01, 0.1, 0.5)]
+    assert np.all(np.isfinite(log_likelihood))
+    assert len(set(log_likelihood)) == 3
 
 
 
