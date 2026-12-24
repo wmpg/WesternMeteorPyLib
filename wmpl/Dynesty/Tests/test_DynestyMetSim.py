@@ -190,6 +190,7 @@ def testBandsLeaveOutTheRiseOfTheLeadingFragment():
     sim = makeRisingSim()
     sim.abs_magnitude = np.zeros(35)
     sim.const.rho = 3500.0
+    sim.frag_main = SimpleNamespace(m=0.0)
 
     # Make the leading fragment equally bright and the fragment behind it dark
     sim.luminosity_arr = np.zeros(35) + 100.0

@@ -12,6 +12,10 @@ from scipy.stats import norm, invgamma
 # Data which can be fitted, with the name of its noise
 FIT_DATA_NOISE = {'lum': 'noise_lum', 'lag': 'noise_lag'}
 
+# Measured final mass of the main fragment (kg), its lower limit (kg) and the relative error of both. They are
+#   given as fixed values.
+FINAL_MASS_PARAMETERS = ('final_mass', 'final_mass_min', 'final_mass_error')
+
 
 
 def faintestLuminosity(luminosity):
@@ -285,6 +289,12 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
                 # Store flags
                 flags_dict[name] = flags
                 bounds.append((min_val, max_val))
+
+    # The recovered mass is a measurement and not a parameter of the simulation
+    for name in FINAL_MASS_PARAMETERS:
+        if name in flags_dict:
+            raise ValueError("Give {:s} as a fixed value, e.g. {:s},0.8,fix, and the relative error as " \
+                "final_mass_error,0.05,fix".format(name, name))
 
     variable_loaded = list(fixed_values.keys()) + list(flags_dict.keys())
 
@@ -638,7 +648,8 @@ def boundsMinMaxFlags(name, object_meteor, min_val, max_val, flags, default_boun
         max_val = default_bounds.get(name, (np.nan, np.nan))[1]
     
     # check if min_val > max_val, then swap them cannot have negative values
-    if min_val > max_val and "invgamma" not in flags:
+    # The standard deviation of the magnitude offset is always larger than its mean, which is around zero
+    if min_val > max_val and "invgamma" not in flags and name != 'mag_offset':
         print(f"Min/sigma > MAX/mean : Swapping {min_val} and {max_val} for {name}")
         min_val, max_val = max_val, min_val
                 
@@ -881,7 +892,7 @@ def readSimParams(file_path, user_inputs=None, object_meteor=None):
 
 def removeUnusedNoise(bounds, flags_dict, fixed_values, fit_data):
     """ Remove the noise of the data which is not fitted from the parameters, as it does not change the
-        likelihood.
+        likelihood. The error of the magnitudes is removed with the noise of the light curve.
 
     Arguments:
         bounds: [list] Bounds of the sampled parameters.
@@ -895,7 +906,7 @@ def removeUnusedNoise(bounds, flags_dict, fixed_values, fit_data):
 
     unused = [noise_name for name, noise_name in FIT_DATA_NOISE.items() if name not in fit_data]
     if 'lum' not in fit_data:
-        unused.append('noise_lum_rel')
+        unused += ['noise_lum_rel', 'mag_offset']
 
     bounds = [bound for bound, var_name in zip(bounds, flags_dict) if var_name not in unused]
     flags_dict = {var_name: flags for var_name, flags in flags_dict.items() if var_name not in unused}
