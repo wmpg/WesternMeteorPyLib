@@ -589,6 +589,11 @@ def boundsMinMaxFlags(name, object_meteor, min_val, max_val, flags, default_boun
     
     """
 
+    # Use the usual range of the relative error of the wake where it is not given
+    if name == 'noise_wake':
+        min_val = WAKE_NOISE_RANGE[0] if (min_val != min_val) else min_val
+        max_val = WAKE_NOISE_RANGE[1] if (max_val != max_val) else max_val
+
     # check if min_val is a string and replace it with np.nan
     if isinstance(min_val, str):
         # raise an error

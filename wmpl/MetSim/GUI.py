@@ -38,7 +38,7 @@ from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensity, atmDensPoly,
     atmDensTable, atmDensityTableInfo, ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX, addAtmosphereArguments, \
     msisModelName, setAtmosphere
 from wmpl.Utils.Math import mergeClosePoints, findClosestPoints, vectMag, vectNorm, lineFunc, meanAngle, \
-    weightedMedian
+    weightedMedian, angleBetweenSphericalCoords
 from wmpl.Utils.Misc import precisionText
 from wmpl.Utils.Physics import calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -2224,6 +2224,31 @@ def loadUSGInputFile(dir_path, usg_file):
     return data, traj
 
 
+def wakeFrameTime(obs, azim, elev):
+    """ Compute the time of a video frame from the direction of the meteor in it, as the wake files only have
+        the number of the frame.
+
+    Arguments:
+        obs: [ObservedPoints object] Observations of the meteor from the same site.
+        azim: [float] Azimuth of the leading fragment, +E of due N (radians).
+        elev: [float] Elevation of the leading fragment (radians).
+
+    Return:
+        [float] Time relative to the reference time of the trajectory (s).
+    """
+
+    # Interpolate the time between the two closest points
+    distances = angleBetweenSphericalCoords(obs.elev_data, obs.azim_data, elev, azim)
+    first, second = np.argsort(distances)[:2]
+
+    if distances[first] + distances[second] == 0:
+        return obs.time_data[first]
+
+    return (obs.time_data[first]*distances[second] + obs.time_data[second]*distances[first]) \
+        /(distances[first] + distances[second])
+
+
+
 def loadWakeFile(traj, file_path):
     """ Load a mirfit wake "wid" file. 
     
@@ -2249,6 +2274,18 @@ def loadWakeFile(traj, file_path):
     lat_dict = {obs.station_id:obs.lat for obs in traj.observations}
     lon_dict = {obs.station_id:obs.lon for obs in traj.observations}
     ele_dict = {obs.station_id:obs.ele for obs in traj.observations}
+
+    # Read the direction of the leading fragment, and compute the time of the frame from it
+    jd = traj.jdt_ref
+    with open(file_path) as f:
+        for line in f:
+            values = line.split()
+            if len(values) and (values[0] == '0'):
+                th, phi = float(values[1]), float(values[2])
+
+                if not np.any(np.isnan([th, phi])):
+                    obs = [obs for obs in traj.observations if obs.station_id == site_id][0]
+                    jd += wakeFrameTime(obs, np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th))/86400
 
     wake_container = None
     leading_state_vect_dist = 0
@@ -2278,12 +2315,11 @@ def loadWakeFile(traj, file_path):
             ### Compute the projection of the wake line of sight to the trajectory ###
 
             # Calculate RA/Dec
-            ra, dec = altAz2RADec(np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th), \
-                traj.jdt_ref, lat_dict[site_id], lon_dict[site_id])
+            ra, dec = altAz2RADec(np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th), jd, \
+                lat_dict[site_id], lon_dict[site_id])
 
             # Compute the station coordinates at the given time
-            stat = np.array(geo2Cartesian(lat_dict[site_id], lon_dict[site_id], ele_dict[site_id], \
-                traj.jdt_ref))
+            stat = np.array(geo2Cartesian(lat_dict[site_id], lon_dict[site_id], ele_dict[site_id], jd))
 
             # Compute measurement rays in cartesian coordinates
             meas = np.array(raDec2ECI(ra, dec))
@@ -2302,7 +2338,7 @@ def loadWakeFile(traj, file_path):
             state_vect_dist = state_vect_dist_sign*vectMag(traj.state_vect_mini - rad_cpa)
 
             # Compute the height (meters)
-            _, _, ht = cartesian2Geo(traj.jdt_ref, *rad_cpa)
+            _, _, ht = cartesian2Geo(jd, *rad_cpa)
 
             ### ###
 

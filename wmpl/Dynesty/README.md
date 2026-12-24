@@ -430,15 +430,15 @@ Measure the wake in mirfit, which saves one `wid_<site>_<frame>.txt` file for ev
 ```bash
 python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE" --wake "PATH_TO_WAKE_FOLDER"
 ```
-The site names in the file names have to be the ones in the pickle file. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
+The files of the sites in the pickle file are used. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same folder is needed to resume or plot the run. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
 
 How the wake is compared:
 * **Which part:** from 200 m behind the leading fragment to 40 m in front of it, at the heights of the measured frames. The simulated wake is interpolated between the time steps.
 * **Only the shape counts.** The brightness scale of every frame is free, as the brightness is already in the light curve, and so is a small background. The leading fragment may be up to 20 m away from the measured position. The likelihood is averaged over all of these.
-* **Blur of the camera:** the simulated wake is blurred with a point spread function made of a narrow and a wide Gaussian. It is measured for every site on the front side of the wakes, where there is no light of the grains.
+* **Blur of the camera:** the simulated wake is blurred with a point spread function made of a narrow and a wide Gaussian. It is measured for every site on the front side of the wakes, where most of the light comes from the leading fragment. The grains close to it can make the function look slightly too wide. It is fixed in the fit, so the uncertainties of the parameters do not include its error, and can be up to two times too small if `noise_wake` is small.
 * **Noise:** the noise of the background is measured in front of the meteor. The error relative to the brightness is fitted as `noise_wake`, e.g. 0.1 for 10%. As for the [relative noise of the light curve](#relative-noise-of-the-light-curve), the difference is relative for the bright parts of the wake and absolute for the faint ones, so the faint end of the wake counts as much as the peak. Neighbouring points along the wake are not independent, which is taken into account.
 
-A `noise_wake` above about 0.3 means that the simulation does not have the shape of the wake, even if the light curve and the lag fit well. Compare the measured and the simulated wakes in `_best_fit_wake.png` in the `fit_plots` folder.
+A `noise_wake` above about 0.3 means that the simulation does not have the shape of the wake, even if the light curve and the lag fit well. Compare the measured and the simulated wakes in `_best_fit_wake.png` in the `fit_plots` folder. With `--metsim_json`, the wake of the manual fit is plotted in `_manual_fit_wake.png` before the run starts, also with `-plot`. Look at it first.
 
 With a prior file, `noise_wake` is added with a range from 0.02 to 1, unless the file has its own line:
 ```text
@@ -446,7 +446,7 @@ noise_wake, 0.02, 1, log   # Error relative to the brightness of the wake
 ```
 With the wake, the simulation releases fractions of a grain in every time step instead of whole grains (`erosion_grain_fractions` in MetSim). The wake is then the average of many meteoroids with the same parameters and changes smoothly with them. With whole grains, the wake jumps whenever a large grain is released a step earlier or later, and the sampler cannot find its way. A real wake with only a few large grains can therefore differ from the simulated one by individual grains, which `noise_wake` takes in.
 
-The simulations with the wake have a time step of at most 5 ms, and they take longer than those without it. An Orionid moves by more than 300 m in 5 ms, which is longer than the measured wake. A small and fast meteoroid also has only a few of its largest grains, so it matters when each of them is released. For meteors faster than about 40 km/s, set a smaller step, e.g. with `dt,0.001,fix` in the prior file or in the manual fit. The likelihood can then still change by several tens between 1 ms and shorter steps, so do not compare the evidence of two such fits.
+The simulations with the wake have a time step of at most 5 ms, which is short enough also for fast meteors: the likelihood of the wake of an Orionid changed by less than 1 per frame with a 10 times shorter step. They take longer than the simulations without the wake, about 0.5 s for a typical CAMO meteor and several seconds for a slow one with large grains. A sample which takes longer than 20 s is rejected, so do not make the time step much shorter for slow meteors.
 
 ### Relative Noise of the Light Curve
 A light curve which spans many magnitudes should be fitted with a noise relative to the luminosity besides the constant one. The constant noise `noise_lum` (W) is then the noise of the faint points, and `noise_lum_rel` the noise of the bright ones, e.g. 0.1 for 10%, or about 0.1 mag. The difference to the simulation is computed in watts for the faint points and in magnitudes for the bright ones, [as for the USG/CNEOS fireballs](#usgcneos-fireballs), so every part of the light curve counts.

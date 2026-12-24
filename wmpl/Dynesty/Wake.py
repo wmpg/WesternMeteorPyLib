@@ -43,7 +43,7 @@ WAKE_MIN_POINTS = 20
 WAKE_PSF = (3.5, 20.0, 0.4)
 
 # Length of the wake which MetSim has to save, with the light which is blurred into the compared part (m)
-WAKE_EXTENSION = WAKE_LENGTH_BEHIND + WAKE_MAX_SHIFT + 3*WAKE_PSF[1]
+WAKE_EXTENSION = WAKE_LENGTH_BEHIND + WAKE_MAX_SHIFT + 5*WAKE_PSF[1]
 
 # Longest time step of a simulation with the wake (s)
 WAKE_MAX_DT = 0.005
@@ -235,6 +235,7 @@ class WakeProfile(object):
         shifts = np.arange(-WAKE_MAX_SHIFT, WAKE_MAX_SHIFT + 0.5, 1.0)
         coarse, _, _ = shiftLikelihood(shifts, 6)
         fine_shifts = shifts[np.argmax(coarse)] + np.arange(-1.5, 1.51, 0.1)
+        fine_shifts = fine_shifts[np.abs(fine_shifts) < WAKE_MAX_SHIFT + 0.05]
         fine, scale, background = shiftLikelihood(fine_shifts, 10)
 
         # Add up the coarse grid outside of the fine one
@@ -356,8 +357,8 @@ def pointSpread(x, core, halo, halo_part):
 
 
 def measurePointSpread(profiles):
-    """ Measure the point spread function on the front side of the wakes, where there is only the light of the
-        leading fragment.
+    """ Measure the point spread function on the front side of the wakes, where there is mostly the light of
+        the leading fragment.
 
     Arguments:
         profiles: [list of WakeProfile objects] Profiles of one site, with the background noise.
@@ -378,15 +379,18 @@ def measurePointSpread(profiles):
             continue
 
         length, intensity = profile.length[front] - peak_length, profile.intensity[front]/np.max(signal)
-        noise = np.hypot(profile.noise_floor/np.max(signal), 0.05*np.clip(intensity, 0, None))
+        noise_floor = profile.noise_floor/np.max(signal)
+        noise = np.hypot(noise_floor, 0.05*np.clip(intensity, 0, None))
 
-        # Fit the brightness, the position, the point spread function and the background
+        # Fit the brightness, the position, the point spread function and the background, which could take the
+        #   light of the wide part if it was not limited to its noise
         def residuals(params):
             scale, center, core, halo, halo_part, background = params
             return (scale*pointSpread(length - center, core, halo, halo_part) + background - intensity)/noise
 
         fit = scipy.optimize.least_squares(residuals, [10.0, 0.0, 3.0, 20.0, 0.4, 0.0], \
-            bounds=([0, -10, 1, 8, 0, -0.1], [1000, 10, 10, 50, 0.9, 0.1]), x_scale=[10, 1, 1, 10, 0.1, 0.01])
+            bounds=([0, -10, 1, 8, 0, -noise_floor], [1000, 10, 10, 50, 0.9, noise_floor]), \
+            x_scale=[10, 1, 1, 10, 0.1, noise_floor])
         psf_list.append(fit.x[2:5])
 
     if len(psf_list) < 3:
@@ -423,6 +427,31 @@ def measureBackgroundNoise(profiles):
 
 
 
+def findWakeFiles(traj, wake_dir):
+    """ Find the wake files of the sites in the trajectory.
+
+    Arguments:
+        traj: [Trajectory object] Trajectory.
+        wake_dir: [str] Path to the folder with the wid_<site>_<frame>.txt files.
+
+    Return:
+        wake_files: [list of str] Paths to the files, sorted by name.
+    """
+
+    site_ids = [obs.station_id for obs in traj.observations]
+
+    wake_files = []
+    for file_path in sorted(glob.glob(os.path.join(wake_dir, 'wid_*_*.txt'))):
+
+        # Take the site as loadWakeFile does, without the zeros in front
+        site_id = os.path.basename(file_path).split('_')[1]
+        if site_id.isdigit() and (str(int(site_id)) in site_ids):
+            wake_files.append(file_path)
+
+    return wake_files
+
+
+
 def loadWakeProfiles(traj, wake_dir, psf=None):
     """ Load the wake profiles measured with mirfit.
 
@@ -439,7 +468,7 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
     """
 
     profiles = []
-    for file_path in sorted(glob.glob(os.path.join(wake_dir, 'wid_*_*.txt'))):
+    for file_path in findWakeFiles(traj, wake_dir):
 
         # Load the file without its messages
         with contextlib.redirect_stdout(io.StringIO()):

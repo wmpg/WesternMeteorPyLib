@@ -10,10 +10,11 @@ import numpy as np
 import pytest
 import scipy.stats
 
-from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise
+from wmpl.Dynesty.DynestyMetSim import jsonDefault
+from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, boundsMinMaxFlags
 from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_EXTENSION, WAKE_NOISE_RANGE, WAKE_PSF, \
-    WAKE_SCALE_SIGMA, WakeProfile, lightExtent, logLikelihoodWake, matchWakes, measureBackgroundNoise, \
-    measurePointSpread, pointSpread, wakeHeightsToSimulate
+    WAKE_SCALE_SIGMA, WakeProfile, findWakeFiles, lightExtent, logLikelihoodWake, matchWakes, \
+    measureBackgroundNoise, measurePointSpread, pointSpread, wakeHeightsToSimulate
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.Math import scaleByNoise
@@ -272,6 +273,42 @@ def testMeasuredPointSpreadAndNoise():
 
 
 
+def testPointSpreadKeepsItsWings():
+    """ Check that the background does not take the light of the wide part of the point spread function of
+        bright wakes, which is still above the noise at the front end of the profiles.
+    """
+
+    psf = (4.0, 30.0, 0.45)
+    profiles = simulateProfiles(makeConstants(erosion_coeff=1e-9), psf=psf)
+
+    _, halo, halo_part = measurePointSpread(profiles)
+    assert np.isclose(halo, psf[1], rtol=0.25)
+    assert np.isclose(halo_part, psf[2], atol=0.08)
+
+
+
+def testFilesOfOtherSites(tmp_path):
+    """ Check that only the files of the sites in the trajectory are used. """
+
+    class Observations(object):
+        def __init__(self, station_id):
+            self.station_id = station_id
+
+    class Trajectory(object):
+        def __init__(self, station_ids):
+            self.observations = [Observations(station_id) for station_id in station_ids]
+
+    for name in ('wid_01_028.txt', 'wid_02_027.txt', 'wid_03_030.txt', 'wid_G1_030.txt', 'ev_01.txt'):
+        (tmp_path/name).write_text("")
+
+    wake_files = findWakeFiles(Trajectory(['1', '2']), str(tmp_path))
+    assert wake_files == [str(tmp_path/'wid_01_028.txt'), str(tmp_path/'wid_02_027.txt')]
+
+    # The trajectory from the EMCCD cameras has none of the sites
+    assert findWakeFiles(Trajectory(['01G', '02G']), str(tmp_path)) == []
+
+
+
 def testSavedProfiles():
     """ Check that the profiles can be saved and give the same likelihood after they are loaded. """
 
@@ -280,8 +317,8 @@ def testSavedProfiles():
     sim = simulateWakes(const, profiles)
     log_likelihood = logLikelihoodWake(sim, profiles, NOISE_WAKE)
 
-    for loaded in ([WakeProfile(**json.loads(json.dumps(profile.toDict()))) for profile in profiles], \
-        pickle.loads(pickle.dumps(profiles))):
+    saved = json.loads(json.dumps(profiles, default=jsonDefault))
+    for loaded in ([WakeProfile(**profile) for profile in saved], pickle.loads(pickle.dumps(profiles))):
 
         assert np.isclose(logLikelihoodWake(sim, loaded, NOISE_WAKE), log_likelihood, rtol=1e-12)
 
@@ -296,6 +333,10 @@ def testWakeNoiseIsSampled():
 
     assert addWakeNoise(bounds, flags_dict, {}, ('lum', 'lag')) == (bounds, flags_dict)
     assert addWakeNoise(bounds, flags_dict, {'noise_wake': 0.1}, ('lum', 'wake')) == (bounds, flags_dict)
+
+    # The range is also used if the prior file has no limits
+    limits = boundsMinMaxFlags('noise_wake', None, np.nan, np.nan, ['log'], {}, {})[:2]
+    assert np.allclose(limits, np.log10(WAKE_NOISE_RANGE))
 
     new_bounds, new_flags = addWakeNoise(bounds, flags_dict, {}, ('lum', 'wake'))
     assert list(new_flags) == ['m_init', 'noise_wake']

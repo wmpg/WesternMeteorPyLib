@@ -18,7 +18,7 @@ from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, m
     medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
-from wmpl.Dynesty.Wake import WakeError, WakeProfile, loadWakeProfiles
+from wmpl.Dynesty.Wake import WakeError, WakeProfile, findWakeFiles, loadWakeProfiles
 from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
@@ -441,11 +441,15 @@ class ObservationData:
         self.noise_wake = 0.2
         self.available_data = tuple(getattr(self, 'available_data', DEFAULT_FIT_DATA)) + ('wake', )
 
-        # Save the content of the profiles with the run
-        content = json.dumps([profile.toDict() for profile in self.wake_profiles]).encode('utf-8')
+        # Save the content of the files with the run
+        content = hashlib.md5()
+        for file_path in findWakeFiles(traj, wake_dir):
+            with open(file_path, 'rb') as f:
+                content.update(f.read())
+
         self.camera_settings = "; ".join([text for text in (getattr(self, 'camera_settings', ""), \
-            "wake with {:d} profiles, {:s}".format(len(self.wake_profiles), \
-            hashlib.md5(content).hexdigest()[:8])) if text])
+            "wake with {:d} profiles, {:s}".format(len(self.wake_profiles), content.hexdigest()[:8])) \
+            if text])
 
 
     def loadUSGData(self, usg_file, P_0m_prior=np.nan):

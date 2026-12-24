@@ -47,7 +47,7 @@ from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, nautilusFilePath, \
     isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, runNautilus, \
     restoreNautilusResults
-from wmpl.Dynesty.Wake import WAKE_MAX_DT, WakeError
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, WakeError, WakeProfile
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
@@ -106,8 +106,9 @@ def jsonDefault(o):
     if isinstance(o, set):
         return list(o)
 
-    # fragments -> dict of all their attributes, most of which are not in their __dict__
-    if isinstance(o, Fragment):
+    # fragments -> dict of all their attributes, most of which are not in their __dict__, and wake profiles ->
+    #   dict of their measurements
+    if isinstance(o, (Fragment, WakeProfile)):
         return o.toDict()
 
     # custom objects -> dict (best effort)
@@ -155,6 +156,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             in the trajectory file. The input can then only have one event. Empty string by default.
         usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI, of which only the light curve
             is fitted. False by default.
+        wake_dir: [str] Path to the folder with the wake profiles measured with mirfit, which are fitted too.
+            The input can then only have one event. Empty string by default.
 
     Return:
         None
@@ -285,8 +288,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             # An existing run can only be continued with the same stations
             run_cameras = readRunCameras(existing_file)
             if (run_cameras is not None) and (run_cameras != getattr(obs_data, 'camera_settings', "")):
-                print("Skipping {:s}, the existing run uses other stations, camera settings or light curve " \
-                    "({:s}). Use the -new option to start a new run. Only the last run is used, to plot an " \
+                print("Skipping {:s}, the existing run uses other stations, camera settings, light curve or " \
+                    "wake ({:s}). Use the -new option to start a new run. Only the last run is used, to plot an " \
                     "earlier one copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
                 continue
 
@@ -348,7 +351,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             # Fit the time offset of the simulation from the first lag point
             obs_data.fit_lag_time_offset = fit_lag_time_offset
 
-            obs_data.h_kill = np.min([np.min(obs_data.height_lum),np.min(obs_data.height_lag)])-1000
+            obs_data.h_kill = np.min([np.min(obs_data.height_lum),np.min(obs_data.height_lag)] \
+                + [profile.height for profile in getattr(obs_data, 'wake_profiles', [])])-1000
             # check if the h_kill is smaller than 0
             if obs_data.h_kill < 0:
                 obs_data.h_kill = 1
@@ -366,6 +370,11 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                 _, manual_results = simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
                 plotUSGSimulation(obs_data, manual_results, out_folder, base_name + '_manual_fit', \
                     label_sim='Manual fit')
+
+            # Show the wake of the manual fit
+            if ('wake' in obs_data.fit_data) and (manual_fit is not None):
+                _, manual_results = simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
+                plotWake(obs_data, manual_results, out_folder, base_name + '_manual_fit')
 
             # Check that the manual fit can be compared with all observations
             if (manual_fit is not None) and (not only_plot):
@@ -512,7 +521,8 @@ def simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values):
     values.setdefault('noise_wake', 0.2)
     sample = [values[name] for name in flags_dict]
 
-    return sample, runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values)
+    return sample, runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values, \
+        compute_wake='wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA))
 
 
 
@@ -1527,8 +1537,8 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
     camera_settings = getattr(obs_data, 'camera_settings', "")
     run_cameras = readRunCameras(dynesty_file)
     if (run_cameras is not None) and (run_cameras != camera_settings):
-        raise ValueError("{:s} uses other stations, camera settings or light curve ({:s}) and cannot be " \
-            "resumed. Start a new run.".format(dynesty_file, run_cameras or "no camera file"))
+        raise ValueError("{:s} uses other stations, camera settings, light curve or wake ({:s}) and cannot " \
+            "be resumed. Start a new run.".format(dynesty_file, run_cameras or "no camera file"))
 
     # Mark the run as simulated relative to the ground, and save which data it fits
     with open(marker_file, 'w') as f:
@@ -1564,6 +1574,10 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             # if so, set the noise_lag to the fixed value
             obs_data.noise_lag = fixed_values['noise_lag']
             print("Fixed noise in lag to:", fixed_values['noise_lag'])
+        if 'noise_wake' in var_names_fix:
+            # if so, set the noise_wake to the fixed value
+            obs_data.noise_wake = fixed_values['noise_wake']
+            print("Fixed relative error of the wake to:", fixed_values['noise_wake'])
     
     # Stop if the noise is not sampled and could not be estimated, as all samples would be equally likely
     for noise_name in [FIT_DATA_NOISE[name] for name in fit_data]:

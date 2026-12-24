@@ -1853,7 +1853,7 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
     n_columns = min(8, len(chosen))
     n_rows = int(np.ceil(len(chosen)/n_columns))
     fig, axes = plt.subplots(n_rows, n_columns, figsize=(2.8*n_columns, 2.4*n_rows), sharex=True, \
-        squeeze=False)
+        squeeze=False, constrained_layout=True)
 
     for ax, index in zip(axes.ravel(), chosen):
 
@@ -1879,14 +1879,14 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
         ax.set_title("{:.2f} km, site {:s}".format(profile.height/1000, profile.site_id), fontsize=8)
         ax.tick_params(labelsize=7)
 
-    # Remove the empty plots
-    for ax in axes.ravel()[len(chosen):]:
-        ax.axis('off')
+    # Remove the empty plots, and label the axis of the plots above them
+    for i in range(len(chosen), n_rows*n_columns):
+        axes.ravel()[i].axis('off')
+        axes.ravel()[i - n_columns].tick_params(labelbottom=True)
 
     fig.supxlabel("Distance from the leading fragment (m)", fontsize=9)
     fig.supylabel("Relative brightness", fontsize=9)
     fig.suptitle("Wake: measured (black), simulated (red) and the noise (gray)", fontsize=9)
-    fig.tight_layout()
 
     if not os.path.exists(output_folder):
         os.makedirs(output_folder)
