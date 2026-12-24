@@ -10,7 +10,7 @@ import numpy as np
 from scipy.special import log_ndtr
 
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
-from wmpl.Dynesty.Wake import WAKE_EXTENSION, wakeHeightsToSimulate, logLikelihoodWake
+from wmpl.Dynesty.Wake import WAKE_TIMEOUT_FACTOR, wakeExtension, wakeHeightsToSimulate, logLikelihoodWake
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
     lagTimeOffsetMax
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
@@ -142,6 +142,10 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
 
     const_nominal.lum_eff_type = real_event.lum_eff_type
 
+    # Release the grains as fractions if the wake is fitted, as it would jump with every large grain released
+    #   as a whole
+    const_nominal.erosion_grain_fractions = 'wake' in getattr(real_event, 'fit_data', DEFAULT_FIT_DATA)
+
     # Minimum height [m]
     const_nominal.h_kill = real_event.h_kill 
 
@@ -239,10 +243,7 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, comput
     # Choose the heights and the length of the saved wake
     if compute_wake:
         const_nominal.wake_heights = wakeHeightsToSimulate(real_event.wake_profiles, const_nominal)
-        const_nominal.wake_extension = WAKE_EXTENSION
-
-        # Release the grains as fractions, as the wake would jump with every large grain released as a whole
-        const_nominal.erosion_grain_fractions = True
+        const_nominal.wake_extension = wakeExtension(real_event.wake_profiles)
 
     # Run the simulation, leaving a ZeroDivisionError of an unphysical draw to the caller to reject
     frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=compute_wake)
@@ -843,7 +844,8 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         fix_var: [dict] Dictionary of fixed variables.
 
     Keyword arguments:
-        timeout: [int] Timeout in seconds for the simulation. 20 by default.
+        timeout: [int] Timeout in seconds for the simulation, WAKE_TIMEOUT_FACTOR times longer if the wake is
+            fitted. 20 by default.
 
     Return:
         log_likelihood: [float] Calculated log-likelihood (or -np.inf if invalid/timeout).
@@ -893,6 +895,10 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
 
     fit_data = getattr(obs_metsim_obj, 'fit_data', DEFAULT_FIT_DATA)
     fit_wake = 'wake' in fit_data
+
+    # Give more time to the simulations with the wake
+    if fit_wake:
+        timeout *= WAKE_TIMEOUT_FACTOR
 
     ### ONLY on LINUX ###
 

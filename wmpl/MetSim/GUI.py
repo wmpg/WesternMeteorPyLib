@@ -38,7 +38,7 @@ from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensity, atmDensPoly,
     atmDensTable, atmDensityTableInfo, ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX, addAtmosphereArguments, \
     msisModelName, setAtmosphere
 from wmpl.Utils.Math import mergeClosePoints, findClosestPoints, vectMag, vectNorm, lineFunc, meanAngle, \
-    weightedMedian, angleBetweenSphericalCoords
+    weightedMedian, sphericalToCartesian
 from wmpl.Utils.Misc import precisionText
 from wmpl.Utils.Physics import calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -2237,15 +2237,24 @@ def wakeFrameTime(obs, azim, elev):
         [float] Time relative to the reference time of the trajectory (s).
     """
 
-    # Interpolate the time between the two closest points
-    distances = angleBetweenSphericalCoords(obs.elev_data, obs.azim_data, elev, azim)
-    first, second = np.argsort(distances)[:2]
+    time_data = np.array(obs.time_data)
+    points = np.array(sphericalToCartesian(1.0, np.pi/2 - np.array(obs.elev_data), np.array(obs.azim_data))).T
+    frame = np.array(sphericalToCartesian(1.0, np.pi/2 - elev, azim))
 
-    if distances[first] + distances[second] == 0:
-        return obs.time_data[first]
+    # Project the directions on the line from the first to the last point
+    track = points[np.argmax(time_data)] - points[np.argmin(time_data)]
+    order = np.argsort(points.dot(track))
+    position, time_sorted = points.dot(track)[order], time_data[order]
+    frame_position = frame.dot(track)
 
-    return (obs.time_data[first]*distances[second] + obs.time_data[second]*distances[first]) \
-        /(distances[first] + distances[second])
+    # Continue with the mean speed of the closest points if the frame is before the first or after the last one
+    for ends, outside in ((slice(None, 5), frame_position < position[0]), \
+        (slice(-5, None), frame_position > position[-1])):
+
+        if outside and (np.ptp(position[ends]) > 0):
+            return np.polyfit(position[ends] - frame_position, time_sorted[ends], 1)[1]
+
+    return np.interp(frame_position, position, time_sorted)
 
 
 

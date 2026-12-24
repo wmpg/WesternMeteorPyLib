@@ -10,11 +10,12 @@ import numpy as np
 import pytest
 import scipy.stats
 
-from wmpl.Dynesty.DynestyMetSim import jsonDefault
+from wmpl.Dynesty.DynestyMetSim import constructConstants, jsonDefault, runSimulationDynesty
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, boundsMinMaxFlags
-from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_EXTENSION, WAKE_NOISE_RANGE, WAKE_PSF, \
-    WAKE_SCALE_SIGMA, WakeProfile, findWakeFiles, lightExtent, logLikelihoodWake, matchWakes, \
-    measureBackgroundNoise, measurePointSpread, pointSpread, wakeHeightsToSimulate
+from wmpl.Dynesty.Tests.test_DynestyGroundFrame import _observations
+from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_NOISE, WAKE_NOISE_RANGE, WAKE_PSF, \
+    WAKE_SCALE_SIGMA, WakeProfile, defaultPointSpread, findWakeFiles, lightExtent, logLikelihoodWake, \
+    matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, wakeExtension, wakeHeightsToSimulate
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.Math import scaleByNoise
@@ -75,7 +76,7 @@ def simulateWakes(const, profiles):
 
     const = copy.deepcopy(const)
     const.wake_heights = wakeHeightsToSimulate(profiles, const)
-    const.wake_extension = WAKE_EXTENSION
+    const.wake_extension = wakeExtension(profiles)
 
     frag_main, results_list, wake_results = runSimulation(const, compute_wake=True)
     sim = SimulationResults(const, frag_main, results_list, [None]*len(results_list))
@@ -85,7 +86,7 @@ def simulateWakes(const, profiles):
 
 
 
-def simulateProfiles(const, gain=1.0, seed=0, psf=WAKE_PSF):
+def simulateProfiles(const, gain=1.0, seed=0, psf=WAKE_PSF, spacing=1.5):
     """ Simulate the measurement of the wake, with a different brightness scale and shift of every profile.
 
     Arguments:
@@ -95,6 +96,7 @@ def simulateProfiles(const, gain=1.0, seed=0, psf=WAKE_PSF):
         gain: [float] Factor of the brightness of all profiles. 1 by default.
         seed: [int] Seed of the random numbers. 0 by default.
         psf: [tuple] Point spread function. WAKE_PSF by default.
+        spacing: [float] Distance between the points along the wake (m). 1.5 by default.
 
     Return:
         profiles: [list of WakeProfile objects] Measured profiles.
@@ -102,7 +104,7 @@ def simulateProfiles(const, gain=1.0, seed=0, psf=WAKE_PSF):
 
     rng = np.random.default_rng(seed)
 
-    length = np.arange(-190.0, 38.0, 1.5)
+    length = np.arange(-190.0, 38.0, spacing)
     profiles = [WakeProfile('1', i, height, length, np.zeros(len(length)), NOISE_FLOOR, psf) \
         for i, height in enumerate(WAKE_HEIGHTS)]
     matched = matchWakes(profiles, simulateWakes(const, profiles))
@@ -287,6 +289,27 @@ def testPointSpreadKeepsItsWings():
 
 
 
+def testPointSpreadOfForeshortenedTracks():
+    """ Check that the point spread function is also measured if there are few points in front of the leading
+        fragment, and that the usual one gets wider with the spacing of the points.
+    """
+
+    psf = (7.0, 28.0, 0.43)
+    profiles = simulateProfiles(makeConstants(erosion_coeff=1e-9), psf=psf, spacing=3.5)
+
+    core, halo, halo_part = measurePointSpread(profiles)
+    assert np.isclose(core, psf[0], rtol=0.15)
+    assert np.isclose(halo, psf[1], rtol=0.3)
+    assert np.isclose(halo_part, psf[2], atol=0.12)
+
+    assert np.allclose(defaultPointSpread(profiles), (9.1, 47.95, WAKE_PSF[2]))
+    assert np.allclose(defaultPointSpread(simulateProfiles(makeConstants())), (3.9, 20.55, WAKE_PSF[2]))
+
+    # The light which is blurred into the compared part is simulated
+    assert np.isclose(wakeExtension(profiles), 200.0 + 20.0 + 5*psf[1])
+
+
+
 def testFilesOfOtherSites(tmp_path):
     """ Check that only the files of the sites in the trajectory are used. """
 
@@ -298,7 +321,9 @@ def testFilesOfOtherSites(tmp_path):
         def __init__(self, station_ids):
             self.observations = [Observations(station_id) for station_id in station_ids]
 
-    for name in ('wid_01_028.txt', 'wid_02_027.txt', 'wid_03_030.txt', 'wid_G1_030.txt', 'ev_01.txt'):
+    for name in ('wid_01_028.txt', 'wid_02_027.txt', 'wid_03_030.txt', 'wid_G1_030.txt', 'ev_01.txt', \
+        'wid_01_028 (copy).txt', 'wid_01_028_old.txt', 'wid_01_028.bak.txt'):
+
         (tmp_path/name).write_text("")
 
     wake_files = findWakeFiles(Trajectory(['1', '2']), str(tmp_path))
@@ -338,6 +363,39 @@ def testWakeNoiseIsSampled():
     limits = boundsMinMaxFlags('noise_wake', None, np.nan, np.nan, ['log'], {}, {})[:2]
     assert np.allclose(limits, np.log10(WAKE_NOISE_RANGE))
 
+    # A prior with a peak has it at the usual error
+    for flag, width in (('invgamma', 10), ('norm', WAKE_NOISE/2)):
+        limits = boundsMinMaxFlags('noise_wake', None, np.nan, np.nan, [flag], {}, {})[:2]
+        assert np.allclose(limits, (width, WAKE_NOISE))
+
     new_bounds, new_flags = addWakeNoise(bounds, flags_dict, {}, ('lum', 'wake'))
     assert list(new_flags) == ['m_init', 'noise_wake']
     assert np.allclose(new_bounds[1], np.log10(WAKE_NOISE_RANGE))
+
+
+
+def testAllSimulationsOfTheRunHaveTheSameGrains(tmp_path):
+    """ Check that the light curve, the lag and the saved constants of a run which fits the wake come from the
+        same simulation as its wake.
+    """
+
+    obs = _observations()
+    var_names = ['v_init', 'zenith_angle', 'm_init', 'erosion_height_start', 'erosion_coeff', \
+        'erosion_mass_min', 'erosion_mass_max']
+    guess = [obs.v_init, obs.zenith_angle, obs.m_init, float(np.max(obs.height_lum)), 1e-7, 1e-10, 1e-8]
+
+    assert not constructConstants(guess, obs, var_names, {}).erosion_grain_fractions
+
+    # Fit the wake too
+    obs.fit_data = ('lum', 'lag', 'wake')
+    obs.wake_profiles = [WakeProfile('1', 0, float(np.median(obs.height_lum)), np.arange(-190.0, 38.0, 1.5), \
+        np.zeros(152), NOISE_FLOOR)]
+    with_wake = runSimulationDynesty(guess, obs, var_names, {}, compute_wake=True)
+    without_wake = runSimulationDynesty(guess, obs, var_names, {})
+    assert np.array_equal(with_wake.luminosity_arr, without_wake.luminosity_arr)
+    assert np.array_equal(with_wake.leading_frag_height_arr, without_wake.leading_frag_height_arr, \
+        equal_nan=True)
+
+    constructConstants(guess, obs, var_names, {}, dir_path=str(tmp_path), file_name='best_fit.json')
+    with open(str(tmp_path/'best_fit.json')) as f:
+        assert json.load(f)['erosion_grain_fractions']

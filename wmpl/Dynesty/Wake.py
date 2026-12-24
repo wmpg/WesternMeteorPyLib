@@ -6,6 +6,7 @@ import contextlib
 import glob
 import io
 import os
+import re
 
 import numpy as np
 import scipy.linalg
@@ -39,16 +40,27 @@ WAKE_BACKGROUND_SIGMA = 5.0
 WAKE_MIN_POINTS = 20
 
 # Widths of the narrow and the wide part of the point spread function (m), and the part of the light in the
-#   wide one, used if they cannot be measured
+#   wide one
 WAKE_PSF = (3.5, 20.0, 0.4)
 
-# Length of the wake which MetSim has to save, with the light which is blurred into the compared part (m)
-WAKE_EXTENSION = WAKE_LENGTH_BEHIND + WAKE_MAX_SHIFT + 5*WAKE_PSF[1]
+# Median widths of both parts in units of the spacing of the points, used if they cannot be measured
+WAKE_PSF_SPACINGS = (2.6, 13.7)
+
+# Limits of the widths of both parts (m)
+WAKE_PSF_CORE_RANGE = (1.0, 10.0)
+WAKE_PSF_HALO_RANGE = (8.0, 50.0)
+
+# Fewest points in front of the leading fragment from which the point spread function is measured
+WAKE_PSF_MIN_POINTS = 8
 
 # Longest time step of a simulation with the wake (s)
 WAKE_MAX_DT = 0.005
 
-# Range of the relative error of the wake if it is not in the prior file
+# Factor by which the simulations with the wake may take longer
+WAKE_TIMEOUT_FACTOR = 3
+
+# Usual relative error of the wake, and its range if it is not in the prior file
+WAKE_NOISE = 0.2
 WAKE_NOISE_RANGE = (0.02, 1.0)
 
 # Spacing of the grid on which the simulated wake is computed (m)
@@ -375,7 +387,8 @@ def measurePointSpread(profiles):
         signal = profile.smoothIntensity()
         peak_length = profile.length[np.argmax(signal)]
         front = profile.length > peak_length - 2.0
-        if (np.max(signal) < 20*profile.noise_floor) or (abs(peak_length) > 12.0) or (np.sum(front) < 15):
+        if (np.max(signal) < 20*profile.noise_floor) or (abs(peak_length) > 12.0) \
+            or (np.sum(front) < WAKE_PSF_MIN_POINTS):
             continue
 
         length, intensity = profile.length[front] - peak_length, profile.intensity[front]/np.max(signal)
@@ -389,7 +402,8 @@ def measurePointSpread(profiles):
             return (scale*pointSpread(length - center, core, halo, halo_part) + background - intensity)/noise
 
         fit = scipy.optimize.least_squares(residuals, [10.0, 0.0, 3.0, 20.0, 0.4, 0.0], \
-            bounds=([0, -10, 1, 8, 0, -noise_floor], [1000, 10, 10, 50, 0.9, noise_floor]), \
+            bounds=([0, -10, WAKE_PSF_CORE_RANGE[0], WAKE_PSF_HALO_RANGE[0], 0, -noise_floor], \
+                [1000, 10, WAKE_PSF_CORE_RANGE[1], WAKE_PSF_HALO_RANGE[1], 0.9, noise_floor]), \
             x_scale=[10, 1, 1, 10, 0.1, noise_floor])
         psf_list.append(fit.x[2:5])
 
@@ -401,6 +415,24 @@ def measurePointSpread(profiles):
 
     return float(np.percentile(psf_list[:, 0], 30)), float(np.median(psf_list[:, 1])), \
         float(np.median(psf_list[:, 2]))
+
+
+
+def defaultPointSpread(profiles):
+    """ Compute the usual point spread function of a site from the spacing of the points along the wake, which
+        is larger where the track is foreshortened.
+
+    Arguments:
+        profiles: [list of WakeProfile objects] Profiles of one site.
+
+    Return:
+        psf: [tuple] Widths of the narrow and the wide part (m), and the part of the light in the wide one.
+    """
+
+    spacing = np.median([np.median(np.abs(np.diff(profile.length))) for profile in profiles])
+
+    return float(np.clip(WAKE_PSF_SPACINGS[0]*spacing, *WAKE_PSF_CORE_RANGE)), \
+        float(np.clip(WAKE_PSF_SPACINGS[1]*spacing, *WAKE_PSF_HALO_RANGE)), WAKE_PSF[2]
 
 
 
@@ -443,9 +475,9 @@ def findWakeFiles(traj, wake_dir):
     wake_files = []
     for file_path in sorted(glob.glob(os.path.join(wake_dir, 'wid_*_*.txt'))):
 
-        # Take the site as loadWakeFile does, without the zeros in front
-        site_id = os.path.basename(file_path).split('_')[1]
-        if site_id.isdigit() and (str(int(site_id)) in site_ids):
+        # Take the site as loadWakeFile does, without the zeros in front, and skip the copies of the files
+        match = re.match(r'wid_(\d+)_\d+\.txt$', os.path.basename(file_path))
+        if match and (str(int(match.group(1))) in site_ids):
             wake_files.append(file_path)
 
     return wake_files
@@ -507,8 +539,8 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
             site_psf = measurePointSpread(site_profiles)
             if site_psf is None:
                 print("NOTE: The point spread function of site {:s} cannot be measured, using the " \
-                    "default.".format(site_id))
-                site_psf = WAKE_PSF
+                    "usual one for the spacing of its points.".format(site_id))
+                site_psf = defaultPointSpread(site_profiles)
 
         print("Wake of site {:s}: {:d} profiles, noise {:.0f}, point spread function {:.1f} m and {:.0f} m " \
             "with {:.0f}% of the light".format(site_id, len(site_profiles), noise_floor, *site_psf[:2], \
@@ -518,6 +550,21 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
             profile.psf = tuple(site_psf)
 
     return sorted(profiles, key=lambda profile: -profile.height)
+
+
+
+def wakeExtension(profiles):
+    """ Compute the length of the wake which MetSim has to save, with the light which is blurred into the
+        compared part.
+
+    Arguments:
+        profiles: [list of WakeProfile objects] Measured profiles.
+
+    Return:
+        [float] Length (m).
+    """
+
+    return WAKE_LENGTH_BEHIND + WAKE_MAX_SHIFT + 5*max([profile.psf[1] for profile in profiles])
 
 
 

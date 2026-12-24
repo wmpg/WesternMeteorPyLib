@@ -8,7 +8,7 @@ import numpy as np
 from scipy.optimize import curve_fit
 from scipy.stats import norm, invgamma
 
-from wmpl.Dynesty.Wake import WAKE_NOISE_RANGE
+from wmpl.Dynesty.Wake import WAKE_NOISE, WAKE_NOISE_RANGE
 
 
 # Data which can be fitted, with the name of its noise
@@ -589,10 +589,18 @@ def boundsMinMaxFlags(name, object_meteor, min_val, max_val, flags, default_boun
     
     """
 
-    # Use the usual range of the relative error of the wake where it is not given
+    # Use the usual relative error of the wake where it is not given, as the alpha or the sigma and the mode
+    #   or the mean if the prior has a peak, and as the range otherwise
     if name == 'noise_wake':
-        min_val = WAKE_NOISE_RANGE[0] if (min_val != min_val) else min_val
-        max_val = WAKE_NOISE_RANGE[1] if (max_val != max_val) else max_val
+
+        default_min, default_max = WAKE_NOISE_RANGE
+        if "invgamma" in flags:
+            default_min, default_max = 10, WAKE_NOISE
+        elif "norm" in flags:
+            default_min, default_max = WAKE_NOISE/2, WAKE_NOISE
+
+        min_val = default_min if (min_val != min_val) else min_val
+        max_val = default_max if (max_val != max_val) else max_val
 
     # check if min_val is a string and replace it with np.nan
     if isinstance(min_val, str):

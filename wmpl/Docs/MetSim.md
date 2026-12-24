@@ -161,6 +161,27 @@ the bins are released as fragments that stand for a fraction of a grain. This wa
 - all of the eroded mass ends up in grains, and
 - the grains have the same masses whatever the time step.
 
+### Fractions of grains
+
+A meteoroid which erodes into a few large grains releases them one by one, so its light curve, lag and wake jump
+if a small change of a parameter releases a grain one step earlier or later. This is right for one meteoroid, but
+it makes automatic fits difficult. With `erosion_grain_fractions` set to `true` in the JSON file with the
+constants (`false` by default), every bin releases its fraction of a grain in every step instead. The simulation
+is then the average of many meteoroids with the same parameters and changes smoothly with them:
+
+- The leading fragment is where the grains, counted from the front, add up to one. There can be some light in
+  front of it, from the grains which only some of the meteoroids have there.
+- The light curve, the lag and the wake are the same as with whole grains if there are many grains, and differ if
+  there are only a few large ones. In five meteors measured with CAMO, the light changed by up to 12 % and the
+  leading fragment by up to 110 m, but by less than 5 m in three of them. So compare a fit only with simulations
+  which use the same option.
+- A disruption still makes whole fragments.
+- The simulation takes 2 to 4 times longer.
+
+`wmpl.Dynesty` turns the option on if it fits the wake.
+
+### Time at which the grains are released
+
 The grains eroded in a step leave the fragment all through it. They are released together in the middle of the
 step, with the motion which the fragment has there, and they ablate for the other half of the step. If they
 were released at the end of the step, all of their light would come late, by about a third of the step

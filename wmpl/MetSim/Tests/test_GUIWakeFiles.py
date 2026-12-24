@@ -75,6 +75,25 @@ def testFrameTime():
 
 
 
+def testFrameTimeOutsideThePoints():
+    """ Check that the time is also found before the first point, after the last one, in a gap between the
+        points and next to a repeated point.
+    """
+
+    traj, meteorPosition, direction = makeTrajectory()
+    obs = traj.observations[0]
+
+    # Leave a gap of 0.4 s, and repeat a point
+    used = np.r_[np.arange(5), 4, np.arange(14, 20)]
+    for name in ('time_data', 'azim_data', 'elev_data'):
+        setattr(obs, name, getattr(obs, name)[used])
+
+    for time in (-0.1, -0.02, 0.17, 0.3, 0.5, 0.8, 0.96):
+        azim, elev = direction(meteorPosition(time), time)
+        assert np.isclose(wakeFrameTime(obs, azim, elev), time, atol=0.01)
+
+
+
 def testHeightsAtTheTimeOfTheFrame(tmp_path):
     """ Check that the heights and the lengths of the wake are computed at the time of the frame. With the
         reference time of the trajectory, the rotation of the Earth would move them by tens of meters.

@@ -18,7 +18,7 @@ from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, m
     medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
-from wmpl.Dynesty.Wake import WakeError, WakeProfile, findWakeFiles, loadWakeProfiles
+from wmpl.Dynesty.Wake import WAKE_NOISE, WakeError, WakeProfile, findWakeFiles, loadWakeProfiles
 from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
@@ -438,7 +438,7 @@ class ObservationData:
             raise WakeError("There are no wid_<site>_<frame>.txt files in {:s} with the sites of the " \
                 "trajectory".format(wake_dir))
 
-        self.noise_wake = 0.2
+        self.noise_wake = WAKE_NOISE
         self.available_data = tuple(getattr(self, 'available_data', DEFAULT_FIT_DATA)) + ('wake', )
 
         # Save the content of the files with the run

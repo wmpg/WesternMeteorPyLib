@@ -289,8 +289,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             run_cameras = readRunCameras(existing_file)
             if (run_cameras is not None) and (run_cameras != getattr(obs_data, 'camera_settings', "")):
                 print("Skipping {:s}, the existing run uses other stations, camera settings, light curve or " \
-                    "wake ({:s}). Use the -new option to start a new run. Only the last run is used, to plot an " \
-                    "earlier one copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
+                    "wake ({:s}). Use the -new option to start a new run. Only the last run is used, to " \
+                    "plot an earlier one copy its files to another folder.".format(base_name, \
+                    run_cameras or "no camera file"))
                 continue
 
             # Fit the data which has a station in the camera file
