@@ -187,8 +187,8 @@ def testShiftScaleAndBackground():
 
 
 def testIntegralOverTheScaleAndTheBackground():
-    """ Check that the likelihood integrated over the brightness scale and the background is the same as if the
-        integral is computed on a grid.
+    """ Check that the likelihood integrated over the brightness scale and the background is the same as if
+        the integral is computed on a grid.
     """
 
     # Use a flat simulated wake, for which the shift does not matter

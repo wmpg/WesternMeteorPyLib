@@ -444,7 +444,7 @@ With a prior file, `noise_wake` is added with a range from 0.02 to 1, unless the
 ```text
 noise_wake, 0.02, 1, log   # Error relative to the brightness of the wake
 ```
-The simulations with the wake have a time step of at most 5 ms, and they take longer than those without it.
+The simulations with the wake have a time step of at most 5 ms, and they take longer than those without it. An Orionid moves by more than 300 m in 5 ms, which is longer than the measured wake. A small and fast meteoroid also has only a few of its largest grains, so it matters when each of them is released. For meteors faster than about 40 km/s, set a smaller step, e.g. with `dt,0.001,fix` in the prior file or in the manual fit. The likelihood can then still change by several tens between 1 ms and shorter steps, so do not compare the evidence of two such fits.
 
 ### Relative Noise of the Light Curve
 A light curve which spans many magnitudes should be fitted with a noise relative to the luminosity besides the constant one. The constant noise `noise_lum` (W) is then the noise of the faint points, and `noise_lum_rel` the noise of the bright ones, e.g. 0.1 for 10%, or about 0.1 mag. The difference to the simulation is computed in watts for the faint points and in magnitudes for the bright ones, [as for the USG/CNEOS fireballs](#usgcneos-fireballs), so every part of the light curve counts.

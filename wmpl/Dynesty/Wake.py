@@ -146,8 +146,8 @@ class WakeProfile(object):
     def logLikelihood(self, sim_length, sim_luminosity, noise_wake, return_fit=False):
         """ Compute the log likelihood of the profile for a simulated wake.
 
-        The difference is relative to the brightness for the bright points and absolute for the faint ones, see
-        scaleByNoise. The brightness scale and the background of the camera are not known, and the leading
+        The difference is relative to the brightness for the bright points and absolute for the faint ones,
+        see scaleByNoise. The brightness scale and the background of the camera are not known, and the leading
         fragment is not measured exactly, so the likelihood is integrated over all three. The first two are
         assumed to have a normal distribution around the best values.
 
@@ -482,8 +482,9 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
                 site_psf = WAKE_PSF
 
         print("Wake of site {:s}: {:d} profiles, noise {:.0f}, point spread function {:.1f} m and {:.0f} m " \
-            "with {:.0f}% of the light".format(site_id, len(site_profiles), noise_floor, site_psf[0], site_psf[1], \
+            "with {:.0f}% of the light".format(site_id, len(site_profiles), noise_floor, *site_psf[:2], \
             100*site_psf[2]))
+
         for profile in site_profiles:
             profile.psf = tuple(site_psf)
 
