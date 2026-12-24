@@ -8,13 +8,15 @@ import pickle
 
 import numpy as np
 import pytest
+import scipy.stats
 
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise
-from wmpl.Dynesty.Wake import WAKE_EXTENSION, WAKE_NOISE_RANGE, WAKE_PSF, WakeProfile, lightExtent, \
-    logLikelihoodWake, matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, \
-    wakeHeightsToSimulate
+from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_EXTENSION, WAKE_NOISE_RANGE, WAKE_PSF, \
+    WAKE_SCALE_SIGMA, WakeProfile, lightExtent, logLikelihoodWake, matchWakes, measureBackgroundNoise, \
+    measurePointSpread, pointSpread, wakeHeightsToSimulate
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
+from wmpl.Utils.Math import scaleByNoise
 
 
 # Heights of the wake profiles (m)
@@ -181,6 +183,37 @@ def testShiftScaleAndBackground():
     assert np.isclose(shift, 3.4, atol=0.11)
     assert np.isclose(scale, 20000.0, rtol=0.02)
     assert np.isclose(background, 500.0, atol=100.0)
+
+
+
+def testIntegralOverTheScaleAndTheBackground():
+    """ Check that the likelihood integrated over the brightness scale and the background is the same as if the
+        integral is computed on a grid.
+    """
+
+    # Use a flat simulated wake, for which the shift does not matter
+    length = np.arange(-190.0, 38.0, 1.5)
+    intensity = 3000.0 + NOISE_FLOOR*np.random.default_rng(0).normal(size=len(length))
+    profile = WakeProfile('1', 0, 90000.0, length, intensity, NOISE_FLOOR)
+    log_likelihood = profile.logLikelihood(np.array([-1000.0, 1000.0]), np.ones(2), NOISE_WAKE)
+
+    # Compute the residuals on a grid of the logarithm of the scale and of the background
+    signal, floor_corr, error_corr = profile.prepared
+    log_scale, background = np.meshgrid(np.log(3000.0) + np.arange(-1.2, 1.2, 0.01), \
+        np.arange(-3000.0, 3000.0, 25.0))
+    residuals = scaleByNoise(intensity[:, np.newaxis], NOISE_FLOOR, NOISE_WAKE) \
+        - scaleByNoise(np.exp(log_scale.ravel()) + background.ravel(), NOISE_FLOOR, NOISE_WAKE)
+
+    # Compute the likelihood with the covariance of the points
+    total_noise = np.hypot(NOISE_FLOOR, NOISE_WAKE*signal)
+    covariance = (NOISE_FLOOR**2*floor_corr + NOISE_WAKE**2*np.outer(signal, signal)*error_corr) \
+        /np.outer(total_noise, total_noise)
+    terms = scipy.stats.multivariate_normal.logpdf(residuals.T, cov=covariance) \
+        + scipy.stats.norm.logpdf(log_scale.ravel(), np.log(np.max(signal)), WAKE_SCALE_SIGMA) \
+        + scipy.stats.norm.logpdf(background.ravel(), 0, WAKE_BACKGROUND_SIGMA*NOISE_FLOOR) \
+        - np.sum(np.log(np.hypot(NOISE_FLOOR, NOISE_WAKE*intensity)))
+
+    assert np.isclose(log_likelihood, np.logaddexp.reduce(terms) + np.log(0.01*25.0), atol=0.1)
 
 
 

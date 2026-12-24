@@ -14,6 +14,7 @@ from wmpl.Dynesty.Wake import WAKE_EXTENSION, wakeHeightsToSimulate, logLikeliho
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
     lagTimeOffsetMax
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
+from wmpl.Utils.Math import scaleByNoise
 
 
 # Parameters which have to be larger than zero, without the suffix of the fragmentation entry
@@ -715,28 +716,6 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
 
 
 
-def scaleLuminosity(luminosity, noise_lum, noise_lum_rel):
-    """ Convert the luminosity to a scale on which the noise is 1 at any brightness. The scale is linear for
-        faint points, where the constant noise dominates, and logarithmic for bright ones, where the relative
-        noise does. A simulation which is too bright by some factor is thus as unlikely as one which is too
-        faint by the same factor.
-
-    Arguments:
-        luminosity: [float or ndarray] Luminosity (W).
-        noise_lum: [float] Constant noise (W).
-        noise_lum_rel: [float] Noise relative to the luminosity, 0 if there is only the constant noise.
-
-    Return:
-        [float or ndarray] Scaled luminosity.
-    """
-
-    if noise_lum_rel == 0:
-        return luminosity/noise_lum
-
-    return np.arcsinh(noise_lum_rel*luminosity/noise_lum)/noise_lum_rel
-
-
-
 def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=0.0):
     """ Compute the log-likelihood of every point of a light curve.
 
@@ -758,8 +737,8 @@ def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=
     if noise_lum_rel == 0:
         return -0.5*np.log(2*np.pi*variance) - 0.5/variance*(luminosity - luminosity_sim)**2
 
-    return -0.5*np.log(2*np.pi*variance) - 0.5*(scaleLuminosity(luminosity, noise_lum, noise_lum_rel) \
-        - scaleLuminosity(luminosity_sim, noise_lum, noise_lum_rel))**2
+    return -0.5*np.log(2*np.pi*variance) - 0.5*(scaleByNoise(luminosity, noise_lum, noise_lum_rel) \
+        - scaleByNoise(luminosity_sim, noise_lum, noise_lum_rel))**2
 
 
 
@@ -788,8 +767,8 @@ def logLikelihoodLum(simulation_results, obs_data):
         # Only use the noise floor as an upper limit of the light before and after the fireball
         outside = ~np.asarray(obs_data.lum_fitted)
         log_likelihood[outside] = log_ndtr( \
-            scaleLuminosity(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
-            - scaleLuminosity(luminosity_sim[outside], obs_data.noise_floor, noise_lum_rel))
+            scaleByNoise(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
+            - scaleByNoise(luminosity_sim[outside], obs_data.noise_floor, noise_lum_rel))
 
         return np.sum(log_likelihood)
 

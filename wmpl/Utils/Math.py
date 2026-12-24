@@ -1528,6 +1528,29 @@ def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
 
 
 
+def scaleByNoise(values, noise, noise_rel):
+    """ Convert the values to a scale on which their noise is 1 everywhere, if it has a constant part and a part
+        which is relative to the value.
+
+    The scale is linear for the values below the constant noise, and logarithmic for the high ones. There, a
+    model which is too high by some factor is as many sigmas away as one which is too low by the same factor.
+
+    Arguments:
+        values: [float or ndarray] Values.
+        noise: [float] Constant noise, in the units of the values.
+        noise_rel: [float] Noise relative to the value, 0 if there is only the constant noise.
+
+    Return:
+        [float or ndarray] Scaled values.
+    """
+
+    if noise_rel == 0:
+        return values/noise
+
+    return np.arcsinh(noise_rel*values/noise)/noise_rel
+
+
+
 def percentileSigma(percentiles):
     """ The standard deviation of a Gaussian from its 16th and 84th percentiles, half the distance between
         them.

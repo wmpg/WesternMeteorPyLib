@@ -434,9 +434,9 @@ The site names in the file names have to be the ones in the pickle file. To fit 
 
 How the wake is compared:
 * **Which part:** from 200 m behind the leading fragment to 40 m in front of it, at the heights of the measured frames. The simulated wake is interpolated between the time steps.
-* **Only the shape counts.** The brightness scale and the background of every frame are free, as the brightness is already in the light curve. The leading fragment may be up to 20 m away from the measured position. The likelihood is averaged over all of these.
+* **Only the shape counts.** The brightness scale of every frame is free, as the brightness is already in the light curve, and so is a small background. The leading fragment may be up to 20 m away from the measured position. The likelihood is averaged over all of these.
 * **Blur of the camera:** the simulated wake is blurred with a point spread function made of a narrow and a wide Gaussian. It is measured for every site on the front side of the wakes, where there is no light of the grains.
-* **Noise:** the noise of the background is measured in front of the meteor. The error relative to the brightness is fitted as `noise_wake`, e.g. 0.1 for 10%. Neighbouring points along the wake are not independent, which is taken into account.
+* **Noise:** the noise of the background is measured in front of the meteor. The error relative to the brightness is fitted as `noise_wake`, e.g. 0.1 for 10%. As for the [relative noise of the light curve](#relative-noise-of-the-light-curve), the difference is relative for the bright parts of the wake and absolute for the faint ones, so the faint end of the wake counts as much as the peak. Neighbouring points along the wake are not independent, which is taken into account.
 
 A `noise_wake` above about 0.3 means that the simulation does not have the shape of the wake, even if the light curve and the lag fit well. Compare the measured and the simulated wakes in `_best_fit_wake.png` in the `fit_plots` folder.
 

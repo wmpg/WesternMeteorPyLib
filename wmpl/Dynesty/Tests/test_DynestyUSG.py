@@ -17,7 +17,7 @@ import scipy.stats
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 from wmpl.Dynesty.FitPriors import writePriorsFromFit
 from wmpl.Dynesty.Likelihood import logLikelihoodDynesty, logLikelihoodLumPoints, \
-    runSimulationDynesty, scaleLuminosity, simulatedLuminosityUSG
+    runSimulationDynesty, simulatedLuminosityUSG
 from wmpl.Dynesty.Observations import KT_TNT, ObservationData, USG_ZERO_MAG_INTENSITY, \
     fireballAboveNoise
 from wmpl.Dynesty.Plots import plotUSGLightCurve, plotUSGSimulation
@@ -25,6 +25,7 @@ from wmpl.Dynesty.Priors import loadPriorsAndGenerateBounds
 from wmpl.MetSim.GUI import SimulationResults, loadUSGInputFile, saveConstants
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.AtmosphereDensity import getAtmDensityTable, ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX
+from wmpl.Utils.Math import scaleByNoise
 from wmpl.Utils.Physics import trapezoid
 from wmpl.Utils.TrajConversions import date2JD
 
@@ -338,7 +339,7 @@ def testRelativeNoise(tmp_path):
     # Faint points have the constant noise, and bright ones the relative noise
     assert logLikelihoodLumPoints(np.array([1.0]), np.array([0.0]), 3.0, 0.1) \
         == pytest.approx(scipy.stats.norm.logpdf(1.0, 0.0, 3.0), abs=1e-3)
-    assert np.diff(scaleLuminosity(np.array([1e6, 1.1e6]), 3.0, 0.1)) == pytest.approx(np.log(1.1)/0.1)
+    assert np.diff(scaleByNoise(np.array([1e6, 1.1e6]), 3.0, 0.1)) == pytest.approx(np.log(1.1)/0.1)
 
     # A simulation which is too bright is as likely as one which is too faint by the same factor
     too_bright, too_faint = logLikelihoodLumPoints(np.array([1e6, 1e6]), np.array([2e6, 5e5]), 3.0, 0.1)

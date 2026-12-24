@@ -1862,17 +1862,19 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
         _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, \
             obs_data.noise_wake, return_fit=True)
 
-        # Plot everything relative to the peak of the measured profile, without the background
-        signal = profile.smoothIntensity()
-        peak = np.max(signal)
-        error = np.hypot(profile.noise_floor, obs_data.noise_wake*signal)
-        ax.fill_between(profile.length, (signal - background - error)/peak, \
-            (signal - background + error)/peak, color='0.85', linewidth=0)
-        ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
-
+        # Take the simulated profile where the camera measured it
+        simulated = np.zeros(len(profile.length))
         if sim_length is not None:
-            ax.plot(profile.length, scale/peak*np.interp(profile.length - shift, sim_length, \
-                sim_luminosity/np.max(sim_luminosity), left=0, right=0), color='tab:red', linewidth=1)
+            simulated = scale*np.interp(profile.length - shift, sim_length, \
+                sim_luminosity/np.max(sim_luminosity), left=0, right=0)
+
+        # Plot everything relative to the peak of the measured profile, without the background
+        peak = np.max(profile.smoothIntensity())
+        error = np.hypot(profile.noise_floor, obs_data.noise_wake*simulated)
+        ax.fill_between(profile.length, (simulated - error)/peak, (simulated + error)/peak, color='0.85', \
+            linewidth=0)
+        ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
+        ax.plot(profile.length, simulated/peak, color='tab:red', linewidth=1)
 
         ax.set_title("{:.2f} km, site {:s}".format(profile.height/1000, profile.site_id), fontsize=8)
         ax.tick_params(labelsize=7)
@@ -1883,7 +1885,7 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     fig.supxlabel("Distance from the leading fragment (m)", fontsize=9)
     fig.supylabel("Relative brightness", fontsize=9)
-    fig.suptitle("Wake: measured (black), its error (gray) and simulated (red)", fontsize=9)
+    fig.suptitle("Wake: measured (black), simulated (red) and the noise (gray)", fontsize=9)
     fig.tight_layout()
 
     if not os.path.exists(output_folder):

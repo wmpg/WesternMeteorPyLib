@@ -13,6 +13,7 @@ import scipy.optimize
 import scipy.signal
 
 from wmpl.MetSim.GUI import loadWakeFile
+from wmpl.Utils.Math import scaleByNoise
 
 
 # Part of the wake which is compared with the simulation, behind and in front of the leading fragment (m)
@@ -28,6 +29,11 @@ WAKE_ERROR_CORRELATION = 10.0
 
 # Part of the variance of the background which is not correlated between the neighbouring points
 WAKE_WHITE_NOISE = 0.8
+
+# Standard deviation of the natural logarithm of the brightness scale around the measured peak, and of the
+#   background in units of its noise
+WAKE_SCALE_SIGMA = 1.0
+WAKE_BACKGROUND_SIGMA = 5.0
 
 # Fewest points of a profile
 WAKE_MIN_POINTS = 20
@@ -85,15 +91,15 @@ class WakeProfile(object):
         self.noise_floor = noise_floor
         self.psf = tuple(psf)
 
-        self.whitening = None
+        self.prepared = None
 
 
 
     def __getstate__(self):
-        """ Leave out the whitening matrices, which are computed again when they are needed. """
+        """ Leave out the correlation matrices, which are computed again when they are needed. """
 
         state = dict(self.__dict__)
-        state['whitening'] = None
+        state['prepared'] = None
 
         return state
 
@@ -123,38 +129,27 @@ class WakeProfile(object):
 
 
     def prepare(self):
-        """ Compute the matrix which makes the noise of the points independent.
-
-        The covariance of the points is F + r^2*G, where F is the noise of the background, G the relative
-        error of the wake and r its size. Both are diagonal after the same transformation, so r can be
-        sampled without computing the matrices again.
+        """ Compute what does not depend on the simulation: the smoothed brightness and how the noise of the
+            background and the relative error are correlated between the points.
         """
 
         distance = np.abs(self.length[:, np.newaxis] - self.length)
 
-        # Covariance of the background
-        floor_cov = self.noise_floor**2*(WAKE_WHITE_NOISE*np.eye(len(self.length)) \
-            + (1.0 - WAKE_WHITE_NOISE)*np.exp(-distance/WAKE_NOISE_CORRELATION))
+        floor_corr = WAKE_WHITE_NOISE*np.eye(len(self.length)) \
+            + (1.0 - WAKE_WHITE_NOISE)*np.exp(-distance/WAKE_NOISE_CORRELATION)
+        error_corr = np.exp(-distance/WAKE_ERROR_CORRELATION)
 
-        # Covariance of the relative error
-        signal = self.smoothIntensity()
-        error_cov = np.outer(signal, signal)*np.exp(-distance/WAKE_ERROR_CORRELATION)
-
-        # Solve for both together
-        error_variance, vectors = scipy.linalg.eigh(error_cov, floor_cov)
-        error_variance = np.clip(error_variance, 0, None)
-        log_det_floor = np.linalg.slogdet(floor_cov)[1]
-
-        self.whitening = (vectors.T, vectors.T.dot(self.intensity), np.sum(vectors, axis=0), error_variance, \
-            log_det_floor)
+        self.prepared = (self.smoothIntensity(), floor_corr, error_corr)
 
 
 
     def logLikelihood(self, sim_length, sim_luminosity, noise_wake, return_fit=False):
         """ Compute the log likelihood of the profile for a simulated wake.
 
-        The brightness scale and the background of the camera are not known, and the leading fragment is not
-        measured exactly. The likelihood is integrated over all three.
+        The difference is relative to the brightness for the bright points and absolute for the faint ones, see
+        scaleByNoise. The brightness scale and the background of the camera are not known, and the leading
+        fragment is not measured exactly, so the likelihood is integrated over all three. The first two are
+        assumed to have a normal distribution around the best values.
 
         Arguments:
             sim_length: [ndarray] Distance from the simulated leading fragment, increasing and negative
@@ -170,17 +165,28 @@ class WakeProfile(object):
                 with the shift of the simulated wake (m), the brightness scale and the background.
         """
 
-        if self.whitening is None:
+        if self.prepared is None:
             self.prepare()
 
-        vectors, intensity, background, error_variance, log_det_floor = self.whitening
+        signal, floor_corr, error_corr = self.prepared
+        noise_floor = self.noise_floor
 
-        # Weights of the transformed points
-        weights = 1.0/(1.0 + noise_wake**2*error_variance)
+        # Weigh the background noise and the relative error by their part in the noise of every point
+        total_noise = np.hypot(noise_floor, noise_wake*signal)
+        floor_part, error_part = noise_floor/total_noise, noise_wake*signal/total_noise
+        cholesky = np.linalg.cholesky(np.outer(floor_part, floor_part)*floor_corr \
+            + np.outer(error_part, error_part)*error_corr)
 
-        # Allow for a brightness scale up to about twice the peak, and for a background up to the peak
-        peak = np.max(self.smoothIntensity())
-        scale_precision, background_precision = 1.0/(2*peak)**2, 1.0/peak**2
+        # Use a prior for the logarithm of the brightness scale and for the background
+        log_peak = np.log(np.max(signal))
+        scale_precision = 1.0/WAKE_SCALE_SIGMA**2
+        background_precision = 1.0/(WAKE_BACKGROUND_SIGMA*noise_floor)**2
+
+        # Compute the terms which do not depend on the simulation
+        observed = scaleByNoise(self.intensity, noise_floor, noise_wake)
+        constant = 0.5*np.log(scale_precision*background_precision) - np.sum(np.log(np.diag(cholesky))) \
+            - np.sum(np.log(np.hypot(noise_floor, noise_wake*self.intensity))) \
+            - 0.5*len(self.length)*np.log(2*np.pi)
 
         # Normalize the simulated wake
         if (sim_length is None) or (not np.max(sim_luminosity) > 0):
@@ -188,34 +194,48 @@ class WakeProfile(object):
         else:
             sim_luminosity = sim_luminosity/np.max(sim_luminosity)
 
-        # Terms which do not depend on the shift
-        yy = np.sum(weights*intensity**2)
-        yb = np.sum(weights*intensity*background)
-        bb = np.sum(weights*background**2) + background_precision
-        log_det = log_det_floor - np.sum(np.log(weights)) - np.log(scale_precision*background_precision)
+        def shiftLikelihood(shifts, n_steps):
 
-        def shiftLikelihood(shifts):
-
-            # Transform the simulated profile for every shift
             model = np.interp(self.length[:, np.newaxis] - shifts, sim_length, sim_luminosity, left=0, \
                 right=0)
-            model = vectors.dot(model)
+            log_scale, background = np.full(len(shifts), log_peak), np.zeros(len(shifts))
 
-            # Solve for the brightness scale and the background
-            mm = weights.dot(model**2) + scale_precision
-            mb = (weights*background).dot(model)
-            my = (weights*intensity).dot(model)
-            det = mm*bb - mb**2
-            scale, offset = (my*bb - yb*mb)/det, (yb*mm - my*mb)/det
-            chi2 = yy - scale*my - offset*yb
+            # Find the best scale and background of every shift with the Gauss-Newton method
+            for i in range(n_steps + 1):
 
-            return -0.5*(chi2 + log_det + np.log(det) + len(self.length)*np.log(2*np.pi)), scale, offset
+                # Compute the residuals and their derivatives, without the correlation of the noise
+                light = np.exp(log_scale)*model
+                slope = 1.0/np.hypot(noise_floor, noise_wake*(light + background))
+                residuals = observed[:, np.newaxis] \
+                    - scaleByNoise(light + background, noise_floor, noise_wake)
+                residuals, d_scale, d_background = np.split(scipy.linalg.solve_triangular(cholesky, \
+                    np.hstack([residuals, slope*light, slope]), lower=True, check_finite=False), 3, axis=1)
+
+                # Compute the second derivatives
+                h_scale = np.sum(d_scale**2, axis=0) + scale_precision
+                h_background = np.sum(d_background**2, axis=0) + background_precision
+                h_both = np.sum(d_scale*d_background, axis=0)
+                det = h_scale*h_background - h_both**2
+
+                if i == n_steps:
+                    break
+
+                # Move to the best values
+                g_scale = np.sum(d_scale*residuals, axis=0) - scale_precision*(log_scale - log_peak)
+                g_background = np.sum(d_background*residuals, axis=0) - background_precision*background
+                log_scale = log_scale + np.clip((h_background*g_scale - h_both*g_background)/det, -1, 1)
+                background = background + (h_scale*g_background - h_both*g_scale)/det
+
+            chi2 = np.sum(residuals**2, axis=0) + scale_precision*(log_scale - log_peak)**2 \
+                + background_precision*background**2
+
+            return constant - 0.5*chi2 - 0.5*np.log(det), np.exp(log_scale), background
 
         # Find the best shift on a coarse grid, and integrate over a finer one around it
         shifts = np.arange(-WAKE_MAX_SHIFT, WAKE_MAX_SHIFT + 0.5, 1.0)
-        coarse, _, _ = shiftLikelihood(shifts)
+        coarse, _, _ = shiftLikelihood(shifts, 6)
         fine_shifts = shifts[np.argmax(coarse)] + np.arange(-1.5, 1.51, 0.1)
-        fine, scale, offset = shiftLikelihood(fine_shifts)
+        fine, scale, background = shiftLikelihood(fine_shifts, 10)
 
         # Add up the coarse grid outside of the fine one
         outside = np.abs(shifts - shifts[np.argmax(coarse)]) > 1.5
@@ -224,7 +244,7 @@ class WakeProfile(object):
 
         if return_fit:
             best = np.argmax(fine)
-            return log_likelihood, (fine_shifts[best], scale[best], offset[best])
+            return log_likelihood, (fine_shifts[best], scale[best], background[best])
 
         return log_likelihood
 
