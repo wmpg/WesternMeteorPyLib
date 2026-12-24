@@ -7,6 +7,9 @@ changes between major versions, and a reboundx compiled against a different REBO
 """
 
 import os
+import signal
+import sys
+import time
 import importlib.util
 from types import SimpleNamespace
 
@@ -210,12 +213,12 @@ def testNamedParticlesAndHeartbeatWorkOnTheInstalledVersion(realReb):
 def testEndToEndIntegrationMatchesReference(realReb):
     """ Integrate the example trajectory 60 days back and compare with a reference solution.
 
-    The reference was computed with rebound 4.4.11 and reboundx 4.5.0, with the J2000 coordinates
-    nutated as well as precessed to the epoch of date, the time unit consistent with G = 1
-    (DAYS_PER_SIM_TIME) and the Earth's J2/J4 symmetric about its pole of date. With the J2/J4 about
-    the ecliptic pole instead, a was 10.97452 AU. The tolerance leaves room for floating-point
-    differences between platforms, while catching any real change in the dynamics. It needs
-    REBOUNDx >= 4.4.0, which orients the J2/J4.
+    The reference was computed with rebound 5.1.1 and reboundx 5.1.0, and rebound 4.4.11 with reboundx
+    4.5.0 gives the same values. The J2000 coordinates are nutated as well as precessed to the epoch of
+    date, the time unit is consistent with G = 1 (DAYS_PER_SIM_TIME) and the Earth's J2/J4 is symmetric
+    about its pole of date. With the J2/J4 about the ecliptic pole instead, a was 10.97618 AU. The
+    tolerance leaves room for floating-point differences between platforms, while catching any real
+    change in the dynamics. It needs REBOUNDx >= 4.4.0, which orients the J2/J4.
     """
 
     from wmpl.Config import config
@@ -241,19 +244,46 @@ def testEndToEndIntegrationMatchesReference(realReb):
 
     orbit = sim_outputs[-1][2]
     rtol = 1e-7
-    assert orbit.a == pytest.approx(10.980329006441039, rel=rtol)
-    assert orbit.e == pytest.approx(0.9469427074080383, rel=rtol)
-    assert np.degrees(orbit.inc) == pytest.approx(164.56718435754058, rel=rtol)
-    assert np.degrees(orbit.Omega) == pytest.approx(29.396552954716274, rel=rtol)
-    assert np.degrees(orbit.omega) == pytest.approx(81.5021026119442, rel=rtol)
+    assert orbit.a == pytest.approx(10.98199346055129, rel=rtol)
+    assert orbit.e == pytest.approx(0.9469499899997543, rel=rtol)
+    assert np.degrees(orbit.inc) == pytest.approx(164.5639169646313, rel=rtol)
+    assert np.degrees(orbit.Omega) == pytest.approx(29.39655323864761, rel=rtol)
+    assert np.degrees(orbit.omega) == pytest.approx(81.50091024888253, rel=rtol)
 
     # The Moon's closest approach comes from the heartbeat, so this also checks that it ran
     diag = next(iter(diagnostics.values()))
     assert diag["departed"]
     assert diag["impact"] is None
-    assert diag["min_dist_au"]["Luna"] == pytest.approx(0.001819103167554279, rel=rtol)
+    assert diag["min_dist_au"]["Luna"] == pytest.approx(0.0018191112459055767, rel=rtol)
     # The within-step refinement added in #99 moves this off the step-end value it had before
-    assert diag["min_time_days"]["Luna"] == pytest.approx(-0.0426193811, rel=1e-6)
+    assert diag["min_time_days"]["Luna"] == pytest.approx(-0.0426191332, rel=1e-6)
+
+
+def testStartSpeedIsTheSpeedOfTheOrbit(reb):
+    """ The speed at the start is the one the orbit of the trajectory is computed from. """
+
+    from wmpl.Config import config
+    from wmpl.Trajectory.Orbit import calcOrbit
+    from wmpl.Utils.Pickling import loadPickle
+
+    if not os.path.isfile(config.jpl_ephem_file):
+        pytest.skip("DE430 ephemeris not found: {}".format(config.jpl_ephem_file))
+
+    if not os.path.isfile(os.path.join(EXAMPLE_DIR, EXAMPLE_FILE)):
+        pytest.skip("Example trajectory not found")
+
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_FILE)
+    orbits = []
+    for dv_pre_atm in [0.0, 50.0]:
+        traj.orbit = calcOrbit(traj.radiant_eci_mini, traj.v_init, traj.v_avg, traj.state_vect_mini, \
+            traj.rbeg_jd, stations_fixed=False, reference_init=True, dv_pre_atm=dv_pre_atm)
+        speed = np.linalg.norm(reb.trajectoryStateVector(traj)[3:])
+
+        assert speed == pytest.approx(traj.orbit.v_inf, abs=1e-6)
+        orbits.append(traj.orbit)
+
+    # The correction raises the geocentric speed
+    assert orbits[1].v_g > orbits[0].v_g + 40.0
 
 
 ### Units ###
@@ -433,3 +463,17 @@ def testHarmonicsAreSymmetricAboutTheSpinAxis(realReb):
     assert dv_same < 1e-6
     # The ecliptic pole as the axis is m/s off (measured 5.2 m/s on Winchcombe)
     assert dv_z > 0.5
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="SIGINT cannot be sent to the own process on Windows")
+def testCtrlCRaisesKeyboardInterruptAfterAnIntegration(realReb):
+    """ REBOUND installs its own SIGINT handler during an integration, so check that CTRL-C still raises
+        KeyboardInterrupt after one.
+    """
+
+    realReb._integrateParticles(slowDepartureTask(realReb, None))
+
+    with pytest.raises(KeyboardInterrupt):
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(2.0)

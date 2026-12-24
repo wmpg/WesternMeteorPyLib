@@ -99,12 +99,34 @@ def nbShapeRatio(mu):
 
 
 @njit(cache=True)
+def nbRevelleCeplechaVelocity(vel):
+    """ Compute the velocity term of ln(tau) of Revelle and Ceplecha (2001), as
+        MetSimErosionCyTools.revelleCeplechaVelocity does.
+
+    Arguments:
+        vel: [float] Velocity (m/s).
+
+    Return:
+        [float] ln(tau) up to a constant.
+    """
+
+    lv = np.log(vel/1000.0)
+
+    # A polynomial in ln(v) below 25.4 km/s
+    if vel < 25372:
+        return -10.307*lv + 9.781*lv**2 - 3.0414*lv**3 + 0.3213*lv**4
+
+    return lv - 2.004
+
+
+
+@njit(cache=True)
 def nbLumEff(lum_eff_type, lum_eff, vel, lv, lm):
     """ Compute the luminous efficiency as MetSimErosionCyTools.luminousEfficiency does, without v_init.
 
     Arguments:
         lum_eff_type: [int] Model of the luminous efficiency.
-        lum_eff: [float] Constant luminous efficiency (percent), for type 0.
+        lum_eff: [float] Constant luminous efficiency (percent) for type 0, or that of type 9 at 15 km/s.
         vel: [float] Velocity (m/s).
         lv: [float] ln(vel/1000).
         lm: [float] ln(mass).
@@ -154,6 +176,21 @@ def nbLumEff(lum_eff_type, lum_eff, vel, lv, lm):
 
         # Proportional to the velocity above 25.4 km/s
         return np.exp(-1.4286 + lv + 0.347*np.tanh(0.38*lm))/100.0
+
+    # The velocity term of Revelle and Ceplecha (2001), scaled to lum_eff at 15 km/s
+    if lum_eff_type == 9:
+        return lum_eff/100.0*np.exp(nbRevelleCeplechaVelocity(vel) - nbRevelleCeplechaVelocity(15000.0))
+
+    # Borovicka et al. (2026), iron meteoroids
+    if lum_eff_type == 10:
+        if vel < 6000.0:
+            return 2.12*(vel/6000.0)**6/100.0
+        elif vel < 12000.0:
+            return 12.0*(vel/12000.0)**2.5/100.0
+        elif vel < 20000.0:
+            return vel/1000.0/100.0
+
+        return 20.0*(vel/20000.0)**0.5/100.0
 
     # Types 6 and 8 depend on the velocity only
     cf = 1500.0*10000000.0
@@ -1030,10 +1067,10 @@ def nbGrainEnd(path_eta, eta_kill, eta_s, m_s, v_s, K, sigma, v_kill, m_kill):
 
 @njit(cache=True)
 def nbGrainTracks(path_tab, eta_kill, v_kill, m_kill, lum_eff_type, lum_eff, g_m, g_n, g_eta, g_t, g_v, \
-    g_sigma, g_K, g_wa, g_wb, g_hd, g_vd, g_a0, n_base, a_t, a_sigma, a_kratio, env_t0, env_dt, env_l0, \
+    g_sigma, g_K, g_wa, g_wb, g_hd, g_vd, g_a0, n_base, a_t, a_sigma, a_K, env_t0, env_dt, env_l0, \
     env_v0, env_smin, k_end, m_stride, g0):
     """ Evaluate every grain group through the "A" fragmentation entries after its release, which set sigma
-        (if not NaN) and multiply K for every grain in flight. A grain is cut at the entry and goes on in a
+        and K (if not NaN) for every grain in flight. A grain is cut at the entry and goes on in a
         new closed form from its state.
 
     Arguments:
@@ -1049,7 +1086,7 @@ def nbGrainTracks(path_tab, eta_kill, v_kill, m_kill, lum_eff_type, lum_eff, g_m
         g_hd, g_vd: [ndarray] Drop of gravity (m) and its velocity (m/s) of the groups at their release.
         g_a0: [ndarray] Index of the first "A" entry of every group.
         n_base: [int] Least number of nodes of a grain.
-        a_t, a_sigma, a_kratio: [ndarray] Times of the "A" entries, their sigma, and their ratio of K.
+        a_t, a_sigma, a_K: [ndarray] Times of the "A" entries, their sigma, and the K of the grains.
         env_t0, env_dt: [float] Start (s) and spacing (s) of the envelope grid.
         env_l0, env_v0: [ndarray] Leading body (m) and its velocity (m/s) on the envelope grid.
         env_smin: [ndarray] Lowest leading body from a grid time on, while one flies (m).
@@ -1123,11 +1160,14 @@ def nbGrainTracks(path_tab, eta_kill, v_kill, m_kill, lum_eff_type, lum_eff, g_m
                 e2[:pos] = out_e[:pos]
                 out_ta, out_tb, out_e = ta2, tb2, e2
 
+            # A fraction of a grain does not lead
+            n_lead = env_l.shape[0] if g_n[i] >= 1 else 0
+
             # Evaluate the piece up to the next entry
             pos, cut, eta_c, t_c, m_c, v_c, hd_c, vd_c = nbGrainPiece(path_tab, eta_s, t_s, m_s, v_s, K, \
                 sigma, hd_s, vd_s, u_end, ratio, eta_s0, n_a, n_u, lum_eff_type, lum_eff, g_n[i], g_wa[i], \
-                g_wb[i], t_cut, out_ta, out_tb, out_e, pos, env_t0, env_dt, env_l, env_v, env_h, env_m, \
-                m_stride, env_smin, k_end, g0)
+                g_wb[i], t_cut, out_ta, out_tb, out_e, pos, env_t0, env_dt, env_l[:n_lead], \
+                env_v[:n_lead], env_h[:n_lead], env_m[:n_lead], m_stride, env_smin, k_end, g0)
 
             # Stop when the grains end before the next entry
             if not cut:
@@ -1137,8 +1177,9 @@ def nbGrainTracks(path_tab, eta_kill, v_kill, m_kill, lum_eff_type, lum_eff, g_m
             if not np.isnan(a_sigma[ev]):
                 sigma = a_sigma[ev]
 
-            # Scale K by the ratio of the entry
-            K = K*a_kratio[ev]
+            # New K when the entry changes the drag
+            if not np.isnan(a_K[ev]):
+                K = a_K[ev]
 
             # Next piece from the cut, up to the next entry
             eta_s, t_s, m_s, v_s, hd_s, vd_s = eta_c, t_c, m_c, v_c, hd_c, vd_c
@@ -2229,6 +2270,11 @@ def mainEvents(const):
             if getattr(entry, 'upward_only', False):
                 raise NotImplementedError("Fragmentation entries applied only upwards are not supported")
 
+            # Entries applied to the fragments of another entry are not supported
+            if getattr(entry, 'parent', None) is not None:
+                raise NotImplementedError("Fragmentation entries with a parent are not supported by the " \
+                    "alpha-beta engine")
+
             # Event at the entry height, in the order of the file
             ev.append((float(entry.height), i, 'entry', entry))
 
@@ -2492,6 +2538,11 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
                     erosion = entry.erosion_coeff
                     erosion_fixed = True
 
+                # New drag coefficient, with K scaled by its ratio
+                if entry.gamma is not None:
+                    K = K*(entry.gamma/gamma)
+                    gamma = entry.gamma
+
                 # Grain mass parameters of the entry, the old ones where not given
                 new_params = (entry.mass_index if entry.mass_index is not None else mass_params[0], \
                     entry.grain_mass_min if entry.grain_mass_min is not None else mass_params[1], \
@@ -2522,6 +2573,9 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
                     # Sigma of the fragments, that of the main body when not given
                     sig_c = sigmaOf(entry.sigma) if entry.sigma is not None else sigma
 
+                    # Drag coefficient of the fragments, that of the main body when not given
+                    gamma_c = entry.gamma if entry.gamma is not None else gamma
+
                     # EF fragments erode with the grain masses of the entry
                     if ft == 'EF':
                         er_c = entry.erosion_coeff if entry.erosion_coeff is not None else 0.0
@@ -2531,9 +2585,10 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
                         er_c, params_c = 0.0, mass_params
 
                     # Seed of the fragments at the state of the main body
-                    seeds.append({'eta': eta_s, 't': t_s, 'm': np.array([m_one]), 'v': v_s, 'K': K, \
-                        'sigma': sig_c, 'erosion': er_c, 'n': np.array([float(number)]), \
-                        'mass_params': params_c, 'ids': [('entry', id(entry))], 'gamma': gamma, \
+                    seeds.append({'eta': eta_s, 't': t_s, 'm': np.array([m_one]), 'v': v_s, \
+                        'K': K*(gamma_c/gamma), 'sigma': sig_c, 'erosion': er_c, \
+                        'n': np.array([float(number)]), 'mass_params': params_c, \
+                        'ids': [('entry', id(entry))], 'gamma': gamma_c, \
                         'a_from': len(a_events)})
 
             # Dust released at once
@@ -2548,28 +2603,29 @@ def mainChain(path, const, settings, n_main, n_epochs, g0, with_grains=True):
                     m_b, n_b = massBins(const, dust, massIndex(entry.mass_index), entry.grain_mass_min, \
                         entry.grain_mass_max, whole=True)
                     if len(m_b):
+                        # Drag coefficient of the dust, that of the main body when not given
+                        gamma_d = entry.gamma if entry.gamma is not None else gamma
+
                         # One grain group at the state of the main body
                         releases.append({'body': ('dust', id(entry)), 'a_from': len(a_events), \
                             'm_bins': m_b, 'counts': n_b, \
                             'eta': np.array([eta_s]), 't': np.array([t_s]), 'v': np.array([v_s]), \
                             'sigma': np.array([sigma]), 'wa': np.zeros(1), 'wb': np.zeros(1), \
-                            'K': np.array([gamma*shape*rho_grain**(-2/3.0)])})
+                            'K': np.array([gamma_d*shape*rho_grain**(-2/3.0)])})
 
             # A change of every fragment in flight
             elif ft == 'A':
-                ratio = 1.0
                 if entry.gamma is not None:
                     # New drag coefficient, with K scaled by its ratio
-                    ratio = entry.gamma/gamma
+                    K = K*(entry.gamma/gamma)
                     gamma = entry.gamma
-                    K = K*ratio
 
                 # New sigma of the main body
                 if entry.sigma is not None:
                     sigma = sigmaOf(entry.sigma)
 
-                # Keep the time, sigma and K ratio for the fragments in flight
-                a_events.append((t_s, None if entry.sigma is None else sigmaOf(entry.sigma), ratio))
+                # Keep the time, sigma and gamma for the fragments in flight
+                a_events.append((t_s, None if entry.sigma is None else sigmaOf(entry.sigma), entry.gamma))
 
         # A main body that the entries leave without mass ends here
         if m_s <= const.m_kill:
@@ -2696,10 +2752,11 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
 
         # The "A" entries at the start of the rows
         while (q['ev'] < len(later)) and (later[q['ev']][0] <= np.min(t_s)):
-            # Scale gamma and K by the drag change of the entry
-            _, sig_a, ratio = later[q['ev']]
-            q['gamma'] = q['gamma']*ratio
-            K = K*ratio
+            # New gamma when the entry gives one, with K scaled by its ratio
+            _, sig_a, gamma_a = later[q['ev']]
+            if gamma_a is not None:
+                K = K*(gamma_a/q['gamma'])
+                q['gamma'] = gamma_a
 
             # New sigma of every row when the entry gives one
             if sig_a is not None:
@@ -2794,9 +2851,10 @@ def propagateFragments(path, const, seed, a_events, settings, n_main, n_epochs, 
 
             # Rows cut at the entry take its change of gamma and K
             if at_event:
-                _, sig_a, ratio = later[q['ev']]
-                nxt['gamma'] = q['gamma']*ratio
-                nxt['K'] = nxt['K']*ratio
+                _, sig_a, gamma_a = later[q['ev']]
+                if gamma_a is not None:
+                    nxt['K'] = nxt['K']*(gamma_a/q['gamma'])
+                    nxt['gamma'] = gamma_a
 
                 # New sigma of the rows when the entry gives one
                 if sig_a is not None:
@@ -2943,16 +3001,26 @@ def grainGroups(const, releases, body_end, a_events):
 
         # What is left in the bins leaves where the body ends
         if end:
-            # The fraction of a grain left in every bin
-            cols['m'].append(m_bins)
-            cols['n'].append((cumulative[-1] - whole[-1])*mult)
-            cols['a_from'].append(np.full(len(m_bins), -1.0))
-            cols['complex'].append(np.full(len(m_bins), cx))
+            # Whole grains of what is left in every bin, the fractions moved to the next smaller bin
+            n_left = (cumulative[-1] - whole[-1])*mult
+            left_mass = 0.0
+            for i, m_bin in enumerate(m_bins):
+                n_bin = n_left[i] + left_mass/m_bin
+                n_left[i] = np.floor(n_bin)
+                left_mass = (n_bin - n_left[i])*m_bin
+
+            # The rest after the smallest bin as a fraction of its grain
+            m_left = np.append(m_bins, m_bins[-1])
+            n_left = np.append(n_left, left_mass/m_bins[-1])
+            cols['m'].append(m_left)
+            cols['n'].append(n_left)
+            cols['a_from'].append(np.full(len(m_left), -1.0))
+            cols['complex'].append(np.full(len(m_left), cx))
 
             # Released at once at the body's end, with the last K
             for key, val in (('eta', end['eta']), ('t', end['t']), ('v', end['v']), ('sigma', end['sigma']), \
                 ('wa', 0.0), ('wb', 0.0), ('K', cat['K'][-1]), ('slope', 0.0)):
-                cols[key].append(np.full(len(m_bins), val))
+                cols[key].append(np.full(len(m_left), val))
 
         # Every bin of every epoch
         k = len(m_bins)
@@ -2997,13 +3065,14 @@ def trackGroups(path, const, g, a_events, env_t0, env_dt, env_l0, env_v0, env_sm
     # The "A" entries as arrays
     a_t = np.array([e[0] for e in a_events], dtype=np.float64)
     a_sigma = np.array([np.nan if e[1] is None else e[1] for e in a_events], dtype=np.float64)
-    a_ratio = np.array([e[2] for e in a_events], dtype=np.float64)
+    a_K = np.array([np.nan if e[2] is None else e[2]*const.shape_factor*rhoGrain(const)**(-2/3.0) \
+        for e in a_events], dtype=np.float64)
 
     # Evaluate the groups in the compiled kernel
     return nbGrainTracks(path.grain_tab, float(killColumn(path, const)), float(const.v_kill), \
         float(const.m_kill), int(const.lum_eff_type), float(const.lum_eff), g['m'], g['n'], g['eta'], \
         g['t'], g['v'], g['sigma'], g['K'], g['wa'], g['wb'], g['hd'], g['vd'], g['a0'], int(GRAIN_NODES), \
-        a_t, a_sigma, a_ratio, float(env_t0), float(env_dt), env_l0, env_v0, env_smin, int(k_end), \
+        a_t, a_sigma, a_K, float(env_t0), float(env_dt), env_l0, env_v0, env_smin, int(k_end), \
         int(m_stride), float(MetSimErosion.G0))
 
 
@@ -3329,7 +3398,7 @@ def simulate(const, settings, dt_out):
 def setRunConstants(const, info, path, t, mt, ml, mv, mm, main_h, alive):
     """ Set the values MetSim records in the constants during a run, which the post-processing of
         DynestyMetSim reads: the main body at the end of its first eroding step (velocity, mass, dynamic
-        pressure), its mass at the end of the first eroding step below erosion_height_change, the height
+        pressure), its mass at erosion_height_change, the height
         where it ends and the lowest height it reaches, the height of the disruption and the length of the
         run.
     """
@@ -3351,13 +3420,16 @@ def setRunConstants(const, info, path, t, mt, ml, mv, mm, main_h, alive):
             const.erosion_beg_mass = float(np.exp(np.interp(t_rec, mt, np.log(np.clip(mm, 1e-300, None)))))
             const.erosion_beg_dyn_press = float(np.interp(l_rec, path.l, path.rho)*const.erosion_beg_vel**2)
 
-            # The first eroding step below the change of the erosion
+            # Where the main body passes the change of the erosion
             h_c = const.erosion_height_change
             h_main = np.interp(ml, path.l, path.h_rep)
-            below = np.where((h_main <= h_c) & (mt > t_rec))[0]
-            if len(below):
-                # Mass of the main body at the end of that step
-                t_c = dt*np.floor(mt[below[0]]/dt + 1e-9) + dt
+            if np.min(h_main) <= h_c:
+                # At the change, or in the next step if it is above the first one
+                t_c = np.interp(-h_c, -h_main, mt)
+                if t_c <= t_rec:
+                    t_c = t_rec + dt
+
+                # Mass of the main body there
                 if (t_c <= mt[-1]) and (np.interp(t_c, mt, mm) > 0):
                     const.mass_at_erosion_change = float(np.exp(np.interp(t_c, mt, np.log(np.clip(mm, \
                         1e-300, None)))))

@@ -44,9 +44,9 @@ def testTheLineFitEndsAtTheSameLineFromDifferentStarts():
         assert result.success
         assert 3600*np.degrees(angleBetweenVectors(results[0].x[3:], result.x[3:])) < 0.05
 
-    # The costs differ by less than 1e-7 of the cost
+    # The costs differ by less than 1e-6 of the cost, which is the precision at which the fit stops
     costs = [result.fun for result in results]
-    assert max(costs) < min(costs)*(1 + 1e-7)
+    assert max(costs) < min(costs)*(1 + 1e-6)
 
 
 

@@ -507,8 +507,8 @@ def testLuminousEfficiencyAndAirDensityMatchMetSim():
     """
 
     # Every luminous efficiency type over meteor velocities and masses
-    for lum_eff_type in range(9):
-        for vel in (11000.0, 20000.0, 25371.0, 25373.0, 40000.0, 72000.0):
+    for lum_eff_type in range(11):
+        for vel in (5000.0, 11000.0, 20000.0, 25371.0, 25373.0, 40000.0, 72000.0):
             for mass in (1e-12, 1e-6, 1e-2, 10.0):
                 ref = luminousEfficiency(lum_eff_type, 0.7, vel, mass)
                 tau = nbLumEff(lum_eff_type, 0.7, vel, np.log(vel/1000.0), np.log(mass))
@@ -649,3 +649,59 @@ def testSmallReleaseKeepsTheShape():
             mass = np.interp(ref[body, 0], results[:, 0], results[:, 16])
             assert np.max(np.abs(mass/ref[body, 16] - 1)) < 1e-3, "{:s}, mu = {:g}: the release changes " \
                 "the ablation".format(frag_type, mu)
+
+
+
+def dragConstants():
+    """ Make the constants of the eroding meteoroid with a drag coefficient in fragmentation entries of every
+        type, so that the main body, the fragments and the dust have different ones until the A entry.
+
+    Return:
+        const: [Constants object] Constants of the meteoroid.
+    """
+
+    const = scenarioConstants('erosion')
+    const.fragmentation_on = True
+    const.fragmentation_entries = [ \
+        FragmentationEntry('F', 96000.0, 2, 20.0, None, 0.7, None, None, None, None), \
+        FragmentationEntry('EF', 95000.0, 1, 20.0, None, 1.3, 0.3e-6, 1e-8, 1e-7, 2.0), \
+        FragmentationEntry('M', 94000.0, None, None, None, 1.2, None, None, None, None), \
+        FragmentationEntry('D', 92000.0, None, 10.0, None, 0.6, None, 1e-8, 1e-7, 2.0), \
+        FragmentationEntry('A', 89000.0, None, None, None, 0.8, None, None, None, None)]
+
+    return const
+
+
+
+def testDragOfTheEntriesMatchesMetSim():
+    """ The drag coefficients of the fragmentation entries follow MetSim at 1 ms. """
+
+    checkAgainstMetSim('drag', 1.0, 0.02, 0.04, make=dragConstants)
+
+
+
+def testShapeChangeMatchesMetSim():
+    """ A body that keeps its cross-section follows MetSim at 1 ms through the erosion and the fragmentation
+        entries.
+    """
+
+    def _make():
+        const = scenarioConstants('entries')
+        const.shape_change_coeff = 0.0
+        return const
+
+    checkAgainstMetSim('cross-section kept', 1.0, 0.02, 0.04, make=_make)
+
+
+
+def testEntriesWithAParentAreRefused():
+    """ An entry applied to the fragments of another entry is refused, as the engine would apply it to the main
+        body.
+    """
+
+    const = scenarioConstants('entries')
+    const.fragmentation_entries[0].name = 'G'
+    const.fragmentation_entries[2].parent = 'G'
+
+    with pytest.raises(NotImplementedError, match='parent'):
+        runSimulation(const)

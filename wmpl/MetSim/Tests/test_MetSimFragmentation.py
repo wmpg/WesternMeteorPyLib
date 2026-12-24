@@ -7,6 +7,7 @@ The tests check that:
     - "EF" and "D" entries without a mass index take 2.0,
     - the count of active fragments stays right through a disruption,
     - the mass of an entry is limited to 100 %,
+    - small values of an entry are kept in the fragmentation file,
     - the fragmentations are performed again in every run with the same constants,
     - the constants can be saved after a run with the wake.
 
@@ -19,11 +20,12 @@ from __future__ import print_function, division, absolute_import
 import json
 import os
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 
 import wmpl.MetSim.MetSimErosion as MetSimErosion
-from wmpl.MetSim.GUI import FragmentationEntry, saveConstants
+from wmpl.MetSim.GUI import FragmentationContainer, FragmentationEntry, saveConstants
 
 
 
@@ -72,10 +74,13 @@ def runAndTrackGrains(const):
 
     def ablateAll(fragments, const, *args, **kwargs):
         results = ablate_all(fragments, const, *args, **kwargs)
-        for frag in fragments:
+
+        # Take also the grains which were made and ended within the step
+        for frag in fragments + results[0]:
             if frag.grain and (frag.id not in grains):
                 grains[frag.id] = (frag.m_init, frag.n_grains)
-        n_active.append((const.n_active, sum([frag.active for frag in fragments])))
+
+        n_active.append((const.n_active, sum([frag.active for frag in results[0]])))
         return results
 
     MetSimErosion.erodeIntoGrains = erodeIntoGrains
@@ -257,6 +262,24 @@ def testEntryMassIsLimitedTo100Percent():
 
 
 
+def testFileKeepsSmallValues():
+    """ Check that the fragmentation file does not round away a small mass, ablation coefficient or erosion
+        coefficient of an entry, which the fixed decimals of the file would show as zero.
+    """
+
+    entry = FragmentationEntry("EF", 90000.0, 1, 0.0004, 0.00002e-6, None, 3.2e-10, 1e-11, 5e-10, 2.0)
+
+    # Write the entry to the file and read it back
+    container = FragmentationContainer(SimpleNamespace(const=SimpleNamespace()), None)
+    container.loadFromString(entry.toString())
+    entry_read = container.fragmentation_entries[0]
+
+    assert np.isclose(entry_read.mass_percent, 0.0004, rtol=1e-6)
+    assert np.isclose(entry_read.sigma, 0.00002e-6, rtol=1e-6)
+    assert np.isclose(entry_read.erosion_coeff, 3.2e-10, rtol=1e-6)
+
+
+
 def testConstantsCanBeSavedAfterTheWake():
     """ Check that the wake does not change the PSF weights of the constants, so they can be saved. """
 
@@ -285,6 +308,7 @@ if __name__ == "__main__":
     testFragmentationsRunAgainInEveryRun()
     testActiveCountThroughDisruption()
     testEntryMassIsLimitedTo100Percent()
+    testFileKeepsSmallValues()
     testConstantsCanBeSavedAfterTheWake()
 
     print("All tests passed")

@@ -141,7 +141,8 @@ share_files += [iau_shower_table_npy, gmn_shower_table_npy]
 # Cython modules which will be compiled on setup
 cython_modules = [
     Extension('wmpl.MetSim.MetSimErosionCyTools', sources=['wmpl/MetSim/MetSimErosionCyTools.pyx'], \
-        include_dirs=[numpy.get_include()])
+        include_dirs=[numpy.get_include()]),
+    Extension('wmpl.Rebound.GeocentricDragCy', sources=['wmpl/Rebound/GeocentricDragCy.pyx'])
     ]
 
 

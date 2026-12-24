@@ -117,7 +117,7 @@ if __name__ == "__main__":
     arg_parser = addSolverOptions(arg_parser, skip_velpart=True)
 
     arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', \
-        help="Fixed part from the beginning of the meteor on which the initial velocity estimation using the sliding fit will start. Default is 0.4 (40 percent), but for noisier data this might be bumped up to 0.5.", \
+        help="Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. Only used with --disabledragfit. Default is 0.4, but for noisier data this might be bumped up to 0.5.", \
         type=float, default=0.4)
 
     arg_parser.add_argument('-w', '--walk', \
@@ -185,7 +185,7 @@ if __name__ == "__main__":
         max_toffset = cml_args.maxtoffset[0]
 
     velpart = None
-    if cml_args.velpart:
+    if cml_args.velpart is not None:
         velpart = cml_args.velpart
 
     vinitht = None

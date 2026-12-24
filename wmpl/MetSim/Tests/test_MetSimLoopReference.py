@@ -35,7 +35,8 @@ CONSTANTS_OUTPUTS = ['total_time', 'n_active', 'total_fragments', 'erosion_beg_v
 
 # Outputs of the fragmentation entries
 ENTRY_OUTPUTS = ['done', 'time', 'dyn_pressure', 'velocity', 'parent_mass', 'mass', 'final_mass', \
-    'main_time_data', 'main_luminosity', 'main_tau_over_lum', 'grains_time_data', 'grains_luminosity', \
+    'main_time_data', 'main_luminosity', 'main_tau_over_lum', 'main_motion_time_data', 'main_length_data', \
+    'main_frag_height_data', 'main_vel_data', 'main_mass_data', 'grains_time_data', 'grains_luminosity', \
     'grains_tau_over_lum']
 
 

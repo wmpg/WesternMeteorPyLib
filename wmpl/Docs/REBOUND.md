@@ -100,8 +100,10 @@ before any work is done, with the command that repairs it.
 
 **The trajectory pickle** (the positional argument). See [the trajectory manual](Trajectory.md) for how
 to produce one. The integration uses `traj.jdt_ref` as the starting epoch, `traj.state_vect_mini`,
-`traj.v_init` and `traj.radiant_eci_mini` as the starting state, `traj.traj_id` as the object name,
-and `traj.uncertainties` to draw the Monte Carlo clones.
+`traj.v_init` and `traj.radiant_eci_mini` as the starting state, with `traj.v_init` raised by the
+pre-atmospheric drag correction of the orbit (`dv_pre_atm`, if it was applied), `traj.traj_id` as the
+object name, and `traj.uncertainties` to draw the Monte Carlo clones. The correction is the same for every
+clone, as the covariance does not include its uncertainty.
 
 **The planetary ephemeris.** By default the local DE430 kernel at `wmpl/share/de430.bsp`, which the
 wmpl setup downloads. With `--horizons` the planet states come from the JPL Horizons web service

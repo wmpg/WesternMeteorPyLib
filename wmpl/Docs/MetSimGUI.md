@@ -1,0 +1,163 @@
+# Fitting a meteor by hand with the MetSim GUI
+
+**`wmpl.MetSim.GUI`** shows the light curve, the velocity and the lag of an observed meteor together with a
+simulation of the [erosion model](MetSim.md). You change the parameters until the simulation follows the
+observations. The saved fit can then be the start of a [nested-sampling fit](../Dynesty/README.md), which
+gives the uncertainties.
+
+This page lists the input files and the options, and how to go on from a manual fit. What the simulation
+computes is explained in [the MetSim ablation model](MetSim.md).
+
+## Table of Contents
+
+- [Quick start](#quick-start)
+- [Options](#options)
+- [Input files](#input-files)
+  - [Light curve file](#light-curve-file)
+  - [USG/CNEOS input file](#usgcneos-input-file)
+- [Making the fit](#making-the-fit)
+- [Saved files](#saved-files)
+- [From the manual fit to the uncertainties](#from-the-manual-fit-to-the-uncertainties)
+
+---
+
+## Quick start
+
+Open the trajectory file of the solver:
+
+```
+python -m wmpl.MetSim.GUI 20240313_080411_trajectory.pickle
+```
+
+Open it again later with the saved fit:
+
+```
+python -m wmpl.MetSim.GUI 20240313_080411_trajectory.pickle --load .
+```
+
+A fireball often has a separate light curve, as the cameras used for the trajectory are saturated:
+
+```
+python -m wmpl.MetSim.GUI 20240313_080411_trajectory.pickle --lc light_curve.csv --load .
+```
+
+## Options
+
+| Option | What it does |
+|---|---|
+| `TRAJ_PICKLE` | The trajectory file. With `--usg` it is the USG input file, and with `--all` the beginning of the names of the folders. |
+| `-l`, `--load` | Loads a saved fit (JSON). `--load .` takes the file ending with `sim_fit.json` next to the trajectory. |
+| `-c`, `--lc` | Adds a light curve from a CSV file, see [below](#light-curve-file). |
+| `-e`, `--ecsv` | Adds observations from ECSV files. Wildcards can be used, e.g. `/path/*.ecsv`. |
+| `-m`, `--met` | Adds the magnitudes or the lag from a METAL or mirfit `.met` file. |
+| `-w`, `--wid` | Loads mirfit `wid` files with the wake. Wildcards can be used, e.g. `/path/wid*.txt`. |
+| `-a`, `--all` | Finds the trajectory, ECSV, METAL `.met` and `wid` files by itself. For data in `20200526_012345_mir` and `20200526_012345_met`, give `/path/20200526_012345 --all`. |
+| `--usg` | Opens a [USG/CNEOS input file](#usgcneos-input-file) instead of a trajectory. |
+| `--refitatm` | Fits the air density of an old saved fit again, instead of using the saved one. |
+
+Run `python -m wmpl.MetSim.GUI --help` for the options of the atmosphere model.
+
+## Input files
+
+### Light curve file
+
+A CSV file with the time (s), the height (km) and the absolute magnitude of every point. Every station starts
+with a `# Station:` line, and the other lines which start with `#` are comments:
+
+```
+# Station: XX0001
+# Time (s), Height (km), Abs Magnitude
+0.5672, 102.400, -8.021
+0.6006, 101.217, -8.036
+0.6339, 100.035, -8.142
+# Station: XX0002
+0.7007,  97.670, -8.703
+0.7340,  96.488, -8.788
+0.7674,  95.305, -9.084
+```
+
+All three values are needed in every line. The heights are used to compare the points with the simulation. The same file is used by the nested sampling with its `--lc`
+option.
+
+### USG/CNEOS input file
+
+Fireballs seen by US government sensors have a light curve, but only one speed and one reference point. They
+are given in a text file, which is read as a Python module (the intensities here are only an example):
+
+```python
+# Time (UTC) and location of the peak brightness
+time = "2019-06-22 21:25:47"
+lat = 14.9
+lon = -66.2
+
+# Height at the peak brightness (km)
+ht = 25.0
+
+# Radiant: azimuth (+E of due N, deg) and entry angle (above the horizon, deg)
+azimuth = 109.7
+entry_angle = 27.9
+
+# Speed (km/s)
+v = 16.5
+
+# Power of a zero-magnitude meteor (W)
+P_0m_bolo = 3030
+
+# Time (s), intensity (W/ster)
+usg_intensity_data = [
+(-0.033, 1.25e+12),
+( 0.000, 1.48e+12),
+( 0.033, 1.31e+12)]
+
+# Other light curves with the same time base (optional): time (s), absolute magnitude
+additional_lcs = {}
+additional_lcs["GLM"] = [
+(-0.033, -23.9),
+( 0.000, -24.3)]
+```
+
+The magnitude is computed from the intensity `I` as `-2.5*log10(I/248)`, and the time is counted from the peak.
+**The heights of the points are not measured.** They are computed from the height at the peak with a constant
+speed, so they are too low after the fireball starts to slow down. The lag and the deceleration are not known
+either, and the GUI shows them as zero.
+
+The [nested sampling](../Dynesty/README.md#usgcneos-fireballs) reads the same file with its `--usg` option. It
+compares the light curve in time and not at these heights, so it is not affected by the constant speed.
+
+As the file is run as Python code, only open files you trust.
+
+## Making the fit
+
+1. Set the mass, the speed, the bulk density and the ablation coefficient, and click `Run simulation`.
+2. Compare the light curve, the velocity and the lag with the observations. `Fit time offset t0` fits the time
+   at which the simulation passes the first observed point.
+3. Turn on the erosion if the meteoroid sheds grains, and add a fragmentation file if it breaks up. The types
+   of its entries are listed in [Fragmentation entries](MetSim.md#fragmentation-entries).
+   The erosion and the fragmentation happen exactly at the given heights, so also small changes of a height
+   change the simulation.
+4. `Auto fit refinement` improves a fit which is already close. It finds the best values, but not their
+   uncertainties.
+
+## Saved files
+
+The files are saved in the folder of the trajectory:
+
+| File | Content |
+|---|---|
+| `*_sim_fit.json` | The parameters, saved by `Save fit parameters`. The same file is overwritten every time, so copy it to keep more than one fit. |
+| `*_sim_fit_latest.json` | The parameters of the last simulation, saved by itself after every run. `--load .` does not take this file. |
+| `metsim_fragmentation.txt` | The fragmentation entries. The lines after `#` are comments and results of the last run. |
+| `metsim_results.csv` | The last simulation: time, height, length, velocity, magnitudes and masses. |
+
+## From the manual fit to the uncertainties
+
+A manual fit gives one solution, but not how well the parameters are known. Start a
+[nested-sampling fit](../Dynesty/README.md#step-by-step-from-a-manual-fit-to-the-uncertainties) from the saved
+JSON file:
+
+```
+python -m wmpl.Dynesty.DynestyMetSim 20240313_080411_trajectory.pickle --output_dir results \
+    --metsim_json 20240313_080411_sim_fit.json --lc light_curve.csv --fit_params m_init,v_init,sigma
+```
+
+Its results are saved as JSON files too, which can be opened in the GUI with `--load`.

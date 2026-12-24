@@ -2,8 +2,8 @@
 
 **`wmpl.MetSim.MetSimErosion`** simulates a meteoroid entering the atmosphere: it slows down, loses mass,
 erodes into small grains, can break into fragments, and gives off light. It follows the erosion model of
-Borovička et al. (2007) as used in Vida et al. (2023). The MetSim GUI (`wmpl.MetSim.GUI`) and the
-nested-sampling fits (`wmpl.Dynesty`) both run it.
+Borovička et al. (2007) as used in Vida et al. (2023). The [MetSim GUI](MetSimGUI.md) (`wmpl.MetSim.GUI`) and
+the [nested-sampling fits](../Dynesty/README.md) (`wmpl.Dynesty`) both run it.
 
 This page explains, in plain terms, what the simulation computes at every step, how the grains and the
 fragmentation entries work, and how the simulation was checked against an exact solution of the equations
@@ -49,6 +49,12 @@ dl/dt = v
   factor `A` and the bulk density `rho_m`. A larger `K` means more drag and more mass loss for a given mass.
 - `sigma` is the ablation coefficient, plus the erosion coefficient `eta` while the fragment erodes.
 - `rho_atm` is the air density at the height of the fragment.
+- The cross-section goes as `m^(2/3)`, so the fragments keep their shape. The shape change coefficient `mu`
+  (`shape_change_coeff` in the saved constants, 2/3 by default) changes this for the main fragment and the
+  fragments, down to 0, when the cross-section stays the same while the mass ablates. `K` is then multiplied by
+  `(m/m_s)^(mu - 2/3)`, where `m_s` is the mass of the fragment at its birth. A fragmentation entry which takes
+  mass from a fragment keeps the shape it has then, so `m_s` decreases in proportion to the mass. The grains keep
+  2/3. This `mu` is not the `mu` in the ionization below, which is the mean mass of an atom.
 - `z` is the local zenith angle of the path, and `g` the gravity at the height of the fragment.
 
 The light `I` and the ionization `q` come from the mass loss and from the slowing down by the air:
@@ -103,6 +109,19 @@ which would change the mass or the speed by more than 30 % is split into two hal
 until every piece resolves the motion, and the pieces get longer again once it does. Larger fragments are
 never split, as they change by much less than that in a step.
 
+The erosion starts and changes at given heights, and the fragmentation entries are applied at given heights.
+The step in which a fragment passes such a height is taken in parts: the first part ends a millimetre below
+the height, the change is made there, and the next part takes all fragments to the end of the step
+(`splitTimeStep()` in `MetSimErosion.py`). Without it, the change would be made at the end of the step, up to
+`v*dt` further along the path (75 m at 15 km/s and 5 ms). Moving the height by less than that could then change
+nothing, and moving it a little more would change the light curve in a jump, which a fit cannot follow.
+
+The results are still given once per step, at its end, so their times are equally spaced by `dt`. The light of
+a step taken in parts is the average of the parts. A fragment which ends in one of the parts, e.g. one that
+turns completely into dust, keeps the height and the length at which it ended. The time saved for a
+fragmentation entry is the exact time at which it was applied. If an entry is at the same height as the entry
+of its parent fragments, it is applied up to one step after it.
+
 The loop which takes every fragment through a step is written in Cython (`ablateAllCy()` in
 `MetSimErosionCyTools.pyx`, called by `ablateAll()` in `MetSimErosion.py`), and the fragments are a Cython
 class with typed fields, so that a step of a fragment runs without Python objects. The rare events, the
@@ -142,8 +161,30 @@ the bins are released as fragments that stand for a fraction of a grain. This wa
 - all of the eroded mass ends up in grains, and
 - the grains have the same masses whatever the time step.
 
+The grains eroded in a step leave the fragment all through it. They are released together in the middle of the
+step, with the motion which the fragment has there, and they ablate for the other half of the step. If they
+were released at the end of the step, all of their light would come late, by about a third of the step
+(`0.34*dt`, or 1.7 ms at 5 ms).
+
+| Eroding meteoroid | Error of the light curve at 5 ms, released at the end | Released in the middle |
+|---|---|---|
+| 2e-5 kg at 40 km/s | 0.07 mag | 0.001 mag |
+| 2e-5 kg at 65 km/s | 0.10 mag | 0.001 mag |
+| 100 kg at 15 km/s | 0.02 mag | below 0.001 mag |
+
+The errors are the 95th percentiles of the difference from a simulation with a step of 0.2 ms (0.5 ms for the
+100 kg meteoroid), averaged over frames of 20 ms, for the part of the light curve within 4 mag of the peak. A
+disruption by the dynamic pressure (`disruption_on`) still happens at the end of a step, one to two steps after
+the pressure exceeds the strength.
+
 A fragment which ends because it is too slow (`v_kill`), too low (`h_kill`) or too far (`len_kill`) does not
-release them, as grains with its speed and height would end in their first step.
+release the grains of its last step, as grains with its speed and height would end soon after.
+
+The wake (`compute_wake`) has the light of all fragments which shine in the step, also of the grains which are
+released or end in it, so the light of the wake adds up to the light curve. As the luminosity is the average
+over the step, the fragments are placed where they were in the middle of it. This works for meteors, but very
+fine grains (below about 1e-9 kg) of a fireball below 45 km slow down and end within one step. Their wake needs
+a smaller step.
 
 The figure shows it for a 1e-7 kg meteoroid. On the left, the share of the eroded mass that goes into
 grains of each mass, at a 5 ms and a 0.5 ms step. If every step rounds the number of grains in a bin down
@@ -159,11 +200,11 @@ The fragmentation file of the GUI lists events at given heights:
 
 | Type | What it does |
 |---|---|
-| `M` | Changes the main fragment: ablation coefficient, erosion coefficient, grain masses, mass index. The erosion coefficient of the entry is kept from its height down; the height-dependent erosion coefficient (`erosion_height_change`) no longer applies to the main fragment after that. |
+| `M` | Changes the main fragment: ablation coefficient, Gamma, erosion coefficient, grain masses, mass index. The erosion coefficient of the entry is kept from its height down; the height-dependent erosion coefficient (`erosion_height_change`) no longer applies to the main fragment after that. |
 | `A` | Changes the ablation coefficient and Gamma of all fragments. |
-| `F` | Splits off single-body fragments with a percentage of the mass of the main fragment, at most 100 %. |
-| `EF` | Splits off eroding fragments. The mass index is 2.0 if none is given. |
-| `D` | Releases dust grains with a percentage of the mass. The mass index is 2.0 if none is given. |
+| `F` | Splits off single-body fragments with a percentage of the mass of the main fragment, at most 100 %. A Gamma given in the entry is the drag coefficient of the new fragments. |
+| `EF` | Splits off eroding fragments. The mass index is 2.0 if none is given. A Gamma given in the entry is the drag coefficient of the new fragments and of their grains. |
+| `D` | Releases dust grains with a percentage of the mass. The mass index is 2.0 if none is given. A Gamma given in the entry is the drag coefficient of the grains. |
 
 The figure shows an `M` entry at 95 km that sets the erosion coefficient to 0.6 s^2/km^2. The new
 coefficient must stay below 95 km (left, blue), and it changes the light curve (middle). On the right, the
@@ -171,6 +212,29 @@ count of active fragments, which ends the simulation when it reaches zero, must 
 are really active, also after a disruption.
 
 ![Fragmentation entries and the count of active fragments](figures/MetSim_fragmentation.png)
+
+The fragments made by an `F` or `EF` entry with a name can break again. An `M`, `F`, `EF` or `D` entry with
+that name as its parent is applied to each of these fragments, instead of the main fragment, when the fragment
+passes the height of the entry, and its mass percentage is of that fragment. An `M` entry with an erosion
+coefficient also starts the erosion of the fragments of an `F` entry. An `A` entry changes all fragments, so it
+cannot have a parent. This writes a fragmentation cascade like that of the semi-empirical model of Borovička
+et al. (2013, 2020), in which groups of fragments made high up break into dust further down. Their model of
+the Košice fall (Borovička et al. 2013, MAPS 48, 1757, Table 5) needs this: 1300 of its 3500 kg go into groups
+of 5 and 10 kg fragments at 55 km, which break at 34-37 km. Without them breaking, the 190 fragments would
+reach the ground as 3 and 6 kg meteorites.
+
+The names and the parents are two optional columns of the fragmentation file, `Name` and `Parent`, after the
+mass index. The GUI only writes them if an entry uses them, because older versions of WMPL cannot read a file
+with these columns, and would write it back without its entries.
+
+With "Show individual fragments" checked in the GUI, a run also keeps the light, the motion and the mass of
+the fragments of every entry. Each `F` and `EF` entry has its own color in the magnitude, velocity and lag
+plots, and in the plots of the mass loss and of the luminous efficiency. The label at the end of a line is the
+name of the fragments, or the type and the number of the entry (e.g. `EF2` for the second `EF` entry) if it has
+no name. The grains and the dust are dashed, in the color of the fragments they come from, and red if they come
+from the main fragment. A star on the light curve marks where fragments with a name break again. If an entry
+makes several fragments, the light is that of all of them, and the velocity, the lag and the mass are those of
+the leading one.
 
 ## Checks against an exact solution
 
@@ -203,9 +267,10 @@ eroding CAMO meteors changed a lot with the time step: the end height by up to 2
 light-curve residuals of two Orionids went from 0.15 and 0.26 mag to 1.9 and 1.5 mag. The lag at the end of
 a US fireball of 2025 moved by 1.2 km. These fits had been tuned, without anyone knowing, to the numerical
 error of the time step. With the coupled steps and the grain bins (blue), the largest changes are 0.14 km
-in the end height and 0.13 mag in the RMS of the residuals, 15 times smaller. What is left comes from things
+in the end height and 0.13 mag in the RMS of the residuals, 15 times smaller. What was left came from things
 which happen at the end of a step: the start of the erosion, a fragmentation entry, or the end of a
-fragment. The largest change left in the lag, 0.3 km for the CAMO Lyrid, is of that kind: once the main
+fragment. The first two now happen at their heights (see [Stepping through time](#stepping-through-time)).
+The largest change left in the lag, 0.3 km for the CAMO Lyrid, is of that kind: once the main
 fragment is gone, the leading fragment is the leading grain, and the step in which it ends sets where the
 lag stops (at 75 % of the path the two steps agree to 0.3 m).
 
@@ -230,8 +295,19 @@ for meteors and fireballs, and the grains do not depend on it, so a smaller step
 Use a larger step only for long, slow events such as earthgrazers, and check the result once with a step
 10 times smaller.
 
-The erosion starts at the end of the step in which the fragment passes `erosion_height_start`, so the start
-can be late by up to `v*dt`, which is under a kilometre.
+The start and the change of the erosion and the fragmentation entries do not depend on the step, as they are
+made at their heights. The end of a fragment is still at the end of a step, up to `v*dt` further along the
+path, and the disruption at a dynamic pressure (`compressive_strength`) one to two steps after the pressure
+exceeds the strength.
+
+The light of a step is its average over the step, but it is given at the height at the end of the step, so a
+light curve against height is `v*cos(z)*dt/2` too low, e.g. 110 m at 60 km/s, 45 degrees and 5 ms. The
+nested-sampling fits do not have this offset where the exposure of the camera is longer than the step, as the
+light is averaged over the time of every frame.
+
+A flare which is shorter than a few steps, e.g. of fine dust, needs a smaller step. Its light is averaged over
+every step, so its peak changes with the time at which the flare starts within a step, by up to 0.2 mag for a
+flare as short as one step. The total light of the flare does not change.
 
 ## Limits of the model
 

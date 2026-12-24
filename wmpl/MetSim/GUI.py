@@ -3,6 +3,7 @@
 
 import os
 import sys
+import types
 import copy
 import argparse
 import time
@@ -38,6 +39,7 @@ from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensity, atmDensPoly,
     msisModelName, setAtmosphere
 from wmpl.Utils.Math import mergeClosePoints, findClosestPoints, vectMag, vectNorm, lineFunc, meanAngle, \
     weightedMedian
+from wmpl.Utils.Misc import precisionText
 from wmpl.Utils.Physics import calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.Plotting import saveImage
@@ -61,6 +63,10 @@ LEGEND_TEXT_SIZE  = 8
 
 # Fragmentation file
 FRAG_FILE_NAME = "metsim_fragmentation.txt"
+
+# Colors of the fragments made by the fragmentation entries, and the line styles after all colors are used
+FRAGMENT_COLORS = ['#1b9e77', '#d95f02', '#7570b3', '#e7298a', '#66a61e', '#e6ab02', '#a6761d', '#0072b2']
+FRAGMENT_LINE_STYLES = ['solid', 'dashdot', (0, (1, 1))]
 
 # Simulation output file name
 SIM_RESULTS_CSV = "metsim_results.csv"
@@ -136,6 +142,11 @@ class SimulationResults(object):
                     frag_entry.main_tau = np.array(frag_entry.main_tau_over_lum)\
                                             /np.array(frag_entry.main_luminosity)
 
+                    # Convert the motion and the mass of the leading fragment to arrays
+                    for name in ('time', 'motion_time', 'length', 'frag_height', 'vel', 'mass'):
+                        setattr(frag_entry, 'main_' + name + '_data', \
+                            np.array(getattr(frag_entry, 'main_' + name + '_data')))
+
 
                 # Compute values for the grains
                 if len(frag_entry.grains_time_data):
@@ -177,6 +188,13 @@ class SimulationResults(object):
                 setattr(self, name + '_length_arr', getattr(self, name + '_length_arr') \
                     + self.v_rotation*self.time_arr)
                 setattr(self, name + '_vel_arr', getattr(self, name + '_vel_arr') + self.v_rotation)
+
+            # Do the same for the fragments of the fragmentation entries
+            for frag_entry in self.const.fragmentation_entries:
+                if len(frag_entry.main_height_data):
+                    frag_entry.main_length_data = frag_entry.main_length_data \
+                        + self.v_rotation*frag_entry.main_motion_time_data
+                    frag_entry.main_vel_data = frag_entry.main_vel_data + self.v_rotation
 
 
     def writeCSV(self, dir_path, file_name):
@@ -503,7 +521,7 @@ class LightCurveContainer(object):
                     time_data = []
                     height_data = []
                     abs_mag_data = []
-                    current_station = line.strip(station_label).strip().replace(',', '')
+                    current_station = line[len(station_label):].strip().replace(',', '')
 
                     continue
 
@@ -591,11 +609,15 @@ class WakeContainter(object):
 
 class FragmentationEntry(object):
     def __init__(self, frag_type, height, number, mass_percent, sigma, gamma, erosion_coeff, grain_mass_min, \
-        grain_mass_max, mass_index, normalize_units=False, upward_only=None):
+        grain_mass_max, mass_index, normalize_units=False, upward_only=None, name=None, parent=None):
         """ A container for every fragmentation entry. 
 
         normalize_units: [bool] Convert the units of sigma and erosion coeff from s^2 km^-2 to s^2 m^-2,
             and convert the height to meters from km.
+        name: [str] Name of the fragments made by this entry, which the entries with this name as the parent
+            fragment again. None by default.
+        parent: [str] Name of the fragments this entry is applied to, instead of the main fragment. None by
+            default.
         """
 
         norm = 0.0
@@ -690,6 +712,16 @@ class FragmentationEntry(object):
             else:
                 self.mass_index = None
 
+        # Name of the fragments made by this entry
+        self.name = None
+        if (name is not None) and len(str(name).strip()):
+            self.name = str(name).strip()
+
+        # Name of the fragments this entry is applied to, None for the main fragment
+        self.parent = None
+        if (parent is not None) and len(str(parent).strip()):
+            self.parent = str(parent).strip()
+
         ### ###
 
 
@@ -742,6 +774,14 @@ class FragmentationEntry(object):
         # Absolute magnitude (will be computed after the simulation)
         self.main_abs_mag = []
 
+        # Time, length, height, speed and mass of the leading fragment of the entry, at the end of the time
+        #   step or when the fragment ended within it
+        self.main_motion_time_data = []
+        self.main_length_data = []
+        self.main_frag_height_data = []
+        self.main_vel_data = []
+        self.main_mass_data = []
+
         # Luminous efficiency of the main parent divided by luminosity
         self.main_tau_over_lum = []
 
@@ -769,8 +809,19 @@ class FragmentationEntry(object):
 
 
 
-    def toString(self):
-        """ Convert the entry to a string that can be written to a text file. """
+    def toString(self, write_parent=None):
+        """ Convert the entry to a string that can be written to a text file.
+
+        Keyword arguments:
+            write_parent: [bool] Write the columns with the name and the parent. None by default, in which case
+                they are only written if the entry has a name or a parent.
+
+        Return:
+            [str] The line of the fragmentation file.
+        """
+
+        if write_parent is None:
+            write_parent = (self.name is not None) or (self.parent is not None)
 
         line_entries = []
 
@@ -792,12 +843,12 @@ class FragmentationEntry(object):
             line_entries.append(6*" ")
 
         if self.mass_percent is not None:
-            line_entries.append("{:8.3f}".format(self.mass_percent))
+            line_entries.append("{:>8s}".format(precisionText(self.mass_percent, "{:.3f}")))
         else:
             line_entries.append(8*" ")
 
         if self.sigma is not None:
-            line_entries.append("{:14.4f}".format(1e6*self.sigma))
+            line_entries.append("{:>14s}".format(precisionText(1e6*self.sigma, "{:.4f}")))
         else:
             line_entries.append(14*" ")
 
@@ -807,7 +858,7 @@ class FragmentationEntry(object):
             line_entries.append(5*" ")
 
         if self.erosion_coeff is not None:
-            line_entries.append("{:13.4f}".format(1e6*self.erosion_coeff))
+            line_entries.append("{:>13s}".format(precisionText(1e6*self.erosion_coeff, "{:.4f}")))
         else:
             line_entries.append(13*" ")
 
@@ -825,6 +876,19 @@ class FragmentationEntry(object):
             line_entries.append("{:5.2f}".format(self.mass_index))
         else:
             line_entries.append(5*" ")
+
+        # Add the name and the parent
+        if write_parent:
+
+            if self.name is not None:
+                line_entries.append("{:>6s}".format(self.name))
+            else:
+                line_entries.append(6*" ")
+
+            if self.parent is not None:
+                line_entries.append("{:>6s}".format(self.parent))
+            else:
+                line_entries.append(6*" ")
 
 
         # Join the entries to one string
@@ -941,16 +1005,34 @@ class FragmentationContainer(object):
 
             entries = line.split(',')
 
-            # There need to be exactly 10 entries for every fragmentation
-            if len(entries) != 10:
+            # There need to be 10 entries for every fragmentation, which the name and the parent can follow
+            if len(entries) not in [10, 11, 12]:
                 print("ERROR! Cannot read fragmentation line:")
                 print(line)
                 continue
 
+            # Take the name and the parent if given
+            name, parent = (entries[10:] + [None, None])[:2]
+
             # Create a new fragmentation entry
-            frag_entry = FragmentationEntry(*entries, normalize_units=True)
+            frag_entry = FragmentationEntry(*entries[:10], normalize_units=True, name=name, parent=parent)
+
+            # An A entry changes all fragments, so it cannot be applied only to the fragments of a parent
+            if (frag_entry.frag_type == "A") and (frag_entry.parent is not None):
+                print("ERROR! An A entry changes all fragments and cannot have a parent, so it is skipped:")
+                print(line)
+                continue
 
             self.fragmentation_entries.append(frag_entry)
+
+        # An entry with a parent is applied to the fragments of the F or EF entry of that name
+        names = [frag_entry.name for frag_entry in self.fragmentation_entries \
+            if frag_entry.frag_type in ("F", "EF")]
+        for frag_entry in self.fragmentation_entries:
+            if (frag_entry.parent is not None) and (frag_entry.parent not in names):
+                print("WARNING! No F or EF entry has the name {:s}, the parent of this entry, which is not "\
+                    "applied:".format(frag_entry.parent))
+                print(frag_entry.toString())
 
 
         # Set the fragmentation entries to constants
@@ -972,6 +1054,11 @@ class FragmentationContainer(object):
     def toString(self):
         """ Convert the container to a string. """
 
+        # The columns with the name and the parent are only written if they are used, as versions of WMPL
+        #   without them cannot read such files
+        write_parent = any([(frag_entry.name is not None) or (frag_entry.parent is not None) \
+            for frag_entry in self.fragmentation_entries])
+
         # Write the header
         out_str  = ""
         out_str += """# MetSim fragmentation file.
@@ -980,24 +1067,42 @@ class FragmentationContainer(object):
 #   - *INIT - Initial parameters taken from the GUI. Ready only, cannot be set in this file.
 #   - M    - Main fragment - parameter change.
 #           - REQUIRED: Height.
-#           - Possible: Ablation coeff, Erosion coeff, Grain masses, Mass index.
+#           - Possible: Ablation coeff, Gamma, Erosion coeff, Grain masses, Mass index, Parent.
 #   - A    - All fragments - parameter change.
 #           - REQUIRED: Height.
 #           - Possible: Ablation coeff, Gamma.
 #   - F    - New single-body fragment.
 #           - REQUIRED: Height, Number, Mass (%).
-#           - Possible: Ablation coeff.
+#           - Possible: Ablation coeff, Gamma, Name, Parent.
 #   - EF   - New eroding fragment. A mass index of 2.0 will be assumed if not given.
 #           - REQUIRED: Height, Number, Mass (%), Erosion coeff, Grain masses.
-#           - Possible: Ablation coeff, Mass index.
+#           - Possible: Ablation coeff, Gamma, Mass index, Name, Parent.
 #   - D    - Dust release. Only the grain mass range needs to be specified. A mass index of 2.0 will be assumed if not given.
 #           - REQUIRED: Height, Mass (%), Grain MIN mass, Grain MAX mass.
-#           - Possible: Mass index.
+#           - Possible: Gamma, Mass index, Parent.
 # 
 # If the character "U" is added before the height (e.g. U92.500), the fragmentation will only be applied when the object is going up.
 # This feature is useful for modelling Earth grazers.
 #
-#                             INPUTS (leave unchanged fields empty)                                      #        OUTPUTS  (do not fill in!)                                  #
+# The fragments made by an F or EF entry with a Name are fragmented again by the entries with that name as the Parent.
+# Such an entry is applied to each of these fragments when it passes the height of the entry, and its Mass (%) is
+# of that fragment. The outputs of such an entry are those of one of these fragments.
+# The Name and the Parent are two optional columns after the Mass index, separated by commas. Older versions of WMPL
+# cannot read files with these columns.
+#
+"""
+
+        # Write the header of the table
+        if write_parent:
+            out_str += """#                             INPUTS (leave unchanged fields empty)                                                      #        OUTPUTS  (do not fill in!)                                  #
+# ---------------------------------------------------------------------------------------------------------------------- # ------------------------------------------------------------------ #
+# Type, Height (km), Number, Mass (%), Ablation coeff, Gamma, Erosion coeff, Grain MIN, Grain MAX, Mass , Name  , Parent #  Time (s),  Dyn press, Velocity, Parent mass, Mass (kg), Final mass #
+#     ,            ,       ,         , (s^2 km^-2)   ,      , (s^2 km^-2)  , mass (kg), mass (kg), index,       ,        #          ,  (kPa)   , (km/s)  , (kg)       ,          , (kg)       #
+#-----,------------,-------,---------,---------------,------,--------------,----------,----------,------,-------,--------#----------,----------,---------,------------,----------,----------- #
+"""
+
+        else:
+            out_str += """#                             INPUTS (leave unchanged fields empty)                                      #        OUTPUTS  (do not fill in!)                                  #
 # ------------------------------------------------------------------------------------------------------ # ------------------------------------------------------------------ #
 # Type, Height (km), Number, Mass (%), Ablation coeff, Gamma, Erosion coeff, Grain MIN, Grain MAX, Mass  #  Time (s),  Dyn press, Velocity, Parent mass, Mass (kg), Final mass #
 #     ,            ,       ,         , (s^2 km^-2)   ,      , (s^2 km^-2)  , mass (kg), mass (kg), index #          ,  (kPa)   , (km/s)  , (kg)       ,          , (kg)       #
@@ -1045,7 +1150,7 @@ class FragmentationContainer(object):
 
         # Write fragmentation entries
         for frag_entry in frag_entry_list:
-            out_str += frag_entry.toString() + "\n"
+            out_str += frag_entry.toString(write_parent=write_parent) + "\n"
 
 
         return out_str
@@ -1674,6 +1779,163 @@ def fitResidualsListArguments(params, *args, **kwargs):
 
 
 
+def fragmentPlotStyles(frag_entries):
+    """ Choose the color, the line style and the label of the fragments made by every F and EF entry, and give
+        the dust and the grains of the other entries the color of the fragments they are released from.
+
+    Arguments:
+        frag_entries: [list] FragmentationEntry objects.
+
+    Return:
+        [list] A tuple of the color, the line style and the label for every entry. The color of an entry of
+            the main fragment which does not make F or EF fragments is None. The label is the name of the
+            fragments, or the type and the number of the entry among the entries of its type if there is no
+            name, and None if the entry makes no fragments.
+    """
+
+    styles = []
+    n_fragments = 0
+    n_type = {'F': 0, 'EF': 0}
+
+    # Choose the styles of the fragments
+    for frag_entry in frag_entries:
+
+        if frag_entry.frag_type not in n_type:
+            styles.append((None, None, None))
+            continue
+
+        n_type[frag_entry.frag_type] += 1
+
+        label = getattr(frag_entry, 'name', None)
+        if label is None:
+            label = "{:s}{:d}".format(frag_entry.frag_type, n_type[frag_entry.frag_type])
+
+        # Change the line style after all colors are used
+        style_index = (n_fragments//len(FRAGMENT_COLORS))%len(FRAGMENT_LINE_STYLES)
+        styles.append((FRAGMENT_COLORS[n_fragments%len(FRAGMENT_COLORS)], FRAGMENT_LINE_STYLES[style_index], \
+            label))
+
+        n_fragments += 1
+
+
+    # Take the color of the parent for the entries which are applied to fragments and do not make new ones
+    for i, frag_entry in enumerate(frag_entries):
+
+        parent = getattr(frag_entry, 'parent', None)
+
+        if (styles[i][2] is None) and (parent is not None):
+            for frag_entry_parent, style in zip(frag_entries, styles):
+                if (style[2] is not None) and (getattr(frag_entry_parent, 'name', None) == parent):
+                    styles[i] = (style[0], None, None)
+                    break
+
+
+    return styles
+
+
+
+def plotFragments(ax, frag_entries, dataFunc, label=True):
+    """ Plot a line for the fragments of every F and EF entry, and write the label of the fragments at the end
+        of the line. The limits of the plot are not changed.
+
+    Arguments:
+        ax: [Axis object] Plot with the limits already set.
+        frag_entries: [list] FragmentationEntry objects from the simulation results.
+        dataFunc: [function] Returns arrays of X and Y values for the given entry.
+
+    Keyword arguments:
+        label: [bool] Write the labels. True by default.
+    """
+
+    x_lim, y_lim = ax.get_xlim(), ax.get_ylim()
+
+    for frag_entry, (color, line_style, frag_label) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
+
+        # Skip the entries which made no fragments
+        if (frag_label is None) or (not len(frag_entry.main_height_data)):
+            continue
+
+        x, y = dataFunc(frag_entry)
+        ax.plot(x, y, color=color, linestyle=line_style, linewidth=1, alpha=0.8)
+
+        # Write the label at the last point inside the plot
+        inside = (x > min(x_lim)) & (x < max(x_lim)) & (y > min(y_lim)) & (y < max(y_lim))
+        if label and np.any(inside):
+            index = np.where(inside)[0][-1]
+            ax.text(x[index], y[index], frag_label, color=color, size=LEGEND_TEXT_SIZE, va='top', \
+                clip_on=True)
+
+    ax.set_xlim(x_lim)
+    ax.set_ylim(y_lim)
+
+
+
+def plotFragmentGrains(ax, frag_entries, dataFunc):
+    """ Plot a dashed line for the grains of every fragmentation entry, in the color of the fragments they are
+        released from. The grains released from the main fragment are red. The limits of the plot are not
+        changed.
+
+    Arguments:
+        ax: [Axis object] Plot with the limits already set.
+        frag_entries: [list] FragmentationEntry objects from the simulation results.
+        dataFunc: [function] Returns arrays of X and Y values for the given entry.
+    """
+
+    x_lim, y_lim = ax.get_xlim(), ax.get_ylim()
+
+    for frag_entry, (color, _, _) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
+
+        if len(frag_entry.grains_height_data):
+            x, y = dataFunc(frag_entry)
+            ax.plot(x, y, color='red' if color is None else color, linestyle='dashed', linewidth=1, alpha=0.5)
+
+    ax.set_xlim(x_lim)
+    ax.set_ylim(y_lim)
+
+
+
+def plotLuminousEfficiency(ax, sr, ht_min, ht_max):
+    """ Plot the luminous efficiency of the simulation against height, of all light and separately of the main
+        fragment, the grains and the fragmentation entries.
+
+    Arguments:
+        ax: [Axis object] Plot.
+        sr: [SimulationResults object] Simulation results.
+        ht_min: [float] Lower limit of the plot (km).
+        ht_max: [float] Upper limit of the plot (km).
+    """
+
+    heights = sr.leading_frag_height_arr/1000
+
+    # Leave out the parts without light, where the efficiency is zero
+    tau_total, tau_main, tau_eroded = [np.where(tau > 0, 100*tau, np.nan) \
+        for tau in (sr.tau_total_arr, sr.tau_main_arr, sr.tau_eroded_arr)]
+
+    # Plot the efficiency of all light, weighted by the luminosity
+    ax.plot(tau_total, heights, color='k', alpha=0.5, label="Total")
+
+    # Plot the efficiency of the main fragment
+    ax.plot(tau_main, heights, color='blue', linestyle='solid', linewidth=1, alpha=0.5, label="Main")
+
+    # Plot the efficiency of the eroded and disrupted fragments, if there are any
+    if np.any(np.isfinite(tau_eroded)):
+        ax.plot(tau_eroded, heights, color='purple', linestyle='dashed', linewidth=1, alpha=0.5, \
+            label="Erosion")
+
+    ax.legend()
+
+    ax.set_ylabel("Height (km)")
+    ax.set_xlabel("Luminous efficiency (%)")
+    ax.set_ylim([ht_min, ht_max])
+
+    # Plot the luminous efficiencies of the fragments and the grains of every fragmentation entry
+    plotFragmentGrains(ax, sr.const.fragmentation_entries, \
+        lambda frag_entry: (100*frag_entry.grains_tau, frag_entry.grains_height_data/1000))
+    plotFragments(ax, sr.const.fragmentation_entries, \
+        lambda frag_entry: (100*frag_entry.main_tau, frag_entry.main_height_data/1000))
+
+
+
 def loadConstants(sim_fit_json):
     """ Load the simulation constants from a JSON file. 
         
@@ -1784,9 +2046,11 @@ def loadUSGInputFile(dir_path, usg_file):
     """ Load the USG input file into a trajectory. """
 
 
-    # Load the file data
+    # Load the file data into a new module, so that nothing is left from a file loaded before
     loader = importlib.machinery.SourceFileLoader('data', os.path.join(dir_path, usg_file))
-    data = loader.load_module()
+    data = types.ModuleType('data')
+    data.__file__ = loader.path
+    loader.exec_module(data)
 
     # Convert time from string to datetime
     try:
@@ -3124,6 +3388,9 @@ class MetSimGUI(QMainWindow):
         # Time at which the simulation passes the height of the first observed point (s)
         self.sim_time_offset = 0.0
 
+        # Text shown in each input box and the exact value behind it, see _writeBox()
+        self.input_box_values = {}
+
 
         ### ### ### ###
 
@@ -3556,7 +3823,7 @@ class MetSimGUI(QMainWindow):
 
         # Compute the photometric mass
         photom_mass = calcMass(np.array(time_arr), np.array(mag_arr), self.traj.orbit.v_avg_norot, \
-            tau=tau, P_0m=self.const.P_0m)
+            tau=tau, P_0m=self.const.P_0m, lum_eff=self.const.lum_eff)
 
         
         return radiated_energy, photom_mass
@@ -3574,36 +3841,36 @@ class MetSimGUI(QMainWindow):
         
         ### Simulation params ###
 
-        self.inputTimeStep.setText(str(const.dt))
-        self.inputHtInit.setText("{:.3f}".format(const.h_init/1000))
-        self.inputP0M.setText("{:d}".format(int(const.P_0m)))
-        self.inputMassKill.setText("{:.1e}".format(const.m_kill))
-        self.inputVelKill.setText("{:.3f}".format(const.v_kill/1000))
-        self.inputHtKill.setText("{:.3f}".format(const.h_kill/1000))
-        self.inputLenKill.setText("{:.1f}".format(const.len_kill/1000))
+        self._writeBox(self.inputTimeStep, const.dt, "{}")
+        self._writeBox(self.inputHtInit, const.h_init, "{:.3f}", unit=1000)
+        self._writeBox(self.inputP0M, const.P_0m, "{:d}")
+        self._writeBox(self.inputMassKill, const.m_kill, "{:.1e}")
+        self._writeBox(self.inputVelKill, const.v_kill, "{:.3f}", unit=1000)
+        self._writeBox(self.inputHtKill, const.h_kill, "{:.3f}", unit=1000)
+        self._writeBox(self.inputLenKill, const.len_kill, "{:.1f}", unit=1000)
 
         ### ###
 
 
         ### Meteoroid physical properties ###
 
-        self.inputRho.setText("{:d}".format(int(const.rho)))
-        self.inputRhoGrain.setText("{:d}".format(int(const.rho_grain)))
-        self.inputMassInit.setText("{:.2e}".format(const.m_init))
-        self.inputAblationCoeff.setText("{:.4f}".format(const.sigma*1e6))
-        self.inputVelInit.setText("{:.3f}".format(const.v_init/1000))
-        self.inputShapeFact.setText("{:.2f}".format(const.shape_factor))
-        self.inputGamma.setText("{:.2f}".format(const.gamma))
-        self.inputZenithAngle.setText("{:.3f}".format(np.degrees(const.zenith_angle)))
-        self.inputLumEff.setText("{:.2f}".format(const.lum_eff))
+        self._writeBox(self.inputRho, const.rho, "{:d}")
+        self._writeBox(self.inputRhoGrain, const.rho_grain, "{:d}")
+        self._writeBox(self.inputMassInit, const.m_init, "{:.2e}")
+        self._writeBox(self.inputAblationCoeff, const.sigma, "{:.4f}", unit=1e-6)
+        self._writeBox(self.inputVelInit, const.v_init, "{:.3f}", unit=1000)
+        self._writeBox(self.inputShapeFact, const.shape_factor, "{:.2f}")
+        self._writeBox(self.inputGamma, const.gamma, "{:.2f}")
+        self._writeBox(self.inputZenithAngle, const.zenith_angle, "{:.3f}", unit=np.radians(1.0))
+        self._writeBox(self.inputLumEff, const.lum_eff, "{:.2f}")
         
         # Block the signal so that showing the previous simulation does not change the current model
         self.lumEffComboBox.blockSignals(True)
         self.lumEffComboBox.setCurrentIndex(const.lum_eff_type)
         self.lumEffComboBox.blockSignals(False)
 
-        # Enable/disable the constant tau box (index 0 = constant tau)
-        self.inputLumEff.setDisabled(self.const.lum_eff_type != 0)
+        # Allow editing the constant or the type 9 reference efficiency
+        self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         ### ###
 
@@ -3621,8 +3888,8 @@ class MetSimGUI(QMainWindow):
                 wake_psf_str += ','
 
         self.inputWakePSF.setText(wake_psf_str)
-        self.inputWakeExt.setText("{:d}".format(int(const.wake_extension)))
-        self.inputWakePlotHt.setText("{:.3f}".format(self.wake_plot_ht/1000))
+        self._writeBox(self.inputWakeExt, const.wake_extension, "{:d}")
+        self._writeBox(self.inputWakePlotHt, self.wake_plot_ht, "{:.3f}", unit=1000)
 
         ### ###
 
@@ -3632,20 +3899,20 @@ class MetSimGUI(QMainWindow):
         self.checkBoxErosion.setChecked(const.erosion_on)
         self.checkBoxErosionRhoChange.setChecked(self.erosion_different_rho)
         self.checkBoxErosionAblationCoeffChange.setChecked(self.erosion_different_sigma)
-        self.inputErosionHtStart.setText("{:.3f}".format(const.erosion_height_start/1000))
-        self.inputBinsPer10m.setText("{:d}".format(const.erosion_bins_per_10mass))
-        self.inputErosionCoeff.setText("{:.3f}".format(const.erosion_coeff*1e6))
-        self.inputErosionHtChange.setText("{:.3f}".format(const.erosion_height_change/1000))
-        self.inputErosionCoeffChange.setText("{:.3f}".format(const.erosion_coeff_change*1e6))
-        self.inputErosionMassIndex.setText("{:.2f}".format(const.erosion_mass_index))
-        self.inputErosionMassMin.setText("{:.2e}".format(const.erosion_mass_min))
-        self.inputErosionMassMax.setText("{:.2e}".format(const.erosion_mass_max))
+        self._writeBox(self.inputErosionHtStart, const.erosion_height_start, "{:.3f}", unit=1000)
+        self._writeBox(self.inputBinsPer10m, const.erosion_bins_per_10mass, "{:d}")
+        self._writeBox(self.inputErosionCoeff, const.erosion_coeff, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputErosionHtChange, const.erosion_height_change, "{:.3f}", unit=1000)
+        self._writeBox(self.inputErosionCoeffChange, const.erosion_coeff_change, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputErosionMassIndex, const.erosion_mass_index, "{:.2f}")
+        self._writeBox(self.inputErosionMassMin, const.erosion_mass_min, "{:.2e}")
+        self._writeBox(self.inputErosionMassMax, const.erosion_mass_max, "{:.2e}")
         
         # Set the combo box for the grain model
         self.inputGrainModel.setCurrentIndex(0 if const.erosion_grain_distribution == 'powerlaw' else 1)
 
-        self.inputErosionRhoChange.setText("{:d}".format(int(const.erosion_rho_change)))
-        self.inputErosionAblationCoeffChange.setText("{:.4f}".format(const.erosion_sigma_change*1e6))
+        self._writeBox(self.inputErosionRhoChange, const.erosion_rho_change, "{:d}")
+        self._writeBox(self.inputErosionAblationCoeffChange, const.erosion_sigma_change, "{:.4f}", unit=1e-6)
 
         ### ###
 
@@ -3654,24 +3921,26 @@ class MetSimGUI(QMainWindow):
 
         self.checkBoxDisruption.setChecked(const.disruption_on)
         self.checkBoxDisruptionErosionCoeff.setChecked(self.disruption_different_erosion_coeff)
-        self.inputDisruptionErosionCoeff.setText("{:.3f}".format(const.disruption_erosion_coeff*1e6))
-        self.inputCompressiveStrength.setText("{:.1f}".format(const.compressive_strength/1000))
-        self.inputDisruptionMassGrainRatio.setText("{:.2f}".format(const.disruption_mass_grain_ratio*100))
-        self.inputDisruptionMassIndex.setText("{:.2f}".format(const.disruption_mass_index))
-        self.inputDisruptionMassMinRatio.setText("{:.2f}".format(const.disruption_mass_min_ratio*100))
-        self.inputDisruptionMassMaxRatio.setText("{:.2f}".format(const.disruption_mass_max_ratio*100))
+        self._writeBox(self.inputDisruptionErosionCoeff, const.disruption_erosion_coeff, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputCompressiveStrength, const.compressive_strength, "{:.1f}", unit=1000)
+        self._writeBox(self.inputDisruptionMassGrainRatio, const.disruption_mass_grain_ratio, "{:.2f}", \
+            unit=0.01)
+        self._writeBox(self.inputDisruptionMassIndex, const.disruption_mass_index, "{:.2f}")
+        self._writeBox(self.inputDisruptionMassMinRatio, const.disruption_mass_min_ratio, "{:.2f}", unit=0.01)
+        self._writeBox(self.inputDisruptionMassMaxRatio, const.disruption_mass_max_ratio, "{:.2f}", unit=0.01)
 
         ### ###
 
 
         ### Autofit parameters ###
 
-        self.inputAutoFitPSOIterations.setText("{:d}".format(self.pso_iterations))
-        self.inputAutoFitPSOParticles.setText("{:d}".format(self.pso_particles))
+        self._writeBox(self.inputAutoFitPSOIterations, self.pso_iterations, "{:d}")
+        self._writeBox(self.inputAutoFitPSOParticles, self.pso_particles, "{:d}")
 
-        self.inputAutoFitMagWeight.setText("{:.1f}".format(self.autofit_mag_weight))
-        self.inputAutoFitLagWeightHtChange.setText("{:.2f}".format(self.autofit_lag_weight_ht_change/1000))
-        self.inputAutoFitLagWeights.setText("{:.1f}, {:.2f}".format(*self.autofit_lag_weights))
+        self._writeBox(self.inputAutoFitMagWeight, self.autofit_mag_weight, "{:.1f}")
+        self._writeBox(self.inputAutoFitLagWeightHtChange, self.autofit_lag_weight_ht_change, "{:.2f}", \
+            unit=1000)
+        self._writeBox(self.inputAutoFitLagWeights, self.autofit_lag_weights, ["{:.1f}", "{:.2f}"])
 
         ### ###
 
@@ -3679,7 +3948,6 @@ class MetSimGUI(QMainWindow):
         ### Fragmentation parameters ###
         self.fragmentationGroup.setChecked(const.fragmentation_on)
         self.checkBoxFragmentationShowIndividualLCs.setChecked(const.fragmentation_show_individual_lcs)
-        self.checkBoxDisruptionErosionCoeff.setChecked(const.fragmentation_show_individual_lcs)
 
         ###
 
@@ -3694,10 +3962,11 @@ class MetSimGUI(QMainWindow):
         ### Radar measurements ###
 
         # Height of electron line density measurement
-        self.inputElectronDensityHt.setText("{:.3f}".format(self.const.electron_density_meas_ht/1000))
+        self._writeBox(self.inputElectronDensityHt, self.const.electron_density_meas_ht, "{:.3f}", \
+            unit=1000)
 
         # Electron line density measurement
-        self.inputElectronDensity.setText("{:.2e}".format(self.const.electron_density_meas_q))
+        self._writeBox(self.inputElectronDensity, self.const.electron_density_meas_q, "{:.2e}")
 
         ###
 
@@ -3742,8 +4011,8 @@ class MetSimGUI(QMainWindow):
         self.const.lum_eff_type = lum_eff_type
         _, photom_mass_new = self.calcPhotometricMass()
 
-        # Enable/disable the constant tau box (index 0 = constant tau)
-        self.inputLumEff.setDisabled(self.const.lum_eff_type != 0)
+        # Allow editing the constant or the type 9 reference efficiency
+        self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         # Rescale the initial mass, which does not change without photometry
         self.const.m_init *= photom_mass_new/photom_mass_old
@@ -3980,15 +4249,82 @@ class MetSimGUI(QMainWindow):
 
 
 
-    def _tryReadBox(self, input_box, value, value_type=float):
+    def _writeBox(self, input_box, value, text_format, unit=1.0):
+        """ Show a value in an input box and remember it, so _tryReadBox() returns the exact value instead of
+            the shown digits while the text is not edited.
+
+        Arguments:
+            input_box: [QLineEdit] The input box.
+            value: [float] The value in the units of the model, or a list of values.
+            text_format: [str] Format of the shown value, e.g. "{:.3f}", or a list of formats for a list of
+                values. Values which the format would round away are shown with more significant digits.
+
+        Keyword arguments:
+            unit: [float] Size of the unit the box shows the value in, in the units of the model, e.g. 1000
+                for km. 1.0 by default.
+        """
+
+        # Show integers truncated
+        if text_format == "{:d}":
+            text = text_format.format(int(value/unit))
+
+        # Show the values of a list separated by commas
+        elif isinstance(value, list):
+            text = ", ".join([precisionText(val/unit, val_format) for val, val_format \
+                in zip(value, text_format)])
+
+        else:
+            text = precisionText(value/unit, text_format)
+
+        input_box.setText(text)
+
+        # Remember the shown text and the exact value
+        self.input_box_values[input_box] = (text, copy.copy(value))
+
+
+
+    def _tryReadBox(self, input_box, value, value_type=float, unit=1.0):
+        """ Read the value of an input box. While the box shows the text written by _writeBox(), the exact
+            value is returned, otherwise the text is read as typed.
+
+        Arguments:
+            input_box: [QLineEdit] The input box.
+            value: [float] The value in the units of the model, kept if the text cannot be read.
+
+        Keyword arguments:
+            value_type: [function] Function which reads the value from the text. float by default.
+            unit: [float] Size of the unit the box shows the value in, in the units of the model, e.g. 1000
+                for km. 1.0 by default.
+
+        Return:
+            [float] The value in the units of the model.
+        """
+
+        text_written, value_written = self.input_box_values.get(input_box, (None, None))
+
+        # Return the exact value if the text was not edited
+        if input_box.text() == text_written:
+            return copy.copy(value_written)
+
         try:
-            value = value_type(input_box.text())
-        except:
+            value_read = value_type(input_box.text())
+
+            # Convert the value to the units of the model
+            if unit != 1.0:
+                value_read = unit*value_read
+
+            return value_read
+
+        except ValueError:
+
+            # Give the kept value in the units of the box
+            value_shown = value if (unit == 1.0) else value/unit
+
             msg = QMessageBox()
             msg.setIcon(QMessageBox.Critical)
             msg.setWindowTitle("Input parsing error")
             msg.setText("Error reading input box " + input_box.objectName())
-            msg.setInformativeText("Setting it back to: " + str(value))
+            msg.setInformativeText("Setting it back to: " + str(value_shown))
             msg.exec_()
 
         return value
@@ -4004,11 +4340,11 @@ class MetSimGUI(QMainWindow):
         self.const.dt = self._tryReadBox(self.inputTimeStep, self.const.dt)
         self.const.P_0m = self._tryReadBox(self.inputP0M, self.const.P_0m)
 
-        self.const.h_init   = 1000*self._tryReadBox(self.inputHtInit, self.const.h_init/1000)
+        self.const.h_init   = self._tryReadBox(self.inputHtInit, self.const.h_init, unit=1000)
         self.const.m_kill   = self._tryReadBox(self.inputMassKill, self.const.m_kill)
-        self.const.v_kill   = 1000*self._tryReadBox(self.inputVelKill, self.const.v_kill/1000)
-        self.const.h_kill   = 1000*self._tryReadBox(self.inputHtKill, self.const.h_kill/1000)
-        self.const.len_kill = 1000*self._tryReadBox(self.inputLenKill, self.const.len_kill/1000)
+        self.const.v_kill   = self._tryReadBox(self.inputVelKill, self.const.v_kill, unit=1000)
+        self.const.h_kill   = self._tryReadBox(self.inputHtKill, self.const.h_kill, unit=1000)
+        self.const.len_kill = self._tryReadBox(self.inputLenKill, self.const.len_kill, unit=1000)
 
         ### ###
 
@@ -4018,12 +4354,12 @@ class MetSimGUI(QMainWindow):
         self.const.rho = self._tryReadBox(self.inputRho, self.const.rho)
         self.const.rho_grain = self._tryReadBox(self.inputRhoGrain, self.const.rho_grain)
         self.const.m_init = self._tryReadBox(self.inputMassInit, self.const.m_init)
-        self.const.sigma = self._tryReadBox(self.inputAblationCoeff, self.const.sigma*1e6)/1e6
-        self.const.v_init = 1000*self._tryReadBox(self.inputVelInit, self.const.v_init/1000)
+        self.const.sigma = self._tryReadBox(self.inputAblationCoeff, self.const.sigma, unit=1e-6)
+        self.const.v_init = self._tryReadBox(self.inputVelInit, self.const.v_init, unit=1000)
         self.const.shape_factor = self._tryReadBox(self.inputShapeFact, self.const.shape_factor)
         self.const.gamma = self._tryReadBox(self.inputGamma, self.const.gamma)
-        self.const.zenith_angle = np.radians(self._tryReadBox(self.inputZenithAngle, \
-            np.degrees(self.const.zenith_angle)))
+        self.const.zenith_angle = self._tryReadBox(self.inputZenithAngle, self.const.zenith_angle, \
+            unit=np.radians(1.0))
 
         # If the bulk density is higher than the grain density, set the grain density to the bulk density
         if self.const.rho > self.const.rho_grain:
@@ -4081,22 +4417,23 @@ class MetSimGUI(QMainWindow):
 
         
         self.const.wake_extension = self._tryReadBox(self.inputWakeExt, self.const.wake_extension)
-        self.wake_plot_ht = 1000*self._tryReadBox(self.inputWakePlotHt, self.wake_plot_ht/1000)
+        self.wake_plot_ht = self._tryReadBox(self.inputWakePlotHt, self.wake_plot_ht, unit=1000)
 
         ### ###
 
 
         ### Erosion parameters ###
 
-        self.const.erosion_height_start = 1000*self._tryReadBox(self.inputErosionHtStart, \
-            self.const.erosion_height_start/1000)
+        self.const.erosion_height_start = self._tryReadBox(self.inputErosionHtStart, \
+            self.const.erosion_height_start, unit=1000)
         self.const.erosion_bins_per_10mass = int(self._tryReadBox(self.inputBinsPer10m, \
             self.const.erosion_bins_per_10mass))
-        self.const.erosion_coeff = self._tryReadBox(self.inputErosionCoeff, self.const.erosion_coeff*1e6)/1e6
-        self.const.erosion_height_change = 1000*self._tryReadBox(self.inputErosionHtChange, \
-            self.const.erosion_height_change/1000)
+        self.const.erosion_coeff = self._tryReadBox(self.inputErosionCoeff, self.const.erosion_coeff, \
+            unit=1e-6)
+        self.const.erosion_height_change = self._tryReadBox(self.inputErosionHtChange, \
+            self.const.erosion_height_change, unit=1000)
         self.const.erosion_coeff_change = self._tryReadBox(self.inputErosionCoeffChange, \
-            self.const.erosion_coeff_change*1e6)/1e6
+            self.const.erosion_coeff_change, unit=1e-6)
         self.const.erosion_mass_index = self._tryReadBox(self.inputErosionMassIndex, \
             self.const.erosion_mass_index)
         self.const.erosion_mass_min = self._tryReadBox(self.inputErosionMassMin, self.const.erosion_mass_min)
@@ -4126,7 +4463,7 @@ class MetSimGUI(QMainWindow):
         # If a different ablation coeff value after the change of erosion is used, read it
         if self.erosion_different_sigma:
             self.const.erosion_sigma_change = self._tryReadBox(self.inputErosionAblationCoeffChange, \
-                self.const.erosion_sigma_change*1e6)/1e6
+                self.const.erosion_sigma_change, unit=1e-6)
         else:
             # Otherwise, use the same bulk density value
             self.const.erosion_sigma_change = self.const.sigma
@@ -4137,26 +4474,26 @@ class MetSimGUI(QMainWindow):
 
         ### Disruption parameters ###
 
-        self.const.compressive_strength = 1000*self._tryReadBox(self.inputCompressiveStrength, \
-            self.const.compressive_strength/1000)
+        self.const.compressive_strength = self._tryReadBox(self.inputCompressiveStrength, \
+            self.const.compressive_strength, unit=1000)
 
         # If a different value for erosion coefficient after disruption should be used, read it
         if self.disruption_different_erosion_coeff:
             self.const.disruption_erosion_coeff = self._tryReadBox(self.inputDisruptionErosionCoeff, \
-                self.const.disruption_erosion_coeff*1e6)/1e6
+                self.const.disruption_erosion_coeff, unit=1e-6)
         else:
             # Otherwise, use the same value
             self.const.disruption_erosion_coeff = self.const.erosion_coeff
 
 
         self.const.disruption_mass_grain_ratio = self._tryReadBox(self.inputDisruptionMassGrainRatio, \
-            self.const.disruption_mass_grain_ratio*100)/100
+            self.const.disruption_mass_grain_ratio, unit=0.01)
         self.const.disruption_mass_index = self._tryReadBox(self.inputDisruptionMassIndex, \
             self.const.disruption_mass_index)
         self.const.disruption_mass_min_ratio = self._tryReadBox(self.inputDisruptionMassMinRatio, \
-            self.const.disruption_mass_min_ratio*100)/100
+            self.const.disruption_mass_min_ratio, unit=0.01)
         self.const.disruption_mass_max_ratio = self._tryReadBox(self.inputDisruptionMassMaxRatio, \
-            self.const.disruption_mass_max_ratio*100)/100
+            self.const.disruption_mass_max_ratio, unit=0.01)
 
         ### ###
 
@@ -4169,8 +4506,8 @@ class MetSimGUI(QMainWindow):
             value_type=int)
 
         self.autofit_mag_weight = self._tryReadBox(self.inputAutoFitMagWeight, self.autofit_mag_weight)
-        self.autofit_lag_weight_ht_change = 1000*self._tryReadBox(self.inputAutoFitLagWeightHtChange, \
-            self.autofit_lag_weight_ht_change/1000)
+        self.autofit_lag_weight_ht_change = self._tryReadBox(self.inputAutoFitLagWeightHtChange, \
+            self.autofit_lag_weight_ht_change, unit=1000)
         self.autofit_lag_weights = self._tryReadBox(self.inputAutoFitLagWeights, self.autofit_lag_weights, \
             value_type=lambda x: list(map(float, x.split(","))))
 
@@ -4180,8 +4517,8 @@ class MetSimGUI(QMainWindow):
         ### Radar measurements ###
 
         # Height of electron line density measurement
-        self.const.electron_density_meas_ht = 1000*self._tryReadBox(self.inputElectronDensityHt, \
-            self.const.electron_density_meas_ht/1000)
+        self.const.electron_density_meas_ht = self._tryReadBox(self.inputElectronDensityHt, \
+            self.const.electron_density_meas_ht, unit=1000)
 
         # Electron line density measurement
         self.const.electron_density_meas_q = self._tryReadBox(self.inputElectronDensity, \
@@ -4546,38 +4883,6 @@ class MetSimGUI(QMainWindow):
                     alpha=0.5)
 
 
-                # Plot magnitudes for every fragmentation entry
-                for frag_entry in sr.const.fragmentation_entries:
-
-                    # Plot magnitude of the main fragment in the fragmentation (not the grains)
-                    if len(frag_entry.main_height_data):
-
-                        # Choose the color of the main fragment depending on the fragmentation type
-                        if frag_entry.frag_type == "F":
-                            line_color = 'blue'
-                        elif frag_entry.frag_type == "EF":
-                            line_color = 'green'
-
-                        self.magnitudePlot.canvas.axes.plot(frag_entry.main_abs_mag, \
-                            frag_entry.main_height_data/1000, color=line_color, linestyle='dashed', \
-                            linewidth=1, alpha=0.5)
-
-
-                    # Plot magnitude of the grains
-                    if len(frag_entry.grains_height_data):
-
-                        # Eroding grains are purple, dust grains as red
-                        if frag_entry.frag_type == "EF":
-                            line_color = 'purple'
-                        elif frag_entry.frag_type == "D":
-                            line_color = 'red'
-
-                        self.magnitudePlot.canvas.axes.plot(frag_entry.grains_abs_mag, \
-                            frag_entry.grains_height_data/1000, color=line_color, linestyle='dashed', \
-                            linewidth=1, alpha=0.5)
-
-
-
 
         # Label for magnitude plot
         self.magnitudePlot.canvas.axes.set_ylabel('Height (km)')
@@ -4620,6 +4925,24 @@ class MetSimGUI(QMainWindow):
 
         self.magnitudePlot.canvas.axes.set_xlim([mag_brightest - 1, mag_faintest + 1])
         self.magnitudePlot.canvas.axes.invert_xaxis()
+
+        # Plot the light curves of the fragments and the grains of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+
+            frag_entries = sr.const.fragmentation_entries
+
+            plotFragmentGrains(self.magnitudePlot.canvas.axes, frag_entries, \
+                lambda frag_entry: (frag_entry.grains_abs_mag, frag_entry.grains_height_data/1000))
+            plotFragments(self.magnitudePlot.canvas.axes, frag_entries, \
+                lambda frag_entry: (frag_entry.main_abs_mag, frag_entry.main_height_data/1000))
+
+            # Mark on the total light curve where the fragments with a name break again
+            for frag_entry, (color, _, _) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
+                if (getattr(frag_entry, 'parent', None) is not None) and frag_entry.done:
+                    self.magnitudePlot.canvas.axes.plot( \
+                        np.interp(frag_entry.time, sr.time_arr, sr.abs_magnitude), \
+                        np.interp(frag_entry.time, sr.time_arr, sr.leading_frag_height_arr)/1000, \
+                        marker='*', markersize=8, linestyle='none', color=color)
 
         # Plot common features across all plots
         self.updateCommonPlotFeatures(self.magnitudePlot.canvas.axes, sr, plot_text=True)
@@ -4837,6 +5160,11 @@ class MetSimGUI(QMainWindow):
 
         self.velocityPlot.canvas.axes.set_ylim([self.plot_end_ht + END_HT_PAD, self.plot_beg_ht + BEG_HT_PAD])
         self.velocityPlot.canvas.axes.set_xlim([vel_min - 1, vel_max + 1])
+
+        # Plot the velocities of the fragments of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+            plotFragments(self.velocityPlot.canvas.axes, sr.const.fragmentation_entries, \
+                lambda frag_entry: (frag_entry.main_vel_data/1000, frag_entry.main_frag_height_data/1000))
 
         # Plot common features across all plots
         self.updateCommonPlotFeatures(self.velocityPlot.canvas.axes, sr)
@@ -5088,6 +5416,19 @@ class MetSimGUI(QMainWindow):
         # Set parameters for the lag plot
         lag_plot.set_ylim([self.plot_end_ht + END_HT_PAD, self.plot_beg_ht + BEG_HT_PAD])
         lag_plot.set_xlim([x_min, x_max])
+
+        # Plot the lags of the fragments of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+
+            def fragmentLag(frag_entry):
+                """ Compute the lag of the leading fragment of the entry as for the whole simulation. """
+
+                norm_time = frag_entry.main_motion_time_data - self.sim_time_beg + self.sim_time_offset
+                lag = frag_entry.main_length_data - self.sim_len_beg - self.sim_vel_beg*norm_time
+
+                return lag, frag_entry.main_frag_height_data/1000
+
+            plotFragments(lag_plot, sr.const.fragmentation_entries, fragmentLag)
 
         lag_plot.set_xlabel('Lag (m)')
         lag_plot.set_ylabel('Height (km)')
@@ -5916,6 +6257,14 @@ class MetSimGUI(QMainWindow):
 
             self.mpw.canvas.axes.set_xlim(xmin=1e-3)
 
+            # Plot the mass of one fragment of every fragmentation entry
+            if self.const.fragmentation_show_individual_lcs:
+                plotFragments(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
+                    lambda frag_entry: (dynamicPressure(lat_mean, lon_mean, \
+                        frag_entry.main_frag_height_data, self.traj.jdt_ref, \
+                        frag_entry.main_vel_data - sr.v_rotation, gamma=self.const.gamma)/1e6, \
+                        frag_entry.main_mass_data))
+
 
             self.mpw.canvas.axes.legend()
 
@@ -5949,76 +6298,9 @@ class MetSimGUI(QMainWindow):
 
 
         
-        # Plot the magnitude of the total tau
-        self.mpw.canvas.axes.plot(100*sr.tau_total_arr, sr.leading_frag_height_arr/1000, color='k', \
-            alpha=0.5, label="Total")
-
-        # Plot the magnitude of the initial/main fragment
-        self.mpw.canvas.axes.plot(100*sr.tau_main_arr, sr.leading_frag_height_arr/1000, color='blue', 
-            linestyle='solid', linewidth=1, alpha=0.5, label="Main")
-
-        # Plot the magnitude of the eroded and disrupted fragments
-        self.mpw.canvas.axes.plot(100*sr.tau_eroded_arr, sr.leading_frag_height_arr/1000, color='purple', \
-            linestyle='dashed', linewidth=1, alpha=0.5, label="Erosion")
-
-
-        # Plot magnitudes for every fragmentation entry
-        main_f_label = False
-        main_ef_label = False
-        grains_ef_label = False
-        grains_d_label = False
-
-        for frag_entry in self.const.fragmentation_entries:
-
-            label = None
-
-            # Plot magnitude of the main fragment in the fragmentation (not the grains)
-            if len(frag_entry.main_height_data):
-
-                # Choose the color of the main fragment depending on the fragmentation type
-                if frag_entry.frag_type == "F":
-                    line_color = 'blue'
-                    if not main_f_label:
-                        label = "Main F"
-                        main_f_label = True
-                        
-                elif frag_entry.frag_type == "EF":
-                    line_color = 'green'
-                    if not main_ef_label:
-                        label = "Main EF"
-                        main_ef_label = True
-
-                self.mpw.canvas.axes.plot(100*frag_entry.main_tau, frag_entry.main_height_data/1000, \
-                    color=line_color, linestyle='dashed', linewidth=1, alpha=0.5, label=label)
-
-
-            # Plot magnitude of the grains
-            if len(frag_entry.grains_height_data):
-
-                # Eroding grains are purple, dust grains as red
-                if frag_entry.frag_type == "EF":
-                    line_color = 'purple'
-                    if not grains_ef_label:
-                        label = "Grains EF"
-                        grains_ef_label = True
-
-                elif frag_entry.frag_type == "D":
-                    line_color = 'red'
-                    if not grains_d_label:
-                        label = "Grains D"
-                        grains_d_label = True
-
-                self.mpw.canvas.axes.plot(100*frag_entry.grains_tau, frag_entry.grains_height_data/1000, \
-                    color=line_color, linestyle='dashed', linewidth=1, alpha=0.5, label=label)
-
-
-        self.mpw.canvas.axes.legend()
-
-        self.mpw.canvas.axes.set_ylabel("Height (km)")
-        self.mpw.canvas.axes.set_xlabel("Luminous efficiency (%)")
-
-        self.mpw.canvas.axes.set_ylim([self.plot_end_ht + END_HT_PAD, \
-            self.plot_beg_ht + BEG_HT_PAD])
+        # Plot the efficiency in the range of heights of the other plots
+        plotLuminousEfficiency(self.mpw.canvas.axes, sr, self.plot_end_ht + END_HT_PAD, \
+            self.plot_beg_ht + BEG_HT_PAD)
 
         self.mpw.canvas.axes.grid()
 
@@ -6775,25 +7057,13 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('-c', '--lc', metavar='LIGHT_CURVE', \
         help="""Additional light curve given in a comma-separated CSV file. The beginning of every station \
-        entry should start with 'Station: Name', followed by the height in km and the absolute magnitude. E.g.
+        entry should start with '# Station: Name', followed by the time in s, the height in km and the \
+        absolute magnitude. E.g.
         # Station: XX0001
-        # Height (km), Abs Magnitude
-          102.3996248,  -8.021
-          101.2172498,  -8.036
-          100.0348748,  -8.142
-           98.8524998,  -8.607
-           97.6701248,  -8.703
-           96.4877498,  -8.788
-           95.3053748,  -9.084
-           94.1229998,  -9.399
-           92.9406248   -9.475
-           91.7582498,  -9.671
-           90.5758747,  -9.956
-           89.3934997, -10.061
-           88.2111247, -10.227
-           87.0287497, -10.412
-           85.8463747, -10.588
-           84.6639997, -10.763
+        # Time (s), Height (km), Abs Magnitude
+        0.5672, 102.3996248, -8.021
+        0.6006, 101.2172498, -8.036
+        0.6339, 100.0348748, -8.142
         """, type=str)
 
     arg_parser.add_argument('-w', '--wid', metavar='WID_FILES', \

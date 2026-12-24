@@ -22,10 +22,11 @@ import numpy as np
 from wmpl.Trajectory.Tests.SyntheticTrajectory import DragMeteor, GravityDragMeteor, JDT_REF, STATIONS, \
     observeMeteor, timingOffsets
 from wmpl.Trajectory.Trajectory import DragTimingFit, Trajectory, _MCTrajSolve, _updateDragMCResults, \
-    checkMCTrajectories, computeStationCoverage, findObservedWindows, plotDragTrajectory
+    checkMCTrajectories, computeStationCoverage, findObservedWindows, plotDragTrajectory, sampleMCVelocities
 from wmpl.Utils.DragFit import DragFit
 from wmpl.Utils.Math import angleBetweenVectors
-from wmpl.Utils.Physics import trajectoryLightCurve
+from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, ballisticCoeffMass, \
+    propagateSingleBodyAblation, trajectoryLightCurve
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.PlotCelestial import CelestialPlot
 from wmpl.Utils.SampleTrajectoryPositions import sampleTrajectory
@@ -421,12 +422,19 @@ def testReportSummaryPreAtmAndTerminalMassGating(tmp_path):
     assert tm_fall['mass_lo'] <= tm_fall['mass'] <= tm_fall['mass_hi']
     assert 0.05 < tm_fall['mass'] < 50.0
 
-    # Pre-atmospheric air-column correction is applied to orbit.v_inf and improves agreement with 14.5 km/s
+    # Pre-atmospheric air-column correction is applied to orbit.v_inf
     assert traj_fall.pre_atm_info is not None
     assert traj_fall.pre_atm_info['applied']
-    assert traj_fall.dv_pre_atm > 10.0
     assert abs(traj_fall.orbit.v_inf - (traj_fall.v_init + traj_fall.dv_pre_atm)) < 1e-6
-    assert abs(traj_fall.orbit.v_inf - 14500.0) < abs(traj_fall.v_init - 14500.0)
+
+    # The orbit needs the speed the meteor would have at the first point without the air, which includes
+    #   the gravity gain from the top of the simulation, so it is compared with the same meteor without drag
+    meteor_free = DragMeteor(14500.0, 120.0, 45.0, 0.0, 0.0, 5.8, 11.0, duration=6.0)
+    i_beg = np.searchsorted(meteor_fall.time, meteor_fall.t_vis_beg)
+    v_free_beg = np.interp(meteor_fall.length[i_beg], meteor_free.length, meteor_free.vel)
+    dv_true = v_free_beg - meteor_fall.vel[i_beg]
+    assert 0.8 < traj_fall.dv_pre_atm/dv_true < 1.3
+    assert abs(traj_fall.orbit.v_inf - v_free_beg) < abs(traj_fall.v_init - v_free_beg)
 
     # Recomputing the orbit from the saved pickle via Orbit CLI preserves dv_pre_atm when -v is not given,
     #   and resets it when -v overrides the initial velocity
@@ -631,3 +639,254 @@ def testDragCovarianceAccountsForWeightsAndAutocorrelation(tmp_path):
     traj_clean.drag_timing_fit = fit_corr
     report_txt = traj_clean.saveReport(str(tmp_path), 'tau_report.txt', verbose=False, save_results=False)
     assert 'tau_int =' in report_txt
+
+
+
+def testDetectDragChangesExcludesAscendingAndLowPressure():
+    """ Verify that detectDragChanges detects genuine descending fireball K increases while excluding
+        ascending Earth-grazer segments and near-vacuum high-altitude ramps.
+    """
+
+    # 1. Descending fireball with a genuine K increase in the dense atmosphere must be detected
+    meteor = DragMeteor(16000.0, 90.0, 45.0, 0.002, 0.008, 3.0, 8.0, ground_drag=True)
+    traj_desc = observeMeteor(meteor, noise=2.0, fps=25.0, stations=STATIONS)
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj_desc = traj_desc.run()
+
+    desc_changes = traj_desc.drag_timing_fit.detectDragChanges()
+    assert len(desc_changes) >= 1
+    assert all(ch['ht_end'] < ch['ht_beg'] for ch in desc_changes)
+    assert all(max(ch['dyn_pres_beg'], ch['dyn_pres_end']) >= 2000.0 for ch in desc_changes)
+
+    # 2. Grazing Earth-grazer dipping from 102 km through perigee (~92 km) and ascending to 108 km with an
+    #   apparent slowdown on the ascending exit leg must not report a spurious fragmentation
+    jd = 2460000.5
+    sv = np.array(geo2Cartesian(np.radians(52.0), np.radians(6.0), 102000.0, jd), dtype=np.float64)
+    up = sv/np.linalg.norm(sv)
+    east = np.cross(np.array([0.0, 0.0, 1.0]), up)
+    east /= np.linalg.norm(east)
+
+    # Slight downward entry angle (-3.1 deg) creates a chord dipping ~10 km to perigee then climbing out
+    slope_rad = np.radians(3.1)
+    rad_eci = np.sin(slope_rad)*up - np.cos(slope_rad)*east
+
+    # Synthetic 25 s grazing flight with constant 33.8 km/s speed and a noisy slowdown on the final 0.5 s
+    t_all = np.linspace(0.0, 25.0, 251)
+    l_all = 33800.0*t_all
+    late = t_all > 24.4
+    l_all[late] -= 8000.0*(t_all[late] - 24.4)
+
+    fit_eg = DragTimingFit([t_all[:140], t_all[110:]], [l_all[:140], l_all[110:]], [1.0, 1.0], \
+        [True, False], sv, rad_eci, jd, max_toffset=5.0)
+
+    assert fit_eg.ht_grid[-1] > np.min(fit_eg.ht_grid)
+    assert fit_eg.detectDragChanges() == []
+
+    # 3. High-altitude descending ramp below min_dyn_pres must also be filtered out
+    fit_hi = copy.deepcopy(traj_desc.drag_timing_fit)
+    fit_hi.rho = np.full_like(fit_hi.rho, 1e-9)
+    assert fit_hi.detectDragChanges() == []
+
+
+
+def testDragMCVelocityUncertaintyIncludesDirectFitSpread():
+    """ Verify that drag-coupled Monte Carlo runs with timing estimation sample initial velocities within
+        their direct-fit uncertainty so velocity and orbital uncertainties are not underestimated, while
+        keeping the reported solution unperturbed and handling edge cases in sampleMCVelocities cleanly.
+    """
+
+    meteor = DragMeteor(15000.0, 90.0, 45.0, 0.005, 0.005, 2.7, 10.0, ground_drag=True)
+
+    # Nominal solve without MC
+    traj_nom = observeMeteor(meteor, noise=60.0, fps=25.0, seed=3, stations=STATIONS, \
+        clock_offsets={'B': 0.05, 'C': -0.04}, gravity_correction=False, calc_orbit=True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj_nom = traj_nom.run()
+
+    # Drag-coupled MC solve with timing estimation enabled
+    np.random.seed(42)
+    traj_mc = observeMeteor(meteor, noise=60.0, fps=25.0, seed=3, stations=STATIONS, \
+        clock_offsets={'B': 0.05, 'C': -0.04}, gravity_correction=False, calc_orbit=True, \
+        monte_carlo=True, mc_runs=25, mc_cores=1)
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj_mc = traj_mc.run()
+
+    assert traj_mc is not None
+    assert traj_mc.uncertainties is not None
+    assert traj_nom.v_init_stddev > 5.0
+
+    # MC velocity and geocentric speed uncertainties must reflect the direct-fit uncertainty
+    assert traj_mc.uncertainties.v_init > 0.5*traj_nom.v_init_stddev
+    assert traj_mc.uncertainties.v_g > 0.5*traj_nom.v_init_stddev
+    assert traj_mc.uncertainties.a > 0.0
+    assert traj_mc.uncertainties.e > 0.0
+
+    # Reported best solution velocity is not randomly perturbed by sampleMCVelocities
+    assert abs(traj_mc.v_init - traj_nom.v_init) < 0.5*traj_nom.v_init_stddev
+
+    # Guard checks in sampleMCVelocities for invalid v_init/std, missing orbit and near-escape velocities
+    np.random.seed(7)
+    bad_cases = []
+    for bad_std in (None, 0.0, np.nan, np.inf):
+        t_bad = copy.copy(traj_nom)
+        t_bad.v_init_stddev = bad_std
+        bad_cases.append(t_bad)
+    for bad_v in (None, np.nan):
+        t_bad = copy.copy(traj_nom)
+        t_bad.v_init = bad_v
+        bad_cases.append(t_bad)
+    out_bad = sampleMCVelocities(bad_cases)
+    for t_in, t_out in zip(bad_cases, out_bad):
+        if (t_in.v_init is not None) and np.isfinite(t_in.v_init):
+            assert t_out.v_init == t_in.v_init
+        else:
+            assert (t_out.v_init is None) or (not np.isfinite(t_out.v_init))
+        assert t_out.orbit is t_in.orbit
+
+    # Missing orbit (calc_orbit=False) samples positive v_init without computing an orbit
+    t_no_orb = copy.copy(traj_nom)
+    t_no_orb.orbit = None
+    t_no_orb.v_init_stddev = 50.0
+    out_no_orb = sampleMCVelocities([t_no_orb])[0]
+    assert out_no_orb.orbit is None
+    assert out_no_orb.v_init > 0.0
+    assert out_no_orb.v_init != t_no_orb.v_init
+
+    # Near-escape velocity with wide uncertainty must preserve a valid geocentric orbit
+    t_slow = copy.copy(traj_nom)
+    t_slow.v_init = 11500.0
+    t_slow.v_init_stddev = 1200.0
+    out_slow = sampleMCVelocities([t_slow]*15)
+    assert all((t_s.v_init > 0.0) and (t_s.orbit.ra_g is not None) for t_s in out_slow)
+
+
+
+def testPropagateSingleBodyAblation():
+    """ Verify 3D single-body ablation propagation down to 3 km/s, mass loss agreement with the classical
+        ablation integral, gravity-turn steepening, height-floor cutoff and edge-case handling.
+    """
+
+    lat0 = np.radians(45.0)
+    lon0 = np.radians(-80.0)
+    ht0 = 28000.0
+    azim0 = np.radians(120.0)
+    elev0 = np.radians(45.0)
+    v0 = 7000.0
+    mass0 = 0.5
+    rho_m = 3500.0
+    k0 = GAMMA_A/(mass0**(1.0/3.0)*rho_m**(2.0/3.0))
+
+    # Nominal propagation down to 3 km/s
+    res = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, v0, k0, v_end=3000.0, \
+        ht_min=10000.0, sigma=ABLATION_COEFF_CHONDRITE)
+
+    assert res['propagated'] is True
+    assert res['stop_reason'] == 'velocity'
+    assert abs(res['vel_gnd'] - 3000.0) < 2.0
+    assert 10000.0 < res['ht'] < ht0
+    assert res['dt'] > 0.0
+    assert res['length'] > 0.0
+    assert res['decel'] > 0.0
+
+    # Surviving mass fraction must closely match classical exp(-sigma/2*(v0^2 - v_end^2))
+    expected_frac = np.exp(-0.5*ABLATION_COEFF_CHONDRITE*(v0**2 - 3000.0**2))
+    assert abs(res['mass_frac'] - expected_frac) < 0.02
+
+    # Gravity turn steepens the local elevation angle during descent
+    assert res['elev'] > elev0
+
+    # Already below target velocity returns the starting state unpropagated
+    res_slow = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, 2800.0, k0)
+    assert res_slow['propagated'] is False
+    assert res_slow['stop_reason'] == 'velocity'
+    assert res_slow['dt'] == 0.0
+    assert res_slow['mass_frac'] == 1.0
+    assert res_slow['ht'] == ht0
+
+    # Very massive steep body hits the 10 km height limit before slowing to 3 km/s
+    k_huge = GAMMA_A/(10000.0**(1.0/3.0)*rho_m**(2.0/3.0))
+    res_huge = propagateSingleBodyAblation(lat0, lon0, 25000.0, JDT_REF, azim0, np.radians(70.0), \
+        10000.0, k_huge, v_end=3000.0, ht_min=10000.0)
+    assert res_huge['propagated'] is True
+    assert res_huge['stop_reason'] == 'height'
+    assert abs(res_huge['ht'] - 10000.0) < 25.0
+    assert res_huge['vel_gnd'] > 3000.0
+
+    # MSL datum is preserved across a large geoid undulation (Indian Ocean geoid low ~ -105 m)
+    res_geoid = propagateSingleBodyAblation(np.radians(5.0), np.radians(80.0), 25000.0, JDT_REF, \
+        azim0, np.radians(60.0), 3050.0, k0, v_end=3000.0, ht_min=10000.0)
+    assert res_geoid['propagated'] is True
+    assert 24800.0 < res_geoid['ht'] < 25000.0
+
+    # External atmosphere table works in both ascending and descending height order
+    ht_prof = np.linspace(8000.0, 35000.0, 40)
+    log10_rho_prof = np.log10(1.225*np.exp(-ht_prof/7160.0))
+    res_asc = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, v0, k0, \
+        atm_table=(ht_prof, log10_rho_prof))
+    res_desc = propagateSingleBodyAblation(lat0, lon0, ht0, JDT_REF, azim0, elev0, v0, k0, \
+        atm_table=(ht_prof[::-1], log10_rho_prof[::-1]))
+    assert abs(res_asc['ht'] - res_desc['ht']) < 1e-6
+    assert abs(res_asc['mass_frac'] - res_desc['mass_frac']) < 1e-9
+
+
+
+def testTerminalDarkFlightStatePropagatesToThreeKmPerSec(tmp_path):
+    """ Verify that DragTimingFit.terminalDarkFlightState propagates a deep meteorite-dropping fireball to
+        3 km/s with ordered 1-sigma mass and height endpoints and writes them into the trajectory report.
+    """
+
+    # Deep meteorite-dropping fireball ending around 27-32 km above 4 km/s
+    meteor = DragMeteor(15000.0, 85.0, 50.0, 0.004, 0.004, 3.0, 8.0, ground_drag=True)
+    traj = observeMeteor(meteor, noise=15.0, fps=25.0, seed=5, stations=STATIONS, \
+        clock_offsets={'B': 0.03, 'C': -0.02}, gravity_correction=False, calc_orbit=True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj = traj.run()
+
+    assert traj is not None
+    assert traj.drag_timing_fit is not None
+
+    df_state = traj.drag_timing_fit.terminalDarkFlightState()
+    assert df_state is not None
+    assert df_state['vel_gnd'] > 3000.0
+    assert df_state['k_end_lo'] < df_state['k_end'] < df_state['k_end_hi']
+
+    df_end = df_state['darkflight_end']
+    assert df_end is not None
+    assert df_end['propagated'] is True
+    assert df_end['stop_reason'] == 'velocity'
+    assert abs(df_end['vel_gnd'] - 3000.0) < 2.0
+    assert df_end['ht'] < df_state['ht']
+    assert df_end['mass'] < df_state['mass']
+    assert df_end['mass_lo'] < df_end['mass'] < df_end['mass_hi']
+    assert df_end['k_end'] > df_state['k_end']
+    assert df_end['k_end_lo'] < df_end['k_end'] < df_end['k_end_hi']
+
+    # The -1 sigma mass branch has the high ballistic coeff K and the +1 sigma branch has the low K
+    assert df_end['end_lo']['k_end'] == df_end['k_end_hi']
+    assert df_end['end_hi']['k_end'] == df_end['k_end_lo']
+    assert df_end['end_lo']['ht'] > df_end['ht'] > df_end['end_hi']['ht']
+
+    # Ballistic coefficient K and reported mass stay mutually consistent at 3 km/s
+    k_mass_pairs = [(df_end['k_end'], df_end['mass']), \
+        (df_end['end_lo']['k_end'], df_end['end_lo']['mass']), \
+        (df_end['end_hi']['k_end'], df_end['end_hi']['mass'])]
+    for k_val, m_val in k_mass_pairs:
+        assert abs(ballisticCoeffMass(k_val, df_state['bulk_density'], df_state['gamma_a']) - m_val) \
+            < 1e-9*m_val
+
+    # Opting out of propagation leaves darkflight_end as None while retaining terminal K bounds
+    df_noprop = traj.drag_timing_fit.terminalDarkFlightState(propagate_to_vel=None)
+    assert df_noprop is not None
+    assert df_noprop['darkflight_end'] is None
+    assert df_noprop['k_end_lo'] < df_noprop['k_end'] < df_noprop['k_end_hi']
+
+    # Verify the trajectory report includes K and mass in both dark-flight blocks
+    traj.saveReport(str(tmp_path), "test_report.txt")
+    report_txt = (tmp_path/"test_report.txt").read_text()
+    assert "Dark-flight initial state" in report_txt
+    assert "Dark-flight state propagated to 3.0 km/s" in report_txt
+    assert report_txt.count("Ballistic coeff = ") == 2
+    assert "Final mass" in report_txt
+    assert "-1 sigma end" in report_txt
+    assert "+1 sigma end" in report_txt
+    assert "K = " in report_txt

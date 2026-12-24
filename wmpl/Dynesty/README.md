@@ -7,12 +7,21 @@
 - [System Requirements](#system-requirements)
 - [Installation & Setup](#installation--setup)
 - [Usage](#usage)
+  - [Step by Step: from a Manual Fit to the Uncertainties](#step-by-step-from-a-manual-fit-to-the-uncertainties)
   - [Basic Command](#basic-command)
   - [Monitoring Progress](#monitoring-progress)
   - [Resuming Runs](#resuming-runs)
+  - [Choosing the Sampler](#choosing-the-sampler)
+- [How the Simulation is Compared with the Observations](#how-the-simulation-is-compared-with-the-observations)
 - [Configuration](#configuration)
   - [The Prior File](#the-prior-file)
+  - [The Camera File](#the-camera-file)
+  - [The Light Curve File](#the-light-curve-file)
+  - [USG/CNEOS Fireballs](#usgcneos-fireballs)
+  - [Starting from a Manual Fit](#starting-from-a-manual-fit)
+  - [Relative Noise of the Light Curve](#relative-noise-of-the-light-curve)
   - [Advanced Configuration](#advanced-configuration)
+  - [The Alpha-Beta Engine](#the-alpha-beta-engine)
 - [Output Description](#output-description)
 - [Programmatic Data Access](#programmatic-data-access)
 
@@ -20,14 +29,32 @@
 
 ## Overview
 
-The tool searches a specified input directory for `.pickle` data files. If multiple matching pickle files are found for the same input folder or any other subfolders, unite all the data together in a single dataset and run dynamic nested sampling (implemented via dynesty https://dynesty.readthedocs.io/en/v3.0.0/), each event found in the input directory is one by one process and saved in a separate folder.
+The tool searches a specified input directory for `.pickle` data files. If multiple matching pickle files are found for the same input folder or any other subfolders, unite all the data together in a single dataset and run nested sampling (with nautilus https://nautilus-sampler.readthedocs.io, or dynesty https://dynesty.readthedocs.io/en/v3.0.0/), each event found in the input directory is one by one process and saved in a separate folder.
 
 **Key Features:**
 * **Automated Data Fusion:** Combines .pickle trajectory data automatically based on timestamps.
 * **Robust Execution:** Designed as a "run and forget" tool. If a run fails, it logs the error and proceeds to the next solution without halting (the log file will be called log_error_ ).
-* **Resume Capability:** If interrupted, the code can resume from the existing `.dynesty` file without overwriting previous progress. Note: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.
+* **Resume Capability:** If interrupted, the code can resume from the existing `_nautilus.h5` or `.dynesty` file without overwriting previous progress. Note: .dynesty files can be finicky and may fail to load if they were created on a different machine or under a slightly different conda environment.
 * **MetSim Compatibility:** Supports MetSim JSON data as inputs for model validation if specified as input, the code will introduce noise (if requested) to test how the posteriory distribution is affectd by noise.
 * **LogL for Metsim json files :** The code computes the logL likelihood for the json files in the MetSim format found in the input directory, initially with the first guess of lag and luminoisty noise and later when the simulations are done recomputs them again with the best guess of the noise found.
+
+---
+
+## Code Structure
+
+| Module | Content |
+|---|---|
+| `DynestyMetSim.py` | Command line, input and output folders, sampler run |
+| `Observations.py` | Light curve and lag of the meteor, noise estimates, initial mass |
+| `Cameras.py` | `.camera` files, which choose the stations and their settings |
+| `Priors.py` | `.prior` and `.extraprior` files, prior transform |
+| `FitPriors.py` | Prior files made from a manual MetSim fit |
+| `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
+| `Nautilus.py` | Run and results of the nautilus sampler |
+| `Results.py` | Results restored from the backup file |
+| `Plots.py` | Plots and tables of the results |
+
+All functions can also be imported from `DynestyMetSim.py`.
 
 ---
 
@@ -36,20 +63,49 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 * **Operating System:** **Linux is strongly recommended**.
     * *Note:* Running on Windows is possible but discouraged, as the process may hang or freeze during long simulations.
 * **Hardware:** These simulations are computationally intensive.
-    * Typical runtime: **1 to 2 days** on 96 cores per meteor.
-    * Complex cases (bright fireballs or bad data): Up to **6 days** per event.
+    * With nautilus, synthetic faint meteors with one erosion fragment took a bit more than an hour on one core if they were easy to fit, and 7 hours or more if not. More cores make it faster.
+    * Simulations of fireballs with many fragments are slower. Fit only some of the parameters first (`--fit_params`).
+    * With dynesty: typically **1 to 2 days** on 96 cores per meteor, and up to **6 days** for bright fireballs or bad data.
 
 ## installation--setup
 
-Install Dynesty in wmpl conda environment.
+Install nautilus and dynesty in the wmpl conda environment. Nautilus is the default sampler, and dynesty is always needed, as its functions are used for the plots.
 ```text
-pip install dynesty
+pip install nautilus-sampler h5py dynesty
 ```
 specific error with dynsty installation please check : https://dynesty.readthedocs.io/en/v3.0.0/index.html
+
+WMPL works without these packages, they are only needed for these fits. If only dynesty is installed, use `--sampler dynesty`.
 
 ---
 
 ## Usage
+
+### Step by Step: from a Manual Fit to the Uncertainties
+1. Fit the meteor by hand in the MetSim GUI until the simulation is close to the observations, and save the fit (see [the guide of the GUI](../Docs/MetSimGUI.md)). Without a manual fit, start from one of the prior files in `wmpl/Dynesty/priors` with `--prior`.
+2. Check that everything is loaded correctly, without starting the fit:
+    ```
+    python -m wmpl.Dynesty.DynestyMetSim event_trajectory.pickle --output_dir results --metsim_json event_sim_fit.json --lc light_curve.csv -plot
+    ```
+    Look at the `_LumLag_plot.png` in the output folder. Leave out `--lc` if the light curve is in the trajectory file.
+3. Fit a few parameters first, with fewer live points. This shows if the manual fit is a good start:
+    ```
+    python -m wmpl.Dynesty.DynestyMetSim event_trajectory.pickle --output_dir results --metsim_json event_sim_fit.json --lc light_curve.csv --fit_params m_init,v_init,sigma --nlive 400
+    ```
+    The start of the output compares the manual fit with the observations. Stop if it warns that they do not match.
+4. Start a new run (`-new`) with more parameters, or without `--fit_params` to fit all of them, and without `--nlive` for the final results.
+5. Look at the results in the `_results` folder. In `_correlation_plot.png`, a parameter whose distribution fills its whole range is not constrained by the observations, and one which piles up at the edge needs a wider range. Compare the best fit in `fit_plots` with the observations before you trust any uncertainty.
+
+Which options are needed depends on the observations:
+
+| Observations | Options |
+| :--- | :--- |
+| Faint meteor with EMCCD or CAMO | none, the stations are chosen by their names |
+| Other cameras, or a choice of stations | [`--camera`](#the-camera-file) |
+| Fireball with a separate light curve | [`--lc`](#the-light-curve-file) |
+| Fireball seen by US government sensors (CNEOS) | [`--usg`](#usgcneos-fireballs) with a manual fit or a prior file |
+| Fireball with a manual fit | [`--metsim_json`](#starting-from-a-manual-fit), [`--rel_noise`](#relative-noise-of-the-light-curve), and `--fit_params` if it has many fragments |
+| Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
 
 ### Basic Command
 To run the simulation, provide the path to the input folder containing your data and the path to the configuration files (if the configuration files are already in the input folder no need to specify).
@@ -75,16 +131,36 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--output_dir` | Specifies the directory where results and logs will be saved. |
 | `--prior` | Path to the `.prior` configuration file. |
 | `--extraprior` | Path to an `.extraprior` file for advanced tuning (e.g., dust release, erosion heights). |
+| `--metsim_json` | Path to a JSON file saved by the MetSim GUI. The priors are made around this manual fit, see [Starting from a Manual Fit](#starting-from-a-manual-fit). |
+| `--fit_params` | Parameters to fit with `--metsim_json`, separated by commas. |
+| `--rel_noise` | Fit also a [noise relative to the luminosity](#relative-noise-of-the-light-curve) with `--metsim_json`, for light curves which span many magnitudes. |
+| `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
+| `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
+| `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
 | `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
-| `--alphabeta` | Simulates with the alpha-beta closed forms of the ablation (`MetSimErosionAlphaBeta`) instead of MetSim's time steps, see [The alpha-beta engine](#the-alpha-beta-engine). |
-| `-new` | Forces a new simulation in the output folder does not continue the dynesty simulation if interrupted. Prevents mixing data if a `.dynesty` file already exists (though separate folders are recommended). |
+| `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
+| `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |
+| `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
+| `--nlive` | Number of live points. By default 2000 for nautilus and 500 for dynesty. It is only used at the start of a new run, and a resumed run keeps its number. |
+| `--alphabeta` | Simulates with the alpha-beta closed forms of the ablation instead of MetSim's time steps, see [The Alpha-Beta Engine](#the-alpha-beta-engine). |
+| `-new` | Starts a new run instead of resuming the last one. The runs are numbered, see [Resuming Runs](#resuming-runs). |
 | `-all` | Merges all available data from multiple cameras, only necessary if using EMCCD and CAMO narrow-field, wide-field data! By default the code will take lightcurve from EMCCD if not present it will combine CAMO narrow-field with wide-field data, while for the deceleration (lag) the code will take first CAMO narrow-field, then if not present EMCCD and if neither are present it will use CAMO wide-field. |
-| `-plot` | Generates plots based on the current state of the `.dynesty` file without running the simulation. Useful to make sure everything is loaded correctly and when .dynesty file is created to check on progress. |
+| `-plot` | Generates plots based on the current state of the last run (`_nautilus.h5` or `.dynesty` file) without continuing it. Useful to make sure everything is loaded correctly before a run, and to check on its progress. |
 | `-NoBackup` | Skips the generation of the `posterior_backup.pkl.gz` file (gets overwritten at the end of a run, it must save the backup). Saves ~5-20 minutes if extended data is not needed (if `posterior_backup.pkl.gz` is already present it's not going to generate a new file in any case, only if a run has finished). |
 
 ### Monitoring Progress
-When the simulation is running, the terminal will display a status line (Dynesty progress):
+Nautilus prints a table, the last line of which is updated during the run:
+
+* **`Status`** — `Bounding` while it searches for the region of the next samples, `Sampling` while it draws them, and `Computing` during the simulations.
+* **`Calls`** — Number of simulations so far.
+* **`f_live`** — Fraction of the evidence in the live points. The search for the regions of high likelihood ends when it drops below 0.01. Its samples are then discarded, and the results are made from new ones.
+* **`N_eff`** — Effective number of samples. The run ends when it reaches 10 000.
+* **`log Z`** — Current estimate of the log-evidence.
+
+Most meteors need 50 000 to 100 000 simulations, but some need several times more, and their time cannot be predicted from the first part of the run.
+
+With `--sampler dynesty` the terminal displays this status line instead:
 
 ```text
 328433it [59:38:25,  7.78s/it, batch: 3 | bound: 4 | nc: 97 | ncall: 2878565 | eff(%):  0.971 | loglstar: -437.933 < -436.032 < -432.656 | logz: -472.176 +/-  0.219 | stop:  1.179]
@@ -120,7 +196,55 @@ python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_INPUT_FOLDER" -plot
 * It updates the `log_` file with current stats.
 
 ### Resuming Runs
-If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `.dynesty` file and resume the calculation.
+If a simulation is interrupted, simply run the command again pointing to the same output folder. The code will detect the `_nautilus.h5` or `.dynesty` file and resume the calculation with the same sampler.
+
+The runs of an event in the same folder are numbered. If there is already a run, `-new` or a first run with the other sampler gets the next number, e.g. `event_n1_nautilus.h5`, and the number is in the names of its plots, tables and backup file too, so nothing of the earlier runs is overwritten. The last run is resumed and plotted, or with `--sampler` the last one of that sampler. To plot an earlier run, copy its files to another folder and give its prior file with `--prior`.
+
+If the prior file was changed but still has the same name, the new version is saved as `prior_EVENT_n1.txt`, with the name of the event and the number of the run. Use separate output folders for runs which are started at the same time.
+
+A `.dynesty` file can only be loaded with the version of dynesty it was made with. If it cannot be loaded, the results are taken from the `_posterior_backup.pkl.gz` file of the run in the output folder if there is one, and otherwise the event is skipped with a message.
+
+### Choosing the Sampler
+[Nautilus](https://nautilus-sampler.readthedocs.io) (Lange 2023, MNRAS 525, 3181) finds the regions of high likelihood with neural networks and needs fewer simulations than dynesty, so it is the default. Dynesty can be used with:
+```bash
+python -m wmpl.Dynesty.DynestyMetSim /path/to/input --output_dir /path/to/output --prior file.prior --sampler dynesty
+```
+
+The number of simulations needed for synthetic meteors with known parameters:
+
+| Model | Fitted parameters | nautilus | dynesty |
+|---|---|---|---|
+| Single body | 6 | 54 000 to 80 000 | 510 000 to 670 000 |
+| One erosion fragment | 11 | 64 000 to 718 000 | 880 000 to 1 130 000 |
+
+The range of nautilus for the erosion model is from 12 meteors, half of which needed fewer than 85 000 simulations. The range of dynesty is only from 5 of those, all of which were easy to fit.
+
+Both samplers give the same parameters and evidence within the scatter between runs. Compared with an independent calculation, the uncertainties of the parameters were within 8% for nautilus and within 20% for dynesty.
+
+* The checkpoint is the file ending with `_nautilus.h5`, and the priors of the run are saved next to it in a `.priors.json` file, and which data is fitted in a `.ground_frame` file. Keep the three files together.
+* The run can only be resumed or plotted with the same priors. If the `.prior` file was changed the event is skipped, and the changed parameters are named. This is also checked for new dynesty runs, but not for the ones made before their priors were saved.
+* The parameters with a normal prior (`norm`) are sampled uniformly within 8 sigma of their means, and the prior is put into the weights of the samples. The meaning of the prior is the same. This matters if the data only limit such a parameter in combination with others, e.g. the speed and the heights of the fragments of a fireball which only has a light curve.
+* Runs which were started before this was added have no `"sampled uniformly"` in their `.priors.json` file. They can still be plotted and continued, but keep their old way of sampling and can have too narrow ranges in such a case. A note is printed, and it is best to repeat them with `-new`.
+* The plots, tables and the backup file are the same as for dynesty, except for the `_dynesty_runplot.png` which needs the live points of dynesty.
+* The plots of a run which is not finished are preliminary, and a note is added to the summary.
+* The checkpoint is written after every batch of simulations. If the computer is switched off while it is written, it can happen that the file cannot be read and a new run is needed, so copy it from time to time during very long runs.
+
+---
+
+## How the Simulation is Compared with the Observations
+
+Every sample of the parameters is run with the [MetSim ablation model](../Docs/MetSim.md), and its likelihood is the product of two parts:
+
+* **Light curve:** the simulated luminosity (W) is compared with the observed one at the same heights. If the exposure of the camera is longer than the time step of the simulation, the luminosity is averaged over the exposure, and a step at the edge of a frame counts with the part of it which is in the frame.
+* **Lag:** the length along the path of the leading fragment is compared with the observed one at the same times (m). The observed and the simulated lag use the same speed.
+
+The light curves of USG/CNEOS fireballs are compared in time instead of in height, see [USG/CNEOS Fireballs](#usgcneos-fireballs).
+
+The noise of both parts is a normal distribution with one width for all points, `noise_lum` in W and `noise_lag` in m (a [relative noise](#relative-noise-of-the-light-curve) can be added, and USG/CNEOS fireballs always have one). Both are fitted together with the other parameters. This has some consequences:
+
+* The noise of the light curve is the same for the bright and the faint points. For a fireball which brightens by many magnitudes the brightest part decides the fit, and the faint beginning has almost no weight. Use a [relative noise](#relative-noise-of-the-light-curve) for it.
+* A simulation which ends before the last observed point is rejected.
+* The uncertainties only include the noise of the observations. They do not include errors of the model, of the zero-magnitude power or of the luminous efficiency. The mass depends directly on the last two.
 
 ---
 
@@ -133,12 +257,12 @@ The `.prior` file defines the range and distribution of parameters for the simul
 `Variable_Name, Min/Sigma/Alpha, Max/Mean/Mode, Option`
 
 * Lines starting with `#` are comments.
-* Numpy functions (e.g., `np.pi`) are supported in expressions, and you can also reference observation-based helper variables in expressions: h_beg (begin height, default=max(height)), h_end (end height, default=min(height)), h_peak (peak luminosity height), plus v_0/m_0/zc_0 (initial speed/mass/zenith-angle guesses) and n_lag0/n_lum0 (initial noise guesses for lag/lum)
+* Numpy functions (e.g., `np.pi`) are supported in expressions, and you can also reference observation-based helper variables in expressions: h_beg (begin height, default=max(height)), h_end (end height, default=min(height)), h_peak (peak luminosity height), plus v_0/m_0/zc_0 (initial speed/mass/zenith-angle guesses) and n_lag0/n_lum0 (initial noise guesses for lag/lum) and lum_max/lum_min (highest and lowest observed luminosity above zero, W). Expressions can have commas inside brackets, e.g. `np.maximum(n_lum0,10)`
 
 **Distribution Options:**
 * **(default)**: Uniform distribution between Min and Max.
 * `nan`: Sets default values or estimates the most likely value (e.g., for `v_init`, `zenith_angle`).
-* `norm`: Normal distribution. Interprets inputs as `Mean` and `Sigma`. (Recommended for velocity or zenith angle).
+* `norm`: Normal distribution. Interprets inputs as `Sigma` and `Mean`. (Recommended for velocity or zenith angle).
 * `invgamma`: Inverse Gamma distribution. Interprets inputs as `Alpha` and `Mode`. (Recommended for noise uncertainty; peaks at mode with a long tail).
 * `log`: Takes the log10 of the range. Use for priors spanning multiple orders of magnitude.
 * `fix`: Fixes the parameter to the first value provided.
@@ -187,15 +311,145 @@ noise_lum, 5, n_lum0, invgamma      # Luminosity noise [J/s] (Inverse Gamma)
     P_0m, 840, fix
     fps, 20, fix
     ```
+* **Shape change coefficient:** `shape_change_coeff` is the exponent mu of the mass in the cross-section of the main fragment and the fragments, from 0 (the cross-section kept) to MetSim's 2/3 (the shape kept). The name in the prior file is `shape_change_coeff`, as `mu` is MetSim's mean atomic mass. The grains keep 2/3, and a fragment has the shape of the shape factor when it is born. A fragmentation entry which takes mass from a fragment keeps the shape it has then. Fix it (`shape_change_coeff, 0, fix`) or sample it (`shape_change_coeff, 0, 2/3`, or `nan, nan` for the same range). Without the line, or with `shape_change_coeff, nan, fix`, it is 2/3.
+
+### The Camera File
+By default the stations are chosen by their names, which is made for the EMCCD (`1G`, `2G`, `1F`, `2F`) and CAMO cameras (`1T`, `2T`, `1K`, `2K`). For other cameras, or for another choice of stations, put a file ending with `.camera` in the folder of the pickle file, or give it with `--camera`:
+
+```text
+# Light curve from the EMCCD cameras
+ID = 1G,2G,1F,2F
+P_0m = 935
+fps = 32
+data = lum
+
+# Lag from the CAMO narrow-field cameras
+ID = 1T,2T
+P_0m = 840
+fps = 80
+data = lag
+```
+
+* `ID` starts a new block. It lists full station names or parts of them, so `1T` stands for `01T`. A full name goes before a part of a name, and a station which matches two blocks otherwise is an error. Short parts can match other stations too, e.g. `1F` is a part of the GMN station `HR001F`, so check the list of stations printed at the start.
+* `P_0m` is the power of a zero-magnitude meteor (W) in the band of the camera. If it is not given it is taken from the prior file, and otherwise it is 935 W for the EMCCD cameras and 840 W for all others.
+* `fps` is the number of frames per second. If it is not given it is taken from the prior file, or computed from the times of the frames.
+* `data` is what the stations are used for: `lum` (light curve), `lag`, `lum,lag` (both, the default) or `none`. If no station has one of them, only the other one is fitted. A light curve is always needed for the initial mass, so if no station has `lum` it is computed from the magnitudes of the `lag` stations, or of all stations if the `lag` stations have much fewer. The stations are printed.
+
+The stations which are not in the file are not used. The file has priority over `-all` and over `P_0m` and `fps` in the prior file. It is copied to the output folder if this is not in the folder of the observations, and a run can only be resumed and plotted with the same stations and settings. An event which cannot be used with the file is skipped with a message.
+
+Every station keeps its own `P_0m` and exposure in the comparison with the simulation. If `P_0m` is different, the magnitudes are converted to the `P_0m` of the station with the most points in the light curve. The simulated curves in the plots have the exposure of this station, and the residuals the exposure of the camera of each point. All stations have the same noise.
+
+The file `cameras/EMCCD_CAMO.camera` has the settings which are used by default if there are both EMCCD and CAMO narrow-field cameras.
+
+### Rejected Samples
+
+Samples MetSim cannot be run with get a likelihood of zero (`-inf` in the logarithm) and are not simulated: values which are not finite, a mass, density or speed which is not positive, a negative ablation or erosion coefficient, an entry angle at or below the horizon, a fragmentation entry with more than 100% of the mass, or a smallest grain mass larger than the largest one, also when one of the two is fixed. A sample is also rejected if the simulation takes more than 20 s, on Linux and macOS.
+
+A fixed value which is not physical stops the run at the start with a message, as no sample could be simulated with it. Any other error also stops the run, so that problems in the code are not hidden.
+
+### The Light Curve File
+The light curve of a fireball is often measured separately, as the cameras used for the trajectory are saturated. It can be given with `--lc` in the same CSV format as in the MetSim GUI, with the time (s), the height (km) and the absolute magnitude of every point:
+```
+# Station: XX0001
+0.10,85.2,-3.2
+0.14,84.6,-3.4
+```
+The file can have several stations. It replaces the whole light curve of the pickle file, and the lag is still taken from the pickle file. This also works if the pickle file has no light curve at all.
+* The clocks of the stations are aligned by the heights to the station which begins the highest, so the times do not have to agree with the trajectory. If a station has no heights in common with that one, its times are used as they are, with a warning. Stations with less than 3 points are not used.
+* The zero-magnitude power is taken from the prior file (`P_0m,1500,fix`) or from the manual fit. Without it 840 W is used, with a warning, as the mass depends directly on it. A `.camera` file only chooses the stations of the lag.
+* The initial noise is computed from the scatter between the points next to each other.
+* It can only be used for one event at a time, and a run cannot be resumed with another light curve. The file can be renamed or moved, only its content is checked.
+
+### USG/CNEOS Fireballs
+Fireballs seen by US government sensors have a light curve, but their motion is not measured. There is only one speed, one direction and the height at the peak brightness. They are given in the same input file as in the MetSim GUI, see [its format](../Docs/MetSimGUI.md#usgcneos-input-file). Start with a manual fit in the GUI, and then run:
+```
+python -m wmpl.Dynesty.DynestyMetSim usg_input.txt --usg --output_dir results --metsim_json usg_input_sim_fit.json --fit_params m_init,v_init,EF0
+```
+The input is one file and not a folder. Without a manual fit, give a prior file made for fireballs with `--prior`. The default priors are for faint meteors, so they are not used.
+
+How it is compared with the simulation:
+* Only the light curve is fitted, and there is no lag. **The light curve is compared in time**, because the heights in the GUI are computed at a constant speed and are too low after the fireball slows down. A manual fit made by these heights can therefore be shifted in time, so look at `*_manual_fit_USG_light_curve.png`, which is made at the start and also with `-plot`.
+* The time is zero at the brightest point. The simulation is placed in time so that its leading fragment passes the peak height at time zero. A simulation which does not reach this height is rejected, and before and after the simulation there is no light. The simulated light is averaged over the time between the points, or over a time step if it is longer.
+* Use a time step `dt` of 5 ms or less, which is the default of the GUI. With 10 ms, the simulated light curve of a well measured fireball with sharp flares can differ by more than the noise.
+* The reported height of the peak is not exact. With a manual fit it is fitted too, as `peak_height`, with a normal distribution of 1 km around the reported height. The 1 km is our choice and not a published uncertainty. In a prior file, use e.g. `peak_height,2000,h_peak,norm` for 2 km. Without this line the reported height is used as it is.
+* **Only the fireball is fitted, and not the noise around it.** The noise floor of the sensor is the scatter of the first or the last tenth of the points, whichever is smaller but not zero, so the light curve should have some points before or after the fireball. If the light goes below zero there, the zero level is uncertain, and this error is added to the noise floor. The noise floor is at least 0.1% of the peak. There is a warning if the zero level is far off, or if there are no points without the fireball. In the light curves we have tried it is between -15 and -17 mag, and -19 mag for one with a wrong zero level. The fireball is first found where the light curve, smoothed over 9 points, is clearly (3 sigma) above the noise floor. It is then extended to where the light curve, smoothed over 31 points, meets the noise floor. All points in between are fitted, also the faint ones between two flares. The range is printed at the start, and the points which are not fitted are gray in the plots.
+* The points before and after the fireball are only an upper limit. The simulation can have any brightness well below 3 sigma of the noise floor there, but it is less likely if it is brighter, as this light would have been seen.
+* The noise of the fitted points has two parts, the constant `noise_lum` (W) for the faint points and `noise_lum_rel` for the bright ones, which is relative to the luminosity. The difference to the simulation is computed as `(asinh(r*L_obs/n) - asinh(r*L_sim/n))/r`, where `n` is `noise_lum` and `r` is `noise_lum_rel`. This is the difference in watts for faint points and in magnitudes for bright ones, so a simulation which is two times too bright is as unlikely as one which is two times too faint. With a manual fit, `noise_lum` is fixed to the noise floor, and `noise_lum_rel` is fitted between 0.001 and 1. It is mostly the error of the model, e.g. 0.05 means that the simulation is typically within 5% of the light curve. This way, the faint parts of the fireball are also fitted, and not only the peak. In a prior file, add `noise_lum,n_lum0,fix` and `noise_lum_rel,0.001,1,log`. Without `noise_lum_rel`, there is one constant noise for all points, and the brightest part dominates the fit.
+* **Check `noise_lum_rel` in the results.** If it is above about 0.3, the simulation does not follow the light curve, e.g. because the manual fit misses a flare. There is a warning then. The mass and its uncertainties are wrong in this case, even if the range is narrow. Start from a better manual fit, or fit more parameters.
+* The zero-magnitude power is `P_0m_bolo` of the input file, if there is none in the prior file or the manual fit.
+* The luminous efficiency is taken from the manual fit or the prior file. A `lum_eff` without a `lum_eff_type` is a constant one, in percent. If the prior file has neither, a constant one is computed from the total optical energy `E` in kilotons of TNT as `12.12*E^0.115` percent (Brown et al., 2002, Nature 420, 294).
+* With a prior file, the simulation is stopped at 3 km/s and at a height of 1 km, unless the file gives `v_kill` and `h_kill`. With a manual fit, it is stopped at the `h_kill` of the fit, and at its `v_kill` but at most 1 km/s.
+* Only the USG light curve is fitted. Other light curves in the input file (`additional_lcs`) are not used.
+
+The plots show the light curve in time, with the simulated heights above them (`*_USG_light_curve.png` and `*_posterior_bands_USG_light_curve.png`). There are no plots of the lag and the speed.
+
+**What can be learned from it:** the light curve gives the times of the fragmentations and how much light every part made. The mass depends directly on the assumed luminous efficiency, and it also depends on the speed, which is only known from the one reported value. Different densities and ablation coefficients can give almost the same light curve, so fix the values which you know from elsewhere, and check in `_correlation_plot.png` which parameters are constrained.
+
+### Starting from a Manual Fit
+If you have already fitted the event by hand in the MetSim GUI, the priors can be made from the saved JSON file:
+```
+python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE"
+```
+Every parameter gets a range around its value in the manual fit, including the parameters of every fragmentation entry:
+
+| Parameters | Range |
+| :--- | :--- |
+| Initial speed, zenith angle | normal distribution, 500 m/s and 0.01 rad |
+| Mass | 1/5 to 5 times the value |
+| Bulk densities | 1/2 to 2 times, 100 to 8000 kg/m^3 |
+| Ablation coefficients | 1/5 to 5 times |
+| Drag coefficients | 1/1.5 to 1.5 times |
+| Erosion coefficients, grain masses | 1/10 to 10 times |
+| Mass indices | +/- 0.5, 1 to 3 |
+| Heights | +/- 3 km, for the fragmentation entries only to the middle between two entries |
+| Mass percentage of a fragmentation entry | 1/2 to 2 times, up to 100% |
+
+The zenith angle, the drag coefficient of the main fragment and the grain density are fixed if they are not chosen, and so are the number of fragments and the values which are zero or empty in the manual fit. The other settings, e.g. the luminous efficiency model, are taken from the manual fit, with these exceptions:
+* The run always uses the tabulated atmosphere of the observations. Manual fits saved by older versions used a polynomial one, so their simulated light curve and lag are slightly different (up to about 0.5 mag and 500 m for the fireballs this was tested on).
+* The simulation is only stopped below 1 km/s and below the lowest fitted observation, so that it covers all observed points.
+
+Parameters which are equal in the manual fit stay equal: the density, the ablation and the erosion coefficient after the erosion change and the erosion coefficient of the disruption follow the main ones, and fragmentation entries at the same height stay together. They are only fitted separately if they are named in `--fit_params`, e.g. `erosion_rho_change` or `height_D0`. In the prior files this is written as the name of the other parameter in place of a value, e.g. `erosion_rho_change,rho,fix`.
+
+If the density decreases at the erosion change, the second density is fixed when the first one is fitted, as the sampler only allows a density which increases.
+
+A fireball with many fragmentation entries has too many parameters to fit all of them at once. Choose them with `--fit_params`, and the others are fixed to the manual fit:
+* `--fit_params m_init,v_init,rho` fits the mass, the speed and the density.
+* `--fit_params EF1` fits all parameters of the second `EF` entry. The entries are counted from 0 for every type.
+* `--fit_params height_EF0,mass_percent_EF0` fits only these two parameters.
+
+The noise of the lag and the light curve is always fitted. The priors are saved in the output folder as a `.prior` and an `.extraprior` file with the name of the JSON file. To change the ranges, edit copies of them and use them with `--prior` and `--extraprior`.
+
+At the start the manual fit is compared with the observations. If a light curve was loaded into the GUI from a separate file, the same file has to be given with `--lc`. There is a warning if the light curves are different. An event is skipped if there is no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
+
+### Relative Noise of the Light Curve
+A light curve which spans many magnitudes should be fitted with a noise relative to the luminosity besides the constant one. The constant noise `noise_lum` (W) is then the noise of the faint points, and `noise_lum_rel` the noise of the bright ones, e.g. 0.1 for 10%, or about 0.1 mag. The difference to the simulation is computed in watts for the faint points and in magnitudes for the bright ones, [as for the USG/CNEOS fireballs](#usgcneos-fireballs), so every part of the light curve counts.
+
+With `--metsim_json`, add `--rel_noise`:
+```bash
+python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE" --rel_noise
+```
+With a prior file, use these lines in it, so that `noise_lum` can go down to the noise of the faintest points:
+```text
+noise_lum, lum_min/10, lum_max, log   # Constant noise [W]
+noise_lum_rel, 0.001, 1, log          # Relative noise
+```
+The gray band in the residuals of the luminosity shows both parts together. A `noise_lum_rel` above about 0.3 means that the simulation does not follow the light curve.
 
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).
-* *Warning:* Adding too many variables (>30) may prevent Dynesty from converging on a solution.
+* *Warning:* Adding too many variables (>30) may prevent the sampler from converging on a solution.
+* The fragments made by an `F` or `EF` entry can break again, as in the model of Borovička et al. (2013): give the entry a name (`name,G,fix`) and the entries that break its fragments that name as the parent (`parent,G,fix`). The `gamma` of an `M`, `F`, `EF` or `D` entry is the drag coefficient of the fragments it makes or changes. The entries are applied in the order of the file.
 
-### The alpha-beta engine
-With `--alphabeta`, every simulation of the fit, of its plots and of the saved constants is made by `wmpl/MetSim/MetSimErosionAlphaBeta.py`, which computes MetSim's erosion model from the alpha-beta closed form of the ablation in the column of air along the path instead of stepping it in time. It returns MetSim's results on a grid of about 1 ms, so the light of every frame is always the mean over the frame, as with MetSim at a step finer than the frames. Its tests compare it with MetSim at a time step of 1 ms (`wmpl/MetSim/Tests/test_MetSimErosionAlphaBeta.py`). Eroding meteoroids run several times faster than with MetSim at its time step, single bodies gain nothing. A run made with the option is marked by a `.alphabeta` file next to its checkpoint: a resume with the other engine is refused, and a restored run is plotted again with its own engine. The engine is compiled with numba at the first simulation of a process and cached for later runs. It does not compute the wake or the ionization, gives the leading fragment as the brightest one, and refuses fragmentation entries applied only upwards and grazing paths that climb back up before the kill height.
+### The Alpha-Beta Engine
+With `--alphabeta`, every simulation of the fit, of its plots and of the saved constants is made by `wmpl/MetSim/MetSimErosionAlphaBeta.py`, which computes MetSim's erosion model from the alpha-beta closed form of the ablation in the column of air along the path instead of stepping it in time. It returns MetSim's results on a grid of about 1 ms, so the light is averaged over the frames of every camera. Its tests compare it with MetSim at a time step of 1 ms (`wmpl/MetSim/Tests/test_MetSimErosionAlphaBeta.py`).
 
-The engine can also change the shape change coefficient mu of the main body and the fragments, which MetSim keeps at 2/3: their cross-section goes as m^mu, from 0 (the cross-section kept, as for a body that does not rotate and keeps its outline while its front wears away) to 2/3 (the shape kept, as for a body that spins fast enough to ablate evenly). The grains keep 2/3. It is `shape_change_coeff` in the prior file, fixed (`shape_change_coeff,0,fix`) or sampled (`shape_change_coeff,0,2/3`, or `nan,nan` for the same range). Without the line, or with `shape_change_coeff,nan,fix`, it is MetSim's 2/3, and another value without `--alphabeta` is refused. Runs fixed at 0 and at 2/3 bracket the masses and the ablation coefficient. A sampled mu is an effective value, which also takes up what the model leaves out, such as a shape that changes during the flight or a fragmentation that is not modelled. In synthetic fits made with the engine itself (a decelerating single body and a faint eroding meteor, with mu = 0, 1/3 and 2/3), DynestyMetSim recovered mu within about 0.02. On two synthetic events made with MetSim, whose mu is 2/3, the posterior of mu peaked at 2/3, with widths of 0.05 and 0.11, and the evidence was not better than with mu fixed at 2/3.
+* The engine is written in the `.ground_frame` file of the run. A run is only resumed with its own engine, and it is always plotted with it. Only the plot of the luminous efficiency is made with MetSim.
+* The engine is compiled with numba at the first simulation and cached for later runs.
+* It does not compute the wake or the ionization, and gives the leading fragment as the brightest one.
+* It refuses fragmentation entries with a parent or applied only upwards, and grazing paths that climb back up before the kill height.
+* `shape_change_coeff` works as with MetSim, but has to be between 0 and 2/3.
+
+A sampled `shape_change_coeff` is an effective value, which also takes up what the model leaves out, such as a shape that changes during the flight or a fragmentation that is not modelled. In synthetic fits made with the engine itself (a decelerating single body and a faint eroding meteor, with mu = 0, 1/3 and 2/3), it was recovered within about 0.02. On two synthetic events made with MetSim, whose mu is 2/3, its posterior peaked at 2/3, with widths of 0.05 and 0.11, and the evidence was not better than with mu fixed at 2/3.
 
 ---
 
@@ -216,15 +470,17 @@ When finished, a `_results` folder is generated (e.g., `20191023_091225_results`
 * **`*.json`**: Solution files compatible with the MetSim GUI.
 * **`*_correlation_plot.png`**: Parameter correlations.
 * **`*_posterior_bands_vs_height.png`**: Shows the range where most solutions lie (generated only if the backup file is created).
+* **`*_USG_light_curve.png`**: Light curve of a USG/CNEOS fireball in time, in place of the plots in height.
 * **`*_rho_mass_weighted_distribution.png`**: Useful for multiple fragmentations; shows mass-weighted density.
 * **`*_tau_distribution.png`**: Luminous efficiency ($\tau$) derived from photometric mass ($\tau = 2 E_{rad} / (m_{init} v_0^2)$).
+* **`fit_plots/*_best_fit_lum_eff.png`**: Luminous efficiency of the best fit against height, of all light (weighted by the luminosity), the main fragment, the grains and the fragmentation entries. It comes from the efficiency model used in the simulation (`lum_eff_type`) and is not measured. It is the same plot as the one of the luminous efficiency in the MetSim GUI.
 * **`posterior_backup.pkl.gz`**: A compressed archive containing comprehensive simulation data (samples, weights, best guesses, erosion dynamics).
 
 ---
 
 ## Programmatic Data Access
 
-The `posterior_backup.pkl.gz` file contains detailed simulation data stored in a dictionary structure. This way if the .dynesty cannot be open in an other machine is always possible to open the `posterior_backup.pkl.gz` file and load the results. All plots can be recreated from the backup file except for 2 plots from dynesty that require to open the original .dynesty file (i.e. _dynesty_runplot.png and _trace_plot.png).
+The `posterior_backup.pkl.gz` file contains detailed simulation data stored in a dictionary structure. This way the results can still be loaded if the `.dynesty` file cannot be opened on another computer. The results of nautilus are only taken from it if the priors are the same. All plots can be recreated from the backup file except for 2 plots from dynesty that require to open the original .dynesty file (i.e. _dynesty_runplot.png and _trace_plot.png).
 
 ### Structure of Backup Data
 ```python

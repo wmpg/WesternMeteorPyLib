@@ -1617,6 +1617,16 @@
        <string>Pecina &amp; Ceplecha (1983)</string>
       </property>
      </item>
+     <item>
+      <property name="text">
+       <string>R&amp;C (2001) velocity, tau at 15 km/s</string>
+      </property>
+     </item>
+     <item>
+      <property name="text">
+       <string>Borovicka et al. (2026) irons</string>
+      </property>
+     </item>
     </widget>
    </widget>
    <widget class="MagnitudeMplWidget" name="magnitudePlot" native="true">
@@ -2408,7 +2418,7 @@ p, li { white-space: pre-wrap; }
      </property>
      <property name="text">
       <string>Show individual 
-LCs</string>
+fragments</string>
      </property>
     </widget>
    </widget>

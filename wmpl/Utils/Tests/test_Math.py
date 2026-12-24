@@ -8,9 +8,11 @@ from __future__ import print_function, division, absolute_import
 
 import numpy as np
 import scipy.special
+import scipy.stats
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
-    isGraphConnected, weightedMedian, integratedAutocorrTime, expEi
+    isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma, \
+    boundaryDistance, circularInterval, jackknifeInterval, expEi
 
 
 
@@ -188,13 +190,104 @@ def testExpEiMatchesScipy():
 
 
 
+def testJackknifeIntervalOfTheMeanIsTheStudentInterval():
+    """ The jackknife interval of the mean of a sample is the Student's t interval of the mean, as the
+        jackknife standard error of the mean is the standard error of the sample over sqrt(n).
+    """
+
+    rng = np.random.RandomState(1)
+    sample = rng.normal(10.0, 2.0, 8)
+    n = len(sample)
+
+    # Mean of the sample without every value in turn
+    means_without = np.array([np.mean(np.delete(sample, i)) for i in range(n)])
+
+    half_width = scipy.stats.t.ppf(0.975, n - 1)*np.std(sample, ddof=1)/np.sqrt(n)
+    lower, upper = jackknifeInterval(np.mean(sample), means_without, ci=95.0)
+
+    assert np.isclose(lower, np.mean(sample) - half_width)
+    assert np.isclose(upper, np.mean(sample) + half_width)
+
+    # One value gives no interval
+    assert np.all(np.isnan(jackknifeInterval(10.0, [10.0])))
+
+
+
+def testHermiteInterpolationOfACubicIsExact():
+    """ Hermite interpolation reproduces a cubic polynomial and its derivative exactly, also from a grid stored
+        in reverse order.
+    """
+
+    grid_t = np.array([3.0, 1.5, 0.0])
+    coeffs = np.array([[0.5, -1.0, 2.0, 1.0], [-0.2, 0.3, 0.0, -4.0], [1.0, 0.0, -2.0, 0.5]])
+
+    def _value(t):
+        return np.array([np.polyval(c, t) for c in coeffs]).T
+
+    def _derivative(t):
+        return np.array([np.polyval(np.polyder(c), t) for c in coeffs]).T
+
+    times = np.array([0.0, 0.4, 1.5, 2.2, 3.0])
+    positions, velocities = hermiteInterpolate(grid_t, _value(grid_t), _derivative(grid_t), times)
+
+    assert np.allclose(positions, _value(times), atol=1e-12)
+    assert np.allclose(velocities, _derivative(times), atol=1e-12)
+
+
+
+def testPercentileSigmaOfAGaussian():
+    """ The standard deviation from the 16th and 84th percentiles of Gaussian samples is the one of the
+        Gaussian, and None without percentiles.
+    """
+
+    samples = np.random.default_rng(3).normal(5.0, 2.0, 200000)
+    sigma = percentileSigma(np.percentile(samples, [16, 50, 84]))
+
+    assert abs(sigma - 2.0) < 0.05
+    assert percentileSigma(None) is None
+
+
+
+def testBoundaryDistanceOfTheRuns():
+    """ The distance of a nominal value from a boundary is given in units of the spread of the runs, with the
+        runs on the other side of the boundary marked, and None for a run without a value.
+    """
+
+    values = [9.0, 10.0, 11.0, None, 12.0]
+    z, sigma, sides = boundaryDistance(10.5, values, 11.5)
+
+    assert np.isclose(sigma, np.std([9.0, 10.0, 11.0, 12.0]))
+    assert np.isclose(z, 1.0/sigma)
+    assert sides == [False, False, False, None, True]
+    assert boundaryDistance(None, values, 11.5) == (None, None, None)
+
+
+
+def testCircularIntervalIsOneArc():
+    """ The interval of angles is on one continuous arc around their circular mean, with its lower end below
+        its upper one, also across 0/360 deg and for widely spread angles.
+    """
+
+    lower, upper = np.degrees(circularInterval(np.radians([358.0, 359.0, 0.0, 1.0, 2.0]*4), 95))
+    assert -3.0 < lower < 0.0 < upper < 3.0
+
+    lower, upper = np.degrees(circularInterval(np.radians([178.0, 180.0, 182.0]*4), 95))
+    assert 177.0 < lower < 180.0 < upper < 183.0
+
+    lower, upper = np.degrees(circularInterval(np.radians([0.0, 140.0, 220.0]), 95))
+    assert lower < upper
+    assert upper - lower < 360.0
+
+
 
 if __name__ == "__main__":
 
     # Run all tests
     test_list = [testMedianStddev, testWeightedMedian, testCircPercentileOfAnglesFrom0To360, \
         testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
-        testGraphConnectivity, testIntegratedAutocorrTime, testExpEiMatchesScipy]
+        testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
+        testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc, \
+        testJackknifeIntervalOfTheMeanIsTheStudentInterval, testExpEiMatchesScipy]
 
     for test in test_list:
         test()
