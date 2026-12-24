@@ -1405,10 +1405,219 @@ cpdef tuple ablationStepRK4Substep(double dt, double K, double sigma, double m, 
 
 
 
+
+# Distance below a height at which a time step shortened to that height ends (m), so that the fragment has
+#   passed it at the end of the step
+cdef double HEIGHT_MARGIN = 0.001
+
+
+
+@cython.cdivision(True)
+cdef double timeToHeight(double ht, double dt, double K, double m, double v, double length, double h_init, \
+    double cos_zc, double r_earth, double h_drop, double v_drop, AtmDensityTableCy atm_table, \
+    const double[::1] dens_co, double G0, bint upward):
+    """ Compute the time in which a fragment passes the given height, from its speed and deceleration at the
+        start of the time step.
+
+    Arguments:
+        ht: [double] Height (m).
+        dt: [double] Time step (s).
+        K: [double] Shape-density coefficient at the mass of the fragment (m^2/kg^(2/3)).
+        m: [double] Mass (kg).
+        v: [double] Speed (m/s).
+        length: [double] Length along the path from the beginning of the simulation (m).
+        h_init: [double] Height of the beginning of the simulation (m).
+        cos_zc: [double] Cosine of the zenith angle of the path at the beginning.
+        r_earth: [double] Radius of the Earth (m).
+        h_drop: [double] Drop of the height due to gravity (m).
+        v_drop: [double] Speed of the drop across the path (m/s).
+        atm_table: [AtmDensityTableCy] Density table, or None to use the polynomial.
+        dens_co: [ndarray] Coefficients of the density polynomial, used without the table.
+        G0: [double] Gravity at the ground (m/s^2).
+        upward: [bint] True if the fragment passes the height going up.
+
+    Return:
+        [double] Time to the height (s), or dt if the fragment does not pass it within the time step.
+    """
+
+    # Distance of the beginning and of the fragment from the centre of the Earth
+    cdef double r_init = h_init + r_earth
+    cdef double r_line = sqrt(r_init*r_init - 2*length*cos_zc*r_init + length*length)
+
+    # Local zenith angle of the path and the gravity
+    cdef double cos_z = (r_init*cos_zc - length)/r_line
+    cdef double sin_z = sqrt(max(1.0 - cos_z*cos_z, 0.0))
+    cdef double gv = G0*(r_earth/(r_line - h_drop))**2
+
+    # Deceleration by the air, and the acceleration along the path with gravity
+    cdef double decel_air = deceleration(K, m, pathDensity(length, h_init, cos_zc, r_earth, h_drop, \
+        atm_table, dens_co), v)
+    cdef double accel = decel_air + gv*cos_z
+
+    # Acceleration of the gravity drop
+    cdef double accel_drop = gv*sin_z + decel_air*v_drop/v
+
+    cdef double ht_target = ht + (HEIGHT_MARGIN if upward else -HEIGHT_MARGIN)
+    cdef double t = 0.0
+    cdef double length_t, r_t, ht_t, ht_rate
+    cdef int i
+
+    # Find the time with Newton's method, on the height with the gravity drop included
+    for i in range(4):
+
+        # Compute the height and its rate of change at the time
+        length_t = length + (v + 0.5*accel*t)*t
+        r_t = sqrt(r_init*r_init - 2*length_t*cos_zc*r_init + length_t*length_t)
+        ht_t = r_t - r_earth - h_drop - (v_drop + accel_drop*t)*sin_z*t
+        ht_rate = -(v + accel*t)*(r_init*cos_zc - length_t)/r_t - (v_drop + 2*accel_drop*t)*sin_z
+
+        # The fragment does not move towards the height
+        if (ht_rate <= 0) if upward else (ht_rate >= 0):
+            return dt
+
+        t = min(t + (ht_target - ht_t)/ht_rate, dt)
+
+        # The fragment has already passed the height
+        if t <= 0:
+            return dt
+
+    return t
+
+
+
+@cython.cdivision(True)
+def timeStepToNextHeight(list fragments, const_obj, double dt, set fragmented_entry_ids, \
+    AtmDensityTableCy atm_table, const double[::1] dens_co, double G0):
+    """ Shorten the time step so that it ends when a fragment passes the next height at which it changes: the
+        start and the change of the erosion, and the fragmentation entries.
+
+    Arguments:
+        fragments: [list] A list of Fragment instances.
+        const_obj: [Constants object] Simulation constants.
+        dt: [double] Longest time step (s).
+        fragmented_entry_ids: [set] IDs of the fragmentation entries whose fragments are fragmented again.
+        atm_table: [AtmDensityTableCy] Atmosphere density table, or None to use the density polynomial.
+        dens_co: [ndarray] The 7 coefficients of the density polynomial, used without the table.
+        G0: [double] Gravity at the ground (m/s^2).
+
+    Return:
+        [double] Time step (s), the longest one if no height is passed within it.
+    """
+
+    cdef double dt_step = dt
+    cdef double h_init = const_obj.h_init
+    cdef double r_earth = const_obj.r_earth
+    cdef double cos_zc = cos(const_obj.zenith_angle)
+    cdef double shape_exp
+    cdef bint fragmentation_on = const_obj.fragmentation_on
+    cdef bint fragmented_again = fragmentation_on and (len(fragmented_entry_ids) > 0)
+    cdef bint is_main, active, upward
+    cdef double h, v, m, K, length, ht, ht_next, h_limit
+    cdef FragmentCy frag_cy
+
+    for frag in fragments:
+
+        # Skip the grains, which do not change, and take the numbers of the fragment as C fields, or as
+        #   attributes if it is a fragment of the Python reference in the tests
+        if isinstance(frag, FragmentCy):
+
+            frag_cy = <FragmentCy>frag
+            if frag_cy.grain:
+                continue
+
+            is_main, active = frag_cy.main, frag_cy.active
+            h, v, m, length = frag_cy.h, frag_cy.v, frag_cy.m, frag_cy.length
+
+        else:
+
+            if frag.grain:
+                continue
+
+            is_main, active = frag.main, frag.active
+            h, v, m, length = frag.h, frag.v, frag.m, frag.length
+
+        # Only the main fragment and the fragments which are fragmented again change with height
+        if not (is_main or (fragmented_again and (frag.complex_id in fragmented_entry_ids))):
+            continue
+
+        if active and (v > 0) and (m > 0):
+
+            # Check if the fragment is going up, with the gravity drop included, as on a shallow path it can
+            #   still be falling after the lowest point of the straight line
+            upward = v*(length - (h_init + r_earth)*cos_zc) \
+                > frag.v_grav_drop*(h + frag.h_grav_drop_total + r_earth)
+
+            # Limit the search to the heights which can be passed within the time step
+            h_limit = h + v*dt if upward else h - v*dt
+            ht_next = h_limit
+
+            # Take the start and the change of the erosion
+            if is_main and (not upward) and const_obj.erosion_on:
+
+                ht = const_obj.erosion_height_start
+                if (ht < h) and (ht > ht_next):
+                    ht_next = ht
+
+                ht = const_obj.erosion_height_change
+                if (ht < h) and (ht > ht_next):
+                    ht_next = ht
+
+            # Take the fragmentation entries which are applied to the fragment, those without a parent to the
+            #   main fragment
+            if fragmentation_on:
+
+                frag_name = None
+                if not is_main:
+                    for frag_entry in const_obj.fragmentation_entries:
+                        if frag_entry.id == frag.complex_id:
+                            frag_name = frag_entry.name
+
+                for frag_entry in const_obj.fragmentation_entries:
+
+                    # Skip the heights which are not passed next
+                    ht = frag_entry.height
+                    if upward:
+                        if (ht <= h) or (ht >= ht_next):
+                            continue
+                    elif (ht >= h) or (ht <= ht_next):
+                        continue
+
+                    # Skip the entries for the other direction
+                    if bool(frag_entry.upward_only) != upward:
+                        continue
+
+                    # Skip the entries of other fragments and the ones which were already applied
+                    if getattr(frag_entry, 'parent', None) != frag_name:
+                        continue
+
+                    if frag_entry.done if is_main else (frag_entry.id in getattr(frag, 'entries_done', ())):
+                        continue
+
+                    ht_next = ht
+
+            # Compute the time to the height, with the shape-density coefficient at the mass of the fragment
+            if ht_next != h_limit:
+
+                K = frag.K
+                shape_exp = getattr(const_obj, 'shape_change_coeff', 2/3.0) - 2/3.0
+                if shape_exp != 0:
+                    K *= pow(m/frag.m_shape, shape_exp)
+
+                dt_step = min(dt_step, timeToHeight(ht_next, dt, K, m, v, length, h_init, cos_zc, r_earth, \
+                    frag.h_grav_drop_total, frag.v_grav_drop, atm_table, dens_co, G0, upward))
+
+        # No other fragment changes with height
+        if is_main and (not fragmented_again):
+            break
+
+    return dt_step
+
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue, \
-    AtmDensityTableCy atm_table, const double[::1] dens_co, hooks):
+def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragmented_entry_ids, \
+    bint compute_wake, wake_heights_queue, AtmDensityTableCy atm_table, const double[::1] dens_co, hooks):
     """ Perform single body ablation of all fragments over one time step, the loop over the fragments of
         MetSimErosion.ablateAll in Cython. The numbers of the fragments are read and written as C fields, and
         the time step is integrated without making Python objects. The rare events (the erosion into grains,
@@ -1419,6 +1628,11 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     Arguments:
         fragments: [list] A list of Fragment instances.
         const_obj: [Constants object] Simulation constants.
+        dt: [double] Time step (s), const.dt or the part of it to or from a height at which a fragment
+            changes.
+        time_end: [double] Time at the end of the full step (s), at which the light curves of the
+            fragmentation entries are given.
+        fragmented_entry_ids: [set] IDs of the fragmentation entries whose fragments are fragmented again.
         compute_wake: [bool] If True, the wake profile will be computed.
         wake_heights_queue: [list] A list of heights at which the wake should be computed (m), or None.
         atm_table: [AtmDensityTableCy] Atmosphere density table, or None to use the density polynomial.
@@ -1431,7 +1645,7 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
             leading_frag_height, leading_frag_length, leading_frag_vel, leading_frag_dyn_press,
             mass_total_active, main_mass, main_height, main_length, main_vel, main_dyn_press, wake):
             - fragments: [list] Fragments after the step, with the new ones and without the dead grains.
-            - const_obj: [Constants object] Simulation constants, with the time of the step added.
+            - const_obj: [Constants object] Simulation constants.
             - luminosity_total: [float] Luminosity of all fragments (W).
             - luminosity_main: [float] Luminosity of the main fragment (W).
             - luminosity_eroded: [float] Luminosity of the eroded and disrupted fragments (W).
@@ -1503,9 +1717,6 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     cdef list fragments_active_at_tick_start
     cdef dict fragmentation_entry_by_id
 
-    # IDs of the fragmentation entries whose fragments are fragmented again by other entries
-    cdef set fragmented_entry_ids = set()
-
     # Fragment in the loop, the leading fragment, the front-most fragment of any number of grains, and the
     #   indices in the fragments and in a light curve
     cdef FragmentCy frag
@@ -1525,8 +1736,10 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     cdef double deceleration_total, gv, cos_z, sin_z_sq, sin_z, accel_along, av, ah, tau, lum, q, dyn_press
     cdef bint release_grains
 
+    # Part of the full time step
+    cdef double step_fraction = dt/const_obj.dt
+
     # Constants which do not change within a time step, read once
-    cdef double dt = const_obj.dt
     cdef double h_init = const_obj.h_init
     cdef double zenith_angle = const_obj.zenith_angle
     cdef double cos_zc = cos(zenith_angle)
@@ -1555,10 +1768,6 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     #   for the leading fragment, so a fragment that dies partway through this tick still counts with its
     #   just-computed position for the tick it died on
     fragments_active_at_tick_start = [frag_obj for frag_obj in fragments if (<FragmentCy?>frag_obj).active]
-
-    # Find the entries whose fragments are fragmented again, to apply the entries also to these fragments
-    if fragmentation_on:
-        fragmented_entry_ids = hooks.fragmentedEntryIds(const_obj)
 
     # Index the complex fragmentation entries by id once, so that the light curve of a fragment finds its
     #   entry without a scan of all entries
@@ -1615,8 +1824,9 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
                 cos_zc, r_earth, frag.h_grav_drop_total, atm_table, dens_co, ablation_fraction, \
                 lum_eff_type, lum_eff, mu, v_kill, rk4_out, &h_substep, frag.m_shape, shape_exp)
 
-        # Remember the substep for the next time step of the fragment
-        frag.rk4_substep = h_substep
+        # Remember the substep for the next time step of the fragment, if this one was not shortened
+        if dt == const_obj.dt:
+            frag.rk4_substep = h_substep
 
         # Take the results of the integration from the output array
         mass_loss_total = rk4_out[0]
@@ -1789,18 +1999,17 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
                             tau_over_lum_data = frag_entry.main_tau_over_lum
 
                         n_data = len(time_data)
-                        total_time = const_obj.total_time
 
                         # Add the current integration time, if the last time entry is not the current time
-                        if (not n_data) or (total_time != time_data[n_data - 1]):
-                            time_data.append(total_time)
-                            luminosity_data.append(frag.lum)
-                            tau_over_lum_data.append(tau*frag.lum)
+                        if (not n_data) or (time_end != time_data[n_data - 1]):
+                            time_data.append(time_end)
+                            luminosity_data.append(frag.lum*step_fraction)
+                            tau_over_lum_data.append(tau*frag.lum*step_fraction)
 
                         # Add to the total luminosity at the current time step that's already been added
                         else:
-                            luminosity_data[n_data - 1] += frag.lum
-                            tau_over_lum_data[n_data - 1] += tau*frag.lum
+                            luminosity_data[n_data - 1] += frag.lum*step_fraction
+                            tau_over_lum_data[n_data - 1] += tau*frag.lum*step_fraction
 
                         # Keep the motion and the mass of the leading fragment of the entry
                         if not frag.grain:
@@ -1808,6 +2017,7 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
                             length_data = frag_entry.main_length_data
 
                             if len(length_data) < len(time_data):
+                                frag_entry.main_motion_time_data.append(const_obj.total_time)
                                 length_data.append(frag.length)
                                 frag_entry.main_frag_height_data.append(frag.h)
                                 frag_entry.main_vel_data.append(frag.v)
@@ -1815,6 +2025,7 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
 
                             elif frag.length > length_data[len(length_data) - 1]:
                                 n_data = len(length_data)
+                                frag_entry.main_motion_time_data[n_data - 1] = const_obj.total_time
                                 length_data[n_data - 1] = frag.length
                                 frag_entry.main_frag_height_data[n_data - 1] = frag.h
                                 frag_entry.main_vel_data[n_data - 1] = frag.v
@@ -1956,9 +2167,6 @@ def ablateAllCy(list fragments, const_obj, bint compute_wake, wake_heights_queue
     #   runSimulation() scans after the run for the main fragment and the final masses of the fragmentations
     fragments = [frag_obj for frag_obj in fragments \
         if (<FragmentCy?>frag_obj).active or (not (<FragmentCy?>frag_obj).grain)]
-
-    # Increment the running time
-    const_obj.total_time += const_obj.dt
 
     # Weigh the tau by luminosity
     if luminosity_total > 0:

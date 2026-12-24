@@ -44,19 +44,22 @@ def timeout_handler(signum, frame):
 
 
 def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P_0m):
-    """ Integrate the luminosity over time and create a new luminosity array.
+    """ Average the simulated luminosity over the frames. The luminosity of a time step is its average over
+        the step, which ends at the given time, so a step at the edge of a frame counts with the part of it
+        which is in the frame.
 
     Arguments:
         all_simulated_time: [ndarray] Array of all simulated time steps.
         time_fps: [ndarray] Array of time steps corresponding to the frames (observed time).
         luminosity_arr: [ndarray] Array of simulated luminosity values corresponding to `all_simulated_time`.
-        dt: [float] Simulation time step (not actively used in simple mean calculation but kept for signature).
+        dt: [float] Time step of the simulation (s), taken as the length of the first step.
         fps: [float or ndarray] Frames per second, defining the integration window (1/fps). Either one value
             or one for every frame.
         P_0m: [float] Power of a zero-magnitude meteor (approx 840 W).
 
     Return:
-        new_luminosity_arr: [ndarray] integrated/averaged luminosity at `time_fps` points.
+        new_luminosity_arr: [ndarray] Average luminosity of the frames which end at `time_fps`, NaN for the
+            frames outside the simulation.
         new_abs_magnitude: [ndarray] Calculated absolute magnitude from the new luminosity.
 
     """
@@ -64,15 +67,24 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
     # make a copy of the luminosity_arr to make the new_luminosity_arr
     new_luminosity_arr = np.full(len(time_fps), np.nan) 
     new_abs_magnitude = np.full(len(time_fps), np.nan)
-    # new_luminosity_arr = self.luminosity_arr
+
+    # Take the beginnings of the time steps
+    step_beginnings = np.append(all_simulated_time[0] - dt, all_simulated_time[:-1])
+
     exposures = np.broadcast_to(1/np.asarray(fps, dtype=float), (len(time_fps), ))
     for i in range(len(time_fps)):
-        # pick all the self.time_arr between time_sampled_lum[i]-1/fps and time_sampled_lum[i] in self.time_arr
-        mask = (all_simulated_time > time_fps[i] - exposures[i]) & (all_simulated_time <= time_fps[i])
-        # sum them together and divide by 1/self.fps_lum
-        # new_luminosity_arr[i] = (np.sum(luminosity_arr[mask])*dt)/abs(np.max(all_simulated_time[mask])-np.min(all_simulated_time[mask])) # 1/self.fps_lum
-        # simply take the mean of the luminosity_arr[mask] and assign it to new_luminosity_arr[i]
-        new_luminosity_arr[i] = np.mean(luminosity_arr[mask])
+
+        # Take the time of every step which is in the frame
+        step_times = np.minimum(all_simulated_time, time_fps[i]) \
+            - np.maximum(step_beginnings, time_fps[i] - exposures[i])
+        mask = step_times > 0
+
+        # Take the mean luminosity over the frame from the beginning of the simulation, with no light after
+        #   its end
+        if np.any(mask):
+            frame_time = time_fps[i] - max(step_beginnings[0], time_fps[i] - exposures[i])
+            new_luminosity_arr[i] = np.sum(luminosity_arr[mask]*step_times[mask])/frame_time
+
         new_abs_magnitude[i] = -2.5*np.log10(new_luminosity_arr[i]/P_0m)
     return new_luminosity_arr, new_abs_magnitude
 
