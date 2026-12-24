@@ -1,0 +1,265 @@
+""" Tests of the comparison of the measured wake profiles with the simulated wake. """
+
+from __future__ import print_function, division, absolute_import
+
+import copy
+import json
+import pickle
+
+import numpy as np
+import pytest
+
+from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise
+from wmpl.Dynesty.Wake import WAKE_EXTENSION, WAKE_NOISE_RANGE, WAKE_PSF, WakeProfile, lightExtent, \
+    logLikelihoodWake, matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, \
+    wakeHeightsToSimulate
+from wmpl.MetSim.GUI import SimulationResults
+from wmpl.MetSim.MetSimErosion import Constants, runSimulation
+
+
+# Heights of the wake profiles (m)
+WAKE_HEIGHTS = (92000.0, 90000.0, 88000.0, 86000.0)
+
+# Noise of the background and relative error of the simulated measurements
+NOISE_FLOOR = 150.0
+NOISE_WAKE = 0.05
+
+
+
+def makeConstants(**kwargs):
+    """ Make a meteoroid of 0.05 g at 23 km/s which erodes into grains.
+
+    Keyword arguments:
+        kwargs: [dict] Constants to change.
+
+    Return:
+        const: [Constants object] Constants of the simulation.
+    """
+
+    const = Constants()
+    const.dens_co = np.array(const.dens_co)
+    const.dt = 0.005
+    const.v_init = 23000.0
+    const.zenith_angle = np.radians(40.0)
+    const.m_init = 5e-5
+    const.rho = 800.0
+    const.sigma = 3e-8
+    const.erosion_on = True
+    const.erosion_height_start = 100000.0
+    const.erosion_coeff = 1e-7
+    const.erosion_height_change = 50000.0
+    const.erosion_coeff_change = 1e-7
+    const.erosion_mass_index = 1.8
+    const.erosion_mass_min = 1e-10
+    const.erosion_mass_max = 1e-8
+    const.disruption_on = False
+    const.__dict__.update(kwargs)
+
+    return const
+
+
+
+def simulateWakes(const, profiles):
+    """ Simulate the wake at the heights of the profiles.
+
+    Arguments:
+        const: [Constants object] Constants of the simulation.
+        profiles: [list of WakeProfile objects] Measured profiles.
+
+    Return:
+        sim: [SimulationResults object] Simulation with the wakes.
+    """
+
+    const = copy.deepcopy(const)
+    const.wake_heights = wakeHeightsToSimulate(profiles, const)
+    const.wake_extension = WAKE_EXTENSION
+
+    frag_main, results_list, wake_results = runSimulation(const, compute_wake=True)
+    sim = SimulationResults(const, frag_main, results_list, [None]*len(results_list))
+    sim.wake_results = wake_results
+
+    return sim
+
+
+
+def simulateProfiles(const, gain=1.0, seed=0, psf=WAKE_PSF):
+    """ Simulate the measurement of the wake, with a different brightness scale and shift of every profile.
+
+    Arguments:
+        const: [Constants object] Constants of the simulation.
+
+    Keyword arguments:
+        gain: [float] Factor of the brightness of all profiles. 1 by default.
+        seed: [int] Seed of the random numbers. 0 by default.
+        psf: [tuple] Point spread function. WAKE_PSF by default.
+
+    Return:
+        profiles: [list of WakeProfile objects] Measured profiles.
+    """
+
+    rng = np.random.default_rng(seed)
+
+    length = np.arange(-190.0, 38.0, 1.5)
+    profiles = [WakeProfile('1', i, height, length, np.zeros(len(length)), NOISE_FLOOR, psf) \
+        for i, height in enumerate(WAKE_HEIGHTS)]
+    matched = matchWakes(profiles, simulateWakes(const, profiles))
+
+    for profile, wakes in zip(profiles, matched):
+
+        sim_length, sim_luminosity = profile.simulatedProfile(wakes)
+        signal = rng.uniform(1e4, 3e4)*np.interp(length - rng.uniform(-5, 5), sim_length, \
+            sim_luminosity/np.max(sim_luminosity))
+
+        profile.intensity = gain*(signal*(1.0 + NOISE_WAKE*rng.normal(size=len(length))) \
+            + NOISE_FLOOR*rng.normal(size=len(length)) + 100.0)
+        profile.noise_floor = gain*NOISE_FLOOR
+
+    return profiles
+
+
+
+def testLikelihoodDoesNotDependOnTheGain():
+    """ Check that the brightness units of the camera only add a constant to the log likelihood. """
+
+    const = makeConstants()
+    other_const = makeConstants(erosion_coeff=2e-7)
+
+    differences = []
+    for gain in (1.0, 0.01):
+        profiles = simulateProfiles(const, gain=gain)
+        differences.append(logLikelihoodWake(simulateWakes(const, profiles), profiles, NOISE_WAKE) \
+            - logLikelihoodWake(simulateWakes(other_const, profiles), profiles, NOISE_WAKE))
+
+    assert differences[0] > 10
+    assert np.isclose(differences[0], differences[1], rtol=1e-6)
+
+
+
+@pytest.mark.parametrize('name, factor', [('erosion_mass_max', 5.0), ('erosion_mass_max', 0.2), \
+    ('erosion_mass_index', 1.2), ('erosion_coeff', 1.5), ('erosion_coeff', 0.67), ('sigma', 1.5)])
+def testTrueValuesAreMoreLikely(name, factor):
+    """ Check that the likelihood of the wake is higher for the true values than for wrong ones. """
+
+    const = makeConstants()
+    profiles = simulateProfiles(const)
+    wrong_const = makeConstants(**{name: factor*getattr(const, name)})
+
+    assert logLikelihoodWake(simulateWakes(const, profiles), profiles, NOISE_WAKE) \
+        > logLikelihoodWake(simulateWakes(wrong_const, profiles), profiles, NOISE_WAKE) + 10
+
+
+
+def testTimeStep():
+    """ Check that the simulated profiles hardly depend on the time step, although the grains are only released
+        once in every step.
+    """
+
+    profiles = simulateProfiles(makeConstants())
+
+    simulated = []
+    for dt in (0.005, 0.001):
+        matched = matchWakes(profiles, simulateWakes(makeConstants(dt=dt), profiles))
+        simulated.append([profile.simulatedProfile(wakes)[1] for profile, wakes in zip(profiles, matched)])
+
+    for coarse, fine in zip(*simulated):
+        assert np.max(np.abs(coarse/np.max(coarse) - fine/np.max(fine))) < 0.01
+
+
+
+def testShiftScaleAndBackground():
+    """ Check that the shift, the brightness scale and the background of a profile are found. """
+
+    length = np.arange(-190.0, 38.0, 1.5)
+    sim_length = np.arange(-250.0, 80.0, 0.25)
+    sim_luminosity = 7.0*pointSpread(sim_length, *WAKE_PSF)
+
+    intensity = 20000.0*np.interp(length - 3.4, sim_length, sim_luminosity/np.max(sim_luminosity)) + 500.0
+    profile = WakeProfile('1', 0, 90000.0, length, intensity, NOISE_FLOOR)
+    _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, NOISE_WAKE, return_fit=True)
+
+    assert np.isclose(shift, 3.4, atol=0.11)
+    assert np.isclose(scale, 20000.0, rtol=0.02)
+    assert np.isclose(background, 500.0, atol=100.0)
+
+
+
+def testMeteoroidWhichDidNotReachTheHeight():
+    """ Check that a simulation which ends above a measured wake has a finite but much lower likelihood. """
+
+    const = makeConstants()
+    profiles = simulateProfiles(const)
+    small = simulateWakes(makeConstants(m_init=1e-9, erosion_on=False), profiles)
+
+    assert matchWakes(profiles, small)[-1] == []
+
+    log_likelihood = logLikelihoodWake(small, profiles, NOISE_WAKE)
+    assert np.isfinite(log_likelihood)
+    assert log_likelihood < logLikelihoodWake(simulateWakes(const, profiles), profiles, NOISE_WAKE) - 100
+
+
+
+def testLightExtent():
+    """ Check that the light of equal grains fills the space between them, and that other fragments stay
+        where they are.
+    """
+
+    class Fragment(object):
+        def __init__(self, m_init):
+            self.m_init = m_init
+
+    class SimulatedWake(object):
+        frag_list = [Fragment(mass) for mass in (1e-9, 1e-3, 1e-9, 1e-9)]
+        length_points = np.array([-10.0, 0.0, -30.0, -18.0])
+
+    back, front = lightExtent(SimulatedWake())
+
+    assert np.allclose(front - back, [8.0, 0.25, 12.0, 10.0])
+    assert np.isclose(back[0], front[3])
+    assert np.isclose(back[3], front[2])
+
+
+
+def testMeasuredPointSpreadAndNoise():
+    """ Check that the point spread function and the noise of the background are measured on the profiles. """
+
+    psf = (4.0, 18.0, 0.35)
+    profiles = simulateProfiles(makeConstants(erosion_coeff=1e-9), psf=psf)
+
+    noise = measureBackgroundNoise(profiles)
+    assert np.isclose(noise, NOISE_FLOOR, rtol=0.35)
+
+    core, halo, halo_part = measurePointSpread(profiles)
+    assert np.isclose(core, psf[0], rtol=0.15)
+    assert np.isclose(halo, psf[1], rtol=0.4)
+    assert np.isclose(halo_part, psf[2], atol=0.12)
+
+
+
+def testSavedProfiles():
+    """ Check that the profiles can be saved and give the same likelihood after they are loaded. """
+
+    const = makeConstants()
+    profiles = simulateProfiles(const)
+    sim = simulateWakes(const, profiles)
+    log_likelihood = logLikelihoodWake(sim, profiles, NOISE_WAKE)
+
+    for loaded in ([WakeProfile(**json.loads(json.dumps(profile.toDict()))) for profile in profiles], \
+        pickle.loads(pickle.dumps(profiles))):
+
+        assert np.isclose(logLikelihoodWake(sim, loaded, NOISE_WAKE), log_likelihood, rtol=1e-12)
+
+
+
+def testWakeNoiseIsSampled():
+    """ Check that the error of the wake is only added if the wake is fitted and the error is not given. """
+
+    bounds, flags_dict = [(1.0, 2.0)], {'m_init': ['log']}
+    assert 'wake' in FIT_DATA_NOISE
+    assert 'wake' not in DEFAULT_FIT_DATA
+
+    assert addWakeNoise(bounds, flags_dict, {}, ('lum', 'lag')) == (bounds, flags_dict)
+    assert addWakeNoise(bounds, flags_dict, {'noise_wake': 0.1}, ('lum', 'wake')) == (bounds, flags_dict)
+
+    new_bounds, new_flags = addWakeNoise(bounds, flags_dict, {}, ('lum', 'wake'))
+    assert list(new_flags) == ['m_init', 'noise_wake']
+    assert np.allclose(new_bounds[1], np.log10(WAKE_NOISE_RANGE))

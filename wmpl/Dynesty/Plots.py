@@ -36,7 +36,8 @@ except ImportError:
 from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
     leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
     logLikelihoodDynesty
-from wmpl.Dynesty.Priors import FIT_DATA_NOISE
+from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
+from wmpl.Dynesty.Wake import matchWakes
 from wmpl.Dynesty.Results import RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
@@ -1831,6 +1832,66 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
 
 
 
+def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
+    """ Plot the measured wake profiles and the simulated ones.
+
+    Arguments:
+        obs_data: [object] Observations with the wake profiles and the relative error of the wake.
+        sim_data: [SimulationResults object] Simulation with the wakes.
+        output_folder: [str] Path to the output folder.
+        file_name: [str] Beginning of the name of the plot.
+
+    Keyword arguments:
+        max_plots: [int] Largest number of plotted profiles, which are taken evenly in height. 32 by default.
+    """
+
+    # Take the profiles evenly in height
+    profiles = obs_data.wake_profiles
+    matched = matchWakes(profiles, sim_data)
+    chosen = np.unique(np.linspace(0, len(profiles) - 1, min(max_plots, len(profiles))).astype(int))
+
+    n_columns = min(8, len(chosen))
+    n_rows = int(np.ceil(len(chosen)/n_columns))
+    fig, axes = plt.subplots(n_rows, n_columns, figsize=(2.8*n_columns, 2.4*n_rows), sharex=True, squeeze=False)
+
+    for ax, index in zip(axes.ravel(), chosen):
+
+        profile = profiles[index]
+        sim_length, sim_luminosity = profile.simulatedProfile(matched[index])
+        _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, obs_data.noise_wake, \
+            return_fit=True)
+
+        # Plot everything relative to the peak of the measured profile, without the background
+        signal = profile.smoothIntensity()
+        peak = np.max(signal)
+        error = np.hypot(profile.noise_floor, obs_data.noise_wake*signal)
+        ax.fill_between(profile.length, (signal - background - error)/peak, (signal - background + error)/peak, \
+            color='0.85', linewidth=0)
+        ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
+
+        if sim_length is not None:
+            ax.plot(profile.length, scale/peak*np.interp(profile.length - shift, sim_length, \
+                sim_luminosity/np.max(sim_luminosity), left=0, right=0), color='tab:red', linewidth=1)
+
+        ax.set_title("{:.2f} km, site {:s}".format(profile.height/1000, profile.site_id), fontsize=8)
+        ax.tick_params(labelsize=7)
+
+    # Remove the empty plots
+    for ax in axes.ravel()[len(chosen):]:
+        ax.axis('off')
+
+    fig.supxlabel("Distance from the leading fragment (m)", fontsize=9)
+    fig.supylabel("Relative brightness", fontsize=9)
+    fig.suptitle("Wake: measured (black), its error (gray) and simulated (red)", fontsize=9)
+    fig.tight_layout()
+
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+    fig.savefig(os.path.join(output_folder, file_name + '_wake.png'), dpi=200)
+    plt.close(fig)
+
+
+
 def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False):
     """ Plot the dynesty results (trace plots, corner plots) and save them.
     
@@ -1946,7 +2007,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]",
-        'noise_lum_rel': r"$\sigma_{rel}$"
+        'noise_lum_rel': r"$\sigma_{rel}$",
+        'noise_wake': r"$\sigma_{wake}$"
     }
 
     # Mapping of original variable names to LaTeX-style labels
@@ -1982,7 +2044,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]",
-        'noise_lum_rel': r"$\sigma_{rel}$"
+        'noise_lum_rel': r"$\sigma_{rel}$",
+        'noise_wake': r"$\sigma_{wake}$"
     }
 
     # check if there are variables in the flags_dict that are not in the variable_map
@@ -2436,6 +2499,12 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
     _ = constructConstants(all_samples_median, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_median.json')
 
+    # Plot the wake of the best fit with the noise of the best sample
+    if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
+        obs_data.noise_wake = dict(fixed_values, **dict(zip(variables, best_guess)))['noise_wake']
+        plotWake(obs_data, runSimulationDynesty(best_guess, obs_data, variables, fixed_values, \
+            compute_wake=True), os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit')
+
     ### PLOT JSON DATA VS OBS ###
 
     # Take the noise of the best sample, with the parameters sampled in the logarithm as linear values
@@ -2709,7 +2778,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         f.write(f"Approx. mass weighted $\\rho$ : {rho_median_approx:.2f} 95CI ({rho_low95_approx:.2f} - {rho_high95_approx:.2f}) kg/m^3\n")
         if save_backup:
             f.write(f"Real mass weighted $\\rho$ : {rho_median_real:.2f} 95CI ({rho_lo_real:.2f} - {rho_hi_real:.2f}) kg/m^3\n")
-        f.write("Fitted data: {:s}\n".format(", ".join(getattr(obs_data, 'fit_data', FIT_DATA_NOISE))))
+        f.write("Fitted data: {:s}\n".format(", ".join(getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA))))
         f.write("\nBest fit Noise:\n")
         f.write("{:<8}|{:>12}|{:>12}|{:>12}|{:>12}|\n".format(
             "Noise:", "Abs.Mag [-]", "Lum [W]", "Vel [km/s]", "Lag [m]"))

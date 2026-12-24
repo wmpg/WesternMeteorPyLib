@@ -8,9 +8,14 @@ import numpy as np
 from scipy.optimize import curve_fit
 from scipy.stats import norm, invgamma
 
+from wmpl.Dynesty.Wake import WAKE_NOISE_RANGE
+
 
 # Data which can be fitted, with the name of its noise
-FIT_DATA_NOISE = {'lum': 'noise_lum', 'lag': 'noise_lag'}
+FIT_DATA_NOISE = {'lum': 'noise_lum', 'lag': 'noise_lag', 'wake': 'noise_wake'}
+
+# Data of the observations in which the available data is not given
+DEFAULT_FIT_DATA = ('lum', 'lag')
 
 
 
@@ -237,7 +242,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
                 return value
 
         # Skip the noise of the data which was not observed, as it cannot be estimated
-        available_data = getattr(object_meteor, 'available_data', tuple(FIT_DATA_NOISE))
+        available_data = getattr(object_meteor, 'available_data', DEFAULT_FIT_DATA)
         unused_noise = [FIT_DATA_NOISE[data] for data in FIT_DATA_NOISE if data not in available_data]
 
         with open(file_path, 'r') as file:
@@ -887,7 +892,7 @@ def removeUnusedNoise(bounds, flags_dict, fixed_values, fit_data):
         bounds: [list] Bounds of the sampled parameters.
         flags_dict: [dict] Flags of the sampled parameters, in the order of the bounds.
         fixed_values: [dict] Values of the fixed parameters.
-        fit_data: [tuple of str] Fitted data, lum and lag or one of them.
+        fit_data: [tuple of str] Fitted data, some of lum, lag and wake.
 
     Return:
         bounds, flags_dict, fixed_values: [tuple] The parameters without the unused noise.
@@ -902,6 +907,26 @@ def removeUnusedNoise(bounds, flags_dict, fixed_values, fit_data):
     fixed_values = {var_name: value for var_name, value in fixed_values.items() if var_name not in unused}
 
     return bounds, flags_dict, fixed_values
+
+
+
+def addWakeNoise(bounds, flags_dict, fixed_values, fit_data):
+    """ Sample the relative error of the wake if the wake is fitted and the error is not in the prior file.
+
+    Arguments:
+        bounds: [list] Bounds of the sampled parameters.
+        flags_dict: [dict] Flags of the sampled parameters, in the order of the bounds.
+        fixed_values: [dict] Values of the fixed parameters.
+        fit_data: [tuple of str] Fitted data.
+
+    Return:
+        bounds, flags_dict: [tuple] Sampled parameters with the error of the wake.
+    """
+
+    if ('wake' not in fit_data) or ('noise_wake' in flags_dict) or ('noise_wake' in fixed_values):
+        return bounds, flags_dict
+
+    return list(bounds) + [tuple(np.log10(WAKE_NOISE_RANGE))], dict(flags_dict, noise_wake=['log'])
 
 
 

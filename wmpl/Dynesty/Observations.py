@@ -17,6 +17,8 @@ from scipy.optimize import minimize
 from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, matchCamera, \
     medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
+from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
+from wmpl.Dynesty.Wake import WakeError, WakeProfile, loadWakeProfiles
 from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
@@ -356,11 +358,13 @@ class ObservationData:
         lc_file: [str] Path to a CSV file with the light curve, which is used in place of the one in the
             pickle file. Empty string by default.
         usg_input: [bool] The file is a USG/CNEOS input file of the MetSim GUI. False by default.
+        wake_dir: [str] Path to the folder with the wake profiles measured with mirfit. Only used for pickle
+            files. Empty string by default.
 
     """
     def __init__(self, obs_file_path, use_all_cameras=False, lag_noise_prior=40, lum_noise_prior=2.5, 
                  fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", camera_file="",
-                 lc_file="", usg_input=False):
+                 lc_file="", usg_input=False, wake_dir=""):
         self.noise_lag = lag_noise_prior
         self.noise_lum = lum_noise_prior
         self.file_name = obs_file_path
@@ -375,11 +379,15 @@ class ObservationData:
         elif obs_file_path.endswith('.pickle'):
             self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior, \
                 camera_file, lc_file)
+            if wake_dir:
+                self.loadWake(wake_dir)
         elif obs_file_path.endswith('.json'):
             if camera_file:
                 print("The camera file is only used for pickle files, not for:", obs_file_path)
             if lc_file:
                 print("The light curve file is only used for pickle files, not for:", obs_file_path)
+            if wake_dir:
+                print("The wake profiles are only used for pickle files, not for:", obs_file_path)
             self.loadJSONData(use_all_cameras)
         else:
             # file type not supported
@@ -395,6 +403,8 @@ class ObservationData:
                 return float(obj)
             if isinstance(obj, (np.int32, np.int64)):
                 return int(obj)
+            if isinstance(obj, list) and obj and isinstance(obj[0], WakeProfile):
+                return [profile.toDict() for profile in obj]
             return obj
 
         data = {k: convert(v) for k, v in self.__dict__.items()}
@@ -403,6 +413,40 @@ class ObservationData:
             json.dump(data, f, indent=2)
         
         print(f"Saved object state to {filepath}")
+
+    def loadWake(self, wake_dir):
+        """ Load the wake profiles, which are placed on the trajectory with the sites they were measured on.
+
+        Arguments:
+            wake_dir: [str] Path to the folder with the wid_<site>_<frame>.txt files.
+        """
+
+        # Do nothing if the trajectory could not be loaded
+        if not hasattr(self, 'height_lag'):
+            return
+
+        file_names = self.file_name if isinstance(self.file_name, list) else [self.file_name]
+        for file_name in file_names:
+
+            traj = loadPickle(*os.path.split(file_name))
+            self.wake_profiles = loadWakeProfiles(traj, wake_dir)
+
+            if self.wake_profiles:
+                break
+
+        else:
+            raise WakeError("There are no wid_<site>_<frame>.txt files in {:s} with the sites of the " \
+                "trajectory".format(wake_dir))
+
+        self.noise_wake = 0.2
+        self.available_data = tuple(getattr(self, 'available_data', DEFAULT_FIT_DATA)) + ('wake', )
+
+        # Save the content of the profiles with the run
+        content = json.dumps([profile.toDict() for profile in self.wake_profiles]).encode('utf-8')
+        self.camera_settings = "; ".join([text for text in (getattr(self, 'camera_settings', ""), \
+            "wake with {:d} profiles, {:s}".format(len(self.wake_profiles), \
+            hashlib.md5(content).hexdigest()[:8])) if text])
+
 
     def loadUSGData(self, usg_file, P_0m_prior=np.nan):
         """ Load the light curve of a USG/CNEOS input file. The motion of the fireball is not measured, only
@@ -1600,6 +1644,10 @@ class ObservationData:
 
             restored_dict = restore_data(data_dict)
             self.__dict__.update(restored_dict)
+
+            # Make the wake profiles again from their measurements
+            if 'wake_profiles' in restored_dict:
+                self.wake_profiles = [WakeProfile(**profile) for profile in restored_dict['wake_profiles']]
 
             # The data saved by an older version of wmpl was simulated with the shape kept
             if isinstance(getattr(self, 'const', None), dict):

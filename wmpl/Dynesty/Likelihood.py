@@ -9,7 +9,8 @@ import signal
 import numpy as np
 from scipy.special import log_ndtr
 
-from wmpl.Dynesty.Priors import FIT_DATA_NOISE
+from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
+from wmpl.Dynesty.Wake import WAKE_EXTENSION, wakeHeightsToSimulate, logLikelihoodWake
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
     lagTimeOffsetMax
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
@@ -19,7 +20,7 @@ from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativ
 POSITIVE_PARAMETERS = ('v_init', 'm_init', 'rho', 'rho_grain', 'gamma', 'shape_factor', 'lum_eff', \
     'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'peak_height', 'disruption_mass_min_ratio', \
     'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', \
-    'noise_lum', 'noise_lum_rel')
+    'noise_lum', 'noise_lum_rel', 'noise_wake')
 
 # Parameters which can also be zero, which turns the process off
 NON_NEGATIVE_PARAMETERS = ('sigma', 'erosion_coeff', 'erosion_coeff_change', 'erosion_sigma_change', \
@@ -214,7 +215,7 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
 
 
 
-def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var):
+def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, compute_wake=False):
     """ Run the MetSim simulation with the given parameters.
 
     Arguments:
@@ -222,6 +223,9 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var):
         real_event: [object] Object containing the real event data (e.g. observation data).
         var_names: [list] List of variable names corresponding to `parameter_guess`.
         fix_var: [dict] Dictionary of fixed variables.
+
+    Keyword arguments:
+        compute_wake: [bool] Save the wake at the heights at which it was measured. False by default.
 
     Return:
         simulation_MetSim_object: [object] SimulationResults object containing the simulation results.
@@ -231,9 +235,16 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var):
     # build the const to run the
     const_nominal = constructConstants(parameter_guess, real_event, var_names, fix_var)
 
+    # Choose the heights and the length of the saved wake
+    if compute_wake:
+        const_nominal.wake_heights = wakeHeightsToSimulate(real_event.wake_profiles, const_nominal)
+        const_nominal.wake_extension = WAKE_EXTENSION
+
     # Run the simulation, leaving a ZeroDivisionError of an unphysical draw to the caller to reject
-    frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=False)
-    simulation_MetSim_object = SimulationResults(const_nominal, frag_main, results_list, wake_results)
+    frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=compute_wake)
+    simulation_MetSim_object = SimulationResults(const_nominal, frag_main, results_list, \
+        [None]*len(results_list))
+    simulation_MetSim_object.wake_results = wake_results
 
     return simulation_MetSim_object
 
@@ -877,6 +888,8 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
             obs_metsim_obj.noise_lag = guess_var[i]
         if var_name == 'noise_lum':
             obs_metsim_obj.noise_lum = guess_var[i]
+        if var_name == 'noise_wake':
+            obs_metsim_obj.noise_wake = guess_var[i]
 
     # Take the relative noise, which is not used if it is not in the prior file
     obs_metsim_obj.noise_lum_rel = dict(fix_var, **dict(zip(var_names, guess_var))).get('noise_lum_rel', 0.0)
@@ -896,13 +909,17 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         if guess_var[var_names.index('rho')] > guess_var[var_names.index('erosion_rho_change')]:
             return -np.inf
 
+    fit_data = getattr(obs_metsim_obj, 'fit_data', DEFAULT_FIT_DATA)
+    fit_wake = 'wake' in fit_data
+
     ### ONLY on LINUX ###
 
     # check if the OS is not Linux
     if os.name != 'posix':
         # If not Linux, run the simulation without timeout
         try:
-            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var)
+            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
+                compute_wake=fit_wake)
 
         # Reject an unphysical draw
         except ZeroDivisionError:
@@ -913,7 +930,8 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         signal.alarm(timeout)  # Start the timer for timeout
         # get simulated LC intensity on the object
         try: # try to run the simulation
-            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var)
+            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
+                compute_wake=fit_wake)
         except TimeoutException:
             print('timeout')
             return -np.inf  # immediately return -np.inf if times out
@@ -926,11 +944,13 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
             signal.alarm(0)  # Cancel alarm
 
     # Add up the likelihoods of the fitted data
-    fit_data = getattr(obs_metsim_obj, 'fit_data', tuple(FIT_DATA_NOISE))
     log_likelihood_tot = 0.0
     if 'lum' in fit_data:
         log_likelihood_tot += logLikelihoodLum(simulation_results, obs_metsim_obj)
     if ('lag' in fit_data) and np.isfinite(log_likelihood_tot):
         log_likelihood_tot += logLikelihoodLag(simulation_results, obs_metsim_obj)
+    if fit_wake and np.isfinite(log_likelihood_tot):
+        log_likelihood_tot += logLikelihoodWake(simulation_results, obs_metsim_obj.wake_profiles, \
+            obs_metsim_obj.noise_wake)
 
     return log_likelihood_tot
