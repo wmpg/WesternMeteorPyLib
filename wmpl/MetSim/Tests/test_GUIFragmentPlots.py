@@ -4,7 +4,8 @@ The tests check that:
     - the motion and the mass kept for every fragmentation entry are those of its leading fragment,
     - the lengths and speeds of the fragments are in the same frame as those of the main fragment,
     - the fragments have different styles, and the grains and the dust the color of their parent,
-    - the lines and the labels are drawn without changing the limits of the plot.
+    - the lines and the labels are drawn without changing the limits of the plot,
+    - the luminous efficiency is plotted for all light and for every entry.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_GUIFragmentPlots.py -v
@@ -20,7 +21,7 @@ import numpy as np
 
 import wmpl.MetSim.MetSimErosion as MetSimErosion
 from wmpl.MetSim.GUI import FRAGMENT_COLORS, FRAGMENT_LINE_STYLES, FragmentationEntry, SimulationResults, \
-    fragmentPlotStyles, plotFragmentGrains, plotFragments
+    fragmentPlotStyles, plotFragmentGrains, plotFragments, plotLuminousEfficiency
 from wmpl.MetSim.Tests.test_MetSimFragmentationParent import fragmentingConstants
 
 
@@ -182,5 +183,30 @@ def testLinesAndLabelsOfTheFragments():
     plotFragments(ax, cascadeEntries(), lambda frag_entry: (frag_entry.main_abs_mag, []))
     plotFragmentGrains(ax, cascadeEntries(), lambda frag_entry: (frag_entry.grains_abs_mag, []))
     assert len(ax.get_lines()) == 0
+
+    plt.close(fig)
+
+
+
+def testLuminousEfficiencyPlot():
+    """ Check the lines of the luminous efficiency, in percent, with a constant efficiency. """
+
+    const = fragmentingConstants(cascadeEntries())
+    const.fragmentation_show_individual_lcs = True
+    const.lum_eff_type = 0
+    const.lum_eff = 0.7
+    sr = SimulationResults(const, *MetSimErosion.runSimulation(const))
+
+    fig, ax = plt.subplots()
+    plotLuminousEfficiency(ax, sr, 42.0, 90.0)
+
+    # The lines of all light and the main fragment, and two groups of fragments and two of dust
+    assert len(ax.get_lines()) == 6
+    assert ax.get_ylim() == (42.0, 90.0)
+
+    # The efficiency is the same for everything which gives light
+    for line in ax.get_lines():
+        tau = np.array(line.get_xdata(), dtype=np.float64)
+        assert np.any(np.isfinite(tau)) and np.allclose(tau[np.isfinite(tau)], 0.7)
 
     plt.close(fig)

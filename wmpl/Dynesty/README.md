@@ -460,6 +460,7 @@ When finished, a `_results` folder is generated (e.g., `20191023_091225_results`
 * **`*_USG_light_curve.png`**: Light curve of a USG/CNEOS fireball in time, in place of the plots in height.
 * **`*_rho_mass_weighted_distribution.png`**: Useful for multiple fragmentations; shows mass-weighted density.
 * **`*_tau_distribution.png`**: Luminous efficiency ($\tau$) derived from photometric mass ($\tau = 2 E_{rad} / (m_{init} v_0^2)$).
+* **`fit_plots/*_best_fit_lum_eff.png`**: Luminous efficiency of the best fit against height, of all light (weighted by the luminosity), the main fragment, the grains and the fragmentation entries. It comes from the efficiency model used in the simulation (`lum_eff_type`) and is not measured. It is the same plot as the one of the luminous efficiency in the MetSim GUI.
 * **`posterior_backup.pkl.gz`**: A compressed archive containing comprehensive simulation data (samples, weights, best guesses, erosion dynamics).
 
 ---
