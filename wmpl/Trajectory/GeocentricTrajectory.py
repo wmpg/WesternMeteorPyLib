@@ -817,6 +817,18 @@ class GeocentricFit(object):
 
 
 
+    def __setstate__(self, state):
+        """ Load a pickle without kept paths, also one of an older version of the solver, which kept none.
+
+        Arguments:
+            state: [dict] The attributes of the pickle.
+        """
+
+        self.__dict__.update(state)
+        self.grid_cache = {}
+
+
+
     def losResiduals(self, params, weighted=True):
         """ Compute the residuals of the lines of sight: the component of the direction to the model position
             perpendicular to the measured direction, split into the parts along and across the apparent
@@ -4423,7 +4435,8 @@ class GeocentricTrajectory(object):
 
     def __setstate__(self, state):
         """ Load a pickle, with the defaults of the attributes which an older version of the solver did not
-            have, so its report can still be made.
+            have, and with the quantities of the saved states which it did not compute, so its report and its
+            plots can still be made. The saved values are not changed.
 
         Arguments:
             state: [dict] The attributes of the pickle.
@@ -4431,6 +4444,13 @@ class GeocentricTrajectory(object):
 
         self.__dict__.update(GeocentricTrajectory(None, verbose=False).__dict__)
         self.__dict__.update(state)
+
+        # The missing quantities of each state, such as the radiant, from its saved state vector
+        nominal = self.nominal if self.nominal is not None else {}
+        for epoch in ['first', 'entry', 'apogee']:
+            saved = nominal.get(epoch)
+            if (saved is not None) and any([key not in saved for key in REPORT_KEYS]):
+                nominal[epoch] = dict(stateQuantities(saved['pos'], saved['vel'], saved['jd']), **saved)
 
 
 
@@ -5419,14 +5439,18 @@ class GeocentricTrajectory(object):
             text = "MC runs unbound: {:.0f}% at the first observed point".format( \
                 100*rep['unbound_fraction_first'])
             if rep['unbound_fraction'] is not None:
-                text += ", {:.0f}% at the entry interface under the lower speed bound".format( \
-                    100*rep['unbound_fraction'])
-            if rep['unbound_fraction_upper'] is not None:
-                text += ", {:.0f}% under the upper bound".format(100*rep['unbound_fraction_upper'])
-            lines.append(text)
-            lines.append("The routing is decided under the lower bound of the speed at the entry interface " \
-                "(no drag above the first observed point), and a class or a flag which the upper bound (K " \
-                "held at the first observed point) decides otherwise is undetermined.")
+                text += ", {:.0f}% at the entry interface".format(100*rep['unbound_fraction'])
+
+            # A solution of an older version has only the fitted state there, without the lower bound
+            if rep['unbound_fraction_upper'] is None:
+                lines.append(text)
+            else:
+                text += " under the lower speed bound, {:.0f}% under the upper bound".format( \
+                    100*rep['unbound_fraction_upper'])
+                lines.append(text)
+                lines.append("The routing is decided under the lower bound of the speed at the entry " \
+                    "interface (no drag above the first observed point), and a class or a flag which the " \
+                    "upper bound (K held at the first observed point) decides otherwise is undetermined.")
         lines.append("")
 
         lines.append(measurementTypeText(traj.meastype).rstrip("\n"))
@@ -5689,7 +5713,7 @@ class GeocentricTrajectory(object):
             if rep['survival_mc'] is not None and rep['survival_mc']['survived_fraction'] is not None:
                 lines.append("  Survived the previous perigee passage: {:.0f}% of {:d} runs".format( \
                     100*rep['survival_mc']['survived_fraction'], rep['survival_mc']['n_runs']))
-            if interp['class_fractions'] is not None:
+            if (interp is not None) and (interp['class_fractions'] is not None):
                 lines.append("  Classes: " + ", ".join(["{:s} {:.0f}%".format(name, 100*frac) for name, frac \
                     in interp['class_fractions'].items() if frac > 0]))
             lines += self.densityLines(rep)
@@ -5937,8 +5961,15 @@ class GeocentricTrajectory(object):
             SURVIVAL_MIN_HT)]
 
         if survival is None:
-            lines.append("  Not done: {:s}".format("switched off" if not self.find_survival \
-                else "no bound state at the entry interface"))
+
+            # Every bound state is tested, except by the older versions which did not have the test
+            reason = "no bound state at the entry interface"
+            entry = entryBoundState(self.nominal, analysisBound(self.nominal))
+            if not self.find_survival:
+                reason = "switched off"
+            elif (entry is not None) and entry['bound']:
+                reason = "the solution is of an older version of the solver without the test"
+            lines.append("  Not done: {:s}".format(reason))
             lines.append("")
             return lines
 
@@ -6164,6 +6195,7 @@ class GeocentricTrajectory(object):
         t_first = (self.nominal['first']['jd'] - self.measurements.jd_ref)*86400.0
         pos0, vel0, _, _ = self.fit.unpack(self.fit.params)
         prop = self.fit.propagator(self.fit.params)
+
         # The last observed point, which a solution of an older version may not have
         if self.nominal.get('last') is not None:
             t_last = (self.nominal['last']['jd'] - self.measurements.jd_ref)*86400.0

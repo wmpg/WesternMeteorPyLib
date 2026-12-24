@@ -629,6 +629,13 @@ geo_traj = loadPickle("/path/to", "20261211_235805_geocentric_trajectory.pickle"
 print(geo_traj.reportText())
 ```
 
+The pickle of an older version of the solver also gives the report and the plots. The quantities of its states
+which that version did not compute (the radiant, the energy, the height above the mean sea level) are computed
+from the saved state vectors, the saved values are not changed, and the parts which were never computed (the
+interpretation and the flags, the survival test, the lower bound of the speed) are left out, so solve the object
+again to get them. A solution from before the state at the first observed point was the main result (before the
+solver was merged) has to be solved again.
+
 ---
 
 ## The geocentric pipeline
