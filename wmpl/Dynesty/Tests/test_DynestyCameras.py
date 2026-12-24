@@ -247,6 +247,43 @@ def testMainStationHasMagnitudes(tmp_path):
 
 
 
+@pytest.mark.parametrize("settings", [{}, {'use_all_cameras': True}, {'camera_file': EMCCD_CAMO_FILE}])
+def testIgnoredPointsAreNotUsed(tmp_path, settings):
+    """ Check that the points which are ignored in the trajectory are in neither the light curve nor the lag.
+
+    """
+
+    # Ignore every third point of the event, and make it much brighter
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+    n_used = 0
+    for obs_traj in traj.observations:
+        obs_traj.ignore_list = np.array(obs_traj.ignore_list)
+        obs_traj.ignore_list[1::3] = 1
+
+        if obs_traj.absolute_magnitudes is not None:
+            obs_traj.absolute_magnitudes = np.array(obs_traj.absolute_magnitudes, dtype=float)
+            obs_traj.absolute_magnitudes[1::3] = -20.0
+
+    savePickle(traj, str(tmp_path), EXAMPLE_PICKLE)
+
+    obs_all = loadExample(**settings)
+    obs = loadExample(folder=str(tmp_path), **settings)
+
+    # Count the points which are not ignored
+    for obs_traj in traj.observations:
+        if (obs_traj.absolute_magnitudes is not None) and (obs_traj.station_id in obs.stations_lum):
+            n_used += np.count_nonzero((obs_traj.ignore_list == 0) & (obs_traj.absolute_magnitudes < 8))
+
+    assert np.min(obs.absolute_magnitudes) > -10
+    assert len(obs.absolute_magnitudes) == n_used
+    assert 0 < len(obs.absolute_magnitudes) < len(obs_all.absolute_magnitudes)
+    assert 0 < len(obs.lag) < len(obs_all.lag)
+
+    # The frame rate does not depend on the ignored points
+    assert (obs.fps_lum, obs.fps_lag) == (obs_all.fps_lum, obs_all.fps_lag)
+
+
+
 def testInitialMassOfDifferentCameras(tmp_path):
     """ Check that the same luminosity given with another zero-magnitude power gives the same mass. """
 
