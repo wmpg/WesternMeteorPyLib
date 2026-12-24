@@ -444,6 +444,12 @@ How the wake is compared:
 
 A `noise_wake` above about 0.3 means that the simulation does not have the shape of the wake, even if the light curve and the lag fit well. Compare the measured and the simulated wakes in `_best_fit_wake.png` in the `fit_plots` folder. With `--metsim_json`, the wake of the manual fit is plotted in `_manual_fit_wake.png` before the run starts, also with `-plot`. Look at it first.
 
+It is worth checking first if the light curve and the lag alone predict the wake, as a fit with the wake has narrow ranges even if the model cannot explain all the data:
+1. Fit only the light curve and the lag, but give the wake as well: `--wake "PATH_TO_WAKE_FOLDER" --fit_data lum,lag`. The best fit is then compared with all measured wakes in `_best_fit_wake.png`, and the relative error of the predicted wake is printed.
+2. Fit everything in another output folder, without `--fit_data`, and compare the ranges of the parameters.
+
+If the parameters of the second fit are inside the ranges of the first one, the wake only makes the solution more precise. If they are far outside of them, the model is missing something, e.g. a second erosion stage or a fragmentation, and the narrow ranges of the second fit should not be trusted. Do not use the result of the first fit as the prior of the second one, as the light curve and the lag would then be counted twice.
+
 With a prior file, `noise_wake` is added with a range from 0.02 to 1, unless the file has its own line:
 ```text
 noise_wake, 0.02, 1, log   # Error relative to the brightness of the wake

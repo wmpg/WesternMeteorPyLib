@@ -14,9 +14,9 @@ from wmpl.Dynesty.DynestyMetSim import constructConstants, jsonDefault, runSimul
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, boundsMinMaxFlags
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import _observations
 from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_NOISE, WAKE_NOISE_RANGE, WAKE_PSF, \
-    WAKE_SCALE_SIGMA, WakeProfile, chooseWakeProfiles, defaultPointSpread, findWakeFiles, lightExtent, \
-    logLikelihoodWake, matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, wakeExtension, \
-    wakeHeightsToSimulate
+    WAKE_SCALE_SIGMA, WakeProfile, bestWakeNoise, chooseWakeProfiles, defaultPointSpread, findWakeFiles, \
+    lightExtent, logLikelihoodWake, matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, \
+    wakeExtension, wakeHeightsToSimulate
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.Math import scaleByNoise
@@ -447,3 +447,18 @@ def testProfilesWhichAreNotFitted():
 
     for used in (profiles, loaded):
         assert np.isclose(logLikelihoodWake(sim, used, NOISE_WAKE), log_likelihood, rtol=1e-12)
+
+
+
+def testBestWakeNoise():
+    """ Check that the relative error of the wake is found, and that it is large for a wrong simulation. """
+
+    const = makeConstants()
+    profiles = simulateProfiles(const)
+    noise_wake = bestWakeNoise(simulateWakes(const, profiles), profiles)
+
+    # The simulated noise is not correlated between the points, unlike in the likelihood
+    assert NOISE_WAKE < noise_wake < 3*NOISE_WAKE
+
+    wrong = makeConstants(erosion_coeff=3*const.erosion_coeff)
+    assert bestWakeNoise(simulateWakes(wrong, profiles), profiles) > 2*noise_wake

@@ -37,7 +37,7 @@ from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, run
     leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
     logLikelihoodDynesty
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
-from wmpl.Dynesty.Wake import matchWakes
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes
 from wmpl.Dynesty.Results import RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
@@ -1896,6 +1896,48 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
 
 
+def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, file_name):
+    """ Plot the wake which the fit of the other data predicts, and print how well it agrees with the
+        measured one.
+
+    Arguments:
+        obs_data: [object] Observations with the wake profiles, which were not fitted.
+        guess: [list/ndarray] Linear values of the sampled parameters.
+        variables: [list] Names of the sampled parameters.
+        fixed_values: [dict] Values of the fixed parameters.
+        output_folder: [str] Path to the output folder.
+        file_name: [str] Beginning of the name of the plot.
+
+    Return:
+        noise_wake: [float] Relative error of the wake for which the simulation is the most likely.
+    """
+
+    # Simulate the wake as if it was fitted, with fractions of grains and a short time step
+    obs_wake = copy.copy(obs_data)
+    obs_wake.fit_data = tuple(obs_data.fit_data) + ('wake', )
+    obs_wake.dt = min(obs_data.dt, WAKE_MAX_DT)
+    fixed_values = dict(fixed_values, dt=min(fixed_values.get('dt', WAKE_MAX_DT), WAKE_MAX_DT))
+    simulation_results = runSimulationDynesty(guess, obs_wake, variables, fixed_values, compute_wake=True, \
+        all_wakes=True)
+
+    # Use all measured profiles, and mark them as not fitted in the plot
+    profiles = [copy.copy(profile) for profile in obs_data.wake_profiles]
+    for profile in profiles:
+        profile.fitted = True
+    obs_wake.noise_wake = noise_wake = bestWakeNoise(simulation_results, profiles)
+
+    for profile in profiles:
+        profile.fitted = False
+    obs_wake.wake_profiles = profiles
+    plotWake(obs_wake, simulation_results, output_folder, file_name)
+
+    print("The best fit without the wake predicts the wake with a relative error of {:.0f}%".format( \
+        100*noise_wake))
+
+    return noise_wake
+
+
+
 def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False):
     """ Plot the dynesty results (trace plots, corner plots) and save them.
     
@@ -2507,7 +2549,13 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
         obs_data.noise_wake = dict(fixed_values, **dict(zip(variables, best_guess)))['noise_wake']
         plotWake(obs_data, runSimulationDynesty(best_guess, obs_data, variables, fixed_values, \
-            compute_wake=True, all_wakes=True), os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit')
+            compute_wake=True, all_wakes=True), os.path.join(output_folder, 'fit_plots'), \
+            file_name + '_best_fit')
+
+    # Compare the best fit with the measured wake if it was given but not fitted
+    elif getattr(obs_data, 'wake_profiles', None):
+        plotPredictedWake(obs_data, best_guess, variables, fixed_values, \
+            os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit')
 
     ### PLOT JSON DATA VS OBS ###
 

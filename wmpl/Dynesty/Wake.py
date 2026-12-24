@@ -675,6 +675,25 @@ def matchWakes(profiles, simulation_results):
 
 
 
+def bestWakeNoise(simulation_results, profiles):
+    """ Find the relative error of the wake for which a simulation is the most likely.
+
+    Arguments:
+        simulation_results: [SimulationResults object] Simulation with the wakes.
+        profiles: [list of WakeProfile objects] Measured profiles.
+
+    Return:
+        [float] Relative error, within WAKE_NOISE_RANGE.
+    """
+
+    fit = scipy.optimize.minimize_scalar(lambda log_noise: \
+        -logLikelihoodWake(simulation_results, profiles, 10**log_noise), \
+        bounds=np.log10(WAKE_NOISE_RANGE), method='bounded', options={'xatol': 0.01})
+
+    return float(10**fit.x)
+
+
+
 def logLikelihoodWake(simulation_results, profiles, noise_wake):
     """ Compute the log likelihood of the fitted wake profiles.
 
