@@ -406,6 +406,11 @@ The fit is made to the lengths, and the speeds are only plotted to compare. Thos
 `--sigma_clip` robust standard deviations of their station (3 by default) are left out, and the third plot
 has the means of the rest over 0.25 s. A fragmentation with some 20 points or fewer below it can be missed.
 
+When a meteor fades, the picks of the last camera can stop following it, which looks like a fragmentation. If
+the body below the last one would shine for less than 0.5 s, up to the last point or until it is slower than
+1.5 km/s, the points there are left out with a warning, and the mass is that of the body above. A real
+fragmentation so close to the last point cannot be told from such picks.
+
 ---
 
 ## Limits of the model

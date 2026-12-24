@@ -39,6 +39,11 @@ criterion, which counts the independent points and not all of them.
 Neither the length of the last jump nor the number of jumps is certain, and the mass depends on both. K at the
 last point is therefore averaged over the lengths which the last jump can have and over the numbers of jumps,
 weighted by their probability, and its uncertainty includes that of the window.
+
+The picks can stop following the meteor when it fades, and a body which stops needs a jump of K as well. The
+body below the last jump has therefore to shine for some time. If it does not, the points below the jump are
+left out and the rest is fitted again, so the mass is that of the body above it. A real fragmentation so close
+to the last point cannot be told from such picks.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -81,6 +86,15 @@ SINGLE_BODY_MAX_DELTA_BIC = 6.0
 SINGLE_BODY_NOISE_FRACTIONS = (0.0, 0.25, 0.5, 0.7, 0.85, 0.95)
 SINGLE_BODY_NOISE_TIMES = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
 
+# Speed through the air below which a meteor does not shine (m/s), half of that at which its ablation stops
+SINGLE_BODY_MIN_SPEED = 1500.0
+
+# Probability of the models without a body at the end above which the points there are left out
+SINGLE_BODY_MAX_LATE_PROB = 0.25
+
+# Points below the last jump under which its uncertainty may be too small
+SINGLE_BODY_FEW_POINTS = 25
+
 # Time over which the speeds are averaged for plotting (s)
 SINGLE_BODY_SPEED_TIME = 0.25
 
@@ -111,6 +125,9 @@ def singleBodyMotion(t_first, v_first, log_k_first, growths, len_jumps, len_grid
             - log_k: [ndarray] Logarithms of the ballistic coefficient.
     """
 
+    # Keep the body moving through the air, which turns with the Earth and would push a slower body
+    vel_min = max(v_rotation, 0.0) + 50.0
+
     n = len(len_grid)
     vel, time, log_k = np.empty(n), np.empty(n), np.empty(n)
     vel[0], time[0], log_k[0] = v_first, t_first, log_k_first
@@ -134,7 +151,7 @@ def singleBodyMotion(t_first, v_first, log_k_first, growths, len_jumps, len_grid
             a = 2*np.exp(min(log_k_mean, 5.0))*rho*vel_air*abs(vel_air)/vel_mean**2
             decay = np.exp(-min(a*dlen, 500.0))
             work = g*dlen if a*dlen < 1e-9 else g*(1 - decay)/a
-            vel_end = max(np.sqrt(max(vel[i]**2*decay + 2*work, 0.0)), 50.0)
+            vel_end = max(np.sqrt(max(vel[i]**2*decay + 2*work, 0.0)), vel_min)
             vel_mean = 0.5*(vel[i] + vel_end)
 
         vel[i + 1] = vel_end
@@ -146,7 +163,8 @@ def singleBodyMotion(t_first, v_first, log_k_first, growths, len_jumps, len_grid
 
 
 class SingleBodyFit(object):
-    def __init__(self, drag_fit, sigma=ABLATION_COEFF_CHONDRITE, max_jumps=4, min_points=5, atm_table=None):
+    def __init__(self, drag_fit, sigma=ABLATION_COEFF_CHONDRITE, max_jumps=4, min_points=5, min_time=0.5, \
+        atm_table=None):
         """ Find the last fragmentation of a meteor from its motion, and fit the ballistic coefficient of the
             single body below it.
 
@@ -160,6 +178,8 @@ class SingleBodyFit(object):
                 simulation of the final part in DynamicMassFit uses.
             max_jumps: [int] Largest number of jumps of the ballistic coefficient. 4 by default.
             min_points: [int] Smallest number of points above the first and below the last jump. 5 by default.
+            min_time: [float] Shortest time for which the body below the last jump has to shine (s), otherwise
+                the points below the jump are left out. 0.5 by default.
             atm_table: [tuple] Air density table (table_ht, table_log10_rho) of an atmosphere profile (see
                 loadAtmosphereProfile()), used at the heights it covers. None by default (MSIS model).
         """
@@ -174,9 +194,38 @@ class SingleBodyFit(object):
         used = [(obs, np.array(obs.ignore_list) == 0) for obs in traj.observations if not obs.ignore_station]
         self.time_data = np.concatenate([np.array(obs.time_data)[mask] for obs, mask in used])
         self.len_data = np.concatenate([np.array(obs.state_vect_dist)[mask] for obs, mask in used])
-        ht_data = np.concatenate([np.array(obs.model_ht)[mask] for obs, mask in used])
+        self.ht_data = np.concatenate([np.array(obs.model_ht)[mask] for obs, mask in used])
         self.stations = np.concatenate([np.full(np.count_nonzero(mask), i) \
             for i, (_, mask) in enumerate(used)])
+
+        # Fit the points again without those at the end which are not of the body, until none is left
+        self.n_left_out, self.time_left_out, self.growth_left_out = 0, 0.0, 0.0
+        while True:
+
+            self._fitJumps(max_jumps, min_points)
+            late, growth = self._pointsWithoutBody(min_time)
+            if not np.any(late):
+                break
+
+            self.n_left_out += np.count_nonzero(late)
+            self.time_left_out += np.max(self.time_data) - np.max(self.time_data[~late])
+            self.growth_left_out = max(self.growth_left_out, growth)
+            self.time_data, self.len_data, self.ht_data, self.stations = [data[~late] \
+                for data in (self.time_data, self.len_data, self.ht_data, self.stations)]
+
+        self._averageOverTheModels()
+
+
+
+    def _fitJumps(self, max_jumps, min_points):
+        """ Find the jumps of the ballistic coefficient along the used points.
+
+        Arguments:
+            max_jumps: [int] Largest number of jumps.
+            min_points: [int] Smallest number of points above the first and below the last jump.
+        """
+
+        traj = self.drag_fit.traj
 
         # Leave at least one degree of freedom to the model with the most jumps
         if len(self.len_data) < max(2*min_points, 5 + 2*max_jumps):
@@ -186,14 +235,14 @@ class SingleBodyFit(object):
         #   drop, which differs from that of the older solutions
         len_sorted, ind = np.unique(self.len_data, return_index=True)
         self.len_grid = np.linspace(len_sorted[0], len_sorted[-1], SINGLE_BODY_GRID_POINTS)
-        self.ht_grid = np.interp(self.len_grid, len_sorted, ht_data[ind])
-        self.g_grid = np.interp(self.len_grid, drag_fit.len_grid, drag_fit.g_grid)
+        self.ht_grid = np.interp(self.len_grid, len_sorted, self.ht_data[ind])
+        self.g_grid = np.interp(self.len_grid, self.drag_fit.len_grid, self.drag_fit.g_grid)
 
         self.rho_grid = getAtmDensity_vect(np.full_like(self.ht_grid, traj.rend_lat), \
             np.full_like(self.ht_grid, traj.rend_lon), self.ht_grid, traj.jdt_ref)
-        if atm_table is not None:
-            inside = (self.ht_grid >= atm_table[0][0]) & (self.ht_grid <= atm_table[0][-1])
-            self.rho_grid[inside] = atmDensTable(self.ht_grid[inside], *atm_table)
+        if self.atm_table is not None:
+            inside = (self.ht_grid >= self.atm_table[0][0]) & (self.ht_grid <= self.atm_table[0][-1])
+            self.rho_grid[inside] = atmDensTable(self.ht_grid[inside], *self.atm_table)
 
         # Search for the jumps where there are points on both sides, at lengths as dense as the points
         len_sorted = np.sort(self.len_data)
@@ -202,12 +251,46 @@ class SingleBodyFit(object):
 
         # Find the jumps with the noise about the drag fit, and again with the noise about the model with the
         #   most jumps, as a missed jump would be taken for correlated noise
-        self._setNoise(drag_fit.lengthAtTime(self.time_data) - self.len_data)
+        self._setNoise(self.drag_fit.lengthAtTime(self.time_data) - self.len_data)
         self._findJumps(max_jumps)
         params_most = self.models[-1][0]
         self._setNoise(self._model(params_most)[:-1], self._derivatives(params_most)[:-1])
         self._findJumps(max_jumps)
-        self._averageOverTheModels()
+
+
+
+    def _pointsWithoutBody(self, min_time):
+        """ Find the points at the end where there is most likely no body which shines, as the picks stopped
+            following the meteor. They are those below the last jump of the most probable model whose body
+            does not shine long enough there.
+
+        Arguments:
+            min_time: [float] Shortest time for which the body below the last jump has to shine (s).
+
+        Return:
+            (late, growth):
+                - late: [ndarray] Mask of the points.
+                - growth: [float] Growth of ln K in the jump above them.
+        """
+
+        # The body shines from the last jump to the last point, or until it is too slow
+        late_models = []
+        for (params, _), prob in zip(self.models, self.probabilities):
+
+            if len(params) == 4:
+                continue
+
+            vel, time, _ = self._solve(params)
+            time_end = np.interp(-SINGLE_BODY_MIN_SPEED, self.v_rotation - vel, time)
+            if time_end - np.interp(params[-1], self.len_grid, time) < min_time:
+                late_models.append((prob, params))
+
+        if sum([prob for prob, _ in late_models]) < SINGLE_BODY_MAX_LATE_PROB:
+            return np.full(len(self.len_data), False), 0.0
+
+        _, params = max(late_models, key=lambda model: model[0])
+
+        return self.len_data > params[-1], params[3 + (len(params) - 4)//2]
 
 
 
@@ -644,7 +727,8 @@ class SingleBodyFit(object):
 
 
     def speedInliers(self, time_data, vel_ground, n_sigma):
-        """ Find the point-to-point speeds of a station which are not outliers from the most probable motion.
+        """ Find the point-to-point speeds of a station which are not outliers from the most probable motion,
+            nor after the last point of the body.
 
         Arguments:
             time_data: [ndarray] Times of the speeds (s).
@@ -658,7 +742,8 @@ class SingleBodyFit(object):
         time, vel_model, _ = self.airColumnMotion()
         residuals = np.abs(vel_ground - np.interp(time_data, time, vel_model))
 
-        return residuals <= n_sigma*1.4826*np.median(residuals if len(residuals) else [0.0])
+        return (time_data <= np.max(self.time_data)) \
+            & (residuals <= n_sigma*1.4826*np.median(residuals if len(residuals) else [0.0]))
 
 
 
@@ -780,5 +865,15 @@ class SingleBodyFit(object):
             ", ".join(["{:d} ({:.0f}%)".format(i, 100*prob) for i, prob in enumerate(self.probabilities)])))
         out.append(("Ablation coefficient = {:.4f} s^2/km^2, noise correlated over {:.2f} s in {:.0f}% of " \
             + "its variance").format(1e6*np.exp(self.params[3]), self.noise_time, 100*self.noise_fraction))
+
+        if self.n_left_out:
+            out.append(("WARNING: The last {:d} points ({:.2f} s) were left out, as K would have to grow " \
+                + "by a factor of {:.0f} there. Either the picks stopped following the meteor, or it " \
+                + "fragmented again and the mass is that before.").format(self.n_left_out, \
+                self.time_left_out, np.exp(self.growth_left_out)))
+
+        if len(ht_jumps) and (n_points < SINGLE_BODY_FEW_POINTS):
+            out.append(("WARNING: There are only {:d} points below the last fragmentation, so the " \
+                + "uncertainty may be too small.").format(n_points))
 
         return "\n".join(out)

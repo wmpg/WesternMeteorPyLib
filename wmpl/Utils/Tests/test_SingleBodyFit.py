@@ -31,7 +31,7 @@ from wmpl.Utils.DragFit import DragFit
 from wmpl.Utils.DynamicMassFit import computeFragEndParams
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, ballisticCoeffMass
 from wmpl.Utils.Pickling import savePickle
-from wmpl.Utils.SingleBodyFit import SINGLE_BODY_SPEED_TIME, SingleBodyFit
+from wmpl.Utils.SingleBodyFit import SINGLE_BODY_SPEED_TIME, SingleBodyFit, singleBodyMotion
 
 
 # Heights of the fragmentations (m), the last one 5 km above the last point, the growth of the ballistic
@@ -254,6 +254,69 @@ def testTheLimitsOfTheWindowAreWhereTheChiSquaredGrowsByOne():
 
 
 
+@pytest.mark.parametrize("duration", [0.2, 0.8])
+def testPicksWhichStopMovingAreNotAFragmentation(duration):
+    """ When the picks of the last camera stop moving, for less or for more than the time for which a body has
+        to shine, they are left out with a warning, and the last body is that of the fit without them.
+    """
+
+    traj, _ = observedBody([HT_FRAG_FIRST], ABLATION_COEFF_CHONDRITE)
+    fit = fitSingleBody(traj)
+    assert fit.n_left_out == 0
+    assert "WARNING" not in fit.summary()
+
+    obs = max(traj.observations, key=lambda obs: obs.time_data[-1])
+    time_stopped = np.arange(obs.time_data[-1], obs.time_data[-1] + duration, 0.02)[1:]
+    n_stopped = len(time_stopped)
+    obs.time_data = np.r_[obs.time_data, time_stopped]
+    obs.state_vect_dist = np.r_[obs.state_vect_dist, np.full(n_stopped, obs.state_vect_dist[-1])]
+    obs.model_ht = np.r_[obs.model_ht, np.full(n_stopped, obs.model_ht[-1])]
+    obs.ignore_list = np.r_[obs.ignore_list, np.zeros(n_stopped)]
+    fit_stopped = fitSingleBody(traj)
+
+    assert n_stopped <= fit_stopped.n_left_out < n_stopped + 10
+    assert fit_stopped.time_left_out == pytest.approx(duration, abs=0.1)
+    assert "last {:d} points".format(fit_stopped.n_left_out) in fit_stopped.summary()
+    assert abs(fit_stopped.windowHeight() - fit.windowHeight()) < 100
+    assert abs(fit_stopped.log_k_end - fit.log_k_end) < 2*fit.log_k_std
+
+    # Take no speed for an outlier, which leaves only those after the last body
+    inliers = fit_stopped.speedInliers(*pointToPointSpeeds(fit_stopped, obs), n_sigma=1e3)
+    assert np.all(inliers[:-n_stopped - 10]) and not np.any(inliers[-n_stopped:])
+
+
+
+def testAFragmentationWithFewPointsBelowIsKept():
+    """ A last body which shines long enough is kept however few its points are, with a warning. """
+
+    traj, k_last = observedBody([HT_FRAG], ABLATION_COEFF_CHONDRITE)
+    for obs in traj.observations:
+        below = np.where(obs.model_ht < HT_FRAG)[0]
+        obs.ignore_list[np.setdiff1d(below, below[::4])] = 1
+    fit = fitSingleBody(traj)
+
+    n_points = np.count_nonzero(fit.len_data > fit.len_window)
+    assert fit.n_left_out == 0
+    assert 5 <= n_points < 25
+    assert "only {:d} points".format(n_points) in fit.summary()
+    assert abs(fit.log_k_end - np.log(k_last)) < 3*fit.log_k_std
+
+
+
+def testABodyWhichStopsKeepsMovingThroughTheAir():
+    """ A body with an enormous drag stops relative to the air and not to the stars, as an air which overtook
+        it would push it without limit.
+    """
+
+    len_grid = np.linspace(0, 20e3, 200)
+    vel, time, log_k = singleBodyMotion(0.0, 15e3, -5.0, np.array([6.0]), np.array([10e3]), len_grid, \
+        np.full(200, 0.05), np.zeros(200), 300.0, ABLATION_COEFF_CHONDRITE)
+
+    assert np.all(np.isfinite(np.r_[vel, time, log_k]))
+    assert np.min(vel) == pytest.approx(350.0)
+
+
+
 def testTheProfileReplacesTheDensity():
     """ The ballistic coefficient goes as the inverse of the density of the atmosphere profile. """
 
@@ -267,12 +330,14 @@ def testTheProfileReplacesTheDensity():
 
 
 
-def testTooFewPointsAreRefused():
+@pytest.mark.parametrize("n_points", [0, 10])
+def testTooFewPointsAreRefused(n_points):
     """ A trajectory with less points than the smallest model needs asks for the heights. """
 
     traj = copy.deepcopy(solvedFireball()[0])
     traj.observations = traj.observations[:1]
-    traj.observations[0].ignore_list = np.array([0]*10 + [1]*(len(traj.observations[0].time_data) - 10))
+    n_ignored = len(traj.observations[0].time_data) - n_points
+    traj.observations[0].ignore_list = np.array([0]*n_points + [1]*n_ignored)
     drag_fit = copy.copy(solvedFireball()[1])
     drag_fit.traj = traj
 
