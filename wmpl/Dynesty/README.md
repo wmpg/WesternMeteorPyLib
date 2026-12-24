@@ -20,6 +20,7 @@
   - [USG/CNEOS Fireballs](#usgcneos-fireballs)
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
   - [Relative Noise of the Light Curve](#relative-noise-of-the-light-curve)
+  - [Recovered Mass and Calibration Error](#recovered-mass-and-calibration-error)
   - [Advanced Configuration](#advanced-configuration)
 - [Output Description](#output-description)
 - [Programmatic Data Access](#programmatic-data-access)
@@ -104,6 +105,7 @@ Which options are needed depends on the observations:
 | Fireball with a separate light curve | [`--lc`](#the-light-curve-file) |
 | Fireball seen by US government sensors (CNEOS) | [`--usg`](#usgcneos-fireballs) with a manual fit or a prior file |
 | Fireball with a manual fit | [`--metsim_json`](#starting-from-a-manual-fit), [`--rel_noise`](#relative-noise-of-the-light-curve), and `--fit_params` if it has many fragments |
+| Meteorite fall, or a light curve with an uncertain calibration | [`--final_mass`, `--mag_offset`](#recovered-mass-and-calibration-error) |
 | Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
 
 ### Basic Command
@@ -133,6 +135,10 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--metsim_json` | Path to a JSON file saved by the MetSim GUI. The priors are made around this manual fit, see [Starting from a Manual Fit](#starting-from-a-manual-fit). |
 | `--fit_params` | Parameters to fit with `--metsim_json`, separated by commas. |
 | `--rel_noise` | Fit also a [noise relative to the luminosity](#relative-noise-of-the-light-curve) with `--metsim_json`, for light curves which span many magnitudes. |
+| `--mag_offset` | Fit also the [error in the calibration of the light curve](#recovered-mass-and-calibration-error) with `--metsim_json`, with a normal prior of this standard deviation (mag). |
+| `--final_mass` | [Mass of the recovered main meteorite](#recovered-mass-and-calibration-error) (kg) with `--metsim_json`, which the main fragment has to have at the end of the simulation. |
+| `--final_mass_min` | As `--final_mass`, but only as a lower limit of the final mass (kg). |
+| `--final_mass_error` | Relative error of `--final_mass` or `--final_mass_min`, 0.05 by default. |
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
 | `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
@@ -432,6 +438,26 @@ noise_lum, lum_min/10, lum_max, log   # Constant noise [W]
 noise_lum_rel, 0.001, 1, log          # Relative noise
 ```
 The gray band in the residuals of the luminosity shows both parts together. A `noise_lum_rel` above about 0.3 means that the simulation does not follow the light curve.
+
+### Recovered Mass and Calibration Error
+The deceleration only gives the drag relative to the mass: with the same lag, the mass goes as the drag coefficient `gamma` to the power of three. The mass itself comes from the light curve. An error in the calibration of the magnitudes therefore changes the mass and the drag coefficient together, and the fit does not show it. If a meteorite was recovered, its mass can separate them.
+
+With `--metsim_json`, give the mass of the main meteorite and how uncertain the calibration is, and choose the drag coefficient with `--fit_params`, as it is otherwise fixed:
+```bash
+python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE" --rel_noise --fit_params v_init,m_init,sigma,gamma --final_mass 0.81 --mag_offset 0.5
+```
+With a prior file, use these lines in it:
+```text
+mag_offset, 0.5, 0, norm              # Error of the magnitudes, observed minus true [mag]
+final_mass, 0.81, fix                 # Mass of the recovered meteorite [kg]
+final_mass_error, 0.05, fix           # Its relative error
+```
+* **Final mass.** It is compared with the mass of the main fragment at the end of the simulation, as one more measurement: `ln(m_sim/final_mass)` has a normal distribution with the standard deviation `final_mass_error`. Use a larger error than that of the scale if small pieces are missing. The simulation has to continue until the ablation stops, so `v_kill` should be at most 3 km/s and `h_kill` well below the end of the luminous flight. With a manual fit, `v_kill` is at most 1 km/s and `h_kill` is the one of the manual fit. There is a warning at the start if the manual fit ends faster than 3 km/s.
+* **Lower limit.** If a large part may not have been found, use `--final_mass_min` or `final_mass_min` in the prior file. Only the simulations which end with a smaller mass are then penalized.
+* **Only the main fragment is compared.** If the meteorite comes from a fragment which was released on the way (`F` or `EF`), its mass cannot be used.
+* **Calibration error.** `mag_offset` shifts the whole light curve and is positive if it was measured too faint, so that the meteoroid is heavier than it seems. It does not describe an error which changes with the brightness, e.g. saturation. Without a recovered mass, it mostly makes the ranges of the mass and the drag coefficient as wide as the calibration allows.
+* **The final mass in the results.** The log file has the median and the 95% range of the final mass of the main fragment if it is above 1 g, also if no recovered mass was given. Compare them before you use the recovered mass, as a good agreement is a check of the model. The final mass is not computed with `-NoBackup`.
+* The simulated light curves in the plots include the fitted `mag_offset`, so they can be compared with the observations directly. The JSON files for the MetSim GUI do not shift the light curve there.
 
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).

@@ -64,6 +64,9 @@ FIT_DATA_LABEL = "Fitted data:"
 # Beginning of the line with the stations from the camera file in the marker file of a run
 CAMERAS_LABEL = "Cameras:"
 
+# Speed below which the ablation of a meteorite has stopped (m/s)
+ABLATION_END_VELOCITY = 3000.0
+
 
 # create a txt file where you save everything that has been printed
 class Logger(object):
@@ -542,8 +545,13 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
 
     # Compare the mass of the main fragment with the recovered one
     if ('final_mass' in fixed_values) or ('final_mass_min' in fixed_values):
-        messages.append("Final mass of the main fragment in the manual fit: {:.3g} kg".format( \
-            simulation_results.frag_main.m))
+        frag_main = simulation_results.frag_main
+        messages.append("Final mass of the main fragment in the manual fit: {:.3g} kg at " \
+            "{:.1f} km/s".format(frag_main.m, frag_main.v/1000))
+
+        if (frag_main.m > 0) and (frag_main.v > ABLATION_END_VELOCITY):
+            messages.append("WARNING: The simulation of the manual fit ends before the ablation stops, so " \
+                "the final mass is not comparable with a meteorite. Lower h_kill in the manual fit.")
 
     log_likelihood = logLikelihoodDynesty([np.log10(value) if 'log' in flags_dict[name] else value \
         for name, value in zip(flags_dict, sample)], obs_data, flags_dict, fixed_values)

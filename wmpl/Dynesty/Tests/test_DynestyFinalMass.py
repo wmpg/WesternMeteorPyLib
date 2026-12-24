@@ -145,14 +145,31 @@ def testOptionsAreWrittenToThePriors(tmp_path):
 
     # The final mass of the manual fit is written at the start
     obs.disruption_on, obs.fit_data = False, ('lum', 'lag')
-    messages = checkManualFit(manual_fit, obs, flags_dict, fixed_values)
-    assert any([message.startswith("Final mass of the main fragment in the manual fit") \
-        for message in messages])
+    messages = "\n".join(checkManualFit(manual_fit, obs, flags_dict, fixed_values))
+    assert "Final mass of the main fragment in the manual fit" in messages
 
     # The offset does not change the likelihood if the light curve is not fitted
     _, flags_dict, fixed_values = removeUnusedNoise(bounds, flags_dict, fixed_values, ('lag', ))
     assert 'mag_offset' not in flags_dict
     assert 'final_mass' in fixed_values
+
+
+
+def testEarlyEndOfTheSimulationIsReported(tmp_path):
+    """ Check that there is a warning if the simulation of the manual fit ends while the main fragment is
+        still fast.
+    """
+
+    const = manualFit(fragmentation_entries=[], fragmentation_on=False, erosion_on=False, m_init=1.0, \
+        sigma=5e-9, h_kill=70000.0)
+
+    for h_kill, is_warned in ((70000.0, True), (1000.0, False)):
+        const.h_kill = h_kill
+        obs, _, flags_dict, fixed_values, manual_fit = loadManualFit(tmp_path, const, final_mass=0.5)
+        obs.disruption_on, obs.fit_data = False, ('lum', 'lag')
+
+        messages = "\n".join(checkManualFit(manual_fit, obs, flags_dict, fixed_values))
+        assert ("ends before the ablation stops" in messages) == is_warned
 
 
 
