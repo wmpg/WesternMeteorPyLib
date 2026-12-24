@@ -2,7 +2,7 @@
 
 The time step in which a fragment passes the start or the change of the erosion, or the height of a
 fragmentation entry, is taken in parts which end at these heights, so that a simulation is a smooth function
-of the heights and does not depend on the time step.
+of the heights and does not depend on the time step. The grains are released in the middle of the step.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_MetSimReleaseHeights.py -v
@@ -290,6 +290,29 @@ def testReleaseDoesNotDependOnTheTimeStep():
     # Compare the time to 0.1 ms, and the speed and the mass to 1 part in 10^5
     assert abs(releases[0][0] - releases[1][0]) < 1e-4
     assert np.allclose(releases[0][1:], releases[1][1:], rtol=1e-5)
+
+
+
+def testLightOfErodedGrainsIsNotLate():
+    """ Check that the light which an eroding meteoroid gives until any time does not depend on the time step,
+        as the grains are released in the middle of the step in which they erode.
+    """
+
+    energy_list = []
+    time_data = np.arange(0, 12, 0.01)
+
+    for dt in [0.01, 0.001]:
+
+        const = erodingConstants()
+        const.dt = dt
+        _, results_list, _ = MetSimErosion.runSimulation(const)
+
+        # Add up the light until the end of every step
+        times, luminosity = np.array([results[:2] for results in results_list]).T
+        energy_list.append(np.interp(time_data, times, np.cumsum(luminosity)*dt))
+
+    # With the grains released at the end of the step, the difference is 0.7 % of all light
+    assert np.max(np.abs(energy_list[0] - energy_list[1])) < 0.002*energy_list[1][-1]
 
 
 
