@@ -133,6 +133,8 @@ As the file is run as Python code, only open files you trust.
    at which the simulation passes the first observed point.
 3. Turn on the erosion if the meteoroid sheds grains, and add a fragmentation file if it breaks up. The types
    of its entries are listed in [Fragmentation entries](MetSim.md#fragmentation-entries).
+   The erosion and the fragmentation happen exactly at the given heights, so also small changes of a height
+   change the simulation.
 4. `Auto fit refinement` improves a fit which is already close. It finds the best values, but not their
    uncertainties.
 

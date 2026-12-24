@@ -405,6 +405,40 @@ def testExposureOfEveryFrame():
 
 
 
+def testLightOfAFrameWithUnevenSteps():
+    """ Check that the light of a frame does not depend on how the simulation was split into steps, and that
+        it changes evenly with the time of the frame.
+    """
+
+    def averageLight(step_ends, time_frames):
+        """ Average the light L = t over the frames, given as its average over every step. """
+
+        luminosity_arr = (step_ends + np.append(step_ends[0] - 0.01, step_ends[:-1]))/2
+
+        return integrateLuminosity(step_ends, time_frames, luminosity_arr, 0.01, 25.0, 840.0)[0]
+
+    # Split some of the steps in two, one of them just before its end
+    step_ends = np.arange(1, 101)/100
+    step_ends_split = np.sort(np.append(step_ends, [0.4537, 0.50999999, 0.7001]))
+
+    # Move the frames by less than a step
+    time_frames = np.arange(0.3, 0.9, 0.001)
+    luminosity = averageLight(step_ends_split, time_frames)
+
+    assert np.allclose(luminosity, time_frames - 0.02, atol=5e-4)
+    assert np.allclose(luminosity, averageLight(step_ends, time_frames), atol=5e-4)
+    assert np.allclose(np.diff(luminosity), 0.001, atol=3e-4)
+
+    # Half of the frame is before the beginning of the simulation, or after its end where there is no light
+    luminosity = averageLight(step_ends, np.array([0.02, 1.02, 1.05]))
+    assert np.isclose(luminosity[0], 0.01)
+    assert np.isclose(luminosity[1], 0.99/2)
+
+    # The whole frame is after the end
+    assert np.isnan(luminosity[2])
+
+
+
 def testOnlyOneKindOfData(tmp_path):
     """ Check that data without a station is not available for the fit. """
 

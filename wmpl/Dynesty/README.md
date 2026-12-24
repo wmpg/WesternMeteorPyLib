@@ -229,7 +229,7 @@ Both samplers give the same parameters and evidence within the scatter between r
 
 Every sample of the parameters is run with the [MetSim ablation model](../Docs/MetSim.md), and its likelihood is the product of two parts:
 
-* **Light curve:** the simulated luminosity (W) is compared with the observed one at the same heights. If the exposure of the camera is longer than the time step of the simulation, the luminosity is averaged over the exposure.
+* **Light curve:** the simulated luminosity (W) is compared with the observed one at the same heights. If the exposure of the camera is longer than the time step of the simulation, the luminosity is averaged over the exposure, and a step at the edge of a frame counts with the part of it which is in the frame.
 * **Lag:** the length along the path of the leading fragment is compared with the observed one at the same times (m). The observed and the simulated lag use the same speed.
 
 The light curves of USG/CNEOS fireballs are compared in time instead of in height, see [USG/CNEOS Fireballs](#usgcneos-fireballs).

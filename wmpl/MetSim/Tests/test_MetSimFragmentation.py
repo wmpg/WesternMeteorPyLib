@@ -74,10 +74,13 @@ def runAndTrackGrains(const):
 
     def ablateAll(fragments, const, *args, **kwargs):
         results = ablate_all(fragments, const, *args, **kwargs)
-        for frag in fragments:
+
+        # Take also the grains which were made and ended within the step
+        for frag in fragments + results[0]:
             if frag.grain and (frag.id not in grains):
                 grains[frag.id] = (frag.m_init, frag.n_grains)
-        n_active.append((const.n_active, sum([frag.active for frag in fragments])))
+
+        n_active.append((const.n_active, sum([frag.active for frag in results[0]])))
         return results
 
     MetSimErosion.erodeIntoGrains = erodeIntoGrains

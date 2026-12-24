@@ -143,7 +143,7 @@ class SimulationResults(object):
                                             /np.array(frag_entry.main_luminosity)
 
                     # Convert the motion and the mass of the leading fragment to arrays
-                    for name in ('time', 'length', 'frag_height', 'vel', 'mass'):
+                    for name in ('time', 'motion_time', 'length', 'frag_height', 'vel', 'mass'):
                         setattr(frag_entry, 'main_' + name + '_data', \
                             np.array(getattr(frag_entry, 'main_' + name + '_data')))
 
@@ -193,7 +193,7 @@ class SimulationResults(object):
             for frag_entry in self.const.fragmentation_entries:
                 if len(frag_entry.main_height_data):
                     frag_entry.main_length_data = frag_entry.main_length_data \
-                        + self.v_rotation*frag_entry.main_time_data
+                        + self.v_rotation*frag_entry.main_motion_time_data
                     frag_entry.main_vel_data = frag_entry.main_vel_data + self.v_rotation
 
 
@@ -774,7 +774,9 @@ class FragmentationEntry(object):
         # Absolute magnitude (will be computed after the simulation)
         self.main_abs_mag = []
 
-        # Length, height, speed and mass of the leading fragment of the entry
+        # Time, length, height, speed and mass of the leading fragment of the entry, at the end of the time
+        #   step or when the fragment ended within it
+        self.main_motion_time_data = []
         self.main_length_data = []
         self.main_frag_height_data = []
         self.main_vel_data = []
@@ -5379,7 +5381,7 @@ class MetSimGUI(QMainWindow):
             def fragmentLag(frag_entry):
                 """ Compute the lag of the leading fragment of the entry as for the whole simulation. """
 
-                norm_time = frag_entry.main_time_data - self.sim_time_beg + self.sim_time_offset
+                norm_time = frag_entry.main_motion_time_data - self.sim_time_beg + self.sim_time_offset
                 lag = frag_entry.main_length_data - self.sim_len_beg - self.sim_vel_beg*norm_time
 
                 return lag, frag_entry.main_frag_height_data/1000
