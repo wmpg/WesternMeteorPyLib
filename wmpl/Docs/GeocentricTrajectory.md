@@ -763,7 +763,8 @@ only the new and changed pickles.
 of dashes and one line per object, with `;` between the columns:
 
 - `summary/daily/geocentric_summary_daily_YYYYMMDD.txt`, `summary/monthly/geocentric_summary_monthly_YYYYMM.txt`,
-  `summary/yearly/geocentric_summary_yearly_YYYY.txt`, `summary/geocentric_summary_all.txt`;
+  `summary/yearly/geocentric_summary_yearly_YYYY.txt`, `summary/geocentric_summary_all.txt`. When the last object
+  of a day, a month or a year is removed from the archive, the next rebuild removes the summary of that period;
 - `summary/geocentric_summary_latest_daily.txt` and `summary/geocentric_summary_yesterday.txt`, the two newest
   days with objects.
 
