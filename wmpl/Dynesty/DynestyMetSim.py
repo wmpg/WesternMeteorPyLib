@@ -287,21 +287,21 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                     "start a new run.".format(base_name, ",".join(run_fit_data), ",".join(fit_data)))
                 continue
 
-            # An existing run can only be continued with the same stations
-            run_cameras = readRunCameras(existing_file)
-            if (run_cameras is not None) and (run_cameras != getattr(obs_data, 'camera_settings', "")):
-                print("Skipping {:s}, the existing run uses other stations, camera settings, light curve or " \
-                    "wake ({:s}). Use the -new option to start a new run. Only the last run is used, to " \
-                    "plot an earlier one copy its files to another folder.".format(base_name, \
-                    run_cameras or "no camera file"))
-                continue
-
             # Fit the data which has a station in the camera file
             available_data = getattr(obs_data, 'available_data', DEFAULT_FIT_DATA)
             obs_data.fit_data = run_fit_data or fit_data or available_data
             if any([name not in available_data for name in obs_data.fit_data]):
                 print("Skipping {:s}, there are only observations of {:s} and not of {:s}.".format( \
                     base_name, ",".join(available_data), ",".join(obs_data.fit_data)))
+                continue
+
+            # An existing run can only be continued with the same stations
+            run_cameras = readRunCameras(existing_file)
+            if (run_cameras is not None) and (run_cameras != describeRunSettings(obs_data)):
+                print("Skipping {:s}, the existing run uses other stations, camera settings, light curve or " \
+                    "wake ({:s}). Use the -new option to start a new run. Only the last run is used, to " \
+                    "plot an earlier one copy its files to another folder.".format(base_name, \
+                    run_cameras or "no camera file"))
                 continue
 
             bounds, flags_dict, fixed_values = removeUnusedNoise(bounds, flags_dict, fixed_values, \
@@ -634,8 +634,8 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
     print("  Report file: ", report_txt)
     print("  Dynesty file: ", dynesty_file)
     print("  Prior file:   ", prior_path)
-    if getattr(obs_data, 'camera_settings', ""):
-        print("  Cameras:      ", obs_data.camera_settings)
+    if describeRunSettings(obs_data):
+        print("  Cameras:      ", describeRunSettings(obs_data))
     print("  Output folder:", out_folder)
     print("  Bounds:")
     param_names = list(flags_dict.keys())
@@ -1358,6 +1358,24 @@ def readRunCameras(dynesty_file):
 
 
 
+def describeRunSettings(obs_data):
+    """ Describe the stations, the camera settings and the files on which the fit depends.
+
+    Arguments:
+        obs_data: [object] Observations with the fitted data.
+
+    Return:
+        [str] Settings, which have to be the same to resume or plot a run.
+    """
+
+    # A run which does not fit the wake can be compared with any wake
+    fits_wake = 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA)
+
+    return "; ".join([text for text in (getattr(obs_data, 'camera_settings', ""), \
+        getattr(obs_data, 'wake_settings', "") if fits_wake else "") if text])
+
+
+
 def selectRunFile(dynesty_file, out_folder, sampler=None, resume=True):
     """ Select the checkpoint file of the run. The runs of an event are numbered, as event.dynesty,
         event_n1_nautilus.h5, event_n2.dynesty, etc., so that all runs have different output files.
@@ -1539,7 +1557,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             dynesty_file, ",".join(run_fit_data), ",".join(fit_data)))
 
     # Refuse to resume a run with other stations or camera settings
-    camera_settings = getattr(obs_data, 'camera_settings', "")
+    camera_settings = describeRunSettings(obs_data)
     run_cameras = readRunCameras(dynesty_file)
     if (run_cameras is not None) and (run_cameras != camera_settings):
         raise ValueError("{:s} uses other stations, camera settings, light curve or wake ({:s}) and cannot " \

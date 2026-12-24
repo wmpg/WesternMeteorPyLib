@@ -454,8 +454,7 @@ class ObservationData:
 
         n_fitted, n_all = sum([profile.fitted for profile in self.wake_profiles]), len(self.wake_profiles)
         n_text = "{:d}".format(n_all) if n_fitted == n_all else "{:d} of {:d}".format(n_fitted, n_all)
-        self.camera_settings = "; ".join([text for text in (getattr(self, 'camera_settings', ""), \
-            "wake with {:s} profiles, {:s}".format(n_text, content.hexdigest()[:8])) if text])
+        self.wake_settings = "wake with {:s} profiles, {:s}".format(n_text, content.hexdigest()[:8])
 
 
     def loadUSGData(self, usg_file, P_0m_prior=np.nan):

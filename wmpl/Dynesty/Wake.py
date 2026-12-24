@@ -470,7 +470,8 @@ def chooseWakeProfiles(profiles, n_profiles):
     """ Choose the profiles which are fitted, and mark the others as not fitted.
 
     The neighbouring frames show almost the same wake. The profiles of every site are split by height into
-    parts with the same number of profiles, and the one with the least noise is taken from every part.
+    parts with the same number of profiles, and the one with the brightest leading fragment compared to the
+    noise is taken from every part. A site with few profiles leaves the rest of its share to the others.
 
     Arguments:
         profiles: [list of WakeProfile objects] Profiles with the background noise.
@@ -480,20 +481,29 @@ def chooseWakeProfiles(profiles, n_profiles):
     if (n_profiles <= 0) or (n_profiles >= len(profiles)):
         return
 
+    # Sort the profiles of every site by height
     site_ids = sorted(set([profile.site_id for profile in profiles]))
-    for i, site_id in enumerate(site_ids):
+    sites = [sorted([profile for profile in profiles if profile.site_id == site_id], \
+        key=lambda profile: -profile.height) for site_id in site_ids]
 
-        site_profiles = sorted([profile for profile in profiles if profile.site_id == site_id], \
-            key=lambda profile: -profile.height)
+    # Divide the profiles between the sites in turns, with at least one for each
+    n_parts = [1]*len(sites)
+    while sum(n_parts) < n_profiles:
+        available = [i for i in range(len(sites)) if n_parts[i] < len(sites[i])]
+        i = min(available, key=lambda i: n_parts[i])
+        n_parts[i] += 1
+
+    for site_profiles, n_site in zip(sites, n_parts):
+
+        # Take the brightness at the leading fragment, as there may be a star further away
+        snr = np.array([np.max(profile.smoothIntensity()[np.abs(profile.length) < WAKE_MAX_SHIFT], \
+            initial=0)/profile.noise_floor for profile in site_profiles])
+
         for profile in site_profiles:
             profile.fitted = False
 
-        # Divide the profiles between the sites, with at least one for each
-        n_parts = max(1, len(range(i, n_profiles, len(site_ids))))
-        for part in np.array_split(np.arange(len(site_profiles)), n_parts):
-            if len(part):
-                snr = [np.max(site_profiles[j].smoothIntensity())/site_profiles[j].noise_floor for j in part]
-                site_profiles[part[np.argmax(snr)]].fitted = True
+        for part in np.array_split(np.arange(len(site_profiles)), n_site):
+            site_profiles[part[np.argmax(snr[part])]].fitted = True
 
 
 
@@ -559,7 +569,7 @@ def loadWakeProfiles(traj, wake_dir, psf=None, n_profiles=WAKE_N_PROFILES):
         # Use the part of the wake close to the leading fragment
         used = np.isfinite(length) & np.isfinite(intensity) & (length > -WAKE_LENGTH_BEHIND) \
             & (length < WAKE_LENGTH_FRONT)
-        if np.sum(used) < WAKE_MIN_POINTS:
+        if (np.sum(used) < WAKE_MIN_POINTS) or (not np.any(intensity[used] > 0)):
             continue
 
         profiles.append(WakeProfile(container.site_id, container.frame_n, height, length[used], \

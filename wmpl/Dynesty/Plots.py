@@ -108,6 +108,12 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, 
             for key in const_manual.__dict__.keys():
                 # put all the keys in fixed_values_manual
                 fixed_values_manual[key] = const_manual.__dict__[key]
+
+            # Simulate the grains and the time steps as in the run if the wake is fitted
+            if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
+                fixed_values_manual['erosion_grain_fractions'] = True
+                fixed_values_manual['dt'] = min(const_manual.dt, WAKE_MAX_DT)
+
             flags_dict_manual = {"v_init": ["norm"],
                                     "zenith_angle": ["norm"]}
             guess_manual = [const_manual.v_init, const_manual.zenith_angle]
@@ -1842,13 +1848,19 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
         file_name: [str] Beginning of the name of the plot.
 
     Keyword arguments:
-        max_plots: [int] Largest number of plotted profiles, which are taken evenly in height. 32 by default.
+        max_plots: [int] Largest number of plotted profiles, 32 by default. If there are more, the fitted ones
+            are taken first, and both kinds evenly in height.
     """
 
-    # Take the profiles evenly in height
+    # Take the fitted profiles and fill the plot up with the others
     profiles = obs_data.wake_profiles
     matched = matchWakes(profiles, sim_data)
-    chosen = np.unique(np.linspace(0, len(profiles) - 1, min(max_plots, len(profiles))).astype(int))
+    chosen = []
+    for fitted in (True, False):
+        indices = [i for i, profile in enumerate(profiles) if profile.fitted == fitted]
+        n_plots = min(max_plots - len(chosen), len(indices))
+        chosen += [indices[i] for i in np.linspace(0, len(indices) - 1, n_plots).astype(int)]
+    chosen = sorted(chosen)
 
     n_columns = min(8, len(chosen))
     n_rows = int(np.ceil(len(chosen)/n_columns))
@@ -1896,7 +1908,7 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
 
 
-def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, file_name):
+def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, file_name, log_file_path=""):
     """ Plot the wake which the fit of the other data predicts, and print how well it agrees with the
         measured one.
 
@@ -1907,6 +1919,9 @@ def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, f
         fixed_values: [dict] Values of the fixed parameters.
         output_folder: [str] Path to the output folder.
         file_name: [str] Beginning of the name of the plot.
+
+    Keyword arguments:
+        log_file_path: [str] Path to the log file, to which the agreement is added. Empty string by default.
 
     Return:
         noise_wake: [float] Relative error of the wake for which the simulation is the most likely.
@@ -1931,8 +1946,12 @@ def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, f
     obs_wake.wake_profiles = profiles
     plotWake(obs_wake, simulation_results, output_folder, file_name)
 
-    print("The best fit without the wake predicts the wake with a relative error of {:.0f}%".format( \
-        100*noise_wake))
+    message = "The best fit without the wake predicts the wake with a relative error of {:.0f}%".format( \
+        100*noise_wake)
+    print(message)
+    if log_file_path:
+        with open(log_file_path, 'a') as f:
+            f.write("\n" + message + "\n")
 
     return noise_wake
 
@@ -2591,7 +2610,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     # Compare the best fit with the measured wake if it was given but not fitted
     elif getattr(obs_data, 'wake_profiles', None):
         plotPredictedWake(obs_data, best_guess, variables, fixed_values, \
-            os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit')
+            os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit', log_file_path=log_file)
 
     ### PLOT JSON DATA VS OBS ###
 

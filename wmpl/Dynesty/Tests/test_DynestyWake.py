@@ -5,12 +5,16 @@ from __future__ import print_function, division, absolute_import
 import copy
 import json
 import pickle
+import types
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import scipy.stats
 
-from wmpl.Dynesty.DynestyMetSim import constructConstants, jsonDefault, runSimulationDynesty
+from wmpl.Dynesty.DynestyMetSim import constructConstants, describeRunSettings, jsonDefault, \
+    runSimulationDynesty
+from wmpl.Dynesty.Plots import plotWake
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, boundsMinMaxFlags
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import _observations
 from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_NOISE, WAKE_NOISE_RANGE, WAKE_PSF, \
@@ -430,6 +434,58 @@ def testChosenProfiles():
     # At least one profile of every site is taken
     chooseWakeProfiles(profiles, 1)
     assert sorted([profile.site_id for profile in profiles if profile.fitted]) == ['1', '2']
+
+    # The site with more profiles gets the rest of the share of the other one
+    for i, profile in enumerate(profiles):
+        profile.site_id = '1' if i < 3 else '2'
+    for n_profiles in (10, 20, 29):
+        chooseWakeProfiles(profiles, n_profiles)
+        assert sum([profile.fitted for profile in profiles]) == n_profiles
+        assert all([profile.fitted for profile in profiles[:3]])
+
+    # A star far behind the leading fragment does not count
+    chooseWakeProfiles(profiles, 10)
+    fitted = [profile.fitted for profile in profiles]
+    star = profiles[fitted.index(False, 3)]
+    star.intensity = star.intensity + 1e6*np.exp(-0.5*((length + 140)/4)**2)
+    chooseWakeProfiles(profiles, 10)
+    assert [profile.fitted for profile in profiles] == fitted
+
+
+
+def testFittedProfilesArePlotted(tmp_path, monkeypatch):
+    """ Check that all fitted profiles are plotted if there are more profiles than plots. """
+
+    const = makeConstants()
+    profiles = simulateProfiles(const)
+    sim = simulateWakes(const, profiles)
+    profiles = [copy.copy(profile) for profile in profiles for _ in range(5)]
+    for i, profile in enumerate(profiles):
+        profile.fitted = i in (1, 2, 11)
+
+    # Count the plots of both kinds before the figure is closed
+    titles = []
+    close = plt.close
+    monkeypatch.setattr(plt, 'close', lambda fig: (titles.extend([ax.get_title() for ax in fig.axes]), \
+        close(fig)))
+    plotWake(types.SimpleNamespace(wake_profiles=profiles, noise_wake=NOISE_WAKE), sim, str(tmp_path), \
+        'event', max_plots=8)
+
+    titles = [title for title in titles if title]
+    assert len(titles) == 8
+    assert sum(['not fitted' not in title for title in titles]) == 3
+
+
+
+def testRunSettings():
+    """ Check that the wake only belongs to the settings of a run which fits it. """
+
+    obs = types.SimpleNamespace(camera_settings="01T lag", wake_settings="wake with 10 of 30 profiles", \
+        fit_data=('lum', 'lag'))
+    assert describeRunSettings(obs) == "01T lag"
+
+    obs.fit_data = ('lum', 'lag', 'wake')
+    assert describeRunSettings(obs) == "01T lag; wake with 10 of 30 profiles"
 
 
 
