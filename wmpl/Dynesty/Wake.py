@@ -601,8 +601,8 @@ def loadWakeProfiles(traj, wake_dir, psf=None, n_profiles=WAKE_N_PROFILES):
     chooseWakeProfiles(profiles, n_profiles)
 
     if profiles:
-        print("Fitting {:d} of {:d} wake profiles".format(sum([profile.fitted for profile in profiles]), \
-            len(profiles)))
+        print("Chosen {:d} of {:d} wake profiles for the fit".format( \
+            sum([profile.fitted for profile in profiles]), len(profiles)))
 
     return sorted(profiles, key=lambda profile: -profile.height)
 
