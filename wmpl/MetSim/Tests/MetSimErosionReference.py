@@ -16,7 +16,8 @@ import math
 import numpy as np
 
 from wmpl.MetSim.MetSimErosion import G0, computeWake, heightCurvature, erodeIntoGrains, generateFragments, \
-    getErosionCoeff, erosionBinMass, killFragment, prepareAtmDensityTable, atmDensityTableCy
+    getErosionCoeff, erosionBinMass, killFragment, leadingOfFractions, prepareAtmDensityTable, \
+    atmDensityTableCy
 from wmpl.MetSim.MetSimErosion import applyFragmentationEntries, splitTimeStep
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, atmDensityPoly, ablationStepRK4Substep
 
@@ -698,6 +699,16 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
     # Only a fragment which stands for at least one whole grain can lead, as a fraction of a grain is only the
     #   expected value of the grains left in the mass bins of an eroding fragment
     leading_frag_candidates = [frag for frag in fragments_active_at_tick_start if frag.n_grains >= 1]
+
+    # If fractions of a grain are released in every step, the leading fragment can be a fraction in front of
+    #   the whole grains, at which the grains counted from the front reach a whole one
+    if const.erosion_grain_fractions:
+        whole_length = max([frag.length for frag in leading_frag_candidates], default=-np.inf)
+        fraction_frag = leadingOfFractions([frag for frag in fragments_active_at_tick_start \
+            if frag.length > whole_length])
+
+        if fraction_frag is not None:
+            leading_frag_candidates = [fraction_frag]
 
     # If only fractions of a grain fly, the front-most of them leads, as all of the light comes from them
     if not len(leading_frag_candidates):

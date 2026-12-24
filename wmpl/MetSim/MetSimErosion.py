@@ -184,6 +184,9 @@ class Constants(object):
         # Grain distribution model ('powerlaw' mass or 'gamma' diameters)
         self.erosion_grain_distribution = 'powerlaw'
 
+        # Release the fractions of a grain eroded in every time step, instead of waiting for a whole grain
+        self.erosion_grain_fractions = False
+
         # Grain mass distribution index
         self.erosion_mass_index = 2.5
 
@@ -517,12 +520,16 @@ def generateFragments(const, frag_parent, eroded_mass, mass_index, mass_min, mas
         bin_counts: [list] Fractions of a grain in every mass bin, kept from the previous calls of an eroding
             fragment and updated in place, so that a bin releases a grain once it has gathered a whole one.
             None by default, when the fraction left in a bin goes to the next smaller bin and what is left
-            after the smallest bin is not released.
+            after the smallest bin is not released. Not used if const.erosion_grain_fractions is on, when the
+            fractions of a grain are released.
 
     Return:
         frag_children: [list] A list of Fragment instances - these are the generated daughter fragments.
 
     """
+
+    # Only the grains can be released as fractions, as the disruption makes whole fragments
+    grain_fractions = const.erosion_grain_fractions and (not disruption)
 
     # Compute the mass bin coefficient
     mass_bin_coeff = 10**(-1.0/const.erosion_bins_per_10mass)
@@ -627,9 +634,13 @@ def generateFragments(const, frag_parent, eroded_mass, mass_index, mass_min, mas
             # Compute the number of grains in the bin
             n_grains_bin = n0*(mass_max/m_grain)**(mass_index - 1)
 
+        # Release also the fraction of a grain
+        if grain_fractions:
+            n_grains_bin_round = n_grains_bin
+
         # Keep the fraction of a grain in the bin for the next call of an eroding fragment, as the eroded mass
         #   of one time step can be smaller than one grain
-        if bin_counts is not None:
+        elif bin_counts is not None:
             n_grains_bin += bin_counts[i]
             n_grains_bin_round = int(math.floor(n_grains_bin))
             bin_counts[i] = n_grains_bin - n_grains_bin_round
@@ -728,7 +739,8 @@ def erosionBinParams(const, frag):
 def erodeIntoGrains(const, frag, eroded_mass):
     """ Erode the given mass of a fragment into grains. Each mass bin of the fragment gathers fractions of a
         grain over the time steps and releases a grain once it has a whole one, so that the distribution of
-        the grains does not depend on the time step.
+        the grains does not depend on the time step. If const.erosion_grain_fractions is on, the fractions
+        are released in every step instead.
 
     Arguments:
         const: [object] Constants instance.
@@ -973,6 +985,31 @@ def prepareAtmDensityTable(const):
 
     const.atm_table_ht = table_ht
     const.atm_table_log10_rho = table_log10_rho
+
+
+
+def leadingOfFractions(fragments):
+    """ Find the leading fragment among fragments which stand for fractions of a grain, the one at which the
+        number of grains counted from the front reaches one whole grain.
+
+    Arguments:
+        fragments: [list] Fragment instances.
+
+    Return:
+        leading_frag: [object] Leading fragment, None if there is less than one grain in total.
+    """
+
+    n_grains = 0.0
+    for frag in sorted(fragments, key=lambda x: x.length, reverse=True):
+
+        n_grains += frag.n_grains
+
+        if n_grains >= 1:
+            return frag
+
+
+    return None
+
 
 
 def erosionBinMass(frag):

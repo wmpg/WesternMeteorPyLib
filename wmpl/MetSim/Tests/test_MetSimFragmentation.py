@@ -133,6 +133,71 @@ def testGrainMassesDoNotDependOnTheTimeStep():
 
 
 
+def testGrainFractionsCarryAllOfTheErodedMass():
+    """ Check that the fractions of a grain released in every step carry all of the eroded mass, and give
+        nearly the same light as whole grains.
+    """
+
+    energies = []
+    for grain_fractions in [False, True]:
+
+        const = erodingConstants(1e-5)
+        const.disruption_on = False
+        const.erosion_mass_min = 1e-10
+        const.erosion_mass_max = 1e-7
+        const.erosion_grain_fractions = grain_fractions
+
+        eroded_mass, grains, n_active = runAndTrackGrains(const)
+        grain_mass = sum([m*n for m, n in grains.values()])
+
+        # The grains carry the eroded mass, and all of them end
+        assert abs(grain_mass - eroded_mass)/eroded_mass < 1e-9
+        assert all([count == active for count, active in n_active])
+
+        # There are fractions among the grains
+        assert any([n%1 != 0 for _, n in grains.values()]) or (not grain_fractions)
+
+        _, results_list, _ = MetSimErosion.runSimulation(const)
+        energies.append(np.sum(np.array(results_list, dtype=np.float64)[:, 1]))
+
+    print("Energy with whole grains and fractions:", energies)
+
+    assert abs(energies[0] - energies[1])/energies[1] < 0.02
+
+
+
+def testGrainFractionsMakeTheSimulationSmooth():
+    """ Check that with the fractions of a grain, the light curve changes smoothly with the initial mass, and
+        that it jumps with whole grains, whose release times jump.
+    """
+
+    roughness = []
+    for grain_fractions in [False, True]:
+
+        # Make the light curves for small changes of the mass
+        light_curves = []
+        for scale in np.linspace(1.0, 1.002, 11):
+
+            const = erodingConstants(1e-5*scale)
+            const.disruption_on = False
+            const.erosion_mass_min = 1e-9
+            const.erosion_mass_max = 1e-6
+            const.erosion_grain_fractions = grain_fractions
+
+            _, results_list, _ = MetSimErosion.runSimulation(const)
+            light_curves.append(np.array(results_list, dtype=np.float64)[:, 1])
+
+        # The second difference is close to zero if the light changes smoothly
+        n_steps = min([len(light_curve) for light_curve in light_curves])
+        light_curves = np.array([light_curve[:n_steps] for light_curve in light_curves])
+        roughness.append(np.max(np.abs(np.diff(light_curves, 2, axis=0)))/np.max(light_curves))
+
+    print("Largest jump of the light with whole grains and fractions:", roughness)
+
+    assert roughness[1] < 0.1*roughness[0]
+
+
+
 def testTotalMassIncludesTheMassBins():
     """ Check that the total mass of the active fragments stays the initial mass while the meteoroid erodes
         and nothing ablates, as the grains are heavier than the mass it erodes in one step, so the eroded mass
