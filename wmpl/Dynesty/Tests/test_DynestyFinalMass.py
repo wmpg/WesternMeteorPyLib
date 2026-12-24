@@ -173,6 +173,19 @@ def testEarlyEndOfTheSimulationIsReported(tmp_path):
 
 
 
+def testLostMainFragmentIsReported(tmp_path):
+    """ Check that there is a warning if nothing is left of the main fragment of the manual fit. """
+
+    # The main fragment is eroded away
+    obs, _, flags_dict, fixed_values, manual_fit = loadManualFit(tmp_path, manualFit(), final_mass=0.5)
+    obs.disruption_on, obs.fit_data = False, ('lum', 'lag')
+
+    messages = "\n".join(checkManualFit(manual_fit, obs, flags_dict, fixed_values))
+    assert "Nothing is left of the main fragment" in messages
+    assert "ends before the ablation stops" not in messages
+
+
+
 def testFinalMassCannotBeSampled(tmp_path):
     """ Check that a final mass which is given as a prior and not as a fixed value is an error, and also one
         which is not positive.
@@ -192,9 +205,15 @@ def testFinalMassCannotBeSampled(tmp_path):
 def testFinalMassIsDescribed():
     """ Check the text with the final mass of the samples, which is left out for the faint meteors. """
 
-    text = describeFinalMass([{'final_mass': mass} for mass in np.linspace(0.7, 0.9, 201)] + [None])
-    assert text == "Final mass of the main fragment: 0.8 95CI (0.705 - 0.895) kg"
+    masses = np.linspace(0.7, 0.9, 201)
+    text = describeFinalMass([{'final_mass': mass, 'final_speed': 990.0} for mass in masses] + [None])
+    assert text == "Final mass of the main fragment: 0.8 95CI (0.705 - 0.895) kg at 1.0 km/s"
+
+    # It is not the mass of a meteorite if the simulation ends too early
+    text = describeFinalMass([{'final_mass': mass, 'final_speed': 12e3} for mass in masses])
+    assert "at 12.0 km/s, where the simulation ends before the ablation stops" in text
 
     # The runs of older versions have no final mass
-    for const_backups in ([{'final_mass': 1e-9}], [{'rho_mass_weighted': 3500.0}], [None], []):
+    for const_backups in ([{'final_mass': 1e-9, 'final_speed': 990.0}], \
+        [{'rho_mass_weighted': 3500.0}], [None], []):
         assert describeFinalMass(const_backups) == ""

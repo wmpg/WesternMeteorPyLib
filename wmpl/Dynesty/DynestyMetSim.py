@@ -42,13 +42,14 @@ from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrate
     simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
     isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodFinalMass, logLikelihoodDynesty, FINAL_MASS_ERROR
-from wmpl.Dynesty.FitPriors import FitPriorsError, writePriorsFromFit
+from wmpl.Dynesty.FitPriors import V_KILL_MAX, FitPriorsError, writePriorsFromFit
 from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, nautilusFilePath, \
     isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, runNautilus, \
     restoreNautilusResults
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
-from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
+from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, plotJSONDataVsObs, \
+    plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
     weightedHistogram, parameterSamples, _maybe_integrate_luminosity, _plot_distrib_weighted, \
     posteriorBandsVsHeightParallel, _plot_bands_obs_best, posteriorBandsTopkCheck, plotObsVsHeight, \
@@ -64,8 +65,8 @@ FIT_DATA_LABEL = "Fitted data:"
 # Beginning of the line with the stations from the camera file in the marker file of a run
 CAMERAS_LABEL = "Cameras:"
 
-# Speed below which the ablation of a meteorite has stopped (m/s)
-ABLATION_END_VELOCITY = 3000.0
+# Height to which the simulation continues if its final mass is compared with a meteorite (m)
+FINAL_MASS_H_KILL = 1000.0
 
 
 # create a txt file where you save everything that has been printed
@@ -349,6 +350,17 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             else:
                 obs_data.h_kill, obs_data.v_kill = USG_H_KILL, USG_V_KILL
 
+            # Continue the simulation until the ablation stops if the final mass is compared
+            if ('final_mass' in fixed_values) or ('final_mass_min' in fixed_values):
+
+                obs_data.h_kill = min(obs_data.h_kill, FINAL_MASS_H_KILL)
+                obs_data.v_kill = min(obs_data.v_kill, V_KILL_MAX)
+
+                if fixed_values.get('v_kill', 0) > ABLATION_END_VELOCITY:
+                    print("WARNING: The simulations end at v_kill = {:.1f} km/s, before the ablation " \
+                        "stops, so their final mass is not comparable with a meteorite.".format( \
+                        fixed_values['v_kill']/1000))
+
             # Show the manual fit in time, as it was made by the heights computed at a constant speed
             if usg_input and (manual_fit is not None):
                 _, manual_results = simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
@@ -549,7 +561,12 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
         messages.append("Final mass of the main fragment in the manual fit: {:.3g} kg at " \
             "{:.1f} km/s".format(frag_main.m, frag_main.v/1000))
 
-        if (frag_main.m > 0) and (frag_main.v > ABLATION_END_VELOCITY):
+        if frag_main.m < FINAL_MASS_REPORTED_MIN:
+            messages.append("WARNING: Nothing is left of the main fragment at the end of the manual fit, " \
+                "so it cannot be compared with a meteorite. The mass of a fragment released on the way " \
+                "cannot be used.")
+
+        elif frag_main.v > ABLATION_END_VELOCITY:
             messages.append("WARNING: The simulation of the manual fit ends before the ablation stops, so " \
                 "the final mass is not comparable with a meteorite. Lower h_kill in the manual fit.")
 
