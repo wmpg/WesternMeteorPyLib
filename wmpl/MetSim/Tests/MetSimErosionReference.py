@@ -15,7 +15,7 @@ import math
 
 import numpy as np
 
-from wmpl.MetSim.MetSimErosion import G0, Wake, heightCurvature, erodeIntoGrains, generateFragments, \
+from wmpl.MetSim.MetSimErosion import G0, computeWake, heightCurvature, erodeIntoGrains, generateFragments, \
     getErosionCoeff, erosionBinMass, killFragment, prepareAtmDensityTable, atmDensityTableCy
 from wmpl.MetSim.MetSimErosion import applyFragmentationEntries, splitTimeStep
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, atmDensityPoly, ablationStepRK4Substep
@@ -179,7 +179,7 @@ class Fragment(object):
 
 
 def erodeInMiddleOfStep(frag, start, eroded_mass, const, dt, time_end, fragmented_entry_ids, atm_table, \
-    dens_co, grain_light):
+    dens_co, grain_light, released_grains):
     """ Release the grains eroded in a time step in the middle of the step and ablate them until its end.
 
     Arguments:
@@ -196,6 +196,7 @@ def erodeInMiddleOfStep(frag, start, eroded_mass, const, dt, time_end, fragmente
         grain_light: [list] Total and eroded luminosity (W) and electron line density (1/m) of the grains
             averaged over the step, and the sums of the total and eroded luminosity times the luminous
             efficiency, to which those of the released grains are added.
+        released_grains: [list] All grains released in this step, to which the ones released here are added.
 
     Return:
         [list] Released grains which are still active at the end of the step.
@@ -210,6 +211,7 @@ def erodeInMiddleOfStep(frag, start, eroded_mass, const, dt, time_end, fragmente
 
     grain_children = erodeIntoGrains(const, frag, eroded_mass)
     const.n_active += len(grain_children)
+    released_grains += grain_children
 
     # Move the fragment back to the end of the step
     for name, value_end in zip(names, end):
@@ -285,6 +287,7 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
     main_dyn_press = 0.0
 
     frag_children_all = []
+    released_grains = []
 
     # Snapshot which fragments were active at the start of this tick, before any of them can be killed
     # below - used for the leading fragment candidacy check further down, so a fragment that dies partway
@@ -461,30 +464,6 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
             brightest_length = frag.length
             brightest_vel = frag.v
 
-        # If the fragment is done, stop ablating
-        if  (
-            (frag.m <= const.m_kill)
-            or (frag.v < const.v_kill)
-            or (frag.h < const.h_kill)
-            or (frag.lum < 0)
-            or ((const.len_kill > 0) and (frag.length > const.len_kill))
-            ):
-
-            # Grains released at the speed and the height of a fragment which is too slow, too low or too far
-            #   would be killed in their first step, which they would take outside of the range of the
-            #   luminous efficiency, so they are released only by a fragment which has run out of mass
-            release_grains = (frag.v >= const.v_kill) and (frag.h >= const.h_kill) \
-                and not ((const.len_kill > 0) and (frag.length > const.len_kill))
-
-            # Release the mass eroded in this step, as the grains are made below only for living fragments
-            if release_grains and frag.erosion_enabled and (abs(mass_loss_erosion) > 0):
-                frag_children_all += erodeInMiddleOfStep(frag, start, abs(mass_loss_erosion), const, dt, \
-                    time_end, fragmented_entry_ids, atm_table, dens_co, grain_light)
-
-            frag_children_all += killFragment(const, frag, release_grains=release_grains)
-
-            continue
-
         # For fragments born out of complex fragmentation, keep track of their luminosity and height
         if not frag.main:
 
@@ -564,6 +543,51 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
                 luminosity_eroded += frag.lum
                 tau_eroded += tau*frag.lum
 
+        # If the fragment is done, stop ablating
+        if  (
+            (frag.m <= const.m_kill)
+            or (frag.v < const.v_kill)
+            or (frag.h < const.h_kill)
+            or (frag.lum < 0)
+            or ((const.len_kill > 0) and (frag.length > const.len_kill))
+            ):
+
+            # Grains released at the speed and the height of a fragment which is too slow, too low or too far
+            #   would be killed in their first step, which they would take outside of the range of the
+            #   luminous efficiency, so they are released only by a fragment which has run out of mass
+            release_grains = (frag.v >= const.v_kill) and (frag.h >= const.h_kill) \
+                and not ((const.len_kill > 0) and (frag.length > const.len_kill))
+
+            # Release the mass eroded in this step, as the grains are made below only for living fragments
+            if release_grains and frag.erosion_enabled and (abs(mass_loss_erosion) > 0):
+                frag_children_all += erodeInMiddleOfStep(frag, start, abs(mass_loss_erosion), const, dt, \
+                    time_end, fragmented_entry_ids, atm_table, dens_co, grain_light, released_grains)
+
+            frag_children_all += killFragment(const, frag, release_grains=release_grains)
+
+            continue
+
+        # Create grains for erosion-enabled fragments
+        if frag.erosion_enabled:
+
+            # Generate new grains if there is some mass to distribute
+            if abs(mass_loss_erosion) > 0:
+
+                frag_children_all += erodeInMiddleOfStep(frag, start, abs(mass_loss_erosion), const, dt, \
+                    time_end, fragmented_entry_ids, atm_table, dens_co, grain_light, released_grains)
+
+                # Record physical parameters at the beginning of erosion for the main fragment
+                if frag.main:
+                    if const.erosion_beg_vel is None:
+
+                        const.erosion_beg_vel = frag.v
+                        const.erosion_beg_mass = frag.m
+                        const.erosion_beg_dyn_press = dyn_press
+
+                    # Record the mass when erosion is changed
+                    elif (const.erosion_height_change >= frag.h) and (const.mass_at_erosion_change is None):
+                        const.mass_at_erosion_change = frag.m
+
         # For non-complex fragmentation only: Check if the erosion should start, given the height,
         #   and create grains
         if (not frag.complex) and (frag.h < const.erosion_height_start) and frag.erosion_enabled \
@@ -589,27 +613,6 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
                 frag.sigma = const.erosion_sigma_change
 
                 frag.erosion_height_change_applied = True
-
-        # Create grains for erosion-enabled fragments
-        if frag.erosion_enabled:
-
-            # Generate new grains if there is some mass to distribute
-            if abs(mass_loss_erosion) > 0:
-
-                frag_children_all += erodeInMiddleOfStep(frag, start, abs(mass_loss_erosion), const, dt, \
-                    time_end, fragmented_entry_ids, atm_table, dens_co, grain_light)
-
-                # Record physical parameters at the beginning of erosion for the main fragment
-                if frag.main:
-                    if const.erosion_beg_vel is None:
-
-                        const.erosion_beg_vel = frag.v
-                        const.erosion_beg_mass = frag.m
-                        const.erosion_beg_dyn_press = dyn_press
-
-                    # Record the mass when erosion is changed
-                    elif (const.erosion_height_change >= frag.h) and (const.mass_at_erosion_change is None):
-                        const.mass_at_erosion_change = frag.m
 
         # Disrupt the fragment if the dynamic pressure exceeds its strength
         if frag.disruption_enabled and const.disruption_on:
@@ -710,6 +713,7 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
         leading_frag_vel       = leading_frag.v
         leading_frag_dyn_press = leading_frag.dyn_press
     else:
+        leading_frag           = None
         leading_frag_length    = None
         leading_frag_height    = None
         leading_frag_vel       = None
@@ -717,54 +721,8 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
 
     ### Compute the wake profile ###
 
-    # If the specific wake heights are given, check if the current height is below the next wake height
-    if (wake_heights_queue is not None) and (leading_frag_height is not None):
-
-        # If there are any heights left in the queue
-        if len(wake_heights_queue):
-
-            # If the current height is below the next wake height, compute the wake
-            if leading_frag_height <= wake_heights_queue[0]:
-                compute_wake = True
-
-                # Pop all heights that are above the current height (including the one we just passed)
-                while len(wake_heights_queue) and (leading_frag_height <= wake_heights_queue[0]):
-                    wake_heights_queue.pop(0)
-
-            else:
-                compute_wake = False
-
-        else:
-            compute_wake = False
-
-
-
-    if compute_wake and (leading_frag_length is not None):
-
-        # Evaluate the Gaussian from +3 sigma in front of the leading fragment to behind
-        front_len = leading_frag_length + 3*const.wake_psf[0]
-        back_len = leading_frag_length - const.wake_extension
-
-        ### Compute the wake as convoluted luminosities with the PSF ###
-
-        length_array = np.linspace(back_len, front_len, 500) - leading_frag_length
-
-        frag_list = []
-
-        for frag in fragments:
-
-            # Take only those lengths inside the wake window
-            if frag.active:
-                if (frag.length > back_len) and (frag.length < front_len):
-                    frag_list.append(frag.spawn_child())
-
-        # Store evaluated wake
-        wake = Wake(const, frag_list, leading_frag_length, length_array)
-
-        ### ###
-
-    else:
-        wake = None
+    wake = computeWake(const, fragments_active_at_tick_start, released_grains, leading_frag, \
+        compute_wake, wake_heights_queue, dt)
 
     ### ###
 
