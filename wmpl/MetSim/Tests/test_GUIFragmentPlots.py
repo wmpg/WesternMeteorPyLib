@@ -4,7 +4,8 @@ The tests check that:
     - the motion and the mass kept for every fragmentation entry are those of its leading fragment,
     - the lengths and speeds of the fragments are in the same frame as those of the main fragment,
     - the fragments have different styles, and the grains and the dust the color of their parent,
-    - the lines and the labels are drawn without changing the limits of the plot.
+    - the lines and the labels are drawn without changing the limits of the plot,
+    - the luminous efficiency is plotted for all light and for every entry.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_GUIFragmentPlots.py -v
@@ -20,7 +21,7 @@ import numpy as np
 
 import wmpl.MetSim.MetSimErosion as MetSimErosion
 from wmpl.MetSim.GUI import FRAGMENT_COLORS, FRAGMENT_LINE_STYLES, FragmentationEntry, SimulationResults, \
-    fragmentPlotStyles, plotFragmentGrains, plotFragments
+    fragmentPlotStyles, plotFragmentGrains, plotFragments, plotLuminousEfficiency
 from wmpl.MetSim.Tests.test_MetSimFragmentationParent import fragmentingConstants
 
 
@@ -70,8 +71,9 @@ def testMotionOfTheLeadingFragment():
         # All outputs are given at the same times
         n_data = len(frag_entry.main_time_data)
         assert n_data > 10
-        for data in (frag_entry.main_length_data, frag_entry.main_frag_height_data, \
-            frag_entry.main_vel_data, frag_entry.main_mass_data, frag_entry.main_abs_mag):
+        for data in (frag_entry.main_motion_time_data, frag_entry.main_length_data, \
+            frag_entry.main_frag_height_data, frag_entry.main_vel_data, frag_entry.main_mass_data, \
+            frag_entry.main_abs_mag):
             assert len(data) == n_data
 
         # The fragments move forward, go down, and lose mass
@@ -80,8 +82,12 @@ def testMotionOfTheLeadingFragment():
         assert np.all(np.diff(frag_entry.main_mass_data) < 0)
 
         # The speed is the change of the length with time
-        speed = np.diff(frag_entry.main_length_data)/np.diff(frag_entry.main_time_data)
+        speed = np.diff(frag_entry.main_length_data)/np.diff(frag_entry.main_motion_time_data)
         assert np.allclose(speed, (frag_entry.main_vel_data[1:] + frag_entry.main_vel_data[:-1])/2, rtol=1e-3)
+
+    # The fragments of the group end within a time step
+    assert np.all(group.main_motion_time_data[:-1] == group.main_time_data[:-1])
+    assert group.main_time_data[-2] < group.main_motion_time_data[-1] < group.main_time_data[-1]
 
     # The mass is that of one fragment, not of the group
     assert np.isclose(group.main_mass_data[0], group.mass/2, rtol=1e-2)
@@ -89,9 +95,9 @@ def testMotionOfTheLeadingFragment():
     # Each fragment of the group released one lighter fragment, which is slowed down more
     assert len(child.fragments) == 2
     assert child.main_mass_data[0] < group.main_mass_data[-1]
-    index = np.searchsorted(child.main_time_data, group.main_time_data[-1])
-    assert child.main_time_data[index] == group.main_time_data[-1]
-    assert child.main_length_data[index] < group.main_length_data[-1]
+    index = np.searchsorted(child.main_time_data, group.main_time_data[-2])
+    assert child.main_time_data[index] == group.main_time_data[-2]
+    assert child.main_length_data[index] < group.main_length_data[-2]
 
 
 
@@ -111,7 +117,7 @@ def testFragmentsAreInTheFrameOfTheMainFragment():
 
         assert np.allclose(frag_inertial.main_vel_data - frag_ground.main_vel_data, v_rotation)
         assert np.allclose(frag_inertial.main_length_data - frag_ground.main_length_data, \
-            v_rotation*frag_ground.main_time_data)
+            v_rotation*frag_ground.main_motion_time_data)
         assert np.allclose(frag_inertial.main_mass_data, frag_ground.main_mass_data)
 
 
@@ -177,5 +183,30 @@ def testLinesAndLabelsOfTheFragments():
     plotFragments(ax, cascadeEntries(), lambda frag_entry: (frag_entry.main_abs_mag, []))
     plotFragmentGrains(ax, cascadeEntries(), lambda frag_entry: (frag_entry.grains_abs_mag, []))
     assert len(ax.get_lines()) == 0
+
+    plt.close(fig)
+
+
+
+def testLuminousEfficiencyPlot():
+    """ Check the lines of the luminous efficiency, in percent, with a constant efficiency. """
+
+    const = fragmentingConstants(cascadeEntries())
+    const.fragmentation_show_individual_lcs = True
+    const.lum_eff_type = 0
+    const.lum_eff = 0.7
+    sr = SimulationResults(const, *MetSimErosion.runSimulation(const))
+
+    fig, ax = plt.subplots()
+    plotLuminousEfficiency(ax, sr, 42.0, 90.0)
+
+    # The lines of all light and the main fragment, and two groups of fragments and two of dust
+    assert len(ax.get_lines()) == 6
+    assert ax.get_ylim() == (42.0, 90.0)
+
+    # The efficiency is the same for everything which gives light
+    for line in ax.get_lines():
+        tau = np.array(line.get_xdata(), dtype=np.float64)
+        assert np.any(np.isfinite(tau)) and np.allclose(tau[np.isfinite(tau)], 0.7)
 
     plt.close(fig)

@@ -3,6 +3,7 @@
 
 import os
 import sys
+import types
 import copy
 import argparse
 import time
@@ -142,7 +143,7 @@ class SimulationResults(object):
                                             /np.array(frag_entry.main_luminosity)
 
                     # Convert the motion and the mass of the leading fragment to arrays
-                    for name in ('time', 'length', 'frag_height', 'vel', 'mass'):
+                    for name in ('time', 'motion_time', 'length', 'frag_height', 'vel', 'mass'):
                         setattr(frag_entry, 'main_' + name + '_data', \
                             np.array(getattr(frag_entry, 'main_' + name + '_data')))
 
@@ -192,7 +193,7 @@ class SimulationResults(object):
             for frag_entry in self.const.fragmentation_entries:
                 if len(frag_entry.main_height_data):
                     frag_entry.main_length_data = frag_entry.main_length_data \
-                        + self.v_rotation*frag_entry.main_time_data
+                        + self.v_rotation*frag_entry.main_motion_time_data
                     frag_entry.main_vel_data = frag_entry.main_vel_data + self.v_rotation
 
 
@@ -520,7 +521,7 @@ class LightCurveContainer(object):
                     time_data = []
                     height_data = []
                     abs_mag_data = []
-                    current_station = line.strip(station_label).strip().replace(',', '')
+                    current_station = line[len(station_label):].strip().replace(',', '')
 
                     continue
 
@@ -773,7 +774,9 @@ class FragmentationEntry(object):
         # Absolute magnitude (will be computed after the simulation)
         self.main_abs_mag = []
 
-        # Length, height, speed and mass of the leading fragment of the entry
+        # Time, length, height, speed and mass of the leading fragment of the entry, at the end of the time
+        #   step or when the fragment ended within it
+        self.main_motion_time_data = []
         self.main_length_data = []
         self.main_frag_height_data = []
         self.main_vel_data = []
@@ -1891,6 +1894,48 @@ def plotFragmentGrains(ax, frag_entries, dataFunc):
 
 
 
+def plotLuminousEfficiency(ax, sr, ht_min, ht_max):
+    """ Plot the luminous efficiency of the simulation against height, of all light and separately of the main
+        fragment, the grains and the fragmentation entries.
+
+    Arguments:
+        ax: [Axis object] Plot.
+        sr: [SimulationResults object] Simulation results.
+        ht_min: [float] Lower limit of the plot (km).
+        ht_max: [float] Upper limit of the plot (km).
+    """
+
+    heights = sr.leading_frag_height_arr/1000
+
+    # Leave out the parts without light, where the efficiency is zero
+    tau_total, tau_main, tau_eroded = [np.where(tau > 0, 100*tau, np.nan) \
+        for tau in (sr.tau_total_arr, sr.tau_main_arr, sr.tau_eroded_arr)]
+
+    # Plot the efficiency of all light, weighted by the luminosity
+    ax.plot(tau_total, heights, color='k', alpha=0.5, label="Total")
+
+    # Plot the efficiency of the main fragment
+    ax.plot(tau_main, heights, color='blue', linestyle='solid', linewidth=1, alpha=0.5, label="Main")
+
+    # Plot the efficiency of the eroded and disrupted fragments, if there are any
+    if np.any(np.isfinite(tau_eroded)):
+        ax.plot(tau_eroded, heights, color='purple', linestyle='dashed', linewidth=1, alpha=0.5, \
+            label="Erosion")
+
+    ax.legend()
+
+    ax.set_ylabel("Height (km)")
+    ax.set_xlabel("Luminous efficiency (%)")
+    ax.set_ylim([ht_min, ht_max])
+
+    # Plot the luminous efficiencies of the fragments and the grains of every fragmentation entry
+    plotFragmentGrains(ax, sr.const.fragmentation_entries, \
+        lambda frag_entry: (100*frag_entry.grains_tau, frag_entry.grains_height_data/1000))
+    plotFragments(ax, sr.const.fragmentation_entries, \
+        lambda frag_entry: (100*frag_entry.main_tau, frag_entry.main_height_data/1000))
+
+
+
 def loadConstants(sim_fit_json):
     """ Load the simulation constants from a JSON file. 
         
@@ -2001,9 +2046,11 @@ def loadUSGInputFile(dir_path, usg_file):
     """ Load the USG input file into a trajectory. """
 
 
-    # Load the file data
+    # Load the file data into a new module, so that nothing is left from a file loaded before
     loader = importlib.machinery.SourceFileLoader('data', os.path.join(dir_path, usg_file))
-    data = loader.load_module()
+    data = types.ModuleType('data')
+    data.__file__ = loader.path
+    loader.exec_module(data)
 
     # Convert time from string to datetime
     try:
@@ -5376,7 +5423,7 @@ class MetSimGUI(QMainWindow):
             def fragmentLag(frag_entry):
                 """ Compute the lag of the leading fragment of the entry as for the whole simulation. """
 
-                norm_time = frag_entry.main_time_data - self.sim_time_beg + self.sim_time_offset
+                norm_time = frag_entry.main_motion_time_data - self.sim_time_beg + self.sim_time_offset
                 lag = frag_entry.main_length_data - self.sim_len_beg - self.sim_vel_beg*norm_time
 
                 return lag, frag_entry.main_frag_height_data/1000
@@ -6251,32 +6298,9 @@ class MetSimGUI(QMainWindow):
 
 
         
-        # Plot the magnitude of the total tau
-        self.mpw.canvas.axes.plot(100*sr.tau_total_arr, sr.leading_frag_height_arr/1000, color='k', \
-            alpha=0.5, label="Total")
-
-        # Plot the magnitude of the initial/main fragment
-        self.mpw.canvas.axes.plot(100*sr.tau_main_arr, sr.leading_frag_height_arr/1000, color='blue', 
-            linestyle='solid', linewidth=1, alpha=0.5, label="Main")
-
-        # Plot the magnitude of the eroded and disrupted fragments
-        self.mpw.canvas.axes.plot(100*sr.tau_eroded_arr, sr.leading_frag_height_arr/1000, color='purple', \
-            linestyle='dashed', linewidth=1, alpha=0.5, label="Erosion")
-
-
-        self.mpw.canvas.axes.legend()
-
-        self.mpw.canvas.axes.set_ylabel("Height (km)")
-        self.mpw.canvas.axes.set_xlabel("Luminous efficiency (%)")
-
-        self.mpw.canvas.axes.set_ylim([self.plot_end_ht + END_HT_PAD, \
-            self.plot_beg_ht + BEG_HT_PAD])
-
-        # Plot the luminous efficiencies of the fragments and the grains of every fragmentation entry
-        plotFragmentGrains(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
-            lambda frag_entry: (100*frag_entry.grains_tau, frag_entry.grains_height_data/1000))
-        plotFragments(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
-            lambda frag_entry: (100*frag_entry.main_tau, frag_entry.main_height_data/1000))
+        # Plot the efficiency in the range of heights of the other plots
+        plotLuminousEfficiency(self.mpw.canvas.axes, sr, self.plot_end_ht + END_HT_PAD, \
+            self.plot_beg_ht + BEG_HT_PAD)
 
         self.mpw.canvas.axes.grid()
 
@@ -7033,25 +7057,13 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('-c', '--lc', metavar='LIGHT_CURVE', \
         help="""Additional light curve given in a comma-separated CSV file. The beginning of every station \
-        entry should start with 'Station: Name', followed by the height in km and the absolute magnitude. E.g.
+        entry should start with '# Station: Name', followed by the time in s, the height in km and the \
+        absolute magnitude. E.g.
         # Station: XX0001
-        # Height (km), Abs Magnitude
-          102.3996248,  -8.021
-          101.2172498,  -8.036
-          100.0348748,  -8.142
-           98.8524998,  -8.607
-           97.6701248,  -8.703
-           96.4877498,  -8.788
-           95.3053748,  -9.084
-           94.1229998,  -9.399
-           92.9406248   -9.475
-           91.7582498,  -9.671
-           90.5758747,  -9.956
-           89.3934997, -10.061
-           88.2111247, -10.227
-           87.0287497, -10.412
-           85.8463747, -10.588
-           84.6639997, -10.763
+        # Time (s), Height (km), Abs Magnitude
+        0.5672, 102.3996248, -8.021
+        0.6006, 101.2172498, -8.036
+        0.6339, 100.0348748, -8.142
         """, type=str)
 
     arg_parser.add_argument('-w', '--wid', metavar='WID_FILES', \

@@ -1,8 +1,9 @@
 """ Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, and
     compares the observations with the simulation only up to the first rise or the end of the leading
-    fragment, that the default kill velocity is below the slowest observed velocity, that the prior files are
-    read with spaces around their parts, that the fragments take the linear values of the log priors, and that
-    the marginal mode of the results is computed from the finite samples only.
+    fragment, that the uncertainty bands of the plots do the same, that the default kill velocity is below
+    the slowest observed velocity, that the prior files are read with spaces around their parts, that the
+    fragments take the linear values of the log priors, and that the marginal mode of the results is computed
+    from the finite samples only.
 
 The simulations are stand-ins, so the tests run without MetSim or dynesty.
 
@@ -24,6 +25,7 @@ import pytest
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 import wmpl.Dynesty.Likelihood as Likelihood
+import wmpl.Dynesty.Plots as Plots
 
 
 
@@ -177,6 +179,32 @@ def testFirstRiseOfTheLeadingFragmentIsFound():
 
     sim = makeSim()
     assert DynestyMetSim.leadingFragmentDescent(sim) == len(sim.leading_frag_height_arr)
+
+
+
+def testBandsLeaveOutTheRiseOfTheLeadingFragment():
+    """ Check that the simulations of the uncertainty bands are taken up to the first rise of the leading
+        fragment, so that the faint fragment which takes the lead higher up does not change them.
+    """
+
+    sim = makeRisingSim()
+    sim.abs_magnitude = np.zeros(35)
+    sim.const.rho = 3500.0
+
+    # Make the leading fragment equally bright and the fragment behind it dark
+    sim.luminosity_arr = np.zeros(35) + 100.0
+    sim.luminosity_arr[32:] = 0.0
+
+    # Observe between the simulated heights
+    height = np.array([98500.0, 74500.0, 73500.0, 72500.0, 70500.0])
+    obs = makeObs(height_lum=height, height_lag=height)
+
+    Plots._init_worker(obs, ['v_init'], {'v_init': []}, {}, height[0])
+    with patch.object(Plots, 'runSimulationDynesty', return_value=sim):
+        lum, _, vel, _, _ = Plots._worker_simulate_and_interp([1000.0])
+
+    assert np.allclose(lum, 100.0)
+    assert np.allclose(vel, 1000.0)
 
 
 

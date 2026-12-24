@@ -28,7 +28,7 @@ from wmpl.Utils.CythonBuild import installPyximport
 installPyximport()
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, \
     ionizationEfficiency, atmDensityPoly, atmDensityTable, AtmDensityTableCy, ablationStepRK4, Fragment, \
-    ablateAllCy
+    ablateAllCy, timeStepToNextHeight
 
 
 ### DEFINE CONSTANTS
@@ -297,7 +297,8 @@ class Constants(object):
 
 
 class Wake(object):
-    def __init__(self, const, frag_list, leading_frag_length, length_array):
+    def __init__(self, const, frag_list, leading_frag_length, length_array, n_released=0, \
+        leading_frag_vel=None, dt=0.0):
         """ Container for the evaluated wake. 
         
         Arguments:
@@ -306,6 +307,14 @@ class Wake(object):
             leading_frag_length: [float] Length from the beginning of the simulation of the leading fragment.
             length_array: [ndarray] An array of lengths (zero centered to the leading fragment) over which 
                 the lag will be evaluated.
+
+        Keyword arguments:
+            n_released: [int] Number of the fragments at the end of the list which are the grains released in
+                this time step. 0 by default.
+            leading_frag_vel: [float] Speed of the leading fragment (m/s). None by default, only needed if the
+                time step is given.
+            dt: [float] Time step (s). The luminosities are averages over the step, so the fragments are moved
+                back to where they were in the middle of it. 0 by default.
         """
 
         # Constants
@@ -326,9 +335,27 @@ class Wake(object):
         # Luminosity of visible fragments
         self.luminosity_points = np.array([frag.lum for frag in self.frag_list])
 
+        # The grains released in the middle of this step only shine in its second half
+        time_back = np.full(len(self.frag_list), 0.5*dt)
+        if n_released > 0:
+            self.luminosity_points[-n_released:] *= 0.5
+            time_back[-n_released:] *= 0.5
 
-        # Evaluate the Gaussian at every fragment an add to the estimated wake
-        self.wake_luminosity_profile = np.zeros_like(length_array)
+        # Move the fragments back to the mean time of their light, relative to the leading fragment
+        if (dt > 0) and len(self.frag_list):
+            self.length_points += time_back*(leading_frag_vel - np.array([frag.v for frag in self.frag_list]))
+
+
+        # Luminosity profile, computed when it is first needed
+        self._wake_luminosity_profile = None
+
+
+    @property
+    def wake_luminosity_profile(self):
+        """ Luminosity along the wake, blurred with the point spread function. """
+
+        if self._wake_luminosity_profile is not None:
+            return self._wake_luminosity_profile
 
         # Take the weights of the wake PSFs, equal if not given, normalized so they sum to 1, without changing
         #   the constants, which are saved to JSON
@@ -336,11 +363,16 @@ class Wake(object):
             dtype=np.float64)
         psf_weights = psf_weights/np.sum(psf_weights)
 
-        for frag_lum, frag_len in zip(self.luminosity_points, self.length_points):
+        # Evaluate the Gaussian at every fragment and add it to the estimated wake
+        profile = np.zeros_like(self.length_array)
+        distance = self.length_array[:, np.newaxis] - self.length_points
+        for psf_m, psf_weight in zip(self.const.wake_psf, psf_weights):
+            profile += psf_weight*np.exp(-0.5*(distance/psf_m)**2).dot(self.luminosity_points) \
+                /(psf_m*np.sqrt(2*np.pi))
 
-            for psf_m, psf_weight in zip(self.const.wake_psf, psf_weights):
-                self.wake_luminosity_profile += psf_weight*frag_lum*scipy.stats.norm.pdf(self.length_array, loc=frag_len, \
-                    scale=psf_m)
+        self._wake_luminosity_profile = profile
+
+        return profile
 
 
 def zenithAngleAtSimulationBegin(h0_sim, hb, zc, r_earth):
@@ -1312,75 +1344,138 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
 
 
 
-def computeWake(const, fragments, leading_frag_length, leading_frag_height, compute_wake, \
-    wake_heights_queue):
-    """ Compute the wake of the active fragments around the leading fragment, at every time step or when the
-        leading fragment passes one of the given heights.
+def computeWake(const, fragments, released_grains, leading_frag, compute_wake, wake_heights_queue, dt):
+    """ Compute the wake of the fragments around the leading fragment, at every time step or when the leading
+        fragment passes one of the given heights.
 
     Arguments:
         const: [Constants object] Simulation constants.
-        fragments: [list] Fragments.
-        leading_frag_length: [float] Length of the leading fragment (m), None if no fragment is active.
-        leading_frag_height: [float] Height of the leading fragment (m), None if no fragment is active.
+        fragments: [list] Fragments which were active at the beginning of the time step. The ones which ended
+            in this step still give light.
+        released_grains: [list] Grains released in the middle of this step.
+        leading_frag: [Fragment object] The leading fragment, None if no fragment is active.
         compute_wake: [bool] Compute the wake at every time step.
         wake_heights_queue: [list] Heights at which the wake is computed, descending (m). The heights the
             leading fragment has passed are removed from it. None to use compute_wake.
+        dt: [float] Time step (s).
 
     Return:
         wake: [Wake object] The wake, None if it is not computed in this time step.
     """
 
+    if leading_frag is None:
+        return None
+
     # If the specific wake heights are given, check if the current height is below the next wake height
-    if (wake_heights_queue is not None) and (leading_frag_height is not None):
+    if wake_heights_queue is not None:
 
-        # If there are any heights left in the queue
-        if len(wake_heights_queue):
+        compute_wake = (len(wake_heights_queue) > 0) and (leading_frag.h <= wake_heights_queue[0])
 
-            # If the current height is below the next wake height, compute the wake
-            if leading_frag_height <= wake_heights_queue[0]:
-                compute_wake = True
+        # Pop all heights that are above the current height (including the one we just passed)
+        while len(wake_heights_queue) and (leading_frag.h <= wake_heights_queue[0]):
+            wake_heights_queue.pop(0)
 
-                # Pop all heights that are above the current height (including the one we just passed)
-                while len(wake_heights_queue) and (leading_frag_height <= wake_heights_queue[0]):
-                    wake_heights_queue.pop(0)
+    if not compute_wake:
+        return None
 
-            else:
-                compute_wake = False
+    # Evaluate the Gaussian from +3 sigma in front of the leading fragment to behind
+    front_len = leading_frag.length + 3*const.wake_psf[0]
+    back_len = leading_frag.length - const.wake_extension
+    length_array = np.linspace(back_len, front_len, 500) - leading_frag.length
 
-        else:
-            compute_wake = False
+    # Take only the fragments inside the wake window, with the released grains at the end
+    frag_list = [frag.spawn_child() for frag in fragments if back_len < frag.length < front_len]
+    grain_list = [frag.spawn_child() for frag in released_grains if back_len < frag.length < front_len]
 
-
-    # Compute the wake at this time step
-    if compute_wake and (leading_frag_length is not None):
-
-        # Evaluate the Gaussian from +3 sigma in front of the leading fragment to behind
-        front_len = leading_frag_length + 3*const.wake_psf[0]
-        back_len = leading_frag_length - const.wake_extension
-
-        ### Compute the wake as convoluted luminosities with the PSF ###
-
-        length_array = np.linspace(back_len, front_len, 500) - leading_frag_length
-
-        frag_list = []
-
-        for frag in fragments:
-
-            # Take only those lengths inside the wake window
-            if frag.active:
-                if (frag.length > back_len) and (frag.length < front_len):
-                    frag_list.append(frag.spawn_child())
-
-        # Store evaluated wake
-        wake = Wake(const, frag_list, leading_frag_length, length_array)
-
-        ### ###
-
-    else:
-        wake = None
+    return Wake(const, frag_list + grain_list, leading_frag.length, length_array, \
+        n_released=len(grain_list), leading_frag_vel=leading_frag.v, dt=dt)
 
 
-    return wake
+
+def joinTimeSteps(parts, const):
+    """ Join the results of the parts of a time step. The luminosity and the electron line density are
+        averaged over the step, and the motion and the mass are those at its end.
+
+    Arguments:
+        parts: [list] Length of every part (s) and its results from ablateAll, in the order of time.
+        const: [Constants object] Simulation constants.
+
+    Return:
+        [tuple] Results of the whole step, as from ablateAll.
+    """
+
+    # Take the results at the end of the step
+    results = list(parts[-1][1])
+
+    # Average the light and the electron line density, and weigh the luminous efficiency by the luminosity
+    weights = [dt/const.dt for dt, _ in parts]
+    for i in range(2, 6):
+        results[i] = sum([weight*part[i] for weight, (_, part) in zip(weights, parts)])
+
+    for i in range(6, 9):
+        energy_over_tau = sum([weight*part[i - 4]*part[i] for weight, (_, part) in zip(weights, parts)])
+        results[i] = energy_over_tau/results[i - 4] if (results[i - 4] > 0) else 0
+
+    # Take the last height, length and speed of the brightest, the leading and the main fragment and the last
+    #   wake, as a fragment can end in one of the parts
+    for i, j, i_check in [(9, 12, 9), (12, 16, 12), (17, 22, 18), (22, 23, 22)]:
+        for _, part in parts:
+            if part[i_check]:
+                results[i:j] = part[i:j]
+
+    return tuple(results)
+
+
+
+def splitTimeStep(ablate_step, fragments, const, atm_table, dens_co):
+    """ Take all fragments through one time step, in parts which end where a fragment passes a height at which
+        it changes: the start and the change of the erosion, and the fragmentation entries. Without this, the
+        change would happen at the end of the step, so the results would change in jumps with the height.
+
+    Arguments:
+        ablate_step: [function] Function which ablates all fragments over a part of the step. It takes the
+            fragments, the length of the part (s), the time at the end of the whole step (s) and the IDs of
+            the entries whose fragments are fragmented again, and returns the same as ablateAll.
+        fragments: [list] A list of Fragment instances.
+        const: [Constants object] Simulation constants.
+        atm_table: [AtmDensityTableCy object] Atmosphere density table, or None to use the polynomial.
+        dens_co: [ndarray] The 7 coefficients of the density polynomial, used without the table.
+
+    Return:
+        [tuple] Results of the whole step, as from ablateAll.
+    """
+
+    # Find the entries whose fragments are fragmented again, to apply the entries also to these fragments
+    fragmented_entry_ids = fragmentedEntryIds(const) if const.fragmentation_on else set()
+
+    time_end = const.total_time + const.dt
+
+    # Take the whole step if no fragment passes such a height, as in most steps
+    dt = timeStepToNextHeight(fragments, const, const.dt, fragmented_entry_ids, atm_table, dens_co, G0)
+    if dt == const.dt:
+        const.total_time = time_end
+        return ablate_step(fragments, dt, time_end, fragmented_entry_ids)
+
+    # Take the parts of the step until its end or until all fragments stop
+    parts = []
+    dt_left = const.dt
+    while True:
+
+        const.total_time = time_end if (dt == dt_left) else (const.total_time + dt)
+
+        parts.append((dt, ablate_step(fragments, dt, time_end, fragmented_entry_ids)))
+        fragments = parts[-1][1][0]
+
+        dt_left -= dt
+        if (dt_left <= 0) or (const.n_active == 0):
+            break
+
+        # End the next part at the next height at which a fragment changes
+        dt = timeStepToNextHeight(fragments, const, dt_left, fragmented_entry_ids, atm_table, dens_co, G0)
+
+    const.total_time = time_end
+
+    return joinTimeSteps(parts, const)
 
 
 
@@ -1434,8 +1529,10 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
             - wake: [Wake object] The wake, None if it was not computed in this step.
 
     Note:
-        const.dt is fixed for every fragment, including grains. A small grain deep in the atmosphere whose
-        mass or speed changes within a fraction of a step is integrated in substeps (see ablationStepRK4).
+        const.dt is fixed for every fragment, including grains. If a fragment passes a height at which it
+        changes, the step is taken in parts which end at these heights (see splitTimeStep). A small grain
+        deep in the atmosphere whose mass or speed changes within a fraction of a step is integrated in
+        substeps (see ablationStepRK4).
 
         The loop over the fragments is ablateAllCy() in MetSimErosionCyTools.pyx. It calls the functions of
         this module for the rare events: the erosion into grains, the disruption, the fragmentation entries,
@@ -1455,10 +1552,16 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
     else:
         dens_co = np.zeros(7)
 
-    # Ablate all fragments over the step in the loop in Cython, which takes the functions of the rare events
-    #   from this module
-    return ablateAllCy(fragments, const, compute_wake, wake_heights_queue, atm_table, dens_co, \
-        sys.modules[__name__])
+    def ablateStep(fragments, dt, time_end, fragmented_entry_ids):
+        """ Ablate all fragments over a time step in the loop in Cython, which takes the functions of the rare
+            events from this module.
+        """
+
+        return ablateAllCy(fragments, const, dt, time_end, fragmented_entry_ids, compute_wake, \
+            wake_heights_queue, atm_table, dens_co, sys.modules[__name__])
+
+
+    return splitTimeStep(ablateStep, fragments, const, atm_table, dens_co)
 
 
 

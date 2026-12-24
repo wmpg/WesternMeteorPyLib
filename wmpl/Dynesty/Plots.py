@@ -34,14 +34,20 @@ except ImportError:
     DYNESTY_FOUND = False
 
 from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
-    leadingFragmentDescent, simulatedLengthsDynesty, logLikelihoodDynesty
+    leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
+    logLikelihoodDynesty
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE
-from wmpl.MetSim.GUI import loadConstants
+from wmpl.Dynesty.Results import RestoredDynestyResults
+from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
-from wmpl.Utils.Physics import calcRadiatedEnergy
+from wmpl.Utils.Physics import calcRadiatedEnergy, trapezoid
 
 
-def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
+# Largest typical difference between the simulations and a USG light curve for which the mass can be used
+USG_MAX_NOISE_LUM_REL = 0.3
+
+
+def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, best_noise_lum_rel=0):
     """ Plot data from json files in the output folder against observations.
     
     The real LogL is computed with the best noise levels if provided. Initially is defined as guess.
@@ -53,6 +59,8 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
     Keyword arguments:
         best_noise_lum: [float] Best noise level for luminosity. 0 by default.
         best_noise_lag: [float] Best noise level for lag. 0 by default.
+        best_noise_lum_rel: [float] Best noise relative to the luminosity, 0 if it is not fitted. 0 by
+            default.
 
     Return:
         None
@@ -67,6 +75,9 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
 
     # delete any json file that ends with _with_noise.json
     json_files = [f for f in json_files if not f.endswith('_with_noise.json')]
+
+    # Skip the priors saved with the nautilus runs
+    json_files = [f for f in json_files if not f.endswith('.priors.json')]
     
     for const_json_name in json_files:
         print(f"Plotting simulation from json file: {const_json_name}")
@@ -103,6 +114,23 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
             json_plots_folder = os.path.join(out_folder, "json_plots")
             if not os.path.exists(json_plots_folder):
                 os.makedirs(json_plots_folder)
+
+            # Plot the USG light curves in time, with the likelihood for the noise of the observations
+            if getattr(obs_data, 'usg_input', False):
+                guess_manual.append(best_noise_lum or obs_data.noise_lum)
+                flags_dict_manual["noise_lum"] = ["invgamma"]
+                fixed_values_manual["noise_lum_rel"] = best_noise_lum_rel
+                manual_logL = logLikelihoodDynesty(guess_manual, copy.copy(obs_data), flags_dict_manual, \
+                    fixed_values_manual)
+                simulation_manual = runSimulationDynesty(guess_manual, obs_data, list(flags_dict_manual), \
+                    fixed_values_manual)
+                plotUSGSimulation(obs_data, simulation_manual, json_plots_folder, json_name, \
+                    color_sim='slategray', label_sim="LogL = {:.1f}".format(manual_logL))
+                continue
+
+            # Use the relative noise only if it was fitted
+            fixed_values_manual["noise_lum_rel"] = best_noise_lum_rel
+
             if best_noise_lum!=0 and best_noise_lag!=0:
                 guess_manual.extend([best_noise_lum, best_noise_lag])
                 flags_dict_manual["noise_lum"] = ["invgamma"]
@@ -130,7 +158,207 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0):
 
 
 
-# Plotting function
+def luminosityToMagnitude(luminosity, P_0m):
+    """ Convert the luminosity to the absolute magnitude.
+
+    Arguments:
+        luminosity: [ndarray] Luminosity (W).
+        P_0m: [float] Power of a zero-magnitude meteor (W).
+
+    Return:
+        [ndarray] Absolute magnitude, NaN where the luminosity is not positive.
+    """
+
+    luminosity = np.asarray(luminosity, dtype=np.float64)
+    magnitude = np.full(luminosity.shape, np.nan)
+    positive = luminosity > 0
+    magnitude[positive] = -2.5*np.log10(luminosity[positive]/P_0m)
+
+    return magnitude
+
+
+
+def plotUSGLightCurve(obs_data, luminosity_sim=None, height_sim=None, bands_lum=None, noise=None, \
+    output_folder='', file_name='', color_sim='black', label_sim='Best Fit'):
+    """ Plot the observed USG light curve and the simulated one in time, and their residuals.
+
+    Arguments:
+        obs_data: [object] Observations loaded from a USG input file.
+
+    Keyword arguments:
+        luminosity_sim: [ndarray] Simulated luminosity at the observed times (W). None by default, which only
+            plots the observations.
+        height_sim: [ndarray] Simulated height at the observed times (m), shown above the plots. None by
+            default.
+        bands_lum: [dict] Quantiles of the simulated luminosity (W), see posteriorBandsVsHeightParallel. None
+            by default.
+        noise: [tuple of float] Constant (W) and relative noise of the simulation. None by default, which only
+            shows the noise floor.
+        output_folder: [str] Path to the output folder. Empty string by default.
+        file_name: [str] Name of the plot. Empty string by default.
+        color_sim: [str] Color of the simulation. 'black' by default.
+        label_sim: [str] Label of the simulation. 'Best Fit' by default.
+    """
+
+    time = np.asarray(obs_data.time_lum)
+
+    fig, axes = plt.subplots(2, 2, figsize=(12, 7), sharex=True, gridspec_kw={'height_ratios': [2, 1]})
+    (ax_lum, ax_mag), (ax_lum_res, ax_mag_res) = axes
+
+    # Convert the luminosity bands to magnitudes too
+    if bands_lum is not None:
+        for q_low, q_high, alpha in (("p025", "p975", 0.2), ("p16", "p84", 0.35)):
+            ax_lum.fill_between(time, bands_lum[q_low], bands_lum[q_high], color='gray', alpha=alpha, \
+                linewidth=0)
+            ax_mag.fill_between(time, luminosityToMagnitude(bands_lum[q_low], obs_data.P_0m), \
+                luminosityToMagnitude(bands_lum[q_high], obs_data.P_0m), color='gray', alpha=alpha, \
+                linewidth=0)
+
+    # Plot the observed light curve
+    fitted = np.asarray(obs_data.lum_fitted)
+    for points, color, label in ((fitted, 'tab:blue', str(obs_data.stations_lum[0])), \
+        (~fitted, 'darkgray', "Not above the noise")):
+
+        ax_lum.plot(time[points], obs_data.luminosity[points], '.', markersize=3, color=color, label=label)
+        ax_mag.plot(time[points], obs_data.absolute_magnitudes[points], '.', markersize=3, color=color)
+
+    # Show the noise floor and the upper limit for the light around the fireball
+    ax_mag.axhline(luminosityToMagnitude(obs_data.noise_floor, obs_data.P_0m), color='gray', \
+        linestyle='--', linewidth=1, label="Noise floor")
+    ax_mag.axhline(luminosityToMagnitude(obs_data.lum_upper_limit, obs_data.P_0m), color='gray', \
+        linestyle=':', linewidth=1, label="Upper limit")
+    ax_mag.legend(loc='lower center', fontsize=8)
+
+    # Keep the magnitudes in the range of the observations
+    mag_min, mag_max = np.nanmin(obs_data.absolute_magnitudes), np.nanmax(obs_data.absolute_magnitudes)
+    ax_mag.set_ylim(mag_max + 1, mag_min - 1)
+
+    # Plot the simulated light curve and the residuals
+    if luminosity_sim is not None:
+        magnitude_sim = luminosityToMagnitude(luminosity_sim, obs_data.P_0m)
+        ax_lum.plot(time, luminosity_sim, color=color_sim, label=label_sim)
+        ax_mag.plot(time, magnitude_sim, color=color_sim)
+        ax_lum_res.plot(time, obs_data.luminosity - luminosity_sim, '.', markersize=3, color=color_sim)
+        ax_mag_res.plot(time[fitted], (obs_data.absolute_magnitudes - magnitude_sim)[fitted], '.', \
+            markersize=3, color=color_sim)
+
+    # Show the noise, which can also depend on the simulated luminosity
+    noise_lum, noise_lum_rel = noise if noise is not None else (obs_data.noise_floor, 0.0)
+    noise_lum = np.full(len(time), float(noise_lum))
+    if luminosity_sim is not None:
+        noise_lum = np.hypot(noise_lum, noise_lum_rel*luminosity_sim)
+    ax_lum_res.fill_between(time, -noise_lum, noise_lum, color='gray', alpha=0.2, linewidth=0)
+    ax_mag_res.set_ylim(2, -2)
+
+    ax_lum.set_ylabel("Luminosity (W)")
+    ax_mag.set_ylabel("Absolute magnitude")
+    ax_lum_res.set_ylabel("Obs. - sim. (W)")
+    ax_mag_res.set_ylabel("Obs. - sim. (mag)")
+
+    for ax in axes.flat:
+        ax.grid(True, linestyle='--', color='lightgray')
+    for ax in (ax_lum_res, ax_mag_res):
+        ax.axhline(0, color='gray', linewidth=0.8)
+        ax.set_xlabel("Time from the peak (s)")
+    ax_lum.legend()
+
+    # Move the exponent away from the heights above the plot
+    ax_lum.yaxis.get_offset_text().set_x(-0.12)
+
+    # Show the simulated heights at the time ticks
+    if (height_sim is not None) and np.any(np.isfinite(height_sim)):
+        simulated = np.isfinite(height_sim)
+        for ax in (ax_lum, ax_mag):
+            ax_ht = ax.twiny()
+            ticks = [tick for tick in ax.get_xticks() if (tick >= time[simulated][0]) \
+                and (tick <= time[simulated][-1])]
+            ax_ht.set_xlim(ax.get_xlim())
+            ax_ht.set_xticks(ticks)
+            ax_ht.set_xticklabels(["{:.1f}".format(np.interp(tick, time[simulated], \
+                height_sim[simulated])/1000) for tick in ticks])
+            ax_ht.set_xlabel("Simulated height (km)")
+
+    plt.tight_layout()
+    fig.savefig(os.path.join(output_folder, "{:s}_USG_light_curve.png".format(file_name)), dpi=300)
+    plt.close(fig)
+
+
+
+def noiseOfSimulation(sim_data, obs_data):
+    """ Get the noise of the light curve with which a simulation was made.
+
+    Arguments:
+        sim_data: [SimulationResults object] The simulation.
+        obs_data: [object] Observations loaded from a USG input file.
+
+    Return:
+        noise_lum, noise_lum_rel: [tuple of float] Constant (W) and relative noise.
+    """
+
+    return getattr(sim_data.const, 'noise_lum', obs_data.noise_floor), \
+        getattr(sim_data.const, 'noise_lum_rel', 0.0)
+
+
+
+def plotLuminosityNoise(ax, obs_data, sim_data=None):
+    """ Show 1 and 2 sigma of the noise of the light curve around the zero line of the residuals.
+
+    Arguments:
+        ax: [Axes object] Plot of the residuals of the luminosity (W) against the height (km).
+        obs_data: [object] Observations.
+
+    Keyword arguments:
+        sim_data: [SimulationResults object] Simulation, with the relative noise in its constants if it is
+            fitted. None by default.
+    """
+
+    const = getattr(sim_data, 'const', None)
+    noise_lum_rel = getattr(const, 'noise_lum_rel', 0.0)
+
+    if noise_lum_rel > 0:
+
+        # The noise follows the brightness
+        order = np.argsort(obs_data.height_lum)
+        height = obs_data.height_lum[order]/1000
+        noise_lum = np.hypot(getattr(const, 'noise_lum', obs_data.noise_lum), \
+            noise_lum_rel*obs_data.luminosity[order])
+
+    else:
+        height = np.array([np.min(obs_data.height_lum), np.max(obs_data.height_lum)])/1000
+        noise_lum = np.full(2, float(obs_data.noise_lum))
+
+    ax.fill_betweenx(height, -noise_lum, noise_lum, color='darkgray', alpha=0.2)
+    ax.fill_betweenx(height, -2*noise_lum, 2*noise_lum, color='lightgray', alpha=0.2)
+
+
+
+def plotUSGSimulation(obs_data, sim_data, output_folder, file_name, color_sim='black', label_sim='Best Fit'):
+    """ Plot the USG light curve and a simulation, if it reaches the peak height.
+
+    Arguments:
+        obs_data: [object] Observations loaded from a USG input file.
+        sim_data: [SimulationResults object] The simulation.
+        output_folder: [str] Path to the output folder.
+        file_name: [str] Name of the plot.
+
+    Keyword arguments:
+        color_sim: [str] Color of the simulation. 'black' by default.
+        label_sim: [str] Label of the simulation. 'Best Fit' by default.
+    """
+
+    luminosity_sim, height_sim = simulatedLuminosityUSG(sim_data, obs_data)
+
+    if luminosity_sim is None:
+        print("The simulation {:s} does not reach the height of the peak, so it is not plotted".format( \
+            label_sim))
+        return
+
+    plotUSGLightCurve(obs_data, luminosity_sim, height_sim=height_sim, \
+        noise=noiseOfSimulation(sim_data, obs_data), output_folder=output_folder, \
+        file_name=file_name, color_sim=color_sim, label_sim=label_sim)
+
+
+
 def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='', color_sim='black', label_sim='Best Fit'):
     """ Plot the observations vs simulation data with residuals.
 
@@ -256,8 +484,7 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
     # fix the y-axis limits to ylim_lum
     ax4.set_ylim(ylim_lum)
 
-    ax5.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_lum, obs_data.noise_lum, color='darkgray', alpha=0.2)
-    ax5.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_lum*2, obs_data.noise_lum*2, color='lightgray', alpha=0.2)
+    plotLuminosityNoise(ax5, obs_data, sim_data)
     ax5.plot([0, 0], [np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000],color='lightgray')
     ax5.set_xlabel('Res.Lum [J/s]')
     # ax5.tick_params(axis='x', rotation=45)
@@ -442,6 +669,9 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         # ax0.plot(sim_data.abs_magnitude, sim_data.leading_frag_height_arr/1000,'--', color=color_sim, label='wmpl')
         # ax4.plot(sim_data.luminosity_arr, sim_data.leading_frag_height_arr/1000,'--', color=color_sim, label='wmpl')
 
+        # Keep the light curves of the cameras before the luminosity is replaced
+        cameraLightCurves(sim_data, obs_data)
+
         # integration time step in self.const.dt for luminosity integration and abs_magnitude_integration check if any sim_data.stations_lum does not have '1T' or '2T' in the name as CAMO narrowfield do not have smearing because it follows the meteor
         if ((1/obs_data.fps_lum) > sim_data.const.dt): # and (not any('1T' in station for station in obs_data.stations_lum) or not any('2T' in station for station in obs_data.stations_lum)):
             sim_data.luminosity_arr, sim_data.abs_magnitude = integrateLuminosity(sim_data.time_arr,sim_data.time_arr,sim_data.luminosity_arr,sim_data.const.dt,obs_data.fps_lum,obs_data.P_0m)
@@ -457,6 +687,13 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         sim_mag = np.interp(obs_data.height_lum, 
                                         np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
                                         np.flip(sim_data.abs_magnitude[:n_descent]))
+
+        # inerpoate the luminosity_arr to the leading_frag_height_arr
+        sim_lum = np.interp(obs_data.height_lum, 
+                                        np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
+                                        np.flip(sim_data.luminosity_arr[:n_descent]))
+
+        sim_lum, sim_mag = applyCameraExposures(sim_lum, sim_mag, sim_data, obs_data)
         
         # make the difference between the no_noise_mag and the obs_data.abs_magnitude
         sim_diff_mag = sim_mag - obs_data.absolute_magnitudes
@@ -469,11 +706,6 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
 
         ax4.plot(sim_data.luminosity_arr, sim_data.leading_frag_height_arr/1000, color=color_sim, label=label_sim) 
 
-        # interpolate to make sure they are the same length and discard points after height starts increasing if it does at any point obs_metsim_obj.traj.observations[0].model_ht
-        sim_lum = np.interp(obs_data.height_lum, 
-                                        np.flip(sim_data.leading_frag_height_arr[:n_descent]), 
-                                        np.flip(sim_data.luminosity_arr[:n_descent]))
-        
         # make the difference between the no_noise_intensity and the obs_data.luminosity_arr
         sim_diff_lum = obs_data.luminosity - sim_lum
         # for each station in obs_data_plot
@@ -630,25 +862,30 @@ def _worker_simulate_and_interp(sample_equal_row):
 
         const_saved = sim.const  # save original const
 
-        # NEW: integrate per your condition
-        _maybe_integrate_luminosity(sim, obs_data)
+        usg_input = getattr(obs_data, 'usg_input', False)
 
-        # build lag exactly per your definition
-        sim_lag = _compute_sim_lag(sim, obs_data)
+        # The motion of the USG fireballs is not measured
+        if usg_input:
+            sim_lag = np.full(len(sim.leading_frag_height_arr), np.nan)
+
+        else:
+
+            # NEW: integrate per your condition
+            _maybe_integrate_luminosity(sim, obs_data)
+
+            # build lag exactly per your definition
+            sim_lag = _compute_sim_lag(sim, obs_data)
 
 
-        # prepare monotone height for interp
-        h  = np.asarray(sim.leading_frag_height_arr)
-        ok = ~np.isnan(h)
-        if np.count_nonzero(ok) < 4:
+        # Take the simulation up to the first rise of the leading fragment, as in the likelihood
+        n_descent = leadingFragmentDescent(sim)
+        if n_descent < 4:
             return None
-        h  = h[ok]
-        order = np.argsort(h)  # increasing
-        h   = h[order]
-        lum = np.asarray(sim.luminosity_arr)[ok][order]
-        mag = np.asarray(sim.abs_magnitude)[ok][order]
-        vel = np.asarray(sim.leading_frag_vel_arr)[ok][order]
-        lag = np.asarray(sim_lag)[ok][order]
+        h = np.flip(np.asarray(sim.leading_frag_height_arr)[:n_descent])
+        lum = np.flip(np.asarray(sim.luminosity_arr)[:n_descent])
+        mag = np.flip(np.asarray(sim.abs_magnitude)[:n_descent])
+        vel = np.flip(np.asarray(sim.leading_frag_vel_arr)[:n_descent])
+        lag = np.flip(np.asarray(sim_lag)[:n_descent])
 
         hl = np.asarray(obs_data.height_lum)
         hv = np.asarray(obs_data.height_lag)
@@ -657,6 +894,14 @@ def _worker_simulate_and_interp(sample_equal_row):
         mag_hl = np.interp(hl, h, mag, left=np.nan, right=np.nan)
         vel_hv = np.interp(hv, h, vel, left=np.nan, right=np.nan)
         lag_hv = np.interp(hv, h, lag, left=np.nan, right=np.nan)
+
+        # Compare the USG light curves in time
+        if usg_input:
+            lum_hl, _ = simulatedLuminosityUSG(sim, obs_data)
+            if lum_hl is None:
+                return None
+            mag_hl = luminosityToMagnitude(lum_hl, obs_data.P_0m)
+            vel_hv = np.full(len(hv), np.nan)
 
         # mass_before = mass_best[np.argmin(np.abs(heights - erosion_height_change))]
 
@@ -742,11 +987,73 @@ def weightedHistogram(x_valid, w_valid, smooth):
 
 
 
+def cameraLightCurves(sim_data, obs_data):
+    """ Integrate the simulated luminosity over the exposure of every camera, if the cameras are different.
+
+    The light curves are kept in the simulation, as its luminosity is later replaced by the one integrated
+    over the exposure of the main camera.
+
+    Arguments:
+        sim_data: [SimulationResults object] Simulation.
+        obs_data: [ObservationData object] Observations.
+
+    Return:
+        [dict] Luminosity (W) for every frame rate, empty if all cameras have the same one.
+    """
+
+    fps_lum_points = getattr(obs_data, 'fps_lum_points', None)
+    if fps_lum_points is None:
+        return {}
+
+    if not hasattr(sim_data, 'luminosity_cameras'):
+        sim_data.luminosity_cameras = {}
+        for fps in np.unique(fps_lum_points):
+            luminosity = np.array(sim_data.luminosity_arr)
+            if 1/fps > sim_data.const.dt:
+                luminosity, _ = integrateLuminosity(sim_data.time_arr, sim_data.time_arr, luminosity, \
+                    sim_data.const.dt, fps, obs_data.P_0m)
+            sim_data.luminosity_cameras[fps] = luminosity
+
+    return sim_data.luminosity_cameras
+
+
+
+def applyCameraExposures(sim_lum, sim_mag, sim_data, obs_data):
+    """ Take the simulated light curve with the exposure of the camera of every observed point.
+
+    Arguments:
+        sim_lum: [ndarray] Simulated luminosity at the observed points (W), for the main camera.
+        sim_mag: [ndarray] Simulated magnitude at the observed points, for the main camera.
+        sim_data: [SimulationResults object] Simulation.
+        obs_data: [ObservationData object] Observations.
+
+    Return:
+        sim_lum, sim_mag: [tuple of ndarrays] Luminosity and magnitude, not changed if all cameras have the
+            same frame rate.
+    """
+
+    n_descent = leadingFragmentDescent(sim_data)
+    ht_descent = np.flip(sim_data.leading_frag_height_arr[:n_descent])
+
+    sim_lum, sim_mag = np.array(sim_lum), np.array(sim_mag)
+    for fps, luminosity in cameraLightCurves(sim_data, obs_data).items():
+        mask = obs_data.fps_lum_points == fps
+        sim_lum[mask] = np.interp(obs_data.height_lum[mask], ht_descent, np.flip(luminosity[:n_descent]))
+        sim_mag[mask] = np.interp(obs_data.height_lum[mask], ht_descent, \
+            np.flip(-2.5*np.log10(luminosity[:n_descent]/obs_data.P_0m)))
+
+    return sim_lum, sim_mag
+
+
+
 def _maybe_integrate_luminosity(sim, obs_data):
     """
     If (1/fps_lum) > sim.const.dt, integrate luminosity over fps window and
     recompute abs magnitude using obs_data.P_0m.
     """
+    # Keep the light curves of the cameras before the luminosity is replaced
+    cameraLightCurves(sim, obs_data)
+
     # Pull dt safely
     dt = None
     if hasattr(sim, 'const') and hasattr(sim.const, 'dt'):
@@ -987,36 +1294,52 @@ def posteriorBandsVsHeightParallel(
     best_idx  = int(np.argmax(dynesty_results.logl))
     best_pars = _apply_log_flags_to_sample(dynesty_results.samples[best_idx], variables, flags_dict)
     sim_best  = runSimulationDynesty(best_pars, obs_data, variables, fixed_values)
-    _maybe_integrate_luminosity(sim_best, obs_data)
-    best_lag_full = _compute_sim_lag(sim_best, obs_data)
+    usg_input = getattr(obs_data, 'usg_input', False)
+    if usg_input:
+        best_lag_full = np.full(len(sim_best.leading_frag_height_arr), np.nan)
+    else:
+        _maybe_integrate_luminosity(sim_best, obs_data)
+        best_lag_full = _compute_sim_lag(sim_best, obs_data)
 
 
-    ok = ~np.isnan(sim_best.leading_frag_height_arr)
-    order = np.argsort(sim_best.leading_frag_height_arr[ok])
-    hb = sim_best.leading_frag_height_arr[ok][order]
+    # Take the best simulation up to the first rise of the leading fragment, as in the likelihood
+    n_descent = leadingFragmentDescent(sim_best)
+    hb = np.flip(sim_best.leading_frag_height_arr[:n_descent])
     hl = np.asarray(obs_data.height_lum)
     hv = np.asarray(obs_data.height_lag)
 
-    best_lum = np.interp(hl, hb, np.asarray(sim_best.luminosity_arr)[ok][order], left=np.nan, right=np.nan)
-    best_mag = np.interp(hl, hb, np.asarray(sim_best.abs_magnitude)[ok][order], left=np.nan, right=np.nan)
-    best_vel = np.interp(hv, hb, np.asarray(sim_best.leading_frag_vel_arr)[ok][order], left=np.nan, right=np.nan)
-    best_lag = np.interp(hv, hb, np.asarray(best_lag_full)[ok][order], left=np.nan, right=np.nan)
+    best_lum = np.interp(hl, hb, np.flip(np.asarray(sim_best.luminosity_arr)[:n_descent]), \
+        left=np.nan, right=np.nan)
+    best_mag = np.interp(hl, hb, np.flip(np.asarray(sim_best.abs_magnitude)[:n_descent]), \
+        left=np.nan, right=np.nan)
+    best_vel = np.interp(hv, hb, np.flip(np.asarray(sim_best.leading_frag_vel_arr)[:n_descent]), \
+        left=np.nan, right=np.nan)
+    best_lag = np.interp(hv, hb, np.flip(np.asarray(best_lag_full)[:n_descent]), \
+        left=np.nan, right=np.nan)
 
     # (Optional) call your previous plotting routine here to draw bands + obs + best.
     # You can keep the exact plotting code you already have, just swap in the arrays
     # from lum_samples/mag_samples/... and bands_* dicts.
 
     # ---- PLOT & SAVE ----
-    _plot_bands_obs_best(
-        obs_data,
-        hl, hv,
-        bands_lum, bands_mag, bands_vel, bands_lag,
-        best_lum, best_mag, best_vel, best_lag,
-        output_folder=output_folder,
-        file_name=file_name,
-        color_best=color_best,
-        label_best=label_best
-    )
+    if usg_input:
+        best_lum, best_ht = simulatedLuminosityUSG(sim_best, obs_data)
+        best_mag = luminosityToMagnitude(best_lum, obs_data.P_0m)
+        plotUSGLightCurve(obs_data, best_lum, height_sim=best_ht, bands_lum=bands_lum, \
+            noise=noiseOfSimulation(sim_best, obs_data), \
+            output_folder=output_folder, file_name="{:s}_posterior_bands".format(file_name), \
+            color_sim=color_best, label_sim=label_best)
+    else:
+        _plot_bands_obs_best(
+            obs_data,
+            hl, hv,
+            bands_lum, bands_mag, bands_vel, bands_lag,
+            best_lum, best_mag, best_vel, best_lag,
+            output_folder=output_folder,
+            file_name=file_name,
+            color_best=color_best,
+            label_best=label_best
+        )
 
     # ---- PLOT & SAVE ----
     
@@ -1031,9 +1354,10 @@ def posteriorBandsVsHeightParallel(
             rho_mass_weighted_list.append(np.nan)
             rho_volume_weighted_list.append(np.nan)
     
-    # from list to numpy array
+    # Compute the quantiles without weights, as the samples are already resampled to equal weights
     rho_mass_weighted_list = np.array(rho_mass_weighted_list)
-    rho_low95_real, rho_median_real, rho_high95_real = _quantile(rho_mass_weighted_list, [0.025, 0.5, 0.975], weights=w)
+    rho_low95_real, rho_median_real, rho_high95_real = _quantile(rho_mass_weighted_list, \
+        [0.025, 0.5, 0.975])
 
     return {
         'samples_eq': samples_eq,
@@ -1350,8 +1674,7 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
     ax_lum.set_ylabel("Height [km]")
     ax_lum.grid(True, linestyle='--', color='lightgray')
 
-    ax_lum_res.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_lum, obs_data.noise_lum, color='darkgray', alpha=0.2)
-    ax_lum_res.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -2*obs_data.noise_lum, 2*obs_data.noise_lum, color='lightgray', alpha=0.2)
+    plotLuminosityNoise(ax_lum_res, obs_data, sim_data)
     ax_lum_res.plot([0, 0], ax_lum.get_ylim(), color='lightgray')
     ax_lum_res.set_xlabel("Res. Lum")
     ax_lum_res.grid(True, linestyle='--', color='lightgray')
@@ -1454,8 +1777,11 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
         n_descent = leadingFragmentDescent(sim_data)
 
         # RESIDUALS (interpolated at obs heights)
-        lum_res = obs_data.luminosity - np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.luminosity_arr[:n_descent]))
-        mag_res = np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.abs_magnitude[:n_descent])) - obs_data.absolute_magnitudes
+        sim_lum = np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.luminosity_arr[:n_descent]))
+        sim_mag = np.interp(obs_data.height_lum, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.abs_magnitude[:n_descent]))
+        sim_lum, sim_mag = applyCameraExposures(sim_lum, sim_mag, sim_data, obs_data)
+        lum_res = obs_data.luminosity - sim_lum
+        mag_res = sim_mag - obs_data.absolute_magnitudes
         vel_res = (obs_data.velocities - np.interp(obs_data.height_lag, np.flip(sim_data.leading_frag_height_arr[:n_descent]), np.flip(sim_data.leading_frag_vel_arr[:n_descent])))/1000
         lag_res = obs_data.length - len_sim
 
@@ -1505,6 +1831,36 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
 
 
 
+def plotSimulatedLuminousEfficiency(obs_data, sim_data, output_folder, file_name):
+    """ Plot the luminous efficiency of the simulation against height, over the heights at which the meteor
+        was observed.
+
+    Arguments:
+        obs_data: [object] Observations.
+        sim_data: [SimulationResults object] Simulation.
+        output_folder: [str] Path to the folder where the plot is saved.
+        file_name: [str] Beginning of the name of the plot file.
+    """
+
+    # Take the heights of the bright part of the simulation if the measured heights are not exact
+    if getattr(obs_data, 'usg_input', False):
+        bright = sim_data.luminosity_arr > 0.01*np.nanmax(sim_data.luminosity_arr)
+        heights = sim_data.leading_frag_height_arr[bright]
+    else:
+        heights = obs_data.height_lum
+
+    fig, ax = plt.subplots(figsize=(6, 6))
+
+    plotLuminousEfficiency(ax, sim_data, np.nanmin(heights)/1000 - 1, np.nanmax(heights)/1000 + 1)
+    ax.set_xlim(left=0)
+    ax.grid(alpha=0.5)
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(output_folder, file_name + '_lum_eff.png'), dpi=150)
+    plt.close(fig)
+
+
+
 def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False):
     """ Plot the dynesty results (trace plots, corner plots) and save them.
     
@@ -1549,19 +1905,27 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     summary_str = summary_str.replace('None', '')
     # print the summary to screen
     print(summary_str)
-    try:
-        fig, axes = dyplot.runplot(dynesty_run_results,
-                                    label_kwargs={"fontsize": 15},  # Reduce axis label size
-                                    )
-        # save the figure
-        plt.savefig(output_folder +os.sep+ file_name +'_dynesty_runplot.png', 
-                    bbox_inches='tight',
-                    pad_inches=0.1,       # a little padding around the edge
-                    dpi=300)
-        plt.close(fig)
-    except Exception as e:
-        print(f"\nError generating dynesty runplot: {e}\nSkipping dynesty runplot generation, only possible when .dynesty is correctly read.\n")
-        
+
+    # The samples of nautilus have no live points, so there is no plot of the run
+    is_nautilus = isinstance(dynesty_run_results, RestoredDynestyResults) \
+        and (dynesty_run_results.get('sampler') == 'nautilus')
+
+    # Only connect the samples of the same live point in the trace plot if the live points are known
+    has_live_points = 'samples_id' in dynesty_run_results.keys()
+
+    if not is_nautilus:
+        try:
+            fig, axes = dyplot.runplot(dynesty_run_results, label_kwargs={'fontsize': 15})
+
+            # Save the figure
+            plt.savefig(os.path.join(output_folder, "{:s}_dynesty_runplot.png".format(file_name)), \
+                bbox_inches='tight', pad_inches=0.1, dpi=300)
+            plt.close(fig)
+
+        except Exception as e:
+            print("\nError generating dynesty runplot: {}\nSkipping dynesty runplot generation, only " \
+                "possible when .dynesty is correctly read.\n".format(e))
+
     variables = list(flags_dict.keys())
 
     # logwt = dynesty_run_results.logwt
@@ -1601,6 +1965,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'disruption_mass_max_ratio': r"$m_{max}/m_{disr}$",
         'disruption_mass_grain_ratio': r"$m_{gr}/m_{disr}$",
         'height': r"$h$ [km]",
+        'peak_height': r"$h_{peak}$ [km]",
         'mass_percent': r"$m_{percent}$ [\%]", 
         'number': r"$N$",
         'sigma': r"$\sigma$ [kg/MJ]",
@@ -1610,7 +1975,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'mass_index': r"$s$",
         'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
-        'noise_lum': r"$\sigma_{lum}$ [W]"
+        'noise_lum': r"$\sigma_{lum}$ [W]",
+        'noise_lum_rel': r"$\sigma_{rel}$"
     }
 
     # Mapping of original variable names to LaTeX-style labels
@@ -1635,6 +2001,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'disruption_mass_max_ratio': r"$m_{max}/m_{disr}$",
         'disruption_mass_grain_ratio': r"$m_{gr}/m_{disr}$",
         'height': r"$h$ [m]",
+        'peak_height': r"$h_{peak}$ [m]",
         'mass_percent': r"$m_{percent}$ [%]",
         'number': r"$N$",
         'sigma': r"$\sigma$ [kg/J]",
@@ -1644,7 +2011,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'mass_index': r"$s$",
         'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
-        'noise_lum': r"$\sigma_{lum}$ [W]"
+        'noise_lum': r"$\sigma_{lum}$ [W]",
+        'noise_lum_rel': r"$\sigma_{rel}$"
     }
 
     # check if there are variables in the flags_dict that are not in the variable_map
@@ -1714,10 +2082,11 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         if variable in constjson_bestfit.__dict__.keys():
             constjson_bestfit.__dict__[variable] = best_guess[variables.index(variable)]
 
-    # do the same for the fixed values
+    # do the same for the fixed values, which can be tied to a sampled parameter
+    best_fit_values = resolveTiedValues(dict(zip(variables, best_guess), **fixed_values))
     for variable in fixed_values.keys():
         if variable in constjson_bestfit.__dict__.keys():
-            constjson_bestfit.__dict__[variable] = fixed_values[variable]
+            constjson_bestfit.__dict__[variable] = best_fit_values[variable]
             print(f"Fixed value for {variable}: {fixed_values[variable]}")
 
     def convertToSerializable(obj):
@@ -1788,18 +2157,26 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
     best_guess_obj_plot = runSimulationDynesty(best_guess, obs_data, variables, fixed_values)
 
+    usg_input = getattr(obs_data, 'usg_input', False)
+
     # Find the time at which the best fit passes the height of the first lag point
-    _, best_guess_time_offset = simulatedLengthsDynesty(best_guess_obj_plot, obs_data)
-    print("Best fit lag time offset t0: {:+.2f} ms".format(1000*best_guess_time_offset))
+    if not usg_input:
+        _, best_guess_time_offset = simulatedLengthsDynesty(best_guess_obj_plot, obs_data)
+        print("Best fit lag time offset t0: {:+.2f} ms".format(1000*best_guess_time_offset))
 
     # Take the initial mass and density of the samples, which can also be fixed
     m_init_samples = parameterSamples('m_init', samples_equal, variables, best_guess_obj_plot.const)
     rho_samples = parameterSamples('rho', samples_equal, variables, best_guess_obj_plot.const)
 
     # Compute the luminous efficiency of the samples with the initial speed relative to the ground
-    v_init_ground = obs_data.velocities[0] - getattr(obs_data, 'v_rotation', 0.0)
-    tau = calcRadiatedEnergy(np.array(obs_data.time_lum), np.array(obs_data.absolute_magnitudes), \
-        P_0m=obs_data.P_0m)*2/(m_init_samples*v_init_ground**2)*100
+    if usg_input:
+        v_init_ground = obs_data.v_init
+        radiated_energy = trapezoid(obs_data.luminosity, x=obs_data.time_lum)
+    else:
+        v_init_ground = obs_data.velocities[0] - getattr(obs_data, 'v_rotation', 0.0)
+        radiated_energy = calcRadiatedEnergy(np.array(obs_data.time_lum), \
+            np.array(obs_data.absolute_magnitudes), P_0m=obs_data.P_0m)
+    tau = radiated_energy*2/(m_init_samples*v_init_ground**2)*100
 
     # calculate the weights calculate the weighted median and the 95 CI for tau
     # tau_low95, tau_median, tau_high95 = _quantile(tau, [0.025, 0.5, 0.975],  weights=weights)
@@ -1847,18 +2224,30 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     # rho_low95_approx, rho_median_approx, rho_high95_approx = _quantile(rho_total_arr, [0.025, 0.5, 0.975], weights=weights)
     print(f"Approx. mass weighted $\\rho$ : {rho_median_approx:.2f} 95CI ({rho_low95_approx:.2f} - {rho_high95_approx:.2f}) kg/m^3")
 
-    # Interpolate only up to the first rise or the end of the leading fragment
-    n_descent = leadingFragmentDescent(best_guess_obj_plot)
+    if usg_input:
 
-    # inerpoate the abs_magnitude_arr to the leading_frag_height_arr
-    sim_mag = np.interp(obs_data.height_lum, 
-                                    np.flip(best_guess_obj_plot.leading_frag_height_arr[:n_descent]), 
-                                    np.flip(best_guess_obj_plot.abs_magnitude[:n_descent]))
-    
-    # make the difference between the no_noise_mag and the obs_data.abs_magnitude
-    sim_diff_mag = sim_mag - obs_data.absolute_magnitudes
+        # Compare the points above the noise, as the others have no useful magnitude
+        best_guess_lum, best_guess_ht = simulatedLuminosityUSG(best_guess_obj_plot, obs_data)
+        above_noise = (obs_data.luminosity > obs_data.lum_upper_limit) & obs_data.lum_fitted \
+            & (best_guess_lum > 0)
+        if np.any(above_noise):
+            obs_data.noise_mag = np.std(luminosityToMagnitude(best_guess_lum[above_noise], obs_data.P_0m) \
+                - obs_data.absolute_magnitudes[above_noise])
 
-    obs_data.noise_mag = np.std(sim_diff_mag)
+    else:
+
+        # Interpolate only up to the first rise or the end of the leading fragment
+        n_descent = leadingFragmentDescent(best_guess_obj_plot)
+
+        # inerpoate the abs_magnitude_arr to the leading_frag_height_arr
+        sim_mag = np.interp(obs_data.height_lum, 
+                                        np.flip(best_guess_obj_plot.leading_frag_height_arr[:n_descent]), 
+                                        np.flip(best_guess_obj_plot.abs_magnitude[:n_descent]))
+        
+        # make the difference between the no_noise_mag and the obs_data.abs_magnitude
+        sim_diff_mag = sim_mag - obs_data.absolute_magnitudes
+
+        obs_data.noise_mag = np.std(sim_diff_mag)
 
     lum_eff_val = tau_median
     # fid the fixed_values that have the lum_eff
@@ -1881,9 +2270,19 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     #     tau_real = None
 
     # Plot the data with residuals and the best fit
-    plotSimVsObsResiduals(obs_data, best_guess_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_best_fit")
-    plotObsVsHeight(obs_data, best_guess_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_best_fit")
+    if usg_input:
+        plotUSGSimulation(obs_data, best_guess_obj_plot, os.path.join(output_folder, 'fit_plots'), \
+            file_name + '_best_fit')
+    else:
+        plotSimVsObsResiduals(obs_data, best_guess_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_best_fit")
+        plotObsVsHeight(obs_data, best_guess_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_best_fit")
     # plotObsVsHeight(obs_data, None, output_folder , file_name + "_data_only")
+
+    # Plot the luminous efficiency of the best fit, simulated with the light of every fragmentation entry
+    best_guess_entries = runSimulationDynesty(best_guess, obs_data, variables, \
+        dict(fixed_values, fragmentation_show_individual_lcs=True))
+    plotSimulatedLuminousEfficiency(obs_data, best_guess_entries, os.path.join(output_folder, 'fit_plots'), \
+        file_name + '_best_fit')
 
     _ = constructConstants(best_guess, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_BestGuess.json')
 
@@ -2036,8 +2435,12 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     approx_mode_obj_plot = runSimulationDynesty(approx_modes_all, obs_data, variables, fixed_values)
 
     # Plot the data with residuals and the best fit
-    plotSimVsObsResiduals(obs_data, approx_mode_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_mode','red', 'Mode')
-    plotObsVsHeight(obs_data, approx_mode_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_mode_height", color_sim='red', label_sim='Mode')
+    if usg_input:
+        plotUSGSimulation(obs_data, approx_mode_obj_plot, os.path.join(output_folder, 'fit_plots'), \
+            file_name + '_mode', color_sim='red', label_sim='Mode')
+    else:
+        plotSimVsObsResiduals(obs_data, approx_mode_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_mode','red', 'Mode')
+        plotObsVsHeight(obs_data, approx_mode_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_mode_height", color_sim='red', label_sim='Mode')
 
     _ = constructConstants(approx_modes_all, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_mode.json')
 
@@ -2046,8 +2449,12 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     mean_obj_plot = runSimulationDynesty(all_samples_mean, obs_data, variables, fixed_values)
 
     # Plot the data with residuals and the best fit
-    plotSimVsObsResiduals(obs_data, mean_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_mean','blue', 'Mean')
-    plotObsVsHeight(obs_data, mean_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_mean_height", color_sim='blue', label_sim='Mean')
+    if usg_input:
+        plotUSGSimulation(obs_data, mean_obj_plot, os.path.join(output_folder, 'fit_plots'), \
+            file_name + '_mean', color_sim='blue', label_sim='Mean')
+    else:
+        plotSimVsObsResiduals(obs_data, mean_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_mean','blue', 'Mean')
+        plotObsVsHeight(obs_data, mean_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_mean_height", color_sim='blue', label_sim='Mean')
 
     _ = constructConstants(all_samples_mean, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_mean.json')
 
@@ -2056,8 +2463,12 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     median_obj_plot = runSimulationDynesty(all_samples_median, obs_data, variables, fixed_values)
 
     # Plot the data with residuals and the best fit
-    plotSimVsObsResiduals(obs_data, median_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_median','cornflowerblue', 'Median')
-    plotObsVsHeight(obs_data, median_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_median_height", color_sim='cornflowerblue', label_sim='Median')
+    if usg_input:
+        plotUSGSimulation(obs_data, median_obj_plot, os.path.join(output_folder, 'fit_plots'), \
+            file_name + '_median', color_sim='cornflowerblue', label_sim='Median')
+    else:
+        plotSimVsObsResiduals(obs_data, median_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_median','cornflowerblue', 'Median')
+        plotObsVsHeight(obs_data, median_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_median_height", color_sim='cornflowerblue', label_sim='Median')
 
     _ = constructConstants(all_samples_median, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_median.json')
 
@@ -2066,15 +2477,15 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     # Take the noise of the best sample, with the parameters sampled in the logarithm as linear values
     best_sample = _apply_log_flags_to_sample(dynesty_run_results.samples[sim_num], variables, flags_dict)
     best_noise = {}
-    for noise_name in ('noise_lum', 'noise_lag'):
+    for noise_name in ('noise_lum', 'noise_lag', 'noise_lum_rel'):
         if noise_name in variables:
             best_noise[noise_name] = best_sample[variables.index(noise_name)]
         else:
-            best_noise[noise_name] = fixed_values.get(noise_name, getattr(obs_data, noise_name))
+            best_noise[noise_name] = fixed_values.get(noise_name, getattr(obs_data, noise_name, 0.0))
 
     print('Correct the LogL with the best noise values for the json files (if any):')
     plotJSONDataVsObs(obs_data, output_folder, best_noise_lum=best_noise['noise_lum'], \
-        best_noise_lag=best_noise['noise_lag'])
+        best_noise_lag=best_noise['noise_lag'], best_noise_lum_rel=best_noise['noise_lum_rel'])
 
     ### PLOT posterior bands vs height and save to backup ###
 
@@ -2102,16 +2513,21 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
             hl = np.asarray(obs_data.height_lum)
             hv = np.asarray(obs_data.height_lag)
 
-            _plot_bands_obs_best(
-                obs_data,
-                hl, hv,
-                bands_lum, bands_mag, bands_vel, bands_lag,
-                best_lum, best_mag, best_vel, best_lag,
-                output_folder=output_folder,
-                file_name=f'{file_name}',
-                color_best='black',
-                label_best='Best Fit'
-            )
+            if usg_input:
+                plotUSGLightCurve(obs_data, best_lum, height_sim=best_guess_ht, bands_lum=bands_lum, \
+                    noise=noiseOfSimulation(best_guess_obj_plot, obs_data), \
+                    output_folder=output_folder, file_name="{:s}_posterior_bands".format(file_name))
+            else:
+                _plot_bands_obs_best(
+                    obs_data,
+                    hl, hv,
+                    bands_lum, bands_mag, bands_vel, bands_lag,
+                    best_lum, best_mag, best_vel, best_lag,
+                    output_folder=output_folder,
+                    file_name=f'{file_name}',
+                    color_best='black',
+                    label_best='Best Fit'
+                )
 
         else:
             ## TAKES A LOT OF TIME IF NSAMPLES IS NONE ###
@@ -2149,6 +2565,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                     "ncall": dynesty_run_results.ncall,
                     "eff": dynesty_run_results.eff,
                     "summary": dynesty_run_results.summary(),
+                    "sampler": 'nautilus' if is_nautilus else 'dynesty',
                     "variables": variables,
                     "flags_dict": flags_dict,
                     "fixed_values": fixed_values,
@@ -2186,15 +2603,10 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         rho_median_real, rho_lo_real, rho_hi_real = backup_small['dynesty']['rho_mass_weighted_estimate']['median'], backup_small['dynesty']['rho_mass_weighted_estimate']['low95'], backup_small['dynesty']['rho_mass_weighted_estimate']['high95']
         rho_total_arr = backup_small['dynesty']['rho_array']
 
-        # If all the weights are available, run the full weights:
-        if len(weights) != len(rho_total_arr):
-            weights_plot = None
-        else:
-            weights_plot = weights
-
+        # The samples of the bands are already resampled to equal weights
         _plot_distrib_weighted(
             rho_total_arr,
-            weights=weights_plot,
+            weights=None,
             output_folder=output_folder,
             file_name=file_name,
             var_name='rho_mass_weighted',
@@ -2322,9 +2734,11 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     with open(log_file, "a") as f:
         f.write('\n'+summary_str)
         # f.write("H info.gain: "+str(np.round(dynesty_run_results.information[-1],3))+'\n')
-        f.write("niter i.e number of metsim simulated events\n")
+        f.write("niter i.e number of samples in the results\n" if is_nautilus \
+            else "niter i.e number of metsim simulated events\n")
         f.write("ncall i.e. number of likelihood evaluations\n")
-        f.write("eff(%) i.e. (niter/ncall)*100 eff. of the logL call \n")
+        f.write("eff(%) i.e. (n_eff/ncall)*100, where n_eff is the number of effective samples\n" \
+            if is_nautilus else "eff(%) i.e. (niter/ncall)*100 eff. of the logL call \n")
         f.write("logz i.e. final estimated evidence\n")
         # f.write("H info.gain i.e. big H very small peak posterior, low H broad posterior distribution no need for a lot of live points\n")
         f.write(f"\nTau: {tau_median:.2f} 95CI ({tau_low95:.2f} - {tau_high95:.2f}) %\n")
@@ -2341,8 +2755,9 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         for i in range(len(best_guess)):
             f.write(variables[i]+':\t'+str(best_guess[i])+'\n')
         f.write('\nBest fit logL: '+str(best_guess_logL)+'\n') # dynesty_run_results.logl[sim_num])+'\n')
-        f.write("Best fit lag time offset t0: {:+.2f} ms ({:s})\n".format(1000*best_guess_time_offset, \
-            "fitted" if getattr(obs_data, 'fit_lag_time_offset', True) else "fixed"))
+        if not usg_input:
+            f.write("Best fit lag time offset t0: {:+.2f} ms ({:s})\n".format(1000*best_guess_time_offset, \
+                "fitted" if getattr(obs_data, 'fit_lag_time_offset', True) else "fixed"))
         if diff_logL is not None:
             f.write('REAL logL: '+str(real_logL)+'\n')
             f.write('Diff logL (Best fit - REAL): '+str(diff_logL)+'\n')
@@ -2353,6 +2768,18 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
     # Print LaTeX code for quick copy-pasting
     print(latex_str)
+
+    # Warn if the simulations do not follow the light curve
+    if usg_input and ('noise_lum_rel' in variables):
+        noise_lum_rel = _quantile(samples_equal[:, variables.index('noise_lum_rel')], [0.5], \
+            weights=weights)[0]
+        if noise_lum_rel > USG_MAX_NOISE_LUM_REL:
+            noise_warning = "WARNING: The simulations typically differ from the light curve by {:.0f}%, so " \
+                "do not use the mass and the uncertainties. Start from a manual fit which follows all " \
+                "flares, or fit more parameters.".format(100*noise_lum_rel)
+            print(noise_warning)
+            with open(log_file, "a") as f:
+                f.write("\n" + noise_warning + "\n")
 
     ### Plot distribution of samples ###
 
@@ -2471,7 +2898,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                                         title_kwargs={"fontsize": 15},  # Reduce title font size
                                         title_fmt='.2e',  # Scientific notation for titles
                                         truth_color='black', show_titles=True,
-                                        trace_cmap='viridis', connect=True,
+                                        trace_cmap='viridis', connect=has_live_points,
                                         connect_highlight=range(5))
             # # make a super title
             # fig.suptitle(f"Simulated Test case {file_name}", fontsize=16, fontweight='bold')  # Adjust y for better spacing
@@ -2483,7 +2910,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                                         title_kwargs={"fontsize": 15},  # Reduce title font size
                                         title_fmt='.2e',  # Scientific notation for titles
                                         show_titles=True,
-                                        trace_cmap='viridis', connect=True,
+                                        trace_cmap='viridis', connect=has_live_points,
                                         connect_highlight=range(5))
             # # make a super title
             # fig.suptitle(f"{file_name}", fontsize=16, fontweight='bold')  # Adjust y for better spacing

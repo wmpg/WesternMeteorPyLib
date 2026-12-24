@@ -7,6 +7,7 @@ import re
 import signal
 
 import numpy as np
+from scipy.special import log_ndtr
 
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
@@ -16,8 +17,9 @@ from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativ
 
 # Parameters which have to be larger than zero, without the suffix of the fragmentation entry
 POSITIVE_PARAMETERS = ('v_init', 'm_init', 'rho', 'rho_grain', 'gamma', 'shape_factor', 'lum_eff', \
-    'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'disruption_mass_min_ratio', \
-    'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', 'noise_lum')
+    'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'peak_height', 'disruption_mass_min_ratio', \
+    'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', \
+    'noise_lum', 'noise_lum_rel')
 
 # Parameters which can also be zero, which turns the process off
 NON_NEGATIVE_PARAMETERS = ('sigma', 'erosion_coeff', 'erosion_coeff_change', 'erosion_sigma_change', \
@@ -44,18 +46,22 @@ def timeout_handler(signum, frame):
 
 
 def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P_0m):
-    """ Integrate the luminosity over time and create a new luminosity array.
+    """ Average the simulated luminosity over the frames. The luminosity of a time step is its average over
+        the step, which ends at the given time, so a step at the edge of a frame counts with the part of it
+        which is in the frame.
 
     Arguments:
         all_simulated_time: [ndarray] Array of all simulated time steps.
         time_fps: [ndarray] Array of time steps corresponding to the frames (observed time).
         luminosity_arr: [ndarray] Array of simulated luminosity values corresponding to `all_simulated_time`.
-        dt: [float] Simulation time step (not actively used in simple mean calculation but kept for signature).
-        fps: [float] Frames per second, defining the integration window (1/fps).
+        dt: [float] Time step of the simulation (s), taken as the length of the first step.
+        fps: [float or ndarray] Frames per second, defining the integration window (1/fps). Either one value
+            or one for every frame.
         P_0m: [float] Power of a zero-magnitude meteor (approx 840 W).
 
     Return:
-        new_luminosity_arr: [ndarray] integrated/averaged luminosity at `time_fps` points.
+        new_luminosity_arr: [ndarray] Average luminosity of the frames which end at `time_fps`, NaN for the
+            frames outside the simulation.
         new_abs_magnitude: [ndarray] Calculated absolute magnitude from the new luminosity.
 
     """
@@ -63,14 +69,24 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
     # make a copy of the luminosity_arr to make the new_luminosity_arr
     new_luminosity_arr = np.full(len(time_fps), np.nan) 
     new_abs_magnitude = np.full(len(time_fps), np.nan)
-    # new_luminosity_arr = self.luminosity_arr
+
+    # Take the beginnings of the time steps
+    step_beginnings = np.append(all_simulated_time[0] - dt, all_simulated_time[:-1])
+
+    exposures = np.broadcast_to(1/np.asarray(fps, dtype=float), (len(time_fps), ))
     for i in range(len(time_fps)):
-        # pick all the self.time_arr between time_sampled_lum[i]-1/fps and time_sampled_lum[i] in self.time_arr
-        mask = (all_simulated_time > time_fps[i]-1/fps) & (all_simulated_time <= time_fps[i])
-        # sum them together and divide by 1/self.fps_lum
-        # new_luminosity_arr[i] = (np.sum(luminosity_arr[mask])*dt)/abs(np.max(all_simulated_time[mask])-np.min(all_simulated_time[mask])) # 1/self.fps_lum
-        # simply take the mean of the luminosity_arr[mask] and assign it to new_luminosity_arr[i]
-        new_luminosity_arr[i] = np.mean(luminosity_arr[mask])
+
+        # Take the time of every step which is in the frame
+        step_times = np.minimum(all_simulated_time, time_fps[i]) \
+            - np.maximum(step_beginnings, time_fps[i] - exposures[i])
+        mask = step_times > 0
+
+        # Take the mean luminosity over the frame from the beginning of the simulation, with no light after
+        #   its end
+        if np.any(mask):
+            frame_time = time_fps[i] - max(step_beginnings[0], time_fps[i] - exposures[i])
+            new_luminosity_arr[i] = np.sum(luminosity_arr[mask]*step_times[mask])/frame_time
+
         new_abs_magnitude[i] = -2.5*np.log10(new_luminosity_arr[i]/P_0m)
     return new_luminosity_arr, new_abs_magnitude
 
@@ -132,6 +148,10 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
     
     # # Initial meteoroid height [m]
     # const_nominal.h_init = 180000
+
+    # Take the values of the parameters which are tied to another one
+    values = resolveTiedValues(dict(zip(var_names, parameter_guess), **fix_var))
+    fix_var = {var_name: values[var_name] for var_name in fix_var}
 
     # create a dictionary for var_names_frag and take the associated parameter_guess[i]
     var_dic_guess = {var_names: parameter_guess[i] for i, var_names in enumerate(var_names)}
@@ -263,43 +283,22 @@ def addFragToConst(const_nominal, var_frag_dic):
         height = frag_params.get("height", None)
         number = frag_params.get("number", None)
         mass_percent = frag_params.get("mass_percent", None)
-        sigma = frag_params.get("sigma", None)
-        gamma = frag_params.get("gamma", None)
-        erosion_coeff = frag_params.get("erosion_coeff", None)
-        grain_mass_min = frag_params.get("grain_mass_min", None)
-        grain_mass_max = frag_params.get("grain_mass_max", None)
-        mass_index = frag_params.get("mass_index", None)
 
-        val = frag_params.get("mass_index", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            mass_index = const_nominal.erosion_mass_index
-        else:
-            mass_index = val
-        val = frag_params.get("sigma", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            sigma = const_nominal.sigma
-        else:
-            sigma = val
-        val = frag_params.get("gamma", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            gamma = const_nominal.gamma
-        else:
-            gamma = val
-        val = frag_params.get("erosion_coeff", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            erosion_coeff = const_nominal.erosion_coeff
-        else:
-            erosion_coeff = val
-        val = frag_params.get("grain_mass_min", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            grain_mass_min = const_nominal.erosion_mass_min
-        else:
-            grain_mass_min = val
-        val = frag_params.get("grain_mass_max", None)
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            grain_mass_max = const_nominal.erosion_mass_max
-        else:
-            grain_mass_max = val
+        # Take the values which are not given from the main fragment. The ones given as None are kept, for which
+        #   MetSim does not change the fragment.
+        inherited = {}
+        for param_name, main_name in (('sigma', 'sigma'), ('gamma', 'gamma'), \
+            ('erosion_coeff', 'erosion_coeff'), ('grain_mass_min', 'erosion_mass_min'), \
+            ('grain_mass_max', 'erosion_mass_max'), ('mass_index', 'erosion_mass_index')):
+
+            value = frag_params.get(param_name, np.nan)
+            if isinstance(value, float) and np.isnan(value):
+                value = getattr(const_nominal, main_name)
+            inherited[param_name] = value
+
+        sigma, gamma = inherited['sigma'], inherited['gamma']
+        erosion_coeff, mass_index = inherited['erosion_coeff'], inherited['mass_index']
+        grain_mass_min, grain_mass_max = inherited['grain_mass_min'], inherited['grain_mass_max']
 
         # check if number is not None
         if number is not None:
@@ -332,6 +331,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             mass_index=mass_index,
                                             parent=parent)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "A":
@@ -353,6 +353,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             grain_mass_max=None,
                                             mass_index=None)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "F":
@@ -371,6 +372,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             name=name,
                                             parent=parent)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "EF":
@@ -389,6 +391,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             name=name,
                                             parent=parent)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         elif frag_type == "D":
@@ -406,6 +409,7 @@ def addFragToConst(const_nominal, var_frag_dic):
                                             mass_index=mass_index,
                                             parent=parent)
             frag_entry.order = frag_params.get("order", None)
+            frag_entry.upward_only = bool(frag_params.get("upward_only", False))
             frag_entry_list.append(frag_entry)
 
         else:
@@ -541,6 +545,22 @@ def splitFragmentationName(var_name):
 
 
 
+def resolveTiedValues(values):
+    """ Replace the fixed values given as the name of another parameter by the value of that parameter.
+
+    Arguments:
+        values: [dict] Values of all parameters, e.g. {'rho': 400, 'erosion_rho_change': 'rho'}.
+
+    Return:
+        [dict] Values of all parameters.
+    """
+
+    return {var_name: values[value] if isinstance(value, str) and (value in values) \
+        and (splitFragmentationName(var_name)[0] not in ('name', 'parent')) else value \
+        for var_name, value in values.items()}
+
+
+
 def isPhysicalValue(var_name, value):
     """ Check that MetSim can be run with the given value of a parameter.
 
@@ -595,15 +615,17 @@ def isPhysicalSample(sampled_values, fixed_values):
         return False
 
     # Check the grain masses of the main fragment and of every fragmentation entry
-    values = dict(fixed_values)
-    values.update(sampled_values)
+    values = resolveTiedValues(dict(fixed_values, **sampled_values))
     for var_name in sampled_values:
 
         name, entry = splitFragmentationName(var_name)
 
         for name_min, name_max in ORDERED_PARAMETERS:
-            if name in (name_min, name_max) and (name_min + entry in values) and (name_max + entry in values):
-                if values[name_min + entry] > values[name_max + entry]:
+            if name in (name_min, name_max):
+
+                # A value given as None is not changed by the entry
+                value_min, value_max = values.get(name_min + entry), values.get(name_max + entry)
+                if (value_min is not None) and (value_max is not None) and (value_min > value_max):
                     return False
 
     return True
@@ -634,6 +656,102 @@ def checkFixedValues(fixed_values):
 
 
 
+def simulatedLuminosityUSG(simulation_results, obs_data):
+    """ Compute the simulated luminosity at the times of a USG light curve. The simulation is placed in time
+        so that its leading fragment passes the peak height at time zero, which is the time of the observed
+        peak. The heights of the other points are not measured, so they are not used.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [object] Observations loaded from a USG input file.
+
+    Return:
+        luminosity, height: [tuple of ndarray] Simulated luminosity (W), averaged over the time between the
+            points or over a time step if it is longer, which is zero before and after the simulation, and
+            the height of the leading fragment (m), NaN if there is none. None and None if no fragment
+            reaches the peak height.
+    """
+
+    time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)
+    ht_arr = np.asarray(simulation_results.leading_frag_height_arr, dtype=np.float64)
+    luminosity_arr = np.nan_to_num(np.asarray(simulation_results.luminosity_arr, dtype=np.float64))
+
+    # The peak height is a parameter if it is in the prior file
+    peak_height = getattr(simulation_results.const, 'peak_height', obs_data.peak_height)
+
+    # Find the first step at which the leading fragment is below the peak height
+    below = np.flatnonzero(ht_arr <= peak_height)
+    if (len(below) == 0) or (below[0] == 0) or np.isnan(ht_arr[below[0] - 1]):
+        return None, None
+
+    i = below[0]
+    time_peak = np.interp(peak_height, [ht_arr[i], ht_arr[i - 1]], [time_arr[i], time_arr[i - 1]])
+
+    time_obs = np.asarray(obs_data.time_lum) + time_peak
+
+    # Integrate the light until the end of every step, as the luminosity is the average over the step
+    time_step = simulation_results.const.dt
+    time_edges = np.append(time_arr[0] - time_step, time_arr)
+    energy = np.append(0, np.cumsum(luminosity_arr*np.diff(time_edges)))
+
+    # Average the light over the time between the points, but at least over one step
+    exposure = max(np.median(np.diff(time_obs)), time_step)
+    energy_beg, energy_end = [np.interp(time_obs + shift, time_edges, energy) \
+        for shift in (-exposure/2, exposure/2)]
+
+    return (energy_end - energy_beg)/exposure, \
+        np.interp(time_obs, time_arr, ht_arr, left=np.nan, right=np.nan)
+
+
+
+def scaleLuminosity(luminosity, noise_lum, noise_lum_rel):
+    """ Convert the luminosity to a scale on which the noise is 1 at any brightness. The scale is linear for
+        faint points, where the constant noise dominates, and logarithmic for bright ones, where the relative
+        noise does. A simulation which is too bright by some factor is thus as unlikely as one which is too
+        faint by the same factor.
+
+    Arguments:
+        luminosity: [float or ndarray] Luminosity (W).
+        noise_lum: [float] Constant noise (W).
+        noise_lum_rel: [float] Noise relative to the luminosity, 0 if there is only the constant noise.
+
+    Return:
+        [float or ndarray] Scaled luminosity.
+    """
+
+    if noise_lum_rel == 0:
+        return luminosity/noise_lum
+
+    return np.arcsinh(noise_lum_rel*luminosity/noise_lum)/noise_lum_rel
+
+
+
+def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=0.0):
+    """ Compute the log-likelihood of every point of a light curve.
+
+    Arguments:
+        luminosity: [ndarray] Observed luminosity (W).
+        luminosity_sim: [ndarray] Simulated luminosity (W).
+        noise_lum: [float] Constant noise (W).
+
+    Keyword arguments:
+        noise_lum_rel: [float] Noise relative to the luminosity. 0 by default, which gives the normal
+            distribution.
+
+    Return:
+        [ndarray] Log-likelihood of every point.
+    """
+
+    variance = noise_lum**2 + (noise_lum_rel*luminosity)**2
+
+    if noise_lum_rel == 0:
+        return -0.5*np.log(2*np.pi*variance) - 0.5/variance*(luminosity - luminosity_sim)**2
+
+    return -0.5*np.log(2*np.pi*variance) - 0.5*(scaleLuminosity(luminosity, noise_lum, noise_lum_rel) \
+        - scaleLuminosity(luminosity_sim, noise_lum, noise_lum_rel))**2
+
+
+
 def logLikelihoodLum(simulation_results, obs_data):
     """ Compute the log-likelihood of the observed light curve.
 
@@ -645,6 +763,25 @@ def logLikelihoodLum(simulation_results, obs_data):
         [float] Log-likelihood, -np.inf if the simulation does not cover all observed points.
     """
 
+    noise_lum_rel = getattr(obs_data, 'noise_lum_rel', 0.0)
+
+    # Compare the USG light curves in time, as their heights are not measured
+    if getattr(obs_data, 'usg_input', False):
+        luminosity_sim, _ = simulatedLuminosityUSG(simulation_results, obs_data)
+        if luminosity_sim is None:
+            return -np.inf
+
+        log_likelihood = logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
+            noise_lum_rel)
+
+        # Only use the noise floor as an upper limit of the light before and after the fireball
+        outside = ~np.asarray(obs_data.lum_fitted)
+        log_likelihood[outside] = log_ndtr( \
+            scaleLuminosity(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
+            - scaleLuminosity(luminosity_sim[outside], obs_data.noise_floor, noise_lum_rel))
+
+        return np.sum(log_likelihood)
+
     # Map the observed heights onto the simulation up to the first rise of the leading fragment
     n_descent = leadingFragmentDescent(simulation_results)
     ht_descent = np.flip(simulation_results.leading_frag_height_arr[:n_descent])
@@ -655,22 +792,27 @@ def logLikelihoodLum(simulation_results, obs_data):
     if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(obs_data.time_lum)):
         return -np.inf
 
-    # Integrate the luminosity over the frames if they are longer than the time step of the simulation
-    if 1/obs_data.fps_lum > simulation_results.const.dt:
-        luminosity_sim, _ = integrateLuminosity(simulation_results.time_arr - simulated_time[0], \
-            obs_data.time_lum, simulation_results.luminosity_arr, simulation_results.const.dt, \
-            obs_data.fps_lum, obs_data.P_0m)
+    # Take the frame rate of every point if the cameras are different
+    fps_lum = np.broadcast_to(getattr(obs_data, 'fps_lum_points', obs_data.fps_lum), \
+        np.shape(obs_data.time_lum))
 
-    else:
-        luminosity_sim = np.interp(obs_data.height_lum, ht_descent, \
-            np.flip(simulation_results.luminosity_arr[:n_descent]), left=np.nan, right=np.nan)
+    luminosity_sim = np.interp(obs_data.height_lum, ht_descent, \
+        np.flip(simulation_results.luminosity_arr[:n_descent]), left=np.nan, right=np.nan)
+
+    # Integrate the luminosity over the frames if they are longer than the time step of the simulation
+    long_frames = 1/fps_lum > simulation_results.const.dt
+    if np.any(long_frames):
+        luminosity_sim[long_frames], _ = integrateLuminosity( \
+            simulation_results.time_arr - simulated_time[0], obs_data.time_lum[long_frames], \
+            simulation_results.luminosity_arr, simulation_results.const.dt, \
+            fps_lum[long_frames], obs_data.P_0m)
 
     # Reject the simulation if it does not cover all observed frames
     if np.sum(~np.isnan(luminosity_sim)) != np.sum(~np.isnan(obs_data.luminosity)):
         return -np.inf
 
-    return np.nansum(-0.5*np.log(2*np.pi*obs_data.noise_lum**2) \
-        - 0.5/(obs_data.noise_lum**2)*(obs_data.luminosity - luminosity_sim)**2)
+    return np.nansum(logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
+        noise_lum_rel))
 
 
 
@@ -735,6 +877,9 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
             obs_metsim_obj.noise_lag = guess_var[i]
         if var_name == 'noise_lum':
             obs_metsim_obj.noise_lum = guess_var[i]
+
+    # Take the relative noise, which is not used if it is not in the prior file
+    obs_metsim_obj.noise_lum_rel = dict(fix_var, **dict(zip(var_names, guess_var))).get('noise_lum_rel', 0.0)
 
     if 'erosion_mass_max' in var_names and 'm_init' in var_names:
         # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the m_init

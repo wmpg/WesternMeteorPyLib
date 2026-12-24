@@ -3,23 +3,51 @@
 from __future__ import print_function, division, absolute_import
 
 import copy
+import hashlib
 import json
 import os
 import re
+import shutil
+import tempfile
 
 import numpy as np
 import scipy
 from scipy.optimize import minimize
 
+from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, matchCamera, \
+    medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
-from wmpl.MetSim.GUI import SimulationResults, loadConstants
+from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
-from wmpl.Utils.Math import meanAngle, mergeClosePoints
-from wmpl.Utils.Physics import calcMass, earthRotationSpeed
+from wmpl.Utils.Math import meanAngle, mergeClosePoints, movingAverage
+from wmpl.Utils.Physics import calcMass, earthRotationSpeed, trapezoid
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensityTable, atmDensityTableInfo, \
     ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX
 from wmpl.Utils.Pickling import loadPickle
+
+
+# Intensity of a zero magnitude meteor in the USG light curves (W/sr), see MetSim.GUI.loadUSGInputFile
+USG_ZERO_MAG_INTENSITY = 248.0
+
+# Energy of a kiloton of TNT (J)
+KT_TNT = 4.185e12
+
+# Points over which the USG light curve is smoothed to find the fireball, and its faint beginning and end
+USG_SMOOTHING_POINTS = 9
+USG_SMOOTHING_POINTS_ENDS = 31
+
+# Lowest noise floor of a USG light curve, relative to its peak
+USG_MIN_NOISE_FLOOR = 0.001
+
+# Lowest height and speed simulated for USG fireballs (m and m/s), as their end is not measured
+USG_H_KILL = 1000.0
+USG_V_KILL = 3000.0
+
+
+class NoLightCurveError(ValueError):
+    """ The trajectory has no light curve which can be used. """
+
 
 
 def meteorAbsMagnitudeToApparent(abs_mag, distance):
@@ -202,6 +230,113 @@ def buildGlobalTimeAxis(
 
 
 
+def loadLightCurveFile(lc_file, P_0m):
+    """ Load the light curve from a CSV file of the MetSim GUI, with the time (s), the height (km) and the
+        absolute magnitude of every station.
+
+    Arguments:
+        lc_file: [str] Path to the CSV file.
+        P_0m: [float] Power of a zero-magnitude meteor (W).
+
+    Return:
+        lum_data, fps_stations: [tuple of dict] Light curve of all stations, and the frames per second of
+            every station.
+    """
+
+    if not os.path.isfile(lc_file):
+        raise NoLightCurveError("The light curve file {:s} was not found".format(lc_file))
+
+    try:
+        light_curves = LightCurveContainer(*os.path.split(os.path.abspath(lc_file)))
+    except ValueError as e:
+        raise NoLightCurveError("The light curve file {:s} could not be read: {}".format(lc_file, e))
+
+    if len(set(light_curves.sites)) < len(light_curves.sites):
+        raise NoLightCurveError("The light curve file {:s} has the same station more than once".format( \
+            lc_file))
+
+    lum_data_stations = []
+    fps_stations = {}
+    for station in light_curves.sites:
+
+        time_data, height_data = light_curves.time_data[station], light_curves.height_data[station]
+        mag_data = light_curves.abs_mag_data[station]
+
+        # Take only the points with all values
+        good = np.isfinite(time_data) & np.isfinite(height_data) & np.isfinite(mag_data)
+        time_data, height_data, mag_data = time_data[good], height_data[good], mag_data[good]
+
+        # The clock of a station cannot be compared with the others from its beginning and end only
+        if len(np.unique(time_data)) < 3:
+            print("  {:s} is not used, it has less than 3 points".format(station))
+            continue
+
+        fps_stations[station] = float(medianFrameRate(time_data, np.zeros(len(time_data))))
+
+        lum_data_stations.append({
+            'height': height_data,
+            'absolute_magnitudes': mag_data,
+            'luminosity': P_0m*10**(-0.4*mag_data),
+            'time': time_data,
+            'flag_station': np.array([station]*len(time_data)),
+            'apparent_magnitudes': np.full(len(time_data), np.nan)})
+
+    if not fps_stations:
+        raise NoLightCurveError("The light curve file {:s} has no station with at least 3 points".format( \
+            lc_file))
+
+    # The clocks are aligned to the station which begins the highest
+    ref_data = max(lum_data_stations, key=lambda station_data: np.max(station_data['height']))
+    for station_data in lum_data_stations:
+        if np.max(station_data['height']) <= np.min(ref_data['height']):
+            print("WARNING: {:s} has no heights in common with {:s}, so its times are used as they are".format( \
+                station_data['flag_station'][0], ref_data['flag_station'][0]))
+
+    lum_data = {key: np.concatenate([station_data[key] for station_data in lum_data_stations]) \
+        for key in lum_data_stations[0]}
+
+    return lum_data, fps_stations
+
+
+
+def fireballAboveNoise(luminosity, noise_floor):
+    """ Find the part of a light curve where the fireball is above the noise. All points between its beginning
+        and end are taken, so that faint parts between the flares are kept.
+
+    Arguments:
+        luminosity: [ndarray] Observed luminosity (W), sorted by time.
+        noise_floor: [float] Standard deviation of the luminosity without the fireball (W).
+
+    Return:
+        [ndarray] True for the points of the fireball. All are True if no point is above the noise.
+    """
+
+    # Average the neighbouring points, and repeat the first and the last one at the edges
+    smoothLuminosity = lambda n_points: movingAverage(np.pad(luminosity, n_points//2, mode='edge'), \
+        n=n_points)
+
+    # Find where the smoothed light is clearly visible, so that single noisy points are not taken
+    significant = np.flatnonzero(smoothLuminosity(USG_SMOOTHING_POINTS) > 3*noise_floor)
+    if len(significant) == 0:
+        return np.ones(len(luminosity), dtype=bool)
+
+    # Extend the clearly visible part to where the light drops to the noise floor, and average more points so
+    #   that the end does not depend on a few noisy ones
+    n_points = min(USG_SMOOTHING_POINTS_ENDS, max(USG_SMOOTHING_POINTS, 2*(len(luminosity)//20) + 1))
+    smooth = smoothLuminosity(n_points)
+    first, last = significant[0], significant[-1]
+    while (first > 0) and (smooth[first - 1] > noise_floor):
+        first -= 1
+    while (last < len(luminosity) - 1) and (smooth[last + 1] > noise_floor):
+        last += 1
+
+    fireball = np.zeros(len(luminosity), dtype=bool)
+    fireball[first:last + 1] = True
+
+    return fireball
+
+
+
 class ObservationData:
     """ Class to load the observation data and create an object.
 
@@ -216,10 +351,16 @@ class ObservationData:
         P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
         pick_position: [int] Index to pick specific position/station data. 0 by default.
         prior_file_path: [str] Path to a prior file. Empty string by default.
+        camera_file: [str] Path to a camera file, which chooses the stations and has priority over
+            use_all_cameras, fps_prior and P_0m_prior. Only used for pickle files. Empty string by default.
+        lc_file: [str] Path to a CSV file with the light curve, which is used in place of the one in the
+            pickle file. Empty string by default.
+        usg_input: [bool] The file is a USG/CNEOS input file of the MetSim GUI. False by default.
 
     """
     def __init__(self, obs_file_path, use_all_cameras=False, lag_noise_prior=40, lum_noise_prior=2.5, 
-                 fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path=""):
+                 fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", camera_file="",
+                 lc_file="", usg_input=False):
         self.noise_lag = lag_noise_prior
         self.noise_lum = lum_noise_prior
         self.file_name = obs_file_path
@@ -229,9 +370,16 @@ class ObservationData:
             obs_file_path = obs_file_path[0]
 
         # check if the file is a json file
-        if obs_file_path.endswith('.pickle'):
-            self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior)
+        if usg_input:
+            self.loadUSGData(obs_file_path, P_0m_prior)
+        elif obs_file_path.endswith('.pickle'):
+            self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior, \
+                camera_file, lc_file)
         elif obs_file_path.endswith('.json'):
+            if camera_file:
+                print("The camera file is only used for pickle files, not for:", obs_file_path)
+            if lc_file:
+                print("The light curve file is only used for pickle files, not for:", obs_file_path)
             self.loadJSONData(use_all_cameras)
         else:
             # file type not supported
@@ -256,8 +404,131 @@ class ObservationData:
         
         print(f"Saved object state to {filepath}")
 
+    def loadUSGData(self, usg_file, P_0m_prior=np.nan):
+        """ Load the light curve of a USG/CNEOS input file. The motion of the fireball is not measured, only
+            its speed, its direction and the height at the peak brightness.
+
+        Arguments:
+            usg_file: [str] Path to the input file.
+
+        Keyword arguments:
+            P_0m_prior: [float] Power of a zero-magnitude meteor (W). NaN by default, which takes it from the
+                input file.
+        """
+
+        print("Loading USG file:", usg_file)
+
+        # Load a copy, as files are written next to the input file
+        with tempfile.TemporaryDirectory() as temp_dir:
+            shutil.copy(usg_file, temp_dir)
+            usg_data, traj = loadUSGInputFile(temp_dir, os.path.basename(usg_file))
+
+        station = traj.observations[0].station_id
+        if len(traj.observations) > 1:
+            print("Only the {:s} light curve is used, and not: {:s}".format(station, \
+                ", ".join([obs.station_id for obs in traj.observations[1:]])))
+
+        self.usg_input = True
+        self.available_data = ('lum', )
+        self.P_0m = float(usg_data.P_0m_bolo) if np.isnan(P_0m_prior) else P_0m_prior
+
+        # Sort by time, which is zero at the peak, and keep the negative points as they are a part of the noise
+        order = np.argsort(traj.observations[0].time_data)
+        self.time_lum = np.array(traj.observations[0].time_data, dtype=float)[order]
+        self.height_lum = np.array(traj.observations[0].model_ht, dtype=float)[order]
+        intensity = np.array(usg_data.usg_intensity_data, dtype=float)[order, 1]
+        self.luminosity = self.P_0m*intensity/USG_ZERO_MAG_INTENSITY
+        self.absolute_magnitudes = np.full(len(intensity), np.nan)
+        positive = intensity > 0
+        self.absolute_magnitudes[positive] = -2.5*np.log10(intensity[positive]/USG_ZERO_MAG_INTENSITY)
+        self.apparent_magnitudes = np.full(len(intensity), np.nan)
+        self.stations_lum = np.array([station]*len(intensity))
+        self.lum_files = self.lag_files = [usg_file]
+        self.fps_lum = self.fps_lag = float(1.0/np.median(np.diff(self.time_lum)))
+        self.peak_height = 1000.0*usg_data.ht
+
+        # Mark the motion as not measured
+        self.height_lag = self.height_lum.copy()
+        self.time_lag = self.time_lum.copy()
+        self.stations_lag = self.stations_lum.copy()
+        self.velocities = np.full(len(intensity), np.nan)
+        self.lag = np.full(len(intensity), np.nan)
+        self.length = None
+        self.noise_lag = np.nan
+        self.noise_vel = np.nan
+
+        # The speed of the input file is relative to the ground
+        self.v_init = float(traj.orbit.v_init)
+        self.v_rotation = 0.0
+
+        # Take the noise floor from the beginning or the end, where there is the least light of the fireball
+        n_edge = min(max(10, len(intensity)//10), len(intensity)//2)
+        edge_noise = [np.std(self.luminosity[:n_edge]), np.std(self.luminosity[-n_edge:])]
+
+        # Skip an edge without any scatter, e.g. filled with zeros
+        edge_noise = [noise for noise in edge_noise if noise > 0]
+        if not edge_noise:
+            print("NOTE: The beginning and the end of the light curve are constant, so the noise is " \
+                "set to 1% of the peak.")
+            edge_noise = [0.01*np.max(self.luminosity)]
+
+        self.noise_floor = float(min(edge_noise))
+
+        # Add the error of the zero level, which shows as negative light before or after the fireball
+        zero_level = min(0.0, np.mean(self.luminosity[:n_edge]), np.mean(self.luminosity[-n_edge:]))
+        if abs(zero_level) > 3*self.noise_floor:
+            print("WARNING: The light curve goes down to {:.3g} W before or after the fireball, which is " \
+                "much more than its noise of {:.3g} W. Its zero level is uncertain, so the noise floor is " \
+                "increased.".format(zero_level, self.noise_floor))
+        self.noise_floor = float(np.hypot(self.noise_floor, zero_level))
+
+        # Do not trust an unrealistically small scatter, e.g. of a digitized light curve
+        self.noise_floor = float(max(self.noise_floor, USG_MIN_NOISE_FLOOR*np.max(self.luminosity)))
+
+        if np.isnan(self.noise_lum):
+            self.noise_lum = self.noise_floor
+        self.noise_mag = 0.1
+
+        # Only fit the fireball, and use the points around it as an upper limit
+        self.lum_fitted = fireballAboveNoise(self.luminosity, self.noise_floor)
+        self.lum_upper_limit = 3*self.noise_floor
+        print("Noise floor {:.3g} W ({:+.1f} mag), the fireball is above it from {:.2f} s to {:.2f} s, " \
+            "{:d} of {:d} points are fitted".format(self.noise_floor, \
+            -2.5*np.log10(self.noise_floor/self.P_0m), self.time_lum[self.lum_fitted][0], \
+            self.time_lum[self.lum_fitted][-1], np.sum(self.lum_fitted), len(intensity)))
+        if np.all(self.lum_fitted):
+            print("WARNING: The light curve has no part without the fireball, so the noise floor can be " \
+                "wrong. If you know the noise, give it as noise_lum in a prior file.")
+
+        # Compute the luminous efficiency for the total optical energy (Brown et al. 2002)
+        optical_energy = float(trapezoid(self.luminosity, x=self.time_lum))
+        self.lum_eff_brown = 100*0.1212*(optical_energy/KT_TNT)**0.115
+        print("Optical energy {:.3g} kt, luminous efficiency of Brown et al. (2002) {:.2f}%".format( \
+            optical_energy/KT_TNT, self.lum_eff_brown))
+        self.m_init = 2*optical_energy/(self.lum_eff_brown/100*self.v_init**2)
+
+        # Compute the atmosphere and the zenith angle at the beginning of the simulation
+        const = Constants()
+        lat_mean, lon_mean = np.radians(usg_data.lat), np.radians(usg_data.lon)
+        self.dens_co = fitAtmPoly(lat_mean, lon_mean, 14000, 180000, traj.jdt_ref)
+        self.atm_table_ht, self.atm_table_log10_rho = getAtmDensityTable(lat_mean, lon_mean, \
+            ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX, traj.jdt_ref)
+        self.atm_density_info = atmDensityTableInfo(lat_mean, lon_mean, traj.jdt_ref, \
+            height_max=ATM_TABLE_HT_MAX)
+        self.atm_density_model = 'table'
+        self.zenith_angle = zenithAngleAtSimulationBegin(const.h_init, self.peak_height, traj.orbit.zc, \
+            const.r_earth)
+        print(atmDensityDescription(self))
+
+        # Save the content of the file with the run
+        with open(usg_file, 'rb') as f:
+            self.camera_settings = "USG file with {:d} points, {:s}, P_0m={:g}".format(len(intensity), \
+                hashlib.md5(f.read()).hexdigest()[:8], self.P_0m)
+
+
+
     def loadPickleData(self, use_all_cameras=False, pick_position=0, prior_file_path="", fps_prior=np.nan, 
-                       P_0m_prior=np.nan):
+                       P_0m_prior=np.nan, camera_file="", lc_file=""):
         """ Load the pickle file(s) and create a dictionary keyed by each file name.
 
         Each file's data (e.g., list of station IDs, dens_co, zenith_angle, etc.) goes into a sub-dict.
@@ -268,6 +539,8 @@ class ObservationData:
             prior_file_path: [str] Path to a prior file. Empty string by default.
             fps_prior: [float] Prior override for FPS. np.nan by default.
             P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
+            camera_file: [str] Path to a camera file. Empty string by default.
+            lc_file: [str] Path to a CSV file with the light curve. Empty string by default.
 
         """
         
@@ -279,6 +552,15 @@ class ObservationData:
         # check if it is not an array
         if not isinstance(self.file_name, list):
             self.file_name = [self.file_name]     
+
+        # Read the settings of the stations
+        cameras = None
+        if camera_file:
+            cameras = readCameraFile(camera_file)
+            self.camera_file = camera_file
+
+        P_0m_stations = {}
+        mag_offsets = {}
 
         obs_dict = []  # accumulates everything from all files   
         # Loop over each pickle file
@@ -298,7 +580,7 @@ class ObservationData:
                 # print('Station:', obs.station_id)
 
                 # check that fps is not nan and P_0m is not nan
-                if np.isnan(P_0m_prior):
+                if np.isnan(P_0m_prior) or (cameras is not None):
                     # print('P_0m is not set, consider it as CAMO-narrowfield if 1 and 2 in camera station (i.e. output from .Met file)')
                     # check if the station_id is in the old format from .Met solution normally is CAMO narrow-field
                     if "1" == obs.station_id:
@@ -320,6 +602,16 @@ class ObservationData:
                 # else:
                 #     print(obs.station_id,'Station unknown\nMake sure the station is either EMCCD or CAMO (i.e. contains in the name 1T, 2T, 1K, 2K, 1G, 2G, 1F, 2F)')
                 #     continue
+
+                # Take the zero-magnitude power from the camera file, or from the prior file
+                if cameras is not None:
+                    camera = matchCamera(obs.station_id, cameras)
+                    if (camera is not None) and (camera['P_0m'] is not None):
+                        P_0m = camera['P_0m']
+                    elif not np.isnan(P_0m_prior):
+                        P_0m = P_0m_prior
+
+                P_0m_stations[obs.station_id] = P_0m
 
                 # check if obs.absolute_magnitudes is a 'NoneType' object
                 if obs.absolute_magnitudes is None:
@@ -365,7 +657,7 @@ class ObservationData:
         print('Unique stations:', unique_stations)
 
         # check if 1T 2T 1G 2G 1F 2F 1K 2K are present in unique_stations
-        if not any(("1T" in station) or 
+        if (cameras is None) and not any(("1T" in station) or 
                 ("2T" in station) or 
                 ("1G" in station) or 
                 ("2G" in station) or 
@@ -377,8 +669,13 @@ class ObservationData:
             print('Not EMCCD nor CAMO station found! Use all cameras since it is not known which one is best for luminosity or lag')
             use_all_cameras = True
 
+        # Choose the stations from the camera file
+        if cameras is not None:
+            lum_data, lum_files, lag_data, lag_files, mag_offsets = self.selectCameras(combined_obs_dict, \
+                cameras, P_0m_stations, fps_prior, use_light_curve=(not lc_file))
+
         # check if among the unique_stations there is one of the following 01T or 02T
-        if use_all_cameras==False:
+        elif use_all_cameras==False:
 
             # check if among unique_stations there is one of the following 01G or 02G or 01F or 02F
             if any(("1G" in station) or ("2G" in station) or ("1F" in station) or ("2F" in station) for station in unique_stations):
@@ -456,6 +753,35 @@ class ObservationData:
                     self.fps_lum = fps_prior
                     self.fps_lag = fps_prior
 
+        # Replace the light curve by the one from the file, with the stations and the frame rates in it
+        if lc_file:
+
+            # The power of the cameras in the trajectory does not belong to this light curve
+            self.P_0m = P_0m_prior
+            if np.isnan(P_0m_prior):
+                self.P_0m = 840
+                print("WARNING: The prior file has no P_0m for the light curve file, 840 W is used. The mass " \
+                    "depends directly on it.")
+
+            lum_data, self.fps_stations_lum = loadLightCurveFile(lc_file, self.P_0m)
+            stations, n_points = np.unique(lum_data['flag_station'], return_counts=True)
+            self.fps_lum = self.fps_stations_lum[stations[np.argmax(n_points)]]
+            lum_files = lag_files
+            mag_offsets = {}
+
+            # Save the content of the file with the run, so that a renamed copy can be used to resume it
+            self.lc_file = lc_file
+            with open(lc_file, 'rb') as f:
+                description = "light curve file with {:d} points, {:s}, P_0m={:g}".format( \
+                    len(lum_data['time']), hashlib.md5(f.read()).hexdigest()[:8], self.P_0m)
+
+            self.camera_settings = "; ".join([text for text in (getattr(self, 'camera_settings', ""), \
+                description) if text])
+
+            print("Light curve from {:s}, P_0m = {:.1f} W".format(lc_file, self.P_0m))
+            for station in stations:
+                print("  {:s}: {:.2f} fps".format(station, self.fps_stations_lum[station]))
+
         # for the lum data delete all the keys that have values above 8
         if np.any(lum_data['absolute_magnitudes'] > 8):
             print(obs.station_id,'Found values below 8 absolute magnitudes :', lum_data['absolute_magnitudes'][lum_data['absolute_magnitudes'] > 8])
@@ -464,6 +790,10 @@ class ObservationData:
             #   arrays, keeping the points without a magnitude (NaN) until the station clocks are aligned
             keep = (lum_data['absolute_magnitudes'] < 8) | np.isnan(lum_data['absolute_magnitudes'])
             lum_data = {key: lum_data[key][keep] for key in lum_data.keys()}
+
+        if not np.any(lum_data['absolute_magnitudes'] < 8):
+            raise NoLightCurveError("There is no light curve brighter than magnitude +8, which can also be " \
+                "given in a separate file with --lc")
 
         # Compute the height step of every point between the frames of its station (in the order of time),
         #   before the points without a magnitude are removed, for the pick position adjustment below
@@ -475,6 +805,12 @@ class ObservationData:
             _, first, inverse = np.unique(lum_data['time'][indices], return_index=True, return_inverse=True)
             if len(first) > 1:
                 diffs = np.diff(lum_data['height'][indices][first])
+
+                # Take the step of one frame at the gaps, which are not marked in a light curve file
+                if lc_file:
+                    time_diffs = np.diff(lum_data['time'][indices][first])
+                    diffs = diffs*np.minimum(1.0, 1.0/(self.fps_stations_lum[station]*time_diffs))
+
                 height_step[indices] = np.concatenate(([diffs[0]], diffs))[inverse.ravel()]
         lum_data['height_step'] = height_step
 
@@ -520,8 +856,10 @@ class ObservationData:
             offset_tol_use=0.2*(1/self.fps_lum)
         else:
             offset_tol_use=0.2*(1/80.0)
+
+        # The stations of a light curve file can have few points and any clock, so all are aligned
         lum_data, lum_aligned = buildGlobalTimeAxis(lum_data,offset_tol=offset_tol_use, \
-            mag_key='absolute_magnitudes')
+            mag_key='absolute_magnitudes', min_overlap_pts=(1 if lc_file else 8))
         if lum_aligned:
             print('Luminosity data aligned to global time axis.')
 
@@ -562,6 +900,10 @@ class ObservationData:
         self.stations_lum = lum_data['flag_station']
         self.apparent_magnitudes = lum_data['apparent_magnitudes']
 
+        # Keep the frame rate of every point if the cameras are different
+        if hasattr(self, 'fps_stations_lum') and (len(np.unique(list(self.fps_stations_lum.values()))) > 1):
+            self.fps_lum_points = np.array([self.fps_stations_lum[station] for station in self.stations_lum])
+
         # adjusy the pick position to the leading edge of the luminosity if already leading edge useless
         unique_stations = np.unique(self.stations_lum)
         # for each station in unique_stations find the index of the first value of self.height_lum
@@ -585,8 +927,12 @@ class ObservationData:
 
         # usually noise_lum = 2.5
         if np.isnan(self.noise_lum):
-            self.noise_lum = self.fitLumNoise()
-            print('Assumed Noise in luminosity based on SNR:',self.noise_lum)
+            if lc_file:
+                self.noise_lum = self.fitLumScatter()
+                print('Assumed Noise in luminosity based on the scatter:',self.noise_lum)
+            else:
+                self.noise_lum = self.fitLumNoise()
+                print('Assumed Noise in luminosity based on SNR:',self.noise_lum)
         self.noise_mag = 0.1
         
         # usually noise_lag = 40 or 5 for CAMO
@@ -630,7 +976,7 @@ class ObservationData:
             for obs in traj.observations:
                 # print('Station:', obs.station_id)
 
-                if np.isnan(P_0m_prior):
+                if np.isnan(P_0m_prior) or (cameras is not None):
                     # check if the station_id is in the old format from .Met solution
                     if "1" == obs.station_id:
                         obs.station_id = obs.station_id.replace("1", "01T")
@@ -652,9 +998,14 @@ class ObservationData:
                     obs.absolute_magnitudes[obs.ignore_list == 0]):
 
                     if (mag is not None) and (not np.isnan(mag)) and (not np.isinf(mag)):
-                        time_mag_arr.append([t, mag])
+                        time_mag_arr.append([t, mag + mag_offsets.get(obs.station_id, 0.0)])
 
             
+
+            # Take the light curve from the file
+            if lc_file:
+                time_mag_arr = np.c_[self.time_lum, self.absolute_magnitudes]
+                avg_t_diff_max = 1.0/min(self.fps_stations_lum.values())
 
             # Sort array by time
             time_mag_arr = np.array(sorted(time_mag_arr, key=lambda x: x[0]))
@@ -751,6 +1102,138 @@ class ObservationData:
         #     json_file_path = json_file_path.replace('.pickle', '.json')
         # self.saveToJSON(json_file_path)
                     
+    def selectCameras(self, combined_obs_dict, cameras, P_0m_stations, fps_prior=np.nan, \
+        use_light_curve=True):
+        """ Choose the stations of the light curve and the lag from the camera file.
+
+        The zero-magnitude power and the frame rate of the event are taken from the station with the most
+        points in the light curve, and the magnitudes of the other stations are converted to that power.
+
+        Arguments:
+            combined_obs_dict: [dict] Observations of all stations.
+            cameras: [list of dict] Settings from the camera file.
+            P_0m_stations: [dict] Power of a zero-magnitude meteor (W) of every station.
+
+        Keyword arguments:
+            fps_prior: [float] Frames per second of the stations without it in the camera file. NaN by
+                default, which computes it from the times of the frames.
+            use_light_curve: [bool] Take the light curve of the stations. If False it is from another file,
+                and only the stations of the lag are chosen. True by default.
+
+        Return:
+            lum_data, lum_files, lag_data, lag_files, mag_offsets:
+                - lum_data: [dict] Light curve.
+                - lum_files: [list] File of every station of the light curve.
+                - lag_data: [dict] Lag.
+                - lag_files: [list] File of every station of the lag.
+                - mag_offsets: [dict] Correction of the magnitudes of every station of the light curve.
+        """
+
+        stations = {name: [] for name in CAMERA_DATA}
+        n_lum_points = {}
+        n_lag_points = {}
+        fps_stations = {}
+
+        print("Stations from the camera file:")
+        for station in np.unique(combined_obs_dict['flag_station']):
+            camera = matchCamera(station, cameras)
+            mask = combined_obs_dict['flag_station'] == station
+            n_lag_points[station] = np.sum(mask)
+
+            # The points fainter than magnitude 8 are not used
+            n_lum_points[station] = np.sum(combined_obs_dict['absolute_magnitudes'][mask] < 8)
+
+            # Compute the frame rate if it is not given
+            fps = None if camera is None else camera['fps']
+            if fps is None:
+                fps = fps_prior
+            if np.isnan(fps):
+                fps = medianFrameRate(combined_obs_dict['time'][mask], combined_obs_dict['flag_file'][mask])
+            fps_stations[station] = float(fps)
+
+            if (camera is None) or (not camera['data']):
+                print("  {:s}: not used{:s}".format(station, ", not in the file" if camera is None else ""))
+                continue
+
+            if np.isnan(fps):
+                raise CameraFileError("The frame rate of station {:s} cannot be computed from one point, set " \
+                    "it in the camera file".format(station))
+
+            for name in camera['data']:
+                stations[name].append(station)
+
+            print("  {:s}: {:s}, P_0m = {:.1f} W, {:.2f} fps".format(station, ",".join(camera['data']), \
+                P_0m_stations[station], fps))
+
+        # Choose only the lag if the light curve is from another file
+        if not use_light_curve:
+
+            lag_stations = stations['lag'] or stations['lum']
+            if not lag_stations:
+                raise CameraFileError("None of the stations {:s} is used in the camera file".format( \
+                    ", ".join(n_lag_points)))
+
+            self.available_data = tuple([name for name in CAMERA_DATA if (name == 'lum') or stations[name]])
+            self.camera_settings = "; ".join(["{:s} lag fps={:.4g}".format(station, fps_stations[station]) \
+                for station in sorted(lag_stations)])
+            self.fps_lag = fps_stations[max(lag_stations, key=n_lag_points.get)]
+
+            lag_data, lag_files = self.extractLagData(combined_obs_dict, lag_stations)
+
+            return None, lag_files, lag_data, lag_files, {}
+
+        # Leave out the data without a station
+        self.available_data = tuple([name for name in CAMERA_DATA if stations[name]])
+        if not self.available_data:
+            raise CameraFileError("None of the stations {:s} is used in the camera file".format( \
+                ", ".join(np.unique(combined_obs_dict['flag_station']))))
+
+        # Save the choice with the run
+        self.camera_settings = "; ".join(["{:s} {:s} P_0m={:g} fps={:.4g}".format(station, \
+            ",".join([name for name in CAMERA_DATA if station in stations[name]]), P_0m_stations[station], \
+            fps_stations[station]) for station in sorted(set(stations['lum'] + stations['lag']))])
+
+        # Load data which is not fitted too, as the light curve is needed for the initial mass
+        lag_stations = stations['lag'] or stations['lum']
+        lum_stations = stations['lum']
+        if not lum_stations:
+
+            # Take the light curve of the lag stations if it is not much shorter than the ones of the others
+            lum_stations = [station for station in n_lum_points if n_lum_points[station]]
+            if 2*max([n_lum_points[station] for station in lag_stations]) >= max(n_lum_points.values()):
+                lum_stations = [station for station in lag_stations if n_lum_points[station]] or lum_stations
+
+        if not any([n_lum_points[station] for station in lum_stations]):
+            raise CameraFileError("None of the stations {:s} has magnitudes brighter than 8".format( \
+                ", ".join(stations['lum'] or n_lum_points)))
+
+        if not stations['lum']:
+            print("  No station for the light curve, the initial mass is computed from: {:s}".format( \
+                ", ".join(lum_stations)))
+
+        lum_data, lum_files = self.extractLumData(combined_obs_dict, lum_stations)
+        lag_data, lag_files = self.extractLagData(combined_obs_dict, lag_stations)
+
+        # Take the settings of the event from the station with the most points
+        main_station = max(lum_stations, key=n_lum_points.get)
+        self.P_0m = P_0m_stations[main_station]
+        self.fps_lum = fps_stations[main_station]
+        self.fps_lag = fps_stations[max(lag_stations, key=n_lag_points.get)]
+        self.fps_stations_lum = {station: fps_stations[station] for station in lum_stations}
+
+        # Convert the magnitudes to the zero-magnitude power of the event
+        mag_offsets = {}
+        for station in lum_stations:
+            if P_0m_stations[station] != self.P_0m:
+                mag_offsets[station] = -2.5*np.log10(P_0m_stations[station]/self.P_0m)
+                lum_data['absolute_magnitudes'][lum_data['flag_station'] == station] += mag_offsets[station]
+                print("  {:s}: magnitudes corrected by {:+.3f} to P_0m = {:.1f} W".format(station, \
+                    mag_offsets[station], self.P_0m))
+
+        return lum_data, lum_files, lag_data, lag_files, mag_offsets
+
+
+
     def extractLagData(self, combined_obs_dict, camera_name_lag):
         """ Extract lag data from the combined observation dictionary. """
 
@@ -886,6 +1369,37 @@ class ObservationData:
 
         return rmsd_lag_polyn
     
+    def fitLumScatter(self):
+        """ Compute the noise of the light curve from the difference of every point to the line between its
+            neighbours, for light curves without apparent magnitudes.
+
+        Return:
+            [float] Noise of the luminosity (W).
+        """
+
+        residuals = []
+        for station in np.unique(self.stations_lum):
+
+            mask = self.stations_lum == station
+            time_data, lum = self.time_lum[mask], self.luminosity[mask]
+            if len(time_data) < 3:
+                continue
+
+            # Compute the weights of both neighbours
+            w = (time_data[2:] - time_data[1:-1])/(time_data[2:] - time_data[:-2])
+            diff = lum[1:-1] - w*lum[:-2] - (1.0 - w)*lum[2:]
+
+            # Take out the noise of the neighbours
+            residuals.append(diff/np.sqrt(1.0 + w**2 + (1.0 - w)**2))
+
+        # Take the median, as flares are not noise
+        lum_noise = 1.4826*np.median(np.abs(np.concatenate(residuals))) if residuals else 0.0
+
+        # Use 10% of the typical luminosity if there is no scatter
+        return lum_noise if lum_noise > 0 else 0.1*np.median(self.luminosity)
+
+
+
     def fitLumNoise(self):
         ''' Define the SNR luminosity noise '''
 
@@ -940,7 +1454,7 @@ class ObservationData:
         else:
             file_name_IAU = self.file_name
         # Get the directory where self.file_name is stored
-        file_dir = os.path.dirname(file_name_IAU)
+        file_dir = os.path.dirname(file_name_IAU) or '.'
         
         # Define the filenames to look for
         report_file = None
