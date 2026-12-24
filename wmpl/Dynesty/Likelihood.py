@@ -241,6 +241,9 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, comput
         const_nominal.wake_heights = wakeHeightsToSimulate(real_event.wake_profiles, const_nominal)
         const_nominal.wake_extension = WAKE_EXTENSION
 
+        # Release the grains as fractions, as the wake would jump with every large grain released as a whole
+        const_nominal.erosion_grain_fractions = True
+
     # Run the simulation, leaving a ZeroDivisionError of an unphysical draw to the caller to reject
     frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=compute_wake)
     simulation_MetSim_object = SimulationResults(const_nominal, frag_main, results_list, \

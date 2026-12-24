@@ -444,6 +444,8 @@ With a prior file, `noise_wake` is added with a range from 0.02 to 1, unless the
 ```text
 noise_wake, 0.02, 1, log   # Error relative to the brightness of the wake
 ```
+With the wake, the simulation releases fractions of a grain in every time step instead of whole grains (`erosion_grain_fractions` in MetSim). The wake is then the average of many meteoroids with the same parameters and changes smoothly with them. With whole grains, the wake jumps whenever a large grain is released a step earlier or later, and the sampler cannot find its way. A real wake with only a few large grains can therefore differ from the simulated one by individual grains, which `noise_wake` takes in.
+
 The simulations with the wake have a time step of at most 5 ms, and they take longer than those without it. An Orionid moves by more than 300 m in 5 ms, which is longer than the measured wake. A small and fast meteoroid also has only a few of its largest grains, so it matters when each of them is released. For meteors faster than about 40 km/s, set a smaller step, e.g. with `dt,0.001,fix` in the prior file or in the manual fit. The likelihood can then still change by several tens between 1 ms and shorter steps, so do not compare the evidence of two such fits.
 
 ### Relative Noise of the Light Curve
