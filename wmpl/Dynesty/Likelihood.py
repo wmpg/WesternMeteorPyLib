@@ -654,9 +654,10 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
         obs_data: [object] Observations loaded from a USG input file.
 
     Return:
-        luminosity, height: [tuple of ndarray] Simulated luminosity (W), which is zero before and after the
-            simulation, and the height of the leading fragment (m), NaN if there is none. None and None if no
-            fragment reaches the peak height.
+        luminosity, height: [tuple of ndarray] Simulated luminosity (W), averaged over the time between the
+            points or over a time step if it is longer, which is zero before and after the simulation, and
+            the height of the leading fragment (m), NaN if there is none. None and None if no fragment
+            reaches the peak height.
     """
 
     time_arr = np.asarray(simulation_results.time_arr, dtype=np.float64)
@@ -676,10 +677,17 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
 
     time_obs = np.asarray(obs_data.time_lum) + time_peak
 
-    # The luminosity is the average over the step which ends at the given time, so take it at the middle
-    time_middle = time_arr - simulation_results.const.dt/2
+    # Integrate the light until the end of every step, as the luminosity is the average over the step
+    time_step = simulation_results.const.dt
+    time_edges = np.append(time_arr[0] - time_step, time_arr)
+    energy = np.append(0, np.cumsum(luminosity_arr*np.diff(time_edges)))
 
-    return np.interp(time_obs, time_middle, luminosity_arr, left=0.0, right=0.0), \
+    # Average the light over the time between the points, but at least over one step
+    exposure = max(np.median(np.diff(time_obs)), time_step)
+    energy_beg, energy_end = [np.interp(time_obs + shift, time_edges, energy) \
+        for shift in (-exposure/2, exposure/2)]
+
+    return (energy_end - energy_beg)/exposure, \
         np.interp(time_obs, time_arr, ht_arr, left=np.nan, right=np.nan)
 
 

@@ -110,10 +110,11 @@ def makeEvent(tmp_path, noise=0.0, **kwargs):
     luminosity = np.nan_to_num(np.array(results.luminosity_arr, dtype=float))
     peak = np.argmax(luminosity)
 
-    # Take the points around the peak, also after the end, with the luminosity at the middle of the steps
+    # Take the points around the peak, also after the end, with the luminosity averaged between the points
     time_data = np.arange(-2.0, 3.0, 0.02)
-    observed = np.interp(time_data + results.time_arr[peak], results.time_arr - const.dt/2, luminosity, \
-        right=0.0)
+    energy = np.cumsum(luminosity)*const.dt
+    observed = np.diff(np.interp(np.append(time_data, 3.0) - 0.01 + results.time_arr[peak], \
+        results.time_arr, energy))/0.02
     observed += np.random.default_rng(1).normal(0, noise, len(observed))
 
     usg_file = writeUSGFile(tmp_path/'usg_event.txt', time_data + 5.0, observed, **kwargs)
@@ -232,6 +233,9 @@ def testTimeStep(tmp_path):
 
         luminosity, _ = simulatedLuminosityUSG(results, obs_data)
         mean_times.append(np.sum(luminosity*obs_data.time_lum)/np.sum(luminosity))
+
+        # No light is lost between the points
+        assert np.sum(luminosity) == pytest.approx(np.sum(obs_data.luminosity), rel=0.01)
 
     # A shift by half of the long step would be 20 ms
     assert abs(mean_times[1] - mean_times[0]) < 0.004
