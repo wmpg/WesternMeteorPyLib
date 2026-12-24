@@ -110,9 +110,10 @@ def makeEvent(tmp_path, noise=0.0, **kwargs):
     luminosity = np.nan_to_num(np.array(results.luminosity_arr, dtype=float))
     peak = np.argmax(luminosity)
 
-    # Take the points around the peak, also after the end of the fireball
+    # Take the points around the peak, also after the end, with the luminosity at the middle of the steps
     time_data = np.arange(-2.0, 3.0, 0.02)
-    observed = np.interp(time_data + results.time_arr[peak], results.time_arr, luminosity, right=0.0)
+    observed = np.interp(time_data + results.time_arr[peak], results.time_arr - const.dt/2, luminosity, \
+        right=0.0)
     observed += np.random.default_rng(1).normal(0, noise, len(observed))
 
     usg_file = writeUSGFile(tmp_path/'usg_event.txt', time_data + 5.0, observed, **kwargs)
@@ -213,6 +214,27 @@ def testLikelihoodInTime(tmp_path):
 
     # A fireball which does not reach the height of the peak is rejected
     assert log_likelihood(const.m_init, peak_height=2000.0) == -np.inf
+
+
+
+def testTimeStep(tmp_path):
+    """ Check that the simulated light curve is not shifted in time by a long time step. """
+
+    usg_file, const, peak_height = makeEvent(tmp_path)
+    obs_data, fixed_values = loadEvent(usg_file, peak_height, const)
+
+    # Compute the mean time of the light with a short and a long step
+    mean_times = []
+    for time_step in (0.002, 0.04):
+        obs_data.dt = time_step
+        results = runSimulationDynesty([const.m_init], obs_data, ['m_init'], dict(fixed_values, dt=time_step))
+        assert results.const.dt == time_step
+
+        luminosity, _ = simulatedLuminosityUSG(results, obs_data)
+        mean_times.append(np.sum(luminosity*obs_data.time_lum)/np.sum(luminosity))
+
+    # A shift by half of the long step would be 20 ms
+    assert abs(mean_times[1] - mean_times[0]) < 0.004
 
 
 

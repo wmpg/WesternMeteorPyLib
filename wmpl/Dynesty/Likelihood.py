@@ -676,7 +676,10 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
 
     time_obs = np.asarray(obs_data.time_lum) + time_peak
 
-    return np.interp(time_obs, time_arr, luminosity_arr, left=0.0, right=0.0), \
+    # The luminosity is the average over the step which ends at the given time, so take it at the middle
+    time_middle = time_arr - simulation_results.const.dt/2
+
+    return np.interp(time_obs, time_middle, luminosity_arr, left=0.0, right=0.0), \
         np.interp(time_obs, time_arr, ht_arr, left=np.nan, right=np.nan)
 
 
