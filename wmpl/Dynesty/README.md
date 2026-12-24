@@ -156,6 +156,8 @@ Nautilus prints a table, the last line of which is updated during the run:
 
 Most meteors need 50 000 to 100 000 simulations, but some need several times more, and their time cannot be predicted from the first part of the run.
 
+Nautilus samples the parameters with a normal prior (`norm`) uniformly within 8 sigma of its mean, and puts the prior into the weights of the samples. The meaning of the prior is the same. This matters if such a parameter is only known together with others, e.g. the speed and the heights of the fragments of a fireball which only has a light curve. Runs which were started before this was added can have too narrow ranges in such a case, so repeat them with `-new`. They can still be plotted and continued, but keep their old way of sampling.
+
 With `--sampler dynesty` the terminal displays this status line instead:
 
 ```text
