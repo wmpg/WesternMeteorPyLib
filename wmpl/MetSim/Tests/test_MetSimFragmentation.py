@@ -9,7 +9,8 @@ The tests check that:
     - the mass of an entry is limited to 100 %,
     - small values of an entry are kept in the fragmentation file,
     - the fragmentations are performed again in every run with the same constants,
-    - the constants can be saved after a run with the wake.
+    - the constants can be saved after a run with the wake,
+    - the wake has the light of all fractions of a grain in front of the leading fragment.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_MetSimFragmentation.py -v
@@ -195,6 +196,34 @@ def testGrainFractionsMakeTheSimulationSmooth():
     print("Largest jump of the light with whole grains and fractions:", roughness)
 
     assert roughness[1] < 0.1*roughness[0]
+
+
+
+def testWakeKeepsTheFractionsInFront():
+    """ Check that the wake has the light of all fractions of a grain which fly in front of the leading
+        fragment, however far they are.
+    """
+
+    const = erodingConstants(1e-6)
+    const.v_init = 60000.0
+    const.disruption_on = False
+    const.erosion_mass_min = 1e-10
+    const.erosion_mass_max = 1e-7
+    const.erosion_grain_fractions = True
+    const.wake_extension = 1e6
+
+    _, results_list, wake_results = MetSimErosion.runSimulation(const, compute_wake=True)
+    luminosity = np.array(results_list, dtype=np.float64)[:, 1]
+
+    # Compare the light in the wake to all light of the meteor, except in the step which is split at the
+    #   height of the erosion change
+    lum_wake = [np.sum(wake.luminosity_points) for wake in wake_results if wake is not None]
+    lum_total = [lum for lum, wake in zip(luminosity, wake_results) if wake is not None]
+    assert np.sum(~np.isclose(lum_wake, lum_total, rtol=1e-6)) <= 1
+
+    # Some of the light is in front of the leading fragment, beyond the usual end of the wake
+    front = max([np.max(wake.length_points) for wake in wake_results if wake is not None])
+    assert front > 3*const.wake_psf[0]
 
 
 

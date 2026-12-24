@@ -1420,6 +1420,10 @@ def computeWake(const, fragments, released_grains, leading_frag, compute_wake, w
     back_len = leading_frag.length - const.wake_extension
     length_array = np.linspace(back_len, front_len, 500) - leading_frag.length
 
+    # Keep all fractions of a grain in front of the leading fragment, which is not the first of them
+    if const.erosion_grain_fractions:
+        front_len = np.inf
+
     # Take only the fragments inside the wake window, with the released grains at the end
     frag_list = [frag.spawn_child() for frag in fragments if back_len < frag.length < front_len]
     grain_list = [frag.spawn_child() for frag in released_grains if back_len < frag.length < front_len]
