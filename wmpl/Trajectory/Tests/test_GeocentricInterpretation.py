@@ -15,7 +15,7 @@ import numpy as np
 from wmpl.Rebound.GeocentricRebound import BallisticCoeffModel, GeocentricPropagator
 from wmpl.Trajectory.GeocentricTrajectory import FLAG_TITLES, MC_RUNS_DENSITY, SURVIVAL_MIN_HT, \
     GeocentricTrajectory, apogeeClass, boundDecisions, boundState, captureState, classifySolution, \
-    flagState, lowerBoundUsed, matchedRuns, previousPerigee, stateQuantities
+    flagState, interpretSolution, lowerBoundUsed, matchedRuns, previousPerigee, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, entryOnOrbit, makeDecay, \
     makeInterpretationCase, observeReentry, propagatorFit
 from wmpl.Utils.Tests.OptionalModules import requires_rebound
@@ -368,6 +368,42 @@ def testShortMeteorBelowEscapeIsInconsistent():
     assert "Not computed: the object did not survive its previous perigee passage" in text
     assert "with the density-model uncertainty:" in text
     assert "(density model +/- " in text
+
+
+
+@requires_rebound
+def testDensityModelFractionsAreComparedOnMatchedSeeds():
+    """ The report compares the class and the unbound runs of the density model with the measurement runs of
+        the same seeds only, so measurement runs of other seeds which are unbound do not make a difference.
+    """
+
+    reentry = GeocentricReentry(20.0, 30.0, 90.0, 45.0, 10.6, 0.02, density_along_track=True)
+    traj, _, _ = observeReentry(reentry, 4, 7)
+    geo_traj = solveCase(traj, mc_runs=5, mc_runs_density=2)
+    assert len(geo_traj.mc_results) == 5
+
+    # Without a run of the density model, the seeds after the first two are unbound
+    for res in geo_traj.mc_results:
+        if res['seed'] >= 2:
+            for name in ['first', 'entry', 'entry_upper', 'entry_lower']:
+                res[name] = dict(res[name], bound=False)
+    geo_traj.monteCarloSpread(2)
+    geo_traj.interpretation, geo_traj.flags = interpretSolution(geo_traj)
+
+    # All the runs of the measurements decide the class, and only the matched ones are compared
+    assert geo_traj.interpretation['class'] == 'undetermined'
+    assert geo_traj.unbound_fraction == 0.6
+    assert geo_traj.interpretation['density']['measurements']['bound_fraction_entry'] == 1.0
+    assert "the class would be" not in geo_traj.interpretation['text']
+
+    # The flag is undetermined with all the runs, but applies with the matched ones
+    flag = geo_traj.flags['inconsistent']
+    assert (flag['state'] == 'undetermined') and (flag['density']['state'] == 'applies')
+    assert "the same decision as the measurement runs of the same seeds (applies)" in flag['density']['text']
+
+    text = geo_traj.reportText()
+    assert "MC runs unbound: 60%" in text
+    assert "(measurements alone: 0%, 0%)" in text
 
 
 

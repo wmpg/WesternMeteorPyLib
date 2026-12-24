@@ -403,7 +403,9 @@ departs from the straight line, stations rejected) apply or not.
 The runs of the density model are classified in the same way, and each flag of the report has a second line
 with their decision, which is not used, e.g. `with the density-model uncertainty: 62% of the runs, the decision
 would be: undetermined` or `..., the same decision`. The interpretation has the same line for the class, with the
-spread of the speed at 122 km with and without the density model.
+spread of the speed at 122 km with and without the density model. The decision, the class, the fractions and
+the spreads are compared with the measurement runs of the same seeds only (the seeds for which both runs
+succeeded), so the difference is from the density model and not from the smaller number of its runs.
 
 `geo_traj.flags` is a dictionary by flag name, in this order, with `'reason'` and `'diagnosis'` for an
 undetermined flag (see above), `'bounds'` (why the two bounds of the speed decide differently, or None),
@@ -541,7 +543,8 @@ Two uncertainties are given:
   `geo_traj.mc_results_density` has the runs and `geo_traj.density_mc` their statistics (`sigma` by epoch as
   `geo_traj.mc_sigma`, `unbound_fraction_first`, `unbound_fraction`, `survival_mc`, `encounter_mc`, `n_runs`),
   and `geo_traj.interpretation['density']` the decisions (`class_fractions`, `class_fraction`,
-  `class_undetermined`, `flags`, `quantities`). `density_shape_mc=False` (`--nodensitymc`) skips them.
+  `class_undetermined`, `flags`, `quantities`, and in `measurements` the fractions of the measurement runs of
+  the same seeds). `density_shape_mc=False` (`--nodensitymc`) skips them.
 
 The Monte Carlo runs whose path diverges on the way back to the entry interface are counted as unbound there.
 
