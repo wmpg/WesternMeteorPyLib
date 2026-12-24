@@ -178,6 +178,57 @@ class Fragment(object):
 
 
 
+def erodeInMiddleOfStep(frag, start, eroded_mass, const, dt, time_end, fragmented_entry_ids, atm_table, \
+    dens_co, grain_light):
+    """ Release the grains eroded in a time step in the middle of the step and ablate them until its end.
+
+    Arguments:
+        frag: [Fragment object] Eroding fragment, at the end of the step.
+        start: [list] Speed (m/s), its vertical and horizontal component (m/s), length (m), height (m), speed
+            of the gravity drop (m/s) and the gravity drop (m) of the fragment at the beginning of the step.
+        eroded_mass: [float] Mass eroded in the step (kg).
+        const: [object] Constants instance.
+        dt: [float] Time step (s).
+        time_end: [float] Time at the end of the full step (s).
+        fragmented_entry_ids: [set] IDs of the fragmentation entries whose fragments are fragmented again.
+        atm_table: [AtmDensityTableCy object] Atmosphere density table, or None to use the polynomial.
+        dens_co: [ndarray] The 7 coefficients of the density polynomial.
+        grain_light: [list] Total and eroded luminosity (W) and electron line density (1/m) of the grains
+            averaged over the step, and the sums of the total and eroded luminosity times the luminous
+            efficiency, to which those of the released grains are added.
+
+    Return:
+        [list] Released grains which are still active at the end of the step.
+    """
+
+    names = ['v', 'vv', 'vh', 'length', 'h', 'v_grav_drop', 'h_grav_drop_total']
+    end = [getattr(frag, name) for name in names]
+
+    # Release the grains with the motion of the fragment in the middle of the step
+    for name, value_start, value_end in zip(names, start, end):
+        setattr(frag, name, 0.5*(value_start + value_end))
+
+    grain_children = erodeIntoGrains(const, frag, eroded_mass)
+    const.n_active += len(grain_children)
+
+    # Move the fragment back to the end of the step
+    for name, value_end in zip(names, end):
+        setattr(frag, name, value_end)
+
+    results = ablateStep(grain_children, const, 0.5*dt, time_end, fragmented_entry_ids, False, None, \
+        atm_table, dens_co)
+
+    # The grains shine only in the second half of the step
+    grain_light[0] += 0.5*results[2]
+    grain_light[1] += 0.5*results[4]
+    grain_light[2] += 0.5*results[5]
+    grain_light[3] += 0.5*results[2]*results[6]
+    grain_light[4] += 0.5*results[4]*results[8]
+
+    return results[0]
+
+
+
 def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wake, wake_heights_queue, \
     atm_table, dens_co):
     """ Perform single body ablation of all fragments over one time step or a part of it, using the 4th order
@@ -253,6 +304,9 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
     #   the local zenith angle of the path is computed
     r_cos_zc = (const.h_init + const.r_earth)*math.cos(const.zenith_angle)
 
+    # Light, electrons and light times the luminous efficiency of the grains released in this step
+    grain_light = [0.0]*5
+
     # Go through all active fragments
     for frag in fragments:
 
@@ -275,6 +329,9 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
         # Keep the mass and the speed at the beginning of the step for the luminous efficiency
         m_start = frag.m
         v_start = frag.v
+
+        # Keep the motion at the beginning of the step to release the eroded grains in its middle
+        start = [frag.v, frag.vv, frag.vh, frag.length, frag.h, frag.v_grav_drop, frag.h_grav_drop_total]
 
         # Integrate the mass, the speed and the length over the step together, with the air density at the
         #   height of every stage, as the density changes by about 1% in a step of a fast meteor, and add up
@@ -421,9 +478,8 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
 
             # Release the mass eroded in this step, as the grains are made below only for living fragments
             if release_grains and frag.erosion_enabled and (abs(mass_loss_erosion) > 0):
-                grain_children = erodeIntoGrains(const, frag, abs(mass_loss_erosion))
-                const.n_active += len(grain_children)
-                frag_children_all += grain_children
+                frag_children_all += erodeInMiddleOfStep(frag, start, abs(mass_loss_erosion), const, dt, \
+                    time_end, fragmented_entry_ids, atm_table, dens_co, grain_light)
 
             frag_children_all += killFragment(const, frag, release_grains=release_grains)
 
@@ -540,10 +596,8 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
             # Generate new grains if there is some mass to distribute
             if abs(mass_loss_erosion) > 0:
 
-                grain_children = erodeIntoGrains(const, frag, abs(mass_loss_erosion))
-
-                const.n_active += len(grain_children)
-                frag_children_all += grain_children
+                frag_children_all += erodeInMiddleOfStep(frag, start, abs(mass_loss_erosion), const, dt, \
+                    time_end, fragmented_entry_ids, atm_table, dens_co, grain_light)
 
                 # Record physical parameters at the beginning of erosion for the main fragment
                 if frag.main:
@@ -630,6 +684,13 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
 
         # Add the mass the fragment eroded into its mass bins and did not release as grains yet
         mass_total_active += erosionBinMass(frag)
+
+    # Add the light and the electrons of the grains released in this step
+    luminosity_total += grain_light[0]
+    luminosity_eroded += grain_light[1]
+    electron_density_total += grain_light[2]
+    tau_total += grain_light[3]
+    tau_eroded += grain_light[4]
 
     # Only a fragment which stands for at least one whole grain can lead, as a fraction of a grain is only the
     #   expected value of the grains left in the mass bins of an eroding fragment

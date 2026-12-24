@@ -161,6 +161,20 @@ the bins are released as fragments that stand for a fraction of a grain. This wa
 - all of the eroded mass ends up in grains, and
 - the grains have the same masses whatever the time step.
 
+The grains eroded in a step leave the fragment all through it. They are released together in the middle of the
+step, with the motion which the fragment has there, and they ablate for the other half of the step. If they
+were released at the end of the step, all of their light would come late, by about a third of the step
+(`0.34*dt`, or 1.7 ms at 5 ms).
+
+| Eroding meteoroid | Error of the light curve at 5 ms, released at the end | Released in the middle |
+|---|---|---|
+| 2e-5 kg at 40 km/s | 0.07 mag | 0.001 mag |
+| 2e-5 kg at 65 km/s | 0.10 mag | 0.001 mag |
+| 100 kg at 15 km/s | 0.02 mag | below 0.001 mag |
+
+The errors are the 95th percentiles of the difference from a simulation with a step of 0.2 ms (0.5 ms for the
+100 kg meteoroid), averaged over frames of 20 ms.
+
 A fragment which ends because it is too slow (`v_kill`), too low (`h_kill`) or too far (`len_kill`) does not
 release them, as grains with its speed and height would end in their first step.
 
@@ -281,10 +295,6 @@ The light of a step is its average over the step, but it is given at the height 
 light curve against height is `v*cos(z)*dt/2` too low, e.g. 110 m at 60 km/s, 45 degrees and 5 ms. The
 nested-sampling fits do not have this offset where the exposure of the camera is longer than the step, as the
 light is averaged over the time of every frame.
-
-The grains eroded during a step are released at its end, so the light of an eroding meteor is about `0.3*dt`
-late (1.5 ms at the default step). This is most of the error which is left at the default step, also in the
-nested-sampling fits.
 
 A flare which is shorter than a few steps, e.g. of fine dust, needs a smaller step. Its light is averaged over
 every step, so its peak changes with the time at which the flare starts within a step, by up to 0.2 mag for a
