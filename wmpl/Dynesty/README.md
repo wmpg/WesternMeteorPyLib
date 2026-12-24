@@ -156,8 +156,6 @@ Nautilus prints a table, the last line of which is updated during the run:
 
 Most meteors need 50 000 to 100 000 simulations, but some need several times more, and their time cannot be predicted from the first part of the run.
 
-Nautilus samples the parameters with a normal prior (`norm`) uniformly within 8 sigma of its mean, and puts the prior into the weights of the samples. The meaning of the prior is the same. This matters if such a parameter is only known together with others, e.g. the speed and the heights of the fragments of a fireball which only has a light curve. Runs which were started before this was added can have too narrow ranges in such a case, so repeat them with `-new`. They can still be plotted and continued, but keep their old way of sampling.
-
 With `--sampler dynesty` the terminal displays this status line instead:
 
 ```text
@@ -221,6 +219,8 @@ Both samplers give the same parameters and evidence within the scatter between r
 
 * The checkpoint is the file ending with `_nautilus.h5`, and the priors of the run are saved next to it in a `.priors.json` file, and which data is fitted in a `.ground_frame` file. Keep the three files together.
 * The run can only be resumed or plotted with the same priors. If the `.prior` file was changed the event is skipped, and the changed parameters are named. This is also checked for new dynesty runs, but not for the ones made before their priors were saved.
+* The parameters with a normal prior (`norm`) are sampled uniformly within 8 sigma of their means, and the prior is put into the weights of the samples. The meaning of the prior is the same. This matters if the data only limit such a parameter in combination with others, e.g. the speed and the heights of the fragments of a fireball which only has a light curve.
+* Runs which were started before this was added have no `"sampled uniformly"` in their `.priors.json` file. They can still be plotted and continued, but keep their old way of sampling and can have too narrow ranges in such a case. A note is printed, and it is best to repeat them with `-new`.
 * The plots, tables and the backup file are the same as for dynesty, except for the `_dynesty_runplot.png` which needs the live points of dynesty.
 * The plots of a run which is not finished are preliminary, and a note is added to the summary.
 * The checkpoint is written after every batch of simulations. If the computer is switched off while it is written, it can happen that the file cannot be read and a new run is needed, so copy it from time to time during very long runs.
@@ -258,7 +258,7 @@ The `.prior` file defines the range and distribution of parameters for the simul
 **Distribution Options:**
 * **(default)**: Uniform distribution between Min and Max.
 * `nan`: Sets default values or estimates the most likely value (e.g., for `v_init`, `zenith_angle`).
-* `norm`: Normal distribution. Interprets inputs as `Mean` and `Sigma`. (Recommended for velocity or zenith angle).
+* `norm`: Normal distribution. Interprets inputs as `Sigma` and `Mean`. (Recommended for velocity or zenith angle).
 * `invgamma`: Inverse Gamma distribution. Interprets inputs as `Alpha` and `Mode`. (Recommended for noise uncertainty; peaks at mode with a long tail).
 * `log`: Takes the log10 of the range. Use for priors spanning multiple orders of magnitude.
 * `fix`: Fixes the parameter to the first value provided.

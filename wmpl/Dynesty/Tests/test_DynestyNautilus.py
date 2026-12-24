@@ -127,7 +127,34 @@ def testNormalPriorsInTheLikelihood():
 
 
 
-def testRunWithoutTheNormalPriorsInTheLikelihood(tmp_path):
+def testOlderVersionRefusesUniformSamples(tmp_path):
+    """ Check that the record of a new run has another prior for an older version of the code, which compared
+        the flags as they are, and the same prior for this version.
+    """
+
+    pytest.importorskip('nautilus')
+
+    nautilus_file = str(tmp_path/'event_nautilus.h5')
+    bounds, flags_dict = [(500.0, 20000.0), (-6.0, -4.0)], {'v_init': ['norm'], 'm_init': ['log']}
+
+    # Start a run, which writes the record
+    _, uniform_normal_priors = Nautilus.makeNautilusSampler(nautilus_file, None, bounds, flags_dict, {})
+    assert uniform_normal_priors
+
+    # Compare the flags with the ones an older version expects
+    with open(Nautilus.priorsRecordPath(nautilus_file)) as f:
+        run_sampled = json.load(f)['sampled']
+
+    sampled = Nautilus.describePriors(bounds, flags_dict, {})['sampled']
+    assert run_sampled[0] != sampled[0]
+    assert run_sampled[1] == sampled[1]
+
+    # This version takes the priors as the same
+    Nautilus.checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, {})
+
+
+
+def testRunWithoutTheNormalPriorsInTheLikelihood(tmp_path, capsys):
     """ Check that a run which was started before the normal priors were in the likelihood is continued and
         loaded in its own way.
     """
@@ -154,6 +181,8 @@ def testRunWithoutTheNormalPriorsInTheLikelihood(tmp_path):
             seed=1, filepath=nautilus_file, n_live=300).run(n_like_max=1000)
 
         results = Nautilus.runNautilus(nautilus_file, None, bounds, flags_dict, {}, verbose=False)
+
+    assert "started with an older version" in capsys.readouterr().out
 
     weights = results.importance_weights()
     mean = weights.dot(results.samples)
