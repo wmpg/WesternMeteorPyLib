@@ -297,7 +297,8 @@ class Constants(object):
 
 
 class Wake(object):
-    def __init__(self, const, frag_list, leading_frag_length, length_array):
+    def __init__(self, const, frag_list, leading_frag_length, length_array, n_released=0, \
+        leading_frag_vel=None, dt=0.0):
         """ Container for the evaluated wake. 
         
         Arguments:
@@ -306,6 +307,14 @@ class Wake(object):
             leading_frag_length: [float] Length from the beginning of the simulation of the leading fragment.
             length_array: [ndarray] An array of lengths (zero centered to the leading fragment) over which 
                 the lag will be evaluated.
+
+        Keyword arguments:
+            n_released: [int] Number of the fragments at the end of the list which are the grains released in
+                this time step. 0 by default.
+            leading_frag_vel: [float] Speed of the leading fragment (m/s). None by default, only needed if the
+                time step is given.
+            dt: [float] Time step (s). The luminosities are averages over the step, so the fragments are moved
+                back to where they were in the middle of it. 0 by default.
         """
 
         # Constants
@@ -326,9 +335,27 @@ class Wake(object):
         # Luminosity of visible fragments
         self.luminosity_points = np.array([frag.lum for frag in self.frag_list])
 
+        # The grains released in the middle of this step only shine in its second half
+        time_back = np.full(len(self.frag_list), 0.5*dt)
+        if n_released > 0:
+            self.luminosity_points[-n_released:] *= 0.5
+            time_back[-n_released:] *= 0.5
 
-        # Evaluate the Gaussian at every fragment an add to the estimated wake
-        self.wake_luminosity_profile = np.zeros_like(length_array)
+        # Move the fragments back to the mean time of their light, relative to the leading fragment
+        if (dt > 0) and len(self.frag_list):
+            self.length_points += time_back*(leading_frag_vel - np.array([frag.v for frag in self.frag_list]))
+
+
+        # Luminosity profile, computed when it is first needed
+        self._wake_luminosity_profile = None
+
+
+    @property
+    def wake_luminosity_profile(self):
+        """ Luminosity along the wake, blurred with the point spread function. """
+
+        if self._wake_luminosity_profile is not None:
+            return self._wake_luminosity_profile
 
         # Take the weights of the wake PSFs, equal if not given, normalized so they sum to 1, without changing
         #   the constants, which are saved to JSON
@@ -336,11 +363,16 @@ class Wake(object):
             dtype=np.float64)
         psf_weights = psf_weights/np.sum(psf_weights)
 
-        for frag_lum, frag_len in zip(self.luminosity_points, self.length_points):
+        # Evaluate the Gaussian at every fragment and add it to the estimated wake
+        profile = np.zeros_like(self.length_array)
+        distance = self.length_array[:, np.newaxis] - self.length_points
+        for psf_m, psf_weight in zip(self.const.wake_psf, psf_weights):
+            profile += psf_weight*np.exp(-0.5*(distance/psf_m)**2).dot(self.luminosity_points) \
+                /(psf_m*np.sqrt(2*np.pi))
 
-            for psf_m, psf_weight in zip(self.const.wake_psf, psf_weights):
-                self.wake_luminosity_profile += psf_weight*frag_lum*scipy.stats.norm.pdf(self.length_array, loc=frag_len, \
-                    scale=psf_m)
+        self._wake_luminosity_profile = profile
+
+        return profile
 
 
 def zenithAngleAtSimulationBegin(h0_sim, hb, zc, r_earth):
@@ -1312,75 +1344,51 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
 
 
 
-def computeWake(const, fragments, leading_frag_length, leading_frag_height, compute_wake, \
-    wake_heights_queue):
-    """ Compute the wake of the active fragments around the leading fragment, at every time step or when the
-        leading fragment passes one of the given heights.
+def computeWake(const, fragments, released_grains, leading_frag, compute_wake, wake_heights_queue, dt):
+    """ Compute the wake of the fragments around the leading fragment, at every time step or when the leading
+        fragment passes one of the given heights.
 
     Arguments:
         const: [Constants object] Simulation constants.
-        fragments: [list] Fragments.
-        leading_frag_length: [float] Length of the leading fragment (m), None if no fragment is active.
-        leading_frag_height: [float] Height of the leading fragment (m), None if no fragment is active.
+        fragments: [list] Fragments which were active at the beginning of the time step. The ones which ended
+            in this step still give light.
+        released_grains: [list] Grains released in the middle of this step.
+        leading_frag: [Fragment object] The leading fragment, None if no fragment is active.
         compute_wake: [bool] Compute the wake at every time step.
         wake_heights_queue: [list] Heights at which the wake is computed, descending (m). The heights the
             leading fragment has passed are removed from it. None to use compute_wake.
+        dt: [float] Time step (s).
 
     Return:
         wake: [Wake object] The wake, None if it is not computed in this time step.
     """
 
+    if leading_frag is None:
+        return None
+
     # If the specific wake heights are given, check if the current height is below the next wake height
-    if (wake_heights_queue is not None) and (leading_frag_height is not None):
+    if wake_heights_queue is not None:
 
-        # If there are any heights left in the queue
-        if len(wake_heights_queue):
+        compute_wake = (len(wake_heights_queue) > 0) and (leading_frag.h <= wake_heights_queue[0])
 
-            # If the current height is below the next wake height, compute the wake
-            if leading_frag_height <= wake_heights_queue[0]:
-                compute_wake = True
+        # Pop all heights that are above the current height (including the one we just passed)
+        while len(wake_heights_queue) and (leading_frag.h <= wake_heights_queue[0]):
+            wake_heights_queue.pop(0)
 
-                # Pop all heights that are above the current height (including the one we just passed)
-                while len(wake_heights_queue) and (leading_frag_height <= wake_heights_queue[0]):
-                    wake_heights_queue.pop(0)
+    if not compute_wake:
+        return None
 
-            else:
-                compute_wake = False
+    # Evaluate the Gaussian from +3 sigma in front of the leading fragment to behind
+    front_len = leading_frag.length + 3*const.wake_psf[0]
+    back_len = leading_frag.length - const.wake_extension
+    length_array = np.linspace(back_len, front_len, 500) - leading_frag.length
 
-        else:
-            compute_wake = False
+    # Take only the fragments inside the wake window, with the released grains at the end
+    frag_list = [frag.spawn_child() for frag in fragments if back_len < frag.length < front_len]
+    grain_list = [frag.spawn_child() for frag in released_grains if back_len < frag.length < front_len]
 
-
-    # Compute the wake at this time step
-    if compute_wake and (leading_frag_length is not None):
-
-        # Evaluate the Gaussian from +3 sigma in front of the leading fragment to behind
-        front_len = leading_frag_length + 3*const.wake_psf[0]
-        back_len = leading_frag_length - const.wake_extension
-
-        ### Compute the wake as convoluted luminosities with the PSF ###
-
-        length_array = np.linspace(back_len, front_len, 500) - leading_frag_length
-
-        frag_list = []
-
-        for frag in fragments:
-
-            # Take only those lengths inside the wake window
-            if frag.active:
-                if (frag.length > back_len) and (frag.length < front_len):
-                    frag_list.append(frag.spawn_child())
-
-        # Store evaluated wake
-        wake = Wake(const, frag_list, leading_frag_length, length_array)
-
-        ### ###
-
-    else:
-        wake = None
-
-
-    return wake
+    return Wake(const, frag_list + grain_list, leading_frag.length, length_array, \
+        n_released=len(grain_list), leading_frag_vel=leading_frag.v, dt=dt)
 
 
 
