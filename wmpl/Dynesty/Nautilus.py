@@ -45,6 +45,13 @@ N_LIVE = 2000
 # Number of effective samples at which a run is finished
 N_EFFECTIVE = 10000
 
+# Range of the parameters with a normal prior in standard deviations, the same as in priorDynesty
+NORMAL_PRIOR_RANGE = 8.0
+
+# Flag of the normal priors in the record of a run whose samples were made with priorNautilus. An older
+#   version of the code, which would read these samples wrongly, takes it as another prior and refuses the run
+UNIFORM_SAMPLES_FLAG = 'sampled uniformly'
+
 
 
 def nautilusFilePath(dynesty_file):
@@ -154,6 +161,11 @@ def checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, fixed_values):
     with open(record_file) as f:
         run_priors = json.load(f)
 
+    # Leave out how the priors were sampled, as it does not change them
+    for _, _, flags in run_priors['sampled']:
+        if UNIFORM_SAMPLES_FLAG in flags:
+            flags.remove(UNIFORM_SAMPLES_FLAG)
+
     priors = describePriors(bounds, flags_dict, fixed_values)
 
     # Find the parameters which are different
@@ -177,6 +189,79 @@ def checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, fixed_values):
 
 
 
+def priorNautilus(cube, bounds, flags_dict):
+    """ Transform the unit cube to the parameters. It is the same as priorDynesty, but the parameters with a
+        normal prior are uniform over the whole range, and logNormalPriors has to be added to the likelihood.
+
+    Nautilus encloses the samples in ellipsoids. If two parameters depend on each other linearly, the samples
+    are on a straight line in the unit cube only if both are uniform there. With a normal prior the line is
+    bent, and nautilus could cut off a part of it.
+
+    Arguments:
+        cube: [ndarray] Samples in the unit cube.
+        bounds: [list] Bounds of the sampled parameters.
+        flags_dict: [dict] Flags of the sampled parameters.
+
+    Return:
+        params: [ndarray] Values of the parameters.
+    """
+
+    params = priorDynesty(cube, bounds, flags_dict)
+
+    for i, (sigma, mean) in enumerate(bounds):
+        if 'norm' in flags_dict[list(flags_dict)[i]]:
+            params[i] = mean + sigma*NORMAL_PRIOR_RANGE*(2*cube[i] - 1)
+
+    return params
+
+
+
+def logNormalPriors(params, bounds, flags_dict):
+    """ Compute the logarithm of the normal priors relative to the uniform ones of priorNautilus.
+
+    Arguments:
+        params: [ndarray] Values of the parameters, for one or more samples in rows.
+        bounds: [list] Bounds of the sampled parameters.
+        flags_dict: [dict] Flags of the sampled parameters.
+
+    Return:
+        [float or ndarray] Logarithm of the ratio of the priors for every sample.
+    """
+
+    params = np.asarray(params)
+    log_ratio = np.zeros(params.shape[:-1])
+
+    for i, (sigma, mean) in enumerate(bounds):
+        if 'norm' in flags_dict[list(flags_dict)[i]]:
+            log_ratio = log_ratio - 0.5*((params[..., i] - mean)/sigma)**2 \
+                + np.log(2*NORMAL_PRIOR_RANGE/np.sqrt(2*np.pi))
+
+    return log_ratio
+
+
+
+def logLikelihoodNautilus(params, bounds, obs_metsim_obj, flags_dict, fix_var, timeout=SIMULATION_TIMEOUT):
+    """ Compute the log likelihood of the samples made with priorNautilus.
+
+    Arguments:
+        params: [ndarray] Values of the parameters.
+        bounds: [list] Bounds of the sampled parameters.
+        obs_metsim_obj: [object] Observations.
+        flags_dict: [dict] Flags of the sampled parameters.
+        fix_var: [dict] Values of the fixed parameters.
+
+    Keyword arguments:
+        timeout: [float] Timeout of the simulation (s). 20 by default.
+
+    Return:
+        [float] Log likelihood with the normal priors.
+    """
+
+    return logLikelihoodDynesty(params, obs_metsim_obj, flags_dict, fix_var, timeout=timeout) \
+        + float(logNormalPriors(params, bounds, flags_dict))
+
+
+
 def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_values, pool=None, n_live=None, \
     seed=None):
     """ Make the nautilus sampler, which continues the run if the checkpoint exists.
@@ -194,7 +279,10 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
         seed: [int] Seed of the random numbers. None by default.
 
     Return:
-        [nautilus.Sampler] The sampler.
+        (sampler, uniform_normal_priors):
+            - sampler: [nautilus.Sampler] The sampler.
+            - uniform_normal_priors: [bool] True if the normal priors are in the likelihood, see
+                priorNautilus. Only the first runs with nautilus do not have them there.
     """
 
     if not NAUTILUS_FOUND:
@@ -206,25 +294,50 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
     if os.path.isfile(nautilus_file):
         checkPriorsOfTheRun(nautilus_file, bounds, flags_dict, fixed_values)
 
-        # Keep the number of live points of the run
+        # Keep the number of live points of the run and the way it treats the normal priors
         with open(priorsRecordPath(nautilus_file)) as f:
-            run_n_live = json.load(f).get('n_live', n_live or N_LIVE)
+            run_record = json.load(f)
+
+        run_n_live = run_record.get('n_live', n_live or N_LIVE)
+        uniform_normal_priors = any([UNIFORM_SAMPLES_FLAG in flags for _, _, flags in run_record['sampled']])
 
         if (n_live is not None) and (n_live != run_n_live):
             print("NOTE: The run is continued with its {:d} live points, not {:d}".format(run_n_live, n_live))
 
         n_live = run_n_live
 
+        if (not uniform_normal_priors) and any(['norm' in flags for flags in flags_dict.values()]):
+            print("NOTE: The run was started with an older version, which can give too narrow ranges if " \
+                "the data do not limit the parameters with a normal prior, e.g. without the lag. " \
+                "Repeat such a run with -new.")
+
     else:
         n_live = n_live or N_LIVE
-        with open(priorsRecordPath(nautilus_file), 'w') as f:
-            json.dump(dict(describePriors(bounds, flags_dict, fixed_values), n_live=n_live), f, indent=4)
+        uniform_normal_priors = True
 
-    return nautilus.Sampler(priorDynesty, logLikelihoodDynesty, n_dim=len(flags_dict), \
-        prior_kwargs={'bounds': bounds, 'flags_dict': flags_dict}, \
-        likelihood_kwargs={'obs_metsim_obj': obs_data, 'flags_dict': flags_dict, 'fix_var': fixed_values, \
-            'timeout': SIMULATION_TIMEOUT}, \
+        # Save the priors, and mark the normal ones which are sampled uniformly
+        run_record = dict(describePriors(bounds, flags_dict, fixed_values), n_live=n_live)
+        for _, _, flags in run_record['sampled']:
+            if 'norm' in flags:
+                flags.append(UNIFORM_SAMPLES_FLAG)
+
+        with open(priorsRecordPath(nautilus_file), 'w') as f:
+            json.dump(run_record, f, indent=4)
+
+    likelihood_kwargs = {'obs_metsim_obj': obs_data, 'flags_dict': flags_dict, 'fix_var': fixed_values, \
+        'timeout': SIMULATION_TIMEOUT}
+
+    if uniform_normal_priors:
+        prior, log_likelihood = priorNautilus, logLikelihoodNautilus
+        likelihood_kwargs['bounds'] = bounds
+    else:
+        prior, log_likelihood = priorDynesty, logLikelihoodDynesty
+
+    sampler = nautilus.Sampler(prior, log_likelihood, n_dim=len(flags_dict), \
+        prior_kwargs={'bounds': bounds, 'flags_dict': flags_dict}, likelihood_kwargs=likelihood_kwargs, \
         pool=pool, seed=seed, filepath=nautilus_file, resume=True, n_live=n_live)
+
+    return sampler, uniform_normal_priors
 
 
 
@@ -256,8 +369,8 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
         signal_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     try:
-        sampler = makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_values, \
-            pool=(n_core if pool_MPI is None else pool_MPI), n_live=n_live, seed=seed)
+        sampler, uniform_normal_priors = makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, \
+            fixed_values, pool=(n_core if pool_MPI is None else pool_MPI), n_live=n_live, seed=seed)
 
     finally:
         if is_main_thread:
@@ -273,15 +386,18 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
             sampler.pool_l.pool.terminate()
             sampler.pool_l.pool.join()
 
-    return nautilusToResults(sampler)
+    return nautilusToResults(sampler, bounds, flags_dict, uniform_normal_priors)
 
 
 
-def nautilusToResults(sampler):
+def nautilusToResults(sampler, bounds, flags_dict, uniform_normal_priors):
     """ Convert the results of nautilus to the format of dynesty, which is used in all plots.
 
     Arguments:
         sampler: [nautilus.Sampler] Sampler with the samples.
+        bounds: [list] Bounds of the sampled parameters.
+        flags_dict: [dict] Flags of the sampled parameters.
+        uniform_normal_priors: [bool] True if the normal priors are in the likelihood of the sampler.
 
     Return:
         [RestoredDynestyResults] Results in the format of dynesty, sorted by the likelihood.
@@ -293,6 +409,10 @@ def nautilusToResults(sampler):
         sampler.discard_exploration = False
 
     samples, log_weights, log_likelihoods = sampler.posterior()
+
+    # Take the normal priors out of the likelihood
+    if uniform_normal_priors:
+        log_likelihoods = log_likelihoods - logNormalPriors(samples, bounds, flags_dict)
 
     # Take the samples with a weight, in the order of the likelihood
     valid = np.isfinite(log_likelihoods) & np.isfinite(log_weights)
@@ -353,8 +473,10 @@ def restoreNautilusResults(nautilus_file, bounds, flags_dict, fixed_values):
 
             # Copy the file again if it was being written
             try:
-                return nautilusToResults(makeNautilusSampler(temp_file, None, bounds, flags_dict, \
-                    fixed_values))
+                sampler, uniform_normal_priors = makeNautilusSampler(temp_file, None, bounds, flags_dict, \
+                    fixed_values)
+
+                return nautilusToResults(sampler, bounds, flags_dict, uniform_normal_priors)
 
             except (OSError, KeyError):
                 if i == n_tries - 1:
