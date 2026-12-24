@@ -14,8 +14,9 @@ from wmpl.Dynesty.DynestyMetSim import constructConstants, jsonDefault, runSimul
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, boundsMinMaxFlags
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import _observations
 from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_NOISE, WAKE_NOISE_RANGE, WAKE_PSF, \
-    WAKE_SCALE_SIGMA, WakeProfile, defaultPointSpread, findWakeFiles, lightExtent, logLikelihoodWake, \
-    matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, wakeExtension, wakeHeightsToSimulate
+    WAKE_SCALE_SIGMA, WakeProfile, chooseWakeProfiles, defaultPointSpread, findWakeFiles, lightExtent, \
+    logLikelihoodWake, matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, wakeExtension, \
+    wakeHeightsToSimulate
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.Math import scaleByNoise
@@ -399,3 +400,50 @@ def testAllSimulationsOfTheRunHaveTheSameGrains(tmp_path):
     constructConstants(guess, obs, var_names, {}, dir_path=str(tmp_path), file_name='best_fit.json')
     with open(str(tmp_path/'best_fit.json')) as f:
         assert json.load(f)['erosion_grain_fractions']
+
+
+
+def testChosenProfiles():
+    """ Check that the fitted profiles are spread over the track of both sites and that only they count. """
+
+    length = np.arange(-190.0, 38.0, 1.5)
+    peaks = 1e4*(1.0 + np.random.default_rng(1).uniform(size=30))
+    profiles = [WakeProfile(str(1 + i%2), i, 100e3 - 500.0*i, length, peak*np.exp(-0.5*(length/4)**2), \
+        NOISE_FLOOR) for i, peak in enumerate(peaks)]
+
+    # All profiles are fitted if there are not more than asked for
+    for n_profiles in (0, 30, 40):
+        chooseWakeProfiles(profiles, n_profiles)
+        assert all([profile.fitted for profile in profiles])
+
+    chooseWakeProfiles(profiles, 10)
+    for site_id in ('1', '2'):
+
+        fitted = np.array([profile.fitted for profile in profiles if profile.site_id == site_id])
+        site_peaks = np.array([np.max(profile.intensity) for profile in profiles \
+            if profile.site_id == site_id])
+
+        # Check that the brightest profile of every three is taken
+        assert np.all(np.sum(fitted.reshape(5, 3), axis=1) == 1)
+        assert np.all(site_peaks[fitted] == np.max(site_peaks.reshape(5, 3), axis=1))
+
+    # At least one profile of every site is taken
+    chooseWakeProfiles(profiles, 1)
+    assert sorted([profile.site_id for profile in profiles if profile.fitted]) == ['1', '2']
+
+
+
+def testProfilesWhichAreNotFitted():
+    """ Check that the profiles which are not fitted do not change the likelihood, also after saving. """
+
+    const = makeConstants()
+    profiles = simulateProfiles(const)
+    sim = simulateWakes(const, profiles)
+    log_likelihood = logLikelihoodWake(sim, profiles[1:], NOISE_WAKE)
+
+    profiles[0].fitted = False
+    profiles[0].intensity = profiles[0].intensity[::-1]
+    loaded = [WakeProfile(**profile) for profile in json.loads(json.dumps(profiles, default=jsonDefault))]
+
+    for used in (profiles, loaded):
+        assert np.isclose(logLikelihoodWake(sim, used, NOISE_WAKE), log_likelihood, rtol=1e-12)

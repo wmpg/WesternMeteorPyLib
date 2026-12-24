@@ -220,7 +220,8 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
 
 
 
-def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, compute_wake=False):
+def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, compute_wake=False, \
+    all_wakes=False):
     """ Run the MetSim simulation with the given parameters.
 
     Arguments:
@@ -231,6 +232,8 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, comput
 
     Keyword arguments:
         compute_wake: [bool] Save the wake at the heights at which it was measured. False by default.
+        all_wakes: [bool] Also save the wake at the heights of the profiles which are not fitted. False by
+            default.
 
     Return:
         simulation_MetSim_object: [object] SimulationResults object containing the simulation results.
@@ -242,8 +245,9 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, comput
 
     # Choose the heights and the length of the saved wake
     if compute_wake:
-        const_nominal.wake_heights = wakeHeightsToSimulate(real_event.wake_profiles, const_nominal)
-        const_nominal.wake_extension = wakeExtension(real_event.wake_profiles)
+        profiles = [profile for profile in real_event.wake_profiles if all_wakes or profile.fitted]
+        const_nominal.wake_heights = wakeHeightsToSimulate(profiles, const_nominal)
+        const_nominal.wake_extension = wakeExtension(profiles)
 
     # Run the simulation, leaving a ZeroDivisionError of an unphysical draw to the caller to reject
     frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=compute_wake)

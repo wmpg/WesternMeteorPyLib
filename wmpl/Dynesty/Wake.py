@@ -36,6 +36,9 @@ WAKE_WHITE_NOISE = 0.8
 WAKE_SCALE_SIGMA = 1.0
 WAKE_BACKGROUND_SIGMA = 5.0
 
+# Number of fitted profiles
+WAKE_N_PROFILES = 10
+
 # Fewest points of a profile
 WAKE_MIN_POINTS = 20
 
@@ -74,7 +77,8 @@ class WakeError(ValueError):
 
 
 class WakeProfile(object):
-    def __init__(self, site_id, frame_n, height, length, intensity, noise_floor=None, psf=WAKE_PSF):
+    def __init__(self, site_id, frame_n, height, length, intensity, noise_floor=None, psf=WAKE_PSF, \
+        fitted=True):
         """ Measured brightness of a meteor along its track in one video frame.
 
         Arguments:
@@ -89,6 +93,7 @@ class WakeProfile(object):
                 default, in which case it has to be set before the likelihood is computed.
             psf: [tuple] Widths of the narrow and the wide part of the point spread function (m), and the part
                 of the light in the wide one. WAKE_PSF by default.
+            fitted: [bool] Use the profile in the likelihood, and not only in the plots. True by default.
         """
 
         self.site_id = str(site_id)
@@ -102,6 +107,7 @@ class WakeProfile(object):
 
         self.noise_floor = noise_floor
         self.psf = tuple(psf)
+        self.fitted = bool(fitted)
 
         self.prepared = None
 
@@ -122,7 +128,8 @@ class WakeProfile(object):
 
         return {'site_id': self.site_id, 'frame_n': self.frame_n, 'height': self.height, \
             'length': self.length.tolist(), 'intensity': self.intensity.tolist(), \
-            'noise_floor': self.noise_floor, 'psf': list(self.psf)}
+            'noise_floor': self.noise_floor, 'psf': list(self.psf), \
+            'fitted': self.fitted}
 
 
 
@@ -459,6 +466,37 @@ def measureBackgroundNoise(profiles):
 
 
 
+def chooseWakeProfiles(profiles, n_profiles):
+    """ Choose the profiles which are fitted, and mark the others as not fitted.
+
+    The neighbouring frames show almost the same wake. The profiles of every site are split by height into
+    parts with the same number of profiles, and the one with the least noise is taken from every part.
+
+    Arguments:
+        profiles: [list of WakeProfile objects] Profiles with the background noise.
+        n_profiles: [int] Number of fitted profiles of all sites together. All are fitted if it is 0.
+    """
+
+    if (n_profiles <= 0) or (n_profiles >= len(profiles)):
+        return
+
+    site_ids = sorted(set([profile.site_id for profile in profiles]))
+    for i, site_id in enumerate(site_ids):
+
+        site_profiles = sorted([profile for profile in profiles if profile.site_id == site_id], \
+            key=lambda profile: -profile.height)
+        for profile in site_profiles:
+            profile.fitted = False
+
+        # Divide the profiles between the sites, with at least one for each
+        n_parts = max(1, len(range(i, n_profiles, len(site_ids))))
+        for part in np.array_split(np.arange(len(site_profiles)), n_parts):
+            if len(part):
+                snr = [np.max(site_profiles[j].smoothIntensity())/site_profiles[j].noise_floor for j in part]
+                site_profiles[part[np.argmax(snr)]].fitted = True
+
+
+
 def findWakeFiles(traj, wake_dir):
     """ Find the wake files of the sites in the trajectory.
 
@@ -484,7 +522,7 @@ def findWakeFiles(traj, wake_dir):
 
 
 
-def loadWakeProfiles(traj, wake_dir, psf=None):
+def loadWakeProfiles(traj, wake_dir, psf=None, n_profiles=WAKE_N_PROFILES):
     """ Load the wake profiles measured with mirfit.
 
     Arguments:
@@ -494,6 +532,7 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
     Keyword arguments:
         psf: [tuple] Widths of the narrow and the wide part of the point spread function (m), and the part of
             the light in the wide one. None by default, in which case it is measured for every site.
+        n_profiles: [int] Number of fitted profiles, 0 for all. WAKE_N_PROFILES by default.
 
     Return:
         [list of WakeProfile objects] Profiles, from the highest to the lowest.
@@ -548,6 +587,12 @@ def loadWakeProfiles(traj, wake_dir, psf=None):
 
         for profile in site_profiles:
             profile.psf = tuple(site_psf)
+
+    chooseWakeProfiles(profiles, n_profiles)
+
+    if profiles:
+        print("Fitting {:d} of {:d} wake profiles".format(sum([profile.fitted for profile in profiles]), \
+            len(profiles)))
 
     return sorted(profiles, key=lambda profile: -profile.height)
 
@@ -631,7 +676,7 @@ def matchWakes(profiles, simulation_results):
 
 
 def logLikelihoodWake(simulation_results, profiles, noise_wake):
-    """ Compute the log likelihood of all measured wake profiles.
+    """ Compute the log likelihood of the fitted wake profiles.
 
     Arguments:
         simulation_results: [SimulationResults object] Simulation with the wakes.
@@ -641,6 +686,8 @@ def logLikelihoodWake(simulation_results, profiles, noise_wake):
     Return:
         [float] Logarithm of the likelihood.
     """
+
+    profiles = [profile for profile in profiles if profile.fitted]
 
     log_likelihood = 0.0
     for profile, wakes in zip(profiles, matchWakes(profiles, simulation_results)):

@@ -1837,7 +1837,7 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     Arguments:
         obs_data: [object] Observations with the wake profiles and the relative error of the wake.
-        sim_data: [SimulationResults object] Simulation with the wakes.
+        sim_data: [SimulationResults object] Simulation with the wakes of all profiles.
         output_folder: [str] Path to the output folder.
         file_name: [str] Beginning of the name of the plot.
 
@@ -1876,7 +1876,8 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
         ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
         ax.plot(profile.length, simulated/peak, color='tab:red', linewidth=1)
 
-        ax.set_title("{:.2f} km, site {:s}".format(profile.height/1000, profile.site_id), fontsize=8)
+        ax.set_title("{:.2f} km, site {:s}{:s}".format(profile.height/1000, profile.site_id, \
+            "" if profile.fitted else ", not fitted"), fontsize=8, color='k' if profile.fitted else '0.5')
         ax.tick_params(labelsize=7)
 
     # Remove the empty plots, and label the axis of the plots above them
@@ -2506,7 +2507,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
         obs_data.noise_wake = dict(fixed_values, **dict(zip(variables, best_guess)))['noise_wake']
         plotWake(obs_data, runSimulationDynesty(best_guess, obs_data, variables, fixed_values, \
-            compute_wake=True), os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit')
+            compute_wake=True, all_wakes=True), os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit')
 
     ### PLOT JSON DATA VS OBS ###
 

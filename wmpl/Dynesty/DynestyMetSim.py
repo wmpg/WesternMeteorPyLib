@@ -47,7 +47,7 @@ from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, nautilusFilePath, \
     isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, runNautilus, \
     restoreNautilusResults
-from wmpl.Dynesty.Wake import WAKE_MAX_DT, WakeError, WakeProfile
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
@@ -123,7 +123,7 @@ def jsonDefault(o):
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
     fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file="", manual_fit=None, \
-    lc_file="", usg_input=False, wake_dir=""):
+    lc_file="", usg_input=False, wake_dir="", n_wakes=WAKE_N_PROFILES):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -158,6 +158,7 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             is fitted. False by default.
         wake_dir: [str] Path to the folder with the wake profiles measured with mirfit, which are fitted too.
             The input can then only have one event. Empty string by default.
+        n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
     Return:
         None
@@ -236,7 +237,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             camera_file=camera_file,
             lc_file=lc_file,
             usg_input=usg_input,
-            wake_dir=wake_dir
+            wake_dir=wake_dir,
+            n_wakes=n_wakes
         )
 
         # check if finder is empty
@@ -523,7 +525,7 @@ def simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values):
     sample = [values[name] for name in flags_dict]
 
     return sample, runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values, \
-        compute_wake='wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA))
+        compute_wake='wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA), all_wakes=True)
 
 
 
@@ -768,7 +770,7 @@ class autoSetupDynestyFiles:
 
     def __init__(self, input_dir_or_file, prior_file="", output_dir="", use_all_cameras=False,
                  pick_position=0, extraprior_file="", camera_file="", lc_file="", usg_input=False,
-                 wake_dir=""):
+                 wake_dir="", n_wakes=WAKE_N_PROFILES):
         """ Initialize the autoSetupDynestyFiles class.
 
         Arguments:
@@ -785,6 +787,7 @@ class autoSetupDynestyFiles:
             lc_file: [str] Path to a CSV file with the light curve. Empty string by default.
             usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI. False by default.
             wake_dir: [str] Path to the folder with the measured wake profiles. Empty string by default.
+            n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
         """
         self.input_dir_or_file = input_dir_or_file
@@ -797,6 +800,7 @@ class autoSetupDynestyFiles:
         self.lc_file = lc_file
         self.usg_input = usg_input
         self.wake_dir = wake_dir
+        self.n_wakes = n_wakes
 
         # Prepare placeholders
         self.base_names = []        # [base_name, ...] (no extension)
@@ -1065,7 +1069,7 @@ class autoSetupDynestyFiles:
 
             observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
-                self.lc_file, usg_input=self.usg_input, wake_dir=self.wake_dir)
+                self.lc_file, usg_input=self.usg_input, wake_dir=self.wake_dir, n_wakes=self.n_wakes)
 
         except (CameraFileError, NoLightCurveError, WakeError) as e:
             print("Skipping {}: {}".format(input_file, e))
@@ -1753,6 +1757,10 @@ if __name__ == "__main__":
         help="Path to the folder with the wake profiles measured with mirfit (wid_<site>_<frame>.txt), " \
         "which are fitted together with the light curve and the lag.")
 
+    arg_parser.add_argument('--n_wakes', metavar='N_WAKES', type=int, default=WAKE_N_PROFILES, \
+        help="Number of wake profiles which are fitted, {:d} by default. They are spread over the whole " \
+        "track, and the others are only plotted. 0 fits all.".format(WAKE_N_PROFILES))
+
     arg_parser.add_argument('--usg', action="store_true", \
         help="The input is a USG/CNEOS input file, in the format of the MetSim GUI. Only its light curve is " \
         "fitted, and a prior file or --metsim_json is needed.")
@@ -1793,7 +1801,8 @@ if __name__ == "__main__":
         fit_lag_time_offset=cml_args.fit_lag_time_offset, \
         fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)), \
         sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera, \
-        lc_file=cml_args.lc, usg_input=cml_args.usg, wake_dir=cml_args.wake)
+        lc_file=cml_args.lc, usg_input=cml_args.usg, wake_dir=cml_args.wake, \
+        n_wakes=cml_args.n_wakes)
 
     # Take the priors from the manual fit
     if cml_args.metsim_json:

@@ -18,7 +18,8 @@ from wmpl.Dynesty.Cameras import CAMERA_DATA, CameraFileError, readCameraFile, m
     medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity, leadingFragmentDescent
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
-from wmpl.Dynesty.Wake import WAKE_NOISE, WakeError, WakeProfile, findWakeFiles, loadWakeProfiles
+from wmpl.Dynesty.Wake import WAKE_N_PROFILES, WAKE_NOISE, WakeError, WakeProfile, findWakeFiles, \
+    loadWakeProfiles
 from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, Fragment
@@ -360,11 +361,12 @@ class ObservationData:
         usg_input: [bool] The file is a USG/CNEOS input file of the MetSim GUI. False by default.
         wake_dir: [str] Path to the folder with the wake profiles measured with mirfit. Only used for pickle
             files. Empty string by default.
+        n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
     """
     def __init__(self, obs_file_path, use_all_cameras=False, lag_noise_prior=40, lum_noise_prior=2.5, 
                  fps_prior=np.nan, P_0m_prior=np.nan, pick_position=0, prior_file_path="", camera_file="",
-                 lc_file="", usg_input=False, wake_dir=""):
+                 lc_file="", usg_input=False, wake_dir="", n_wakes=WAKE_N_PROFILES):
         self.noise_lag = lag_noise_prior
         self.noise_lum = lum_noise_prior
         self.file_name = obs_file_path
@@ -380,7 +382,7 @@ class ObservationData:
             self.loadPickleData(use_all_cameras,pick_position,prior_file_path, fps_prior, P_0m_prior, \
                 camera_file, lc_file)
             if wake_dir:
-                self.loadWake(wake_dir)
+                self.loadWake(wake_dir, n_wakes)
         elif obs_file_path.endswith('.json'):
             if camera_file:
                 print("The camera file is only used for pickle files, not for:", obs_file_path)
@@ -414,11 +416,14 @@ class ObservationData:
         
         print(f"Saved object state to {filepath}")
 
-    def loadWake(self, wake_dir):
+    def loadWake(self, wake_dir, n_wakes=WAKE_N_PROFILES):
         """ Load the wake profiles, which are placed on the trajectory with the sites they were measured on.
 
         Arguments:
             wake_dir: [str] Path to the folder with the wid_<site>_<frame>.txt files.
+
+        Keyword arguments:
+            n_wakes: [int] Number of fitted profiles, 0 for all. WAKE_N_PROFILES by default.
         """
 
         # Do nothing if the trajectory could not be loaded
@@ -429,7 +434,7 @@ class ObservationData:
         for file_name in file_names:
 
             traj = loadPickle(*os.path.split(file_name))
-            self.wake_profiles = loadWakeProfiles(traj, wake_dir)
+            self.wake_profiles = loadWakeProfiles(traj, wake_dir, n_profiles=n_wakes)
 
             if self.wake_profiles:
                 break
@@ -447,9 +452,10 @@ class ObservationData:
             with open(file_path, 'rb') as f:
                 content.update(f.read())
 
+        n_fitted, n_all = sum([profile.fitted for profile in self.wake_profiles]), len(self.wake_profiles)
+        n_text = "{:d}".format(n_all) if n_fitted == n_all else "{:d} of {:d}".format(n_fitted, n_all)
         self.camera_settings = "; ".join([text for text in (getattr(self, 'camera_settings', ""), \
-            "wake with {:d} profiles, {:s}".format(len(self.wake_profiles), content.hexdigest()[:8])) \
-            if text])
+            "wake with {:s} profiles, {:s}".format(n_text, content.hexdigest()[:8])) if text])
 
 
     def loadUSGData(self, usg_file, P_0m_prior=np.nan):
