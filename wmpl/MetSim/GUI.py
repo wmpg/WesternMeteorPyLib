@@ -1894,6 +1894,48 @@ def plotFragmentGrains(ax, frag_entries, dataFunc):
 
 
 
+def plotLuminousEfficiency(ax, sr, ht_min, ht_max):
+    """ Plot the luminous efficiency of the simulation against height, of all light and separately of the main
+        fragment, the grains and the fragmentation entries.
+
+    Arguments:
+        ax: [Axis object] Plot.
+        sr: [SimulationResults object] Simulation results.
+        ht_min: [float] Lower limit of the plot (km).
+        ht_max: [float] Upper limit of the plot (km).
+    """
+
+    heights = sr.leading_frag_height_arr/1000
+
+    # Leave out the parts without light, where the efficiency is zero
+    tau_total, tau_main, tau_eroded = [np.where(tau > 0, 100*tau, np.nan) \
+        for tau in (sr.tau_total_arr, sr.tau_main_arr, sr.tau_eroded_arr)]
+
+    # Plot the efficiency of all light, weighted by the luminosity
+    ax.plot(tau_total, heights, color='k', alpha=0.5, label="Total")
+
+    # Plot the efficiency of the main fragment
+    ax.plot(tau_main, heights, color='blue', linestyle='solid', linewidth=1, alpha=0.5, label="Main")
+
+    # Plot the efficiency of the eroded and disrupted fragments, if there are any
+    if np.any(np.isfinite(tau_eroded)):
+        ax.plot(tau_eroded, heights, color='purple', linestyle='dashed', linewidth=1, alpha=0.5, \
+            label="Erosion")
+
+    ax.legend()
+
+    ax.set_ylabel("Height (km)")
+    ax.set_xlabel("Luminous efficiency (%)")
+    ax.set_ylim([ht_min, ht_max])
+
+    # Plot the luminous efficiencies of the fragments and the grains of every fragmentation entry
+    plotFragmentGrains(ax, sr.const.fragmentation_entries, \
+        lambda frag_entry: (100*frag_entry.grains_tau, frag_entry.grains_height_data/1000))
+    plotFragments(ax, sr.const.fragmentation_entries, \
+        lambda frag_entry: (100*frag_entry.main_tau, frag_entry.main_height_data/1000))
+
+
+
 def loadConstants(sim_fit_json):
     """ Load the simulation constants from a JSON file. 
         
@@ -6256,32 +6298,9 @@ class MetSimGUI(QMainWindow):
 
 
         
-        # Plot the magnitude of the total tau
-        self.mpw.canvas.axes.plot(100*sr.tau_total_arr, sr.leading_frag_height_arr/1000, color='k', \
-            alpha=0.5, label="Total")
-
-        # Plot the magnitude of the initial/main fragment
-        self.mpw.canvas.axes.plot(100*sr.tau_main_arr, sr.leading_frag_height_arr/1000, color='blue', 
-            linestyle='solid', linewidth=1, alpha=0.5, label="Main")
-
-        # Plot the magnitude of the eroded and disrupted fragments
-        self.mpw.canvas.axes.plot(100*sr.tau_eroded_arr, sr.leading_frag_height_arr/1000, color='purple', \
-            linestyle='dashed', linewidth=1, alpha=0.5, label="Erosion")
-
-
-        self.mpw.canvas.axes.legend()
-
-        self.mpw.canvas.axes.set_ylabel("Height (km)")
-        self.mpw.canvas.axes.set_xlabel("Luminous efficiency (%)")
-
-        self.mpw.canvas.axes.set_ylim([self.plot_end_ht + END_HT_PAD, \
-            self.plot_beg_ht + BEG_HT_PAD])
-
-        # Plot the luminous efficiencies of the fragments and the grains of every fragmentation entry
-        plotFragmentGrains(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
-            lambda frag_entry: (100*frag_entry.grains_tau, frag_entry.grains_height_data/1000))
-        plotFragments(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
-            lambda frag_entry: (100*frag_entry.main_tau, frag_entry.main_height_data/1000))
+        # Plot the efficiency in the range of heights of the other plots
+        plotLuminousEfficiency(self.mpw.canvas.axes, sr, self.plot_end_ht + END_HT_PAD, \
+            self.plot_beg_ht + BEG_HT_PAD)
 
         self.mpw.canvas.axes.grid()
 
