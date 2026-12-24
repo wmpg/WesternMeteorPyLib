@@ -39,7 +39,7 @@ from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, run
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
 from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes
 from wmpl.Dynesty.Results import RestoredDynestyResults
-from wmpl.MetSim.GUI import loadConstants
+from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
 from wmpl.Utils.Physics import calcRadiatedEnergy, trapezoid
 
@@ -1938,6 +1938,36 @@ def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, f
 
 
 
+def plotSimulatedLuminousEfficiency(obs_data, sim_data, output_folder, file_name):
+    """ Plot the luminous efficiency of the simulation against height, over the heights at which the meteor
+        was observed.
+
+    Arguments:
+        obs_data: [object] Observations.
+        sim_data: [SimulationResults object] Simulation.
+        output_folder: [str] Path to the folder where the plot is saved.
+        file_name: [str] Beginning of the name of the plot file.
+    """
+
+    # Take the heights of the bright part of the simulation if the measured heights are not exact
+    if getattr(obs_data, 'usg_input', False):
+        bright = sim_data.luminosity_arr > 0.01*np.nanmax(sim_data.luminosity_arr)
+        heights = sim_data.leading_frag_height_arr[bright]
+    else:
+        heights = obs_data.height_lum
+
+    fig, ax = plt.subplots(figsize=(6, 6))
+
+    plotLuminousEfficiency(ax, sim_data, np.nanmin(heights)/1000 - 1, np.nanmax(heights)/1000 + 1)
+    ax.set_xlim(left=0)
+    ax.grid(alpha=0.5)
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(output_folder, file_name + '_lum_eff.png'), dpi=150)
+    plt.close(fig)
+
+
+
 def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False):
     """ Plot the dynesty results (trace plots, corner plots) and save them.
     
@@ -2356,6 +2386,12 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         plotSimVsObsResiduals(obs_data, best_guess_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_best_fit")
         plotObsVsHeight(obs_data, best_guess_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_best_fit")
     # plotObsVsHeight(obs_data, None, output_folder , file_name + "_data_only")
+
+    # Plot the luminous efficiency of the best fit, simulated with the light of every fragmentation entry
+    best_guess_entries = runSimulationDynesty(best_guess, obs_data, variables, \
+        dict(fixed_values, fragmentation_show_individual_lcs=True))
+    plotSimulatedLuminousEfficiency(obs_data, best_guess_entries, os.path.join(output_folder, 'fit_plots'), \
+        file_name + '_best_fit')
 
     _ = constructConstants(best_guess, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_BestGuess.json')
 

@@ -20,7 +20,7 @@ from wmpl.Dynesty.Likelihood import logLikelihoodDynesty, logLikelihoodLumPoints
     runSimulationDynesty, simulatedLuminosityUSG
 from wmpl.Dynesty.Observations import KT_TNT, ObservationData, USG_ZERO_MAG_INTENSITY, \
     fireballAboveNoise
-from wmpl.Dynesty.Plots import plotUSGLightCurve, plotUSGSimulation
+from wmpl.Dynesty.Plots import plotSimulatedLuminousEfficiency, plotUSGLightCurve, plotUSGSimulation
 from wmpl.Dynesty.Priors import loadPriorsAndGenerateBounds
 from wmpl.MetSim.GUI import SimulationResults, loadUSGInputFile, saveConstants
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
@@ -464,6 +464,8 @@ def testPlots(tmp_path):
 
     plotUSGLightCurve(obs_data, output_folder=str(tmp_path), file_name='data')
     plotUSGSimulation(obs_data, results, str(tmp_path), 'fit')
+    plotSimulatedLuminousEfficiency(obs_data, results, str(tmp_path), 'fit')
+    assert (tmp_path/'fit_lum_eff.png').exists()
     assert (tmp_path/'data_USG_light_curve.png').exists() and (tmp_path/'fit_USG_light_curve.png').exists()
 
     # There is no plot of a simulation which does not reach the peak
