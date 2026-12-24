@@ -35,7 +35,7 @@ except ImportError:
 
 from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
     leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
-    logLikelihoodDynesty
+    logLikelihoodDynesty, simulationTimeStep
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE
 from wmpl.Dynesty.Results import RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
@@ -673,8 +673,8 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
         cameraLightCurves(sim_data, obs_data)
 
         # integration time step in self.const.dt for luminosity integration and abs_magnitude_integration check if any sim_data.stations_lum does not have '1T' or '2T' in the name as CAMO narrowfield do not have smearing because it follows the meteor
-        if ((1/obs_data.fps_lum) > sim_data.const.dt): # and (not any('1T' in station for station in obs_data.stations_lum) or not any('2T' in station for station in obs_data.stations_lum)):
-            sim_data.luminosity_arr, sim_data.abs_magnitude = integrateLuminosity(sim_data.time_arr,sim_data.time_arr,sim_data.luminosity_arr,sim_data.const.dt,obs_data.fps_lum,obs_data.P_0m)
+        if ((1/obs_data.fps_lum) > simulationTimeStep(sim_data, obs_data)): # and (not any('1T' in station for station in obs_data.stations_lum) or not any('2T' in station for station in obs_data.stations_lum)):
+            sim_data.luminosity_arr, sim_data.abs_magnitude = integrateLuminosity(sim_data.time_arr,sim_data.time_arr,sim_data.luminosity_arr,simulationTimeStep(sim_data, obs_data),obs_data.fps_lum,obs_data.P_0m)
 
         # Plot simulated data
         ax0.plot(sim_data.abs_magnitude, sim_data.leading_frag_height_arr/1000, color=color_sim, label=label_sim)
@@ -1009,9 +1009,9 @@ def cameraLightCurves(sim_data, obs_data):
         sim_data.luminosity_cameras = {}
         for fps in np.unique(fps_lum_points):
             luminosity = np.array(sim_data.luminosity_arr)
-            if 1/fps > sim_data.const.dt:
+            if 1/fps > simulationTimeStep(sim_data, obs_data):
                 luminosity, _ = integrateLuminosity(sim_data.time_arr, sim_data.time_arr, luminosity, \
-                    sim_data.const.dt, fps, obs_data.P_0m)
+                    simulationTimeStep(sim_data, obs_data), fps, obs_data.P_0m)
             sim_data.luminosity_cameras[fps] = luminosity
 
     return sim_data.luminosity_cameras
@@ -1057,7 +1057,7 @@ def _maybe_integrate_luminosity(sim, obs_data):
     # Pull dt safely
     dt = None
     if hasattr(sim, 'const') and hasattr(sim.const, 'dt'):
-        dt = sim.const.dt
+        dt = simulationTimeStep(sim, obs_data)
     elif hasattr(sim, 'dt'):
         dt = sim.dt
 
@@ -2278,8 +2278,11 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         plotObsVsHeight(obs_data, best_guess_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_best_fit")
     # plotObsVsHeight(obs_data, None, output_folder , file_name + "_data_only")
 
-    # Plot the luminous efficiency of the best fit, simulated with the light of every fragmentation entry
-    best_guess_entries = runSimulationDynesty(best_guess, obs_data, variables, \
+    # Plot the luminous efficiency of the best fit, simulated with the light of every fragmentation entry, for
+    #   which MetSim is always used, as the alpha-beta engine does not give it
+    obs_data_metsim = copy.copy(obs_data)
+    obs_data_metsim.alphabeta = False
+    best_guess_entries = runSimulationDynesty(best_guess, obs_data_metsim, variables, \
         dict(fixed_values, fragmentation_show_individual_lcs=True))
     plotSimulatedLuminousEfficiency(obs_data, best_guess_entries, os.path.join(output_folder, 'fit_plots'), \
         file_name + '_best_fit')
@@ -2577,7 +2580,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                     "rho_array": backup_data["rho_array"],
                     "rho_mass_weighted_estimate": {k: float(v) for k, v in backup_data["rho_mass_weighted_estimate"].items()},
                     "const_backups": backup_data["const_backups"],
-                    "ground_frame": not getattr(obs_data, 'legacy_inertial_frame', False)
+                    "ground_frame": not getattr(obs_data, 'legacy_inertial_frame', False),
+                    "alphabeta": bool(getattr(obs_data, 'alphabeta', False))
                 },
 
                 "best_guess": {
@@ -2758,6 +2762,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         if not usg_input:
             f.write("Best fit lag time offset t0: {:+.2f} ms ({:s})\n".format(1000*best_guess_time_offset, \
                 "fitted" if getattr(obs_data, 'fit_lag_time_offset', True) else "fixed"))
+        f.write("Simulations: {:s}\n".format("alpha-beta engine" if getattr(obs_data, 'alphabeta', False) \
+            else "MetSim"))
         if diff_logL is not None:
             f.write('REAL logL: '+str(real_logL)+'\n')
             f.write('Diff logL (Best fit - REAL): '+str(diff_logL)+'\n')

@@ -7,11 +7,12 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
+import scipy.special
 import scipy.stats
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
     isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma, \
-    boundaryDistance, circularInterval, jackknifeInterval
+    boundaryDistance, circularInterval, jackknifeInterval, expEi
 
 
 
@@ -178,6 +179,17 @@ def testIntegratedAutocorrTime():
 
 
 
+def testExpEiMatchesScipy():
+    """ exp(-x) Ei(x) agrees with scipy.special.expi from 1e-8 to 600, below the overflow of expi. """
+
+    # Arguments across the series, the table and the asymptotic series
+    x = np.logspace(-8, np.log10(600.0), 2000)
+    ref = np.exp(-x)*scipy.special.expi(x)
+
+    assert np.max(np.abs(expEi(x)/ref - 1)) < 1e-10
+
+
+
 def testJackknifeIntervalOfTheMeanIsTheStudentInterval():
     """ The jackknife interval of the mean of a sample is the Student's t interval of the mean, as the
         jackknife standard error of the mean is the standard error of the sample over sqrt(n).
@@ -275,7 +287,7 @@ if __name__ == "__main__":
         testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
         testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
         testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc, \
-        testJackknifeIntervalOfTheMeanIsTheStudentInterval]
+        testJackknifeIntervalOfTheMeanIsTheStudentInterval, testExpEiMatchesScipy]
 
     for test in test_list:
         test()

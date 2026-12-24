@@ -21,6 +21,7 @@
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
   - [Relative Noise of the Light Curve](#relative-noise-of-the-light-curve)
   - [Advanced Configuration](#advanced-configuration)
+  - [The Alpha-Beta Engine](#the-alpha-beta-engine)
 - [Output Description](#output-description)
 - [Programmatic Data Access](#programmatic-data-access)
 
@@ -142,6 +143,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |
 | `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
 | `--nlive` | Number of live points. By default 2000 for nautilus and 500 for dynesty. It is only used at the start of a new run, and a resumed run keeps its number. |
+| `--alphabeta` | Simulates with the alpha-beta closed forms of the ablation instead of MetSim's time steps, see [The Alpha-Beta Engine](#the-alpha-beta-engine). |
 | `-new` | Starts a new run instead of resuming the last one. The runs are numbered, see [Resuming Runs](#resuming-runs). |
 | `-all` | Merges all available data from multiple cameras, only necessary if using EMCCD and CAMO narrow-field, wide-field data! By default the code will take lightcurve from EMCCD if not present it will combine CAMO narrow-field with wide-field data, while for the deceleration (lag) the code will take first CAMO narrow-field, then if not present EMCCD and if neither are present it will use CAMO wide-field. |
 | `-plot` | Generates plots based on the current state of the last run (`_nautilus.h5` or `.dynesty` file) without continuing it. Useful to make sure everything is loaded correctly before a run, and to check on its progress. |
@@ -437,6 +439,17 @@ The gray band in the residuals of the luminosity shows both parts together. A `n
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).
 * *Warning:* Adding too many variables (>30) may prevent the sampler from converging on a solution.
 * The fragments made by an `F` or `EF` entry can break again, as in the model of Borovička et al. (2013): give the entry a name (`name,G,fix`) and the entries that break its fragments that name as the parent (`parent,G,fix`). The `gamma` of an `M`, `F`, `EF` or `D` entry is the drag coefficient of the fragments it makes or changes. The entries are applied in the order of the file.
+
+### The Alpha-Beta Engine
+With `--alphabeta`, every simulation of the fit, of its plots and of the saved constants is made by `wmpl/MetSim/MetSimErosionAlphaBeta.py`, which computes MetSim's erosion model from the alpha-beta closed form of the ablation in the column of air along the path instead of stepping it in time. It returns MetSim's results on a grid of about 1 ms, so the light is averaged over the frames of every camera. Its tests compare it with MetSim at a time step of 1 ms (`wmpl/MetSim/Tests/test_MetSimErosionAlphaBeta.py`).
+
+* The engine is written in the `.ground_frame` file of the run. A run is only resumed with its own engine, and it is always plotted with it. Only the plot of the luminous efficiency is made with MetSim.
+* The engine is compiled with numba at the first simulation and cached for later runs.
+* It does not compute the wake or the ionization, and gives the leading fragment as the brightest one.
+* It refuses fragmentation entries with a parent or applied only upwards, and grazing paths that climb back up before the kill height.
+* `shape_change_coeff` works as with MetSim, but has to be between 0 and 2/3.
+
+A sampled `shape_change_coeff` is an effective value, which also takes up what the model leaves out, such as a shape that changes during the flight or a fragmentation that is not modelled. In synthetic fits made with the engine itself (a decelerating single body and a faint eroding meteor, with mu = 0, 1/3 and 2/3), it was recovered within about 0.02. On two synthetic events made with MetSim, whose mu is 2/3, its posterior peaked at 2/3, with widths of 0.05 and 0.11, and the evidence was not better than with mu fixed at 2/3.
 
 ---
 

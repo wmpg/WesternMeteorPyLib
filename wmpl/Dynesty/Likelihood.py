@@ -13,6 +13,7 @@ from wmpl.Dynesty.Priors import FIT_DATA_NOISE
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
     lagTimeOffsetMax
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
+from wmpl.MetSim.MetSimErosionAlphaBeta import runSimulation as runSimulationAlphaBeta
 
 
 # Parameters which have to be larger than zero, without the suffix of the fragmentation entry
@@ -74,18 +75,24 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
     step_beginnings = np.append(all_simulated_time[0] - dt, all_simulated_time[:-1])
 
     exposures = np.broadcast_to(1/np.asarray(fps, dtype=float), (len(time_fps), ))
+
+    # Find the steps which can be in every frame
+    first_steps = np.searchsorted(all_simulated_time, np.asarray(time_fps) - exposures, side='right')
+    last_steps = np.searchsorted(step_beginnings, time_fps, side='left')
+
     for i in range(len(time_fps)):
 
         # Take the time of every step which is in the frame
-        step_times = np.minimum(all_simulated_time, time_fps[i]) \
-            - np.maximum(step_beginnings, time_fps[i] - exposures[i])
+        steps = slice(first_steps[i], last_steps[i])
+        step_times = np.minimum(all_simulated_time[steps], time_fps[i]) \
+            - np.maximum(step_beginnings[steps], time_fps[i] - exposures[i])
         mask = step_times > 0
 
         # Take the mean luminosity over the frame from the beginning of the simulation, with no light after
         #   its end
         if np.any(mask):
             frame_time = time_fps[i] - max(step_beginnings[0], time_fps[i] - exposures[i])
-            new_luminosity_arr[i] = np.sum(luminosity_arr[mask]*step_times[mask])/frame_time
+            new_luminosity_arr[i] = np.sum(luminosity_arr[steps][mask]*step_times[mask])/frame_time
 
         new_abs_magnitude[i] = -2.5*np.log10(new_luminosity_arr[i]/P_0m)
     return new_luminosity_arr, new_abs_magnitude
@@ -200,7 +207,7 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
 
     if dir_path!="" and file_name!="":
         # Run the simulation, which completes some fields of the constants that are saved
-        frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=False)
+        frag_main, results_list, wake_results = simulateConstants(const_nominal, real_event)
 
         # Save the time offset of the simulation from the first lag point with the constants
         const_nominal.fit_lag_time_offset = getattr(real_event, 'fit_lag_time_offset', True)
@@ -211,6 +218,43 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
         saveConstants(const_nominal, dir_path, file_name)
 
     return const_nominal
+
+
+
+def simulateConstants(const, real_event):
+    """ Run MetSim on the constants, or the alpha-beta engine if the observations ask for it.
+
+    Arguments:
+        const: [Constants object] Simulation constants.
+        real_event: [object] Observations, whose alphabeta flag selects the engine.
+
+    Return:
+        frag_main, results_list, wake_results: [tuple] As MetSimErosion.runSimulation returns them.
+    """
+
+    if getattr(real_event, 'alphabeta', False):
+        return runSimulationAlphaBeta(const)
+
+    return runSimulation(const, compute_wake=False)
+
+
+
+def simulationTimeStep(simulation_results, obs_data):
+    """ Find the time step of the results of a simulation. The alpha-beta engine returns them about every
+        1 ms, and leaves the time step of MetSim in the constants.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [object] Observations, whose alphabeta flag selects the engine.
+
+    Return:
+        [float] Time step (s).
+    """
+
+    if getattr(obs_data, 'alphabeta', False):
+        return simulation_results.time_arr[1] - simulation_results.time_arr[0]
+
+    return simulation_results.const.dt
 
 
 
@@ -232,7 +276,7 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var):
     const_nominal = constructConstants(parameter_guess, real_event, var_names, fix_var)
 
     # Run the simulation, leaving a ZeroDivisionError of an unphysical draw to the caller to reject
-    frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=False)
+    frag_main, results_list, wake_results = simulateConstants(const_nominal, real_event)
     simulation_MetSim_object = SimulationResults(const_nominal, frag_main, results_list, wake_results)
 
     return simulation_MetSim_object
@@ -690,7 +734,7 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
     time_obs = np.asarray(obs_data.time_lum) + time_peak
 
     # Integrate the light until the end of every step, as the luminosity is the average over the step
-    time_step = simulation_results.const.dt
+    time_step = simulationTimeStep(simulation_results, obs_data)
     time_edges = np.append(time_arr[0] - time_step, time_arr)
     energy = np.append(0, np.cumsum(luminosity_arr*np.diff(time_edges)))
 
@@ -800,11 +844,12 @@ def logLikelihoodLum(simulation_results, obs_data):
         np.flip(simulation_results.luminosity_arr[:n_descent]), left=np.nan, right=np.nan)
 
     # Integrate the luminosity over the frames if they are longer than the time step of the simulation
-    long_frames = 1/fps_lum > simulation_results.const.dt
+    time_step = simulationTimeStep(simulation_results, obs_data)
+    long_frames = 1/fps_lum > time_step
     if np.any(long_frames):
         luminosity_sim[long_frames], _ = integrateLuminosity( \
             simulation_results.time_arr - simulated_time[0], obs_data.time_lum[long_frames], \
-            simulation_results.luminosity_arr, simulation_results.const.dt, \
+            simulation_results.luminosity_arr, time_step, \
             fps_lum[long_frames], obs_data.P_0m)
 
     # Reject the simulation if it does not cover all observed frames

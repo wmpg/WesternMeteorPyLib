@@ -38,8 +38,8 @@ from wmpl.Dynesty.Priors import FIT_DATA_NOISE, loadPriorsAndGenerateBounds, \
     appendExtraPriorsToBounds, boundsMinMaxFlags, findStrongestFlare, readSimParams, removeUnusedNoise, \
     priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
-    constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
-    simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
+    constructConstants, simulateConstants, simulationTimeStep, runSimulationDynesty, addFragToConst, \
+    leadingFragmentDescent, simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
     isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
 from wmpl.Dynesty.FitPriors import FitPriorsError, writePriorsFromFit
@@ -54,6 +54,7 @@ from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_w
     posteriorBandsVsHeightParallel, _plot_bands_obs_best, posteriorBandsTopkCheck, plotObsVsHeight, \
     plotUSGLightCurve, plotUSGSimulation, plotDynestyResults
 from wmpl.MetSim.MetSimErosion import Fragment
+from wmpl.MetSim.MetSimErosionAlphaBeta import MU_METSIM
 from wmpl.Utils.AtmosphereDensity import addAtmosphereArguments, setAtmosphere
 from wmpl.Utils.Pickling import loadPickle
 
@@ -63,6 +64,9 @@ FIT_DATA_LABEL = "Fitted data:"
 
 # Beginning of the line with the stations from the camera file in the marker file of a run
 CAMERAS_LABEL = "Cameras:"
+
+# Line in the marker file of a run simulated with the alpha-beta engine
+ALPHABETA_LINE = "Simulated with the alpha-beta engine"
 
 
 # create a txt file where you save everything that has been printed
@@ -121,7 +125,7 @@ def jsonDefault(o):
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
     fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file="", manual_fit=None, \
-    lc_file="", usg_input=False):
+    lc_file="", usg_input=False, alphabeta=False):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -154,6 +158,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             in the trajectory file. The input can then only have one event. Empty string by default.
         usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI, of which only the light curve
             is fitted. False by default.
+        alphabeta: [bool] Simulate with the alpha-beta engine (MetSimErosionAlphaBeta) instead of MetSim. The
+            plots of an existing run always use the engine of the run. False by default.
 
     Return:
         None
@@ -284,6 +290,17 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                     "({:s}). Use the -new option to start a new run. Only the last run is used, to plot an " \
                     "earlier one copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
                 continue
+
+            # An existing run can only be continued with its own engine, with which it is also plotted
+            obs_data.alphabeta = alphabeta
+            if os.path.isfile(existing_file) and (readRunEngine(existing_file) != alphabeta):
+
+                if not only_plot:
+                    print("Skipping {:s}, the existing run was made {:s} --alphabeta. Use the -new option to " \
+                        "start a new run.".format(base_name, "without" if alphabeta else "with"))
+                    continue
+
+                obs_data.alphabeta = not alphabeta
 
             # Fit the data which has a station in the camera file
             available_data = getattr(obs_data, 'available_data', tuple(FIT_DATA_NOISE))
@@ -1322,6 +1339,49 @@ def readRunCameras(dynesty_file):
 
 
 
+def readRunEngine(dynesty_file):
+    """ Read from the marker file of a run which engine it was simulated with.
+
+    Arguments:
+        dynesty_file: [str] Path to the checkpoint file.
+
+    Return:
+        [bool] True for the alpha-beta engine, False for MetSim, also without a marker file.
+    """
+
+    marker_file = groundFrameMarkerPath(dynesty_file)
+    if not os.path.isfile(marker_file):
+        return False
+
+    with open(marker_file) as f:
+        return ALPHABETA_LINE in f.read().splitlines()
+
+
+
+def checkShapeChangeCoeff(bounds, flags_dict, fixed_values):
+    """ Check that the shape change coefficient is between 0 and 2/3, as the alpha-beta engine takes it.
+
+    Arguments:
+        bounds: [list] Bounds of the sampled parameters, in the order of flags_dict.
+        flags_dict: [dict] Flags of the sampled parameters.
+        fixed_values: [dict] Values of the fixed parameters.
+    """
+
+    # Take the bounds of a uniform or log prior, or the fixed value
+    if 'shape_change_coeff' in flags_dict:
+        flags = flags_dict['shape_change_coeff']
+        values = [float(v) for v in bounds[list(flags_dict).index('shape_change_coeff')]]
+        values = [10**v for v in values] if 'log' in flags else (values if not flags else [])
+    else:
+        values = [float(fixed_values.get('shape_change_coeff', MU_METSIM))]
+
+    # Leave a margin for a rounded 2/3
+    if any([(v < 0) or (v > MU_METSIM + 1e-3) for v in values]):
+        raise ValueError("The shape change coefficient (shape_change_coeff) must be between 0 and 2/3 with " \
+            "--alphabeta")
+
+
+
 def selectRunFile(dynesty_file, out_folder, sampler=None, resume=True):
     """ Select the checkpoint file of the run. The runs of an event are numbered, as event.dynesty,
         event_n1_nautilus.h5, event_n2.dynesty, etc., so that all runs have different output files.
@@ -1509,12 +1569,23 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         raise ValueError("{:s} uses other stations, camera settings or light curve ({:s}) and cannot be " \
             "resumed. Start a new run.".format(dynesty_file, run_cameras or "no camera file"))
 
+    # Refuse to resume a run made with the other engine
+    alphabeta = bool(getattr(obs_data, 'alphabeta', False))
+    if os.path.exists(dynesty_file) and (readRunEngine(dynesty_file) != alphabeta):
+        raise ValueError("{:s} was made {:s} --alphabeta and cannot be resumed {:s} it. Start a new " \
+            "run.".format(dynesty_file, *(("without", "with") if alphabeta else ("with", "without"))))
+
+    if alphabeta:
+        checkShapeChangeCoeff(bounds, flags_dict, fixed_values)
+
     # Mark the run as simulated relative to the ground, and save which data it fits
     with open(marker_file, 'w') as f:
         f.write("MetSim simulated relative to the ground\n")
         f.write("{:s} {:s}\n".format(FIT_DATA_LABEL, ",".join(fit_data)))
         if camera_settings:
             f.write("{:s} {:s}\n".format(CAMERAS_LABEL, camera_settings))
+        if alphabeta:
+            f.write(ALPHABETA_LINE + "\n")
 
     # Save the priors of a new dynesty run, and do not resume a run with other priors
     if not isNautilusFile(dynesty_file):
@@ -1549,6 +1620,11 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         if (noise_name not in var_names) and (not isPhysicalValue(noise_name, getattr(obs_data, noise_name))):
             raise ValueError("{:s} is {}, set it in the prior file".format(noise_name, \
                 getattr(obs_data, noise_name)))
+
+    # Compile the engine before the workers start, and stop if it does not support the fragmentation entries
+    if alphabeta:
+        logLikelihoodDynesty(priorDynesty(np.full(ndim, 0.5), bounds, flags_dict), copy.copy(obs_data), \
+            flags_dict, fixed_values, timeout=600)
 
     # Master-only: do any setup that requires file I/O
     if (pool_MPI is None) or (pool_MPI.is_master()):
@@ -1731,6 +1807,10 @@ if __name__ == "__main__":
         "fireball which brightens by many magnitudes is fitted as well as the bright one. With a prior " \
         "file, add the parameter noise_lum_rel to it instead.")
 
+    arg_parser.add_argument('--alphabeta', action="store_true", \
+        help="Simulate with the alpha-beta closed forms of the ablation (MetSimErosionAlphaBeta) instead of " \
+        "the time steps of MetSim.")
+
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
 
@@ -1753,7 +1833,7 @@ if __name__ == "__main__":
         fit_lag_time_offset=cml_args.fit_lag_time_offset, \
         fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)), \
         sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera, \
-        lc_file=cml_args.lc, usg_input=cml_args.usg)
+        lc_file=cml_args.lc, usg_input=cml_args.usg, alphabeta=cml_args.alphabeta)
 
     # Take the priors from the manual fit
     if cml_args.metsim_json:

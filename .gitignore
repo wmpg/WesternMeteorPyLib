@@ -40,3 +40,7 @@ wmpl/Trajectory/Tests/**/*.pickle*
 
 # Local distributed-processing configuration (copy of wmpl/Trajectory/wmpl_remote.cfg.sample)
 wmpl_remote.cfg
+
+# Numba cache files
+*.nbi
+*.nbc

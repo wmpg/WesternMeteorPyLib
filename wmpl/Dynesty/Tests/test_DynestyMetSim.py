@@ -400,6 +400,90 @@ grain_mass_max,nan,fix
 
 
 
+def testLuminosityOfTheFramesTakesPartsOfSteps():
+    """ Check that the light of every frame is the mean over the part of every step which is in the frame, also
+        for frames which begin before the simulation or end after it, and NaN for frames outside of it.
+    """
+
+    # Steps of different lengths, and frames of two cameras across and beyond them
+    rng = np.random.default_rng(2)
+    dt = 0.001
+    t = np.cumsum(rng.uniform(0.5*dt, 1.5*dt, 2000))
+    lum = rng.uniform(1.0, 100.0, t.size)
+    t_frames = np.linspace(-0.1, t[-1] + 0.1, 400)
+    fps = np.where(np.arange(t_frames.size)%2, 25.0, 80.0)
+
+    new_lum, _ = DynestyMetSim.integrateLuminosity(t, t_frames, lum, dt, fps, 840.0)
+
+    # The same means from the energy radiated until the end of every step
+    edges = np.append(t[0] - dt, t)
+    energy = np.append(0, np.cumsum(lum*np.diff(edges)))
+    beg = np.maximum(t_frames - 1/fps, edges[0])
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ref = (np.interp(t_frames, edges, energy) - np.interp(beg, edges, energy))/(t_frames - beg)
+    ref[(t_frames <= edges[0]) | (beg >= edges[-1])] = np.nan
+
+    assert np.array_equal(np.isnan(new_lum), np.isnan(ref))
+    assert np.allclose(new_lum, ref, rtol=1e-9, atol=1e-9, equal_nan=True)
+
+
+
+def testRunsKeepTheirEngine(tmp_path):
+    """ Check that the engine of a run is read from its marker, that a run is not resumed with the other
+        engine, and that the observations select the engine and the time step.
+    """
+
+    dynesty_file = tmp_path/'event.dynesty'
+    marker_file = tmp_path/'event.dynesty.ground_frame'
+    dynesty_file.write_text("")
+    marker_text = "MetSim simulated relative to the ground\nFitted data: lum,lag\n"
+
+    for run_engine, line in [(False, ""), (True, DynestyMetSim.ALPHABETA_LINE + "\n")]:
+
+        marker_file.write_text(marker_text + line)
+        assert DynestyMetSim.readRunEngine(str(dynesty_file)) == run_engine
+
+        with pytest.raises(ValueError, match="alphabeta"):
+            DynestyMetSim.dynestyMainRun(str(dynesty_file), makeObs(alphabeta=(not run_engine)), \
+                [(1e4, 2e4)], {'v_init': []}, {})
+
+        # The marker is not changed
+        assert marker_file.read_text() == marker_text + line
+
+    # The observations select the engine of the simulations
+    with patch.object(Likelihood, 'runSimulationAlphaBeta', return_value='alphabeta'), \
+        patch.object(Likelihood, 'runSimulation', return_value='metsim'):
+
+        assert Likelihood.simulateConstants(None, makeObs(alphabeta=True)) == 'alphabeta'
+        assert Likelihood.simulateConstants(None, makeObs(alphabeta=False)) == 'metsim'
+        assert Likelihood.simulateConstants(None, makeObs()) == 'metsim'
+
+    # The time step of the engine is the spacing of its results
+    sim = SimpleNamespace(time_arr=np.array([0.001, 0.002, 0.003]), const=SimpleNamespace(dt=0.005))
+    assert np.isclose(Likelihood.simulationTimeStep(sim, makeObs(alphabeta=True)), 0.001)
+    assert Likelihood.simulationTimeStep(sim, makeObs()) == 0.005
+
+
+
+def testShapeChangeRangeOfTheAlphaBetaEngine():
+    """ Check that the shape change coefficient has to be between 0 and 2/3 with the alpha-beta engine. """
+
+    check = DynestyMetSim.checkShapeChangeCoeff
+
+    # Not given, fixed or sampled in the range
+    for value in (0.0, 0.3, 2/3.0, 0.6667):
+        check([], {}, {'shape_change_coeff': value})
+    check([], {}, {})
+    check([(0.0, 2/3.0)], {'shape_change_coeff': []}, {})
+
+    # Outside of it
+    with pytest.raises(ValueError, match="between"):
+        check([(0.0, 0.9)], {'shape_change_coeff': []}, {})
+    with pytest.raises(ValueError, match="between"):
+        check([], {}, {'shape_change_coeff': -0.1})
+
+
+
 def testWeightedHistogramMode():
     """ Check that the weighted histogram of normal samples peaks at their mean. """
 
@@ -423,6 +507,9 @@ if __name__ == "__main__":
     testPriorFileWithSpacesIsRead(pathlib.Path(tempfile.mkdtemp()))
     testShapeChangeIsReadFromThePriorFile(pathlib.Path(tempfile.mkdtemp()))
     testOldSyntheticDataHaveTheShapeKept(pathlib.Path(tempfile.mkdtemp()))
+    testLuminosityOfTheFramesTakesPartsOfSteps()
+    testRunsKeepTheirEngine(pathlib.Path(tempfile.mkdtemp()))
+    testShapeChangeRangeOfTheAlphaBetaEngine()
     testWeightedHistogramMode()
 
     print('All tests passed.')
