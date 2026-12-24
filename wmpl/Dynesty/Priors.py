@@ -14,6 +14,23 @@ FIT_DATA_NOISE = {'lum': 'noise_lum', 'lag': 'noise_lag'}
 
 
 
+def faintestLuminosity(luminosity):
+    """ Find the luminosity of the faintest point which is above zero.
+
+    Arguments:
+        luminosity: [ndarray] Luminosity of the light curve (W).
+
+    Return:
+        [float] Luminosity of the faintest point (W), NaN if there is none above zero.
+    """
+
+    luminosity = np.asarray(luminosity)
+    luminosity = luminosity[luminosity > 0]
+
+    return float(np.min(luminosity)) if len(luminosity) else np.nan
+
+
+
 def splitPriorLine(line):
     """ Split a line of a prior file at the commas, but not at the ones inside brackets or quotes.
 
@@ -209,6 +226,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
             "h_beg": h_beg, "h_end": h_end, "h_peak": h_peak,
             "v_0": v_0, "m_0": m_0, "zc_0": zc_0, "n_lag0": n_lag0, "n_lum0": n_lum0,
             "lum_max": float(np.max(object_meteor.luminosity)),
+            "lum_min": faintestLuminosity(object_meteor.luminosity),
             "np": np
         }
 
@@ -394,6 +412,7 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
         "flare_start_init": flare_start_init, "flare_start_end": flare_start_end,
         "v_0": v_0, "m_0": m_0, "zc_0": zc_0, "n_lag0": n_lag0, "n_lum0": n_lum0,
         "lum_max": float(np.max(object_meteor.luminosity)),
+        "lum_min": faintestLuminosity(object_meteor.luminosity),
         "np": np
     }
 

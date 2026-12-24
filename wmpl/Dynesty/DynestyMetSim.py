@@ -552,7 +552,7 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
 
 
 
-def runFromManualFit(metsim_json, input_dir, fit_params=None, **kwargs):
+def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, **kwargs):
     """ Run the sampler with the priors made around the values of a manual MetSim fit of the event. The prior
         files are saved in the output folder with the other files of the run.
 
@@ -563,6 +563,7 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, **kwargs):
     Keyword arguments:
         fit_params: [list of str] Parameters to fit, see FitPriors.priorsFromConstants. None by default, which
             fits the usual ones.
+        rel_noise: [bool] Fit also a noise relative to the luminosity. False by default.
         **kwargs: Other options of setupDirAndRunDynesty.
     """
 
@@ -570,7 +571,7 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, **kwargs):
     with tempfile.TemporaryDirectory() as temp_dir:
 
         prior_file, extraprior_file, manual_fit = writePriorsFromFit(metsim_json, temp_dir, \
-            fit_params=fit_params, usg_input=kwargs.get('usg_input', False))
+            fit_params=fit_params, usg_input=kwargs.get('usg_input', False), rel_noise=rel_noise)
 
         setupDirAndRunDynesty(input_dir, prior=prior_file, extraprior_file=extraprior_file, \
             manual_fit=manual_fit, **kwargs)
@@ -1725,6 +1726,11 @@ if __name__ == "__main__":
         "name of a fragmentation entry, e.g. EF0, takes all its parameters. The other parameters are fixed " \
         "to the manual fit.")
 
+    arg_parser.add_argument('--rel_noise', action="store_true", \
+        help="Fit also a noise relative to the luminosity with --metsim_json, so that the faint part of a " \
+        "fireball which brightens by many magnitudes is fitted as well as the bright one. With a prior " \
+        "file, add the parameter noise_lum_rel to it instead.")
+
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
 
@@ -1760,7 +1766,8 @@ if __name__ == "__main__":
             fit_params = [name.strip() for name in cml_args.fit_params.split(',')]
 
         try:
-            runFromManualFit(cml_args.metsim_json, cml_args.input_dir, fit_params=fit_params, **run_options)
+            runFromManualFit(cml_args.metsim_json, cml_args.input_dir, fit_params=fit_params, \
+                rel_noise=cml_args.rel_noise, **run_options)
         except FitPriorsError as e:
             sys.exit(str(e))
 
@@ -1768,6 +1775,10 @@ if __name__ == "__main__":
 
         if cml_args.fit_params is not None:
             arg_parser.error("--fit_params can only be used with --metsim_json.")
+
+        if cml_args.rel_noise:
+            arg_parser.error("--rel_noise can only be used with --metsim_json. Add noise_lum_rel to the " \
+                "prior file instead.")
 
         setupDirAndRunDynesty(cml_args.input_dir, prior=cml_args.prior, extraprior_file=cml_args.extraprior, \
             **run_options)

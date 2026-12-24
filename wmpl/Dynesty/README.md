@@ -19,6 +19,7 @@
   - [The Light Curve File](#the-light-curve-file)
   - [USG/CNEOS Fireballs](#usgcneos-fireballs)
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
+  - [Relative Noise of the Light Curve](#relative-noise-of-the-light-curve)
   - [Advanced Configuration](#advanced-configuration)
 - [Output Description](#output-description)
 - [Programmatic Data Access](#programmatic-data-access)
@@ -102,7 +103,7 @@ Which options are needed depends on the observations:
 | Other cameras, or a choice of stations | [`--camera`](#the-camera-file) |
 | Fireball with a separate light curve | [`--lc`](#the-light-curve-file) |
 | Fireball seen by US government sensors (CNEOS) | [`--usg`](#usgcneos-fireballs) with a manual fit or a prior file |
-| Fireball with a manual fit | [`--metsim_json`](#starting-from-a-manual-fit), and `--fit_params` if it has many fragments |
+| Fireball with a manual fit | [`--metsim_json`](#starting-from-a-manual-fit), [`--rel_noise`](#relative-noise-of-the-light-curve), and `--fit_params` if it has many fragments |
 | Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
 
 ### Basic Command
@@ -131,6 +132,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--extraprior` | Path to an `.extraprior` file for advanced tuning (e.g., dust release, erosion heights). |
 | `--metsim_json` | Path to a JSON file saved by the MetSim GUI. The priors are made around this manual fit, see [Starting from a Manual Fit](#starting-from-a-manual-fit). |
 | `--fit_params` | Parameters to fit with `--metsim_json`, separated by commas. |
+| `--rel_noise` | Fit also a [noise relative to the luminosity](#relative-noise-of-the-light-curve) with `--metsim_json`, for light curves which span many magnitudes. |
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
 | `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
@@ -236,9 +238,9 @@ Every sample of the parameters is run with the [MetSim ablation model](../Docs/M
 
 The light curves of USG/CNEOS fireballs are compared in time instead of in height, see [USG/CNEOS Fireballs](#usgcneos-fireballs).
 
-The noise of both parts is a normal distribution with one width for all points, `noise_lum` in W and `noise_lag` in m (for USG/CNEOS fireballs [there is also a relative noise](#usgcneos-fireballs)). Both are fitted together with the other parameters. This has some consequences:
+The noise of both parts is a normal distribution with one width for all points, `noise_lum` in W and `noise_lag` in m (a [relative noise](#relative-noise-of-the-light-curve) can be added, and USG/CNEOS fireballs always have one). Both are fitted together with the other parameters. This has some consequences:
 
-* The noise of the light curve is the same for the bright and the faint points. For a fireball which brightens by many magnitudes the brightest part decides the fit, and the faint beginning has almost no weight.
+* The noise of the light curve is the same for the bright and the faint points. For a fireball which brightens by many magnitudes the brightest part decides the fit, and the faint beginning has almost no weight. Use a [relative noise](#relative-noise-of-the-light-curve) for it.
 * A simulation which ends before the last observed point is rejected.
 * The uncertainties only include the noise of the observations. They do not include errors of the model, of the zero-magnitude power or of the luminous efficiency. The mass depends directly on the last two.
 
@@ -253,7 +255,7 @@ The `.prior` file defines the range and distribution of parameters for the simul
 `Variable_Name, Min/Sigma/Alpha, Max/Mean/Mode, Option`
 
 * Lines starting with `#` are comments.
-* Numpy functions (e.g., `np.pi`) are supported in expressions, and you can also reference observation-based helper variables in expressions: h_beg (begin height, default=max(height)), h_end (end height, default=min(height)), h_peak (peak luminosity height), plus v_0/m_0/zc_0 (initial speed/mass/zenith-angle guesses) and n_lag0/n_lum0 (initial noise guesses for lag/lum) and lum_max (peak observed luminosity, W). Expressions can have commas inside brackets, e.g. `np.maximum(n_lum0,10)`
+* Numpy functions (e.g., `np.pi`) are supported in expressions, and you can also reference observation-based helper variables in expressions: h_beg (begin height, default=max(height)), h_end (end height, default=min(height)), h_peak (peak luminosity height), plus v_0/m_0/zc_0 (initial speed/mass/zenith-angle guesses) and n_lag0/n_lum0 (initial noise guesses for lag/lum) and lum_max/lum_min (highest and lowest observed luminosity above zero, W). Expressions can have commas inside brackets, e.g. `np.maximum(n_lum0,10)`
 
 **Distribution Options:**
 * **(default)**: Uniform distribution between Min and Max.
@@ -416,6 +418,20 @@ A fireball with many fragmentation entries has too many parameters to fit all of
 The noise of the lag and the light curve is always fitted. The priors are saved in the output folder as a `.prior` and an `.extraprior` file with the name of the JSON file. To change the ranges, edit copies of them and use them with `--prior` and `--extraprior`.
 
 At the start the manual fit is compared with the observations. If a light curve was loaded into the GUI from a separate file, the same file has to be given with `--lc`. There is a warning if the light curves are different. An event is skipped if there is no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
+
+### Relative Noise of the Light Curve
+A light curve which spans many magnitudes should be fitted with a noise relative to the luminosity besides the constant one. The constant noise `noise_lum` (W) is then the noise of the faint points, and `noise_lum_rel` the noise of the bright ones, e.g. 0.1 for 10%, or about 0.1 mag. The difference to the simulation is computed in watts for the faint points and in magnitudes for the bright ones, [as for the USG/CNEOS fireballs](#usgcneos-fireballs), so every part of the light curve counts.
+
+With `--metsim_json`, add `--rel_noise`:
+```bash
+python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE" --rel_noise
+```
+With a prior file, use these lines in it, so that `noise_lum` can go down to the noise of the faintest points:
+```text
+noise_lum, lum_min/10, lum_max, log   # Constant noise [W]
+noise_lum_rel, 0.001, 1, log          # Relative noise
+```
+The gray band in the residuals of the luminosity shows both parts together. A `noise_lum_rel` above about 0.3 means that the simulation does not follow the light curve.
 
 ### Advanced Configuration
 For greater flexibility, use the `--extraprior` flag with a specialized file. This allows tuning of over 30 variables, including dust release and specific erosion height changes (useful for fireballs or to introduce a third fragmentation).

@@ -85,6 +85,12 @@ FRAGMENTATION_PARAMETERS = {
 #   does not follow all details of a fireball
 NOISE_LINES = ('noise_lag,n_lag0/3,n_lag0*100,log', 'noise_lum,n_lum0/3,np.maximum(n_lum0*100,lum_max),log')
 
+# Noise of the light curve of a fireball which brightens by many magnitudes, with a constant noise for the
+#   faint points, which can be well below the scatter of the bright ones, and a noise relative to the
+#   luminosity
+REL_NOISE_LINES = ('noise_lum,np.minimum(n_lum0/3,lum_min/10),np.maximum(n_lum0*100,lum_max),log', \
+    'noise_lum_rel,0.001,1,log')
+
 
 # The reported height of the peak of a USG light curve is not exact, 1 km is used as its standard deviation
 USG_PEAK_LINE = 'peak_height,1000,h_peak,norm'
@@ -383,7 +389,7 @@ def priorsFromConstants(const, fit_params=None):
 
 
 
-def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False):
+def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False, rel_noise=False):
     """ Write the prior and the extraprior file from a manual MetSim fit.
 
     Arguments:
@@ -395,6 +401,8 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False
             samples the usual ones.
         usg_input: [bool] The observations are a USG light curve, so the height of its peak is also sampled.
             False by default.
+        rel_noise: [bool] Sample also a noise relative to the luminosity, as for the USG light curves, where
+            it is always sampled. False by default.
 
     Return:
         prior_file, extraprior_file, sampled: [tuple] Paths to the files, and the values of the sampled
@@ -420,6 +428,10 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False
             "of the manual fit, so the simulations are slightly different.")
 
     prior_lines, extraprior_lines, sampled = priorsFromConstants(const, fit_params=fit_params)
+
+    if rel_noise and (not usg_input):
+        prior_lines = [line for line in prior_lines if not line.startswith('noise_lum,')]
+        prior_lines += list(REL_NOISE_LINES)
 
     if usg_input:
         prior_lines = [line for line in prior_lines if line not in NOISE_LINES]
