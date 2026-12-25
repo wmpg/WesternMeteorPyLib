@@ -9,7 +9,6 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import os
-import shutil
 
 import matplotlib
 matplotlib.use('Agg')
@@ -22,15 +21,9 @@ PYQT5_MISSING = missingModuleReason('PyQt5.QtWidgets')
 if PYQT5_MISSING is not None:
     pytest.skip(PYQT5_MISSING, allow_module_level=True)
 
-from PyQt5.QtWidgets import QApplication
+from wmpl.MetSim.GUI import loadConstants
+from wmpl.MetSim.Tests.ExampleGUI import qtApp, openGUI, saveModel
 
-from wmpl.MetSim.GUI import MetSimGUI, loadConstants, saveConstants
-from wmpl.MetSim.MetSimErosion import Constants
-
-
-# A solved trajectory shipped with the repository (2019-10-23)
-EXAMPLE_PICKLE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), \
-    "Dynesty", "examples", "20191023_091225", "20191023_091225_trajectory.pickle")
 
 # Model values which the shown digits of the input boxes round, in the units of the model
 MODEL_VALUES = {
@@ -75,42 +68,6 @@ MODEL_VALUES = {
 
 
 
-@pytest.fixture(scope='module')
-def qtApp():
-    """ Make the Qt application which the GUI needs, without a display. """
-
-    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-
-    return QApplication.instance() or QApplication([])
-
-
-
-def openGUI(dir_path, model_values):
-    """ Save the given model to a constants file next to the example trajectory and open it in the GUI.
-
-    Arguments:
-        dir_path: [str] Directory of the event.
-        model_values: [dict] Values of the constants, in the units of the model.
-
-    Return:
-        gui: [MetSimGUI object] The GUI with the loaded constants.
-    """
-
-    traj_path = os.path.join(dir_path, "event_trajectory.pickle")
-    shutil.copy(EXAMPLE_PICKLE, traj_path)
-
-    # Save the constants relative to the ground, so they are loaded unchanged
-    const = Constants()
-    const.v_rotation = 0.0
-    for key in model_values:
-        setattr(const, key, model_values[key])
-
-    saveConstants(const, dir_path, "event_sim_fit.json")
-
-    return MetSimGUI(traj_path, const_json_file=os.path.join(dir_path, "event_sim_fit.json"))
-
-
-
 def checkModel(const, model_values):
     """ Check that the constants have exactly the given values.
 
@@ -133,7 +90,7 @@ def testDisruptionErosionCoeffIsKept(qtApp, tmp_path):
     model_values = {'erosion_on': True, 'disruption_on': True, 'erosion_coeff': 0.25e-6, \
         'disruption_erosion_coeff': 0.75e-6, 'fragmentation_show_individual_lcs': False}
 
-    gui = openGUI(str(tmp_path), model_values)
+    gui = openGUI(str(tmp_path), saveModel(str(tmp_path), model_values))
 
     assert gui.checkBoxDisruptionErosionCoeff.isChecked()
     assert gui.disruption_different_erosion_coeff
@@ -153,7 +110,7 @@ def testRoundTripKeepsEveryConstant(qtApp, tmp_path):
         exactly, also those the boxes show rounded, and small values are shown with their digits.
     """
 
-    gui = openGUI(str(tmp_path), MODEL_VALUES)
+    gui = openGUI(str(tmp_path), saveModel(str(tmp_path), MODEL_VALUES))
     checkModel(gui.const, MODEL_VALUES)
 
     # Settings of the automated fit which the boxes show rounded
@@ -188,7 +145,7 @@ def testEditedBoxIsReadAsTyped(qtApp, tmp_path):
         keep their exact values.
     """
 
-    gui = openGUI(str(tmp_path), MODEL_VALUES)
+    gui = openGUI(str(tmp_path), saveModel(str(tmp_path), MODEL_VALUES))
 
     gui.inputErosionCoeff.setText("0.0004321")
     gui.inputCompressiveStrength.setText("0.25")
