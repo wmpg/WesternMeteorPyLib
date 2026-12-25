@@ -333,6 +333,46 @@ def stationFrameRates(stations, fps_stations):
 
 
 
+def pointsFrameRates(points_list, frame_rates=None):
+    """ Choose the frame rates of the stations. The rates which are not given are computed from the times
+        between the points, which is only correct if the meteor was measured on every frame.
+
+    Arguments:
+        points_list: [list of VisiblePoints objects] Points of the light curves and of the lengths.
+
+    Keyword arguments:
+        frame_rates: [dict] Given frames per second of the stations, by the key() of their points. None by
+            default.
+
+    Return:
+        [dict] Frames per second of all stations, by the key() of their points. NaN if a station has only one
+            time.
+    """
+
+    keys = set([points.key() for points in points_list])
+
+    frame_rates = dict(frame_rates or {})
+    for key, fps in frame_rates.items():
+        if key not in keys:
+            raise ValueError("There are no points of the station {} for its frame rate".format(key))
+        if not (np.isfinite(fps) and (fps > 0)):
+            raise ValueError("The frame rate of the station {} is not above zero".format(key))
+
+    n_times = {}
+    for points in points_list:
+
+        times = np.array(points.time_data, dtype=float)
+        times = times[np.isfinite(times)]
+
+        # Take the light curve or the lengths, whichever has more points
+        if (points.key() not in frame_rates) or (len(times) > n_times.get(points.key(), np.inf)):
+            frame_rates[points.key()] = float(medianFrameRate(times, np.zeros(len(times))))
+            n_times[points.key()] = len(times)
+
+    return frame_rates
+
+
+
 def fireballAboveNoise(luminosity, noise_floor):
     """ Find the part of a light curve where the fireball is above the noise. All points between its beginning
         and end are taken, so that faint parts between the flares are kept.
@@ -469,31 +509,9 @@ class ObservationData:
             if len([key for key in keys if key[1] == station_id]) > 1:
                 names[(source, station_id, number)] = "{:s} ({:s} {:d})".format(station_id, source, number)
 
-
-        ### Frame rates ###
-
-        frame_rates = dict(frame_rates or {})
-        for key, fps in frame_rates.items():
-            if key not in keys:
-                raise ValueError("There are no points of the station {} for its frame rate".format(key))
-            if not (np.isfinite(fps) and (fps > 0)):
-                raise ValueError("The frame rate of the station {} is not above zero".format(key))
-
-        # Compute the other rates from all points of the station, also the ones outside of the height window
-        n_times = {}
-        for points in list(lum_points) + list(lag_points):
-
-            times = np.array(points.time_data, dtype=float)
-            times = times[np.isfinite(times)]
-
-            # Take the light curve or the lengths, whichever has more points
-            if (points.key() not in frame_rates) or (len(times) > n_times.get(points.key(), np.inf)):
-                frame_rates[points.key()] = float(medianFrameRate(times, np.zeros(len(times))))
-                n_times[points.key()] = len(times)
-
+        # Compute the missing frame rates from all points, also the ones outside of the height window
+        frame_rates = pointsFrameRates(list(lum_points) + list(lag_points), frame_rates=frame_rates)
         obs.frame_rates = [(key, float(frame_rates[key])) for key in sorted(keys)]
-
-        ### ###
 
 
         def _combine(points_list, value_name):

@@ -88,7 +88,7 @@ WMPL works without these packages, they are only needed for these fits. If only 
 
 ### Step by Step: from a Manual Fit to the Uncertainties
 1. Fit the meteor by hand in the MetSim GUI until the simulation is close to the observations, and save the fit (see [the guide of the GUI](../Docs/MetSimGUI.md)). Without a manual fit, start from one of the prior files in `wmpl/Dynesty/priors` with `--prior`.
-   A rough manual fit is enough if you improve it with a [quick fit](#quick-fit).
+   A rough manual fit is enough if you improve it with a [quick fit](#quick-fit), e.g. in the fit window of the GUI.
 2. Check that everything is loaded correctly, without starting the fit:
     ```
     python -m wmpl.Dynesty.DynestyMetSim event_trajectory.pickle --output_dir results --metsim_json event_sim_fit.json --lc light_curve.csv -plot
@@ -117,6 +117,8 @@ Which options are needed depends on the observations:
 
 ### Quick Fit
 The quick fit improves a manual fit saved by the MetSim GUI in seconds to a few minutes. It finds the most likely values of the parameters you choose, e.g. the mass and the speed, or one fragment while everything else stays fixed. It gives **no uncertainties**, so it does not replace the nested sampling, but it saves the work of the last small changes by hand and gives the nested sampling a good start. It needs neither nautilus nor dynesty.
+
+The easiest way to use it is the [fit window of the MetSim GUI](../Docs/MetSimGUI.md#fitting-parameters-in-the-fit-window), where you tick the parameters and see the result in the plots before you accept it. It can also be run on a saved fit:
 
 ```
 python -m wmpl.Dynesty.QuickFit event_trajectory.pickle --metsim_json event_sim_fit.json --lc light_curve.csv --fit_params m_init,v_init,EF0

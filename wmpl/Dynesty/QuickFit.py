@@ -18,17 +18,19 @@ from concurrent.futures.process import BrokenProcessPool
 import numpy as np
 import scipy.optimize
 
-from wmpl.Dynesty.FitPriors import V_KILL_MAX, loadManualFitFile
+from wmpl.Dynesty.FitPriors import V_KILL_MAX, fragmentationEntryNames, loadManualFitFile, parameterRanges, \
+    priorRange
 from wmpl.Dynesty.FitProblem import REL_NOISE_MAG_RANGE, makeFitProblem
 from wmpl.Dynesty.Likelihood import finalMassDistances, lagResiduals, leadingFragmentDescent, \
     limitResidual, logLikelihoodFinalMass, logLikelihoodLag, logLikelihoodLum, logLikelihoodLumPoints, \
-    simulatedLengthsDynesty, simulatedLuminosity, simulateSampleDynesty
+    simulatedLengthsDynesty, simulatedLuminosity, simulateSampleDynesty, splitFragmentationName
 from wmpl.Dynesty.Priors import parseFitData
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.Met import loadMet
-from wmpl.MetSim.GUI import ECSVObservations, LightCurveContainer, MetObservations, saveConstants, \
-    setEventAtmosphere
-from wmpl.MetSim.MetSimErosion import loadedConstantsRelativeToGround, runSimulation
+from wmpl.MetSim.GUI import ECSVObservations, LightCurveContainer, MetObservations, copyConstants, \
+    saveConstants, setEventAtmosphere, sortedFragmentationEntries
+from wmpl.MetSim.MetSimErosion import constantsRelativeToGround, constantsToInertial, \
+    loadedConstantsRelativeToGround, runSimulation
 from wmpl.MetSim.VisiblePoints import visibleLengths, visibleLightCurves
 from wmpl.Utils.AtmosphereDensity import addAtmosphereArguments, setAtmosphere
 from wmpl.Utils.Math import RMSD, boundedLeastSquaresStep, scaleByNoise
@@ -1253,6 +1255,30 @@ def makeFitPool(n_processes):
 
 
 
+def endFitPool(pool):
+    """ End the processes of a pool at once, without waiting for the simulations which are still running. The
+        fit which uses the pool has to be stopped first.
+
+    Arguments:
+        pool: [ProcessPoolExecutor object] The pool, see makeFitPool.
+    """
+
+    # Take the processes before the shutdown, which forgets them
+    processes, call_queue = list((pool._processes or {}).values()), pool._call_queue
+
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    for process in processes:
+        process.terminate()
+    for process in processes:
+        process.join()
+
+    # End the thread which sends the simulations, as it would wait forever for the ended processes
+    if call_queue is not None:
+        call_queue._reader.close()
+
+
+
 def loadManualFit(traj_pickle, metsim_json, ecsv_files=None, met_file=None, lc_file=None, refit_atm=False):
     """ Load a fit saved by the MetSim GUI and the points it is compared with, in the same way as the GUI.
 
@@ -1348,6 +1374,68 @@ def frameRatesTable(problem):
 
 
 
+def parameterLimits(const):
+    """ Take the limits between which the parameters of a manual fit are fitted if no other ranges are
+        chosen.
+
+    Arguments:
+        const: [Constants object] Constants of the manual fit relative to the ground, with their v_rotation.
+
+    Return:
+        [dict] Value of the manual fit and the lowest and the highest value of every parameter which can be
+            fitted, by its name. The limits are None if a range has to be chosen, as the value is zero.
+    """
+
+    # Number the fragmentation entries in the same way as for the fit
+    const = copyConstants(const)
+    const.fragmentation_entries = sortedFragmentationEntries(const.fragmentation_entries)
+    entries = dict(zip(fragmentationEntryNames(const.fragmentation_entries), const.fragmentation_entries))
+
+    # The speed and the zenith angle are fitted in the inertial frame
+    const_inertial = constantsToInertial(copy.copy(const))
+
+    limits = {}
+    for full_name, value_range in parameterRanges(const).items():
+
+        name, entry_suffix = splitFragmentationName(full_name)
+        value = getattr(entries[entry_suffix[1:]] if entry_suffix else const, name)
+
+        if value_range[0] == 'norm':
+
+            limits[full_name] = [value]
+            for sign in (-1, 1):
+                const_limit = copy.copy(const_inertial)
+                setattr(const_limit, name, getattr(const_inertial, name) \
+                    + sign*NORMAL_PRIOR_LIMIT*value_range[1])
+                constantsRelativeToGround(const_limit, getattr(const, 'v_rotation', 0.0))
+                limits[full_name].append(getattr(const_limit, name))
+
+        else:
+            limits[full_name] = [value] + list((priorRange(value, value_range) or (None, None))[:2])
+
+    return {name: tuple(values) for name, values in limits.items()}
+
+
+
+def valuesRelativeToGround(problem, values, const):
+    """ Convert the speed and the zenith angle of a fit from the inertial frame.
+
+    Arguments:
+        problem: [FitProblem object] The problem.
+        values: [dict] Values of the parameters, e.g. the ones of the result.
+        const: [Constants object] Constants of the manual fit.
+
+    Return:
+        [dict] The values, with the speed and the zenith angle relative to the ground as in the GUI.
+    """
+
+    const_ground = problem.fittedConstants(values, const)
+
+    return {name: getattr(const_ground, name) if name in ('v_init', 'zenith_angle') else value \
+        for name, value in values.items()}
+
+
+
 def fitTable(problem, result, const):
     """ Make a table of the parameters and the residuals before and after the fit.
 
@@ -1365,12 +1453,7 @@ def fitTable(problem, result, const):
         {name: result.values[name] for name in result.limits}]
     columns += [{name: limits[i] for name, limits in result.limits.items()} for i in (0, 1)]
 
-    # Convert the values from the inertial frame
-    for column in columns:
-        const_ground = problem.fittedConstants(column, const)
-        for name in ('v_init', 'zenith_angle'):
-            if name in column:
-                column[name] = getattr(const_ground, name)
+    columns = [valuesRelativeToGround(problem, column, const) for column in columns]
 
     row = "{:<28s} {:>12s} {:>12s} {:>12s} {:>12s}  {:s}"
     lines = [row.format("Parameter", "Before", "After", "Lowest", "Highest", "").rstrip()]

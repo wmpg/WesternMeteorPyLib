@@ -363,6 +363,42 @@ def mainRanges(const):
 
 
 
+def parameterRanges(const):
+    """ Choose the ranges of all parameters of the manual fit which can be fitted, also the ones of the
+        fragmentation entries.
+
+    Arguments:
+        const: [Constants object] Constants of the manual fit.
+
+    Return:
+        [dict] Range of every parameter, see MAIN_RANGES, by the names of the parameters, e.g. rho or
+            height_EF0.
+    """
+
+    ranges = mainRanges(const)
+
+    entries = const.fragmentation_entries if const.fragmentation_on else []
+    for entry, entry_name, height_range in zip(entries, fragmentationEntryNames(entries), \
+        fragmentationHeightRanges(entries)):
+
+        ranges["height_{:s}".format(entry_name)] = height_range
+
+        for name in FRAGMENTATION_PARAMETERS[entry.frag_type]:
+
+            # Skip the values which the entry does not change
+            if (name not in FRAGMENTATION_RANGES) or (getattr(entry, name) is None):
+                continue
+
+            # An entry which takes all of the mass ends the fragment
+            if (name == 'mass_percent') and (entry.mass_percent == 100):
+                continue
+
+            ranges["{:s}_{:s}".format(name, entry_name)] = FRAGMENTATION_RANGES[name]
+
+    return ranges
+
+
+
 def isChosen(name, entry_name, fit_params):
     """ Check if a parameter is sampled.
 
@@ -417,7 +453,7 @@ def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False
         const.fragmentation_entries = []
 
     tied_parameters = tiedParameters(const)
-    main_ranges = mainRanges(const)
+    value_ranges = parameterRanges(const)
 
     if not keep_settings:
 
@@ -430,18 +466,18 @@ def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False
 
         # Only tie the parameters which are used
         tied_parameters = {name: tied_name for name, tied_name in tied_parameters.items() \
-            if (name in main_ranges) or (name not in TIED_PARAMETERS)}
+            if (name in value_ranges) or (name not in TIED_PARAMETERS)}
 
     sampled = {}
     available = []
 
-    def _priorLine(name, value, value_range, entry_name=""):
+    def _priorLine(name, value, entry_name=""):
 
         full_name = "{:s}_{:s}".format(name, entry_name) if entry_name else name
+        value_range = value_ranges.get(full_name)
         tied = (full_name in tied_parameters) and (full_name not in (fit_params or []))
 
-        limits = None
-        if (value_range is not None) and (value is not None):
+        if value_range is not None:
             limits = priorRange(value, value_range)
 
             # A range can also be chosen for a value of zero
@@ -469,15 +505,20 @@ def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False
 
     # A density which decreases at the second height would be rejected if both densities are sampled
     if hasErosionChange(const) and (const.erosion_rho_change < const.rho) and isChosen('rho', "", fit_params):
+
+        if 'erosion_rho_change' in (fit_params or []):
+            raise FitPriorsError("erosion_rho_change is lower than rho in the manual fit, so they cannot " \
+                "be fitted together")
+
         print("NOTE: erosion_rho_change is fixed, as it is lower than rho in the manual fit. To fit it, do " \
             "not fit rho.")
-        main_ranges.pop('erosion_rho_change')
+        value_ranges.pop('erosion_rho_change')
         chosen_ranges.pop('erosion_rho_change', None)
 
     prior_lines = []
     for all_ranges in (MAIN_RANGES, EROSION_RANGES, EROSION_CHANGE_RANGES, DISRUPTION_RANGES):
         for name in all_ranges:
-            prior_lines.append(_priorLine(name, getattr(const, name), main_ranges.get(name)))
+            prior_lines.append(_priorLine(name, getattr(const, name)))
 
     prior_lines += [fixedPriorLine(name, getattr(const, name)) for name in FIT_SETTINGS]
     if keep_settings:
@@ -493,20 +534,11 @@ def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False
     extraprior_lines = []
     entries = const.fragmentation_entries
     entry_names = fragmentationEntryNames(entries)
-    for entry, entry_name, height_range in zip(entries, entry_names, fragmentationHeightRanges(entries)):
+    for entry, entry_name in zip(entries, entry_names):
 
         extraprior_lines += ["", "# {:s}".format(entry_name), "- {:s}".format(entry.frag_type)]
-        extraprior_lines.append(_priorLine('height', entry.height, height_range, entry_name))
-
-        for name in FRAGMENTATION_PARAMETERS[entry.frag_type]:
-
-            value_range = FRAGMENTATION_RANGES.get(name)
-
-            # An entry which takes all of the mass ends the fragment
-            if (name == 'mass_percent') and (entry.mass_percent == 100):
-                value_range = None
-
-            extraprior_lines.append(_priorLine(name, getattr(entry, name), value_range, entry_name))
+        for name in ('height', ) + FRAGMENTATION_PARAMETERS[entry.frag_type]:
+            extraprior_lines.append(_priorLine(name, getattr(entry, name), entry_name))
 
         # Write the names of the fragments and the direction only if they are used
         for name in ('name', 'parent', 'upward_only'):

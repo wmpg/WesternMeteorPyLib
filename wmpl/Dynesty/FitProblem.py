@@ -245,6 +245,31 @@ def makeFitProblem(const, lum_points, lag_points, height_ref, fit_params=None, r
 
 
 
+def simulationDifferences(sim_results, sim_results_ref):
+    """ Compare two simulations.
+
+    Arguments:
+        sim_results: [SimulationResults object] The simulation.
+        sim_results_ref: [SimulationResults object] The simulation to compare it to.
+
+    Return:
+        [list of str] Empty if the simulations are identical. Otherwise the constants which are different, or
+            if there are none the arrays of the simulation which are different.
+    """
+
+    arrays = [name for name in COMPARED_ARRAYS if not np.array_equal(getattr(sim_results, name), \
+        getattr(sim_results_ref, name), equal_nan=True)]
+    if not arrays:
+        return []
+
+    # Skip the values which are only in some files, e.g. the noise of a fit
+    names = list(vars(Constants())) + ['v_rotation']
+
+    return [name for name in changedConstants(sim_results.const, sim_results_ref.const) if name in names] \
+        or arrays
+
+
+
 def checkSameSimulation(problem, sim_results):
     """ Check that the simulation at the start values of a problem is the one of the manual fit.
 
@@ -253,21 +278,10 @@ def checkSameSimulation(problem, sim_results):
         sim_results: [SimulationResults object] Simulation of the manual fit.
 
     Return:
-        [list of str] Empty if the simulations are identical. Otherwise the constants which are different, or
-            if there are none the arrays of the simulation which are different.
+        [list of str] Differences, see simulationDifferences. Empty if the simulations are identical.
     """
 
-    start = problem.simulate()
-
-    arrays = [name for name in COMPARED_ARRAYS if not np.array_equal(getattr(sim_results, name), \
-        getattr(start, name), equal_nan=True)]
-    if not arrays:
-        return []
-
-    # Skip the values which are only in some files, e.g. the noise of a fit
-    names = list(vars(Constants())) + ['v_rotation']
-
-    return [name for name in changedConstants(sim_results.const, start.const) if name in names] or arrays
+    return simulationDifferences(sim_results, problem.simulate())
 
 
 
