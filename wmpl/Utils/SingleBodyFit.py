@@ -96,8 +96,8 @@ SINGLE_BODY_MAX_LATE_PROB = 0.25
 SINGLE_BODY_FEW_POINTS = 25
 
 # Standard deviation of ln K above which the mass is not determined, as it is then uncertain by more than a
-#   factor of 20 (1 sigma)
-SINGLE_BODY_LOG_K_STD_MAX = 1.0
+#   factor of 400 (1 sigma)
+SINGLE_BODY_LOG_K_STD_MAX = 2.0
 
 # Time over which the speeds are averaged for plotting (s)
 SINGLE_BODY_SPEED_TIME = 0.25
