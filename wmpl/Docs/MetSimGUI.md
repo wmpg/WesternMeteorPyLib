@@ -16,6 +16,7 @@ computes is explained in [the MetSim ablation model](MetSim.md).
   - [Light curve file](#light-curve-file)
   - [USG/CNEOS input file](#usgcneos-input-file)
 - [Making the fit](#making-the-fit)
+  - [Fitting parameters in the fit window](#fitting-parameters-in-the-fit-window)
   - [Fragmentation file](#fragmentation-file)
   - [Stations used in the fits](#stations-used-in-the-fits)
   - [Going back to an earlier solution](#going-back-to-an-earlier-solution)
@@ -139,8 +140,83 @@ As the file is run as Python code, only open files you trust.
    of its entries are listed in [Fragmentation entries](MetSim.md#fragmentation-entries).
    The erosion and the fragmentation happen exactly at the given heights, so also small changes of a height
    change the simulation.
-4. `Auto fit refinement` improves a fit which is already close. It finds the best values, but not their
-   uncertainties.
+4. Click `Fit window` when the simulation is close to the observations. The window finds the best values of the
+   parameters you choose, see [below](#fitting-parameters-in-the-fit-window). It gives no uncertainties.
+5. `Auto fit refinement` is the older fit of all parameters at the same time.
+
+### Fitting parameters in the fit window
+
+The fit window finds the values of a few parameters with which the simulation follows the observed points best,
+while all other parameters stay fixed. It uses the [quick fit](../Dynesty/README.md#quick-fit), where you can read
+how it works and how well. You can use the GUI while a fit is running.
+
+![Fit window after a fit, with the result in the plots](figures/MetSimGUI_fit_window.png)
+
+*The Winchcombe fireball, starting from a rough fit with a too low mass and one fragment released too high (grey).
+The magenta lines are the result after 63 simulations (44 s), which was not accepted yet. The mass of 12.6 kg is close
+to the 12.5 kg of the careful manual fit.*
+
+1. **Simulate a rough fit by hand**, and leave out bad stations with `Stations`.
+2. **Click `Fit window`.** The mass and the speed are ticked at first.
+3. **Choose the parameters.** Fit the mass and the speed first, then a few others such as the ablation coefficient
+   or the start of the erosion, and the heights of the fragments at the end. A tick at a group chooses all of its
+   parameters. To fit one fragment, select its row and click `This fragment only`.
+4. **Click `Fit`.** Values which you typed in the GUI are simulated first. The number of simulations and the best
+   values so far are updated during the fit, which takes seconds to a few minutes. `Stop` ends the fit and keeps
+   the best values so far.
+5. **Look at the result in the plots of the GUI.** It is the magenta line called `Fit, not accepted`. The solution
+   in the GUI is not changed yet.
+6. **Click `Accept` or `Revert`.** `Accept` takes the result into the GUI and adds it to the
+   [history](#going-back-to-an-earlier-solution). `Revert` goes back to the solution from before the fit, and it
+   also works after `Accept`. `Fit again` starts another fit from the result.
+7. **Save the fit** with `Save fit parameters`.
+
+**The table of the parameters:**
+
+- The values have the units of the GUI. The fragmentation entries are numbered from the highest one, separately for
+  every type, e.g. `EF0`. They have the same names in the [nested sampling](../Dynesty/README.md).
+- `Now` is the value from which the fit starts. Move the mouse over it to see all digits, or over the name to see the
+  name in the saved file.
+- `Lowest` and `Highest` are the limits of the result. The default ones are those of the nested sampling. Click twice
+  to type another limit, which is then bold. Delete the text to get the default one back. A range which cannot be
+  used is pink, and the reason is given below the table.
+- A result at a limit is **red**. Better values can be outside of the range, so click `Fit again`. It makes new
+  ranges around the result, also in place of a typed limit which was reached. If a value moves to the limit again
+  and again, the observations probably do not tell its value, or another parameter is wrong.
+- A parameter with `(equal)` has the same value as another one, e.g. the ablation coefficient after the erosion
+  change, and it changes together with it. Tick it only if it should get its own value.
+- The zenith angle can change a little, e.g. by 0.01 deg, although it is not fitted. The angle before the
+  effect of the rotation of the Earth is kept, and the one relative to the ground depends on the speed.
+
+**The fitted points:**
+
+- Choose the light curve, the lag or both. Fit only the lag if the magnitudes cannot be trusted.
+- The points of the [chosen stations](#stations-used-in-the-fits) are used. `Lowest height` and `Highest height` leave
+  out the points below and above them.
+- `Frames/s` is needed because the simulated light is averaged over every frame. The rate is computed from the times
+  of the points, so **type it if not every frame was measured**.
+
+**What you should know:**
+
+- **A fit cannot tell you that the model is wrong.** If the RMS stays much larger than the errors of the points, an
+  entry is missing or a fixed parameter is wrong.
+- **There can be a better fit which was not found.** Start again from other values, especially if you fit heights.
+- The best values are the ones with the highest likelihood of the light curve and the lag together, so one of the two
+  can fit less well than before.
+- **If the fit does not start**, the message says why. This happens if no simulation in the ranges covers all points.
+- **`h_kill` and `v_kill` are lowered by the fit** if they would end the simulation above the last point or close to
+  it. The message tells you, and `Accept` takes the lower values into the GUI, too. The name of the solution in the
+  history says so.
+- **There is a warning with the names of the stations whose light curves do not follow the simulation**, for example
+  as their magnitudes were not measured. Leave them out with `Stations`, or fit only the lag.
+- If you change parameters, stations or points after the start of a fit, `Accept` tells you what was changed and asks
+  you first, as the result belongs to the old ones.
+- Closing the window stops a running fit without a result. A finished result which was not accepted is shown again
+  when you open the window again.
+- `Processes` is the number of simulations which run at the same time. The processes are started with the first fit
+  and are used again by the next ones, so the first fit takes a few seconds longer.
+- Fireballs seen by US government sensors (`--usg`) cannot be fitted here, as the heights of their points are not
+  measured. Use the [nested sampling](../Dynesty/README.md#usgcneos-fireballs).
 
 ### Fragmentation file
 
@@ -150,7 +226,7 @@ do not change its line. If you change anything in a line, all values of that lin
 
 ### Stations used in the fits
 
-`Auto fit refinement` and `Fit time offset t0` use the points which are shown in the plots:
+The fit window, `Auto fit refinement` and `Fit time offset t0` use the points which are shown in the plots:
 
 - **Light curve:** the magnitudes of all files, or those of the separate light curve instead of the ones in the
   trajectory file if it is given with `--lc`. Magnitudes of +8 and fainter in the trajectory file are not used, as
@@ -232,7 +308,16 @@ The files are saved in the folder of the trajectory:
 
 ## From the manual fit to the uncertainties
 
-A manual fit gives one solution, but not how well the parameters are known. Start a
+A rough manual fit can be improved in seconds to a few minutes in the
+[fit window](#fitting-parameters-in-the-fit-window). The same [quick fit](../Dynesty/README.md#quick-fit) can also be
+run on a saved fit without the GUI. It writes a new JSON file, which is opened with `--load`:
+
+```
+python -m wmpl.Dynesty.QuickFit 20240313_080411_trajectory.pickle --metsim_json 20240313_080411_sim_fit.json \
+    --lc light_curve.csv --fit_params m_init,v_init
+```
+
+A fit gives one solution, but not how well the parameters are known. Start a
 [nested-sampling fit](../Dynesty/README.md#step-by-step-from-a-manual-fit-to-the-uncertainties) from the saved
 JSON file:
 

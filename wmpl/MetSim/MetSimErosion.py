@@ -33,7 +33,7 @@ from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, \
 
 ### DEFINE CONSTANTS
 
-# Earth acceleration in m/s^2 on the surface
+# Earth acceleration in m/s^2 on the surface, the default of the constants
 G0 = 9.81
 
 ###
@@ -88,6 +88,9 @@ class Constants(object):
         
         # Radius of the Earth (m)
         self.r_earth = 6_371_008.7714
+
+        # Gravity at the surface (m/s^2), to be changed with the radius and the atmosphere for another planet
+        self.g0 = G0
 
         self.total_fragments = 0
 
@@ -1491,8 +1494,11 @@ def splitTimeStep(ablate_step, fragments, const, atm_table, dens_co):
 
     time_end = const.total_time + const.dt
 
+    # Use the gravity of the Earth for constants saved without it
+    g0 = getattr(const, 'g0', G0)
+
     # Take the whole step if no fragment passes such a height, as in most steps
-    dt = timeStepToNextHeight(fragments, const, const.dt, fragmented_entry_ids, atm_table, dens_co, G0)
+    dt = timeStepToNextHeight(fragments, const, const.dt, fragmented_entry_ids, atm_table, dens_co, g0)
     if dt == const.dt:
         const.total_time = time_end
         return ablate_step(fragments, dt, time_end, fragmented_entry_ids)
@@ -1512,7 +1518,7 @@ def splitTimeStep(ablate_step, fragments, const, atm_table, dens_co):
             break
 
         # End the next part at the next height at which a fragment changes
-        dt = timeStepToNextHeight(fragments, const, dt_left, fragmented_entry_ids, atm_table, dens_co, G0)
+        dt = timeStepToNextHeight(fragments, const, dt_left, fragmented_entry_ids, atm_table, dens_co, g0)
 
     const.total_time = time_end
 

@@ -8,6 +8,7 @@
 - [Installation & Setup](#installation--setup)
 - [Usage](#usage)
   - [Step by Step: from a Manual Fit to the Uncertainties](#step-by-step-from-a-manual-fit-to-the-uncertainties)
+  - [Quick Fit](#quick-fit)
   - [Basic Command](#basic-command)
   - [Monitoring Progress](#monitoring-progress)
   - [Resuming Runs](#resuming-runs)
@@ -51,6 +52,8 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 | `Cameras.py` | `.camera` files, which choose the stations and their settings |
 | `Priors.py` | `.prior` and `.extraprior` files, prior transform |
 | `FitPriors.py` | Prior files made from a manual MetSim fit |
+| `FitProblem.py` | Observations, priors and start values of a fit made from the MetSim GUI |
+| `QuickFit.py` | [Quick fit](#quick-fit), which improves a manual fit without the nested sampling |
 | `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
 | `Nautilus.py` | Run and results of the nautilus sampler |
 | `Results.py` | Results restored from the backup file |
@@ -85,6 +88,7 @@ WMPL works without these packages, they are only needed for these fits. If only 
 
 ### Step by Step: from a Manual Fit to the Uncertainties
 1. Fit the meteor by hand in the MetSim GUI until the simulation is close to the observations, and save the fit (see [the guide of the GUI](../Docs/MetSimGUI.md)). Without a manual fit, start from one of the prior files in `wmpl/Dynesty/priors` with `--prior`.
+   A rough manual fit is enough if you improve it with a [quick fit](#quick-fit), e.g. in the fit window of the GUI.
 2. Check that everything is loaded correctly, without starting the fit:
     ```
     python -m wmpl.Dynesty.DynestyMetSim event_trajectory.pickle --output_dir results --metsim_json event_sim_fit.json --lc light_curve.csv -plot
@@ -110,6 +114,105 @@ Which options are needed depends on the observations:
 | CAMO meteor with a measured wake | [`--wake`](#the-wake) |
 | Meteorite fall, or a light curve with an uncertain calibration | [`--final_mass`, `--mag_offset`](#recovered-mass-and-calibration-error) |
 | Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
+
+### Quick Fit
+The quick fit improves a manual fit saved by the MetSim GUI in seconds to a few minutes. It finds the most likely values of the parameters you choose, e.g. the mass and the speed, or one fragment while everything else stays fixed. It gives **no uncertainties**, so it does not replace the nested sampling, but it saves the work of the last small changes by hand and gives the nested sampling a good start. It needs neither nautilus nor dynesty.
+
+The easiest way to use it is the [fit window of the MetSim GUI](../Docs/MetSimGUI.md#fitting-parameters-in-the-fit-window), where you tick the parameters and see the result in the plots before you accept it. It can also be run on a saved fit:
+
+```
+python -m wmpl.Dynesty.QuickFit event_trajectory.pickle --metsim_json event_sim_fit.json --lc light_curve.csv --fit_params m_init,v_init,EF0
+```
+
+The improved fit is saved next to the manual one as `event_sim_fit_quick.json`, or with the next free number. No existing file is ever replaced, and nothing is saved if no better values were found. Open the new file in the GUI with `--load`, or give it to the nested sampling with `--metsim_json`.
+
+![Quick fit of a simulated fireball](../Docs/figures/Dynesty_quick_fit.png)
+
+*A simulated fireball seen by three stations, with a noise of 0.1 mag and 32 m. The mass, the speed and the height, mass and erosion coefficient of its four fragmentation entries are wrong in the manual fit. The quick fit of these 13 parameters took 223 simulations and reduced the RMS from 0.34 to 0.10 mag and from 155 to 30 m. In the right panel the points of the quick fit have the colors of the stations.*
+
+A table compares the manual and the improved fit. The speed and the zenith angle are relative to the ground, as in the GUI, and all values have the units of the JSON file:
+
+```
+Parameter                          Before        After       Lowest      Highest
+v_init                            25291.8      25531.3      23791.8      26791.8
+m_init                           0.488222     0.492165    0.0976444      2.44111
+height_EF0                        65539.2      65503.6      64496.6      68539.2
+mass_percent_EF0                  21.4667      26.6189      10.7334      42.9334
+erosion_coeff_EF0             1.24176e-06  5.05953e-07  1.24176e-07  1.24176e-05
+height_EF1                        63453.9      63233.9      60453.9      64496.6
+mass_percent_EF1                  25.3833      28.0684      12.6917      50.7667
+erosion_coeff_EF1             1.13839e-07  8.82746e-08  1.13839e-08  1.13839e-06
+height_F0                           55116      54661.2      53736.1        58116
+mass_percent_F0                   4.59307        7.205      2.29654      9.18614
+height_EF2                        52356.3      51860.8      49356.3      53736.1
+mass_percent_EF2                  26.7387       18.148      13.3694      53.4774
+erosion_coeff_EF2             1.14965e-07  7.39502e-08  1.14965e-08  1.14965e-06
+
+RMS of the light curve (mag)       0.3402      0.09584
+RMS of the lag (m)                  155.4        30.13
+Log-likelihood                    -4761.5      -3994.8
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--fit_params` | Fitted parameters or fragmentation entries, separated by commas, with the same names and ranges as [for the nested sampling](#starting-from-a-manual-fit). |
+| `--output_dir` | Folder of the improved fit, by default the one of the manual fit. |
+| `--lc`, `--ecsv`, `--met` | Additional observations, as in the MetSim GUI. Give the same ones as for the manual fit. |
+| `--fit_data` | `lum`, `lag` or both (the default). |
+| `--height_window` | Lowest and highest height of the fitted points (km). |
+| `--fps` | Frames per second of the stations, e.g. `XX0001:30`. The simulated light is averaged over the frames. By default the rate is computed from the times of the points, so it **has to be given if only every n-th frame was measured**. The used rates are printed at the start, so check them. |
+| `--rel_noise` | Fit also a [noise relative to the luminosity](#relative-noise-of-the-light-curve). This is the default if the light curve covers more than 4 magnitudes. |
+| `--pick_pos` | Pick position in the frame, 0.5 (the center) by default, which is different from the nested sampling. |
+| `--notimeoffset` | Fixes the simulation to the time of the first lag point. |
+| `--max_sims` | Largest number of simulations, 1000 by default. |
+| `--cores` | Number of cores, by default all available ones up to 16. |
+
+**What you should know:**
+* **Fit few parameters at a time.** Mass and speed take about 20 simulations, five parameters about 60, and the heights of all entries of a fireball 100 to 500. A fit of all parameters rarely tells which of them matter.
+* **The likelihood cannot get worse.** The manual fit is only replaced by values with a higher likelihood of the light curve and the lag together, so one of them can fit less well than before. If the likelihood improves by less than the number of fitted parameters, there is a note that the points hardly support the change.
+* **There can be a better fit which was not found**, and nothing tells you. This happens mostly if the heights of several entries are far off. Run the quick fit again from its result or from another manual fit, and see if it ends at the same values.
+* **Parameters at the limit** of their range are marked in the table. The best value can then be outside of the range. Run the quick fit again from the new file, as the ranges are always around its values. This often happens with heights, which can only be moved to the middle between two entries.
+* **Stop it with Ctrl+C.** The best values so far are kept.
+* **The simulation has to cover all points.** If the one of the manual fit is too short, values are searched with which it is long enough. If there are none, the fit does not start and prints the reason.
+* **`h_kill` and `v_kill` are lowered if they are in the way.** They end the simulation, so with a `v_kill` of 3 km/s a meteor which was observed down to 2.5 km/s could only be fitted with a wrong mass or speed. The fit lowers `h_kill` to 5 km below the last point if the simulation gets closer than 2 km to it, and `v_kill` to 1 km/s if the simulated speed at the last point is less than twice `v_kill`. The last point is the lowest one or the last one of the lag, whichever the simulation reaches later. The message tells you if this was done, the lower values are saved with the improved fit, and "Before" in the table is the manual fit with the lower values.
+* **The magnitudes have to be measured.** Trajectory files of cameras without photometry often have a constant magnitude, e.g. +6.5. There is a warning with the names of the stations whose light curve is more than 3 mag from the simulation, or hardly changes while the simulated one does. Use another light curve with `--lc` then, or fit only the lag with `--fit_data lag`.
+* Look at the result in the GUI before you use it. A good fit with unphysical values usually means that a fixed parameter is wrong, or that an entry is missing.
+
+**How it works:** the likelihood is [the one of the nested sampling](#how-the-simulation-is-compared-with-the-observations), without the priors. The noise of the light curve and of the lag is set to its most likely value for every simulation, which needs no additional simulations. All parameters are moved together with least-squares steps, for which the derivatives are computed from simulations with changes of 2% of the range, as smaller changes are lost in the small jumps of the simulated light curve. Five steps of different lengths are tried at the same time and the best one is kept. As a fragment often fits at several heights, every fitted entry is also tried every 400 m over its whole range, from the highest entry to the lowest.
+
+**How well it works:** it was tried on 148 simulated faint meteors and fireballs with noise, whose manual fits had errors of the size made by hand (e.g. 30% in the mass, 120 m/s in the speed, 400 m in the heights and 60% in the erosion coefficients). A fit was successful if it was as likely as the true values (a log-likelihood which was at most 1 lower):
+
+| Meteors | Fitted parameters | Successful | Simulations (median) | Nelder-Mead with as many simulations |
+| :--- | :--- | :--- | :--- | :--- |
+| Faint | Mass, speed | 24 of 24 | 19 | 23 of 24 |
+| Faint | Mass, speed, ablation, erosion height and coefficient | 24 of 24 | 51 | 4 of 24 |
+| Fireballs | Mass, speed | 24 of 24 | 19 | 13 of 24 |
+| Fireballs | Mass, speed, ablation, erosion coefficients of one or two entries | 24 of 24 | 44 | 3 of 24 |
+| Fireballs | Height, mass and erosion coefficient of one entry | 24 of 24 | 57 | 23 of 24 |
+| Fireballs with 4 to 10 entries | All heights | 27 of 28 | 226 | 18 of 28 |
+
+The fit of the heights which failed had two entries at the limits of their ranges, and it was successful when the quick fit was run again from its result. With errors twice as large, 66 of 72 fits of the second, fourth and fifth row were successful at once, and four of the others when they were run again because the mass of the entry was at its limit.
+
+It can also be used in a script:
+```python
+from wmpl.Dynesty.FitProblem import makeFitProblem
+from wmpl.Dynesty.QuickFit import loadManualFit, makeFitPool, quickFit
+
+if __name__ == "__main__":
+
+    const, traj, lum_points, lag_points = loadManualFit("event_trajectory.pickle", "event_sim_fit.json")
+    problem = makeFitProblem(const, lum_points, lag_points, traj.rbeg_ele, fit_params=['m_init', 'v_init'])
+
+    with makeFitPool(4) as pool:
+        result = quickFit(problem, pool=pool)
+
+    print(result.message, result.rms_mag, result.rms_lag)
+
+    # Get the constants of the improved fit, with the speed relative to the ground
+    const_fit = problem.fittedConstants(result.values, const)
+    print(const_fit.m_init, const_fit.v_init)
+```
+The speed and the zenith angle in `result.values` are the ones of the simulation, which are not relative to the ground.
 
 ### Basic Command
 To run the simulation, provide the path to the input folder containing your data and the path to the configuration files (if the configuration files are already in the input folder no need to specify).
@@ -247,7 +350,7 @@ Every sample of the parameters is run with the [MetSim ablation model](../Docs/M
 * **Light curve:** the simulated luminosity (W) is compared with the observed one at the same heights. If the exposure of the camera is longer than the time step of the simulation, the luminosity is averaged over the exposure, and a step at the edge of a frame counts with the part of it which is in the frame.
 * **Lag:** the length along the path of the leading fragment is compared with the observed one at the same times (m). The observed and the simulated lag use the same speed.
 
-Points which are ignored in the trajectory solution are not used for either part, and the MetSim GUI does not show them either. Points of the light curve fainter than magnitude +8 are not used. The number of ignored points of the light curve is printed at the start.
+Points which are ignored in the trajectory solution are not used for either part, and the MetSim GUI does not show them either. Points of the light curve fainter than magnitude +8 are not used. The number of ignored points of the light curve is printed at the start. An event is skipped with a message if all points of the stations used for the lag are ignored; other stations can then be chosen with a camera file.
 
 The light curves of USG/CNEOS fireballs are compared in time instead of in height, see [USG/CNEOS Fireballs](#usgcneos-fireballs).
 

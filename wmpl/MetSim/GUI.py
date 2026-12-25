@@ -29,7 +29,7 @@ from PyQt5.uic import loadUi
 
 from wmpl.Formats.Met import loadMet
 from wmpl.Formats.ECSV import loadECSVs
-from wmpl.MetSim.FitWindow import FitStationsWindow, HistoryWindow
+from wmpl.MetSim.FitWindow import FitStationsWindow, FitWindow, HistoryWindow
 from wmpl.MetSim.GUITools import MatplotlibPopupWindow
 from wmpl.MetSim.MetSimErosion import runSimulation, Constants, zenithAngleAtSimulationBegin, \
     constantsRelativeToGround, loadedConstantsRelativeToGround, usesAtmDensityTable, atmDensityDescription
@@ -85,6 +85,9 @@ LAG_TIME_OFFSET_TOLERANCE = 1e-7
 
 # Opacity of the points of the stations which are not used in the fits
 UNUSED_POINTS_ALPHA = 0.25
+
+# Lines of the result of a fit which was not accepted yet
+FIT_CANDIDATE_STYLE = {'color': 'magenta', 'linewidth': 1.5, 'alpha': 0.8, 'label': "Fit, not accepted"}
 
 # Input parameters of the fragmentation entries
 FRAG_ENTRY_INPUTS = ['frag_type', 'height', 'number', 'mass_percent', 'sigma', 'gamma', 'erosion_coeff', \
@@ -1024,6 +1027,39 @@ def fragmentLineInputs(line):
 
 
 
+def fragmentationFileLines(file_path):
+    """ Read the inputs of the entries in a fragmentation file.
+
+    Arguments:
+        file_path: [str] Path to the fragmentation file.
+
+    Return:
+        [list] Sorted texts of the inputs of all entries, see fragmentLineInputs. Empty if there is no file.
+    """
+
+    if not os.path.isfile(file_path):
+        return []
+
+    with open(file_path) as f:
+        return sorted([fragmentLineInputs(line) for line in f.read().splitlines() \
+            if line.split("#")[0].strip()])
+
+
+
+def fragmentationEntryLines(entries):
+    """ Take the inputs of fragmentation entries as they are written to the fragmentation file.
+
+    Arguments:
+        entries: [list] Fragmentation entries.
+
+    Return:
+        [list] Sorted texts of the inputs of all entries, as given by fragmentationFileLines.
+    """
+
+    return sorted([fragmentLineInputs(frag_entry.toString(write_parent=True)) for frag_entry in entries])
+
+
+
 class FragmentationContainer(object):
     def __init__(self, gui, fragmentation_file_path):
         """ Class which handles fragmentation file I/O. 
@@ -1044,15 +1080,7 @@ class FragmentationContainer(object):
     def sortByHeight(self):
         """ Sort the fragmentation entries by height, from highest to lowest. """
 
-        # Sort fragmentations when fireball is going down by decreasing height
-        frags_down = [frag_entry for frag_entry in self.fragmentation_entries if not frag_entry.upward_only]
-        frags_down = sorted(frags_down, key=lambda x: x.height, reverse=True)
-
-        # Sort fragmentations when fireball is going up by increasing height
-        frags_up = [frag_entry for frag_entry in self.fragmentation_entries if frag_entry.upward_only]
-        frags_up = sorted(frags_up, key=lambda x: x.height)
-
-        self.fragmentation_entries = frags_down + frags_up
+        self.fragmentation_entries = sortedFragmentationEntries(self.fragmentation_entries)
 
         # Simulate the entries in the same order in which they are written to the file
         self.gui.const.fragmentation_entries = self.fragmentation_entries
@@ -1671,6 +1699,31 @@ def fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, time_data, len_d
 
 
 
+def simulationFromHeight(sr, height):
+    """ Take the simulated motion of the leading fragment from the height at which the observed lengths are
+        zero.
+
+    Arguments:
+        sr: [SimulationResults object] Simulation results.
+        height: [float] Height at which the lengths and the times are zero (m).
+
+    Return:
+        (heights, times, lengths, velocities): [tuple of ndarrays] The simulation below the height (m, s, m,
+            m/s).
+    """
+
+    # Find the simulated length and time at the height
+    len_beg, time_beg = [scipy.interpolate.interp1d(sr.leading_frag_height_arr, values, bounds_error=False, \
+        fill_value='extrapolate')(height) for values in (sr.leading_frag_length_arr, sr.time_arr)]
+
+    lengths = sr.leading_frag_length_arr - len_beg
+    below = lengths > 0
+
+    return sr.leading_frag_height_arr[below], (sr.time_arr - time_beg)[below], lengths[below], \
+        sr.leading_frag_vel_arr[below]
+
+
+
 def nanFunction(x):
     """ Return NaN for every value, used in place of the simulated length or height when the simulation
         stops before it reaches the first observed point.
@@ -2139,6 +2192,29 @@ def saveConstants(const, dir_path, file_name):
 
 
 
+def sortedFragmentationEntries(entries):
+    """ Sort the fragmentation entries in the order in which the meteoroid passes them.
+
+    Arguments:
+        entries: [list] Fragmentation entries.
+
+    Return:
+        [list] The same entries, first the ones for the way down from the highest to the lowest, and then the
+            ones for the way up from the lowest to the highest.
+    """
+
+    # Sort fragmentations when fireball is going down by decreasing height
+    frags_down = [frag_entry for frag_entry in entries if not frag_entry.upward_only]
+    frags_down = sorted(frags_down, key=lambda x: x.height, reverse=True)
+
+    # Sort fragmentations when fireball is going up by increasing height
+    frags_up = [frag_entry for frag_entry in entries if frag_entry.upward_only]
+    frags_up = sorted(frags_up, key=lambda x: x.height)
+
+    return frags_down + frags_up
+
+
+
 def copyConstants(const):
     """ Copy the constants without the fragments and the outputs of the fragmentation entries.
 
@@ -2200,6 +2276,61 @@ def changedConstants(const, const_ref):
 
 
     return changed
+
+
+
+def setEventAtmosphere(const, traj, keep_polynomial=False):
+    """ Calculate the atmosphere density of an event down to the bottom observed height, limited to 14 km, and
+        set it in the constants.
+
+    Arguments:
+        const: [Constants object] Constants, changed in place.
+        traj: [Trajectory object] Trajectory of the event.
+
+    Keyword arguments:
+        keep_polynomial: [bool] Keep the density polynomial if the constants use it. False by default.
+
+    Return:
+        (dens_fit_ht_beg, dens_fit_ht_end, atm_info):
+            - dens_fit_ht_beg: [float] Highest height of the fit of the density polynomial (m).
+            - dens_fit_ht_end: [float] Lowest height of the fit of the density polynomial (m).
+            - atm_info: [dict] Model and inputs of the density table, see atmDensityTableInfo().
+    """
+
+    # Determine the height range for fitting the density
+    dens_fit_ht_beg = const.h_init
+    dens_fit_ht_end = max(traj.rend_ele - 5000, 14000)
+
+    # Take mean meteor lat/lon as reference for the atmosphere model
+    lat_mean = np.mean([traj.rbeg_lat, traj.rend_lat])
+    lon_mean = meanAngle([traj.rbeg_lon, traj.rend_lon])
+
+    dens_co = fitAtmPoly(lat_mean, lon_mean, dens_fit_ht_end, dens_fit_ht_beg, traj.jdt_ref)
+
+    # Tabulate the density over the whole simulation, also above the beginning and below the end
+    ht_max = max(ATM_TABLE_HT_MAX, dens_fit_ht_beg)
+    const.atm_table_ht, const.atm_table_log10_rho = getAtmDensityTable(lat_mean, lon_mean, ATM_TABLE_HT_MIN, \
+        ht_max, traj.jdt_ref)
+    atm_info = atmDensityTableInfo(lat_mean, lon_mean, traj.jdt_ref, height_max=ht_max)
+    const.atm_density_info = atm_info
+
+    if keep_polynomial and (const.atm_density_model == 'polynomial'):
+
+        const.dens_co = np.array(const.dens_co)
+        const.atm_density_info = None
+        print("Using the atmosphere density polynomial saved in the constants file, give --refitatm to " \
+            "refit it from the MSIS model.")
+
+    else:
+        const.dens_co = dens_co
+
+        print("Atmospheric mass density fit for the range of heights: {:.2f} - {:.2f} km".format( \
+            dens_fit_ht_end/1000, dens_fit_ht_beg/1000))
+
+    # Print the atmosphere the simulation uses
+    print(atmDensityDescription(const))
+
+    return dens_fit_ht_beg, dens_fit_ht_end, atm_info
 
 
 
@@ -3624,6 +3755,10 @@ class MetSimGUI(QMainWindow):
         self.fit_stations_off = set()
         self.fit_stations_window = None
 
+        # Window of the fit, and the simulation of its result until it is accepted
+        self.fit_window = None
+        self.fit_candidate = None
+
         ### ###
     
 
@@ -3787,6 +3922,7 @@ class MetSimGUI(QMainWindow):
         self.runSimButton.clicked.connect(self.runSimulationGUI)
         self.autoFitButton.clicked.connect(self.autoFit)
         self.fitStationsButton.clicked.connect(self.openFitStationsWindow)
+        self.fitWindowButton.clicked.connect(self.openFitWindow)
 
 
         self.fragmentationGroup.toggled.connect(self.toggleFragmentation)
@@ -3890,72 +4026,17 @@ class MetSimGUI(QMainWindow):
 
 
     def setAtmosphereDensity(self, keep_polynomial=False):
-        """ Calculate the atmosphere density of this event down to the bottom observed height, limited to
-            14 km.
+        """ Calculate the atmosphere density of this event.
 
         Keyword arguments:
             keep_polynomial: [bool] Keep the density polynomial if the constants use it. False by default.
         """
 
-        # Determine the height range for fitting the density
-        self.dens_fit_ht_beg = self.const.h_init
-        self.dens_fit_ht_end = self.traj.rend_ele - 5000
-        if self.dens_fit_ht_end < 14000:
-            self.dens_fit_ht_end = 14000
-
-        # Fit the polynomial of the density and tabulate the density
-        dens_co, atm_table, atm_info = self.fitAtmosphereDensity(self.dens_fit_ht_beg, self.dens_fit_ht_end)
-        self.const.atm_table_ht, self.const.atm_table_log10_rho = atm_table
-        self.const.atm_density_info = atm_info
-        self.atm_info_event = atm_info
-
-        if keep_polynomial and (self.const.atm_density_model == 'polynomial'):
-
-            self.const.dens_co = np.array(self.const.dens_co)
-            self.const.atm_density_info = None
-            print("Using the atmosphere density polynomial saved in the constants file, give --refitatm to " \
-                "refit it from the MSIS model.")
-
-        else:
-            self.const.dens_co = dens_co
-
-            print("Atmospheric mass density fit for the range of heights: {:.2f} - {:.2f} km".format(\
-                self.dens_fit_ht_end/1000, self.dens_fit_ht_beg/1000))
-
-        # Print the atmosphere the simulation uses
-        print(atmDensityDescription(self.const))
+        self.dens_fit_ht_beg, self.dens_fit_ht_end, self.atm_info_event = setEventAtmosphere(self.const, \
+            self.traj, keep_polynomial=keep_polynomial)
 
 
 
-    def fitAtmosphereDensity(self, dens_fit_ht_beg, dens_fit_ht_end):
-        """ Fit the atmosphere density coefficients and tabulate the density for the given day and location.
-        
-        Arguments:
-            dens_fit_ht_beg: [float] Begin height (top) for which the fit is valid (meters).
-            dens_fit_ht_end: [float] End height - bottom (meters).
-
-        Return:
-            (dens_co, atm_table, atm_info):
-                - dens_co: [list] Polynomial coefficients over the fit range, see fitAtmPoly().
-                - atm_table: [tuple] Heights and log10 of the densities of the table over the whole
-                    simulation, see getAtmDensityTable().
-                - atm_info: [dict] Model and inputs of the table, see atmDensityTableInfo().
-
-        """
-
-        # Take mean meteor lat/lon as reference for the atmosphere model
-        lat_mean = np.mean([self.traj.rbeg_lat, self.traj.rend_lat])
-        lon_mean = meanAngle([self.traj.rbeg_lon, self.traj.rend_lon])
-
-        dens_co = fitAtmPoly(lat_mean, lon_mean, dens_fit_ht_end, dens_fit_ht_beg, self.traj.jdt_ref)
-
-        # Tabulate the density over the whole simulation, also above the beginning and below the end
-        ht_max = max(ATM_TABLE_HT_MAX, dens_fit_ht_beg)
-        atm_table = getAtmDensityTable(lat_mean, lon_mean, ATM_TABLE_HT_MIN, ht_max, self.traj.jdt_ref)
-        atm_info = atmDensityTableInfo(lat_mean, lon_mean, self.traj.jdt_ref, height_max=ht_max)
-
-        return dens_co, atm_table, atm_info
-    
     def computeSimZenithAngle(self):
         """ Compute the zenith angle at the beginning of the simulation, taking Earth's curvature into 
         account.
@@ -5066,6 +5147,11 @@ class MetSimGUI(QMainWindow):
             self.magnitudePlot.canvas.axes.plot(sr.abs_magnitude, sr.leading_frag_height_arr/1000, \
                 label='Simulated', color='k', alpha=0.5)
 
+            # Plot the result of the fit
+            if (self.fit_candidate is not None) and (not show_previous):
+                self.magnitudePlot.canvas.axes.plot(self.fit_candidate.abs_magnitude, \
+                    self.fit_candidate.leading_frag_height_arr/1000, **FIT_CANDIDATE_STYLE)
+
 
             if self.electron_density_plot_show:
 
@@ -5170,6 +5256,32 @@ class MetSimGUI(QMainWindow):
         self.magnitudePlot.canvas.draw()
 
 
+    def fitTimeOffset(self, norm_sim_time, norm_sim_len, norm_sim_vel):
+        """ Fit the time at which a simulation passes the height of the first point to the lengths used by the
+            automated fit, with the same weights.
+
+        Arguments:
+            norm_sim_time: [ndarray] Simulated times from the height of the first point (s).
+            norm_sim_len: [ndarray] Simulated lengths from the height of the first point (m).
+            norm_sim_vel: [ndarray] Simulated velocities (m/s).
+
+        Return:
+            [float] Time offset (s), 0 if it is not fitted.
+        """
+
+        if not self.const.fit_lag_time_offset:
+            return 0.0
+
+        fit_input_data = self.fitInputData()
+        time_offset_max = lagTimeOffsetMax([obs.time_data[obs.ignore_list == 0] \
+            for obs in self.traj.observations])
+
+        return fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, fit_input_data[:, 2], \
+            fit_input_data[:, 3], weights=lagWeights(fit_input_data[:, 0], self.autofit_lag_weights, \
+            self.autofit_lag_weight_ht_change), time_offset_max=time_offset_max)
+
+
+
     def updateInterpolations(self, show_previous=False):
         """ Update variables interpolating simulation results and interfacing with the trajectory.
             This is used to correctly compute the lag and to accurately compare simulated and observed 
@@ -5207,31 +5319,12 @@ class MetSimGUI(QMainWindow):
             # Find the simulated velocity at the trajectory beginning
             self.sim_vel_beg = self.sim_vel_interp(self.traj.rbeg_ele)
 
-            # Set the simulated length at the beginning of observations to zero
-            norm_sim_len = sr.leading_frag_length_arr - self.sim_len_beg
-
-            # Compute the normalized time
-            norm_sim_time = sr.time_arr - self.sim_time_beg
-
-
-            self.norm_sim_ht = sr.leading_frag_height_arr[norm_sim_len > 0]
-            self.norm_sim_time = norm_sim_time[norm_sim_len > 0]
-            norm_sim_vel = sr.leading_frag_vel_arr[norm_sim_len > 0]
-            self.norm_sim_len = norm_sim_len[norm_sim_len > 0]
-
-            # Fit the time at which the simulation passes the height of the first point to the lengths used
-            #   by the automated fit, with the same weights
-            self.sim_time_offset = 0.0
-            if self.const.fit_lag_time_offset:
-                fit_input_data = self.fitInputData()
-                time_offset_max = lagTimeOffsetMax([obs.time_data[obs.ignore_list == 0] \
-                    for obs in self.traj.observations])
-                self.sim_time_offset = fitLagTimeOffset(self.norm_sim_time, self.norm_sim_len, norm_sim_vel, \
-                    fit_input_data[:, 2], fit_input_data[:, 3], weights=lagWeights(fit_input_data[:, 0], \
-                    self.autofit_lag_weights, self.autofit_lag_weight_ht_change), \
-                    time_offset_max=time_offset_max)
+            # Set the simulated length and time at the beginning of observations to zero
+            self.norm_sim_ht, self.norm_sim_time, self.norm_sim_len, norm_sim_vel = simulationFromHeight(sr, \
+                self.traj.rbeg_ele)
 
             # Shift the simulated time so the simulation passes the height of the first point at the offset
+            self.sim_time_offset = self.fitTimeOffset(self.norm_sim_time, self.norm_sim_len, norm_sim_vel)
             self.norm_sim_time = self.norm_sim_time + self.sim_time_offset
 
             # Keep the offset of the current simulation with the constants, so it is saved with them
@@ -5350,6 +5443,11 @@ class MetSimGUI(QMainWindow):
             # Plot the simulated velocity at the leading fragment
             self.velocityPlot.canvas.axes.plot(sr.leading_frag_vel_arr/1000, sr.leading_frag_height_arr/1000,\
                 label='Simulated - leading', color='k', alpha=0.5, linestyle="dashed")
+
+            # Plot the leading fragment of the result of the fit
+            if (self.fit_candidate is not None) and (not show_previous):
+                self.velocityPlot.canvas.axes.plot(self.fit_candidate.leading_frag_vel_arr/1000, \
+                    self.fit_candidate.leading_frag_height_arr/1000, **FIT_CANDIDATE_STYLE)
 
 
 
@@ -5538,6 +5636,13 @@ class MetSimGUI(QMainWindow):
             # Plot the lag
             lag_plot.plot(sim_lag, sim_lag_ht/1000, 
                           label='Simulated - leading', color='k', alpha=0.5, linestyle='dashed')
+
+            # Plot the lag of the result of the fit from the same speed
+            if (self.fit_candidate is not None) and (not show_previous):
+                fit_ht, fit_time, fit_len, fit_vel = simulationFromHeight(self.fit_candidate, \
+                    self.traj.rbeg_ele)
+                fit_time = fit_time + self.fitTimeOffset(fit_time, fit_len, fit_vel)
+                lag_plot.plot(fit_len - self.sim_vel_beg*fit_time, fit_ht/1000, **FIT_CANDIDATE_STYLE)
 
 
             # # Plot lag of the brightest point on the trajectory
@@ -6223,6 +6328,9 @@ class MetSimGUI(QMainWindow):
         if self.history_window is not None:
             self.history_window.updateTable(self.solution)
 
+        if self.fit_window is not None:
+            self.fit_window.guiSimulated()
+
 
 
     def openHistoryWindow(self, event):
@@ -6254,6 +6362,38 @@ class MetSimGUI(QMainWindow):
 
         self.updateInputBoxes()
         self.runSimulationGUI()
+
+
+
+    def nameSolution(self, name, n_solutions):
+        """ Describe the shown solution in the history by where it is from, if it is a new one.
+
+        Arguments:
+            name: [str] Description.
+            n_solutions: [int] Number of solutions in the history before it was simulated.
+        """
+
+        if len(self.history) > n_solutions:
+            self.solution.changed = name
+            if self.history_window is not None:
+                self.history_window.updateTable(self.solution)
+
+
+
+    def simulateConstants(self, const):
+        """ Show the given constants in the input boxes and simulate them, e.g. the ones of a fit.
+
+        Arguments:
+            const: [Constants object] Constants relative to the ground, which are not changed.
+        """
+
+        state = dict(self.simulationState(), const=const)
+
+        # Let the values differ from their reference values if they do
+        for name, (key, key_ref) in DIFFERENT_VALUES.items():
+            state[name] = state[name] or (getattr(const, key) != getattr(const, key_ref))
+
+        self.restoreSolution(SimulatedSolution(state, ""))
 
 
 
@@ -6733,6 +6873,22 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def fitPoints(self):
+        """ Take the observed points which are used in the fits, i.e. the visible points of the chosen
+            stations.
+
+        Return:
+            (light_curves, lengths): [tuple of lists] VisiblePoints objects of the chosen stations with
+                magnitudes and of the chosen stations with lengths.
+        """
+
+        light_curves, lengths = self.visiblePoints()
+
+        return [points for points in light_curves if ('lum',) + points.key() not in self.fit_stations_off], \
+            [points for points in lengths if ('len',) + points.key() not in self.fit_stations_off]
+
+
+
     def fitInputData(self):
         """ Collect the observed points used by the automated fit and by the fit of the time offset, which are
             the visible points of the chosen stations.
@@ -6742,11 +6898,7 @@ class MetSimGUI(QMainWindow):
                 wmpl.MetSim.VisiblePoints.fitInputRows.
         """
 
-        light_curves, lengths = self.visiblePoints()
-
-        return fitInputRows( \
-            [points for points in light_curves if ('lum',) + points.key() not in self.fit_stations_off], \
-            [points for points in lengths if ('len',) + points.key() not in self.fit_stations_off])
+        return fitInputRows(*self.fitPoints())
 
 
 
@@ -6766,13 +6918,72 @@ class MetSimGUI(QMainWindow):
 
 
     def fitStationsChanged(self):
-        """ Update the time offset and the plots after the stations used in the fits were changed. """
+        """ Update the plots and the fit window after the stations used in the fits were changed. """
+
+        self.updateComparison()
+
+        if self.fit_window is not None:
+            self.fit_window.updateStations()
+
+
+
+    def updateComparison(self):
+        """ Update the time offset and the plots which compare the simulation with the observations. """
 
         self.updateInterpolations()
         self.updateMagnitudePlot()
         self.updateVelocityPlot()
         self.updateLagPlot()
         self.updateWakeHeightLines()
+
+
+
+    def openFitWindow(self, event):
+        """ Open the window in which chosen parameters are fitted. """
+
+        if self.fit_window is None:
+            self.fit_window = FitWindow(self)
+
+        self.fit_window.show()
+        self.fit_window.raise_()
+
+
+
+    def showFitCandidate(self, sr):
+        """ Show the result of a fit in the plots, next to the simulated solution.
+
+        Arguments:
+            sr: [SimulationResults object] Simulation of the result, None to remove it.
+        """
+
+        if self.fit_candidate is not sr:
+            self.fit_candidate = sr
+            self.updateComparison()
+
+
+
+    def fragmentationFileChanged(self):
+        """ Check if the fragmentation file was edited since it was read.
+
+        Return:
+            [bool] True if its entries are not the ones of the GUI.
+        """
+
+        if self.fragmentation is None:
+            return False
+
+        return fragmentationFileLines(self.fragmentation.fragmentation_file_path) \
+            != fragmentationEntryLines(self.fragmentation.fragmentation_entries)
+
+
+
+    def closeEvent(self, event):
+        """ End a running fit and its processes when the main window is closed. """
+
+        if self.fit_window is not None:
+            self.fit_window.endFit()
+
+        QMainWindow.closeEvent(self, event)
 
 
 
@@ -7164,21 +7375,13 @@ class MetSimGUI(QMainWindow):
         """
 
         file_path = os.path.join(self.dir_path, const.fragmentation_file_name)
-        if (not const.fragmentation_entries) or (not os.path.isfile(file_path)):
-            return []
-
-        with open(file_path) as f:
-            lines_file = sorted([fragmentLineInputs(line) for line in f.read().splitlines() \
-                if line.split("#")[0].strip()])
-
-        if not lines_file:
+        lines_file = fragmentationFileLines(file_path)
+        if (not const.fragmentation_entries) or (not lines_file):
             return []
 
         # Compare the file with the fit and with the solutions in the history
         for const_kept in [const] + [solution.state['const'] for solution in self.history]:
-            if lines_file == sorted([fragmentLineInputs(frag_entry.toString(write_parent=True)) \
-                for frag_entry in const_kept.fragmentation_entries]):
-
+            if lines_file == fragmentationEntryLines(const_kept.fragmentation_entries):
                 return []
 
         return ["The fragmentation entries in {:s} ({:d}) differ from those of the fit and of all solutions " \
@@ -7235,10 +7438,7 @@ class MetSimGUI(QMainWindow):
         # Simulate the fit, and name the file in the history if it is a new solution
         n_solutions = len(self.history)
         self.runSimulationGUI()
-        if len(self.history) > n_solutions:
-            self.solution.changed = "loaded {:s}".format(file_name)
-            if self.history_window is not None:
-                self.history_window.updateTable(self.solution)
+        self.nameSolution("loaded {:s}".format(file_name), n_solutions)
 
 
 

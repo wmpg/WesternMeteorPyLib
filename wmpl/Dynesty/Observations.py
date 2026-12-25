@@ -22,7 +22,7 @@ from wmpl.Dynesty.Wake import WAKE_N_PROFILES, WAKE_NOISE, WakeError, WakeProfil
     loadWakeProfiles
 from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstants, loadUSGInputFile
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
-    atmDensityDescription, Fragment
+    atmDensityDescription, constantsToInertial, Fragment
 from wmpl.Utils.Math import meanAngle, mergeClosePoints, movingAverage
 from wmpl.Utils.Physics import calcMass, earthRotationSpeed, trapezoid
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensityTable, atmDensityTableInfo, \
@@ -47,9 +47,20 @@ USG_MIN_NOISE_FLOOR = 0.001
 USG_H_KILL = 1000.0
 USG_V_KILL = 3000.0
 
+# Noise of the lag if there are too few points to compute it (m)
+DEFAULT_NOISE_LAG = 40.0
+
+# Smallest number of points from which the noise of the lag is computed
+MIN_POINTS_NOISE_LAG = 10
+
 
 class NoLightCurveError(ValueError):
     """ The trajectory has no light curve which can be used. """
+
+
+
+class NoLagError(ValueError):
+    """ All points of the lag are ignored in the trajectory. """
 
 
 
@@ -302,6 +313,66 @@ def loadLightCurveFile(lc_file, P_0m):
 
 
 
+def stationFrameRates(stations, fps_stations):
+    """ Take the frame rates of the stations which have points, and the one of the main station.
+
+    Arguments:
+        stations: [ndarray] Station of every point.
+        fps_stations: [dict] Frames per second of the stations, NaN if they are not known.
+
+    Return:
+        fps_stations, fps_main: [tuple] Frames per second of the stations with points (dictionary), and of the
+            station with the most points (float), NaN if there are no points.
+    """
+
+    names, n_points = np.unique(stations, return_counts=True)
+    if len(names) == 0:
+        return {}, np.nan
+
+    return {str(name): fps_stations[name] for name in names}, fps_stations[names[np.argmax(n_points)]]
+
+
+
+def pointsFrameRates(points_list, frame_rates=None):
+    """ Choose the frame rates of the stations. The rates which are not given are computed from the times
+        between the points, which is only correct if the meteor was measured on every frame.
+
+    Arguments:
+        points_list: [list of VisiblePoints objects] Points of the light curves and of the lengths.
+
+    Keyword arguments:
+        frame_rates: [dict] Given frames per second of the stations, by the key() of their points. None by
+            default.
+
+    Return:
+        [dict] Frames per second of all stations, by the key() of their points. NaN if a station has only one
+            time.
+    """
+
+    keys = set([points.key() for points in points_list])
+
+    frame_rates = dict(frame_rates or {})
+    for key, fps in frame_rates.items():
+        if key not in keys:
+            raise ValueError("There are no points of the station {} for its frame rate".format(key))
+        if not (np.isfinite(fps) and (fps > 0)):
+            raise ValueError("The frame rate of the station {} is not above zero".format(key))
+
+    n_times = {}
+    for points in points_list:
+
+        times = np.array(points.time_data, dtype=float)
+        times = times[np.isfinite(times)]
+
+        # Take the light curve or the lengths, whichever has more points
+        if (points.key() not in frame_rates) or (len(times) > n_times.get(points.key(), np.inf)):
+            frame_rates[points.key()] = float(medianFrameRate(times, np.zeros(len(times))))
+            n_times[points.key()] = len(times)
+
+    return frame_rates
+
+
+
 def fireballAboveNoise(luminosity, noise_floor):
     """ Find the part of a light curve where the fireball is above the noise. All points between its beginning
         and end are taken, so that faint parts between the flares are kept.
@@ -395,6 +466,162 @@ class ObservationData:
         else:
             # file type not supported
             raise ValueError("File type not supported, only .json and .pickle files are supported")
+
+
+
+    @classmethod
+    def fromPoints(cls, lum_points, lag_points, const, height_ref, height_window=None, pick_position=0.5, \
+        frame_rates=None, file_name=""):
+        """ Make the observations from points which are already chosen, e.g. the ones shown in the MetSim GUI.
+            All points are taken as they are, so no stations are chosen, the clocks of the stations are not
+            aligned and faint points are not removed. The settings of the simulation are taken from the
+            constants.
+
+        Arguments:
+            lum_points: [list of VisiblePoints objects] Points with magnitudes, one object per station.
+            lag_points: [list of VisiblePoints objects] Points with lengths, one object per station.
+            const: [Constants object] Constants of the manual fit relative to the ground, with v_rotation.
+            height_ref: [float] Height at which the lengths are zero, i.e. of the state vector (m).
+
+        Keyword arguments:
+            height_window: [tuple of float] Lowest and highest height of the used points (m). None by default,
+                which uses all points.
+            pick_position: [float] Where the meteor was picked in the frames, 0 for the leading edge, 0.5 for
+                the middle and 1 for the trailing edge. 0.5 by default.
+            frame_rates: [dict] Frames per second of the stations, by the key() of their points. None by
+                default. The rates which are not given are computed from the times between the points, which
+                is only correct if the meteor was measured on every frame.
+            file_name: [str] Path to the file of the trajectory. Empty string by default.
+
+        Return:
+            obs: [ObservationData object] Observations, ready for the likelihood. The frame rates which are
+                used are in its frame_rates, as pairs of the key and the rate.
+        """
+
+        obs = cls.__new__(cls)
+        obs.file_name = file_name
+
+        # Name the stations which are in several files by the file too
+        keys = set([points.key() for points in list(lum_points) + list(lag_points)])
+        names = {}
+        for source, station_id, number in keys:
+            names[(source, station_id, number)] = station_id
+            if len([key for key in keys if key[1] == station_id]) > 1:
+                names[(source, station_id, number)] = "{:s} ({:s} {:d})".format(station_id, source, number)
+
+        # Compute the missing frame rates from all points, also the ones outside of the height window
+        frame_rates = pointsFrameRates(list(lum_points) + list(lag_points), frame_rates=frame_rates)
+        obs.frame_rates = [(key, float(frame_rates[key])) for key in sorted(keys)]
+
+
+        def _combine(points_list, value_name):
+
+            columns = [[], [], [], []]
+            for points in points_list:
+
+                time_data, height, values = [np.array(getattr(points, name), dtype=float) for name in \
+                    ('time_data', 'height_data', value_name)]
+
+                # Some light curve files have no times, but the lengths are compared by the time
+                used = np.isfinite(height) & np.isfinite(values)
+                if value_name == 'len_data':
+                    used &= np.isfinite(time_data)
+                if height_window is not None:
+                    used &= (height >= height_window[0]) & (height <= height_window[1])
+
+                station_names = np.array([names[points.key()]]*len(height), dtype=str)
+                for column, data in zip(columns, (time_data, height, values, station_names)):
+                    column.append(data[used])
+
+            if not points_list:
+                return np.array([]), np.array([]), np.array([]), np.array([], dtype=str)
+
+            return tuple([np.concatenate(column) for column in columns])
+
+
+        ### Settings of the simulation ###
+
+        for name in ('dens_co', 'atm_density_model', 'atm_table_ht', 'atm_table_log10_rho', \
+            'atm_density_info', 'dt', 'P_0m', 'disruption_on', 'lum_eff_type', 'h_kill', 'v_kill', \
+            'fit_lag_time_offset'):
+
+            setattr(obs, name, copy.deepcopy(getattr(const, name)))
+
+        obs.dens_co = np.array(obs.dens_co)
+        obs.v_rotation = getattr(const, 'v_rotation', 0.0)
+        obs.m_init = const.m_init
+
+        # Keep the motion of the manual fit in both frames, so that it is simulated exactly
+        const_inertial = constantsToInertial(copy.copy(const))
+        obs.v_init, obs.zenith_angle = const_inertial.v_init, const_inertial.zenith_angle
+        obs.manual_motion = {'inertial': [obs.v_init, obs.zenith_angle], \
+            'ground': [const.v_init, const.zenith_angle]}
+
+        # Simulate the fragmentation entries in the order in which the GUI does
+        obs.sort_fragmentation = True
+
+        ### ###
+
+
+        ### Light curve ###
+
+        time_lum, height_lum, magnitudes, stations_lum = _combine(lum_points, 'abs_mag_data')
+
+        # Sort the points by height, by which they are compared with the simulation
+        order = np.argsort(-height_lum, kind='stable')
+        obs.time_lum, obs.height_lum = time_lum[order], height_lum[order]
+        obs.absolute_magnitudes, obs.stations_lum = magnitudes[order], stations_lum[order]
+        obs.luminosity = obs.P_0m*10**(-0.4*obs.absolute_magnitudes)
+        obs.apparent_magnitudes = np.full(len(order), np.nan)
+        obs.pick_position = pick_position
+
+        obs.noise_mag = 0.1
+        obs.noise_lum = obs.fitLumScatter() if len(order) else np.nan
+
+        ### ###
+
+
+        ### Lag ###
+
+        time_lag, height_lag, length, stations_lag = _combine(lag_points, 'len_data')
+
+        order = np.argsort(time_lag, kind='stable')
+        obs.time_lag, obs.height_lag = time_lag[order], height_lag[order]
+        obs.length, obs.stations_lag = length[order], stations_lag[order]
+        obs.height_ref = float(height_ref)
+
+        # Compute the lag with the same velocity as the simulated lag
+        obs.lag = obs.length - obs.v_init*obs.time_lag
+
+        # Compute the velocities between the points of every station
+        obs.velocities = np.full(len(order), np.nan)
+        for station in np.unique(obs.stations_lag):
+            indices = np.where(obs.stations_lag == station)[0]
+            time_diffs = np.diff(obs.time_lag[indices])
+            moved = time_diffs > 0
+            obs.velocities[indices[1:][moved]] = np.diff(obs.length[indices])[moved]/time_diffs[moved]
+
+        # Use the usual noise if there are too few points for the curve which is fitted to find it
+        obs.noise_lag = obs.fitLagNoise() if len(order) >= MIN_POINTS_NOISE_LAG else np.nan
+        if len(order) and (not obs.noise_lag > 0):
+            obs.noise_lag = DEFAULT_NOISE_LAG
+
+        ### ###
+
+
+        # Take the frame rate of every station and of the one with the most points
+        fps_stations = {names[key]: fps for key, fps in obs.frame_rates}
+        obs.fps_stations_lum, obs.fps_lum = stationFrameRates(obs.stations_lum, fps_stations)
+        _, obs.fps_lag = stationFrameRates(obs.stations_lag, fps_stations)
+        obs.fps_lum_points = np.array([obs.fps_stations_lum[station] for station in obs.stations_lum])
+        obs.noise_vel = obs.noise_lag*np.sqrt(2)*obs.fps_lag
+
+        obs.available_data = tuple([name for name, values in (('lum', obs.luminosity), ('lag', obs.length)) \
+            if len(values)])
+
+        return obs
+
+
 
     def saveToJSON(self, filepath="output.json"):
         """Save all attributes of self to a JSON file (numpy arrays converted to lists)."""
@@ -879,6 +1106,10 @@ class ObservationData:
             raise NoLightCurveError("There is no light curve brighter than magnitude +8, which can also be " \
                 "given in a separate file with --lc")
 
+        if len(lag_data['time']) == 0:
+            raise NoLagError("All points of the stations used for the lag are ignored in the trajectory, " \
+                "other stations can be chosen with a camera file")
+
         # # print all the keys in the lag_data
         # print('Keys in lag_data:',lag_data.keys())
         # # print all the keys in the lum_data
@@ -1194,11 +1425,11 @@ class ObservationData:
         for station in np.unique(combined_obs_dict['flag_station']):
             camera = matchCamera(station, cameras)
             mask = combined_obs_dict['flag_station'] == station
-            n_lag_points[station] = np.sum(mask)
 
             # The points fainter than magnitude 8 and the ignored ones are not used
-            n_lum_points[station] = np.sum((combined_obs_dict['absolute_magnitudes'][mask] < 8) \
-                & (combined_obs_dict['ignore_list'][mask] == 0))
+            used = combined_obs_dict['ignore_list'][mask] == 0
+            n_lag_points[station] = np.sum(used)
+            n_lum_points[station] = np.sum((combined_obs_dict['absolute_magnitudes'][mask] < 8) & used)
 
             # Compute the frame rate if it is not given
             fps = None if camera is None else camera['fps']
@@ -1317,7 +1548,10 @@ class ObservationData:
             lag_data = {key: lag_data[key][ignore_mask] for key in lag_data.keys()}
 
             lag_dict.append(lag_data)
-            lag_files.append(lag_file)
+
+            # Do not take the speed from the trajectory of a station which is not used
+            if np.any(ignore_mask):
+                lag_files.append(lag_file)
 
         # sort the indices by time in lag_dict
         for key in lag_dict[0].keys():
@@ -1438,8 +1672,10 @@ class ObservationData:
         residuals = []
         for station in np.unique(self.stations_lum):
 
-            mask = self.stations_lum == station
-            time_data, lum = self.time_lum[mask], self.luminosity[mask]
+            # Skip the points without a time, as some light curve files have none
+            mask = (self.stations_lum == station) & np.isfinite(self.time_lum)
+            order = np.argsort(self.time_lum[mask], kind='stable')
+            time_data, lum = self.time_lum[mask][order], self.luminosity[mask][order]
             if len(time_data) < 3:
                 continue
 

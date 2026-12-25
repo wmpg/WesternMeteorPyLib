@@ -147,6 +147,27 @@ def testManualFitIsInsideAllRanges(tmp_path):
 
 
 
+def testPriorsAreReadFromLines(tmp_path):
+    """ Check that the lines of the priors can be read without a file, also if there is no light curve. """
+
+    const = manualFit()
+    obs, bounds, flags_dict, fixed_values, _ = loadManualFit(tmp_path, const)
+    assert len(bounds) > 10
+
+    prior_lines, extraprior_lines, _ = priorsFromConstants(const)
+    priors = loadPriorsAndGenerateBounds(obs, prior_lines)
+    assert appendExtraPriorsToBounds(obs, *priors, extraprior_lines) == (bounds, flags_dict, fixed_values)
+
+    # Leave out the light curve
+    obs.height_lum, obs.luminosity, obs.absolute_magnitudes = np.array([]), np.array([]), np.array([])
+    obs.available_data = ('lag', )
+    priors = appendExtraPriorsToBounds(obs, *loadPriorsAndGenerateBounds(obs, prior_lines), extraprior_lines)
+    assert list(priors[1]) == [name for name in flags_dict if name != 'noise_lum']
+    assert priors[0] == [bound for name, bound in zip(flags_dict, bounds) if name != 'noise_lum']
+    assert priors[2] == fixed_values
+
+
+
 def testOnlyTheChosenParametersAreSampled(tmp_path):
     """ Check that the parameters are chosen by their name or by the fragmentation entry. """
 
@@ -252,6 +273,9 @@ def testDecreasingDensityIsFittedAlone(tmp_path):
 
     _, _, flags_dict, _, _ = loadManualFit(tmp_path, const, fit_params=['erosion_rho_change'])
     assert 'erosion_rho_change' in flags_dict
+
+    with pytest.raises(FitPriorsError, match="cannot be fitted together"):
+        priorsFromConstants(const, fit_params=['rho', 'erosion_rho_change'])
 
 
 

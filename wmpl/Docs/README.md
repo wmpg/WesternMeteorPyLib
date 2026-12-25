@@ -32,6 +32,8 @@ and what the options are for.
 - [Classifying a single orbit](OrbitClassification.md) — Tisserand, the cometary tests, the
   meteoroid orbital classes of Borovička et al. (2005), the Atira/Aten/Apollo/Amor/Arjuna classes,
   and the Tancredi scheme for asteroids in cometary orbits.
+- [Entry speed at another planet](PlanetEncounter.md) — how fast a meteoroid on a known orbit would enter the
+  atmosphere of Venus, the Earth or Mars.
 - [Choosing a D-criterion threshold](DThresholds.md) — the other half of a stream search, and why
   the traditional threshold is too permissive to use.
 

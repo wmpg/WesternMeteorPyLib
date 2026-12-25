@@ -12,7 +12,7 @@ from scipy.special import log_ndtr
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS
 from wmpl.Dynesty.Wake import WAKE_TIMEOUT_FACTOR, wakeExtension, wakeHeightsToSimulate, logLikelihoodWake
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
-    lagTimeOffsetMax
+    lagTimeOffsetMax, sortedFragmentationEntries
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
 from wmpl.Utils.Math import scaleByNoise
 
@@ -97,6 +97,33 @@ def integrateLuminosity(all_simulated_time, time_fps, luminosity_arr, dt, fps, P
 
         new_abs_magnitude[i] = -2.5*np.log10(new_luminosity_arr[i]/P_0m)
     return new_luminosity_arr, new_abs_magnitude
+
+
+
+def fitConstantsRelativeToGround(const, v_rotation, manual_motion=None):
+    """ Convert the initial speed and the zenith angle of a fit from the inertial frame to the ground. The
+        values of the manual fit are not converted there and back, which would round them, so that the
+        simulation of the manual fit does not change at all.
+
+    Arguments:
+        const: [Constants object] Constants with the inertial v_init and zenith_angle, changed in place.
+        v_rotation: [float] Speed of the Earth's rotation along the path (m/s).
+
+    Keyword arguments:
+        manual_motion: [dict] Speed (m/s) and zenith angle (radians) of the manual fit in the 'inertial' frame
+            and relative to the 'ground'. None by default, in which case all values are converted.
+
+    Return:
+        const: [Constants object] Constants relative to the ground.
+    """
+
+    motion = (const.v_init, const.zenith_angle)
+    constantsRelativeToGround(const, v_rotation)
+
+    if (manual_motion is not None) and np.array_equal(motion, manual_motion['inertial']):
+        const.v_init, const.zenith_angle = manual_motion['ground']
+
+    return const
 
 
 
@@ -206,9 +233,15 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
         # use the function thaht add them in the const_nominal
         const_nominal = addFragToConst(const_nominal, combined_frag_dic)
 
+        # Simulate the entries in the order in which the MetSim GUI does
+        if getattr(real_event, 'sort_fragmentation', False):
+            const_nominal.fragmentation_entries = sortedFragmentationEntries( \
+                const_nominal.fragmentation_entries)
+
     # Convert the sampled inertial v_init and zenith angle to the ground, unless replaying an older run
     if not getattr(real_event, 'legacy_inertial_frame', False):
-        constantsRelativeToGround(const_nominal, getattr(real_event, 'v_rotation', 0.0))
+        fitConstantsRelativeToGround(const_nominal, getattr(real_event, 'v_rotation', 0.0), \
+            getattr(real_event, 'manual_motion', None))
 
     if dir_path!="" and file_name!="":
         # Run the simulation, which completes some fields of the constants that are saved
@@ -518,9 +551,10 @@ def leadingFragmentDescent(simulation_results):
 
 def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
     """ Compute the simulated lengths of the leading fragment at the times of the observed lag points. The
-        simulation passes the height of the first lag point, where the observed length is zero, at the time
-        offset t0 fitted to all lengths with the squared residuals of the likelihood (see
-        wmpl.MetSim.GUI.fitLagTimeOffset), or at t = 0 if the offset is not fitted.
+        simulation passes the height at which the observed length is zero at the time offset t0 fitted to all
+        lengths with the squared residuals of the likelihood (see wmpl.MetSim.GUI.fitLagTimeOffset), or at
+        t = 0 if the offset is not fitted. This is the height_ref of the observations if they have it, and the
+        height of the first lag point otherwise.
 
     Arguments:
         simulation_results: [SimulationResults object] Simulation results.
@@ -545,11 +579,10 @@ def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
     time_data = np.asarray(obs_metsim_obj.time_lag, dtype=np.float64)
     len_data = np.asarray(obs_metsim_obj.length, dtype=np.float64)
 
-    # Find the simulated length and time at the height of the first lag point
-    len_beg = np.interp(obs_metsim_obj.height_lag[0], np.flip(ht_arr), np.flip(len_arr), left=np.nan, \
-        right=np.nan)
-    time_beg = np.interp(obs_metsim_obj.height_lag[0], np.flip(ht_arr), np.flip(time_arr), left=np.nan, \
-        right=np.nan)
+    # Find the simulated length and time at the height where the observed length is zero
+    height_ref = getattr(obs_metsim_obj, 'height_ref', obs_metsim_obj.height_lag[0])
+    len_beg = np.interp(height_ref, np.flip(ht_arr), np.flip(len_arr), left=np.nan, right=np.nan)
+    time_beg = np.interp(height_ref, np.flip(ht_arr), np.flip(time_arr), left=np.nan, right=np.nan)
 
     # The simulation does not reach the first point
     if np.isnan(len_beg) or (len(time_arr) < 2):
@@ -756,6 +789,96 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
 
 
 
+def simulatedLuminosity(simulation_results, obs_data):
+    """ Compute the simulated luminosity at the points of the light curve, averaged over the exposure of the
+        cameras if it is longer than the time step of the simulation.
+
+    The frames are placed by the observed times from the first point, unless the observations have a
+    pick_position. In this case the clocks of the stations are not used, and every frame is placed by the time
+    at which the simulation passes the height of its point.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [object] Observations.
+
+    Return:
+        [ndarray] Simulated luminosity (W), None if the simulation does not cover all observed points.
+    """
+
+    # Compare the USG light curves in time, as their heights are not measured
+    if getattr(obs_data, 'usg_input', False):
+        luminosity_sim, _ = simulatedLuminosityUSG(simulation_results, obs_data)
+
+        return luminosity_sim
+
+    # Map the observed heights onto the simulation up to the first rise of the leading fragment
+    n_descent = leadingFragmentDescent(simulation_results)
+    ht_descent = np.flip(simulation_results.leading_frag_height_arr[:n_descent])
+    simulated_time = np.interp(obs_data.height_lum, ht_descent, \
+        np.flip(simulation_results.time_arr[:n_descent]), left=np.nan, right=np.nan)
+
+    pick_position = getattr(obs_data, 'pick_position', None)
+
+    # Reject the simulation if it does not cover all observed heights
+    expected = obs_data.time_lum if pick_position is None else obs_data.height_lum
+    if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(expected)):
+        return None
+
+    # Take the frame rate of every point if the cameras are different
+    fps_lum = np.broadcast_to(getattr(obs_data, 'fps_lum_points', obs_data.fps_lum), \
+        np.shape(obs_data.time_lum))
+
+    luminosity_sim = np.interp(obs_data.height_lum, ht_descent, \
+        np.flip(simulation_results.luminosity_arr[:n_descent]), left=np.nan, right=np.nan)
+
+    # Integrate the luminosity over the frames if they are longer than the time step of the simulation
+    long_frames = 1/fps_lum > simulation_results.const.dt
+    if np.any(long_frames):
+
+        # Take the time at the end of every frame
+        if pick_position is None:
+            time_arr = simulation_results.time_arr - simulated_time[0]
+            time_frames = obs_data.time_lum[long_frames]
+        else:
+            time_arr = simulation_results.time_arr
+            time_frames = simulated_time[long_frames] + pick_position/fps_lum[long_frames]
+
+        luminosity_sim[long_frames], _ = integrateLuminosity(time_arr, time_frames, \
+            simulation_results.luminosity_arr, simulation_results.const.dt, fps_lum[long_frames], \
+            obs_data.P_0m)
+
+    # Reject the simulation if it does not cover all observed frames
+    if np.sum(~np.isnan(luminosity_sim)) != np.sum(~np.isnan(obs_data.luminosity)):
+        return None
+
+    return luminosity_sim
+
+
+
+def lumPointResiduals(luminosity, luminosity_sim, noise_lum, noise_lum_rel=0.0):
+    """ Compute the residual of every point of a light curve.
+
+    Arguments:
+        luminosity: [ndarray] Observed luminosity (W).
+        luminosity_sim: [ndarray] Simulated luminosity (W).
+        noise_lum: [float] Constant noise (W).
+
+    Keyword arguments:
+        noise_lum_rel: [float] Noise relative to the luminosity. 0 by default.
+
+    Return:
+        residuals, variance: [tuple] Residuals (ndarray) and their variance (float). With the constant noise
+            they are in W, and with the relative noise on the scale on which the noise is 1.
+    """
+
+    if noise_lum_rel == 0:
+        return luminosity - luminosity_sim, noise_lum**2
+
+    return scaleByNoise(luminosity, noise_lum, noise_lum_rel) \
+        - scaleByNoise(luminosity_sim, noise_lum, noise_lum_rel), 1.0
+
+
+
 def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=0.0):
     """ Compute the log-likelihood of every point of a light curve.
 
@@ -772,13 +895,28 @@ def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=
         [ndarray] Log-likelihood of every point.
     """
 
-    variance = noise_lum**2 + (noise_lum_rel*luminosity)**2
+    residuals, variance = lumPointResiduals(luminosity, luminosity_sim, noise_lum, noise_lum_rel)
 
-    if noise_lum_rel == 0:
-        return -0.5*np.log(2*np.pi*variance) - 0.5/variance*(luminosity - luminosity_sim)**2
+    return -0.5*np.log(2*np.pi*(noise_lum**2 + (noise_lum_rel*luminosity)**2)) - 0.5/variance*residuals**2
 
-    return -0.5*np.log(2*np.pi*variance) - 0.5*(scaleByNoise(luminosity, noise_lum, noise_lum_rel) \
-        - scaleByNoise(luminosity_sim, noise_lum, noise_lum_rel))**2
+
+
+def lumLimitDistance(luminosity_sim, obs_data):
+    """ Compute how far the simulated light is below the upper limit before and after a USG fireball.
+
+    Arguments:
+        luminosity_sim: [ndarray] Simulated luminosity at all points (W).
+        obs_data: [object] Observations loaded from a USG input file.
+
+    Return:
+        [ndarray] Distance in units of the noise at every point which is not of the fireball, negative if the
+            simulation is brighter than the limit.
+    """
+
+    noise_lum_rel = getattr(obs_data, 'noise_lum_rel', 0.0)
+
+    return scaleByNoise(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
+        - scaleByNoise(luminosity_sim[~np.asarray(obs_data.lum_fitted)], obs_data.noise_floor, noise_lum_rel)
 
 
 
@@ -793,56 +931,44 @@ def logLikelihoodLum(simulation_results, obs_data):
         [float] Log-likelihood, -np.inf if the simulation does not cover all observed points.
     """
 
-    noise_lum_rel = getattr(obs_data, 'noise_lum_rel', 0.0)
+    luminosity_sim = simulatedLuminosity(simulation_results, obs_data)
+    if luminosity_sim is None:
+        return -np.inf
 
-    # Compare the USG light curves in time, as their heights are not measured
+    log_likelihood = logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
+        getattr(obs_data, 'noise_lum_rel', 0.0))
+
+    # Only use the noise floor as an upper limit of the light before and after a USG fireball
     if getattr(obs_data, 'usg_input', False):
-        luminosity_sim, _ = simulatedLuminosityUSG(simulation_results, obs_data)
-        if luminosity_sim is None:
-            return -np.inf
-
-        log_likelihood = logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
-            noise_lum_rel)
-
-        # Only use the noise floor as an upper limit of the light before and after the fireball
-        outside = ~np.asarray(obs_data.lum_fitted)
-        log_likelihood[outside] = log_ndtr( \
-            scaleByNoise(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
-            - scaleByNoise(luminosity_sim[outside], obs_data.noise_floor, noise_lum_rel))
+        log_likelihood[~np.asarray(obs_data.lum_fitted)] = log_ndtr(lumLimitDistance(luminosity_sim, \
+            obs_data))
 
         return np.sum(log_likelihood)
 
-    # Map the observed heights onto the simulation up to the first rise of the leading fragment
-    n_descent = leadingFragmentDescent(simulation_results)
-    ht_descent = np.flip(simulation_results.leading_frag_height_arr[:n_descent])
-    simulated_time = np.interp(obs_data.height_lum, ht_descent, \
-        np.flip(simulation_results.time_arr[:n_descent]), left=np.nan, right=np.nan)
+    return np.nansum(log_likelihood)
 
-    # Reject the simulation if it does not cover all observed heights
-    if np.sum(~np.isnan(simulated_time)) != np.sum(~np.isnan(obs_data.time_lum)):
-        return -np.inf
 
-    # Take the frame rate of every point if the cameras are different
-    fps_lum = np.broadcast_to(getattr(obs_data, 'fps_lum_points', obs_data.fps_lum), \
-        np.shape(obs_data.time_lum))
 
-    luminosity_sim = np.interp(obs_data.height_lum, ht_descent, \
-        np.flip(simulation_results.luminosity_arr[:n_descent]), left=np.nan, right=np.nan)
+def lagResiduals(simulation_results, obs_data):
+    """ Compute the difference between the observed and the simulated length of every lag point.
 
-    # Integrate the luminosity over the frames if they are longer than the time step of the simulation
-    long_frames = 1/fps_lum > simulation_results.const.dt
-    if np.any(long_frames):
-        luminosity_sim[long_frames], _ = integrateLuminosity( \
-            simulation_results.time_arr - simulated_time[0], obs_data.time_lum[long_frames], \
-            simulation_results.luminosity_arr, simulation_results.const.dt, \
-            fps_lum[long_frames], obs_data.P_0m)
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [object] Observations.
 
-    # Reject the simulation if it does not cover all observed frames
-    if np.sum(~np.isnan(luminosity_sim)) != np.sum(~np.isnan(obs_data.luminosity)):
-        return -np.inf
+    Return:
+        [ndarray] Residuals (m), None if the simulation does not cover all observed points.
+    """
 
-    return np.nansum(logLikelihoodLumPoints(obs_data.luminosity, luminosity_sim, obs_data.noise_lum, \
-        noise_lum_rel))
+    # Compare the lengths at the observed times, with the simulation passing the first point at the fitted
+    #   time offset, which is equal to comparing the lags computed with the same velocity
+    len_sim, _ = simulatedLengthsDynesty(simulation_results, obs_data)
+
+    # Reject the simulation if it does not cover all observed lag points
+    if np.sum(~np.isnan(len_sim)) != np.sum(~np.isnan(obs_data.length)):
+        return None
+
+    return obs_data.length - len_sim
 
 
 
@@ -857,23 +983,50 @@ def logLikelihoodLag(simulation_results, obs_data):
         [float] Log-likelihood, -np.inf if the simulation does not cover all observed points.
     """
 
-    # Compare the lengths at the observed times, with the simulation passing the first point at the fitted
-    #   time offset, which is equal to comparing the lags computed with the same velocity
-    len_sim, _ = simulatedLengthsDynesty(simulation_results, obs_data)
-
-    # Reject the simulation if it does not cover all observed lag points
-    if np.sum(~np.isnan(len_sim)) != np.sum(~np.isnan(obs_data.length)):
+    residuals = lagResiduals(simulation_results, obs_data)
+    if residuals is None:
         return -np.inf
 
-    return np.nansum(-0.5*np.log(2*np.pi*obs_data.noise_lag**2) \
-        - 0.5/(obs_data.noise_lag**2)*(obs_data.length - len_sim)**2)
+    return np.nansum(-0.5*np.log(2*np.pi*obs_data.noise_lag**2) - 0.5/(obs_data.noise_lag**2)*residuals**2)
+
+
+
+def finalMassDistances(simulation_results):
+    """ Compute how far the mass of the main fragment at the end of the simulation is from the mass of the
+        recovered meteorite and from its lower limit. The values are taken from the constants of the
+        simulation, see FINAL_MASS_PARAMETERS.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+
+    Return:
+        mass_distance, limit_distance, error: [tuple of float] Distance from the final mass and from the lower
+            limit, in units of the relative error, and this error. The distances are None if the mass is not
+            given.
+    """
+
+    const = simulation_results.const
+    final_mass, final_mass_min, error = [getattr(const, name, None) for name in FINAL_MASS_PARAMETERS]
+
+    if (final_mass is None) and (final_mass_min is None):
+        return None, None, error
+
+    if error is None:
+        error = FINAL_MASS_ERROR
+
+    # Use a tiny mass if nothing is left of the main fragment, so that its logarithm can be taken
+    mass = max(simulation_results.frag_main.m, const.m_kill)
+
+    mass_distance = None if final_mass is None else np.log(mass/final_mass)/error
+    limit_distance = None if final_mass_min is None else np.log(mass/final_mass_min)/error
+
+    return mass_distance, limit_distance, error
 
 
 
 def logLikelihoodFinalMass(simulation_results):
     """ Compute the log-likelihood of the mass of the recovered meteorite, which is compared with the mass of
-        the main fragment at the end of the simulation. The values are taken from the constants of the
-        simulation, see FINAL_MASS_PARAMETERS.
+        the main fragment at the end of the simulation.
 
     Arguments:
         simulation_results: [SimulationResults object] The simulation.
@@ -882,27 +1035,118 @@ def logLikelihoodFinalMass(simulation_results):
         [float] Log-likelihood, 0 if no final mass is given.
     """
 
-    const = simulation_results.const
-    final_mass, final_mass_min, error = [getattr(const, name, None) for name in FINAL_MASS_PARAMETERS]
-
-    if (final_mass is None) and (final_mass_min is None):
-        return 0.0
-
-    if error is None:
-        error = FINAL_MASS_ERROR
-
-    # Use a tiny mass if nothing is left of the main fragment, so that its logarithm can be taken
-    mass = max(simulation_results.frag_main.m, const.m_kill)
+    mass_distance, limit_distance, error = finalMassDistances(simulation_results)
 
     log_likelihood = 0.0
-    if final_mass is not None:
-        log_likelihood += -0.5*np.log(2*np.pi*error**2) - 0.5*(np.log(mass/final_mass)/error)**2
+    if mass_distance is not None:
+        log_likelihood += -0.5*np.log(2*np.pi*error**2) - 0.5*mass_distance**2
 
     # Only penalize the simulations which end below the lower limit
-    if final_mass_min is not None:
-        log_likelihood += log_ndtr(np.log(mass/final_mass_min)/error)
+    if limit_distance is not None:
+        log_likelihood += log_ndtr(limit_distance)
 
     return log_likelihood
+
+
+
+def simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+    """ Simulate a sample of the parameters if MetSim can be run with it, and set the sampled noise of the
+        observations.
+
+    Arguments:
+        guess_var: [list/ndarray] List of parameter values (guess).
+        obs_metsim_obj: [object] Observation object containing observed data.
+        flags_dict: [dict] Dictionary of flags defining variable types and transformations.
+        fix_var: [dict] Dictionary of fixed variables.
+
+    Keyword arguments:
+        timeout: [int] Timeout in seconds for the simulation, WAKE_TIMEOUT_FACTOR times longer if the wake is
+            fitted. 20 by default.
+
+    Return:
+        simulation_results: [SimulationResults object] The simulation, None if the sample is rejected.
+
+    """
+
+    var_names = list(flags_dict.keys())
+
+    # Work on a copy, so that the sample of the caller is not changed
+    guess_var = np.array(guess_var, dtype=float)
+
+    # Convert the parameters sampled in the logarithm to linear values
+    for i, var_name in enumerate(var_names):
+        if 'log' in flags_dict[var_name]:
+            guess_var[i] = 10**guess_var[i]
+
+    # Reject the values MetSim cannot be run with
+    if not isPhysicalSample(dict(zip(var_names, guess_var)), fix_var):
+        return None
+
+    # Take the sampled noise
+    for i, var_name in enumerate(var_names):
+        if var_name == 'noise_lag':
+            obs_metsim_obj.noise_lag = guess_var[i]
+        if var_name == 'noise_lum':
+            obs_metsim_obj.noise_lum = guess_var[i]
+        if var_name == 'noise_wake':
+            obs_metsim_obj.noise_wake = guess_var[i]
+
+    # Take the relative noise, which is not used if it is not in the prior file
+    obs_metsim_obj.noise_lum_rel = dict(fix_var, **dict(zip(var_names, guess_var))).get('noise_lum_rel', 0.0)
+
+    if 'erosion_mass_max' in var_names and 'm_init' in var_names:
+        # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the m_init
+        if guess_var[var_names.index('erosion_mass_max')] > guess_var[var_names.index('m_init')]:
+            return None
+
+    if 'erosion_height_start' in var_names and 'erosion_height_change' in var_names:
+        # check if the guess_var of the erosion_height_start is smaller than the guess_var of the erosion_height_change
+        if guess_var[var_names.index('erosion_height_change')] > guess_var[var_names.index('erosion_height_start')]:
+            return None
+        
+    if 'erosion_rho_change' in var_names and 'rho' in var_names:
+        # check if the guess_var of the erosion_height_start is smaller than the guess_var of the erosion_height_change
+        if guess_var[var_names.index('rho')] > guess_var[var_names.index('erosion_rho_change')]:
+            return None
+
+    fit_wake = 'wake' in getattr(obs_metsim_obj, 'fit_data', DEFAULT_FIT_DATA)
+
+    # Give more time to the simulations with the wake
+    if fit_wake:
+        timeout *= WAKE_TIMEOUT_FACTOR
+
+    ### ONLY on LINUX ###
+
+    # check if the OS is not Linux
+    if os.name != 'posix':
+        # If not Linux, run the simulation without timeout
+        try:
+            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
+                compute_wake=fit_wake)
+
+        # Reject an unphysical draw
+        except ZeroDivisionError:
+            return None
+    else:
+        # Set timeout handler
+        signal.signal(signal.SIGALRM, timeout_handler)
+        signal.alarm(timeout)  # Start the timer for timeout
+        # get simulated LC intensity on the object
+        try: # try to run the simulation
+            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
+                compute_wake=fit_wake)
+        except TimeoutException:
+            print('timeout')
+            return None  # immediately reject if times out
+
+        # Reject an unphysical draw
+        except ZeroDivisionError:
+            return None
+
+        finally:
+            signal.alarm(0)  # Cancel alarm
+
+    return simulation_results
 
 
 
@@ -924,84 +1168,12 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
 
     """
 
-    var_names = list(flags_dict.keys())
-
-    # Work on a copy, so that the sample of the caller is not changed
-    guess_var = np.array(guess_var, dtype=float)
-
-    # Convert the parameters sampled in the logarithm to linear values
-    for i, var_name in enumerate(var_names):
-        if 'log' in flags_dict[var_name]:
-            guess_var[i] = 10**guess_var[i]
-
-    # Reject the values MetSim cannot be run with
-    if not isPhysicalSample(dict(zip(var_names, guess_var)), fix_var):
+    simulation_results = simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, \
+        timeout=timeout)
+    if simulation_results is None:
         return -np.inf
 
-    # Take the sampled noise
-    for i, var_name in enumerate(var_names):
-        if var_name == 'noise_lag':
-            obs_metsim_obj.noise_lag = guess_var[i]
-        if var_name == 'noise_lum':
-            obs_metsim_obj.noise_lum = guess_var[i]
-        if var_name == 'noise_wake':
-            obs_metsim_obj.noise_wake = guess_var[i]
-
-    # Take the relative noise, which is not used if it is not in the prior file
-    obs_metsim_obj.noise_lum_rel = dict(fix_var, **dict(zip(var_names, guess_var))).get('noise_lum_rel', 0.0)
-
-    if 'erosion_mass_max' in var_names and 'm_init' in var_names:
-        # check if the guess_var of the erosion_mass_max is smaller than the guess_var of the m_init
-        if guess_var[var_names.index('erosion_mass_max')] > guess_var[var_names.index('m_init')]:
-            return -np.inf
-
-    if 'erosion_height_start' in var_names and 'erosion_height_change' in var_names:
-        # check if the guess_var of the erosion_height_start is smaller than the guess_var of the erosion_height_change
-        if guess_var[var_names.index('erosion_height_change')] > guess_var[var_names.index('erosion_height_start')]:
-            return -np.inf
-        
-    if 'erosion_rho_change' in var_names and 'rho' in var_names:
-        # check if the guess_var of the erosion_height_start is smaller than the guess_var of the erosion_height_change
-        if guess_var[var_names.index('rho')] > guess_var[var_names.index('erosion_rho_change')]:
-            return -np.inf
-
     fit_data = getattr(obs_metsim_obj, 'fit_data', DEFAULT_FIT_DATA)
-    fit_wake = 'wake' in fit_data
-
-    # Give more time to the simulations with the wake
-    if fit_wake:
-        timeout *= WAKE_TIMEOUT_FACTOR
-
-    ### ONLY on LINUX ###
-
-    # check if the OS is not Linux
-    if os.name != 'posix':
-        # If not Linux, run the simulation without timeout
-        try:
-            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
-                compute_wake=fit_wake)
-
-        # Reject an unphysical draw
-        except ZeroDivisionError:
-            return -np.inf
-    else:
-        # Set timeout handler
-        signal.signal(signal.SIGALRM, timeout_handler)
-        signal.alarm(timeout)  # Start the timer for timeout
-        # get simulated LC intensity on the object
-        try: # try to run the simulation
-            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
-                compute_wake=fit_wake)
-        except TimeoutException:
-            print('timeout')
-            return -np.inf  # immediately return -np.inf if times out
-
-        # Reject an unphysical draw
-        except ZeroDivisionError:
-            return -np.inf
-
-        finally:
-            signal.alarm(0)  # Cancel alarm
 
     # Add up the likelihoods of the fitted data
     log_likelihood_tot = 0.0
@@ -1009,7 +1181,7 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         log_likelihood_tot += logLikelihoodLum(simulation_results, obs_metsim_obj)
     if ('lag' in fit_data) and np.isfinite(log_likelihood_tot):
         log_likelihood_tot += logLikelihoodLag(simulation_results, obs_metsim_obj)
-    if fit_wake and np.isfinite(log_likelihood_tot):
+    if ('wake' in fit_data) and np.isfinite(log_likelihood_tot):
         log_likelihood_tot += logLikelihoodWake(simulation_results, obs_metsim_obj.wake_profiles, \
             obs_metsim_obj.noise_wake)
 
@@ -1017,3 +1189,85 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
     log_likelihood_tot += logLikelihoodFinalMass(simulation_results)
 
     return log_likelihood_tot
+
+
+
+def limitResidual(distance):
+    """ Compute the residual of a one-sided limit for a least-squares fit. Half of its square is the negative
+        log-likelihood of the limit.
+
+    Arguments:
+        distance: [float or ndarray] Distance from the limit in units of the noise, negative beyond the limit.
+
+    Return:
+        [float or ndarray] Residual, almost zero well inside of the limit.
+    """
+
+    return np.sqrt(-2*log_ndtr(distance))
+
+
+
+def residualsDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+    """ Calculate the residuals of a sample in units of the noise, for a least-squares fit. Half of the sum of
+        their squares is the negative log-likelihood of logLikelihoodDynesty, without the terms which only
+        depend on the noise.
+
+    Arguments:
+        guess_var: [list/ndarray] List of parameter values (guess).
+        obs_metsim_obj: [object] Observation object containing observed data.
+        flags_dict: [dict] Dictionary of flags defining variable types and transformations.
+        fix_var: [dict] Dictionary of fixed variables.
+
+    Keyword arguments:
+        timeout: [int] Timeout in seconds for the simulation. 20 by default.
+
+    Return:
+        [ndarray] Residuals of the light curve, the lag and the final mass, as far as they are fitted. None if
+            the likelihood of the sample is zero.
+
+    """
+
+    fit_data = getattr(obs_metsim_obj, 'fit_data', DEFAULT_FIT_DATA)
+    if 'wake' in fit_data:
+        raise ValueError("The wake has no residuals, as its likelihood is integrated over the unknown " \
+            "brightness and position")
+
+    simulation_results = simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, \
+        timeout=timeout)
+    if simulation_results is None:
+        return None
+
+    residuals = []
+    if 'lum' in fit_data:
+
+        luminosity_sim = simulatedLuminosity(simulation_results, obs_metsim_obj)
+        if luminosity_sim is None:
+            return None
+
+        lum_residuals, variance = lumPointResiduals(obs_metsim_obj.luminosity, luminosity_sim, \
+            obs_metsim_obj.noise_lum, getattr(obs_metsim_obj, 'noise_lum_rel', 0.0))
+        lum_residuals = lum_residuals/np.sqrt(variance)
+
+        # Only use the noise floor as an upper limit of the light before and after a USG fireball
+        if getattr(obs_metsim_obj, 'usg_input', False):
+            lum_residuals[~np.asarray(obs_metsim_obj.lum_fitted)] = limitResidual( \
+                lumLimitDistance(luminosity_sim, obs_metsim_obj))
+
+        residuals.append(lum_residuals)
+
+    if 'lag' in fit_data:
+
+        lag_residuals = lagResiduals(simulation_results, obs_metsim_obj)
+        if lag_residuals is None:
+            return None
+
+        residuals.append(lag_residuals/obs_metsim_obj.noise_lag)
+
+    # Compare the final mass with the recovered one if it is given
+    mass_distance, limit_distance, _ = finalMassDistances(simulation_results)
+    if mass_distance is not None:
+        residuals.append([mass_distance])
+    if limit_distance is not None:
+        residuals.append([limitResidual(limit_distance)])
+
+    return np.concatenate(residuals)
