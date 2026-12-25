@@ -2202,6 +2202,22 @@
       <string>PSO particles</string>
      </property>
     </widget>
+    <widget class="QPushButton" name="fitWindowButton">
+     <property name="geometry">
+      <rect>
+       <x>10</x>
+       <y>2</y>
+       <width>101</width>
+       <height>23</height>
+      </rect>
+     </property>
+     <property name="toolTip">
+      <string>Fit chosen parameters to the light curve and the lag, starting from the values in this window</string>
+     </property>
+     <property name="text">
+      <string>Fit window</string>
+     </property>
+    </widget>
     <widget class="QPushButton" name="fitStationsButton">
      <property name="geometry">
       <rect>

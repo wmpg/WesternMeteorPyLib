@@ -29,7 +29,7 @@ from PyQt5.uic import loadUi
 
 from wmpl.Formats.Met import loadMet
 from wmpl.Formats.ECSV import loadECSVs
-from wmpl.MetSim.FitWindow import FitStationsWindow, HistoryWindow
+from wmpl.MetSim.FitWindow import FitStationsWindow, FitWindow, HistoryWindow
 from wmpl.MetSim.GUITools import MatplotlibPopupWindow
 from wmpl.MetSim.MetSimErosion import runSimulation, Constants, zenithAngleAtSimulationBegin, \
     constantsRelativeToGround, loadedConstantsRelativeToGround, usesAtmDensityTable, atmDensityDescription
@@ -85,6 +85,9 @@ LAG_TIME_OFFSET_TOLERANCE = 1e-7
 
 # Opacity of the points of the stations which are not used in the fits
 UNUSED_POINTS_ALPHA = 0.25
+
+# Lines of the result of a fit which was not accepted yet
+FIT_CANDIDATE_STYLE = {'color': 'magenta', 'linewidth': 1.5, 'alpha': 0.8, 'label': "Fit, not accepted"}
 
 # Input parameters of the fragmentation entries
 FRAG_ENTRY_INPUTS = ['frag_type', 'height', 'number', 'mass_percent', 'sigma', 'gamma', 'erosion_coeff', \
@@ -1024,6 +1027,39 @@ def fragmentLineInputs(line):
 
 
 
+def fragmentationFileLines(file_path):
+    """ Read the inputs of the entries in a fragmentation file.
+
+    Arguments:
+        file_path: [str] Path to the fragmentation file.
+
+    Return:
+        [list] Sorted texts of the inputs of all entries, see fragmentLineInputs. Empty if there is no file.
+    """
+
+    if not os.path.isfile(file_path):
+        return []
+
+    with open(file_path) as f:
+        return sorted([fragmentLineInputs(line) for line in f.read().splitlines() \
+            if line.split("#")[0].strip()])
+
+
+
+def fragmentationEntryLines(entries):
+    """ Take the inputs of fragmentation entries as they are written to the fragmentation file.
+
+    Arguments:
+        entries: [list] Fragmentation entries.
+
+    Return:
+        [list] Sorted texts of the inputs of all entries, as given by fragmentationFileLines.
+    """
+
+    return sorted([fragmentLineInputs(frag_entry.toString(write_parent=True)) for frag_entry in entries])
+
+
+
 class FragmentationContainer(object):
     def __init__(self, gui, fragmentation_file_path):
         """ Class which handles fragmentation file I/O. 
@@ -1660,6 +1696,31 @@ def fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, time_data, len_d
 
 
     return float(time_offset)
+
+
+
+def simulationFromHeight(sr, height):
+    """ Take the simulated motion of the leading fragment from the height at which the observed lengths are
+        zero.
+
+    Arguments:
+        sr: [SimulationResults object] Simulation results.
+        height: [float] Height at which the lengths and the times are zero (m).
+
+    Return:
+        (heights, times, lengths, velocities): [tuple of ndarrays] The simulation below the height (m, s, m,
+            m/s).
+    """
+
+    # Find the simulated length and time at the height
+    len_beg, time_beg = [scipy.interpolate.interp1d(sr.leading_frag_height_arr, values, bounds_error=False, \
+        fill_value='extrapolate')(height) for values in (sr.leading_frag_length_arr, sr.time_arr)]
+
+    lengths = sr.leading_frag_length_arr - len_beg
+    below = lengths > 0
+
+    return sr.leading_frag_height_arr[below], (sr.time_arr - time_beg)[below], lengths[below], \
+        sr.leading_frag_vel_arr[below]
 
 
 
@@ -3694,6 +3755,10 @@ class MetSimGUI(QMainWindow):
         self.fit_stations_off = set()
         self.fit_stations_window = None
 
+        # Window of the fit, and the simulation of its result until it is accepted
+        self.fit_window = None
+        self.fit_candidate = None
+
         ### ###
     
 
@@ -3857,6 +3922,7 @@ class MetSimGUI(QMainWindow):
         self.runSimButton.clicked.connect(self.runSimulationGUI)
         self.autoFitButton.clicked.connect(self.autoFit)
         self.fitStationsButton.clicked.connect(self.openFitStationsWindow)
+        self.fitWindowButton.clicked.connect(self.openFitWindow)
 
 
         self.fragmentationGroup.toggled.connect(self.toggleFragmentation)
@@ -5081,6 +5147,11 @@ class MetSimGUI(QMainWindow):
             self.magnitudePlot.canvas.axes.plot(sr.abs_magnitude, sr.leading_frag_height_arr/1000, \
                 label='Simulated', color='k', alpha=0.5)
 
+            # Plot the result of the fit
+            if (self.fit_candidate is not None) and (not show_previous):
+                self.magnitudePlot.canvas.axes.plot(self.fit_candidate.abs_magnitude, \
+                    self.fit_candidate.leading_frag_height_arr/1000, **FIT_CANDIDATE_STYLE)
+
 
             if self.electron_density_plot_show:
 
@@ -5185,6 +5256,32 @@ class MetSimGUI(QMainWindow):
         self.magnitudePlot.canvas.draw()
 
 
+    def fitTimeOffset(self, norm_sim_time, norm_sim_len, norm_sim_vel):
+        """ Fit the time at which a simulation passes the height of the first point to the lengths used by the
+            automated fit, with the same weights.
+
+        Arguments:
+            norm_sim_time: [ndarray] Simulated times from the height of the first point (s).
+            norm_sim_len: [ndarray] Simulated lengths from the height of the first point (m).
+            norm_sim_vel: [ndarray] Simulated velocities (m/s).
+
+        Return:
+            [float] Time offset (s), 0 if it is not fitted.
+        """
+
+        if not self.const.fit_lag_time_offset:
+            return 0.0
+
+        fit_input_data = self.fitInputData()
+        time_offset_max = lagTimeOffsetMax([obs.time_data[obs.ignore_list == 0] \
+            for obs in self.traj.observations])
+
+        return fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, fit_input_data[:, 2], \
+            fit_input_data[:, 3], weights=lagWeights(fit_input_data[:, 0], self.autofit_lag_weights, \
+            self.autofit_lag_weight_ht_change), time_offset_max=time_offset_max)
+
+
+
     def updateInterpolations(self, show_previous=False):
         """ Update variables interpolating simulation results and interfacing with the trajectory.
             This is used to correctly compute the lag and to accurately compare simulated and observed 
@@ -5222,31 +5319,12 @@ class MetSimGUI(QMainWindow):
             # Find the simulated velocity at the trajectory beginning
             self.sim_vel_beg = self.sim_vel_interp(self.traj.rbeg_ele)
 
-            # Set the simulated length at the beginning of observations to zero
-            norm_sim_len = sr.leading_frag_length_arr - self.sim_len_beg
-
-            # Compute the normalized time
-            norm_sim_time = sr.time_arr - self.sim_time_beg
-
-
-            self.norm_sim_ht = sr.leading_frag_height_arr[norm_sim_len > 0]
-            self.norm_sim_time = norm_sim_time[norm_sim_len > 0]
-            norm_sim_vel = sr.leading_frag_vel_arr[norm_sim_len > 0]
-            self.norm_sim_len = norm_sim_len[norm_sim_len > 0]
-
-            # Fit the time at which the simulation passes the height of the first point to the lengths used
-            #   by the automated fit, with the same weights
-            self.sim_time_offset = 0.0
-            if self.const.fit_lag_time_offset:
-                fit_input_data = self.fitInputData()
-                time_offset_max = lagTimeOffsetMax([obs.time_data[obs.ignore_list == 0] \
-                    for obs in self.traj.observations])
-                self.sim_time_offset = fitLagTimeOffset(self.norm_sim_time, self.norm_sim_len, norm_sim_vel, \
-                    fit_input_data[:, 2], fit_input_data[:, 3], weights=lagWeights(fit_input_data[:, 0], \
-                    self.autofit_lag_weights, self.autofit_lag_weight_ht_change), \
-                    time_offset_max=time_offset_max)
+            # Set the simulated length and time at the beginning of observations to zero
+            self.norm_sim_ht, self.norm_sim_time, self.norm_sim_len, norm_sim_vel = simulationFromHeight(sr, \
+                self.traj.rbeg_ele)
 
             # Shift the simulated time so the simulation passes the height of the first point at the offset
+            self.sim_time_offset = self.fitTimeOffset(self.norm_sim_time, self.norm_sim_len, norm_sim_vel)
             self.norm_sim_time = self.norm_sim_time + self.sim_time_offset
 
             # Keep the offset of the current simulation with the constants, so it is saved with them
@@ -5365,6 +5443,11 @@ class MetSimGUI(QMainWindow):
             # Plot the simulated velocity at the leading fragment
             self.velocityPlot.canvas.axes.plot(sr.leading_frag_vel_arr/1000, sr.leading_frag_height_arr/1000,\
                 label='Simulated - leading', color='k', alpha=0.5, linestyle="dashed")
+
+            # Plot the leading fragment of the result of the fit
+            if (self.fit_candidate is not None) and (not show_previous):
+                self.velocityPlot.canvas.axes.plot(self.fit_candidate.leading_frag_vel_arr/1000, \
+                    self.fit_candidate.leading_frag_height_arr/1000, **FIT_CANDIDATE_STYLE)
 
 
 
@@ -5553,6 +5636,13 @@ class MetSimGUI(QMainWindow):
             # Plot the lag
             lag_plot.plot(sim_lag, sim_lag_ht/1000, 
                           label='Simulated - leading', color='k', alpha=0.5, linestyle='dashed')
+
+            # Plot the lag of the result of the fit from the same speed
+            if (self.fit_candidate is not None) and (not show_previous):
+                fit_ht, fit_time, fit_len, fit_vel = simulationFromHeight(self.fit_candidate, \
+                    self.traj.rbeg_ele)
+                fit_time = fit_time + self.fitTimeOffset(fit_time, fit_len, fit_vel)
+                lag_plot.plot(fit_len - self.sim_vel_beg*fit_time, fit_ht/1000, **FIT_CANDIDATE_STYLE)
 
 
             # # Plot lag of the brightest point on the trajectory
@@ -6238,6 +6328,9 @@ class MetSimGUI(QMainWindow):
         if self.history_window is not None:
             self.history_window.updateTable(self.solution)
 
+        if self.fit_window is not None:
+            self.fit_window.guiSimulated()
+
 
 
     def openHistoryWindow(self, event):
@@ -6269,6 +6362,21 @@ class MetSimGUI(QMainWindow):
 
         self.updateInputBoxes()
         self.runSimulationGUI()
+
+
+
+    def nameSolution(self, name, n_solutions):
+        """ Describe the shown solution in the history by where it is from, if it is a new one.
+
+        Arguments:
+            name: [str] Description.
+            n_solutions: [int] Number of solutions in the history before it was simulated.
+        """
+
+        if len(self.history) > n_solutions:
+            self.solution.changed = name
+            if self.history_window is not None:
+                self.history_window.updateTable(self.solution)
 
 
 
@@ -6810,13 +6918,72 @@ class MetSimGUI(QMainWindow):
 
 
     def fitStationsChanged(self):
-        """ Update the time offset and the plots after the stations used in the fits were changed. """
+        """ Update the plots and the fit window after the stations used in the fits were changed. """
+
+        self.updateComparison()
+
+        if self.fit_window is not None:
+            self.fit_window.updateStations()
+
+
+
+    def updateComparison(self):
+        """ Update the time offset and the plots which compare the simulation with the observations. """
 
         self.updateInterpolations()
         self.updateMagnitudePlot()
         self.updateVelocityPlot()
         self.updateLagPlot()
         self.updateWakeHeightLines()
+
+
+
+    def openFitWindow(self, event):
+        """ Open the window in which chosen parameters are fitted. """
+
+        if self.fit_window is None:
+            self.fit_window = FitWindow(self)
+
+        self.fit_window.show()
+        self.fit_window.raise_()
+
+
+
+    def showFitCandidate(self, sr):
+        """ Show the result of a fit in the plots, next to the simulated solution.
+
+        Arguments:
+            sr: [SimulationResults object] Simulation of the result, None to remove it.
+        """
+
+        if self.fit_candidate is not sr:
+            self.fit_candidate = sr
+            self.updateComparison()
+
+
+
+    def fragmentationFileChanged(self):
+        """ Check if the fragmentation file was edited since it was read.
+
+        Return:
+            [bool] True if its entries are not the ones of the GUI.
+        """
+
+        if self.fragmentation is None:
+            return False
+
+        return fragmentationFileLines(self.fragmentation.fragmentation_file_path) \
+            != fragmentationEntryLines(self.fragmentation.fragmentation_entries)
+
+
+
+    def closeEvent(self, event):
+        """ End a running fit and its processes when the main window is closed. """
+
+        if self.fit_window is not None:
+            self.fit_window.endFit()
+
+        QMainWindow.closeEvent(self, event)
 
 
 
@@ -7208,21 +7375,13 @@ class MetSimGUI(QMainWindow):
         """
 
         file_path = os.path.join(self.dir_path, const.fragmentation_file_name)
-        if (not const.fragmentation_entries) or (not os.path.isfile(file_path)):
-            return []
-
-        with open(file_path) as f:
-            lines_file = sorted([fragmentLineInputs(line) for line in f.read().splitlines() \
-                if line.split("#")[0].strip()])
-
-        if not lines_file:
+        lines_file = fragmentationFileLines(file_path)
+        if (not const.fragmentation_entries) or (not lines_file):
             return []
 
         # Compare the file with the fit and with the solutions in the history
         for const_kept in [const] + [solution.state['const'] for solution in self.history]:
-            if lines_file == sorted([fragmentLineInputs(frag_entry.toString(write_parent=True)) \
-                for frag_entry in const_kept.fragmentation_entries]):
-
+            if lines_file == fragmentationEntryLines(const_kept.fragmentation_entries):
                 return []
 
         return ["The fragmentation entries in {:s} ({:d}) differ from those of the fit and of all solutions " \
@@ -7279,10 +7438,7 @@ class MetSimGUI(QMainWindow):
         # Simulate the fit, and name the file in the history if it is a new solution
         n_solutions = len(self.history)
         self.runSimulationGUI()
-        if len(self.history) > n_solutions:
-            self.solution.changed = "loaded {:s}".format(file_name)
-            if self.history_window is not None:
-                self.history_window.updateTable(self.solution)
+        self.nameSolution("loaded {:s}".format(file_name), n_solutions)
 
 
 

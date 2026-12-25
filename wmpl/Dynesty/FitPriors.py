@@ -488,8 +488,8 @@ def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False
     if hasErosionChange(const) and (const.erosion_rho_change < const.rho) and isChosen('rho', "", fit_params):
 
         if 'erosion_rho_change' in (fit_params or []):
-            raise FitPriorsError("erosion_rho_change is lower than rho in the manual fit, so they cannot be " \
-                "fitted together")
+            raise FitPriorsError("erosion_rho_change is lower than rho in the manual fit, so they cannot " \
+                "be fitted together")
 
         print("NOTE: erosion_rho_change is fixed, as it is lower than rho in the manual fit. To fit it, do " \
             "not fit rho.")
