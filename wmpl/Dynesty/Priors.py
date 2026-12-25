@@ -945,6 +945,27 @@ def readSimParams(file_path, user_inputs=None, object_meteor=None):
 
 
 
+def parseFitData(text):
+    """ Read which data is fitted.
+
+    Arguments:
+        text: [str] Names of the data, lum (light curve), lag and wake, separated by commas.
+
+    Return:
+        [tuple of str] Names of the data, always in the same order.
+    """
+
+    names = [name.strip().lower() for name in text.split(',')]
+
+    for name in names:
+        if name not in FIT_DATA_NOISE:
+            raise ValueError("Unknown data to fit '{:s}', use {:s} separated by commas".format(name, \
+                ", ".join(FIT_DATA_NOISE)))
+
+    return tuple([name for name in FIT_DATA_NOISE if name in names])
+
+
+
 def removeUnusedNoise(bounds, flags_dict, fixed_values, fit_data):
     """ Remove the noise of the data which is not fitted from the parameters, as it does not change the
         likelihood. The error of the magnitudes is removed with the noise of the light curve.

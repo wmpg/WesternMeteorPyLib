@@ -11,7 +11,7 @@ import scipy.stats
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
     isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma, \
-    boundaryDistance, circularInterval, jackknifeInterval
+    boundaryDistance, circularInterval, jackknifeInterval, boundedLeastSquaresStep
 
 
 
@@ -268,6 +268,41 @@ def testCircularIntervalIsOneArc():
 
 
 
+def testBoundedLeastSquaresStep():
+    """ Check the least-squares step against the exact solution and a grid of the steps inside of the box. """
+
+    rng = np.random.default_rng(1)
+    jacobian = rng.normal(size=(20, 2))
+    residuals = rng.normal(size=20)
+    step_max = np.array([10.0, 10.0])
+
+    exact = -np.linalg.lstsq(jacobian, residuals, rcond=None)[0]
+    step = boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max, damping=1e-9)
+    assert np.allclose(step, exact, rtol=1e-6)
+
+    # Limit the first parameter, for which the best value of the other one is different
+    step_max[0] = 0.3*np.abs(exact[0])
+    step = boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max, damping=1e-9)
+    assert np.isclose(np.abs(step[0]), step_max[0], rtol=1e-12)
+    grid = np.linspace(-1.0, 1.0, 20001)
+    sums = np.sum((residuals[:, None] + jacobian[:, :1]*step[0] + jacobian[:, 1:]*grid)**2, axis=0)
+    assert np.isclose(step[1], grid[np.argmin(sums)], atol=1e-4)
+    assert np.abs(step[1] - exact[1]) > 1e-3
+
+    # A parameter which cannot be moved, or which does not change the residuals, stays where it is
+    step_max[0] = 0.0
+    step = boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max, damping=1e-9)
+    assert step[0] == 0.0
+    assert np.isclose(step[1], -np.dot(jacobian[:, 1], residuals)/np.sum(jacobian[:, 1]**2), rtol=1e-6)
+
+    jacobian[:, 1] = 0.0
+    assert np.array_equal(boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max), [0.0, 0.0])
+    step_max[0] = 10.0
+    step = boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max)
+    assert (step[0] != 0) and np.isclose(step[1], 0.0, atol=1e-12)
+
+
+
 if __name__ == "__main__":
 
     # Run all tests
@@ -275,7 +310,7 @@ if __name__ == "__main__":
         testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
         testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
         testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc, \
-        testJackknifeIntervalOfTheMeanIsTheStudentInterval]
+        testJackknifeIntervalOfTheMeanIsTheStudentInterval, testBoundedLeastSquaresStep]
 
     for test in test_list:
         test()

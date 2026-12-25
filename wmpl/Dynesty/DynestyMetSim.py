@@ -37,7 +37,7 @@ from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique
     USG_V_KILL
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS, \
     loadPriorsAndGenerateBounds, addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, \
-    findStrongestFlare, readSimParams, removeUnusedNoise, priorDynesty
+    findStrongestFlare, parseFitData, readSimParams, removeUnusedNoise, priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
@@ -1319,27 +1319,6 @@ def groundFrameMarkerPath(dynesty_file):
     """
 
     return dynesty_file + '.ground_frame'
-
-
-
-def parseFitData(text):
-    """ Read which data is fitted.
-
-    Arguments:
-        text: [str] Names of the data, lum (light curve), lag and wake, separated by commas.
-
-    Return:
-        [tuple of str] Names of the data, always in the same order.
-    """
-
-    names = [name.strip().lower() for name in text.split(',')]
-
-    for name in names:
-        if name not in FIT_DATA_NOISE:
-            raise ValueError("Unknown data to fit '{:s}', use {:s} separated by commas".format(name, \
-                ", ".join(FIT_DATA_NOISE)))
-
-    return tuple([name for name in FIT_DATA_NOISE if name in names])
 
 
 

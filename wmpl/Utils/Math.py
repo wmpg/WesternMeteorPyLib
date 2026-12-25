@@ -1551,6 +1551,49 @@ def scaleByNoise(values, noise, noise_rel):
 
 
 
+def boundedLeastSquaresStep(jacobian, residuals, step_min, step_max, damping=1e-3):
+    """ Compute the step of the parameters which minimizes the sum of the squared residuals inside of a box, if
+        the residuals change linearly with the parameters (Gauss-Newton step).
+
+    Arguments:
+        jacobian: [ndarray] Derivatives of the residuals (rows) by the parameters (columns).
+        residuals: [ndarray] Residuals at the present parameters.
+        step_min: [ndarray] Lowest step of every parameter.
+        step_max: [ndarray] Highest step of every parameter. A parameter with the same lowest and highest step
+            is not changed.
+
+    Keyword arguments:
+        damping: [float] Damping of the step (Levenberg-Marquardt), relative to the largest norm of the columns
+            of the Jacobian. 1e-3 by default. It keeps the parameters which do not change the residuals at
+            their values.
+
+    Return:
+        [ndarray] Step of every parameter.
+    """
+
+    step = np.array(step_min, dtype=float)
+    norms = np.linalg.norm(jacobian, axis=0)
+
+    # Skip the parameters which cannot be changed
+    free = step_max > step_min
+    if (not np.any(free)) or (np.max(norms) == 0):
+        return np.clip(np.zeros(len(step)), step_min, step_max)
+
+    # Move the steps which are fixed at a value which is not zero to the residuals
+    residuals = residuals + np.dot(jacobian[:, ~free], step[~free])
+
+    # Add one residual per parameter for the damping
+    n_free = np.count_nonzero(free)
+    matrix = np.vstack([jacobian[:, free], damping*np.max(norms)*np.eye(n_free)])
+    solution = scipy.optimize.lsq_linear(matrix, -np.append(residuals, np.zeros(n_free)), \
+        bounds=(step_min[free], step_max[free]), method='bvls')
+
+    step[free] = np.clip(solution.x, step_min[free], step_max[free])
+
+    return step
+
+
+
 def percentileSigma(percentiles):
     """ The standard deviation of a Gaussian from its 16th and 84th percentiles, half the distance between
         them.
