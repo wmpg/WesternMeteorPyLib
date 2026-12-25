@@ -1269,8 +1269,9 @@ def endFitPool(pool):
         pool: [ProcessPoolExecutor object] The pool, see makeFitPool.
     """
 
-    # Take the processes before the shutdown, which forgets them
+    # Take the processes and the thread of the pool before the shutdown, which forgets them
     processes, call_queue = list((pool._processes or {}).values()), pool._call_queue
+    manager_thread = pool._executor_manager_thread
 
     pool.shutdown(wait=False, cancel_futures=True)
 
@@ -1279,9 +1280,16 @@ def endFitPool(pool):
     for process in processes:
         process.join()
 
-    # End the thread which sends the simulations, as it would wait forever for the ended processes
-    if call_queue is not None:
-        call_queue._reader.close()
+    # End the thread which sends the simulations if it still waits for the ended processes, but do not close
+    #   the pipe at the same time as newer versions of Python, which do it themselves
+    if manager_thread is not None:
+        manager_thread.join(0.5)
+
+        if manager_thread.is_alive():
+            try:
+                call_queue._reader.close()
+            except OSError:
+                pass
 
 
 
