@@ -64,7 +64,7 @@ Solving a meteor is done in three stages:
    station), and the intersection of the two planes of the lines of sight gives a plausible meteor:
    it begins between 50 and 150 km and ends between 20 and 130 km, below where it began, the
    average velocities measured by the two stations differ by no more than `--maxveldiff` percent, and
-   their mean is between 3 and 73 km/s. A group of paired observations is a candidate. Two
+   their mean is between 3 and 75 km/s. A group of paired observations is a candidate. Two
    candidates are compared by the mean times of their reference observations (the last observation
    of each candidate). If these are within `--maxtoffset` seconds and the candidates share two or more
    observations, they are merged; if they share only one observation, they are merged only if their
@@ -257,14 +257,16 @@ the stage to the file name:
 | `3` | `_simplemc` |
 | `0` or `7` | `_full` |
 
-## Final trajectory heights and station separation
+## Final trajectory heights, speed and station separation
 
-The correlator checks the heights above mean sea level of each simple and Monte Carlo solution before
-saving it or sending it to the geocentric pipeline. The begin height must be 50-200 km and the end height
-10-200 km, including the endpoints. At least two stations used in the final fit must be 5 km or more
-apart. Nearby cameras may still contribute when another retained station provides that separation.
-If adding observations puts a solution outside the limits, the previous solution stays in place. If a
-Monte Carlo result fails the check in mode 2, the simple solution stays in place.
+The correlator checks the heights above mean sea level and the average speed of each simple and Monte Carlo
+solution before saving it or sending it to the geocentric pipeline. The begin height must be 50-200 km, the
+end height 10-200 km and the average speed 3-75 km/s, including the endpoints. A meteor bound to the Sun can
+reach 73.6 km/s in early January, when the Earth is the fastest, and the rest is a margin for the measurement
+errors. At least two stations used in the final fit must be 5 km or more apart. Nearby cameras may still
+contribute when another retained station provides that separation. If adding observations puts a solution
+outside the limits, the previous solution stays in place. If a Monte Carlo result fails the check in mode 2,
+the simple solution stays in place.
 
 ## Objects bound to the Earth
 
@@ -277,7 +279,7 @@ handles them as it always has: the simple solution is saved in `trajectories/`, 
 rejects it with `The orbit could not be computed!`. Only the GMN main server runs with `--geocentric`.
 
 A simple solution whose speed before the atmosphere (`v_inf`) is below the escape velocity at its
-reference point, and whose average speed is in the accepted range of 3-73 km/s, is not saved in
+reference point, and whose average speed is in the accepted range of 3-75 km/s, is not saved in
 `trajectories/` and not handed to the Monte Carlo stage. The solution is saved into the queue of the
 geocentric pipeline instead, as `geocentric/queue/<traj_id>_trajectory.pickle` under `--outdir`, and its
 observations are marked as paired, as they belong to this object. It is not in the trajectories
