@@ -344,8 +344,37 @@ def finalHeightsError(traj, traj_constraints=None):
 
 
 
+def finalSpeedError(traj, traj_constraints=None):
+    """ Check that the average speed of a final solution is in the allowed range.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory.
+
+    Keyword arguments:
+        traj_constraints: [TrajectoryConstraints object] Constraints with the allowed range. None by default,
+            in which case the default constraints are used.
+
+    Return:
+        [str] Why the solution is rejected, or None if the speed is in range.
+    """
+
+    if traj_constraints is None:
+        traj_constraints = TrajectoryConstraints()
+
+    v_avg = getattr(traj.orbit, 'v_avg', None)
+    if v_avg is None:
+        return "Missing average speed of the final solution"
+
+    if traj_constraints.v_avg_min <= v_avg/1000 <= traj_constraints.v_avg_max:
+        return None
+
+    return "Average velocity outside range: {:.1f} < {:.1f} < {:.1f} km/s, skipping...".format( \
+        traj_constraints.v_avg_min, v_avg/1000, traj_constraints.v_avg_max)
+
+
+
 def finalSolutionError(traj, traj_constraints=None):
-    """ Check the heights and the separation of the stations used in the final fit.
+    """ Check the heights, the average speed and the separation of the stations used in the final fit.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory.
@@ -354,13 +383,17 @@ def finalSolutionError(traj, traj_constraints=None):
         traj_constraints: [TrajectoryConstraints object] Limits, or None for the defaults.
 
     Return:
-        [str] Reason for rejection, or None if the solution passes both checks.
+        [str] Reason for rejection, or None if the solution passes all checks.
     """
 
     if traj_constraints is None:
         traj_constraints = TrajectoryConstraints()
 
     error = finalHeightsError(traj, traj_constraints)
+    if error is not None:
+        return error
+
+    error = finalSpeedError(traj, traj_constraints)
     if error is not None:
         return error
 
@@ -1973,15 +2006,6 @@ class TrajectoryCorrelator(object):
                 # Check the Monte Carlo solution before it can replace the simple one
                 if rejectFinalSolution(traj):
                     return False
-
-                # Check that the average velocity is within the accepted range
-                if (traj.orbit.v_avg/1000 < self.traj_constraints.v_avg_min) or (traj.orbit.v_avg/1000 > self.traj_constraints.v_avg_max):
-
-                    log.info("Average velocity outside range: {:.1f} < {:.1f} < {:.1f} km/s, skipping...".format(self.traj_constraints.v_avg_min, 
-                        traj.orbit.v_avg/1000, self.traj_constraints.v_avg_max))
-
-                    return False
-
 
                 # If one of the observations doesn't have an estimated height, skip this trajectory
                 for obs in traj.observations:
