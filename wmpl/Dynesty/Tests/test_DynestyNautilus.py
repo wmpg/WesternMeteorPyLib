@@ -274,7 +274,11 @@ def testInterruptedRunStops(tmp_path):
     pytest.importorskip('nautilus')
 
     started_file = str(tmp_path/'started')
+
+    # Do not ignore Ctrl-C, which is inherited if the tests are started in the background of a shell
     code = "\n".join([
+        "import signal",
+        "signal.signal(signal.SIGINT, signal.default_int_handler)",
         "import wmpl.Dynesty.Nautilus as Nautilus",
         "import wmpl.Dynesty.Tests.test_DynestyNautilus as T",
         "Nautilus.logLikelihoodDynesty = T.slowLogLikelihood",
