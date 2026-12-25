@@ -568,9 +568,10 @@ def testDamagedPublicationOfARemovedSolution(tmp_path, monkeypatch):
     '{"kind": "solution", "traj_id": "X"}', '{"kind": "removal", "traj_id": "X", "mc_mode": 5}', \
     json.dumps(dict(dict.fromkeys(correlate_rms.PUBLICATION_FIELDS), kind='solution')), \
     json.dumps(dict(dict.fromkeys(correlate_rms.JOURNAL_FIELDS['import'], ""), kind='import', \
-    traj_file_path='trajectories/2026/202612/20261203/A/a_trajectory.pickle'))], \
+    traj_file_path='trajectories/2026/202612/20261203/A/a_trajectory.pickle')), \
+    json.dumps(dict(dict.fromkeys(correlate_rms.JOURNAL_FIELDS['import']), kind='import'))], \
     ids=['not JSON', 'empty', 'NULL', 'list', 'no kind', 'no fields', 'no fields, removal', 'no path', \
-    'no upload'])
+    'no upload', 'empty upload'])
 def testDamagedEntryIsSetAside(tmp_path, monkeypatch, caplog, entry_str):
     """ Check that a damaged entry of the journal is logged once, and that the correlator still starts,
         publishes and finishes the other changes.

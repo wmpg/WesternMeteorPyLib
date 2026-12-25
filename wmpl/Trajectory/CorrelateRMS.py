@@ -4090,7 +4090,8 @@ class RMSDataHandle(object):
             return False
 
         # The claimed upload is deleted at the end of its import
-        if (entry['kind'] == 'import') and ('.importing_' not in os.path.basename(entry['claim_path'])):
+        if (entry['kind'] == 'import') and ((not isinstance(entry['claim_path'], str)) \
+            or ('.importing_' not in os.path.basename(entry['claim_path']))):
             return False
 
         # Only the removal of a missing trajectory has no files
