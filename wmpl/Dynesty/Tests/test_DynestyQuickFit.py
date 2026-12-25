@@ -283,7 +283,7 @@ def testFitGoesOnFromALimit():
     for sigma_min in (0.025e-6, 0.026e-6, 0.027e-6):
 
         options = dict(ranges={'sigma': (sigma_min, 0.1e-6)}, fit_params=['m_init', 'v_init', 'sigma'])
-        observations = observeMeteor(FAINT, 5.0)
+        observations = observeMeteor(makeConstants(FAINT), 5.0)
         const = makeConstants(dict(FAINT, sigma=0.03e-6))
 
         problem = makeFitProblem(const, *observations, **options)
@@ -323,7 +323,7 @@ def testOneStationWithoutMeasuredMagnitudes():
     """ Check that only the station is named whose magnitudes were not measured, and none otherwise. """
 
     # Take a meteor which changes by a few magnitudes, which are similar to the ones not measured
-    light_curves, lengths, height_ref = observeMeteor(FAINT, 5.0)
+    light_curves, lengths, height_ref = observeMeteor(makeConstants(FAINT), 5.0)
     const = makeConstants(dict(FAINT, **FAINT_START))
 
     result = quickFit(makeFitProblem(const, light_curves, lengths, height_ref, \
