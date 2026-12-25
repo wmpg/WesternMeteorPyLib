@@ -232,7 +232,16 @@ The files are saved in the folder of the trajectory:
 
 ## From the manual fit to the uncertainties
 
-A manual fit gives one solution, but not how well the parameters are known. Start a
+A rough manual fit can be improved in seconds to a few minutes with a
+[quick fit](../Dynesty/README.md#quick-fit) of the parameters you choose. It writes a new JSON file, which is
+opened with `--load`:
+
+```
+python -m wmpl.Dynesty.QuickFit 20240313_080411_trajectory.pickle --metsim_json 20240313_080411_sim_fit.json \
+    --lc light_curve.csv --fit_params m_init,v_init
+```
+
+A fit gives one solution, but not how well the parameters are known. Start a
 [nested-sampling fit](../Dynesty/README.md#step-by-step-from-a-manual-fit-to-the-uncertainties) from the saved
 JSON file:
 
