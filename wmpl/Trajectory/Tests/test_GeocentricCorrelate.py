@@ -26,6 +26,7 @@ from wmpl.Trajectory.GeocentricAggregate import SUMMARY_DIR
 from wmpl.Trajectory.GeocentricCorrelate import ATTEMPTS_SUFFIX, DONE_DIR, ERROR_SUFFIX, FAILED_DIR, \
     CLAIMED_SUFFIX, LOCK_FILE, MAX_ATTEMPTS, QUEUE_DIR, aggregateSolutions, lockQueue, processQueue, \
     queueItems, queueName, queueTrajectory, releaseClaims, solutionDir, solveQueueItem
+from wmpl.Trajectory.Orbit import Orbit
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.OSTools import unlockFileProcess
 from wmpl.Utils.Pickling import savePickle
@@ -85,10 +86,13 @@ def _noAction(geo_traj):
 def _queuedTraj(traj_id="20261203050000_AbCdE"):
     """ A simple solution to queue. """
 
+    orbit = Orbit()
+    orbit.v_avg = 7900.0
+
     observations = [types.SimpleNamespace(lat=0.7, lon=lon, ignore_station=False) for lon in (0.0, 0.01)]
     return types.SimpleNamespace(traj_id=traj_id, observations=observations, jdt_ref=JDT_REF, \
         obs_ids=['o1', 'o2'], \
-        rbeg_ele=100000.0, rend_ele=80000.0, orbit=types.SimpleNamespace(v_avg=7900.0))
+        rbeg_ele=100000.0, rend_ele=80000.0, orbit=orbit)
 
 
 
