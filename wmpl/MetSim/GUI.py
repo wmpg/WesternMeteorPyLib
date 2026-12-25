@@ -29,9 +29,11 @@ from PyQt5.uic import loadUi
 
 from wmpl.Formats.Met import loadMet
 from wmpl.Formats.ECSV import loadECSVs
+from wmpl.MetSim.FitWindow import FitStationsWindow
 from wmpl.MetSim.GUITools import MatplotlibPopupWindow
 from wmpl.MetSim.MetSimErosion import runSimulation, Constants, zenithAngleAtSimulationBegin, \
     constantsRelativeToGround, loadedConstantsRelativeToGround, usesAtmDensityTable, atmDensityDescription
+from wmpl.MetSim.VisiblePoints import visibleLightCurves, visibleLengths, fitInputRows
 from wmpl.Trajectory.Trajectory import Trajectory, ObservedPoints, PlaneIntersection
 from wmpl.Trajectory.Orbit import calcOrbit, Orbit
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensity, atmDensPoly, getAtmDensityTable, \
@@ -80,6 +82,9 @@ LAG_TIME_OFFSET_ITERATIONS = 20
 
 # Change of the time offset at which its fit has converged (s)
 LAG_TIME_OFFSET_TOLERANCE = 1e-7
+
+# Opacity of the points of the stations which are not used in the fits
+UNUSED_POINTS_ALPHA = 0.25
 
 ### ###
 
@@ -3363,6 +3368,10 @@ class MetSimGUI(QMainWindow):
         self.autofit_lag_weight_ht_change = self.traj.rend_ele - 10000
         self.autofit_lag_weights = [1.0, 1.0]
 
+        # Stations which are not used in the fits
+        self.fit_stations_off = set()
+        self.fit_stations_window = None
+
         ### ###
     
 
@@ -3590,6 +3599,7 @@ class MetSimGUI(QMainWindow):
 
         self.runSimButton.clicked.connect(self.runSimulationGUI)
         self.autoFitButton.clicked.connect(self.autoFit)
+        self.fitStationsButton.clicked.connect(self.openFitStationsWindow)
 
 
         self.fragmentationGroup.toggled.connect(self.toggleFragmentation)
@@ -4712,40 +4722,23 @@ class MetSimGUI(QMainWindow):
         mag_brightest = np.inf
         mag_faintest = -np.inf
 
-        # Plot observed magnitudes from different stations (only if additional LC data is not given)
-        if self.lc_data is None:
-            for obs in self.traj.observations:
+        # Plot the observed magnitudes of all stations
+        light_curves, _ = self.visiblePoints()
+        for points in light_curves:
 
-                # Skip instances when no magnitudes are present
-                if obs.absolute_magnitudes is None:
-                    continue
+            # Plot the dense separate light curves without lines
+            marker_size, line_style = 5, 'dashed'
+            if points.source == 'light curve':
+                marker_size, line_style = 2, 'none'
 
-                # Extract data
-                abs_mag_data = obs.absolute_magnitudes[obs.ignore_list == 0]
-                height_data = obs.model_ht[obs.ignore_list == 0]/1000
+            self.magnitudePlot.canvas.axes.plot(points.abs_mag_data, points.height_data/1000, marker='x', \
+                linestyle=line_style, label=points.station_id, markersize=marker_size, linewidth=1, \
+                alpha=self.fitPointsAlpha('lum', points))
 
-                # Don't plot magnitudes fainter than 8
-                mag_filter = abs_mag_data < 8
-                height_data = height_data[mag_filter]
-                abs_mag_data = abs_mag_data[mag_filter]
+            # Keep track of the faintest and the brightest magnitude
+            mag_brightest = min(mag_brightest, np.min(points.abs_mag_data))
+            mag_faintest = max(mag_faintest, np.max(points.abs_mag_data))
 
-                if len(height_data) == 0:
-                    continue
-
-                self.magnitudePlot.canvas.axes.plot(abs_mag_data, height_data, marker='x',
-                    linestyle='dashed', label=obs.station_id, markersize=5, linewidth=1)
-
-                # Keep track of the faintest and the brightest magnitude
-                if len(abs_mag_data):
-                    mag_brightest = min(mag_brightest, np.min(abs_mag_data[~np.isinf(abs_mag_data)]))
-                    mag_faintest = max(mag_faintest, np.max(abs_mag_data[~np.isinf(abs_mag_data)]))
-                else:
-                    mag_faintest = 6.0
-                    if sr is not None:
-                        mag_brightest = np.min(sr.abs_magnitude)
-                    else:
-                        mag_brightest = -2.0
-            
 
         # Update the radiated energy label
         obs_radiated_energy, _ = self.calcPhotometricMass()
@@ -4778,65 +4771,6 @@ class MetSimGUI(QMainWindow):
             sim_radiated_energy_text = "Radiated energy (sim) = ?"
 
         self.simRadiatedEnergyLabel.setText(sim_radiated_energy_text)
-
-        # Plot additional observations from the ECSV files (if available)
-        if self.ecsv_obs is not None:
-                
-            # Plot additional magnitudes for all sites
-            for site in self.ecsv_obs.sites:
-
-                # Extract data
-                abs_mag_data = self.ecsv_obs.abs_mag_data[site]
-                height_data = self.ecsv_obs.height_data[site]/1000
-
-                self.magnitudePlot.canvas.axes.plot(abs_mag_data, height_data, marker='x', 
-                    linestyle='dashed', label=str(site), markersize=5, linewidth=1)
-
-                # Keep track of the faintest and the brightest magnitude, skipping the points without one
-                abs_mag_finite = abs_mag_data[np.isfinite(abs_mag_data)]
-                if len(abs_mag_finite):
-                    mag_brightest = min(mag_brightest, np.min(abs_mag_finite))
-                    mag_faintest = max(mag_faintest, np.max(abs_mag_finite))
-
-
-        # Plot additional observations from the .met file (if available)
-        if self.met_obs is not None:
-
-            # Plot additional magnitudes for all sites
-            for site in self.met_obs.sites:
-
-                # Extract data
-                abs_mag_data = self.met_obs.abs_mag_data[site]
-                height_data = self.met_obs.height_data[site]/1000
-
-                self.magnitudePlot.canvas.axes.plot(abs_mag_data, \
-                    height_data, marker='x', linestyle='dashed', label=str(site), markersize=5, linewidth=1)
-
-                # Keep track of the faintest and the brightest magnitude
-                mag_brightest = min(mag_brightest, np.min(abs_mag_data[~np.isinf(abs_mag_data)]))
-                mag_faintest = max(mag_faintest, np.max(abs_mag_data[~np.isinf(abs_mag_data)]))
-
-
-        # Plot additional observations from the light curve CSV file (if available)
-        if self.lc_data is not None:
-
-            # Plot additional magnitudes for all sites
-            for site in self.lc_data.sites:
-
-                # Extract data
-                abs_mag_data = self.lc_data.abs_mag_data[site]
-                height_data = self.lc_data.height_data[site]/1000
-
-                # self.magnitudePlot.canvas.axes.plot(abs_mag_data, \
-                #     height_data, marker='x', linestyle='dashed', label=str(site), markersize=1, linewidth=1)
-
-                self.magnitudePlot.canvas.axes.plot(abs_mag_data, \
-                    height_data, marker='x', linestyle='none', label=str(site), markersize=2, linewidth=1)
-
-                # Keep track of the faintest and the brightest magnitude
-                mag_brightest = min(mag_brightest, np.min(abs_mag_data[~np.isinf(abs_mag_data)]))
-                mag_faintest = max(mag_faintest, np.max(abs_mag_data[~np.isinf(abs_mag_data)]))
-
 
         # Plot simulated magnitudes
         q_sim_plot = None
@@ -5273,119 +5207,41 @@ class MetSimGUI(QMainWindow):
 
 
         # Plot the lag from observations
-        for obs in self.traj.observations:
+        _, lengths = self.visiblePoints()
+        for points in lengths:
 
-            if (sr is None) or (obs.state_vect_dist is None):
+            # Mark the points of the additional files with larger symbols
+            marker_size, line_width = 3, 0.5
+            if points.source != 'trajectory':
+                marker_size, line_width = 5, 1
 
-                # Get observed heights
-                height_data = obs.model_ht[obs.ignore_list == 0]
-                
-                # Plot observed lag directly from observations if no simulations are available
-                lag_handle = lag_plot.plot(obs.lag[obs.ignore_list == 0], height_data/1000, marker='x', \
-                    linestyle='dashed', label=obs.station_id, markersize=3, linewidth=0.5)
+            alpha = self.fitPointsAlpha('len', points)
+
+            # Plot observed lag directly from observations if no simulations are available
+            if (sr is None) or (points.len_data is None):
+                lag_plot.plot(points.lag_data, points.height_data/1000, marker='x', linestyle='dashed', \
+                    label=points.station_id, markersize=marker_size, linewidth=line_width, alpha=alpha)
 
 
             # Recompute the lag using simulated parameters
             else:
 
                 # Compute the observed lag
-                obs_lag = obs.state_vect_dist[obs.ignore_list == 0] \
-                    - self.sim_vel_beg*obs.time_data[obs.ignore_list == 0]
+                obs_lag = points.len_data - self.sim_vel_beg*points.time_data
 
                 # Compute the corrected heights, so the simulations and the observations match
-                obs_ht = self.sim_norm_ht_interp(obs.state_vect_dist[obs.ignore_list == 0])
-                
-                # # Take the observed heights
-                # obs_ht = obs.model_ht[obs.ignore_list == 0]
+                obs_ht = self.sim_norm_ht_interp(points.len_data)
 
                 # Plot the observed lag
-                lag_handle = lag_plot.plot(obs_lag, obs_ht/1000, marker='x', \
-                    linestyle='dashed', label=obs.station_id, markersize=3, linewidth=0.5)
-                
+                lag_handle = lag_plot.plot(obs_lag, obs_ht/1000, marker='x', linestyle='dashed', \
+                    label=points.station_id, markersize=marker_size, linewidth=line_width, alpha=alpha)
 
-                # Sample the simulated normalized length at observed times
-                sim_norm_len_sampled = self.sim_norm_len_interp(obs.time_data[obs.ignore_list == 0])
-
-                # Compute the length residuals
-                len_res = obs.state_vect_dist[obs.ignore_list == 0] - sim_norm_len_sampled
+                # Compute the length residuals at the observed times
+                len_res = points.len_data - self.sim_norm_len_interp(points.time_data)
 
                 # Plot the length residuals
-                lag_residuals_plot.scatter(len_res, obs_ht/1000, marker='+', \
-                    c=lag_handle[0].get_color(), label="Leading, {:s}".format(obs.station_id), s=6)
-                
-
-
-                # ### Compute the residuals from simulated, brightest point on the trajectory ###
-
-                # # Get simulated lags at the same height as observed
-                # brightest_interp =  scipy.interpolate.interp1d(-brightest_ht_arr, brightest_lag_sim, \
-                #     bounds_error=False, fill_value=0)
-
-                # obs_height_indices = height_data > np.min(brightest_ht_arr)
-                # obs_hts = height_data[obs_height_indices]
-                # brightest_residuals = obs.lag[obs.ignore_list == 0][obs_height_indices] \
-                #     - brightest_interp(-obs_hts)
-
-                # # Plot the lag residuals
-                # lag_residuals_plot.scatter(brightest_residuals, obs_hts/1000, marker='+', \
-                #     c=lag_handle[0].get_color(), label="Brightest, {:s}".format(obs.station_id), s=6)
-
-                # ### ###
-
-
-                # ### Compute the residuals from simulated, leading point on the trajectory ###
-
-                # # Get simulated lags at the same height as observed
-                # leading_interp =  scipy.interpolate.interp1d(-leading_ht_arr, leading_lag_sim, \
-                #     bounds_error=False, fill_value=0)
-                # obs_height_indices = height_data > np.min(leading_ht_arr)
-                # obs_hts = height_data[obs_height_indices]
-                # leading_residuals = obs.lag[obs.ignore_list == 0][obs_height_indices] \
-                #     - leading_interp(-obs_hts)
-
-                # # Plot the lag residuals
-                # lag_residuals_plot.scatter(leading_residuals, obs_hts/1000, marker='s', \
-                #     c=lag_handle[0].get_color(), label="Leading, {:s}".format(obs.station_id), s=6)
-
-                # ### ###
-
-
-
-        # Plot additional observations from the .met file (if available, only for CAMO)
-        if self.met_obs is not None:
-
-            # Plot additional lags for all sites (plot only mirfit lags)
-            for site in self.met_obs.sites:
-
-                time_data = self.met_obs.time_data[site]
-                state_vect_dist_data = self.met_obs.state_vect_dist_data[site]
-
-                # Only plot mirfit lags
-                if self.met.mirfit:
-
-                    # Compute the observed lag
-                    obs_lag = state_vect_dist_data - self.sim_vel_beg*time_data
-
-                    # Compute the corrected heights, so the simulations and the observations match
-                    obs_ht = self.sim_norm_ht_interp(state_vect_dist_data)
-
-                    # # Get observed heights
-                    # obs_ht = self.met_obs.height_data[site]
-
-                    # Plot the observed lag
-                    lag_handle = lag_plot.plot(obs_lag, obs_ht/1000, marker='x', \
-                        linestyle='dashed', label=str(site),  markersize=5, linewidth=1)
-                    
-
-                    # Sample the simulated normalized length at observed times
-                    sim_norm_len_sampled = self.sim_norm_len_interp(time_data)
-
-                    # Compute the length residuals
-                    len_res = state_vect_dist_data - sim_norm_len_sampled
-
-                    # Plot the length residuals
-                    lag_residuals_plot.scatter(len_res, obs_ht/1000, marker='+', \
-                        c=lag_handle[0].get_color(), label="Leading, {:s}".format(str(site)), s=6)
+                lag_residuals_plot.scatter(len_res, obs_ht/1000, marker='+', c=lag_handle[0].get_color(), \
+                    label="Leading, {:s}".format(points.station_id), s=6, alpha=alpha)
 
 
         # Get X plot limits before the simulated lag is plotted
@@ -6416,97 +6272,69 @@ class MetSimGUI(QMainWindow):
 
 
 
-    def fitInputData(self):
-        """ Collect the observed points used by the automated fit and by the fit of the time offset.
+    def visiblePoints(self):
+        """ Take the observed points which are shown in the plots.
 
         Return:
-            fit_input_data: [ndarray] One row per point with the height (m), the absolute magnitude, the
-                relative time (s) and the length, i.e. the distance from the state vector (m), sorted by
-                height from the top. The magnitude or the length is NaN if it was not measured.
+            (light_curves, lengths): [tuple of lists] VisiblePoints objects of all stations with magnitudes
+                and of all stations with lengths.
         """
 
-        # Construct 2D array of height vs. absolute magnitude vs. time vs. length
-        temp_list = []
-        for obs in self.traj.observations:
+        return visibleLightCurves(self.traj, ecsv_obs=self.ecsv_obs, met_obs=self.met_obs, \
+            lc_data=self.lc_data), visibleLengths(self.traj, ecsv_obs=self.ecsv_obs, met_obs=self.met_obs)
 
 
-            # Extract data
-            height_data = obs.model_ht[obs.ignore_list == 0]
-            time_data = obs.time_data[obs.ignore_list == 0]
 
-            # Take the lengths, which are not measured in the light curves of the USG data
-            if obs.state_vect_dist is None:
-                len_data = np.zeros_like(height_data) + np.nan
+    def fitPointsAlpha(self, kind, points):
+        """ Choose the opacity with which the points of a station are plotted.
 
-            else:
-                len_data = obs.state_vect_dist[obs.ignore_list == 0]
+        Arguments:
+            kind: [str] 'lum' for the light curve or 'len' for the length.
+            points: [VisiblePoints object] Points of the station.
 
+        Return:
+            [float] Opacity, which is lower for the stations not used in the fits.
+        """
 
-            # If the magnitudes are None, only fit the lag
-            if obs.absolute_magnitudes is None:
-                abs_mag_data = np.zeros_like(height_data) + np.nan
-
-            else:
-                abs_mag_data = obs.absolute_magnitudes[obs.ignore_list == 0]    
+        return UNUSED_POINTS_ALPHA if (kind,) + points.key() in self.fit_stations_off else 1.0
 
 
-            temp_arr = np.c_[height_data, abs_mag_data, time_data, len_data]
 
-            # Skip infinite magnitude
-            temp_arr = temp_arr[~np.isinf(abs_mag_data)]
+    def fitInputData(self):
+        """ Collect the observed points used by the automated fit and by the fit of the time offset, which are
+            the visible points of the chosen stations.
 
-            temp_list.append(temp_arr)
+        Return:
+            fit_input_data: [ndarray] One row per magnitude or length, see
+                wmpl.MetSim.VisiblePoints.fitInputRows.
+        """
 
+        light_curves, lengths = self.visiblePoints()
 
-        # Add data from the ECSV files (if available)
-        if self.ecsv_obs is not None:
-
-            for site in self.ecsv_obs.sites:
-
-                # Extract data
-                height_data = self.ecsv_obs.height_data[site]
-                abs_mag_data = self.ecsv_obs.abs_mag_data[site]
-                time_data = self.ecsv_obs.time_data[site]
-                len_data = self.ecsv_obs.state_vect_dist_data[site]
+        return fitInputRows( \
+            [points for points in light_curves if ('lum',) + points.key() not in self.fit_stations_off], \
+            [points for points in lengths if ('len',) + points.key() not in self.fit_stations_off])
 
 
-                temp_arr = np.c_[height_data, abs_mag_data, time_data, len_data]
 
-                # Skip infinite magnitude
-                temp_arr = temp_arr[~np.isinf(abs_mag_data)]
+    def openFitStationsWindow(self, event):
+        """ Open the window in which the stations used in the fits are chosen. """
 
-                temp_list.append(temp_arr)
+        light_curves, lengths = self.visiblePoints()
 
-
-        # Add data from the met file (if available)
-        if self.met_obs is not None:
-
-            # Plot additional magnitudes for all sites
-            for site in self.met_obs.sites:
-
-                # Extract data, without the times if the site has none
-                height_data = self.met_obs.height_data[site]
-                abs_mag_data = self.met_obs.abs_mag_data[site]
-                time_data = self.met_obs.time_data.get(site, np.zeros_like(height_data) + np.nan)
+        self.fit_stations_window = FitStationsWindow(self, light_curves, lengths, self.fit_stations_off, \
+            self.fitStationsChanged)
+        self.fit_stations_window.show()
 
 
-                # Add dummy length data
-                len_data = np.zeros_like(height_data) + np.nan
 
-                temp_arr = np.c_[height_data, abs_mag_data, time_data, len_data]
+    def fitStationsChanged(self):
+        """ Update the time offset and the plots after the stations used in the fits were changed. """
 
-                # Skip infinite magnitude
-                temp_arr = temp_arr[~np.isinf(abs_mag_data)]
-
-                temp_list.append(temp_arr)
-
-
-        # Construct single data matrix and sort by reverse height
-        fit_input_data = np.vstack(temp_list)
-        fit_input_data = fit_input_data[np.argsort(fit_input_data[:, 0])[::-1]]
-
-
-        return fit_input_data
+        self.updateInterpolations()
+        self.updateMagnitudePlot()
+        self.updateVelocityPlot()
+        self.updateLagPlot()
 
 
 
@@ -6515,6 +6343,12 @@ class MetSimGUI(QMainWindow):
 
         # Read inputs
         self.readInputBoxes()
+
+        # Construct the input data matrix
+        fit_input_data = self.fitInputData()
+        if not len(fit_input_data):
+            print("No station is chosen, so there is nothing to fit!")
+            return None
 
 
         # Disable the fit button (have to force update by calling "repaint")
@@ -6535,9 +6369,6 @@ class MetSimGUI(QMainWindow):
 
         # Save current simulation results
         simulation_results_prefit = copy.deepcopy(self.simulation_results)
-
-        # Construct the input data matrix
-        fit_input_data = self.fitInputData()
 
 
         ### Only fit parameters of fragmentation processes which are used ###
