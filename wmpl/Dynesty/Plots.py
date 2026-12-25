@@ -47,6 +47,12 @@ from wmpl.Utils.Physics import calcRadiatedEnergy, trapezoid
 # Largest typical difference between the simulations and a USG light curve for which the mass can be used
 USG_MAX_NOISE_LUM_REL = 0.3
 
+# Smallest final mass of the main fragment which is reported (kg)
+FINAL_MASS_REPORTED_MIN = 0.001
+
+# Speed below which the ablation of a meteorite has stopped (m/s)
+ABLATION_END_VELOCITY = 3000.0
+
 
 def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, best_noise_lum_rel=0):
     """ Plot data from json files in the output folder against observations.
@@ -949,7 +955,9 @@ def _worker_simulate_and_interp(sample_equal_row):
         "energy_per_cs_before_erosion": const_saved.energy_per_cs_before_erosion if hasattr(const_saved, 'energy_per_cs_before_erosion') else None,
         "energy_per_mass_before_erosion": const_saved.energy_per_mass_before_erosion if hasattr(const_saved, 'energy_per_mass_before_erosion') else None,
         "main_mass_exhaustion_ht": const_saved.main_mass_exhaustion_ht if hasattr(const_saved, 'main_mass_exhaustion_ht') else None,
-        "main_bottom_ht": const_saved.main_bottom_ht if hasattr(const_saved, 'main_bottom_ht') else None
+        "main_bottom_ht": const_saved.main_bottom_ht if hasattr(const_saved, 'main_bottom_ht') else None,
+        "final_mass": float(sim.frag_main.m),
+        "final_speed": float(sim.frag_main.v)
         }
 
         return lum_hl, mag_hl, vel_hv, lag_hv, const_backup
@@ -1107,6 +1115,41 @@ def parameterSamples(name, samples, variables, const):
         return samples[:, variables.index(name)].astype(float)
 
     return np.full(len(samples), float(getattr(const, name)))
+
+
+
+def describeFinalMass(const_backups):
+    """ Describe the mass of the main fragment at the end of the simulations of the samples.
+
+    Arguments:
+        const_backups: [list of dict] Values of the simulations of the samples, which have equal weights. A
+            simulation which failed is None.
+
+    Return:
+        [str] Median and the 95% range of the final mass, and the median speed at the end. It is empty if the
+            main fragment ablates to less than a gram, or if the masses were not saved by the version of the
+            code which made the run.
+    """
+
+    final_values = [(const['final_mass'], const['final_speed']) for const in const_backups \
+        if const and ('final_speed' in const)]
+    if len(final_values) == 0:
+        return ""
+
+    final_masses, final_speeds = np.array(final_values).T
+    mass_low95, mass_median, mass_high95 = _quantile(final_masses, [0.025, 0.5, 0.975])
+    if mass_median < FINAL_MASS_REPORTED_MIN:
+        return ""
+
+    final_speed = np.median(final_speeds)
+    text = "Final mass of the main fragment: {:.3g} 95CI ({:.3g} - {:.3g}) kg at {:.1f} km/s".format( \
+        mass_median, mass_low95, mass_high95, final_speed/1000)
+
+    # Do not let the mass at an early end of the simulation look like the one of a meteorite
+    if final_speed > ABLATION_END_VELOCITY:
+        text += ", where the simulation ends before the ablation stops. It is not the mass of a meteorite."
+
+    return text
 
 
 
@@ -2103,7 +2146,10 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]",
         'noise_lum_rel': r"$\sigma_{rel}$",
-        'noise_wake': r"$\sigma_{wake}$"
+        'noise_wake': r"$\sigma_{wake}$",
+        'mag_offset': r"$\Delta_{mag}$ [mag]",
+        'gamma': r"$\Gamma$",
+        'rho_grain': r"$\rho_{g}$ [kg/m$^3$]"
     }
 
     # Mapping of original variable names to LaTeX-style labels
@@ -2140,7 +2186,10 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]",
         'noise_lum_rel': r"$\sigma_{rel}$",
-        'noise_wake': r"$\sigma_{wake}$"
+        'noise_wake': r"$\sigma_{wake}$",
+        'mag_offset': r"$\Delta_{mag}$ [mag]",
+        'gamma': r"$\Gamma$",
+        'rho_grain': r"$\rho_{g}$ [kg/m$^3$]"
     }
 
     # check if there are variables in the flags_dict that are not in the variable_map
@@ -2263,6 +2312,13 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
             # add in the fixed_values_real the noise_lum value that was introduced
             fixed_values_real['noise_lum'] = obs_data.noise_lum
 
+        # The simulated observations have no error in the calibration and no relative noise
+        for variable in ('mag_offset', 'noise_lum_rel'):
+            if (variable in variables_real) and (variable not in obs_data.const):
+                variables_real.remove(variable)
+                del flags_dict_real[variable]
+                fixed_values_real[variable] = 0.0
+
         # feed variables in the obs_data.const of obs_data as guess_var
         guess_real = [obs_data.const[variable] for variable in variables_real if variable in obs_data.const]
 
@@ -2302,8 +2358,19 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         radiated_energy = trapezoid(obs_data.luminosity, x=obs_data.time_lum)
     else:
         v_init_ground = obs_data.velocities[0] - getattr(obs_data, 'v_rotation', 0.0)
-        radiated_energy = calcRadiatedEnergy(np.array(obs_data.time_lum), \
-            np.array(obs_data.absolute_magnitudes), P_0m=obs_data.P_0m)
+
+        # Skip the points without a magnitude, where the noise made the light negative
+        magnitudes = np.array(obs_data.absolute_magnitudes)
+        has_magnitude = np.isfinite(magnitudes)
+        radiated_energy = calcRadiatedEnergy(np.array(obs_data.time_lum)[has_magnitude], \
+            magnitudes[has_magnitude], P_0m=obs_data.P_0m)
+
+    # Correct the observed energy for the error of the magnitudes
+    if hasattr(best_guess_obj_plot.const, 'mag_offset'):
+        mag_offset_samples = parameterSamples('mag_offset', samples_equal, variables, \
+            best_guess_obj_plot.const)
+        radiated_energy = radiated_energy*10**(0.4*mag_offset_samples)
+
     tau = radiated_energy*2/(m_init_samples*v_init_ground**2)*100
 
     # calculate the weights calculate the weighted median and the 95 CI for tau
@@ -2756,6 +2823,10 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
             f"Real mass weighted $\\rho$ : {rho_median_real:.2f} 95CI ({rho_lo_real:.2f} - {rho_hi_real:.2f}) kg/m^3"
         )
 
+        final_mass_description = describeFinalMass(backup_small['dynesty']['const_backups'])
+        if final_mass_description:
+            print(final_mass_description)
+
 
     ### GENERATE LATEX TABLE ###
 
@@ -2885,6 +2956,8 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         f.write(f"Approx. mass weighted $\\rho$ : {rho_median_approx:.2f} 95CI ({rho_low95_approx:.2f} - {rho_high95_approx:.2f}) kg/m^3\n")
         if save_backup:
             f.write(f"Real mass weighted $\\rho$ : {rho_median_real:.2f} 95CI ({rho_lo_real:.2f} - {rho_hi_real:.2f}) kg/m^3\n")
+            if final_mass_description:
+                f.write(final_mass_description + "\n")
         f.write("Fitted data: {:s}\n".format(", ".join(getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA))))
         f.write("\nBest fit Noise:\n")
         f.write("{:<8}|{:>12}|{:>12}|{:>12}|{:>12}|\n".format(
@@ -3032,7 +3105,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     try:
         if hasattr(obs_data, 'const'):
             # 25310it [5:59:39,  1.32s/it, batch: 0 | bound: 10 | nc: 30 | ncall: 395112 | eff(%):  6.326 | loglstar:   -inf < -16256.467 <    inf | logz: -16269.475 +/-  0.049 | dlogz: 15670.753 >  0.010]
-            truth_plot = np.array([truth_values_plot[variable] for variable in variables])
+            truth_plot = [truth_values_plot.get(variable) for variable in variables]
             fig, axes = dyplot.traceplot(dynesty_run_results, truths=truth_plot, labels=labels_plot,
                                         label_kwargs={"fontsize": 15},  # Reduce axis label size
                                         title_kwargs={"fontsize": 15},  # Reduce title font size

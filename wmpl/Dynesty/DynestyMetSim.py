@@ -34,22 +34,23 @@ except ImportError:
 # All names stay importable from this module, as they were before it was split
 from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique_sorted, \
     buildGlobalTimeAxis, ObservationData, NoLightCurveError, defaultKillVelocity, USG_H_KILL, USG_V_KILL
-from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, loadPriorsAndGenerateBounds, \
-    addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, findStrongestFlare, readSimParams, \
-    removeUnusedNoise, priorDynesty
+from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS, \
+    loadPriorsAndGenerateBounds, addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, \
+    findStrongestFlare, readSimParams, removeUnusedNoise, priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
     isPhysicalSample, checkFixedValues, \
-    logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
-from wmpl.Dynesty.FitPriors import FitPriorsError, writePriorsFromFit
+    logLikelihoodLum, logLikelihoodLag, logLikelihoodFinalMass, logLikelihoodDynesty, FINAL_MASS_ERROR
+from wmpl.Dynesty.FitPriors import V_KILL_MAX, FitPriorsError, writePriorsFromFit
 from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, nautilusFilePath, \
     isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, runNautilus, \
     restoreNautilusResults
 from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
-from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
+from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, plotJSONDataVsObs, \
+    plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
     weightedHistogram, parameterSamples, _maybe_integrate_luminosity, _plot_distrib_weighted, \
     posteriorBandsVsHeightParallel, _plot_bands_obs_best, posteriorBandsTopkCheck, plotObsVsHeight, \
@@ -64,6 +65,9 @@ FIT_DATA_LABEL = "Fitted data:"
 
 # Beginning of the line with the stations from the camera file in the marker file of a run
 CAMERAS_LABEL = "Cameras:"
+
+# Height to which the simulation continues if its final mass is compared with a meteorite (m)
+FINAL_MASS_H_KILL = 1000.0
 
 
 # create a txt file where you save everything that has been printed
@@ -368,6 +372,17 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             else:
                 obs_data.h_kill, obs_data.v_kill = USG_H_KILL, USG_V_KILL
 
+            # Continue the simulation until the ablation stops if the final mass is compared
+            if ('final_mass' in fixed_values) or ('final_mass_min' in fixed_values):
+
+                obs_data.h_kill = min(obs_data.h_kill, FINAL_MASS_H_KILL)
+                obs_data.v_kill = min(obs_data.v_kill, V_KILL_MAX)
+
+                if fixed_values.get('v_kill', 0) > ABLATION_END_VELOCITY:
+                    print("WARNING: The simulations end at v_kill = {:.1f} km/s, before the ablation " \
+                        "stops, so their final mass is not comparable with a meteorite.".format( \
+                        fixed_values['v_kill']/1000))
+
             # Show the manual fit in time, as it was made by the heights computed at a constant speed
             if usg_input and (manual_fit is not None):
                 _, manual_results = simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
@@ -571,6 +586,21 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
             messages.append("RMS of the lag of the manual fit: {:.0f} m".format( \
                 np.sqrt(np.nanmean((obs_data.length - len_sim)**2))))
 
+    # Compare the mass of the main fragment with the recovered one
+    if ('final_mass' in fixed_values) or ('final_mass_min' in fixed_values):
+        frag_main = simulation_results.frag_main
+        messages.append("Final mass of the main fragment in the manual fit: {:.3g} kg at " \
+            "{:.1f} km/s".format(frag_main.m, frag_main.v/1000))
+
+        if frag_main.m < FINAL_MASS_REPORTED_MIN:
+            messages.append("WARNING: Nothing is left of the main fragment at the end of the manual fit, " \
+                "so it cannot be compared with a meteorite. The mass of a fragment released on the way " \
+                "cannot be used.")
+
+        elif frag_main.v > ABLATION_END_VELOCITY:
+            messages.append("WARNING: The simulation of the manual fit ends before the ablation stops, so " \
+                "the final mass is not comparable with a meteorite. Lower h_kill in the manual fit.")
+
     log_likelihood = logLikelihoodDynesty([np.log10(value) if 'log' in flags_dict[name] else value \
         for name, value in zip(flags_dict, sample)], obs_data, flags_dict, fixed_values)
 
@@ -583,7 +613,8 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
 
 
 
-def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, **kwargs):
+def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, mag_offset=None, \
+    final_mass=None, final_mass_min=None, final_mass_error=None, **kwargs):
     """ Run the sampler with the priors made around the values of a manual MetSim fit of the event. The prior
         files are saved in the output folder with the other files of the run.
 
@@ -595,6 +626,11 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, *
         fit_params: [list of str] Parameters to fit, see FitPriors.priorsFromConstants. None by default, which
             fits the usual ones.
         rel_noise: [bool] Fit also a noise relative to the luminosity. False by default.
+        mag_offset: [float] Standard deviation of the error of the magnitudes (mag), which is then also
+            fitted. None by default.
+        final_mass: [float] Mass of the recovered meteorite (kg). None by default.
+        final_mass_min: [float] Lower limit of the final mass (kg). None by default.
+        final_mass_error: [float] Relative error of the final mass or its limit. None by default.
         **kwargs: Other options of setupDirAndRunDynesty.
     """
 
@@ -602,7 +638,9 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, *
     with tempfile.TemporaryDirectory() as temp_dir:
 
         prior_file, extraprior_file, manual_fit = writePriorsFromFit(metsim_json, temp_dir, \
-            fit_params=fit_params, usg_input=kwargs.get('usg_input', False), rel_noise=rel_noise)
+            fit_params=fit_params, usg_input=kwargs.get('usg_input', False), rel_noise=rel_noise, \
+            mag_offset=mag_offset, final_mass=final_mass, final_mass_min=final_mass_min, \
+            final_mass_error=final_mass_error)
 
         setupDirAndRunDynesty(input_dir, prior=prior_file, extraprior_file=extraprior_file, \
             manual_fit=manual_fit, **kwargs)
@@ -1797,6 +1835,23 @@ if __name__ == "__main__":
         "fireball which brightens by many magnitudes is fitted as well as the bright one. With a prior " \
         "file, add the parameter noise_lum_rel to it instead.")
 
+    arg_parser.add_argument('--mag_offset', metavar='SIGMA', type=float, default=None,
+        help="Fit also the error in the calibration of the light curve with --metsim_json, with a normal " \
+        "prior of this standard deviation (mag). With a prior file, add the parameter mag_offset to it.")
+
+    final_mass_group = arg_parser.add_mutually_exclusive_group()
+
+    final_mass_group.add_argument('--final_mass', metavar='MASS', type=float, default=None,
+        help="Mass of the recovered main meteorite (kg), with --metsim_json. The simulations have to end " \
+        "with this mass of the main fragment. With a prior file, add final_mass to it as a fixed value.")
+
+    final_mass_group.add_argument('--final_mass_min', metavar='MASS', type=float, default=None,
+        help="As --final_mass, but the final mass can also be larger, e.g. if a part of the meteorite was " \
+        "not found.")
+
+    arg_parser.add_argument('--final_mass_error', metavar='ERROR', type=float, default=None,
+        help="Relative error of --final_mass or --final_mass_min. {:g} by default.".format(FINAL_MASS_ERROR))
+
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
 
@@ -1822,6 +1877,17 @@ if __name__ == "__main__":
         lc_file=cml_args.lc, usg_input=cml_args.usg, wake_dir=cml_args.wake, \
         n_wakes=cml_args.n_wakes)
 
+    # Check the options which add lines to the priors made from the manual fit
+    manual_fit_options = {name: getattr(cml_args, name) for name in ('mag_offset', ) + FINAL_MASS_PARAMETERS}
+    for name, value in manual_fit_options.items():
+
+        if (value is not None) and (value <= 0):
+            arg_parser.error("--{:s} has to be larger than zero.".format(name))
+
+        if (value is not None) and (not cml_args.metsim_json):
+            arg_parser.error("--{:s} can only be used with --metsim_json. Add {:s} to the prior file " \
+                "instead.".format(name, name))
+
     # Take the priors from the manual fit
     if cml_args.metsim_json:
 
@@ -1834,7 +1900,7 @@ if __name__ == "__main__":
 
         try:
             runFromManualFit(cml_args.metsim_json, cml_args.input_dir, fit_params=fit_params, \
-                rel_noise=cml_args.rel_noise, **run_options)
+                rel_noise=cml_args.rel_noise, **manual_fit_options, **run_options)
         except FitPriorsError as e:
             sys.exit(str(e))
 

@@ -3457,6 +3457,9 @@ class MetSimGUI(QMainWindow):
             # Load the constants from the JSON files
             self.const, const_json = loadConstants(const_json_file)
 
+            # Remove the error of the magnitudes found by the nested sampling, as it is not used here
+            self.const.__dict__.pop('mag_offset', None)
+
 
             # Init the fragmentation container for the GUI
             if len(self.const.fragmentation_entries):
