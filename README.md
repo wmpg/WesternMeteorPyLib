@@ -49,6 +49,7 @@ the larger tools live in [wmpl/Docs](wmpl/Docs):
  * [MetSim GUI](wmpl/Docs/MetSimGUI.md) - fitting the light curve and dynamics of a meteor by hand with the erosion ablation model
  * [Orbit dissimilarity criteria](wmpl/Docs/OrbitSimilarity.md) - measuring how similar two orbits are, which criterion to pick, and why their thresholds are not interchangeable
  * [Classifying a single orbit](wmpl/Docs/OrbitClassification.md) - the Tisserand parameter, the cometary tests, and the Tancredi scheme for asteroids in cometary orbits
+ * [Entry speed at another planet](wmpl/Docs/PlanetEncounter.md) - how fast a meteoroid on a known orbit would enter the atmosphere of Venus, the Earth or Mars
  * [Choosing a D-criterion threshold](wmpl/Docs/DThresholds.md) - the other half of a stream search, and why the traditional threshold is too permissive to use
 
 
