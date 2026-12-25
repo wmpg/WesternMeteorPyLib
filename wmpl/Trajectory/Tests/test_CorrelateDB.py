@@ -1825,6 +1825,55 @@ def testRejectedObservationsOfAnotherVersion(tmp_path):
     traj_db.closeTrajDatabase()
 
 
+@pytest.mark.parametrize('pending_import', [False, True])
+@pytest.mark.parametrize('obs_ids', [("A",), ("A", "B"), ("A", "B", "C"), ("C", "D")])
+@pytest.mark.parametrize('status, claim_owner', [(0, None), (1, None), (2, 'local'), (2, 'importing')])
+@pytest.mark.parametrize('version', [1, 2, 3])
+def testMergeOfAnotherVersion(tmp_path, version, status, claim_owner, obs_ids, pending_import):
+    """ Check what happens to the solution of a child if the parent has the second version of the same
+        trajectory, in every state of the row of the parent.
+    """
+
+    traj_db = TrajectoryDatabase(str(tmp_path))
+    traj_db.addTrajectory(makeVersionedTraj(2))
+    traj_db.dbhandle.execute('update trajectories set status=?, claim_owner=?', (status, claim_owner))
+    traj_db.dbhandle.commit()
+    parent_row = getRow(traj_db)
+
+    child_db = TrajectoryDatabase(str(tmp_path), 'child.db')
+    child_db.addTrajectory(makeVersionedTraj(version, obs_ids, jdt_ref=2461200.6))
+    child_db.closeTrajDatabase()
+
+    assert traj_db.mergeTrajDatabase(str(tmp_path / 'child.db'), pending_import=pending_import)
+
+    # A newer version is accepted, or waits until the claim on the older one ends
+    claimed = claim_owner == 'local'
+    accepted, deferred = (version == 3) and (not claimed), (version == 3) and claimed
+
+    # The rules for the observations are only used for the same version
+    if version == 2:
+        accepted = (status > 0) and (not claimed) and (len(obs_ids) > 1)
+        deferred = claimed and ("C" in obs_ids)
+
+    # The active row of the parent counts as the accepted one if the version is the same
+    merged_obs = obs_ids if accepted else ()
+    is_active = (status == 1) or (pending_import and (claim_owner == 'importing'))
+    if (version == 2) and (not accepted) and is_active:
+        merged_obs = ("A", "B")
+
+    assert traj_db.deferred_traj_ids == (set(['meteor']) if deferred else set())
+    assert traj_db.rejected_traj_ids == (set() if deferred or merged_obs else set(['meteor']))
+    assert sorted(obs_id for obs_id, _ in traj_db.merged_obs) == sorted(merged_obs)
+
+    if accepted:
+        assert getRow(traj_db)[:4] == (version, 2 if pending_import else 1, len(obs_ids), \
+            'importing' if pending_import else None)
+    else:
+        assert getRow(traj_db) == parent_row
+
+    traj_db.closeTrajDatabase()
+
+
 ###################################################
 # Test for locking strategies
 

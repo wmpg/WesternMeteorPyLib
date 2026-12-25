@@ -2389,6 +2389,12 @@ class TrajectoryDatabase(object):
                 #   an older candidate, and is skipped
                 superseded_ids = []
 
+                # The first versions of older children are saved without a version
+                src_version = '1'
+                if 'traj_version' in [rw[1] for rw in self.dbhandle.execute( \
+                    'pragma sourcedb.table_info(trajectories)').fetchall()]:
+                    src_version = 'ifnull(s.traj_version, 1)'
+
                 # The observations considered by each solution include the ones it rejected
                 rws = self.dbhandle.execute( \
                     "select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids " \
@@ -2401,13 +2407,19 @@ class TrajectoryDatabase(object):
                     if child_obs <= parent_obs:
                         superseded_ids.append(traj_id)
 
-                # Also skip a same-traj_id child row with strictly fewer observations than the parent (e.g. a
-                #   delayed result after legacy augmentation), or a phase1 replay of an MC solution
+                # Skip an older version of a trajectory, also if the newer one was removed
+                rws = self.dbhandle.execute('select s.traj_id from sourcedb.trajectories s join ' \
+                    'trajectories t on s.traj_id = t.traj_id where {} < ' \
+                    'ifnull(t.traj_version, 1)'.format(src_version)).fetchall()
+                superseded_ids += [rw[0] for rw in rws if rw[0] not in superseded_ids]
+
+                # Also skip a child row of the same version with strictly fewer observations than the parent
+                #   (e.g. a delayed result after legacy augmentation), or a phase1 replay of an MC solution
                 rws = self.dbhandle.execute( \
                     'select s.traj_id, s.phase_1_only, t.phase_1_only, s.obs_ids, s.ign_obs_ids, ' \
                     't.obs_ids, t.ign_obs_ids ' \
                     'from sourcedb.trajectories s join trajectories t on s.traj_id = t.traj_id ' \
-                    'where t.status >= 1').fetchall()
+                    'where t.status >= 1 and {} = ifnull(t.traj_version, 1)'.format(src_version)).fetchall()
                 for traj_id, s_ph1, t_ph1, child_obs_ids, child_ign_ids, parent_obs_ids, \
                     parent_ign_ids in rws:
                     child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
@@ -2433,6 +2445,14 @@ class TrajectoryDatabase(object):
                 superseded_test = ""
                 if superseded_ids:
                     superseded_test = ' and traj_id not in ({})'.format(','.join(['?']*len(superseded_ids)))
+
+                # A newer version replaces the row of a removed older one
+                rws = self.dbhandle.execute('select t.traj_id from trajectories t join ' \
+                    'sourcedb.trajectories s on s.traj_id = t.traj_id where t.status = 0 and ' \
+                    'ifnull(s.status, 1) <> 0 and {} > ifnull(t.traj_version, 1)'.format( \
+                    src_version)).fetchall()
+                self.dbhandle.executemany('delete from trajectories where traj_id=? and status=0', \
+                    [rw for rw in rws if rw[0] not in superseded_ids])
 
                 # Use the columns common to both databases so schema additions remain backwards compatible
                 traj_main_cols = [rw[1] for rw in self.dbhandle.execute( \
@@ -2511,7 +2531,8 @@ class TrajectoryDatabase(object):
                 rws = self.dbhandle.execute( \
                     'select t.traj_id, t.traj_file_path, t.obs_ids, t.ign_obs_ids, t.jdt_ref from ' \
                     'trajectories t join sourcedb.trajectories s on t.traj_id = s.traj_id ' \
-                    'where {}'.format(accept_cond)).fetchall()
+                    'and ifnull(t.traj_version, 1) = {} where {}'.format(src_version, \
+                    accept_cond)).fetchall()
                 accepted_ids = set()
                 for acc_traj_id, acc_rel_path, obs_ids, ign_obs_ids, jdt_ref in rws:
                     acc_obs = json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]')
@@ -2524,17 +2545,22 @@ class TrajectoryDatabase(object):
                     'select traj_id from sourcedb.trajectories').fetchall() if rw[0] is not None)
 
                 # A child trajectory held back only by a live processing claim on an older solution (same ID
-                #   or same reference time) which lacks some of its observations (e.g. Monte Carlo running on
-                #   A/B when A/B/C arrives) is deferred, not rejected, so it merges once the claim ends
+                #   or same reference time) which has an older version or lacks some of its observations (e.g.
+                #   Monte Carlo running on A/B when A/B/C arrives) is deferred, not rejected, so it merges
+                #   once the claim ends
                 self.deferred_traj_ids = set()
                 rws = self.dbhandle.execute( \
-                    "select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids " \
+                    "select s.traj_id, s.obs_ids, s.ign_obs_ids, t.obs_ids, t.ign_obs_ids, " \
+                    "s.traj_id = t.traj_id and {} > ifnull(t.traj_version, 1) " \
                     "from sourcedb.trajectories s join trajectories t " \
                     "on (s.traj_id = t.traj_id or s.jdt_ref = t.jdt_ref) " \
                     "where ifnull(s.status, 1) <> 0 and t.status = 2 and " \
-                    "(t.claim_owner is NULL or t.claim_owner <> 'importing')").fetchall()
-                for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids in rws:
+                    "(t.claim_owner is NULL or t.claim_owner <> 'importing')".format(src_version)).fetchall()
+                for traj_id, child_obs_ids, child_ign_ids, parent_obs_ids, parent_ign_ids, is_newer in rws:
                     if (traj_id in accepted_ids) or (traj_id in superseded_ids):
+                        continue
+                    if is_newer:
+                        self.deferred_traj_ids.add(traj_id)
                         continue
                     child_obs = set(json.loads(child_obs_ids or '[]') + json.loads(child_ign_ids or '[]'))
                     parent_obs = set(json.loads(parent_obs_ids or '[]') + json.loads(parent_ign_ids or '[]'))
