@@ -4188,10 +4188,9 @@ class MetSimGUI(QMainWindow):
         # Keep the old luminous efficiency
         lum_eff_old = self.const.lum_eff
 
-        # Read the new value
-        self.const.lum_eff = self._tryReadBox(self.inputLumEff, self.const.lum_eff)
+        # Read the new value and the edits in the other input boxes, which the refresh below would discard
+        self.readInputBoxes()
 
-            
         # Rescale the initial mass using the new tau value
         self.const.m_init *= lum_eff_old/self.const.lum_eff
 
@@ -6975,6 +6974,10 @@ class MetSimGUI(QMainWindow):
         # Open a few fragmentation file, if one doesn't exist
         if self.fragmentation is None:
             self.newFragmentationFile()
+
+        # If it was cancelled, end function
+        if self.fragmentation is None:
+            return None
 
         self.fragmentation.addFragmentation(frag_type)
 

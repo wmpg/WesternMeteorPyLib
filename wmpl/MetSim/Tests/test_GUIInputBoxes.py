@@ -21,6 +21,7 @@ PYQT5_MISSING = missingModuleReason('PyQt5.QtWidgets')
 if PYQT5_MISSING is not None:
     pytest.skip(PYQT5_MISSING, allow_module_level=True)
 
+import wmpl.MetSim.GUI as GUI
 from wmpl.MetSim.GUI import loadConstants
 from wmpl.MetSim.Tests.ExampleGUI import qtApp, openGUI, saveModel
 
@@ -162,3 +163,39 @@ def testEditedBoxIsReadAsTyped(qtApp, tmp_path):
     model_values = {key: MODEL_VALUES[key] for key in MODEL_VALUES \
         if key not in ['erosion_coeff', 'compressive_strength', 'h_init']}
     checkModel(gui.const, model_values)
+
+
+
+def testLuminousEfficiencyKeepsTheOtherEdits(qtApp, tmp_path):
+    """ Leaving the box of the luminous efficiency keeps the values typed in the other boxes, and the mass is
+        only rescaled if the efficiency was changed.
+    """
+
+    gui = openGUI(str(tmp_path))
+    lum_eff = gui.const.lum_eff
+
+    gui.inputMassInit.setText("9.0e-06")
+    gui.inputVelInit.setText("66.5")
+    gui.inputLumEff.editingFinished.emit()
+    assert gui.const.m_init == pytest.approx(9.0e-6)
+    assert gui.const.v_init == pytest.approx(66500.0)
+    assert float(gui.inputVelInit.text()) == 66.5
+
+    gui.inputLumEff.setText(str(2*lum_eff))
+    gui.inputLumEff.editingFinished.emit()
+    assert gui.const.lum_eff == pytest.approx(2*lum_eff)
+    assert gui.const.m_init == pytest.approx(4.5e-6)
+    assert gui.const.v_init == pytest.approx(66500.0)
+
+
+
+def testCancelledFragmentationFile(qtApp, tmp_path, monkeypatch):
+    """ No fragmentation entry is added if the choice of the new file is cancelled. """
+
+    gui = openGUI(str(tmp_path))
+    monkeypatch.setattr(GUI.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: ("", ""))
+
+    gui.addFragmentation("EF")
+
+    assert gui.fragmentation is None
+    assert not gui.fragmentationGroup.isChecked()
