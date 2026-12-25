@@ -32,7 +32,7 @@ import secrets
 
 from wmpl.Trajectory.CorrelateIngest import IngestDatabase, loadNightFolder
 from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, CandidateDatabase, \
-    splitTrajFilePath
+    getTrajVersion, splitTrajFilePath
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, getMcModeStr, \
     createFitPool, MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, MCMODE_ALL, MCMODE_BOTH, BIN_EDGE_MARGIN
 from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MARGIN, boundToEarth, geocentricRoot, \
@@ -192,7 +192,7 @@ class TrajectoryReduced(object):
                 self.traj_id = traj.traj_id
 
             # Number of the solution with this ID, which is 1 for the solutions from before the versions
-            self.traj_version = getattr(traj, 'traj_version', None) or 1
+            self.traj_version = getTrajVersion(traj)
 
             self.obs_ids = None
             if hasattr(traj, 'obs_ids'):
@@ -2584,7 +2584,7 @@ class RMSDataHandle(object):
 
 
 
-    def isSupersededTrajectory(self, traj_id, obs_ids=None):
+    def isSupersededTrajectory(self, traj_id, obs_ids=None, traj_version=None):
         """ Check whether a trajectory claimed for a Monte Carlo run was removed, replaced, or augmented
             with more observations since it was loaded.
 
@@ -2594,6 +2594,8 @@ class RMSDataHandle(object):
         Keyword arguments:
             obs_ids: [iterable] Observation IDs of the trajectory being checked, or None to check only
                 whether the database row is removed or missing. None by default.
+            traj_version: [int] Version of the trajectory being checked, which was replaced if the database
+                has another one. None by default, which does not check it.
 
         Return:
             [bool] True if the trajectory was removed, replaced, or augmented with more observations.
@@ -2602,7 +2604,7 @@ class RMSDataHandle(object):
         if self.trajectory_db is None:
             return False
 
-        if self.trajectory_db.getTrajStatus(traj_id) in (None, 0):
+        if self.trajectory_db.getTrajStatus(traj_id, traj_version=traj_version) in (None, 0):
             return True
 
         if obs_ids is not None:
@@ -2650,14 +2652,16 @@ class RMSDataHandle(object):
                 "retry".format(str(traj.traj_id)))
             return False
 
-        # Remove a superseded solution folder only if it still holds this trajectory ID
+        # Remove a superseded solution folder only if it still holds this version of the trajectory
         traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
         log.info("{:s} was removed during the Monte Carlo run, discarding it".format(str(traj.traj_id)))
         traj_file = os.path.join(traj_dir, traj.file_name + '_trajectory.pickle')
         try:
-            if os.path.isfile(traj_file) and (loadPickle(traj_dir, os.path.basename(traj_file)).traj_id \
-                    == traj.traj_id):
-                shutil.rmtree(traj_dir, ignore_errors=True)
+            if os.path.isfile(traj_file):
+                saved_traj = loadPickle(traj_dir, os.path.basename(traj_file))
+                if (saved_traj.traj_id == traj.traj_id) and (getTrajVersion(saved_traj) \
+                    == getTrajVersion(traj)):
+                    shutil.rmtree(traj_dir, ignore_errors=True)
         except Exception:
             pass
         return False
@@ -2674,20 +2678,57 @@ class RMSDataHandle(object):
 
         traj_file_path = os.path.join(traj.output_dir, traj.file_name + '_trajectory.pickle')
         traj_reduced = TrajectoryReduced(None, json_dict={'traj_id': traj.traj_id, 'jdt_ref': traj.jdt_ref, \
-            'traj_file_path': traj_file_path})
+            'traj_file_path': traj_file_path, 'traj_version': getTrajVersion(traj)})
         self.removeTrajectory(traj_reduced, remove_phase1=True)
 
         # Delete the row instead of leaving it marked removed, so the next attempt is not rejected as stale
-        self.trajectory_db.deleteTrajectoryById(traj.traj_id)
+        self.trajectory_db.deleteTrajectoryById(traj.traj_id, traj_version=getTrajVersion(traj))
+
+
+
+    def _holdsNewerVersion(self, traj_file_path, traj):
+        """ Check if a trajectory file holds a newer solution of the same trajectory.
+
+        Arguments:
+            traj_file_path: [str] Path to the trajectory pickle.
+            traj: [Trajectory object] Full or reduced trajectory.
+
+        Return:
+            [bool] True if the file has the same trajectory ID and a newer version.
+        """
+
+        traj_id = getattr(traj, 'traj_id', None)
+        if (traj_id is None) or (not os.path.isfile(traj_file_path)):
+            return False
+
+        try:
+            saved_traj = loadPickle(*os.path.split(traj_file_path))
+        except Exception:
+            return False
+
+        return (getattr(saved_traj, 'traj_id', None) == traj_id) \
+            and (getTrajVersion(saved_traj) > getTrajVersion(traj))
 
 
 
     def removeTrajectory(self, traj_reduced, remove_phase1=False):
-        """ Remove the trajectory from the database and disk. """
+        """ Remove the trajectory from the database and disk. A newer solution of the same trajectory is kept.
+
+        Arguments:
+            traj_reduced: [TrajectoryReduced object] The trajectory.
+
+        Keyword arguments:
+            remove_phase1: [bool] Also remove its queued input of the Monte Carlo phase. False by default.
+        """
+
+        # The newer solution can be in the same folder
+        keep_folder = self._holdsNewerVersion(traj_reduced.traj_file_path, traj_reduced)
 
         # Delete on-disk folders in mcmode 2 (without a DB) while combined modes also remove the DB row below
         if self.mc_mode == MCMODE_PHASE2:
-            if os.path.isfile(traj_reduced.traj_file_path):
+            if keep_folder:
+                log.info('{} has a newer solution, keeping its folder'.format(traj_reduced.traj_id))
+            elif os.path.isfile(traj_reduced.traj_file_path):
                 traj_dir = os.path.dirname(traj_reduced.traj_file_path)
                 shutil.rmtree(traj_dir, ignore_errors=True)
             elif hasattr(traj_reduced, 'pre_mc_longname'):
@@ -2712,7 +2753,8 @@ class RMSDataHandle(object):
                 if getattr(traj_reduced, 'traj_id', None) is not None:
                     try:
                         ph1_obj = loadPickle(self.phase1_dir, phase1_name)
-                        if getattr(ph1_obj, 'traj_id', None) != traj_reduced.traj_id:
+                        if (getattr(ph1_obj, 'traj_id', None) != traj_reduced.traj_id) \
+                            or (getTrajVersion(ph1_obj) > getTrajVersion(traj_reduced)):
                             same_traj = False
                     except Exception:
                         same_traj = False
@@ -2726,7 +2768,7 @@ class RMSDataHandle(object):
                 log.info('phase1 file {} not found'.format(phase1_traj))
 
         # Remove the trajectory folder from the disk
-        if os.path.isfile(traj_reduced.traj_file_path):
+        if os.path.isfile(traj_reduced.traj_file_path) and (not keep_folder):
             traj_dir = os.path.dirname(traj_reduced.traj_file_path)
             shutil.rmtree(traj_dir, ignore_errors=True)
             if os.path.isfile(traj_reduced.traj_file_path):
@@ -2748,11 +2790,13 @@ class RMSDataHandle(object):
                     cur_traj = loadPickle(*os.path.split(cur_path))
                 except Exception:
                     continue
-                if getattr(cur_traj, 'traj_id', None) == traj_id:
+                if (getattr(cur_traj, 'traj_id', None) == traj_id) \
+                    and (getTrajVersion(cur_traj) <= getTrajVersion(traj_reduced)):
                     shutil.rmtree(os.path.dirname(cur_path), ignore_errors=True)
                     log.info('removed {} from disk'.format(os.path.dirname(cur_path)))
 
-        self.trajectory_db.removeTrajectoryById(traj_reduced.traj_id)
+        self.trajectory_db.removeTrajectoryById(traj_reduced.traj_id, \
+            traj_version=getTrajVersion(traj_reduced))
 
 
 
@@ -2820,26 +2864,27 @@ class RMSDataHandle(object):
 
 
 
-    def _retirePhase1Input(self, pick, traj_id):
+    def _retirePhase1Input(self, pick, traj):
         """ Move a queued phase 1 input to processed/, unless a newer solution was published under its name.
             The caller holds the publication lock.
 
         Arguments:
             pick: [str] File name of the input in the phase 1 folder.
-            traj_id: [str] ID of the trajectory whose input is retired.
+            traj: [Trajectory object] The trajectory whose input is retired.
 
         Return:
-            [bool] True if the input was retired, False if it now holds another trajectory.
+            [bool] True if the input was retired, False if it now holds another trajectory or version.
         """
 
         # Keep the input if it was replaced after it was loaded
         try:
-            current_traj_id = getattr(loadPickle(self.phase1_dir, pick), 'traj_id', None)
+            current_traj = loadPickle(self.phase1_dir, pick)
         except Exception:
-            current_traj_id = None
+            current_traj = None
 
-        if current_traj_id != traj_id:
-            log.info('{} was replaced by {}, keeping it queued'.format(traj_id, current_traj_id))
+        current_traj_id = getattr(current_traj, 'traj_id', None)
+        if (current_traj_id != traj.traj_id) or (getTrajVersion(current_traj) != getTrajVersion(traj)):
+            log.info('{} was replaced by {}, keeping it queued'.format(traj.traj_id, current_traj_id))
             return False
 
         safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), move=True)
@@ -2870,12 +2915,12 @@ class RMSDataHandle(object):
             _, lock_file = self.lockPublication()
         try:
 
-            row_status = self.trajectory_db.getTrajStatus(traj.traj_id)
+            row_status = self.trajectory_db.getTrajStatus(traj.traj_id, traj_version=getTrajVersion(traj))
 
-            # The input of a removed trajectory is retired, so it does not block newer work
-            if row_status == 0:
-                log.info('{} was removed, retiring its input'.format(traj.traj_id))
-                self._retirePhase1Input(pick, traj.traj_id)
+            # The input of a removed or replaced trajectory is retired, so it does not block newer work
+            if (row_status == 0) or self.trajectory_db.hasNewerVersion(traj):
+                log.info('{} was removed or replaced, retiring its input'.format(traj.traj_id))
+                self._retirePhase1Input(pick, traj)
                 return False
 
             # A row which exists is claimed by another worker
@@ -2889,12 +2934,12 @@ class RMSDataHandle(object):
                 'select traj_id from trajectories where jdt_ref=? and status>=1', (traj.jdt_ref,)).fetchall()
             if other_rows:
                 log.info('{} was replaced at the same jdt_ref, retiring its input'.format(traj.traj_id))
-                self._retirePhase1Input(pick, traj.traj_id)
+                self._retirePhase1Input(pick, traj)
                 return False
 
             log.info('{} missing from trajectories database, re-inserting from input'.format(traj.traj_id))
             self.addTrajectory(traj)
-            if not self.trajectory_db.markBeingProcessed(traj.traj_id):
+            if not self.trajectory_db.markBeingProcessed(traj.traj_id, traj_version=getTrajVersion(traj)):
                 log.info('{} could not be claimed after re-insert, skipped for now'.format(traj.traj_id))
                 return False
 
@@ -2940,7 +2985,8 @@ class RMSDataHandle(object):
                 if not isinstance(traj, Trajectory):
                     continue
 
-                if (self.trajectory_db is not None) and self.trajectory_db.isBeingProcessed(traj.traj_id):
+                if (self.trajectory_db is not None) and self.trajectory_db.isBeingProcessed(traj.traj_id, \
+                    traj_version=getTrajVersion(traj)):
                     continue
 
                 traj_dir = self.generateTrajOutputDirectoryPath(traj, make_dirs=False)
@@ -2965,20 +3011,22 @@ class RMSDataHandle(object):
                 # Verify observation identity before claiming so an obsolete same-ID input never claims an
                 #   augmented row, while missing or removed rows still flow through recovery
                 if use_pub_lock:
-                    row_status = self.trajectory_db.getTrajStatus(traj.traj_id)
+                    row_status = self.trajectory_db.getTrajStatus(traj.traj_id, \
+                        traj_version=getTrajVersion(traj))
                     if row_status in (1, 2):
                         traj_obs = set((getattr(traj, 'obs_ids', None) or []) \
                             + (getattr(traj, 'ign_obs_ids', None) or [])) or None
                         if (traj_obs is not None) and self.isSupersededTrajectory(traj.traj_id, \
-                            obs_ids=traj_obs):
+                            obs_ids=traj_obs, traj_version=getTrajVersion(traj)):
                             log.info('{} input is superseded by a newer solution, retiring'.format( \
                                 traj.traj_id))
-                            self._retirePhase1Input(pick, traj.traj_id)
+                            self._retirePhase1Input(pick, traj)
                             continue
 
                 # Take only the work which this process could claim, e.g. not an input which another worker
                 #   has claimed (a child node has no rows to claim)
-                if use_pub_lock and (not self.trajectory_db.markBeingProcessed(traj.traj_id)):
+                if use_pub_lock and (not self.trajectory_db.markBeingProcessed(traj.traj_id, \
+                    traj_version=getTrajVersion(traj))):
                     if not self._recoverUnclaimedPhase1Input(pick, traj, locked=True):
                         continue
 
@@ -3137,7 +3185,8 @@ class RMSDataHandle(object):
                         src_id = getattr(src_obj, 'traj_id', None)
                         src_obs = set((getattr(src_obj, 'obs_ids', None) or []) \
                             + (getattr(src_obj, 'ign_obs_ids', None) or []))
-                        if (src_id not in (None, expected_id)) or (traj_obs and (traj_obs < src_obs)):
+                        if (src_id not in (None, expected_id)) or (traj_obs and (traj_obs < src_obs)) \
+                            or (getTrajVersion(src_obj) > getTrajVersion(traj)):
                             log.info('phase1 input {} belongs to a newer solution, ' \
                                 'not retiring it for {}'.format(pickle_name, expected_id))
                             same_traj = False
@@ -3160,8 +3209,8 @@ class RMSDataHandle(object):
             self.unlockPublication(lock_file)
 
         if self.trajectory_db and (not self.isSupersededTrajectory(traj.traj_id, \
-            obs_ids=traj_obs if traj_obs else None)):
-            self.trajectory_db.unmarkBeingProcessed(traj.traj_id)
+            obs_ids=traj_obs if traj_obs else None, traj_version=getTrajVersion(traj))):
+            self.trajectory_db.unmarkBeingProcessed(traj.traj_id, traj_version=getTrajVersion(traj))
 
 
 
@@ -4674,25 +4723,29 @@ class RMSDataHandle(object):
 
                         # Retire removed or obsolete same-ID inputs before claiming a newer row
                         if self.trajectory_db is not None:
-                            row_status = self.trajectory_db.getTrajStatus(tmp_traj.traj_id)
-                            if row_status == 0:
-                                log.info('{} was removed, retiring its input'.format(tmp_traj.traj_id))
-                                self._retirePhase1Input(src_name, tmp_traj.traj_id)
+                            row_status = self.trajectory_db.getTrajStatus(tmp_traj.traj_id, \
+                                traj_version=getTrajVersion(tmp_traj))
+                            if (row_status == 0) or self.trajectory_db.hasNewerVersion(tmp_traj):
+                                log.info('{} was removed or replaced, retiring its input'.format( \
+                                    tmp_traj.traj_id))
+                                self._retirePhase1Input(src_name, tmp_traj)
                                 continue
                             if row_status in (1, 2):
                                 traj_obs = set((getattr(tmp_traj, 'obs_ids', None) or []) \
                                     + (getattr(tmp_traj, 'ign_obs_ids', None) or [])) or None
                                 if (traj_obs is not None) and self.isSupersededTrajectory( \
-                                    tmp_traj.traj_id, obs_ids=traj_obs):
+                                    tmp_traj.traj_id, obs_ids=traj_obs, \
+                                    traj_version=getTrajVersion(tmp_traj)):
                                     log.info('{} input is superseded by a newer solution, ' \
                                         'retiring'.format(tmp_traj.traj_id))
-                                    self._retirePhase1Input(src_name, tmp_traj.traj_id)
+                                    self._retirePhase1Input(src_name, tmp_traj)
                                     continue
 
                         # Give the assignment a token, which its result has to carry back
                         token = uuid.uuid4().hex
                         if self.trajectory_db and (not self.trajectory_db.markBeingProcessed( \
-                            tmp_traj.traj_id, owner=node.nodename, token=token)):
+                            tmp_traj.traj_id, owner=node.nodename, token=token, \
+                            traj_version=getTrajVersion(tmp_traj))):
                             continue
                         tmp_traj.assignment_token = token
                         disp_name = makeDispatchedPhase1Name(src_name, tmp_traj.traj_id, token=token)

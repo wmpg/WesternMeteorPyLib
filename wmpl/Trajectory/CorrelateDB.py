@@ -669,6 +669,20 @@ class ObservationsDatabase(object):
 
 
 
+def getTrajVersion(traj):
+    """ Get the version of a trajectory solution. Solutions from before the versions are the first ones.
+
+    Arguments:
+        traj: [Trajectory object] Full or reduced trajectory.
+
+    Return:
+        [int] Version.
+    """
+
+    return getattr(traj, 'traj_version', None) or 1
+
+
+
 def versionCondition(traj_version):
     """ Write the SQL condition for the version of a trajectory. An empty version means 1.
 
@@ -978,7 +992,7 @@ class TrajectoryDatabase(object):
 
         # Records from the legacy JSON database do not have the newer fields
         vals['cand_id'] = getattr(traj_reduced, 'cand_id', None)
-        vals['traj_version'] = getattr(traj_reduced, 'traj_version', None) or 1
+        vals['traj_version'] = getTrajVersion(traj_reduced)
         vals['claim_owner'] = None
         for key in ['jdt_ref', 'phase_1_only', 'gravity_factor', 'v0z', 'v_avg', 'rbeg_jd', 'rend_jd', \
                 'rbeg_lat', 'rbeg_lon', 'rbeg_ele', 'rend_lat', 'rend_lon', 'rend_ele']:
@@ -1648,6 +1662,23 @@ class TrajectoryDatabase(object):
 
 
 
+    def hasNewerVersion(self, traj):
+        """ Check if the database has a newer solution of a trajectory, which can also be a removed one.
+
+        Arguments:
+            traj: [Trajectory object] Full or reduced trajectory.
+
+        Return:
+            [bool] True if there is a newer solution with the same trajectory ID.
+        """
+
+        row = self.dbhandle.execute('select 1 from trajectories where traj_id=? and ' \
+            'ifnull(traj_version, 1)>?', (getattr(traj, 'traj_id', None), getTrajVersion(traj))).fetchone()
+
+        return row is not None
+
+
+
     def isBeingProcessed(self, traj_id, clear=False, traj_version=None):
         """ Check if a trajectory is already being processed.
 
@@ -2227,7 +2258,7 @@ class TrajectoryDatabase(object):
 
         # Check matching traj_id in the parent database
         if traj_id is not None:
-            traj_version = getattr(traj, 'traj_version', None) or 1
+            traj_version = getTrajVersion(traj)
             rws = self.dbhandle.execute( \
                 'select status, phase_1_only, obs_ids, ign_obs_ids, ifnull(traj_version, 1) from ' \
                 'trajectories where traj_id=?', (traj_id,)).fetchall()
@@ -2296,7 +2327,7 @@ class TrajectoryDatabase(object):
         """
 
         traj_id = getattr(traj, 'traj_id', None)
-        traj_version = getattr(traj, 'traj_version', None) or 1
+        traj_version = getTrajVersion(traj)
         jdt_ref = getattr(traj, 'jdt_ref', None)
         child_obs = set((getattr(traj, 'obs_ids', None) or []) \
             + (getattr(traj, 'ign_obs_ids', None) or []))
