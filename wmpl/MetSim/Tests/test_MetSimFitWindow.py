@@ -32,12 +32,12 @@ from wmpl.Dynesty.FitProblem import simulationDifferences
 from wmpl.Dynesty.QuickFit import endFitPool, makeFitPool, parameterLimits
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT, FAINT_START, observeMeteor
 from wmpl.Dynesty.Tests.test_DynestyUSG import makeEvent
-from wmpl.MetSim.FitWidgets import COLUMN_MAX, COLUMN_MIN, COLUMN_PRIOR, COLUMN_RESULT, COLUMN_VALUE, \
+from wmpl.MetSim.FitWidgets import COLUMN_MAX, COLUMN_MIN, COLUMN_RESULT, COLUMN_VALUE, \
     EDITABLE_COLOR, RED_COLOR, WRONG_COLOR
-from wmpl.MetSim.FitWindow import STATION_FPS, STATION_LEN, STATION_LEN_RMS, STATION_LUM, STATION_LUM_RMS, \
-    STEP_DATA, STEP_FIT, STEP_PARAMETERS, STEP_SETTINGS, farStations
+from wmpl.MetSim.FitWindow import STATION_FPS, STATION_LUM
 from wmpl.MetSim.GUI import FragmentationEntry, MetSimGUI, changedConstants, copyConstants
 from wmpl.MetSim.Tests.ExampleGUI import openGUI, qtApp, saveModel
+from wmpl.Utils.Misc import readNumber
 
 
 # Entries without an effect on the light, so that the values of the meteor are still the true ones
@@ -262,7 +262,7 @@ def testChooseParameters(qtApp, tmp_path):
     window.parameters['m_init'].item.setText(COLUMN_MIN, "1e-6")
     gui.inputMassInit.setText("4e-5")
     gui.runSimulationGUI()
-    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "4.000e-05"
+    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "4.000x10^-5"
     assert window.parameters['m_init'].limits()[0] == 1e-6
     assert chosenNames(window) == set(['m_init', 'v_init', 'height_D0'])
 
@@ -389,7 +389,7 @@ def testFitAcceptAndRevert(fitWindow):
     assert gui.simulation_results is sim_start
     assert not changedConstants(gui.const, const_start)
     assert abs(float(window.parameters['v_init'].item.text(COLUMN_RESULT)) - 30.0) < 0.05
-    assert abs(float(window.parameters['m_init'].item.text(COLUMN_RESULT)) - FAINT['m_init']) < 1e-6
+    assert abs(readNumber(window.parameters['m_init'].item.text(COLUMN_RESULT)) - FAINT['m_init']) < 1e-6
 
     # Accept it
     text = window.parameters['v_init'].item.text(COLUMN_RESULT)
@@ -414,7 +414,7 @@ def testFitAcceptAndRevert(fitWindow):
     assert not simulationDifferences(gui.simulation_results, sim_start)
     assert not changedConstants(gui.const, const_start)
     assert gui.inputMassInit.text() == "3.00e-05"
-    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "3.000e-05"
+    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "3.000x10^-5"
     assert gui.solution is gui.history[0]
     assert not window.revert_button.isEnabled()
 
@@ -495,7 +495,7 @@ def testKillSpeedIsLowered(fitWindow):
 
     gui.inputVelKill.setText("23")
     runFit(window)
-    assert "has lowered v_kill from 23.0 to 1.0 km/s" in window.message_label.text()
+    assert "(v_kill) from 23.0 to 1.0 km/s" in window.message_label.text()
     assert gui.const.v_kill == 23000
 
     # The next fit begins with the lower one
@@ -612,7 +612,7 @@ def testChangesDuringTheFit(fitWindow, monkeypatch, change):
     # Change something while the fit is running
     if change == 'values':
         gui.inputRho.setText("1500")
-        expected = "Changed: Bulk density."
+        expected = "Changed: Bulk density (start: 1000 kg/m^3)."
     elif change == 'stations':
         gui.fit_stations_off.add(('len', ) + lengths[0].key())
         gui.fitStationsChanged()
@@ -629,7 +629,7 @@ def testChangesDuringTheFit(fitWindow, monkeypatch, change):
     else:
         gui.inputVelInit.setText("30.5")
         gui.runSimulationGUI()
-        expected = "Changed: Speed."
+        expected = "Changed: Speed (start: 30.300 km/s)."
 
     waitUntil(lambda: window.fit_thread is None)
     sim_fit = window.candidate_sim

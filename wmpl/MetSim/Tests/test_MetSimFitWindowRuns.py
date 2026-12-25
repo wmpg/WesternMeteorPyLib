@@ -234,20 +234,21 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     window.run_button.click()
     run_dir = window.selectedRun()
     assert window.runs_box.currentText().startswith("Run 1, 20")
-    assert window.runs_box.currentText().endswith(": v_init, m_init")
+    assert window.runs_box.currentText().endswith(": Speed, Mass")
     assert (window.stop_run_button.text(), window.show_run_button.isEnabled()) == ("Resume", False)
     assert [runRow(window, 'm_init').text(column) for column in (RUN_START, RUN_BEST, RUN_RANGE)] == \
-        ["3.000e-05", "", ""]
+        ["3.000x10^-5", "", ""]
 
     finishRun(run_dir)
     window.updateRuns()
-    assert window.run_label.text().startswith("Finished (1234 simulations in 1:02 h, 1:10 h with the plots)")
+    assert window.run_label.text().startswith("Finished (1234 simulations in 1 h 2 min, 1 h " \
+        "10 min with the plots)")
     assert not window.stop_run_button.isEnabled()
 
     # The result is in the table without a click
     rows = {name: runRow(window, name) for name in ('v_init', 'm_init')}
     assert [rows['m_init'].text(column) for column in (RUN_BEST, RUN_MEDIAN, RUN_RANGE)] == \
-        ["2.020e-05", "2.010e-05", "1.900e-05 to 2.120e-05"]
+        ["2.020x10^-5", "2.010x10^-5", "1.900x10^-5 to 2.120x10^-5"]
     assert rows['m_init'].foreground(RUN_RANGE).color() == QColor(RED_COLOR)
     assert "highest value" in rows['m_init'].toolTip(RUN_RANGE)
 
@@ -262,8 +263,7 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     window.show_run_button.click()
     assert chosenNames(window) == set(['v_init', 'm_init'])
     assert "reach a limit" in window.message_label.text()
-    assert "other values" not in window.message_label.text()
-    assert "other points" not in window.message_label.text()
+    assert "Differences" not in window.message_label.text()
 
     # The speed is relative to the ground, as in the GUI
     result = window.fit_result
@@ -287,19 +287,19 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     assert gui.const.m_init == 2.02e-5
     assert not simulationDifferences(gui.simulation_results, sim_run)
     assert gui.history[-1].changed == "Nautilus run of v_init, m_init"
-    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "2.020e-05"
+    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "2.020x10^-5"
 
     # The result of the run is kept in its table when the GUI goes back
     window.revert_button.click()
     assert not changedConstants(gui.const, const_start)
     assert window.tree.isColumnHidden(COLUMN_RESULT)
-    assert runRow(window, 'm_init').text(RUN_RANGE) == "1.900e-05 to 2.120e-05"
+    assert runRow(window, 'm_init').text(RUN_RANGE) == "1.900x10^-5 to 2.120x10^-5"
 
     # The start of the run is not named if the GUI already has its best solution
     window.show_run_button.click()
     window.accept_button.click()
     window.show_run_button.click()
-    assert "other values" not in window.message_label.text()
+    assert "Differences" not in window.message_label.text()
 
     # A quick fit replaces the result of the run
     runFit(window)
@@ -324,7 +324,8 @@ def testRunFromOtherValues(fitWindow, startedRuns):
 
     window.updateRuns()
     window.show_run_button.click()
-    assert "started from other values than the ones in the GUI: Bulk density" in window.message_label.text()
+    assert window.message_label.text().endswith("\nDifferences from the GUI:\n- Bulk density (start: 1000 " \
+        "kg/m^3)")
     assert not simulationDifferences(window.candidate_sim, window.fit_result.problem.simulate( \
         window.fit_result.values))
     window.revert_button.click()
@@ -356,7 +357,7 @@ def testRunOfOtherPoints(fitWindow, startedRuns, monkeypatch, change):
     window.height_boxes[0][1].setText("")
     questions = answerQuestions(monkeypatch, QMessageBox.Cancel)
     window.show_run_button.click()
-    assert "other points" not in window.message_label.text()
+    assert "Differences" not in window.message_label.text()
     window.accept_button.click()
     assert (questions, len(gui.history)) == ([], 2)
     window.revert_button.click()
@@ -373,8 +374,7 @@ def testRunOfOtherPoints(fitWindow, startedRuns, monkeypatch, change):
         expected = "Trajectory (fitted: event_trajectory.pickle)"
 
     window.show_run_button.click()
-    assert "The run has fitted other points than the ones in the GUI: {:s}.".format(expected) \
-        in window.message_label.text()
+    assert window.message_label.text().endswith("\nDifferences from the GUI:\n- {:s}".format(expected))
 
     # The result is only accepted after a question
     sim_now, sim_run = gui.simulation_results, window.candidate_sim
@@ -407,13 +407,12 @@ def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
     window.updateRuns()
 
     window.show_run_button.click()
-    assert "frame rates" not in window.message_label.text()
+    assert "Differences" not in window.message_label.text()
 
     # Take the measured frame rate again
     window.station_table.item(row, STATION_FPS).setText("")
     window.show_run_button.click()
-    assert "The run has used other frame rates than the ones in the GUI: Frames/s (fitted: XX0001 5)." \
-        in window.message_label.text()
+    assert window.message_label.text().endswith("\nDifferences from the GUI:\n- Frames/s (fitted: XX0001 5)")
 
     questions = answerQuestions(monkeypatch, QMessageBox.Cancel)
     window.accept_button.click()
@@ -431,7 +430,7 @@ def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
     assert len(startedRuns) == 2
     assert "frames/s" not in window.run_label.text()
     window.show_run_button.click()
-    assert "frame rates" not in window.message_label.text()
+    assert "Differences" not in window.message_label.text()
 
 
 
@@ -453,8 +452,8 @@ def testRunsWithTheSameParameters(fitWindow, startedRuns):
     light_curve_and_lag = "It fits the light curve {:s} and the lag {:s}, at all heights, with 2000 live " \
         "points.".format(stations, stations)
     assert descriptions == [light_curve_and_lag, "It fits the lag {:s}, below 90 km, with 2000 live " \
-        "points.".format(stations), "{:s} Changed priors: Mass logarithmic, 6.000e-06 " \
-        "to 1e-4 kg.".format(light_curve_and_lag)]
+        "points.".format(stations), "{:s} Changed priors: Mass logarithmic, 6.000x10^-6 " \
+        "to 1x10^-4 kg.".format(light_curve_and_lag)]
     assert [window.runs_box.itemData(i, Qt.ToolTipRole) for i in range(3)] == descriptions
 
     # The description of the chosen run is shown
@@ -571,7 +570,7 @@ def testRunLowersTheKillSettings(qtApp, tmp_path, startedRuns, monkeypatch):
 
     window.run_button.click()
     assert len(startedRuns) == 1, window.message_label.text()
-    assert "The run has lowered h_kill from 74.0 to " in window.message_label.text()
+    assert "(h_kill) from 74.0 to " in window.message_label.text()
     assert gui.const.h_kill == 74000.0
 
     finishRun(window.selectedRun())
@@ -579,8 +578,8 @@ def testRunLowersTheKillSettings(qtApp, tmp_path, startedRuns, monkeypatch):
     window.show_run_button.click()
     h_kill = window.fit_result.problem.obs.h_kill
     assert h_kill < 74000.0
-    assert "The run has lowered h_kill from 74.0 to " in window.message_label.text()
-    assert "other values" not in window.message_label.text()
+    assert "(h_kill) from 74.0 to " in window.message_label.text()
+    assert "Differences" not in window.message_label.text()
 
     # The same settings are used after a quick fit
     window.accept_button.click()
@@ -642,7 +641,7 @@ def testTwoRunsOfOneEvent(fitWindow, startedRuns, monkeypatch):
 
     # The new run is chosen
     assert window.runs_box.currentText().startswith("Run 2, 20")
-    assert window.runs_box.currentText().endswith(": m_init")
+    assert window.runs_box.currentText().endswith(": Mass")
     assert "Finished" not in window.run_label.text()
     window.runs_box.setCurrentIndex(0)
     assert window.selectedRun() == run_dir

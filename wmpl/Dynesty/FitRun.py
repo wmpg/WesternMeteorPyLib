@@ -24,11 +24,13 @@ import numpy as np
 import wmpl
 from wmpl.Dynesty.FitPriors import FitPriorsError
 from wmpl.Dynesty.FitProblem import checkSameSimulation, fitProblemText, loadFitProblem, saveFitProblem
+from wmpl.Dynesty.FitProgress import HISTORY_QUANTILES, RunProgress, readHistory
 from wmpl.Dynesty.QuickFit import QuickFitResult, QuickFitRun, compareWithObservations, dataProblem, \
     lowerKillSettings, loweredNote, startProblem, valuesRelativeToGround
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE
 from wmpl.MetSim.GUI import saveConstants
 from wmpl.MetSim.MetSimErosion import Constants
+from wmpl.Utils.Misc import durationRangeText, durationText
 from wmpl.Utils.OSTools import jsonValues, lockFileProcess, startIndependentProcess, unlockFileProcess, \
     writeFileAtomic
 
@@ -571,8 +573,58 @@ def describeEvent(traj_path):
         return ""
 
     status = ([status for status in statuses if status['state'] in ACTIVE_STATES] or statuses)[-1]
+    text = SHORT_STATES.get(status['state'], "The state of the fit cannot be read")
 
-    return SHORT_STATES.get(status['state'], "The state of the fit cannot be read")
+    if status['state'] in ('running', 'stopped'):
+        text = ", ".join([text] + describeProgress(status))
+
+    return text
+
+
+
+def describeProgress(status):
+    """ Describe how much of a run is finished, and the time it still needs.
+
+    Arguments:
+        status: [dict] See currentStatus.
+
+    Return:
+        [list of str] The descriptions, e.g. ["43%", "20 to 35 min left"]. What is not known yet is left out.
+    """
+
+    descriptions = []
+    if status.get('progress') is not None:
+        descriptions.append("{:.0f}%".format(100*status['progress']))
+
+    if status.get('time_left') is not None:
+        descriptions.append("{:s} left".format(durationRangeText(*status['time_left'])))
+
+    return descriptions
+
+
+
+def describeTime(status):
+    """ Describe how long a run has worked and how long it still needs.
+
+    Arguments:
+        status: [dict] See currentStatus.
+
+    Return:
+        [str] The description. Empty if the run has not started yet.
+    """
+
+    if not status.get('n_sims'):
+        return ""
+
+    elapsed = durationText(status.get('sampling_time', 0.0))
+    if 'result' in status:
+        return "The simulations took {:s}".format(elapsed)
+
+    left = "the time left is not known yet"
+    if status.get('time_left') is not None:
+        left = describeProgress(status)[-1]
+
+    return "{:s} so far, {:s}".format(elapsed, left)
 
 
 
@@ -587,19 +639,18 @@ def describeStatus(status):
     """
 
     state = status['state']
-    sampling_time, total_time = ["{:d}:{:02d} h".format(*divmod(int(seconds/60), 60)) for seconds in \
-        (status.get('sampling_time', 0.0), status.get('sampling_time', 0.0) + status.get('plot_time', 0.0))]
+    sampling_time, total_time = [durationText(duration) for duration in (status.get('sampling_time', 0.0), \
+        status.get('sampling_time', 0.0) + status.get('plot_time', 0.0))]
     samples = "{:d} simulations in {:s}".format(status.get('n_sims', 0), sampling_time)
 
     progress = ""
     if 'result' in status:
         progress = "The result is complete, and Resume makes the missing plots."
     elif status.get('explored'):
-        progress = "The best solutions were found, now they are sampled: {:.0f} of {:.0f} effective " \
+        progress = "Phase 2 of 2: sampling of the best solutions, {:.0f} of {:.0f} effective " \
             "samples.".format(status['n_eff'], status['n_eff_needed'])
     elif status.get('f_live') is not None:
-        progress = "Searching for the best solutions: {:.0f}% of the probability is not explored yet, and " \
-            "the search ends at 1%.".format(100*status['f_live'])
+        progress = "Phase 1 of 2: search for the best solutions."
 
     if state == 'starting':
         return "Starting..."
@@ -646,12 +697,16 @@ class RunStatus(object):
 
         # Go on from the state in which the run was stopped, but without its result
         self.values = readStatus(run_dir)
-        self.values.pop('result', None)
+        for name in ('result', 'time_left'):
+            self.values.pop(name, None)
         self.values.update({'n_processes': n_processes, 'n_eff_needed': n_eff_needed, 'pid': os.getpid()})
         self.values.setdefault('state', 'starting')
 
         # Time until which the times of the sampling and of the plots were counted
         self.time_counted = time.time()
+
+        # Estimates of the time to the end, and the ranges of the parameters so far
+        self.run_progress = None
 
         # Thread which saves the state during the plots, and the event which ends it
         self.plot_thread = None
@@ -693,6 +748,19 @@ class RunStatus(object):
 
 
 
+    def followParameters(self, bounds, flags_dict):
+        """ Estimate the time to the end of the run from now on, and save the ranges of its parameters.
+
+        Arguments:
+            bounds: [list] Bounds of the sampled parameters.
+            flags_dict: [dict] Flags of the sampled parameters.
+        """
+
+        self.run_progress = RunProgress(self.run_dir, bounds, flags_dict, self.values['n_eff_needed'], \
+            progress=self.values.get('progress'))
+
+
+
     def reportProgress(self, sampler):
         """ Save the progress, and check if the run has to stop.
 
@@ -703,13 +771,19 @@ class RunStatus(object):
             [bool] False if the run has to stop.
         """
 
-        # There is no fraction of the live points in some parts of the run
-        f_live = sampler.f_live if sampler.n_like else None
+        n_eff = float(sampler.n_eff)
+        stopped = os.path.exists(os.path.join(self.run_dir, STOP_FILE))
+        self.update('running', n_sims=int(sampler.n_like), explored=bool(sampler.explored), n_eff=n_eff)
 
-        self.update('running', n_sims=int(sampler.n_like), explored=bool(sampler.explored), \
-            f_live=(None if f_live is None else float(f_live)), n_eff=float(sampler.n_eff))
+        # Save the last ranges when the run ends
+        if self.run_progress is not None:
+            finished = sampler.explored and (n_eff >= self.values['n_eff_needed'])
+            values = self.run_progress.update(sampler, self.values['sampling_time'], \
+                last=(stopped or finished))
+            if values:
+                self.update('running', **values)
 
-        return not os.path.exists(os.path.join(self.run_dir, STOP_FILE))
+        return not stopped
 
 
 
@@ -722,7 +796,7 @@ class RunStatus(object):
             flags_dict: [dict] Flags of the sampled parameters.
         """
 
-        self.update('plotting', n_sims=int(results.ncall), \
+        self.update('plotting', progress=1.0, time_left=None, n_sims=int(results.ncall), \
             result=summarizeResults(results, bounds, flags_dict))
 
         # Save the state regularly, as another computer only sees from it that the run goes on
@@ -845,6 +919,20 @@ class RunParameters(object):
 
 
 
+    def isLogarithmic(self, name):
+        """ Check if a parameter has a logarithmic prior.
+
+        Arguments:
+            name: [str] Name of the parameter.
+
+        Return:
+            [bool] True if it is logarithmic.
+        """
+
+        return 'log' in self.problem.flags_dict[name]
+
+
+
     def posterior(self, summary):
         """ Convert the result of the run.
 
@@ -866,8 +954,45 @@ class RunParameters(object):
 
 
 
+    def recordRelativeToGround(self, record):
+        """ Convert the ranges of the parameters at one time of the run.
+
+        Arguments:
+            record: [dict] Record of the history, see wmpl.Dynesty.FitProgress.RunProgress.
+
+        Return:
+            [dict] HISTORY_QUANTILES and the best value by the name of the parameter, without the noise.
+        """
+
+        best = self.relativeToGround({name: record['best'][name] for name in self.start})
+        medians = {name: record['ranges'][name][len(HISTORY_QUANTILES)//2] for name in self.start}
+
+        # Only the speed and the zenith angle depend on the frame
+        return {name: [self.relativeToGround(dict(medians, **{name: value}))[name] if name in \
+            ('v_init', 'zenith_angle') else value for value in record['ranges'][name]] + [best[name]] \
+            for name in self.start}
+
+
+
+def summarizeRecord(record):
+    """ Take the best values and the ranges of the parameters so far, before the run has finished.
+
+    Arguments:
+        record: [dict] Record of the history, see wmpl.Dynesty.FitProgress.RunProgress.
+
+    Return:
+        [dict] See summarizeResults.
+    """
+
+    return {name: {'best': record['best'][name], 'lower': values[0], 'upper': values[-1], \
+        'median': values[len(values)//2], 'at_limit': None, 'repeats_prior': False} \
+        for name, values in record['ranges'].items()}
+
+
+
 def loadRunResult(run_dir):
-    """ Load the result of a finished run in the form of the result of a quick fit.
+    """ Load the result of a finished run in the form of the result of a quick fit, or the best solution so
+        far of a run which has not finished.
 
     Arguments:
         run_dir: [str] Path to the folder of the run.
@@ -881,7 +1006,11 @@ def loadRunResult(run_dir):
     run_parameters = RunParameters(run_dir)
     problem = run_parameters.problem
     status = readStatus(run_dir)
-    summary = status['result']
+    n_sims, summary = status['n_sims'], status.get('result')
+
+    if summary is None:
+        record = readHistory(run_dir)[-1]
+        n_sims, summary = record['n_sims'], summarizeRecord(record)
 
     names = fittedNames(problem)
     values = {name: summary[name]['best'] for name in names}
@@ -903,5 +1032,5 @@ def loadRunResult(run_dir):
             " and ".join(too_high))
 
     return QuickFitResult('finished', message, values_all, compareWithObservations(problem, {}), best, \
-        status['n_sims'], limits, at_limit, True, problem, problem.lowered, posterior=posterior, \
+        n_sims, limits, at_limit, True, problem, problem.lowered, posterior=posterior, \
         repeats_prior=repeats_prior)

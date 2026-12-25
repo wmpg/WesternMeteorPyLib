@@ -242,7 +242,7 @@ def testKillSettingsAreLowered():
         # The settings are part of the result, and the given problem is not changed
         assert list(result.lowered) == [name]
         assert result.lowered[name][0] == value > result.lowered[name][1]
-        assert "has lowered {:s} from".format(name) in result.message
+        assert "at which the simulation ends ({:s}) from".format(name) in result.message
         assert getattr(problem.obs, name) == value
         const = result.problem.fittedConstants(result.values, makeConstants(FAINT))
         assert getattr(const, name) == result.lowered[name][1]

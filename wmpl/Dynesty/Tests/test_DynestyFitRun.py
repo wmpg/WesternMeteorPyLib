@@ -299,7 +299,7 @@ def testRunOnTheCommandLine(tmp_path, monkeypatch):
     assert status['fit_params'] == ['v_init', 'm_init']
     assert status['n_sims'] == results[0].ncall
     assert FitRun.describeStatus(dict(status, sampling_time=600.0, plot_time=3000.0)) \
-        == "Finished ({:d} simulations in 0:10 h, 1:00 h with the plots).".format(results[0].ncall)
+        == "Finished ({:d} simulations in 10 min, 1 h 0 min with the plots).".format(results[0].ncall)
 
     # The prior files give the same bounds with the usual functions
     bounds, flags_dict, fixed_values = loadPriorsAndGenerateBounds(problem.obs, \

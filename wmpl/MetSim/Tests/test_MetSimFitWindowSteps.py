@@ -285,7 +285,7 @@ def testChooseThePrior(fitWindow, startedRuns):
     # The usual priors
     box = selectParameter(window, 'm_init')
     assert box.kind_box.currentData() == 'log'
-    assert [value_box.text() for value_box in box.value_boxes] == ["6.000e-06", "1.500e-04"]
+    assert [value_box.text() for value_box in box.value_boxes] == ["6.000x10^-6", "1.500x10^-4"]
     assert not box.reset_button.isEnabled()
     assert box.axes.get_xscale() == 'log'
     assert "normal" == window.parameters['v_init'].item.text(COLUMN_PRIOR)
@@ -307,10 +307,10 @@ def testChooseThePrior(fitWindow, startedRuns):
     box = chooseKind(window, 'm_init', 'uniform')
     typePrior(box, 1, "9e-5")
     chooseKind(window, 'm_init', 'log')
-    assert window.parameters['m_init'].typed == [None, "9e-5"]
+    assert window.parameters['m_init'].typed == [None, "9x10^-5"]
     chooseKind(window, 'm_init', 'uniform')
     assert window.parameters['m_init'].item.text(COLUMN_PRIOR) == "uniform"
-    assert window.parameters['m_init'].item.text(COLUMN_MAX) == "9e-5"
+    assert window.parameters['m_init'].item.text(COLUMN_MAX) == "9x10^-5"
 
     # A normal prior of another parameter begins inside of the usual limits
     parameter = window.parameters['rho']
@@ -322,7 +322,7 @@ def testChooseThePrior(fitWindow, startedRuns):
     # The choices are kept after a simulation
     gui.inputMassInit.setText("4e-5")
     gui.runSimulationGUI()
-    assert window.parameters['m_init'].describePrior() == "uniform, 8.000e-06 to 9e-5 kg"
+    assert window.parameters['m_init'].describePrior() == "uniform, 8.000x10^-6 to 9x10^-5 kg"
     assert window.parameters['v_init'].describePrior() == "normal, 30.1 +/- 0.2 km/s"
     assert window.prior_box.parameter is window.parameters['rho']
 
@@ -339,13 +339,54 @@ def testChooseThePrior(fitWindow, startedRuns):
     assert np.isclose(bounds['v_init'][0], 200.0, rtol=1e-4)
     assert np.isclose(valuesRelativeToGround(problem, {'v_init': bounds['v_init'][1]}, gui.const)['v_init'], \
         30100.0, rtol=1e-9)
-    assert "Changed priors: Mass uniform, 8.000e-06 to 9e-5 kg; Speed normal, 30.1 +/- 0.2 km/s; Bulk " \
+    assert "Changed priors: Mass uniform, 8.000x10^-6 to 9x10^-5 kg; Speed normal, 30.1 +/- 0.2 km/s; Bulk " \
         "density normal" in window.run_label.text()
 
     # Reset one of them
     selectParameter(window, 'v_init').reset_button.click()
     assert window.parameters['v_init'].hasUsualPrior()
     assert 'v_init' not in window.readParameters()['ranges']
+
+
+
+def testGrainMasses(qtApp, tmp_path):
+    """ Check that the masses of the grains are written and plotted as powers of ten with every kind of prior,
+        and that they can be typed in the same way.
+    """
+
+    gui, window = openFit(str(tmp_path), start=dict(FAINT_START, fragmentation_on=True, \
+        fragmentation_entries=ENTRIES))
+    parameter = window.parameters['grain_mass_max_EF0']
+    assert [parameter.item.text(column) for column in (COLUMN_VALUE, COLUMN_MIN, COLUMN_MAX)] == \
+        ["1.00x10^-10", "1.00x10^-11", "1.00x10^-9"]
+
+
+    def _checkAxis(kind, labels):
+
+        axes = chooseKind(window, parameter.name, kind).axes
+        assert axes.get_xscale() == 'log'
+        assert [label.get_text() for label in axes.get_xticklabels()] == labels
+        lowest, highest = axes.get_xlim()
+        assert all([lowest < tick < highest for tick in axes.get_xticks()])
+
+
+    for kind in ('log', 'uniform'):
+        _checkAxis(kind, ["$10^{-11}$", "$10^{-10}$", "$10^{-9}$"])
+
+    # A narrow range has two powers of ten on its axis
+    typePrior(window.prior_box, 0, "0.8x10^-10")
+    typePrior(window.prior_box, 1, "3e-10")
+    assert np.allclose(parameter.limits(), (0.8e-10, 3e-10), rtol=1e-12)
+    assert parameter.describePrior() == "uniform, 0.8x10^-10 to 3x10^-10 kg"
+    _checkAxis('log', ["$10^{-10}$", "$10^{-9}$"])
+
+    # The axis of a wide normal prior begins above zero
+    chooseKind(window, parameter.name, 'norm')
+    typePrior(window.prior_box, 1, "5e-11")
+    assert parameter.limits()[0] < 0
+    _checkAxis('norm', ["$10^{-12}$", "$10^{-11}$", "$10^{-10}$"])
+
+    gui.close()
 
 
 

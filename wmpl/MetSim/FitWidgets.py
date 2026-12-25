@@ -7,10 +7,11 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QBrush, QColor
-from PyQt5.QtWidgets import QComboBox, QGridLayout, QGroupBox, QLabel, QLineEdit, QPushButton, \
-    QStyledItemDelegate, QTreeWidget, QTreeWidgetItem
+from PyQt5.QtWidgets import QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QLabel, QLineEdit, \
+    QPushButton, QScrollArea, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QWidget
 
-from wmpl.Utils.Misc import precisionText, rangeTexts
+from wmpl.Utils.Misc import plainFormat, powerText, precisionText, rangeTexts, readNumber
+from wmpl.Utils.Plotting import logAxis, numberLabel
 
 
 # Parameters of the fit window by their group, with their description, the unit in which the GUI shows them,
@@ -53,11 +54,38 @@ FIT_PARAMETERS = {
         'mass_index': ("Mass index", "", 1.0, "{:.3f}")}
     }
 
+# Constants which are not fitted but change the simulation, in the same form. Only the ones with a number have
+#   a unit and a format
+OTHER_CONSTANTS = {
+    'dt': ("Time step dt", "s", 1.0, "{:.4f}"),
+    'h_init': ("Height h_init at which the simulation begins", "km", 1000.0, "{:.1f}"),
+    'h_kill': ("Height h_kill at which the simulation ends", "km", 1000.0, "{:.1f}"),
+    'v_kill': ("Speed v_kill at which the simulation ends", "km/s", 1000.0, "{:.1f}"),
+    'm_kill': ("Mass m_kill at which a fragment ends", "kg", 1.0, "{:.1e}"),
+    'len_kill': ("Length len_kill at which the simulation ends", "km", 1000.0, "{:.1f}"),
+    'P_0m': ("Power P_0m of magnitude zero", "W", 1.0, "{:.0f}"),
+    'shape_factor': ("Shape factor", "", 1.0, "{:.3f}"),
+    'shape_change_coeff': ("Shape change coefficient", "", 1.0, "{:.3f}"),
+    'lum_eff_type': ("Model of the luminous efficiency", "", 1.0, "{:.0f}"),
+    'lum_eff': ("Luminous efficiency", "%", 1.0, "{:.3f}"),
+    'erosion_on': ("Erosion", ),
+    'disruption_on': ("Disruption", ),
+    'fragmentation_on': ("Fragmentation", ),
+    'fragmentation_entries': ("Fragmentation entries", ),
+    'erosion_bins_per_10mass': ("Number of grain sizes", "", 1.0, "{:.0f}"),
+    'erosion_grain_distribution': ("Distribution of the grains", ),
+    'erosion_grain_fractions': ("Fractions of grains", ),
+    'atm_density_model': ("Atmosphere density", ),
+    'atm_table_ht': ("Atmosphere density", ),
+    'atm_table_log10_rho': ("Atmosphere density", ),
+    'dens_co': ("Atmosphere density", )
+    }
+
 # Columns of the table of the parameters. The last one is only shown with a result
 COLUMN_NAME, COLUMN_UNIT, COLUMN_VALUE, COLUMN_PRIOR, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT = range(7)
 
 # Columns of the table with the result of a run
-RUN_NAME, RUN_UNIT, RUN_START, RUN_BEST, RUN_MEDIAN, RUN_RANGE = range(6)
+RUN_NAME, RUN_START, RUN_BEST, RUN_MEDIAN, RUN_RANGE = range(5)
 
 # Style of the tables, and colors of the cells which can be edited, of the wrong ones, of the limits which are
 #   not used, and of the errors and the results at a limit
@@ -70,9 +98,18 @@ RED_COLOR = '#d00000'
 # Color of the medians and the ranges which only repeat the prior
 PRIOR_COLOR = '#707070'
 
-# Colors of the plots of the parameters, for the prior, and for the value in the GUI
+# Colors of the plots of the parameters: the prior and the 95% range, the 68% range, the median, the best
+#   solution, the value in the GUI, and the background of the search
 PRIOR_FACE_COLOR = '#a9c7e8'
+RANGE_COLOR = '#6699cc'
+MEDIAN_COLOR = '#1f3f6f'
+BEST_COLOR = '#d55e00'
 VALUE_COLOR = 'k'
+SEARCH_COLOR = '#ececec'
+
+# Number of plots of the ranges next to each other, and the height of a plot in lines of text
+LIVE_COLUMNS = 2
+LIVE_PLOT_LINES = 5
 
 # Descriptions of the kinds of the priors
 PRIOR_LABELS = {'uniform': "uniform", 'log': "logarithmic", 'norm': "normal"}
@@ -113,6 +150,138 @@ def parameterDescription(full_name):
     group = [key for key in FIT_PARAMETERS if (key != 'Entry') and (name in FIT_PARAMETERS[key])][0]
 
     return group, FIT_PARAMETERS[group][name]
+
+
+
+def isGrainMass(name):
+    """ Check if a parameter is the smallest or the largest mass of the grains, which are always written as
+        powers of ten and plotted on a logarithmic axis.
+
+    Arguments:
+        name: [str] Name of the parameter in the constants, e.g. erosion_mass_min or grain_mass_max_EF0.
+
+    Return:
+        [bool] True if it is one of them.
+    """
+
+    return name.startswith(('erosion_mass_min', 'erosion_mass_max', 'grain_mass_'))
+
+
+
+def parameterFormat(name, value, value_format):
+    """ Choose the format in which all values of a parameter are written.
+
+    Arguments:
+        name: [str] Name of the parameter in the constants.
+        value: [float] Usual value of the parameter, in the unit in which it is shown.
+        value_format: [str] Its format, see FIT_PARAMETERS.
+
+    Return:
+        [str] The format. It only has an exponent for very small and large values, and for the grains.
+    """
+
+    return value_format if isGrainMass(name) else plainFormat(value, value_format)
+
+
+
+def numberText(value, value_format):
+    """ Write a number in its format, with the exponent as a power of ten.
+
+    Arguments:
+        value: [float] The number.
+        value_format: [str] The format, see parameterFormat.
+
+    Return:
+        [str] The text, e.g. "12.65" or "1.80x10^-8".
+    """
+
+    return powerText(precisionText(value, value_format))
+
+
+
+def lowestOnLogAxis(lower, value):
+    """ Find where a logarithmic axis begins if the lowest value can be zero, or below it for a normal prior.
+
+    Arguments:
+        lower: [float] The lowest value.
+        value: [float] Value of the start.
+
+    Return:
+        [float] The lowest value, or one which is 100 times smaller than the start.
+    """
+
+    return lower if lower > 0 else 0.01*value
+
+
+
+def describeConstants(names, const):
+    """ Name constants with their values.
+
+    Arguments:
+        names: [list of str] Names of the constants.
+        const: [Constants object] The constants with the values.
+
+    Return:
+        [list of str] E.g. "Bulk density (start: 1000 kg/m^3)" for every constant.
+    """
+
+    parameters = {name: group[name] for key, group in FIT_PARAMETERS.items() if key != 'Entry' \
+        for name in group}
+
+    descriptions = []
+    for name in names:
+
+        label, *number = parameters.get(name) or OTHER_CONSTANTS.get(name, (name, ))
+        if number:
+            unit_name, unit, value_format = number
+            value = getattr(const, name)/unit
+            label += " (start: {:s})".format("{:s} {:s}".format(numberText(value, \
+                parameterFormat(name, value, value_format)), unit_name).rstrip())
+
+        elif isinstance(getattr(const, name, None), bool):
+            label += " (start: {:s})".format("on" if getattr(const, name) else "off")
+
+        descriptions.append(label)
+
+    # Several constants can have the same description
+    return list(dict.fromkeys(descriptions))
+
+
+
+def parameterLabel(full_name):
+    """ Name a parameter as in the fit window.
+
+    Arguments:
+        full_name: [str] Name of the parameter in the constants, e.g. m_init or height_EF0.
+
+    Return:
+        [str] The label with its group, e.g. "Mass" or "Height (EF0)".
+    """
+
+    group, description = parameterDescription(full_name)
+
+    return description[0] if group == 'Main' else "{:s} ({:s})".format(description[0], group)
+
+
+
+def runDescription(run_parameters, name):
+    """ Find how a parameter of a run is written. All its values are written in the same way.
+
+    Arguments:
+        run_parameters: [RunParameters object] Parameters of the run.
+        name: [str] Name of the parameter.
+
+    Return:
+        (label, unit_name, unit, value_format): [tuple] Description with the group and the unit, unit, size of
+            the unit, and format.
+    """
+
+    _, (_, unit_name, unit, value_format) = parameterDescription(name)
+    label = parameterLabel(name)
+    if unit_name:
+        label = "{:s}, {:s}".format(label, unit_name)
+
+    return label, unit_name, unit, parameterFormat(name, run_parameters.start[name]/unit, value_format)
 
 
 
@@ -193,8 +362,8 @@ class FitParameter(object):
             text: [str] The text.
         """
 
-        default = self.defaultValues()[i]
-        self.typed[i] = None if text.strip() in ("", self.valueText(default)) else text.strip()
+        text = powerText(text.strip())
+        self.typed[i] = None if text in ("", self.valueText(self.defaultValues()[i])) else text
 
 
 
@@ -244,7 +413,12 @@ class FitParameter(object):
             [str] The text.
         """
 
-        return "" if value is None else precisionText(value/self.unit, self.value_format)
+        if value is None:
+            return ""
+
+        # Write all values of the parameter in the same way
+        return numberText(value/self.unit, parameterFormat(self.name, self.value/self.unit, \
+            self.value_format))
 
 
 
@@ -305,7 +479,7 @@ class FitParameter(object):
                 continue
 
             try:
-                values.append(float(text)*self.unit)
+                values.append(readNumber(text)*self.unit)
             except ValueError:
                 raise ValueError("The {:s} of {:s} is not a number: {:s}".format(name, self.fullLabel(), \
                     text))
@@ -364,7 +538,7 @@ class FitParameter(object):
 
         values = self.priorValues()
         limits = self.shownLimits()
-        texts = ["{:.7g}".format(number/self.unit) for number in values + [self.value]]
+        texts = [powerText("{:.7g}".format(number/self.unit)) for number in values + [self.value]]
 
         # The name of the sigma and the mean are not in the files, which are read by their order
         if (self.kind == 'norm') and (values[1] >= values[0]):
@@ -554,7 +728,7 @@ class PriorBox(QGroupBox):
         self.canvas = FigureCanvasQTAgg(Figure(facecolor='none', tight_layout={'pad': 0.5}))
         self.canvas.setStyleSheet("background-color: transparent")
         self.canvas.setMinimumSize(30*self.fontMetrics().averageCharWidth(), \
-            6*self.fontMetrics().lineSpacing())
+            5*self.fontMetrics().lineSpacing())
         self.axes = self.canvas.figure.add_subplot(111)
         layout.addWidget(self.canvas, 3, 0, 1, 3)
         layout.setRowStretch(3, 1)
@@ -630,30 +804,30 @@ class PriorBox(QGroupBox):
         """ Plot the probability of the values, and the value of the start. """
 
         parameter = self.parameter
-        lower, upper = [limit/parameter.unit for limit in parameter.limits()]
+        lower, upper, value = [number/parameter.unit for number in parameter.limits() + (parameter.value, )]
         axes = self.axes
         axes.set_axis_on()
 
         # Plot a logarithmic prior on a logarithmic axis, where it is uniform
-        ticks = [lower, upper]
-        if parameter.kind == 'norm':
-            centre, sigma = (lower + upper)/2, (upper - lower)/6
-            ticks.insert(1, centre)
-            values = np.linspace(lower - sigma, upper + sigma, 200)
-            axes.fill_between(values, np.exp(-0.5*((values - centre)/sigma)**2), color=PRIOR_FACE_COLOR)
-            axes.set_xlim(values[0], values[-1])
+        if (parameter.kind == 'log') or isGrainMass(parameter.name):
+            limits, ticks = logAxis(lowestOnLogAxis(lower, value), upper)
+            margin = (limits[1]/limits[0])**0.08
+            values = np.geomspace(limits[0]/margin, limits[1]*margin, 200)
+            axes.set_xscale('log')
 
         else:
-            axes.fill_between([lower, upper], [1.0, 1.0], color=PRIOR_FACE_COLOR)
-            if parameter.kind == 'log':
-                margin = (upper/lower)**0.1
-                axes.set_xscale('log')
-                axes.set_xlim(lower/margin, upper*margin)
-            else:
-                margin = 0.1*(upper - lower)
-                axes.set_xlim(lower - margin, upper + margin)
+            margin = 0.1*(upper - lower)
+            values = np.linspace(lower - margin, upper + margin, 200)
+            ticks = [lower, upper] if parameter.kind != 'norm' else [lower, (lower + upper)/2, upper]
 
-        axes.axvline(parameter.value/parameter.unit, color=VALUE_COLOR, linewidth=1.5)
+        if parameter.kind == 'norm':
+            centre, sigma = (lower + upper)/2, (upper - lower)/6
+            axes.fill_between(values, np.exp(-0.5*((values - centre)/sigma)**2), color=PRIOR_FACE_COLOR)
+        else:
+            axes.fill_between([max(lower, values[0]), upper], [1.0, 1.0], color=PRIOR_FACE_COLOR)
+
+        axes.set_xlim(values[0], values[-1])
+        axes.axvline(value, color=VALUE_COLOR, linewidth=1.5)
 
         axes.set_ylim(0, 1.15)
         axes.set_yticks([])
@@ -661,7 +835,8 @@ class PriorBox(QGroupBox):
         axes.set_xlabel(parameter.unit_name, fontsize=8)
         axes.minorticks_off()
         axes.set_xticks(ticks)
-        axes.set_xticklabels(["{:.4g}".format(tick) for tick in ticks], fontsize=8)
+        axes.set_xticklabels([numberLabel(tick, power=isGrainMass(parameter.name)) for tick in ticks], \
+            fontsize=8)
 
 
 
@@ -705,26 +880,33 @@ class RunTable(QTreeWidget):
 
         QTreeWidget.__init__(self)
 
-        self.setHeaderLabels(["Parameter", "Unit", "Start", "Best", "Median", "95% range"])
+        self.setHeaderLabels(["Parameter", "Start", "Best", "Median", "95% range"])
         self.setRootIsDecorated(False)
         self.setStyleSheet(TABLE_STYLE)
         for column in range(RUN_START, RUN_RANGE + 1):
             self.headerItem().setTextAlignment(column, Qt.AlignRight)
 
-        # Folder, parameters and shown result of the run
+        # Keep the ranges next to the medians
+        self.header().setStretchLastSection(False)
+
+        # Folder, parameters and shown result of the run, and if it still changes
         self.run_dir = None
         self.run_parameters = None
         self.summary = None
+        self.preliminary = False
 
 
 
-    def showRun(self, run_dir, summary):
+    def showRun(self, run_dir, summary, preliminary=False):
         """ Show a run. The table is only changed if there is something new.
 
         Arguments:
             run_dir: [str] Path to the folder of the run, None if there is none.
             summary: [dict] Result of the run, see wmpl.Dynesty.FitRun.summarizeResults. None if there is no
                 result yet.
+
+        Keyword arguments:
+            preliminary: [bool] The run has not finished, so the values still change. False by default.
         """
 
         # Import it here, as it imports the GUI
@@ -745,8 +927,11 @@ class RunTable(QTreeWidget):
 
                 self.addRows()
 
-        if (self.run_parameters is not None) and (summary != self.summary):
-            self.summary = summary
+        if (self.run_parameters is not None) and ((summary, preliminary) != (self.summary, \
+            self.preliminary)):
+
+            self.summary, self.preliminary = summary, preliminary
+            self.headerItem().setText(RUN_RANGE, "95% so far" if preliminary else "95% range")
             self.updateRows()
 
 
@@ -756,16 +941,12 @@ class RunTable(QTreeWidget):
 
         for name, value in self.run_parameters.start.items():
 
-            group, (label, unit_name, unit, value_format) = parameterDescription(name)
-            if group != 'Main':
-                label = "{:s} ({:s})".format(label, group)
-
-            item = QTreeWidgetItem(self, [label, unit_name, precisionText(value/unit, value_format)])
+            label, _, unit, value_format = runDescription(self.run_parameters, name)
+            item = QTreeWidgetItem(self, [label, numberText(value/unit, value_format)])
             for column in range(RUN_START, RUN_RANGE + 1):
                 item.setTextAlignment(column, Qt.AlignRight | Qt.AlignVCenter)
 
-        for column in (RUN_NAME, RUN_UNIT):
-            self.resizeColumnToContents(column)
+        self.resizeColumnToContents(RUN_NAME)
 
 
 
@@ -777,16 +958,16 @@ class RunTable(QTreeWidget):
         for i, (name, limits) in enumerate(self.run_parameters.limits.items()):
 
             item = self.topLevelItem(i)
-            _, (_, unit_name, unit, value_format) = parameterDescription(name)
+            _, unit_name, unit, value_format = runDescription(self.run_parameters, name)
 
             texts, tool_tips = ["", "", ""], []
-            colors = ['black', 'black', 'black']
+            colors = 3*[PRIOR_COLOR if self.preliminary else 'black']
             at_limit = None
             if name in posterior:
 
                 # Show as many digits as the width of the range needs
-                best, median, lower, upper = rangeTexts([value/unit for value in posterior[name]], \
-                    value_format)
+                best, median, lower, upper = [powerText(text) for text in rangeTexts([value/unit for value \
+                    in posterior[name]], value_format)]
                 texts = [best, median, "{:s} to {:s}".format(lower, upper)]
 
                 # Do not let a range which was already known look like a measurement
@@ -804,8 +985,8 @@ class RunTable(QTreeWidget):
                         "observations do not limit it there".format("lowest" if at_limit == 'min' else \
                         "highest"))
 
-                tool_tips.append("The run allowed {:s} to {:s} {:s}{:s}".format(precisionText( \
-                    limits[0]/unit, value_format), precisionText(limits[1]/unit, value_format), unit_name, \
+                tool_tips.append("The run allowed {:s} to {:s} {:s}{:s}".format(numberText(limits[0]/unit, \
+                    value_format), numberText(limits[1]/unit, value_format), unit_name, \
                     " (+/-3 sigma of a normal prior)" if self.run_parameters.isNormal(name) else ""))
 
             for column, text, color in zip((RUN_BEST, RUN_MEDIAN, RUN_RANGE), texts, colors):
@@ -819,3 +1000,199 @@ class RunTable(QTreeWidget):
 
         for column in range(RUN_START, RUN_RANGE + 1):
             self.resizeColumnToContents(column)
+
+
+
+    def neededWidth(self):
+        """ Compute the width with which all columns can be seen.
+
+        Return:
+            [int] The width (pixels).
+        """
+
+        # The bar appears if there are more rows than fit into the table
+        return self.header().length() + self.verticalScrollBar().sizeHint().width() + 2*self.frameWidth()
+
+
+
+class LivePlots(QWidget):
+    def __init__(self):
+        """ Plots of the ranges of the parameters during a run, one for every parameter. """
+
+        QWidget.__init__(self)
+
+        self.note_label = QLabel()
+        self.note_label.setWordWrap(True)
+
+        self.zoom_checkbox = QCheckBox("Zoom in")
+        self.zoom_checkbox.setToolTip("Show the ranges of now, and not the whole ranges of the priors")
+        self.zoom_checkbox.toggled.connect(lambda checked: self.plotRanges())
+
+        self.canvas = FigureCanvasQTAgg(Figure(facecolor='none'))
+        self.canvas.setStyleSheet("background-color: transparent")
+        self.canvas.mpl_connect('resize_event', lambda event: self.placePlots())
+
+        # Scroll the plots with the wheel of the mouse
+        self.canvas.wheelEvent = lambda event: event.ignore()
+
+        scroll_area = QScrollArea()
+        scroll_area.setFrameShape(QFrame.NoFrame)
+        scroll_area.setWidget(self.canvas)
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll_area.setMinimumWidth(45*self.fontMetrics().averageCharWidth())
+
+        self.legend_label = QLabel("Blue: 95%, 68%, median. <span style='color: {:s}'>Orange</span>: best. " \
+            "Dotted: start. Grey: ends of the prior.".format(BEST_COLOR))
+        self.legend_label.setWordWrap(True)
+        for widget in (self.legend_label, self.zoom_checkbox):
+            widget.hide()
+
+        layout = QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.note_label, 0, 0)
+        layout.addWidget(self.zoom_checkbox, 0, 1, Qt.AlignTop)
+        layout.addWidget(scroll_area, 1, 0, 1, 2)
+        layout.addWidget(self.legend_label, 2, 0, 1, 2)
+        layout.setColumnStretch(0, 1)
+        layout.setRowStretch(1, 1)
+
+        # Parameters and history of the shown run, and the ranges relative to the ground at every time
+        self.run_parameters = None
+        self.records = []
+        self.ranges = {}
+
+
+
+    def showRun(self, run_parameters, records, finished=False):
+        """ Show the history of a run. The plots are only changed if there is something new.
+
+        Arguments:
+            run_parameters: [RunParameters object] Parameters of the run, None if there is none.
+            records: [list of dict] The history, see wmpl.Dynesty.FitProgress.RunProgress.
+
+        Keyword arguments:
+            finished: [bool] The run has finished. False by default.
+        """
+
+        if run_parameters is None:
+            records = []
+
+        if not records:
+            text = "There are no ranges of this run to plot" if finished else \
+                "The ranges of the parameters are plotted here during a run"
+        elif finished:
+            text = "Ranges during the search (grey) and the final sampling"
+        elif records[-1]['explored']:
+            text = "The search (grey) is finished, the ranges become more exact"
+        else:
+            text = "<b>Preliminary:</b> values which the search has not excluded yet"
+
+        if text != self.note_label.text():
+            self.note_label.setText(text)
+
+        if (run_parameters is self.run_parameters) and (records == self.records):
+            return None
+
+        # Convert only the new records, as this takes some time
+        ranges = self.ranges if run_parameters is self.run_parameters else {}
+        self.ranges = {record['time']: ranges.get(record['time']) or \
+            run_parameters.recordRelativeToGround(record) for record in records}
+
+        self.run_parameters, self.records = run_parameters, records
+        for widget in (self.legend_label, self.zoom_checkbox):
+            widget.setVisible(bool(records))
+        self.plotRanges()
+
+
+
+    def plotRanges(self):
+        """ Plot the ranges of all parameters against the time. """
+
+        figure = self.canvas.figure
+        figure.clear()
+
+        names = list(self.run_parameters.start) if self.records else []
+        n_rows = int(np.ceil(len(names)/LIVE_COLUMNS))
+        self.canvas.setMinimumHeight(n_rows*LIVE_PLOT_LINES*self.fontMetrics().lineSpacing())
+
+        # Choose a readable unit of the time
+        times = np.array([record['time'] for record in self.records])
+        time_unit, time_label = (3600.0, "h") if len(times) and (times[-1] > 7200) else (60.0, "min")
+        searching = np.array([not record['explored'] for record in self.records], dtype=bool)
+
+        for i, name in enumerate(names):
+
+            axes = figure.add_subplot(n_rows, LIVE_COLUMNS, i + 1)
+            label, _, unit, _ = runDescription(self.run_parameters, name)
+
+            lower, lower_68, median, upper_68, upper, best = np.transpose([self.ranges[record['time']][name] \
+                for record in self.records])/unit
+            axes.fill_between(times/time_unit, lower, upper, color=PRIOR_FACE_COLOR, linewidth=0)
+            axes.fill_between(times/time_unit, lower_68, upper_68, color=RANGE_COLOR, linewidth=0)
+            axes.plot(times/time_unit, median, color=MEDIAN_COLOR, linewidth=1.5)
+            axes.plot(times/time_unit, best, color=BEST_COLOR, linewidth=1.0)
+            axes.axhline(self.run_parameters.start[name]/unit, color=VALUE_COLOR, linewidth=0.8, \
+                linestyle=':')
+
+            # Mark the time of the search
+            if np.any(searching) and (not searching[-1]):
+                axes.axvspan(times[0]/time_unit, times[searching][-1]/time_unit, color=SEARCH_COLOR, \
+                    zorder=-1)
+
+            # Show the range of the prior, or the last ranges with some space around them
+            prior_limits = [limit/unit for limit in self.run_parameters.limits[name]]
+            limits = prior_limits
+            logarithmic = isGrainMass(name) or self.run_parameters.isLogarithmic(name)
+            if self.zoom_checkbox.isChecked():
+                margin = 0.5*(upper[-1] - lower[-1])
+                limits = [max(limits[0], lower[-1] - margin), min(limits[1], upper[-1] + margin)]
+
+                # A narrow range is hard to see on a logarithmic axis, which is at least a power of ten long
+                logarithmic = isGrainMass(name) or (logarithmic and (limits[1] > 10*limits[0]))
+
+            # Mark the ends of the prior if the axis is longer
+            ticks = limits
+            if logarithmic:
+                for limit in prior_limits:
+                    axes.axhline(limit, color=UNUSED_COLOR, linewidth=0.8)
+                axes.set_yscale('log')
+                limits, ticks = logAxis(lowestOnLogAxis(limits[0], self.run_parameters.start[name]/unit), \
+                    limits[1])
+
+            axes.minorticks_off()
+            axes.set_ylim(*limits)
+            axes.set_yticks(ticks)
+            axes.set_yticklabels([numberLabel(tick, power=isGrainMass(name)) for tick in ticks], fontsize=8)
+            axes.set_xlim(times[0]/time_unit, max(times[-1], times[0] + 1.0)/time_unit)
+            axes.tick_params(axis='x', labelsize=8)
+            axes.set_title(label, fontsize=9, pad=3)
+
+            # The plots of a column have the same times
+            if i >= len(names) - LIVE_COLUMNS:
+                axes.set_xlabel("Time ({:s})".format(time_label), fontsize=8, labelpad=1)
+            else:
+                axes.set_xticklabels([])
+
+        self.placePlots()
+
+
+
+    def placePlots(self):
+        """ Leave space for the labels around the plots, which have the same size in a window of any size. """
+
+        width, height = max(self.canvas.width(), 1), max(self.canvas.height(), 1)
+        line, char = self.fontMetrics().lineSpacing(), self.fontMetrics().averageCharWidth()
+
+        n_rows = max(int(np.ceil(len(self.canvas.figure.axes)/LIVE_COLUMNS)), 1)
+        margins = {'left': 8*char/width, 'right': 1 - 2*char/width, 'top': 1 - 1.3*line/height, \
+            'bottom': 2.4*line/height}
+        if (margins['left'] < margins['right']) and (margins['bottom'] < margins['top']):
+
+            # The space between the plots is given relative to their mean size
+            plot_width = (width - 10*char - 9*char*(LIVE_COLUMNS - 1))/LIVE_COLUMNS
+            plot_height = (height - 3.7*line - 1.8*line*(n_rows - 1))/n_rows
+            self.canvas.figure.subplots_adjust(wspace=max(9*char/plot_width, 0), \
+                hspace=max(1.8*line/plot_height, 0), **margins)
+
+        self.canvas.draw_idle()
