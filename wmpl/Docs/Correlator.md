@@ -812,9 +812,9 @@ which was interrupted is completed by the next one. It adds the new meteors, the
 nodes and the removed duplicates. It also adds the links which the correlator could not write, e.g. as the
 database was locked (the log then says `unable to record that ... replaced ...`).
 
-An ID which is removed and overwritten between two runs is only missing if it was replaced by a solution of
-a child node, as a new solution with the same reference time overwrites the row of the old one. This is why
-once a day is not often enough.
+An ID which is removed and overwritten between two runs is only missing if the correlator could not write its
+link, as a new solution with the same reference time overwrites the row of the old one. This is why once a day
+is not often enough.
 
 The first time, give the monthly archives too, from the oldest to the newest. Unpacked backups of
 `trajectories.db` can be given in the same way:

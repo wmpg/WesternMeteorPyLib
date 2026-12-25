@@ -799,7 +799,7 @@ def testFirstImportIsFinished(tmp_path, monkeypatch):
 
     small.start()
     state = small.getState()
-    assert (len(state['folders']), validIDs(state)) == (1, ['ID_AB'])
+    assert (len(state['folders']), validIDs(state), state['paired']) == (1, ['ID_AB'], obs_ids)
     assert small.dh.trajectory_db.getJournalEntries() == []
     small.stop()
 

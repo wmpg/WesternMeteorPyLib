@@ -25,7 +25,7 @@ import wmpl.Utils.remoteDataHandling as rdh_mod
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, ObservationsDatabase, CandidateDatabase
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryConstraints, \
     MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
-from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced, DEFERRED_RETIRE_FILE
+from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced
 from wmpl.Trajectory.Orbit import Orbit
 from wmpl.Utils.OSTools import storedPath, localPath
 from wmpl.Utils.Pickling import savePickle, loadPickle
@@ -276,10 +276,14 @@ def _fakeTraj(traj_id, longname, jdt_ref=2461000.5, obs_ids=None, phase_1_only=T
     t.jdt_ref = jdt_ref
     t.file_name = longname[:15]
     t.phase_1_only = phase_1_only
-    t.rbeg_ele, t.rend_ele = 100000.0, 90000.0
+    t.state_vect_mini, t.radiant_eci_mini = None, None
+    t.v_init, t.v_avg, t.v0z, t.gravity_factor = 20000.0, 19000.0, -10000.0, 1.0
+    t.rbeg_lat, t.rbeg_lon, t.rbeg_ele, t.rbeg_jd = 0.8, -1.4, 100000.0, jdt_ref
+    t.rend_lat, t.rend_lon, t.rend_ele, t.rend_jd = 0.8, -1.4, 90000.0, jdt_ref
     t.obs_ids = list(obs_ids) if obs_ids is not None else ['a', 'b']
     t.ign_obs_ids = []
-    t.observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=False)]
+    t.observations = [types.SimpleNamespace(station_id=country + '0001', ignore_station=False) \
+        for country in longname.split('_')[2:]]
 
     # Computed by the current official code without local changes
     t.solver_version = SOLVER_VERSION
@@ -892,7 +896,7 @@ def testReceiptIsSavedBeforeTheRemoteInputIsMoved(tmp_path, monkeypatch):
 
 
 
-def _uploadSimpleSolution(base, home, traj_id, longname, jdt_ref, obs_ids):
+def _uploadSimpleSolution(base, home, traj_id, longname, jdt_ref, obs_ids, ign_obs_ids=()):
     """ Put a simple solution of a child into its folder on the parent as the child uploads it: the database
         snapshot with the trajectory row, the observations snapshot, the trajectory folder and the phase1
         input.
@@ -905,33 +909,37 @@ def _uploadSimpleSolution(base, home, traj_id, longname, jdt_ref, obs_ids):
         jdt_ref: [float] Reference Julian date.
         obs_ids: [list] Observation IDs of the trajectory.
 
+    Keyword arguments:
+        ign_obs_ids: [tuple] IDs of the observations which the trajectory ignored. Empty by default.
+
     Return:
         [str] Path of the uploaded trajectory database snapshot.
     """
 
-    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
-        '20261201_000000_trajectory.pickle')
     traj = _fakeTraj(traj_id, longname, jdt_ref, obs_ids=obs_ids)
+    pickle_name = traj.file_name + '_trajectory.pickle'
+    rel = os.path.join('trajectories', longname[:4], longname[:6], longname[:8], longname, pickle_name)
+    traj.ign_obs_ids = list(ign_obs_ids)
 
     # The snapshots of the child databases
     cdb_dir = os.path.join(base, 'cdb_' + traj_id)
-    os.makedirs(cdb_dir)
+    os.makedirs(cdb_dir, exist_ok=True)
     cdb = TrajectoryDatabase(cdb_dir)
     cdb.dbhandle.execute( \
         'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
         'ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt_ref, traj_id, storedPath(rel), 1, \
-        json.dumps(obs_ids), '[]', 1))
+        json.dumps(obs_ids), json.dumps(list(ign_obs_ids)), 1))
     cdb.closeTrajDatabase()
     snapshot_path = os.path.join(home, 'files', 'trajectories-x.db')
-    os.rename(os.path.join(cdb_dir, 'trajectories.db'), snapshot_path)
+    os.replace(os.path.join(cdb_dir, 'trajectories.db'), snapshot_path)
     odb = ObservationsDatabase(cdb_dir)
     odb.addPairedObservations(obs_ids, [jdt_ref]*len(obs_ids))
     odb.closeObsDatabase()
-    os.rename(os.path.join(cdb_dir, 'observations.db'), os.path.join(home, 'files', 'observations-x.db'))
+    os.replace(os.path.join(cdb_dir, 'observations.db'), os.path.join(home, 'files', 'observations-x.db'))
 
     # The trajectory folder and the phase1 input
     tdir = os.path.join(home, 'files', 'trajectories', longname)
-    savePickle(traj, tdir, '20261201_000000_trajectory.pickle')
+    savePickle(traj, tdir, pickle_name)
     open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
     savePickle(traj, os.path.join(home, 'files', 'phase1'), longname + '_trajectory.pickle')
 
@@ -939,38 +947,27 @@ def _uploadSimpleSolution(base, home, traj_id, longname, jdt_ref, obs_ids):
 
 
 
-def testSnapshotIsKeptWhenItsObservationsCannotBeMarkedPaired(tmp_path, monkeypatch):
-    """ If the observations of an imported simple solution cannot be marked paired, the snapshot is kept
-        and the next pass marks them, so they are not paired again into another trajectory.
+def testUploadIsImportedAgainWhenItsObservationsCannotBeMarkedPaired(tmp_path, monkeypatch):
+    """ If the observations of an uploaded simple solution cannot be marked paired, it is not added to the
+        database, and the next pass imports it, so they are not paired again into another trajectory.
     """
 
     base = str(tmp_path)
     home = _makeNodeHome(base, 'node1')
     dh = _makeParent(base, [('node1', home, 200, 1)])
-    snapshot_path = _uploadSimpleSolution(base, home, 'C', '20261201_000000.000_CA', 2461000.5, \
-        ['a', 'b', 'c'])
+    _uploadSimpleSolution(base, home, 'C', '20261201_000000.000_CA', 2461375.5, ['a', 'b', 'c'])
 
-    # Writing the paired observations fails once after all its retries
-    real_add = dh.observations_db.addPairedObservations
-    failures = {'n': 1}
+    # Writing the paired observations fails after all its retries
+    with monkeypatch.context() as patch:
+        patch.setattr(dh.observations_db, 'addPairedObservations', lambda *args, **kwargs: False)
+        dh.moveUploadedData()
+        assert dh.trajectory_db.getTrajStatus('C') is None
 
-    def addPairedOnce(*args, **kwargs):
-        if failures['n'] > 0:
-            failures['n'] -= 1
-            return False
-        return real_add(*args, **kwargs)
-
-    monkeypatch.setattr(dh.observations_db, 'addPairedObservations', addPairedOnce)
-
-    dh.moveUploadedData()
-    assert os.path.isfile(snapshot_path)
-    assert dh.observations_db.checkObsPaired('c') is False
-
-    # The next pass marks them and uses up the snapshot
+    # The next pass marks them and uses up the upload
     dh.moveUploadedData()
     assert dh.observations_db.checkObsPaired('c') is True
-    assert not os.path.isfile(snapshot_path)
     assert dh.trajectory_db.getTrajStatus('C') == 1
+    assert os.listdir(os.path.join(home, 'files', 'trajectories')) == []
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
@@ -984,7 +981,7 @@ def testSnapshotInAFolderWithAnApostropheIsImported(tmp_path):
     base = str(tmp_path)
     home = _makeNodeHome(base, "o'brien")
     dh = _makeParent(base, [("o'brien", home, 200, 1)])
-    snapshot_path = _uploadSimpleSolution(base, home, 'C', '20261201_000000.000_CA', 2461000.5, \
+    snapshot_path = _uploadSimpleSolution(base, home, 'C', '20261201_000000.000_CA', 2461375.5, \
         ['a', 'b', 'c'])
 
     dh.moveUploadedData()
@@ -999,7 +996,7 @@ def testSnapshotInAFolderWithAnApostropheIsImported(tmp_path):
 
 
 def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
-    """ Rejected child rows never install folders/phase1/obs, a child extension held back by a live claim
+    """ Rejected uploads never install folders/phase1/obs, a child extension held back by a live claim
         on the older solution is imported once the claim ends, and concurrent parent importers claim
         completed uploads atomically without FileNotFoundError.
     """
@@ -1008,7 +1005,7 @@ def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
     home = _makeNodeHome(base, 'node1')
     dh = _makeParent(base, [('node1', home, 200, 1)])
     longname = '20261201_000000.000_CA'
-    J = 2461000.5
+    J = 2461375.5
     rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
         '20261201_000000_trajectory.pickle')
 
@@ -1018,19 +1015,6 @@ def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
         os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
 
     c = _fakeTraj('C', longname, J, obs_ids=['a', 'b', 'c'])
-    cdb_dir = os.path.join(base, 'cdb')
-    os.makedirs(cdb_dir)
-    cdb = TrajectoryDatabase(cdb_dir)
-    cdb.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', (J, 'C', rel, 1, json.dumps(['a', 'b', 'c']), \
-        '[]', 1))
-    cdb.closeTrajDatabase()
-    os.rename(os.path.join(cdb_dir, 'trajectories.db'), os.path.join(home, 'files', 'trajectories-x.db'))
-    odb = ObservationsDatabase(cdb_dir)
-    odb.addPairedObservations(['a', 'b', 'c'], [J]*3)
-    odb.closeObsDatabase()
-    os.rename(os.path.join(cdb_dir, 'observations.db'), os.path.join(home, 'files', 'observations-x.db'))
     tdir = os.path.join(home, 'files', 'trajectories', longname)
     savePickle(c, tdir, '20261201_000000_trajectory.pickle')
     open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
@@ -1053,7 +1037,7 @@ def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
     assert dh.observations_db.checkObsPaired('c') is True
 
     # Removed A/B/C tombstone blocks delayed A/B folder AND phase1 file upload
-    J2 = 2461001.5
+    J2 = 2461376.5
     long2 = '20261202_000000.000_CA'
     _addTrajRow(dh, 'TOMB', J2, status=0, phase_1_only=1, obs_ids=['x', 'y', 'z'])
     ab = _fakeTraj('AB_LATE', long2, J2, obs_ids=['x', 'y'], phase_1_only=True)
@@ -1068,7 +1052,7 @@ def testRejectedUploadsAndConcurrentImportClaim(tmp_path):
     assert (long2 + '_trajectory.pickle') not in os.listdir(dh.phase1_dir)
 
     # Two importers seeing the same completed folder do not raise FileNotFoundError
-    J3 = 2461002.5
+    J3 = 2461377.5
     long3 = '20261203_000000.000_CA'
     _addTrajRow(dh, 'CONC', J3, status=1, phase_1_only=1, obs_ids=['m', 'n'])
     tdir3 = os.path.join(home, 'files', 'trajectories', long3)
@@ -1268,161 +1252,6 @@ def testLocalStaleCandidateCannotOverwriteSuperset(tmp_path):
 
 
 
-def testTwoBatchUploadNotDiscardedByOlderSnapshot(tmp_path):
-    """ Merging an older trajectories-*.db snapshot must not discard a newer batch's
-        pending mode-1 trajectory folder or phase1 input whose own database snapshot has not arrived yet.
-    """
-
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home1, 200, 1)])
-
-    # Parent already has superset SUP so REJ in batch 1 will be rejected on merge
-    sup_long = '20261201_000000.000_CA'
-    sup = _fakeTraj('SUP', sup_long, jdt_ref=2461000.5, obs_ids=['r1', 'r2', 'r3'], phase_1_only=True)
-    sup_dir = os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261201', sup_long)
-    os.makedirs(sup_dir, exist_ok=True)
-    sup_rel = os.path.join('trajectories', '2026', '202612', '20261201', sup_long, \
-        '20261201_000000_trajectory.pickle')
-    savePickle(sup, sup_dir, '20261201_000000_trajectory.pickle')
-    _addTrajRow(dh, 'SUP', 2461000.5, status=1, phase_1_only=1, rel_path=sup_rel, \
-        obs_ids=['r1', 'r2', 'r3'])
-
-    # Batch 1 snapshot (trajectories-b1.db) contains accepted T1 and rejected REJ
-    b1_dir = os.path.join(base, 'b1_db')
-    os.makedirs(b1_dir)
-    b1_db = TrajectoryDatabase(b1_dir)
-    t1_long = '20261201_010000.000_CA'
-    t1_rel = os.path.join('trajectories', '2026', '202612', '20261201', t1_long, \
-        '20261201_010000_trajectory.pickle')
-    b1_db.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
-        (2461000.54, 'T1', t1_rel, 1, json.dumps(['a1', 'a2']), '[]', 1))
-    b1_db.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
-        (2461000.5, 'REJ', sup_rel, 1, json.dumps(['r1', 'r2']), '[]', 1))
-    b1_db.dbhandle.commit()
-    b1_db.closeTrajDatabase()
-    os.rename(os.path.join(b1_dir, 'trajectories.db'), \
-        os.path.join(home1, 'files', 'trajectories-b1.db'))
-
-    # Upload T1 folder + REJ folder/phase1 AND Batch 2's T2 folder + phase1 (no DB yet!)
-    t1 = _fakeTraj('T1', t1_long, jdt_ref=2461000.54, obs_ids=['a1', 'a2'], phase_1_only=True)
-    t1_tdir = os.path.join(home1, 'files', 'trajectories', t1_long)
-    savePickle(t1, t1_tdir, '20261201_010000_trajectory.pickle')
-    open(os.path.join(t1_tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
-
-    rej = _fakeTraj('REJ', sup_long, jdt_ref=2461000.5, obs_ids=['r1', 'r2'], phase_1_only=True)
-    rej_tdir = os.path.join(home1, 'files', 'trajectories', sup_long)
-    savePickle(rej, rej_tdir, '20261201_000000_trajectory.pickle')
-    open(os.path.join(rej_tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
-    savePickle(rej, os.path.join(home1, 'files', 'phase1'), sup_long + '_trajectory.pickle')
-
-    t2_long = '20261201_020000.000_CA'
-    t2 = _fakeTraj('T2', t2_long, jdt_ref=2461000.58, obs_ids=['b1', 'b2'], phase_1_only=True)
-    t2_tdir = os.path.join(home1, 'files', 'trajectories', t2_long)
-    savePickle(t2, t2_tdir, '20261201_020000_trajectory.pickle')
-    open(os.path.join(t2_tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
-    t2_ph1_src = os.path.join(home1, 'files', 'phase1', t2_long + '_trajectory.pickle')
-    savePickle(t2, os.path.join(home1, 'files', 'phase1'), t2_long + '_trajectory.pickle')
-
-    # Pass 1: b1 merges -> T1 accepted, REJ discarded, T2 MUST stay pending in files/
-    dh.moveUploadedData()
-    assert dh.trajectory_db.getTrajStatus('T1') == 1
-    assert dh.trajectory_db.getTrajStatus('REJ') is None
-    assert not os.path.isdir(rej_tdir)
-    assert not os.path.isfile(os.path.join(home1, 'files', 'phase1', sup_long + '_trajectory.pickle'))
-    assert os.path.isdir(t2_tdir)
-    assert os.path.isfile(t2_ph1_src)
-
-    # Pass 2: Batch 2's trajectories-b2.db arrives -> T2 merges and both folder + phase1 are installed
-    b2_dir = os.path.join(base, 'b2_db')
-    os.makedirs(b2_dir)
-    b2_db = TrajectoryDatabase(b2_dir)
-    t2_rel = os.path.join('trajectories', '2026', '202612', '20261201', t2_long, \
-        '20261201_020000_trajectory.pickle')
-    t2_installed = os.path.join(dh.output_dir, t2_rel)
-    b2_db.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
-        (2461000.58, 'T2', t2_rel, 1, json.dumps(['b1', 'b2']), '[]', 1))
-    b2_db.dbhandle.commit()
-    b2_db.closeTrajDatabase()
-    os.rename(os.path.join(b2_dir, 'trajectories.db'), \
-        os.path.join(home1, 'files', 'trajectories-b2.db'))
-
-    dh.moveUploadedData()
-    assert dh.trajectory_db.getTrajStatus('T2') == 1
-    assert not os.path.isdir(t2_tdir)
-    assert not os.path.isfile(t2_ph1_src)
-    assert os.path.isfile(t2_installed)
-    assert os.path.isfile(os.path.join(dh.phase1_dir, t2_long + '_trajectory.pickle'))
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testConcurrentUpdateTrajDbDoesNotTombstonePendingImport(tmp_path):
-    """ Remotely merged rows remain pending (status=2, claim_owner='importing') until
-        their uploaded files are installed, so an interleaved updateTrajectoryDatabase() cannot tombstone
-        them and cause moveUploadedData() to discard the completed uploads.
-    """
-
-    import datetime
-
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home1, 200, 1)])
-
-    jdt = 2461010.5
-    longname = '20261201_030000.000_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
-        '20261201_030000_trajectory.pickle')
-
-    # Stage child DB snapshot with pending_import=True before files are installed
-    cdb_dir = os.path.join(base, 'cdb_r20')
-    os.makedirs(cdb_dir)
-    cdb = TrajectoryDatabase(cdb_dir)
-    cdb.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
-        (jdt, 'IMP1', rel, 1, json.dumps(['i1', 'i2']), '[]', 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-
-    assert dh.trajectory_db.mergeTrajDatabase(os.path.join(cdb_dir, 'trajectories.db'), \
-        pending_import=True) is True
-    assert dh.trajectory_db.getTrajStatus('IMP1') == 2
-
-    # Interleave updateTrajectoryDatabase() in the window before uploaded files are installed
-    dt_beg = datetime.datetime(2026, 11, 20, 0, 0, 0)
-    dt_end = datetime.datetime(2026, 12, 31, 0, 0, 0)
-    dh.dt_range = (dt_beg, dt_end)
-    dh.updateTrajectoryDatabase(dt_range=(dt_beg, dt_end))
-    assert dh.trajectory_db.getTrajStatus('IMP1') == 2
-
-    # Now upload folder + phase1 and run moveUploadedData(): both install and row activates to status=1
-    imp = _fakeTraj('IMP1', longname, jdt_ref=jdt, obs_ids=['i1', 'i2'], phase_1_only=True)
-    tdir = os.path.join(home1, 'files', 'trajectories', longname)
-    savePickle(imp, tdir, '20261201_030000_trajectory.pickle')
-    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
-    savePickle(imp, os.path.join(home1, 'files', 'phase1'), longname + '_trajectory.pickle')
-
-    dh.moveUploadedData()
-    assert dh.trajectory_db.getTrajStatus('IMP1') == 1
-    assert os.path.isfile(os.path.join(dh.output_dir, rel))
-    assert os.path.isfile(os.path.join(dh.phase1_dir, longname + '_trajectory.pickle'))
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
 def testFailedRemotePublishReleasesClaimAndRequeueRecoversOrphan(tmp_path, monkeypatch):
     """ If savePickle raises during remote phase1 publication, the remote claim is
         released; and an interrupted remote status=2 claim with no queued input is recovered by
@@ -1541,59 +1370,6 @@ def testReturnedInputIsBackBeforeTheClaimIsReleased(tmp_path, monkeypatch):
 
 
 
-def testDeferredUploadWithoutUsablePayloadIsDropped(tmp_path):
-    """ A child extension deferred behind a live claim whose trajectory and phase1 pickles both cannot be
-        loaded is dropped from the kept snapshot, so it is not merged without files once the claim ends.
-    """
-
-    base = str(tmp_path)
-    home = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home, 200, 1)])
-    longname = '20261201_000000.000_CA'
-    J = 2461000.5
-    rel = os.path.join('trajectories', '2026', '202612', '20261201', longname, \
-        '20261201_000000_trajectory.pickle')
-
-    # P (a, b) is claimed by the local Monte Carlo run when the child sends C (a, b, c) at the same time
-    _addTrajRow(dh, 'P', J, status=2, rel_path=rel, obs_ids=['a', 'b'], claim_owner='local')
-    savePickle(_fakeTraj('P', longname, J, obs_ids=['a', 'b']), \
-        os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
-    cdb_dir = os.path.join(base, 'cdb')
-    os.makedirs(cdb_dir)
-    cdb = TrajectoryDatabase(cdb_dir)
-    cdb.dbhandle.execute('insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, ' \
-        'obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', (J, 'C', rel, 1, \
-        json.dumps(['a', 'b', 'c']), '[]', 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-    os.rename(os.path.join(cdb_dir, 'trajectories.db'), os.path.join(home, 'files', 'trajectories-x.db'))
-
-    # Both payloads of C are unreadable
-    tdir = os.path.join(home, 'files', 'trajectories', longname)
-    os.makedirs(tdir)
-    with open(os.path.join(tdir, os.path.basename(rel)), 'wb') as f:
-        f.write(b'not a pickle')
-    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
-    with open(os.path.join(home, 'files', 'phase1', longname + '_trajectory.pickle'), 'wb') as f:
-        f.write(b'not a pickle')
-
-    dh.moveUploadedData()
-
-    # Once the claim ends, nothing of C is merged
-    dh.trajectory_db.unmarkBeingProcessed('P')
-    dh.moveUploadedData()
-
-    assert dh.trajectory_db.getTrajStatus('C') is None
-    assert dh.trajectory_db.getTrajStatus('P') == 1
-    assert not dh.observations_db.checkObsPaired('c')
-    assert not glob.glob(os.path.join(home, 'files', 'trajectories*.db'))
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
 def testUndispatchedCandidateClaimIsReleased(tmp_path):
     """ A candidate claimed for a node by a dispatch which stopped before it moved the candidate is
         released, so it can be processed again.
@@ -1664,58 +1440,27 @@ def testRebuiltBinOwnershipIgnoresUnrelatedDetectionsInReloadWindow(monkeypatch)
 
 
 
-def testRicherSnapshotSupersedesPendingImport(tmp_path):
-    """ A richer snapshot (A/B/C) at the same jdt_ref must supersede an earlier
-        pending-import row (A/B, status=2, claim_owner='importing') instead of being dropped.
+def testRicherUploadOfTheSamePassReplacesTheOther(tmp_path):
+    """ Of two uploads of a meteor (A/B and A/B/C) with the same reference time, only the one with more
+        observations stays, in whichever order they are imported.
     """
 
     base = str(tmp_path)
     home1 = _makeNodeHome(base, 'node1')
     dh = _makeParent(base, [('node1', home1, 200, 1)])
-    files_dir = os.path.join(home1, 'files')
 
-    jdt = 2461001.5
-    ln_ab = '20261202_000000.000_CA'
-    ln_abc = '20261202_000000.000_CA_US'
-    rel_ab = os.path.join('trajectories', '2026', '202612', '20261202', ln_ab, \
-        '20261202_000000_trajectory.pickle')
-    rel_abc = os.path.join('trajectories', '2026', '202612', '20261202', ln_abc, \
-        '20261202_000000_trajectory.pickle')
+    uploads = [('AB', '20261201_000000.000_CA', ['a', 'b']), ('ABC', '20261201_000000.000_CA_US', \
+        ['a', 'b', 'c'])]
+    for uploaded in (uploads, uploads[::-1], uploads[:1], uploads[1:]):
+        for traj_id, longname, obs_ids in uploaded:
+            _uploadSimpleSolution(base, home1, traj_id, longname, 2461375.5, obs_ids)
+        dh.moveUploadedData()
 
-    # Snapshot 1 merges A/B as pending_import (status=2, claim_owner='importing')
-    cdb1 = TrajectoryDatabase(files_dir, db_name='trajectories-1.db')
-    cdb1.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
-        'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
-        (jdt, 'TR_AB', rel_ab, json.dumps(['o1', 'o2']), json.dumps([]), 1, 1))
-    cdb1.dbhandle.commit()
-    cdb1.closeTrajDatabase()
-
-    # Snapshot 2 merges A/B/C at the same jdt_ref
-    cdb2 = TrajectoryDatabase(files_dir, db_name='trajectories-2.db')
-    cdb2.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
-        'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
-        (jdt, 'TR_ABC', rel_abc, json.dumps(['o1', 'o2', 'o3']), json.dumps([]), 1, 1))
-    cdb2.dbhandle.commit()
-    cdb2.closeTrajDatabase()
-
-    # Upload both completed folders so moveUploadedData processes snapshots and folders together
-    for ln, tid, obs in ((ln_ab, 'TR_AB', ['o1', 'o2']), (ln_abc, 'TR_ABC', ['o1', 'o2', 'o3'])):
-        tdir = os.path.join(files_dir, 'trajectories', ln)
-        os.makedirs(tdir, exist_ok=True)
-        savePickle(_fakeTraj(tid, ln, jdt_ref=jdt, obs_ids=obs, phase_1_only=True), tdir, \
-            '20261202_000000_trajectory.pickle')
-        open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
-
-    dh.moveUploadedData(verbose=False)
-
-    # A/B/C must replace pending A/B at the same jdt_ref, install, and activate (status=1); A/B is discarded
-    assert dh.trajectory_db.getTrajStatus('TR_ABC') == 1
-    assert dh.trajectory_db.getTrajStatus('TR_AB') is None
-    assert os.path.isfile(os.path.join(dh.output_dir, rel_abc))
-    assert not os.path.isfile(os.path.join(dh.output_dir, rel_ab))
-    assert not os.path.exists(os.path.join(files_dir, 'trajectories', ln_ab))
+        assert dh.trajectory_db.getTrajStatus('ABC') == 1
+        assert not dh.trajectory_db.getTrajStatus('AB')
+        day_dir = os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261201')
+        assert os.listdir(day_dir) == ['20261201_000000.000_CA_US']
+        assert os.listdir(os.path.join(home1, 'files', 'trajectories')) == []
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
@@ -1768,63 +1513,43 @@ def testStaleImportRecoveryUsesClaimTimestampNotPayloadMtime(tmp_path):
 
 
 
-def testLegacySameIdAugmentationAllowedWhileReplayRejected(tmp_path):
-    """ Same-traj_id phase_1_only=1 over a completed phase_1_only=0 solution is rejected
-        as a replay when observations are not a strict superset, but accepted when it is a strict
-        observation superset (legacy augmentation keeping traj_id).
+def testUploadWithAnExistingID(tmp_path):
+    """ A simple solution whose trajectory ID the parent has is discarded as a second copy, also once the
+        Monte Carlo solution is installed, unless it has more observations, e.g. a new station which it does
+        not use.
     """
 
     base = str(tmp_path)
     home1 = _makeNodeHome(base, 'node1')
     dh = _makeParent(base, [('node1', home1, 200, 1)])
 
-    jdt = 2461002.5
-    ln = '20261203_010000.000_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261203', ln, \
-        '20261203_010000_trajectory.pickle')
-    inst_dir = os.path.dirname(os.path.join(dh.output_dir, rel))
-    os.makedirs(inst_dir, exist_ok=True)
-    inst_file = os.path.join(inst_dir, '20261203_010000_trajectory.pickle')
-    savePickle(_fakeTraj('TR_AUG', ln, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=False), \
-        inst_dir, '20261203_010000_trajectory.pickle')
-    _addTrajRow(dh, 'TR_AUG', jdt, status=1, phase_1_only=0, rel_path=rel, obs_ids=['o1', 'o2'])
+    longname = '20261201_000000.000_CA'
+    inst_dir = os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261201', longname)
+    pickle_name = '20261201_000000_trajectory.pickle'
+    row_query = "select status, phase_1_only, obs_ids, ign_obs_ids from trajectories"
 
-    # Case A: same observations (phase-1 replay) -> rejected everywhere
-    replay_traj = _fakeTraj('TR_AUG', ln, jdt_ref=jdt, obs_ids=['o1', 'o2'], phase_1_only=True)
-    assert dh.trajectory_db.isTrajectoryRejected(replay_traj) is True
-    assert dh.isSupersededUpload(replay_traj, inst_file) is True
+    for has_mc in (False, True):
+        savePickle(_fakeTraj('AUG', longname, 2461375.5, phase_1_only=(not has_mc)), inst_dir, pickle_name)
+        dh.trajectory_db.dbhandle.execute('delete from trajectories')
+        _addTrajRow(dh, 'AUG', 2461375.5, phase_1_only=int(not has_mc), \
+            rel_path=os.path.relpath(os.path.join(inst_dir, pickle_name), dh.output_dir))
 
-    replay_db = os.path.join(base, 'replay.db')
-    rdb = TrajectoryDatabase(base, db_name='replay.db')
-    rdb.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
-        'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
-        (jdt, 'TR_AUG', rel, json.dumps(['o1', 'o2']), json.dumps([]), 1, 1))
-    rdb.dbhandle.commit()
-    rdb.closeTrajDatabase()
-    assert dh.trajectory_db.mergeTrajDatabase(replay_db) is True
-    row = dh.trajectory_db.dbhandle.execute( \
-        "select phase_1_only from trajectories where traj_id='TR_AUG'").fetchone()
-    assert row[0] == 0
+        # The same observations
+        inode = os.stat(os.path.join(inst_dir, pickle_name)).st_ino
+        _uploadSimpleSolution(base, home1, 'AUG', longname, 2461375.5, ['a', 'b'])
+        dh.moveUploadedData()
+        assert os.stat(os.path.join(inst_dir, pickle_name)).st_ino == inode
+        assert dh.trajectory_db.dbhandle.execute(row_query).fetchall() == [(1, int(not has_mc), \
+            '["a", "b"]', '[]')]
+        assert loadPickle(inst_dir, pickle_name).phase_1_only is (not has_mc)
 
-    # Case B: strict observation superset (legacy augmentation) -> accepted everywhere
-    aug_traj = _fakeTraj('TR_AUG', ln, jdt_ref=jdt, obs_ids=['o1', 'o2', 'o3'], phase_1_only=True)
-    assert dh.trajectory_db.isTrajectoryRejected(aug_traj) is False
-    assert dh.isSupersededUpload(aug_traj, inst_file) is False
-
-    aug_db = os.path.join(base, 'aug.db')
-    adb = TrajectoryDatabase(base, db_name='aug.db')
-    adb.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
-        'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
-        (jdt, 'TR_AUG', rel, json.dumps(['o1', 'o2', 'o3']), json.dumps([]), 1, 1))
-    adb.dbhandle.commit()
-    adb.closeTrajDatabase()
-    assert dh.trajectory_db.mergeTrajDatabase(aug_db) is True
-    row = dh.trajectory_db.dbhandle.execute( \
-        "select phase_1_only, obs_ids from trajectories where traj_id='TR_AUG'").fetchone()
-    assert row[0] == 1
-    assert set(json.loads(row[1])) == {'o1', 'o2', 'o3'}
+        # A new station which was ignored
+        _uploadSimpleSolution(base, home1, 'AUG', longname, 2461375.5, ['a', 'b'], ign_obs_ids=['c'])
+        dh.moveUploadedData()
+        assert dh.trajectory_db.dbhandle.execute(row_query).fetchall() == [(1, 1, '["a", "b"]', '["c"]')]
+        assert loadPickle(inst_dir, pickle_name).ign_obs_ids == ['c']
+        assert dh.checkIfObsPaired('c') is True
+        assert os.listdir(os.path.join(home1, 'files', 'trajectories')) == []
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
@@ -2384,51 +2109,6 @@ def testResolveRemoteCfgPathAndOverride(tmp_path):
 
 
 
-def testChildRemovedRowsDoNotRemoveParentRows(tmp_path):
-    """ Rows a child marked removed after a partial upload do not remove or block the parent's rows. """
-
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home1, 200, 1)])
-
-    jdt = 2461004.5
-    rel = os.path.join('trajectories', '2026', '202612', '20261204', '20261204_000000.000_CA', \
-        '20261204_000000_trajectory.pickle')
-
-    def _childDb(name, traj_id, status, jdt_ref=jdt, obs_ids=('o1', 'o2')):
-        cdb = TrajectoryDatabase(base, db_name=name)
-        cdb.dbhandle.execute( \
-            'insert into trajectories (jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, ' \
-            'phase_1_only, status) values (?, ?, ?, ?, ?, ?, ?)', \
-            (jdt_ref, traj_id, rel, json.dumps(list(obs_ids)), json.dumps([]), 1, status))
-        cdb.dbhandle.commit()
-        cdb.closeTrajDatabase()
-        return os.path.join(base, name)
-
-    # A removed row from a later snapshot leaves the imported active row in place
-    _addTrajRow(dh, 'TR_KEEP', jdt, status=1, rel_path=rel, obs_ids=['o1', 'o2'])
-    assert dh.trajectory_db.mergeTrajDatabase(_childDb('removed1.db', 'TR_KEEP', 0)) is True
-    assert dh.trajectory_db.getTrajStatus('TR_KEEP') == 1
-    assert 'TR_KEEP' not in dh.trajectory_db.rejected_traj_ids
-
-    # A removed row merged before the active snapshot of the same trajectory does not block it
-    jdt_late = jdt + 0.1
-    obs_late = ('o3', 'o4')
-    assert dh.trajectory_db.mergeTrajDatabase(_childDb('removed2.db', 'TR_LATE', 0, jdt_ref=jdt_late, \
-        obs_ids=obs_late)) is True
-    row = dh.trajectory_db.dbhandle.execute( \
-        "select status from trajectories where traj_id='TR_LATE'").fetchone()
-    assert row is None
-    assert dh.trajectory_db.mergeTrajDatabase(_childDb('active2.db', 'TR_LATE', 1, jdt_ref=jdt_late, \
-        obs_ids=obs_late)) is True
-    assert dh.trajectory_db.getTrajStatus('TR_LATE') == 1
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
 def testIdleChildReceivesLastQueuedItem(tmp_path):
     """ An idle Monte Carlo child receives the input when only one is queued on the parent. """
 
@@ -2490,10 +2170,8 @@ def testChildModeRefusedForLocalStages(tmp_path, monkeypatch):
 
 
 
-def testDiscardedLateSubsetUploadRetiresPendingRow(tmp_path):
-    """ A late child upload of a subset solution, discarded because a superset is installed, does not leave
-        its pending row holding the observations.
-    """
+def testLateUploadOfASubsetIsDiscarded(tmp_path):
+    """ A late child upload of a subset solution is discarded because a superset is installed. """
 
     base = str(tmp_path)
     home1 = _makeNodeHome(base, 'node1')
@@ -2513,16 +2191,7 @@ def testDiscardedLateSubsetUploadRetiresPendingRow(tmp_path):
         os.path.join(dh.output_dir, os.path.dirname(rel2)), os.path.basename(rel2))
     _addTrajRow(dh, 'T2', jdt2, status=1, rel_path=rel2, obs_ids=obs2)
 
-    # Late child upload of the subset solution, with its database, folder and phase1 input
-    cdir = os.path.join(base, 'c')
-    os.makedirs(cdir)
-    cdb = TrajectoryDatabase(cdir)
-    cdb.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt1, 'T1', rel1, 1, json.dumps(obs1), '[]', 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
+    # Late child upload of the subset solution, with its folder and phase1 input
     t1 = _fakeTraj('T1', ln1, jdt_ref=jdt1, obs_ids=obs1)
     tdir = os.path.join(home1, 'files', 'trajectories', ln1)
     savePickle(t1, tdir, os.path.basename(rel1))
@@ -2531,147 +2200,12 @@ def testDiscardedLateSubsetUploadRetiresPendingRow(tmp_path):
 
     dh.moveUploadedData()
 
-    # The subset is discarded and its row retired, so only the superset holds the observations
-    assert dh.trajectory_db.getTrajStatus('T1') == 0
+    # Only the superset holds the observations
+    assert dh.trajectory_db.getTrajStatus('T1') is None
     assert not os.path.isfile(os.path.join(dh.output_dir, rel1))
     assert os.listdir(os.path.join(home1, 'files', 'trajectories')) == []
     dh.trajectory_db.removeTrajectoryById('T2')
     assert len(dh.trajectory_db.obsUsedByActive(obs1)) == 0
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testQuarantinedUploadRetiresPendingRow(tmp_path):
-    """ A child upload whose trajectory and phase1 pickles both cannot be loaded does not leave its pending
-        row holding the observations, while a row with a usable payload left or a phase1 input already queued
-        by another importer is kept.
-    """
-
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home1, 200, 1)])
-
-    jdt1, jdt2, jdt3 = 2461385.5400555558, 2461385.5410555558, 2461385.5420555558
-    ln1, ln2, ln3 = '20261211_005740.800_CA', '20261211_005907.200_CA', '20261211_010033.600_CA'
-    rel1 = os.path.join('trajectories', '2026', '202612', '20261211', ln1, \
-        '20261211_005740_trajectory.pickle')
-    rel2 = os.path.join('trajectories', '2026', '202612', '20261211', ln2, \
-        '20261211_005907_trajectory.pickle')
-    rel3 = os.path.join('trajectories', '2026', '202612', '20261211', ln3, \
-        '20261211_010033_trajectory.pickle')
-    obs1 = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
-    obs2 = ['CA0001_20261211-005907.200000_0001', 'CA0002_20261211-005907.200000_0001']
-    obs3 = ['CA0001_20261211-010033.600000_0001', 'CA0002_20261211-010033.600000_0001']
-
-    # Child database snapshot with all solutions
-    cdir = os.path.join(base, 'c')
-    os.makedirs(cdir)
-    cdb = TrajectoryDatabase(cdir)
-    for jdt, tid, rel, obs in [(jdt1, 'T1', rel1, obs1), (jdt2, 'T2', rel2, obs2), (jdt3, 'T3', rel3, obs3)]:
-        cdb.dbhandle.execute( \
-            'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-            'ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt, tid, rel, 1, json.dumps(obs), '[]', 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
-
-    # Both payloads of T1 are unreadable, T2 and T3 have an unreadable folder but a usable phase1 input
-    for ln, rel in [(ln1, rel1), (ln2, rel2), (ln3, rel3)]:
-        tdir = os.path.join(home1, 'files', 'trajectories', ln)
-        os.makedirs(tdir)
-        with open(os.path.join(tdir, os.path.basename(rel)), 'wb') as f:
-            f.write(b'not a pickle')
-        open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
-    with open(os.path.join(home1, 'files', 'phase1', ln1 + '_trajectory.pickle'), 'wb') as f:
-        f.write(b'not a pickle')
-    savePickle(_fakeTraj('T2', ln2, jdt_ref=jdt2, obs_ids=obs2), os.path.join(home1, 'files', 'phase1'), \
-        ln2 + '_trajectory.pickle')
-
-    # Another importer queues the phase1 input of T3 after the database is merged and before the
-    #   trajectory folders are imported
-    recover_stale = dh._recoverStaleImports
-
-    def _recoverAndQueue(parent_dir, *args, **kwargs):
-        if os.path.basename(parent_dir) == 'trajectories':
-            savePickle(_fakeTraj('T3', ln3, jdt_ref=jdt3, obs_ids=obs3), dh.phase1_dir, \
-                ln3 + '_trajectory.pickle')
-        return recover_stale(parent_dir, *args, **kwargs)
-
-    dh._recoverStaleImports = _recoverAndQueue
-
-    # The observations of all solutions were paired by the child
-    dh.observations_db.addPairedObservations(obs1 + obs2 + obs3, [jdt1]*2 + [jdt2]*2 + [jdt3]*2)
-
-    dh.moveUploadedData()
-
-    # T1 is retired and its observations are free to pair again
-    assert dh.trajectory_db.getTrajStatus('T1') == 0
-    assert not any(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs1)
-
-    # T2 is kept, as its Monte Carlo input was queued
-    assert dh.trajectory_db.getTrajStatus('T2') == 1
-    assert os.listdir(dh.phase1_dir) != ['processed']
-    assert all(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs2)
-
-    # T3 is activated, as its phase1 input is queued
-    assert dh.trajectory_db.getTrajStatus('T3') == 1
-    assert all(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs3)
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testReplacementInOldFolderIsNotActivatedByTheOldFile(tmp_path):
-    """ A child replacement A/B/C which reuses the folder of the installed solution A/B is not activated or
-        kept by the old file and the old queued phase1 input when both of its uploads are unreadable, so it
-        is retired and C is free to pair again.
-    """
-
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home1, 200, 1)])
-
-    jdt = 2461385.5400555558
-    ln = '20261211_005740.800_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
-    obs_ab = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
-    obs_abc = obs_ab + ['CA0003_20261211-005740.800000_0001']
-
-    # The older solution A/B is installed in the folder and its phase1 input is queued
-    savePickle(_fakeTraj('T_AB', ln, jdt_ref=jdt, obs_ids=obs_ab), \
-        os.path.join(dh.output_dir, os.path.dirname(rel)), os.path.basename(rel))
-    savePickle(_fakeTraj('T_AB', ln, jdt_ref=jdt, obs_ids=obs_ab), dh.phase1_dir, ln + '_trajectory.pickle')
-
-    # Child snapshot with the replacement A/B/C in the same folder
-    cdir = os.path.join(base, 'c')
-    os.makedirs(cdir)
-    cdb = TrajectoryDatabase(cdir)
-    cdb.dbhandle.execute('insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, ' \
-        'obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
-        (jdt, 'T_ABC', rel, 1, json.dumps(obs_abc), '[]', 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
-
-    # Both uploads of A/B/C are unreadable
-    tdir = os.path.join(home1, 'files', 'trajectories', ln)
-    os.makedirs(tdir)
-    with open(os.path.join(tdir, os.path.basename(rel)), 'wb') as f:
-        f.write(b'not a pickle')
-    open(os.path.join(tdir, UPLOAD_COMPLETE_MARKER), 'w').close()
-    with open(os.path.join(home1, 'files', 'phase1', ln + '_trajectory.pickle'), 'wb') as f:
-        f.write(b'not a pickle')
-    dh.observations_db.addPairedObservations(obs_abc, [jdt]*3)
-
-    dh.moveUploadedData()
-
-    assert dh.trajectory_db.getTrajStatus('T_ABC') == 0
-    assert not dh.observations_db.checkObsPaired(obs_abc[2])
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
@@ -2690,49 +2224,18 @@ def testUploadsAreImportedByOneProcessAtATime(tmp_path):
     home1 = _makeNodeHome(base, 'node1')
     dh = _makeParent(base, [('node1', home1, 200, 1)])
 
-    ln = '20261211_005740.800_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
-    _addTrajRow(dh, 'T1', 2461385.5400555558, status=2, rel_path=rel, claim_owner='importing')
-    savePickle(_fakeTraj('T1', ln), dh.phase1_dir, ln + '_trajectory.pickle')
+    _uploadSimpleSolution(base, home1, 'T1', '20261201_000000.000_CA', 2461375.5, ['a', 'b'])
 
     # Another process holds the lock
     locked, lock_file = lockFile(os.path.join(dh.db_dir, '.import.lock'))
     assert locked
     assert dh.moveUploadedData()
-    assert dh.trajectory_db.getTrajStatus('T1') == 2
+    assert dh.trajectory_db.getTrajStatus('T1') is None
 
     # The next pass imports once the lock is released
     unlockFile(lock_file)
     assert dh.moveUploadedData()
     assert dh.trajectory_db.getTrajStatus('T1') == 1
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testPendingImportIsKeptWhileAnUploadIsInFlight(tmp_path):
-    """ A pending imported row is not retired while another node is still uploading a payload of the same
-        trajectory under its temporary transfer name.
-    """
-
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    home2 = _makeNodeHome(base, 'node2')
-    dh = _makeParent(base, [('node1', home1, 200, 1), ('node2', home2, 200, 1)])
-
-    ln = '20261211_005740.800_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
-    _addTrajRow(dh, 'T1', 2461385.5400555558, status=2, rel_path=rel, claim_owner='importing')
-
-    # The second node is uploading a copy of the payload, which is not yet renamed to its final name
-    phase1_dir = os.path.join(home2, 'files', 'phase1')
-    os.makedirs(phase1_dir, exist_ok=True)
-    open(os.path.join(phase1_dir, ln + '_trajectory.pickle.filepart'), 'w').close()
-
-    assert dh._scanAndRetireImport(os.path.join(home1, 'files'), ln) is True
-    assert dh.trajectory_db.getTrajStatus('T1') == 2
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
@@ -2807,9 +2310,9 @@ def testDiskScanDoesNotRetireAClaimedRow(tmp_path):
 
 
 
-def testPhase1UploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
-    """ An uploaded phase1 input which cannot be copied into the queue is kept under its upload name and is
-        imported on the next pass.
+def testUploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
+    """ An uploaded simple solution whose files cannot be copied is kept under its upload name and is imported
+        on the next pass.
     """
 
     import wmpl.Trajectory.CorrelateRMS as crms
@@ -2817,31 +2320,17 @@ def testPhase1UploadIsRetriedAfterCopyFailure(tmp_path, monkeypatch):
     base = str(tmp_path)
     home1 = _makeNodeHome(base, 'node1')
     dh = _makeParent(base, [('node1', home1, 200, 1)])
+    ln = '20261201_000000.000_CA'
+    _uploadSimpleSolution(base, home1, 'T1', ln, 2461375.5, ['a', 'b'])
 
-    jdt = 2461385.5400555558
-    ln = '20261211_005740.800_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
-    obs = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
-
-    # Child database snapshot and the phase1 input of the solution
-    cdir = os.path.join(base, 'c')
-    os.makedirs(cdir)
-    cdb = TrajectoryDatabase(cdir)
-    cdb.dbhandle.execute('insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, ' \
-        'obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt, 'T1', rel, 1, json.dumps(obs), '[]', 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
-    node_ph1_dir = os.path.join(home1, 'files', 'phase1')
-    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs), node_ph1_dir, ln + '_trajectory.pickle')
-
-    # The copy into the queue fails on the first pass
+    # The copy fails on the first pass
     copy_ok = crms.safeCopyOrMove
     monkeypatch.setattr(crms, 'safeCopyOrMove', lambda *args, **kwargs: False)
     dh.moveUploadedData()
 
-    assert os.path.isfile(os.path.join(node_ph1_dir, ln + '_trajectory.pickle'))
-    assert dh.trajectory_db.getTrajStatus('T1') == 2
+    assert os.listdir(os.path.join(home1, 'files', 'trajectories')) == [ln]
+    assert dh.trajectory_db.getTrajStatus('T1') is None
+    assert not dh.observations_db.checkObsPaired('a')
 
     # The upload is imported once the copy works again
     monkeypatch.setattr(crms, 'safeCopyOrMove', copy_ok)
@@ -2867,25 +2356,12 @@ def testAbandonedImportClaimOfThisProcessIsRecovered(tmp_path, monkeypatch):
     home1 = _makeNodeHome(base, 'node1')
     dh = _makeParent(base, [('node1', home1, 200, 1)])
 
-    jdt = 2461385.5400555558
-    ln = '20261211_005740.800_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
-    obs = ['CA0001_20261211-005740.800000_0001', 'CA0002_20261211-005740.800000_0001']
+    ln = '20261201_000000.000_CA'
+    _uploadSimpleSolution(base, home1, 'T1', ln, 2461375.5, ['a', 'b'])
+    node_dir = os.path.join(home1, 'files', 'trajectories')
+    upload_path = os.path.join(node_dir, ln)
 
-    # Child database snapshot and the phase1 input of the solution
-    cdir = os.path.join(base, 'c')
-    os.makedirs(cdir)
-    cdb = TrajectoryDatabase(cdir)
-    cdb.dbhandle.execute('insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, ' \
-        'obs_ids, ign_obs_ids, status) values (?,?,?,?,?,?,?)', (jdt, 'T1', rel, 1, json.dumps(obs), '[]', 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-x.db'))
-    node_ph1_dir = os.path.join(home1, 'files', 'phase1')
-    upload_path = os.path.join(node_ph1_dir, ln + '_trajectory.pickle')
-    savePickle(_fakeTraj('T1', ln, jdt_ref=jdt, obs_ids=obs), node_ph1_dir, ln + '_trajectory.pickle')
-
-    # Both the copy into the queue and giving the claimed upload back fail on the first pass
+    # Both the copy and giving the claimed upload back fail on the first pass
     copy_ok = crms.safeCopyOrMove
     rename_ok = os.rename
 
@@ -2900,60 +2376,24 @@ def testAbandonedImportClaimOfThisProcessIsRecovered(tmp_path, monkeypatch):
     monkeypatch.setattr(crms.os, 'rename', rename_ok)
     monkeypatch.setattr(crms, 'safeCopyOrMove', copy_ok)
 
-    claims = [x for x in os.listdir(node_ph1_dir) if '.importing_' in x]
+    claims = [x for x in os.listdir(node_dir) if '.importing_' in x]
     assert len(claims) == 1
     assert not os.path.exists(upload_path)
-    assert dh.trajectory_db.getTrajStatus('T1') == 2
+    assert dh.trajectory_db.getTrajStatus('T1') is None
 
     # A pass soon after leaves the claim alone, as it might still be in use
     dh.moveUploadedData()
 
-    assert os.listdir(node_ph1_dir).count(claims[0]) == 1
+    assert os.listdir(node_dir).count(claims[0]) == 1
 
     # Two hours later the abandoned claim of this process is recovered and the upload imported
-    old_claim = '{:s}.importing_{:d}_{:d}_abcdef01'.format(ln + '_trajectory.pickle', os.getpid(), \
-        int(time.time()) - 7200)
-    os.rename(os.path.join(node_ph1_dir, claims[0]), os.path.join(node_ph1_dir, old_claim))
+    old_claim = '{:s}.importing_{:d}_{:d}_abcdef01'.format(ln, os.getpid(), int(time.time()) - 7200)
+    os.rename(os.path.join(node_dir, claims[0]), os.path.join(node_dir, old_claim))
     dh.moveUploadedData()
 
-    assert [x for x in os.listdir(node_ph1_dir) if '.importing_' in x] == []
+    assert [x for x in os.listdir(node_dir) if '.importing_' in x] == []
     assert os.path.isfile(os.path.join(dh.phase1_dir, ln + '_trajectory.pickle'))
     assert dh.trajectory_db.getTrajStatus('T1') == 1
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testInstalledImportIsActivated(tmp_path):
-    """ A pending imported row whose phase1 input was queued by an importer which stopped before activating
-        it is activated by the next import pass, while a row whose folder holds another solution is not.
-    """
-
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home1, 200, 1)])
-
-    ln = '20261211_005740.800_CA'
-    rel = os.path.join('trajectories', '2026', '202612', '20261211', ln, '20261211_005740_trajectory.pickle')
-    _addTrajRow(dh, 'T1', 2461385.5400555558, status=2, rel_path=rel, claim_owner='importing')
-    _addTrajRow(dh, 'T2', 2461385.5410555558, status=2, rel_path=rel.replace(ln, ln + '_2'), \
-        claim_owner='importing')
-
-    _addTrajRow(dh, 'T3', 2461385.5420555558, status=2, rel_path=rel.replace(ln, ln + '_3'), \
-        claim_owner='importing')
-
-    # The phase1 input of T1 is queued, and the folder of T3 holds an older solution of another trajectory
-    savePickle(_fakeTraj('T1', ln), dh.phase1_dir, ln + '_trajectory.pickle')
-    savePickle(_fakeTraj('T0', ln + '_3'), os.path.join(dh.output_dir, os.path.dirname(rel.replace(ln, \
-        ln + '_3'))), os.path.basename(rel))
-
-    dh.moveUploadedData()
-
-    assert dh.trajectory_db.getTrajStatus('T1') == 1
-    assert dh.trajectory_db.getTrajStatus('T2') == 2
-    assert dh.trajectory_db.getTrajStatus('T3') == 2
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
@@ -3743,235 +3183,6 @@ def testVersionReportIsNeverMissingWhileRewritten(tmp_path):
 
     assert n_reads[0] > 0
     assert bad_reads == []
-
-
-
-def _addPendingImport(dh, home, traj_id, folder_name, obs_ids, jdt):
-    """ Record a simple solution of a node whose database snapshot has merged but whose payload still waits in
-        the phase1 folder of the node.
-
-    Arguments:
-        dh: [RMSDataHandle] Parent data handle.
-        home: [str] Home folder of the node on the parent.
-        traj_id: [str] Trajectory ID.
-        folder_name: [str] Name of the trajectory folder.
-        obs_ids: [list] Observation IDs of the trajectory.
-        jdt: [float] Reference Julian date of the trajectory.
-    """
-
-    rel = os.path.join('trajectories', '2026', '202612', '20261201', folder_name, \
-        '20261201_000000_trajectory.pickle')
-    _addTrajRow(dh, traj_id, jdt, status=2, phase_1_only=1, rel_path=rel, obs_ids=obs_ids, \
-        claim_owner='importing')
-    dh.observations_db.addPairedObservations(obs_ids, [jdt]*len(obs_ids))
-    savePickle(_fakeTraj(traj_id, folder_name, jdt_ref=jdt, obs_ids=obs_ids), \
-        os.path.join(home, 'files', 'phase1'), folder_name + '_trajectory.pickle')
-
-
-
-def testRejectedSimpleSolutionNodeFreesItsPendingImports(tmp_path, monkeypatch):
-    """ When the parent quarantines the last payload of a simple solution of a rejected node, the pending
-        imported row is retired and its observations are freed, unless another node holds a payload of the
-        same trajectory.
-    """
-
-    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    home2 = _makeNodeHome(base, 'node2')
-    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE1), ('node2', home2, 200, MCMODE_PHASE1)])
-
-    # A trajectory whose only payload is on the rejected node, and one which the other node also holds
-    _addPendingImport(dh, home1, 'T_ONLY', '20261201_000000.000_CA', ['oA', 'oB'], 2461000.5)
-    _addPendingImport(dh, home1, 'T_BOTH', '20261201_000100.000_CA', ['oC', 'oD'], 2461000.6)
-    savePickle(_fakeTraj('T_BOTH', '20261201_000100.000_CA', jdt_ref=2461000.6, obs_ids=['oC', 'oD']), \
-        os.path.join(home2, 'files', 'phase1'), '20261201_000100.000_CA_trajectory.pickle')
-
-    # Reject the node directly, as an import pass would, without installing the payloads of the other one
-    _reportVersion(home1, MIN_REMOTE_SOLVER_VERSION - 1)
-    reason, report = dh.remote_data_handler.updateNodeNotices(os.path.join(home1, 'files'))
-    assert reason is not None
-    node1 = [node for node in dh.remote_data_handler.getAllRemoteNodes() if node.nodename == 'node1'][0]
-    dh._rejectOutdatedNode(node1, os.path.join(home1, 'files'), reason, report)
-
-    # Both payloads of the rejected node are quarantined
-    assert glob.glob(os.path.join(home1, 'files', 'phase1', '*.pickle')) == []
-
-    # The trajectory with no payload left is retired and its observations freed
-    assert dh.trajectory_db.getTrajStatus('T_ONLY') == 0
-    assert dh.checkIfObsPaired('oA') is False
-    assert dh.checkIfObsPaired('oB') is False
-
-    # The one still held by the other node is kept for its import
-    assert dh.trajectory_db.getTrajStatus('T_BOTH') == 2
-    assert dh.checkIfObsPaired('oC') is True
-
-    # A row is also kept while the folder of another node cannot be read
-    _addPendingImport(dh, home1, 'T_UNREAD', '20261201_000200.000_CA', ['oE', 'oF'], 2461000.7)
-    real_listdir = os.listdir
-    node2_phase1 = os.path.join(home2, 'files', 'phase1')
-
-    def failingListdir(path):
-        if os.path.normpath(path) == os.path.normpath(node2_phase1):
-            raise OSError("simulated read failure")
-        return real_listdir(path)
-
-    monkeypatch.setattr(os, 'listdir', failingListdir)
-    dh._rejectOutdatedNode(node1, os.path.join(home1, 'files'), reason, report)
-    monkeypatch.setattr(os, 'listdir', real_listdir)
-
-    assert glob.glob(os.path.join(home1, 'files', 'phase1', '*.pickle')) == []
-    assert dh.trajectory_db.getTrajStatus('T_UNREAD') == 2
-    assert dh.checkIfObsPaired('oE') is True
-
-    # The next import pass, with the folder readable again, retires it
-    with open(os.path.join(dh.db_dir, DEFERRED_RETIRE_FILE)) as f:
-        assert [os.path.join(home1, 'files'), '20261201_000200.000_CA'] in json.load(f)
-    dh._importUploadedData()
-    assert dh.trajectory_db.getTrajStatus('T_UNREAD') == 0
-    assert dh.checkIfObsPaired('oE') is False
-    with open(os.path.join(dh.db_dir, DEFERRED_RETIRE_FILE)) as f:
-        assert json.load(f) == []
-
-    # The payload of the other node is installed
-    assert dh.trajectory_db.getTrajStatus('T_BOTH') == 1
-    assert dh.checkIfObsPaired('oC') is True
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testRejectedNodeKeepsImportsWhileAnotherNodeCannotBeSearched(tmp_path, monkeypatch):
-    """ A pending import is kept while the folder of another node which may hold its payload cannot be
-        searched, and is installed from that node once it can.
-    """
-
-    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    home2 = _makeNodeHome(base, 'node2')
-    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE1), ('node2', home2, 200, MCMODE_PHASE1)])
-
-    folder_name = '20261201_000100.000_CA'
-    _addPendingImport(dh, home1, 'T_BOTH', folder_name, ['oC', 'oD'], 2461000.6)
-    savePickle(_fakeTraj('T_BOTH', folder_name, jdt_ref=2461000.6, obs_ids=['oC', 'oD']), \
-        os.path.join(home2, 'files', 'phase1'), folder_name + '_trajectory.pickle')
-
-    _reportVersion(home1, MIN_REMOTE_SOLVER_VERSION - 1)
-    files1 = os.path.join(home1, 'files')
-    reason, report = dh.remote_data_handler.updateNodeNotices(files1)
-    node1 = [node for node in dh.remote_data_handler.getAllRemoteNodes() if node.nodename == 'node1'][0]
-
-    # The files folder of the other node cannot be searched
-    files2 = os.path.join(home2, 'files')
-    os.chmod(files2, 0)
-    try:
-        dh._rejectOutdatedNode(node1, files1, reason, report)
-    finally:
-        os.chmod(files2, 0o755)
-
-    assert dh.trajectory_db.getTrajStatus('T_BOTH') == 2
-    assert dh.checkIfObsPaired('oC') is True
-
-    # Once it can, the payload of the other node is installed
-    dh._importUploadedData()
-    assert dh.trajectory_db.getTrajStatus('T_BOTH') == 1
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testRejectedNodeKeepsImportsWhileANodeIsUnavailable(tmp_path, monkeypatch):
-    """ A pending import is kept while a configured node, which may hold its payload, was unavailable when the
-        configuration was read.
-    """
-
-    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE1)])
-    _addPendingImport(dh, home1, 'T_ONLY', '20261201_000000.000_CA', ['oA', 'oB'], 2461000.5)
-
-    _reportVersion(home1, MIN_REMOTE_SOLVER_VERSION - 1)
-    files1 = os.path.join(home1, 'files')
-    reason, report = dh.remote_data_handler.updateNodeNotices(files1)
-    node1 = dh.remote_data_handler.getAllRemoteNodes()[0]
-    dh.remote_data_handler.unavailable_nodes = {'node2': os.path.join(base, 'node2')}
-    dh._rejectOutdatedNode(node1, files1, reason, report)
-
-    assert dh.trajectory_db.getTrajStatus('T_ONLY') == 2
-    assert dh.checkIfObsPaired('oA') is True
-
-    # Retired once every node can be inspected
-    dh.remote_data_handler.unavailable_nodes = {}
-    dh._retryDeferredRetirements()
-    assert dh.trajectory_db.getTrajStatus('T_ONLY') == 0
-    assert dh.checkIfObsPaired('oA') is False
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testDiscardedUploadDoesNotRetireANewerPendingSolution(tmp_path):
-    """ Discarding an older upload of a meteor does not retire a pending imported row of a newer solution with
-        the same trajectory ID and other observations.
-    """
-
-    base = str(tmp_path)
-    dh = _makeParent(base, [], mcmode=MCMODE_PHASE1)
-    _addTrajRow(dh, 'T_ABC', 2461000.5, status=2, obs_ids=['oA', 'oB', 'oC'], claim_owner='importing')
-
-    assert dh.trajectory_db.retireImportedTrajectory('T_ABC', obs_ids=['oA', 'oB']) is False
-    assert dh.trajectory_db.getTrajStatus('T_ABC') == 2
-    assert dh.trajectory_db.retireImportedTrajectory('T_ABC', obs_ids=['oC', 'oB', 'oA']) is True
-    assert dh.trajectory_db.getTrajStatus('T_ABC') == 0
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
-
-
-
-def testRejectedNodeRetiresAnInterruptedImport(tmp_path, monkeypatch):
-    """ The last payload of a pending import which a stopped parent had claimed (renamed with an import
-        claim) is quarantined with its node, and the pending row is retired.
-    """
-
-    monkeypatch.setattr(rdh_mod.time, 'sleep', lambda s: None)
-    base = str(tmp_path)
-    home1 = _makeNodeHome(base, 'node1')
-    dh = _makeParent(base, [('node1', home1, 200, MCMODE_PHASE1)])
-
-    folder_name = '20261201_000000.000_CA'
-    _addPendingImport(dh, home1, 'T_ONLY', folder_name, ['oA', 'oB'], 2461000.5)
-
-    # The payload was claimed by a parent which stopped
-    os.remove(os.path.join(home1, 'files', 'phase1', folder_name + '_trajectory.pickle'))
-    claimed_dir = os.path.join(home1, 'files', 'trajectories', \
-        folder_name + '.importing_123_1797000000_abcd1234')
-    os.makedirs(claimed_dir)
-    savePickle(_fakeTraj('T_ONLY', folder_name, jdt_ref=2461000.5, obs_ids=['oA', 'oB']), claimed_dir, \
-        '20261201_000000_trajectory.pickle')
-
-    _reportVersion(home1, MIN_REMOTE_SOLVER_VERSION - 1)
-    files1 = os.path.join(home1, 'files')
-    reason, report = dh.remote_data_handler.updateNodeNotices(files1)
-    node1 = dh.remote_data_handler.getAllRemoteNodes()[0]
-    dh._rejectOutdatedNode(node1, files1, reason, report)
-
-    assert not os.path.isdir(claimed_dir)
-    assert dh.trajectory_db.getTrajStatus('T_ONLY') == 0
-    assert dh.checkIfObsPaired('oA') is False
-
-    dh.trajectory_db.closeTrajDatabase()
-    dh.observations_db.closeObsDatabase()
-    dh.candidate_db.closeCandDatabase()
 
 
 
@@ -5558,47 +4769,29 @@ def testVersionReportIsReplacedWithoutBeingRemoved(tmp_path):
 
 
 
-def testSnapshotReplaceUnpairsDroppedIgnoredObservations(tmp_path):
-    """ Codex P2 on cd980959: when an accepted mode-1 snapshot replaces a parent row at the same reference
-        time and drops an old ignored observation ID, that dropped observation must be unpaired.
+def testUploadReplacementUnpairsDroppedIgnoredObservations(tmp_path):
+    """ When an uploaded simple solution replaces the solution of the parent at the same reference time and
+        drops an observation which that one ignored, the dropped observation is unpaired.
     """
 
     base = str(tmp_path)
     home1 = _makeNodeHome(base, 'node1')
     dh = _makeParent(base, [('node1', home1, 200, 1)])
 
-    jdt = 2461390.5
-    ln_old = '20261216_000000.000_CA'
-    ln_new = '20261216_000000.000_CA_new'
-    rel_old = os.path.join('trajectories', '2026', '202612', '20261216', ln_old, \
-        '20261216_000000_trajectory.pickle')
-    rel_new = os.path.join('trajectories', '2026', '202612', '20261216', ln_new, \
-        '20261216_000000_trajectory.pickle')
+    # The parent holds A/B ignoring C, all marked paired
+    _addTrajRow(dh, 'T_OLD', 2461375.5, obs_ids=['oA', 'oB'], ign_obs_ids=['oC'], rel_path=os.path.join( \
+        'trajectories', '2026', '202612', '20261201', '20261201_000000.000_CA', \
+        '20261201_000000_trajectory.pickle'))
+    dh.observations_db.addPairedObservations(['oA', 'oB', 'oC'], [2461375.5]*3)
 
-    # Parent holds A/B ignoring C, all marked paired
-    _addTrajRow(dh, 'T_OLD', jdt, status=1, phase_1_only=1, rel_path=rel_old, obs_ids=['oA', 'oB'], \
-        ign_obs_ids=['oC'])
-    dh.observations_db.addPairedObservations(['oA', 'oB', 'oC'], [jdt, jdt, jdt])
-
-    # Child uploads snapshot at the same jdt_ref using A/B and ignoring D (dropping C)
-    cdir = os.path.join(base, 'child_db')
-    os.makedirs(cdir)
-    cdb = TrajectoryDatabase(cdir)
-    cdb.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
-        (jdt, 'T_NEW', rel_new, 1, json.dumps(['oA', 'oB']), json.dumps(['oD']), 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-    os.rename(os.path.join(cdir, 'trajectories.db'), os.path.join(home1, 'files', 'trajectories-r.db'))
-
+    # The child used A/B and ignored D
+    _uploadSimpleSolution(base, home1, 'T_NEW', '20261201_000000.000_CA_US', 2461375.5, ['oA', 'oB'], \
+        ign_obs_ids=['oD'])
     dh.moveUploadedData()
 
-    assert dh.trajectory_db.getTrajStatus('T_NEW') == 2
-    assert dh.checkIfObsPaired('oA') is True
-    assert dh.checkIfObsPaired('oB') is True
-    assert dh.checkIfObsPaired('oD') is True
-    assert dh.checkIfObsPaired('oC') is False
+    assert dh.trajectory_db.getTrajStatus('T_OLD') != 1
+    assert dh.trajectory_db.getTrajStatus('T_NEW') == 1
+    assert [dh.checkIfObsPaired(obs_id) for obs_id in ('oA', 'oB', 'oC', 'oD')] == [True, True, False, True]
 
     dh.trajectory_db.closeTrajDatabase()
     dh.observations_db.closeObsDatabase()
@@ -6068,10 +5261,9 @@ def testDrainModeNodeImportsCompletedPhase1AndPreservesDispatchedInputs(tmp_path
 
 
 
-def testSameIdSupersetUploadDeferredDuringLiveClaimAndReplayedAfterRelease(tmp_path):
-    """ Codex P2 on 8bc5a6c5: when a mode-1 A/B/C upload retains the traj_id of an A/B row under a live MC
-        claim, mergeTrajDatabase() and _importUploadedData() must defer the snapshot, files, and phase1 input
-        until the live claim ends, then replay the merge and pair C.
+def testSameIdSupersetUploadWaitsForALiveClaim(tmp_path):
+    """ When an upload of A/B/C keeps the traj_id of an A/B row under a live MC claim, its files wait until
+        the claim ends, and then replace A/B and pair C.
     """
 
     base = str(tmp_path)
@@ -6079,44 +5271,21 @@ def testSameIdSupersetUploadDeferredDuringLiveClaimAndReplayedAfterRelease(tmp_p
     home2 = _makeNodeHome(base, 'mcnode')
     dh = _makeParent(base, [('node1', home1, 200, 1), ('mcnode', home2, 200, 2)])
     files1 = os.path.join(home1, 'files')
-
-    jdt = 2461021.5
-    ln_ab = '20261221_010000.000_CA'
-    ln_abc = '20261221_010000.200_CA_US'
-    rel_ab = os.path.join('trajectories', '2026', '202612', '20261221', ln_ab, \
-        '20261221_010000_trajectory.pickle')
-    rel_abc = os.path.join('trajectories', '2026', '202612', '20261221', ln_abc, \
-        '20261221_010000_trajectory.pickle')
+    ln_abc = '20261201_000000.000_CA_US'
 
     # Parent holds A/B under a live MC claim on mcnode
-    _addTrajRow(dh, 'T_SAME_DEF', jdt, status=2, phase_1_only=1, rel_path=rel_ab, obs_ids=['oA', 'oB'], \
-        claim_owner='mcnode', claim_token='tok_ab')
-    dh.observations_db.addPairedObservations(['oA', 'oB'], [jdt, jdt])
+    _addTrajRow(dh, 'T_SAME_DEF', 2461375.5, status=2, obs_ids=['oA', 'oB'], claim_owner='mcnode', \
+        claim_token='tok_ab', rel_path=os.path.join('trajectories', '2026', '202612', '20261201', \
+        '20261201_000000.000_CA', '20261201_000000_trajectory.pickle'))
+    dh.observations_db.addPairedObservations(['oA', 'oB'], [2461375.5]*2)
 
     # Mode-1 child uploads A/B/C with the SAME traj_id
-    cdir = os.path.join(base, 'child_db_sameid')
-    os.makedirs(cdir)
-    cdb = TrajectoryDatabase(cdir)
-    cdb.dbhandle.execute( \
-        'insert into trajectories (jdt_ref, traj_id, traj_file_path, phase_1_only, obs_ids, ' \
-        'ign_obs_ids, status) values (?,?,?,?,?,?,?)', \
-        (jdt, 'T_SAME_DEF', rel_abc, 1, json.dumps(['oA', 'oB', 'oC']), json.dumps([]), 1))
-    cdb.dbhandle.commit()
-    cdb.closeTrajDatabase()
-    snap_path = os.path.join(files1, 'trajectories-r.db')
-    os.rename(os.path.join(cdir, 'trajectories.db'), snap_path)
-
-    tr_abc = _fakeTraj('T_SAME_DEF', ln_abc, jdt_ref=jdt, obs_ids=['oA', 'oB', 'oC'], phase_1_only=True)
+    _uploadSimpleSolution(base, home1, 'T_SAME_DEF', ln_abc, 2461375.5, ['oA', 'oB', 'oC'])
     up_dir = os.path.join(files1, 'trajectories', ln_abc)
-    os.makedirs(up_dir, exist_ok=True)
-    savePickle(tr_abc, up_dir, '20261221_010000_trajectory.pickle')
-    open(os.path.join(up_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
     ph1_name = ln_abc + '_trajectory.pickle'
-    savePickle(tr_abc, os.path.join(files1, 'phase1'), ph1_name)
 
-    # Pass 1 while live claim is active: snapshot, folder, and phase1 input stay deferred
+    # The folder and the phase1 input wait while the claim is active
     dh.moveUploadedData()
-    assert os.path.isfile(snap_path)
     assert os.path.isdir(up_dir)
     assert os.path.isfile(os.path.join(files1, 'phase1', ph1_name))
     assert dh.trajectory_db.getClaimToken('T_SAME_DEF') == ('mcnode', 'tok_ab')
@@ -6128,11 +5297,11 @@ def testSameIdSupersetUploadDeferredDuringLiveClaimAndReplayedAfterRelease(tmp_p
         "where traj_id='T_SAME_DEF'")
     dh.trajectory_db.dbhandle.commit()
 
-    # Pass 2 replays the kept snapshot, updates the row to A/B/C, pairs C, and queues phase1
+    # Pass 2 updates the row to A/B/C, pairs C, and queues phase1
     dh.moveUploadedData()
-    assert not os.path.exists(snap_path)
     assert not os.path.exists(up_dir)
-    assert os.path.isfile(os.path.join(dh.output_dir, rel_abc))
+    assert os.path.isfile(os.path.join(dh.output_dir, 'trajectories', '2026', '202612', '20261201', ln_abc, \
+        '20261201_000000_trajectory.pickle'))
     assert os.path.isfile(os.path.join(dh.phase1_dir, ph1_name))
     row = dh.trajectory_db.dbhandle.execute( \
         "select status, phase_1_only, obs_ids from trajectories where traj_id='T_SAME_DEF'").fetchone()

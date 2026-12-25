@@ -119,10 +119,9 @@ not all there yet:
    uploaded under a temporary name and renamed when complete. A Monte Carlo child uploads each
    trajectory as soon as it is solved, not at the end of the batch.
 2. For a simple-solution child, copies of its databases, `trajectories-<uuid>.db` and
-   `observations-<uuid>.db`, which record the new trajectories and paired observations. The two
-   copies of one upload share a random `<uuid>`, so a child can leave several pairs if the parent
-   has not imported the earlier ones yet. A Monte Carlo
-   child does not send databases, as the parent updates its own database when the solutions arrive.
+   `observations-<uuid>.db`. The parent takes only the failed trajectories from them, so it does not
+   try them again. The two copies of one upload share a random `<uuid>`, so a child can leave several
+   pairs if the parent has not imported the earlier ones yet. A Monte Carlo child does not send databases.
 3. Last, the child moves each input it has finished into `processed/` (`files/candidates/processed/`
    or `files/phase1/processed/`). This is the receipt which tells the parent that the work is done.
 
@@ -141,11 +140,29 @@ only one of them gets each file. If a parent stops in the middle of an import, o
 rename a file back, the claimed files are renamed back after one hour, going by the time in the name,
 and imported again.
 
-A trajectory folder is imported only once it has its `upload_complete` marker. The rows from a
-child's database copy are first added as pending (status `2`, claim owner `importing`) and become
-valid only when the trajectory folder or `phase1/` file they belong to is in place. If the folder
-arrives before the database copy, it waits for it. A pending row is replaced if a newer copy brings
-the same trajectory with more observations.
+A trajectory folder is imported only once it has its `upload_complete` marker. Everything which the parent
+needs is in the trajectory pickle in the folder, so it does not wait for the database copy. A simple solution
+is published in the same way as one which the parent solved itself (see [Publishing the
+solutions](Correlator.md#publishing-the-solutions)): its files are copied into a hidden folder, and only then
+the old solution of the meteor is replaced, the database row is added, the observations are marked as
+paired, and the solution is queued for the Monte Carlo stage. If the parent is stopped at any point, the import
+is finished or undone at the next start.
+
+A solution of the parent therefore stays valid until all files of the one which replaces it are there:
+
+| Files of the new solution | What happens |
+| :--- | :--- |
+| Arrive and can be read | The new solution replaces the old one, together with its folder and its place in the Monte Carlo queue |
+| Late, or not complete | The old solution stays until they arrive |
+| Damaged | The old solution stays. The files are moved to `files/rejected/`, and the meteor is solved again, but only once |
+| Arrive while the Monte Carlo stage works on the old solution | They wait until it ends |
+
+The new solution replaces the one with the same reference time or folder name, and the one which the child was
+told to solve again. A child with older code does not say which one that was. If the reference time also
+changed, both solutions are then valid until the parent removes the duplicate in its next pass.
+
+An upload which arrives twice, or a late result with no new observations, is deleted. The files, the
+database row and the claim of the present solution do not change.
 
 A file which cannot be read, or a folder without a trajectory pickle, is moved to `files/rejected/`
 in the child's folder, so it does not block the rest.
@@ -190,9 +207,11 @@ In the parent's `trajectories.db`, a trajectory with status `2` has one of these
 | :--- | :--- |
 | `local` | Claimed by one of the parent's own processes. Cleared when that process starts again. |
 | `<node name>` | Given to a Monte Carlo child. Kept when the parent restarts, and released when the child's receipt arrives or when the parent takes the work back. |
-| `importing` | A row from a child's database copy which waits for its trajectory folder or `phase1/` file. |
 
 Restarting the parent therefore does not disturb the work which is running on the children.
+
+Older versions of WMPL also used the owner `importing`, for solutions whose files had not arrived yet. These
+rows are deleted when the parent starts, and the solutions are imported when their files arrive.
 
 ## Versions of the children
 
@@ -513,7 +532,8 @@ changes) and start it again.
 ### Uploads end up in `files/rejected/`
 
 The parent could not read them, e.g. a damaged pickle or a trajectory folder without a trajectory
-pickle. Look at the files to find out why; the parent does not import them.
+pickle. Look at the files to find out why; the parent does not import them. A meteor whose
+simple solution was damaged is solved again once.
 
 ### The child is dead and its work is waiting
 
