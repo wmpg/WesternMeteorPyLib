@@ -262,6 +262,18 @@ the Košice fall (Borovička et al. 2013, MAPS 48, 1757, Table 5) needs this: 13
 of 5 and 10 kg fragments at 55 km, which break at 34-37 km. Without them breaking, the 190 fragments would
 reach the ground as 3 and 6 kg meteorites.
 
+This model of the Košice fall is in `wmpl/MetSim/examples/20100228_222447_Kosice`, with the entries in
+`metsim_fragmentation.txt`. Copy the folder and open it with the GUI, which writes its files into the folder of
+the trajectory:
+
+```
+python -m wmpl.MetSim.GUI 20100228_222447_trajectory.pickle --lc 20100228_222447_lc.csv --load .
+```
+
+The largest fragments end with 6.46, 1.94 and 0.34 kg, against 6.5, 2.0 and 0.34 kg in Table 5. The `README.md`
+of the folder gives the source of each file and parameter. The trajectory is not a solution of the original
+measurements, which are not published, but was made from the published lengths.
+
 The names and the parents are two optional columns of the fragmentation file, `Name` and `Parent`, after the
 mass index. The GUI only writes them if an entry uses them, because older versions of WMPL cannot read a file
 with these columns, and would write it back without its entries.

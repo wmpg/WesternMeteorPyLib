@@ -8,7 +8,8 @@ The tests check that:
     - the drag coefficient of an F, EF, D or M entry is given to the fragments it makes or changes,
     - the name and the parent are kept in the fragmentation file, in the runs of the GUI and in the saved
       constants, and a parent without its entry is reported,
-    - the loop over the fragments gives the same results as the reference with these entries.
+    - the loop over the fragments gives the same results as the reference with these entries,
+    - the example of the Kosice fall gives the published fragmentation.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_MetSimFragmentationParent.py -v
@@ -26,6 +27,11 @@ import wmpl.MetSim.MetSimErosion as MetSimErosion
 from wmpl.MetSim.GUI import FragmentationContainer, FragmentationEntry, SimulationResults, loadConstants, \
     saveConstants
 from wmpl.MetSim.Tests.test_MetSimLoopReference import assertSameAsReference, baseConstants, tableConstants
+
+
+# Example of the Kosice fall (2010-02-28)
+KOSICE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", \
+    "20100228_222447_Kosice")
 
 
 
@@ -454,6 +460,44 @@ def testParentEntriesSameAsReference():
 
 
 
+def testKosiceExample():
+    """ Check that the entries read from the fragmentation file of the Kosice example break at the pressures and
+        the masses of Table 5 in Borovicka et al. (2013), and leave the same largest fragments.
+    """
+
+    const, const_json = loadConstants(os.path.join(KOSICE_DIR, "20100228_222447_sim_fit.json"))
+
+    # The speed is relative to the ground, so the GUI does not convert it
+    assert 'v_rotation' in const_json
+
+    # Take the entries only from the text file
+    const.fragmentation_entries = []
+    gui = types.SimpleNamespace(const=const, simulation_results=None)
+    container = FragmentationContainer(gui, os.path.join(KOSICE_DIR, "metsim_fragmentation.txt"))
+    container.loadFragmentationFile()
+    assert len(const.fragmentation_entries) == 29
+
+    frag_main, _, _ = MetSimErosion.runSimulation(const)
+
+    # Height (km), dynamic pressure (MPa) and mass of the parent (kg) in Table 5
+    table = [(56.8, 0.09, 3496.0), (55.0, 0.11, 3344.0), (38.7, 0.97, 2009.0), (36.6, 1.13, 4.5), \
+        (34.8, 1.47, 9.0), (33.7, 1.70, 8.9), (29.3, 3.6, 91.7), (27.6, 4.0, 43.0), (24.2, 5.6, 26.1), \
+        (23.6, 4.4, 14.6), (21.6, 5.9, 18.1)]
+
+    # The first entry at every height has the whole mass of the parent
+    for height, dyn_pressure, parent_mass in table:
+        entry = [entry for entry in const.fragmentation_entries if np.isclose(entry.height, 1000*height)][0]
+        assert np.isclose(entry.dyn_pressure/1e6, dyn_pressure, rtol=0.06)
+        assert np.isclose(entry.parent_mass, parent_mass, rtol=0.02)
+
+    # Compare the masses of the three largest fragments
+    final_masses = {entry.name: entry.final_mass for entry in const.fragmentation_entries}
+    assert np.isclose(frag_main.m, 6.5, rtol=0.02)
+    assert np.isclose(final_masses["A12"], 2.0, rtol=0.05)
+    assert np.isclose(final_masses["1121"], 0.34, rtol=0.02)
+
+
+
 if __name__ == "__main__":
 
     testEntryIsAppliedToEveryFragmentOfTheParent()
@@ -465,5 +509,6 @@ if __name__ == "__main__":
     testUpwardEntryOfAParentIsAppliedOnlyGoingUp()
     testNameAndParentInTheSavedConstants()
     testParentEntriesSameAsReference()
+    testKosiceExample()
 
     print("All tests passed")
