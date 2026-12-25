@@ -152,9 +152,9 @@ how it works and how well. You can use the GUI while a fit is running.
 
 ![Fit window after a fit, with the result in the plots](figures/MetSimGUI_fit_window.png)
 
-*A fit of the example meteor after 46 simulations. The magenta lines are the result, which was not accepted yet,
-and the grey lines are the solution in the GUI. The highest ablation coefficient was typed (bold), and the result is
-at this limit (red).*
+*The Winchcombe fireball, starting from a rough fit with a too low mass and one fragment released too high (grey).
+The magenta lines are the result after 63 simulations (44 s), which was not accepted yet. The mass of 12.6 kg is close
+to the 12.5 kg of the careful manual fit.*
 
 1. **Simulate a rough fit by hand**, and leave out bad stations with `Stations`.
 2. **Click `Fit window`.** The mass and the speed are ticked at first.
