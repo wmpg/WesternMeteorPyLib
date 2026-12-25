@@ -1809,6 +1809,7 @@ class TrajectoryCorrelator(object):
         saved_version = getTrajVersion(traj)
         saved_cand_id = traj.cand_id
         saved_token = getattr(traj, 'assignment_token', None)
+        saved_assignment = getattr(traj, 'assignment', None)
         log.info("")
         log.info("Solving the trajectory at {}...".format(jd2Date(jdt_ref, dt_obj=True, \
             tzinfo=datetime.timezone.utc).strftime('%Y-%m-%dZ%H:%M:%S.%f')))
@@ -2110,6 +2111,10 @@ class TrajectoryCorrelator(object):
                     if (obs_id not in traj.ign_obs_ids) and (obs_id not in traj.obs_ids)]
 
                 traj.cand_id = saved_cand_id
+
+                # Return the assignment of the parent unchanged with the result
+                if saved_assignment is not None:
+                    traj.assignment = saved_assignment
 
                 # Defer or reject stale local non-MC results before overwriting an existing superset or
                 #   claimed solution
@@ -3285,6 +3290,7 @@ class TrajectoryCorrelator(object):
 
             # Go through all candidate trajectories and compute the complete trajectory solution
             loaded_cand_files = getattr(self.dh, 'loaded_cand_files', {})
+            cand_assignments = getattr(self.dh, 'loaded_cand_assignments', {})
             self.last_heartbeat = time.time()
             for cand_idx, matched_observations in enumerate(candidate_trajectories):
 
@@ -3446,6 +3452,8 @@ class TrajectoryCorrelator(object):
                     # Pass in matched_observations so they are marked paired if used, and orig_traj for a
                     #   deferred step 1b rebuild so the old trajectory is removed only on success
                     traj.cand_id = cand_id
+                    if is_remote_child and (cand_idx in cand_assignments):
+                        traj.assignment = cand_assignments[cand_idx]
                     traj_db = getattr(self.dh, 'trajectory_db', None)
                     orig_traj = None
                     if (matched_rebuild is not None) and (not is_remote_child):

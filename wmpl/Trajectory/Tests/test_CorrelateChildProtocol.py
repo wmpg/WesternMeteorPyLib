@@ -1,5 +1,5 @@
 """ Tests of what the parent correlator and its child nodes exchange with the solutions: the version of the
-    database tables, the solutions which wait for their files, and the assignment of a trajectory to a child.
+    database tables, the uploaded files, and the assignment of a trajectory to a child.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -12,21 +12,25 @@ import os
 import pytest
 
 import wmpl.Utils.remoteDataHandling as rdh_mod
-from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
+from wmpl.Trajectory.CorrelateEngine import MCMODE_PHASE1, MCMODE_PHASE2
 from wmpl.Trajectory.SolverVersion import TRAJ_DB_VERSION
+from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, ChildNode, makeMatched, \
+    makeSolution
 from wmpl.Trajectory.Tests.test_CorrelateDistributed import _addTrajRow, _fakeTraj, _makeChild, \
     _makeNodeHome, _makeParent, _uploadSimpleSolution, officialChildCode
 from wmpl.Trajectory.Tests.test_CorrelateVersions import setDatabaseValues
-from wmpl.Utils.Pickling import savePickle
+from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.remoteDataHandling import SOLVER_VERSION_FILE, UPLOAD_COMPLETE_MARKER, \
     makeDispatchedPhase1Name
 
 
-# Folder of the test meteor, its place in the output folder and the reference Julian date
+# Folder of the test meteor, also with a station from another country, its place in the output folder and the
+#   reference Julian date
 LONG_NAME = '20261201_000000.000_CA'
+NEW_LONG_NAME = '20261201_000000.000_CA_US'
 DAY_DIR = os.path.join('trajectories', '2026', '202612', '20261201')
 PICKLE_NAME = '20261201_000000_trajectory.pickle'
-JDT_REF = 2461000.5
+JDT_REF = 2461375.5
 
 
 
@@ -167,3 +171,52 @@ def testNewerNodeIsSkipped(makeParent, monkeypatch, caplog, node_mode):
     assert os.path.isfile(os.path.join(dh.output_dir, DAY_DIR, LONG_NAME, PICKLE_NAME))
     assert not os.path.isdir(os.path.join(files_dir, 'trajectories', LONG_NAME))
     assert (dh.trajectory_db.getTrajStatus('meteor'), dh.trajectory_db.getTrajStatus('other')) == (1, 1)
+
+
+
+def listUploads(node):
+    """ Load the solutions which a child node uploaded.
+
+    Arguments:
+        node: [ChildNode] The node.
+
+    Return:
+        [list] Trajectory objects of the folders, and of the Monte Carlo inputs or the receipts.
+    """
+
+    files_dir = os.path.join(node.home, 'files')
+    paths = sorted(glob.glob(os.path.join(files_dir, 'trajectories', '*', '*.pickle')))
+    for name in ('phase1', os.path.join('phase1', 'processed')):
+        paths += sorted(glob.glob(os.path.join(files_dir, name, '*.pickle')))
+
+    return [loadPickle(*os.path.split(path)) for path in paths]
+
+
+
+@pytest.mark.parametrize('assignment', [None, {'traj_id': 'ID_AB', 'added_later': 2}])
+@pytest.mark.parametrize('node_mode', [MCMODE_PHASE1, MCMODE_PHASE2])
+def testChildReturnsTheAssignment(tmp_path, monkeypatch, node_mode, assignment):
+    """ Check that a child returns everything which the parent gave it with the work, also what a newer parent
+        adds, and that it solves the work of an older parent, which gives nothing.
+    """
+
+    node = ChildNode(tmp_path, monkeypatch, 'node1', node_mode)
+    if node_mode == MCMODE_PHASE1:
+        candidate = makeMatched([OBS_A, OBS_B, OBS_C])
+        if assignment is not None:
+            candidate = {'observations': candidate, 'assignment': dict(assignment)}
+        savePickle(candidate, os.path.join(node.home, 'files', 'candidates'), 'cand__disp_1.pickle')
+
+    else:
+        traj = makeSolution([OBS_A, OBS_B, OBS_C])
+        if assignment is not None:
+            traj.assignment = dict(assignment)
+        savePickle(traj, os.path.join(node.home, 'files', 'phase1'), makeDispatchedPhase1Name( \
+            traj.longname + '_trajectory.pickle', traj.traj_id, token='token'))
+
+    node.runPass()
+    node.stop()
+
+    trajs = listUploads(node)
+    assert [traj.traj_id for traj in trajs] == ['ID_ABC']*2
+    assert [getattr(traj, 'assignment', None) for traj in trajs] == [assignment]*2

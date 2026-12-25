@@ -3128,6 +3128,7 @@ class RMSDataHandle(object):
 
         candidate_trajectories = []
         self.loaded_cand_rebuilds = {}
+        self.loaded_cand_assignments = {}
         self.loaded_cand_files = {}
 
         # Get a list of candidates, sort them to ensure we process
@@ -3148,10 +3149,11 @@ class RMSDataHandle(object):
                 continue
             try:
                 loadedpickle = loadPickle(self.candidate_dir, fil)
-                rebuild_info = None
+                rebuild_info, assignment = None, None
                 if isinstance(loadedpickle, dict) and isinstance(loadedpickle.get('observations'), list):
                     obs_list = loadedpickle['observations']
                     rebuild_info = loadedpickle.get('rebuild')
+                    assignment = loadedpickle.get('assignment')
                 elif isinstance(loadedpickle, list):
                     obs_list = loadedpickle
                 else:
@@ -3204,6 +3206,8 @@ class RMSDataHandle(object):
                 self.loaded_cand_files[cand_idx] = fil
                 if rebuild_info is not None:
                     self.loaded_cand_rebuilds[cand_idx] = rebuild_info
+                if assignment is not None:
+                    self.loaded_cand_assignments[cand_idx] = assignment
 
             except Exception as e:
                 log.info('Candidate {} unable to be loaded, possibly not a candidate file'.format(fil))
