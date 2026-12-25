@@ -2139,6 +2139,11 @@ class TrajectoryCorrelator(object):
                     if db_rejected or superseded:
                         log.info("{} was superseded by an existing solution, discarding".format( \
                             getattr(traj, 'traj_id', '')))
+
+                        # The observations of the existing solution are left unpaired if the process was killed
+                        #   while a station was added to it, so they would be solved again in every pass
+                        if matched_obs and hasattr(self.dh, 'pairUsedObservations'):
+                            self.dh.pairUsedObservations(matched_obs, traj.jdt_ref)
                         return False
 
                 # A solution bound to the Earth is queued for the geocentric pipeline before the previous
