@@ -2218,6 +2218,61 @@ def changedConstants(const, const_ref):
 
 
 
+def setEventAtmosphere(const, traj, keep_polynomial=False):
+    """ Calculate the atmosphere density of an event down to the bottom observed height, limited to 14 km, and
+        set it in the constants.
+
+    Arguments:
+        const: [Constants object] Constants, changed in place.
+        traj: [Trajectory object] Trajectory of the event.
+
+    Keyword arguments:
+        keep_polynomial: [bool] Keep the density polynomial if the constants use it. False by default.
+
+    Return:
+        (dens_fit_ht_beg, dens_fit_ht_end, atm_info):
+            - dens_fit_ht_beg: [float] Highest height of the fit of the density polynomial (m).
+            - dens_fit_ht_end: [float] Lowest height of the fit of the density polynomial (m).
+            - atm_info: [dict] Model and inputs of the density table, see atmDensityTableInfo().
+    """
+
+    # Determine the height range for fitting the density
+    dens_fit_ht_beg = const.h_init
+    dens_fit_ht_end = max(traj.rend_ele - 5000, 14000)
+
+    # Take mean meteor lat/lon as reference for the atmosphere model
+    lat_mean = np.mean([traj.rbeg_lat, traj.rend_lat])
+    lon_mean = meanAngle([traj.rbeg_lon, traj.rend_lon])
+
+    dens_co = fitAtmPoly(lat_mean, lon_mean, dens_fit_ht_end, dens_fit_ht_beg, traj.jdt_ref)
+
+    # Tabulate the density over the whole simulation, also above the beginning and below the end
+    ht_max = max(ATM_TABLE_HT_MAX, dens_fit_ht_beg)
+    const.atm_table_ht, const.atm_table_log10_rho = getAtmDensityTable(lat_mean, lon_mean, ATM_TABLE_HT_MIN, \
+        ht_max, traj.jdt_ref)
+    atm_info = atmDensityTableInfo(lat_mean, lon_mean, traj.jdt_ref, height_max=ht_max)
+    const.atm_density_info = atm_info
+
+    if keep_polynomial and (const.atm_density_model == 'polynomial'):
+
+        const.dens_co = np.array(const.dens_co)
+        const.atm_density_info = None
+        print("Using the atmosphere density polynomial saved in the constants file, give --refitatm to " \
+            "refit it from the MSIS model.")
+
+    else:
+        const.dens_co = dens_co
+
+        print("Atmospheric mass density fit for the range of heights: {:.2f} - {:.2f} km".format( \
+            dens_fit_ht_end/1000, dens_fit_ht_beg/1000))
+
+    # Print the atmosphere the simulation uses
+    print(atmDensityDescription(const))
+
+    return dens_fit_ht_beg, dens_fit_ht_end, atm_info
+
+
+
 def savedFitWarnings(const, atm_info_event):
     """ Describe why a saved fit may not belong to the given trajectory or may give another simulation.
 
@@ -3905,72 +3960,17 @@ class MetSimGUI(QMainWindow):
 
 
     def setAtmosphereDensity(self, keep_polynomial=False):
-        """ Calculate the atmosphere density of this event down to the bottom observed height, limited to
-            14 km.
+        """ Calculate the atmosphere density of this event.
 
         Keyword arguments:
             keep_polynomial: [bool] Keep the density polynomial if the constants use it. False by default.
         """
 
-        # Determine the height range for fitting the density
-        self.dens_fit_ht_beg = self.const.h_init
-        self.dens_fit_ht_end = self.traj.rend_ele - 5000
-        if self.dens_fit_ht_end < 14000:
-            self.dens_fit_ht_end = 14000
-
-        # Fit the polynomial of the density and tabulate the density
-        dens_co, atm_table, atm_info = self.fitAtmosphereDensity(self.dens_fit_ht_beg, self.dens_fit_ht_end)
-        self.const.atm_table_ht, self.const.atm_table_log10_rho = atm_table
-        self.const.atm_density_info = atm_info
-        self.atm_info_event = atm_info
-
-        if keep_polynomial and (self.const.atm_density_model == 'polynomial'):
-
-            self.const.dens_co = np.array(self.const.dens_co)
-            self.const.atm_density_info = None
-            print("Using the atmosphere density polynomial saved in the constants file, give --refitatm to " \
-                "refit it from the MSIS model.")
-
-        else:
-            self.const.dens_co = dens_co
-
-            print("Atmospheric mass density fit for the range of heights: {:.2f} - {:.2f} km".format(\
-                self.dens_fit_ht_end/1000, self.dens_fit_ht_beg/1000))
-
-        # Print the atmosphere the simulation uses
-        print(atmDensityDescription(self.const))
+        self.dens_fit_ht_beg, self.dens_fit_ht_end, self.atm_info_event = setEventAtmosphere(self.const, \
+            self.traj, keep_polynomial=keep_polynomial)
 
 
 
-    def fitAtmosphereDensity(self, dens_fit_ht_beg, dens_fit_ht_end):
-        """ Fit the atmosphere density coefficients and tabulate the density for the given day and location.
-        
-        Arguments:
-            dens_fit_ht_beg: [float] Begin height (top) for which the fit is valid (meters).
-            dens_fit_ht_end: [float] End height - bottom (meters).
-
-        Return:
-            (dens_co, atm_table, atm_info):
-                - dens_co: [list] Polynomial coefficients over the fit range, see fitAtmPoly().
-                - atm_table: [tuple] Heights and log10 of the densities of the table over the whole
-                    simulation, see getAtmDensityTable().
-                - atm_info: [dict] Model and inputs of the table, see atmDensityTableInfo().
-
-        """
-
-        # Take mean meteor lat/lon as reference for the atmosphere model
-        lat_mean = np.mean([self.traj.rbeg_lat, self.traj.rend_lat])
-        lon_mean = meanAngle([self.traj.rbeg_lon, self.traj.rend_lon])
-
-        dens_co = fitAtmPoly(lat_mean, lon_mean, dens_fit_ht_end, dens_fit_ht_beg, self.traj.jdt_ref)
-
-        # Tabulate the density over the whole simulation, also above the beginning and below the end
-        ht_max = max(ATM_TABLE_HT_MAX, dens_fit_ht_beg)
-        atm_table = getAtmDensityTable(lat_mean, lon_mean, ATM_TABLE_HT_MIN, ht_max, self.traj.jdt_ref)
-        atm_info = atmDensityTableInfo(lat_mean, lon_mean, self.traj.jdt_ref, height_max=ht_max)
-
-        return dens_co, atm_table, atm_info
-    
     def computeSimZenithAngle(self):
         """ Compute the zenith angle at the beginning of the simulation, taking Earth's curvature into 
         account.
