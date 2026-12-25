@@ -347,6 +347,65 @@ def testStartWhichDoesNotCoverAllPoints():
 
 
 
+def testKillSpeedDoesNotChangeTheFit():
+    """ Check that a good manual fit is not made worse to get a simulation above v_kill at the last point, and
+        that a fit which is held back by v_kill says so.
+    """
+
+    # The manual fit has the true values, but is slower than v_kill at the last point
+    problem = faintProblem(dict(v_kill=23000.0))
+    assert problem.residuals() is None
+    result = quickFit(problem)
+    assert (result.status, result.improved, result.values) == ('no start', False, problem.start_values)
+    assert "because of v_kill" in result.message
+    assert "Lower v_kill to 1.0 km/s and fit again." in result.message
+
+    # The larger mass is fast enough at the last point, but the most likely one is not
+    start = dict(m_init=2.6e-5, v_kill=23000.0)
+    result = quickFit(faintProblem(start))
+    assert (result.status, result.improved) == ('finished', True)
+    assert "More likely values were not used" in result.message
+    assert "Lower v_kill to 1.0 km/s and fit again." in result.message
+
+    # Follow the advice
+    result_lower = quickFit(faintProblem(dict(start, v_kill=1000.0)))
+    assert result_lower.log_likelihood > result.log_likelihood + 10
+    assert result_lower.values['m_init'] == pytest.approx(FAINT['m_init'], rel=0.03)
+    assert "v_kill" not in result_lower.message
+
+
+
+def testMagnitudesWhichAreNotMeasured():
+    """ Check that a light curve which is far from every simulation does not change the fit of the lag, and
+        that there is a warning.
+    """
+
+    light_curves, lengths, height_ref = observeMeteor(FIREBALL, -1.0)
+    for number, points in enumerate(light_curves):
+        points.abs_mag_data = 6.5 + 0.001*np.sin(np.arange(len(points.time_data)) + number)
+
+    const = makeConstants(dict(FIREBALL, m_init=7.0, v_init=18150.0))
+    results = [quickFit(makeFitProblem(const, light_curves, lengths, height_ref, \
+        fit_params=['m_init', 'v_init'], fit_data=fit_data)) for fit_data in (None, ('lag', ))]
+
+    assert results[0].improved
+    assert results[0].rms_lag < 1.02*results[1].rms_lag < 1.1*LENGTH_NOISE
+    assert "The light curve is far from the simulation" in results[0].message
+    assert "far from" not in results[1].message
+
+
+
+def testNoiseOfAFewLagPoints():
+    """ Check that the noise is not computed from fewer points than are needed for it. """
+
+    problem = simulatedProblem(FIREBALL, {}, ['m_init', 'v_init'], faintest_magnitude=-1.0, \
+        height_window=(50000.0, 51000.0))
+
+    assert 2 < len(problem.obs.length) < 10
+    assert problem.start_values['noise_lag'] == pytest.approx(40.0)
+
+
+
 def testStartValuesAreKeptIfNothingIsBetter():
     """ Check that a fit which starts from the best values returns exactly these values and says so. """
 
@@ -465,6 +524,35 @@ def testFitWithAPool():
 
 
 
+@pytest.mark.skipif(not hasattr(signal, 'SIGKILL'), reason="the main process is ended with a signal")
+def testProcessesEndWithTheMainProcess():
+    """ Check that the processes of the pool end if the main process is killed. """
+
+    code = "import os, signal\nfrom wmpl.Dynesty.QuickFit import makeFitPool\n" \
+        "if __name__ == '__main__':\n" \
+        "    pool = makeFitPool(2)\n" \
+        "    list(pool.map(abs, range(8)))\n" \
+        "    print('PIDS', *pool._processes, flush=True)\n" \
+        "    os.kill(os.getpid(), signal.SIGKILL)"
+    output = subprocess.run([sys.executable, '-c', code], stdout=subprocess.PIPE, universal_newlines=True, \
+        timeout=120)
+    pids = [int(pid) for pid in output.stdout.split("PIDS")[1].split()]
+    assert len(pids) > 0
+
+    # Wait for the processes to end
+    time_start = time.time()
+    while pids and (time.time() - time_start < 20):
+        time.sleep(0.1)
+        for pid in list(pids):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pids.remove(pid)
+
+    assert pids == []
+
+
+
 def testFrameRatesOfTheOptions():
     """ Check that the frame rates are given to all files of a station. """
 
@@ -501,6 +589,16 @@ def testCommandLine(qtApp, tmp_path):
     assert [output.returncode for output in outputs] == [0, 0], outputs[0].stdout + outputs[1].stdout
     assert "The log-likelihood has improved" in outputs[0].stdout
     assert "not converged after 12 simulations" in outputs[1].stdout
+    assert "Frames per second of the light curves: 01G 30" in outputs[0].stdout
+
+    # A file which is not a fit is refused
+    other_path = str(tmp_path/"other.txt")
+    with open(other_path, 'w') as f:
+        f.write('{"a": 1}')
+    output = subprocess.run(command[:6] + ['--metsim_json', other_path], stdout=subprocess.PIPE, \
+        stderr=subprocess.STDOUT, universal_newlines=True)
+    assert output.returncode == 1
+    assert "is not a fit saved by the MetSim GUI" in output.stdout
 
     # The manual fit is not changed, and no file is replaced
     with open(json_path) as f:

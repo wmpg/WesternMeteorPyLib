@@ -506,6 +506,33 @@ def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False
 
 
 
+def loadManualFitFile(metsim_json):
+    """ Load a manual fit saved by the MetSim GUI.
+
+    Arguments:
+        metsim_json: [str] Path to the JSON file.
+
+    Return:
+        const, const_json: [tuple] Constants of the fit, and the content of the file (dictionary).
+    """
+
+    if not os.path.isfile(metsim_json):
+        raise FitPriorsError("The MetSim file {:s} was not found".format(metsim_json))
+
+    # Check that it is the file of a fit, as the values which are not in it would be the default ones
+    try:
+        const, const_json = loadConstants(metsim_json)
+    except (ValueError, TypeError) as e:
+        raise FitPriorsError("{:s} could not be read as a MetSim fit: {}".format(metsim_json, e))
+
+    const_values = const_json.get('const', const_json)
+    if any([name not in const_values for name in ('m_init', 'v_init', 'rho', 'sigma')]):
+        raise FitPriorsError("{:s} is not a fit saved by the MetSim GUI".format(metsim_json))
+
+    return const, const_json
+
+
+
 def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False, rel_noise=False, \
     mag_offset=None, final_mass=None, final_mass_min=None, final_mass_error=None):
     """ Write the prior and the extraprior file from a manual MetSim fit.
@@ -534,18 +561,7 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False
             has no fragmentation, so that no other one is used.
     """
 
-    if not os.path.isfile(metsim_json):
-        raise FitPriorsError("The MetSim file {:s} was not found".format(metsim_json))
-
-    # Check that it is the file of a fit, as the values which are not in it would be the default ones
-    try:
-        const, const_json = loadConstants(metsim_json)
-    except (ValueError, TypeError) as e:
-        raise FitPriorsError("{:s} could not be read as a MetSim fit: {}".format(metsim_json, e))
-
-    const_values = const_json.get('const', const_json)
-    if any([name not in const_values for name in ('m_init', 'v_init', 'rho', 'sigma')]):
-        raise FitPriorsError("{:s} is not a fit saved by the MetSim GUI".format(metsim_json))
+    const, _ = loadManualFitFile(metsim_json)
 
     if const.atm_density_model == 'polynomial':
         print("NOTE: The run uses the tabulated atmosphere of the observations and not the polynomial one " \

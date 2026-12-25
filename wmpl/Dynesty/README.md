@@ -158,7 +158,7 @@ Log-likelihood                      -4762        -3995
 | `--lc`, `--ecsv`, `--met` | Additional observations, as in the MetSim GUI. Give the same ones as for the manual fit. |
 | `--fit_data` | `lum`, `lag` or both (the default). |
 | `--height_window` | Lowest and highest height of the fitted points (km). |
-| `--fps` | Frames per second of the stations, e.g. `XX0001:30`. The simulated light is averaged over the frames. By default the rate is computed from the times of the points, so it **has to be given if only every n-th frame was measured**. |
+| `--fps` | Frames per second of the stations, e.g. `XX0001:30`. The simulated light is averaged over the frames. By default the rate is computed from the times of the points, so it **has to be given if only every n-th frame was measured**. The used rates are printed at the start, so check them. |
 | `--rel_noise` | Fit also a [noise relative to the luminosity](#relative-noise-of-the-light-curve). This is the default if the light curve covers more than 4 magnitudes. |
 | `--pick_pos` | Pick position in the frame, 0.5 (the center) by default, which is different from the nested sampling. |
 | `--notimeoffset` | Fixes the simulation to the time of the first lag point. |
@@ -167,10 +167,13 @@ Log-likelihood                      -4762        -3995
 
 **What you should know:**
 * **Fit few parameters at a time.** Mass and speed take about 20 simulations, five parameters about 60, and the heights of all entries of a fireball 100 to 500. A fit of all parameters rarely tells which of them matter.
-* **It cannot get worse.** The manual fit is only replaced by values with a higher likelihood. If the likelihood improves by less than the number of fitted parameters, there is a note that the points hardly support the change.
+* **The likelihood cannot get worse.** The manual fit is only replaced by values with a higher likelihood of the light curve and the lag together, so one of them can fit less well than before. If the likelihood improves by less than the number of fitted parameters, there is a note that the points hardly support the change.
+* **There can be a better fit which was not found**, and nothing tells you. This happens mostly if the heights of several entries are far off. Run the quick fit again from its result or from another manual fit, and see if it ends at the same values.
 * **Parameters at the limit** of their range are marked in the table. The best value can then be outside of the range. Run the quick fit again from the new file, as the ranges are always around its values. This often happens with heights, which can only be moved to the middle between two entries.
 * **Stop it with Ctrl+C.** The best values so far are kept.
-* **The simulation has to cover all points.** If the one of the manual fit is too short, values are searched with which it is long enough. If there are none, the fit does not start and prints the reason, e.g. that `h_kill` or `v_kill` ends the simulation too early. Change them in the GUI, or leave out the last points with `--height_window`.
+* **The simulation has to cover all points.** If the one of the manual fit is too short, values are searched with which it is long enough. If there are none, the fit does not start and prints the reason.
+* **`h_kill` and `v_kill` have to be low enough.** They end the simulation, so with a `v_kill` of 3 km/s a meteor which was observed down to 2.5 km/s cannot be fitted. The fit does not change the mass and the speed to get around this, but tells you to which value to lower them. There is also a message if they keep a fit from getting better.
+* **The magnitudes have to be measured.** Trajectory files of cameras without photometry often have a constant magnitude, e.g. +6.5. There is a warning if the light curve is far from every simulation. Use another light curve with `--lc` then, or fit only the lag with `--fit_data lag`.
 * Look at the result in the GUI before you use it. A good fit with unphysical values usually means that a fixed parameter is wrong, or that an entry is missing.
 
 **How it works:** the likelihood is [the one of the nested sampling](#how-the-simulation-is-compared-with-the-observations), without the priors. The noise of the light curve and of the lag is set to its most likely value for every simulation, which needs no additional simulations. All parameters are moved together with least-squares steps, for which the derivatives are computed from simulations with changes of 2% of the range, as smaller changes are lost in the small jumps of the simulated light curve. Five steps of different lengths are tried at the same time and the best one is kept. As a fragment often fits at several heights, every fitted entry is also tried every 400 m over its whole range, from the highest entry to the lowest.

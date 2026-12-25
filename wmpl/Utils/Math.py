@@ -1552,8 +1552,8 @@ def scaleByNoise(values, noise, noise_rel):
 
 
 def boundedLeastSquaresStep(jacobian, residuals, step_min, step_max, damping=1e-3):
-    """ Compute the step of the parameters which minimizes the sum of the squared residuals inside of a box, if
-        the residuals change linearly with the parameters (Gauss-Newton step).
+    """ Compute the step of the parameters which minimizes the sum of the squared residuals inside of a box,
+        if the residuals change linearly with the parameters (Gauss-Newton step).
 
     Arguments:
         jacobian: [ndarray] Derivatives of the residuals (rows) by the parameters (columns).
@@ -1563,9 +1563,9 @@ def boundedLeastSquaresStep(jacobian, residuals, step_min, step_max, damping=1e-
             is not changed.
 
     Keyword arguments:
-        damping: [float] Damping of the step (Levenberg-Marquardt), relative to the largest norm of the columns
-            of the Jacobian. 1e-3 by default. It keeps the parameters which do not change the residuals at
-            their values.
+        damping: [float] Damping of the step (Levenberg-Marquardt), relative to the largest norm of the
+            columns of the Jacobian. 1e-3 by default. It keeps the parameters which do not change the
+            residuals at their values.
 
     Return:
         [ndarray] Step of every parameter.

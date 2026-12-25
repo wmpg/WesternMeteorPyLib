@@ -50,6 +50,9 @@ USG_V_KILL = 3000.0
 # Noise of the lag if there are too few points to compute it (m)
 DEFAULT_NOISE_LAG = 40.0
 
+# Smallest number of points from which the noise of the lag is computed
+MIN_POINTS_NOISE_LAG = 10
+
 
 class NoLightCurveError(ValueError):
     """ The trajectory has no light curve which can be used. """
@@ -472,7 +475,7 @@ class ObservationData:
         frame_rates = dict(frame_rates or {})
         for key, fps in frame_rates.items():
             if key not in keys:
-                raise ValueError("There are no points of the station {} to use the frame rate for".format(key))
+                raise ValueError("There are no points of the station {} for its frame rate".format(key))
             if not (np.isfinite(fps) and (fps > 0)):
                 raise ValueError("The frame rate of the station {} is not above zero".format(key))
 
@@ -580,8 +583,8 @@ class ObservationData:
             moved = time_diffs > 0
             obs.velocities[indices[1:][moved]] = np.diff(obs.length[indices])[moved]/time_diffs[moved]
 
-        # Use the usual noise if there are too few points
-        obs.noise_lag = obs.fitLagNoise() if len(order) > 2 else np.nan
+        # Use the usual noise if there are too few points for the curve which is fitted to find it
+        obs.noise_lag = obs.fitLagNoise() if len(order) >= MIN_POINTS_NOISE_LAG else np.nan
         if len(order) and (not obs.noise_lag > 0):
             obs.noise_lag = DEFAULT_NOISE_LAG
 
