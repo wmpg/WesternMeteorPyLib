@@ -453,6 +453,7 @@ def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False
         print("NOTE: erosion_rho_change is fixed, as it is lower than rho in the manual fit. To fit it, do " \
             "not fit rho.")
         main_ranges.pop('erosion_rho_change')
+        chosen_ranges.pop('erosion_rho_change', None)
 
     prior_lines = []
     for all_ranges in (MAIN_RANGES, EROSION_RANGES, EROSION_CHANGE_RANGES, DISRUPTION_RANGES):

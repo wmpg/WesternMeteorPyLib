@@ -483,6 +483,13 @@ def testChosenRanges(qtApp, tmp_path):
             expected, rtol=1e-12)
         assert abs(zenith_angle - expected) > 1e-4
 
+    # The second density is fixed if it is lower than the first one, also if both ranges are given
+    gui.const.erosion_rho_change = 1000.0
+    problem = problemOfTheGUI(gui, fit_params=fit_params, ranges=dict(ranges, \
+        erosion_rho_change=(500.0, 1500.0)))
+    assert ('rho' in problem.start_values) and ('erosion_rho_change' not in problem.start_values)
+    assert problem.fixed_values['erosion_rho_change'] == 1000.0
+
     for name, limits, message in (('rho', (2000.0, 3000.0), "does not include"), \
         ('rho', (3000.0, 1000.0), "is empty"), ('density', (1.0, 2.0), "no parameters density")):
 
