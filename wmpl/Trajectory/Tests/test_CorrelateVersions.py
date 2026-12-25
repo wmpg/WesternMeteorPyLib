@@ -36,6 +36,20 @@ TOKEN = 'token'
 
 
 
+def setDatabaseValues(traj):
+    """ Set the values of a light solution which are written to the database.
+
+    Arguments:
+        traj: [object] The trajectory, with its reference Julian date.
+    """
+
+    traj.state_vect_mini, traj.radiant_eci_mini = np.array([0.0, 0.0, 6471000.0]), np.array([0.0, 0.0, 1.0])
+    traj.v_init, traj.v_avg, traj.v0z, traj.gravity_factor = 30000.0, 29000.0, -20000.0, 1.0
+    traj.rbeg_lat, traj.rbeg_lon, traj.rbeg_jd = 0.7, -1.4, traj.jdt_ref
+    traj.rend_lat, traj.rend_lon, traj.rend_jd = 0.7, -1.4, traj.jdt_ref
+
+
+
 def makeTraj(version, output_dir, phase_1_only=True):
     """ Make a light solution of the trajectory.
 
@@ -53,12 +67,7 @@ def makeTraj(version, output_dir, phase_1_only=True):
     traj = _fakeTraj('meteor', LONG_NAME, jdt_ref=JDT_REF, phase_1_only=phase_1_only)
     traj.traj_version = version
     traj.assignment_token = TOKEN
-
-    # Values which are written to the database
-    traj.state_vect_mini, traj.radiant_eci_mini = np.array([0.0, 0.0, 6471000.0]), np.array([0.0, 0.0, 1.0])
-    traj.v_init, traj.v_avg, traj.v0z, traj.gravity_factor = 30000.0, 29000.0, -20000.0, 1.0
-    traj.rbeg_lat, traj.rbeg_lon, traj.rbeg_jd = 0.7, -1.4, JDT_REF
-    traj.rend_lat, traj.rend_lon, traj.rend_jd = 0.7, -1.4, JDT_REF
+    setDatabaseValues(traj)
     traj.output_dir = os.path.join(output_dir, TRAJ_DIR)
     traj.traj_file_path = os.path.join(traj.output_dir, PICKLE_NAME)
 

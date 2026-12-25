@@ -15,7 +15,7 @@ from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator, TrajectoryCons
 from wmpl.Trajectory.GeocentricCorrelate import queueItems
 from wmpl.Trajectory.Tests.test_CorrelateDistributed import _addTrajRow, _makeParent
 from wmpl.Trajectory.Tests.test_CorrelateGeocentricRouting import JDT_REF, LONGNAME, _boundTraj, \
-    _closeDatabases, _keepFileName, _matched
+    _closeDatabases, _keepFileName, _matched, _recordSaving
 from wmpl.Utils.Pickling import savePickle
 
 
@@ -68,7 +68,7 @@ def _simpleStageHandle(base_dir):
 
     saved = []
     failed = []
-    dh.saveTrajectoryResults = lambda traj, *args, **kwargs: saved.append(traj.traj_id)
+    _recordSaving(dh, saved)
     dh.publishPhase1Input = lambda traj, *args, **kwargs: saved.append(traj.traj_id + '_phase1')
 
     def _addTrajectory(traj, failed_jdt_ref=None, verbose=False):

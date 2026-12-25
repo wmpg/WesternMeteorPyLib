@@ -72,6 +72,26 @@ def _matched(obs_ids):
 
 
 
+def _recordSaving(dh, saved):
+    """ Record the saved trajectories, and write only the trajectory of a solution which is being published.
+
+    Arguments:
+        dh: [RMSDataHandle] The data handle.
+        saved: [list] IDs of the saved trajectories, which are added to it.
+    """
+
+    def saveTrajectoryResults(traj, *args, **kwargs):
+        """ Take the place of the method of the data handle. """
+
+        saved.append(traj.traj_id)
+        if getattr(dh, 'publication', None) is not None:
+            savePickle(traj, dh.getStagedDir(dh.publication[1]), traj.file_name + '_trajectory.pickle')
+
+
+    dh.saveTrajectoryResults = saveTrajectoryResults
+
+
+
 def _closeDatabases(dh):
     """ Close the databases of a data handle. """
 
@@ -106,7 +126,7 @@ def testSimpleStageQueuesBoundObjectAndPairsItsObservations(tmp_path):
     dh.geocentric_dir = os.path.join(dh.output_dir, 'geocentric')
 
     saved = []
-    dh.saveTrajectoryResults = lambda traj, *args, **kwargs: saved.append(traj.traj_id)
+    _recordSaving(dh, saved)
     dh.addTrajectory = lambda traj, *args, **kwargs: None
     dh.publishPhase1Input = lambda *args, **kwargs: None
 
@@ -154,7 +174,7 @@ def testRoutingOffKeepsTheOldHandling(tmp_path):
             dh.geocentric_dir = None
 
         saved = []
-        dh.saveTrajectoryResults = lambda traj, *args, **kwargs: saved.append(traj.traj_id)
+        _recordSaving(dh, saved)
         dh.addTrajectory = lambda traj, *args, **kwargs: None
         dh.publishPhase1Input = lambda *args, **kwargs: None
 
