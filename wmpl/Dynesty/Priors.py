@@ -2,6 +2,7 @@
 
 from __future__ import print_function, division, absolute_import
 
+import io
 from collections import defaultdict
 
 import numpy as np
@@ -37,6 +38,43 @@ def faintestLuminosity(luminosity):
     luminosity = luminosity[luminosity > 0]
 
     return float(np.min(luminosity)) if len(luminosity) else np.nan
+
+
+
+def lightCurveHeights(object_meteor):
+    """ Find the heights at the beginning, the end and the peak of the light curve.
+
+    Arguments:
+        object_meteor: [object] Meteor object containing observational data.
+
+    Return:
+        h_beg, h_end, h_peak: [tuple of float] Highest height, lowest height and height of the brightest
+            point (m), NaN if there is no light curve.
+    """
+
+    height_lum = object_meteor.height_lum
+    if len(height_lum) == 0:
+        return np.nan, np.nan, np.nan
+
+    return float(np.max(height_lum)), float(np.min(height_lum)), \
+        float(height_lum[np.argmax(object_meteor.luminosity)])
+
+
+
+def openPriorFile(prior):
+    """ Open a prior or an extraprior file, which can also be given by its lines.
+
+    Arguments:
+        prior: [str or list of str] Path to the file, or its lines.
+
+    Return:
+        [file object] The open file.
+    """
+
+    if isinstance(prior, list):
+        return io.StringIO("\n".join(prior))
+
+    return open(prior, 'r')
 
 
 
@@ -86,7 +124,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         object_meteor: [object] Meteor object containing observational data.
 
     Keyword arguments:
-        file_path: [str] Path to the prior file. Empty string by default.
+        file_path: [str or list of str] Path to the prior file, or its lines. Empty string by default.
         user_inputs: [dict] Dictionary of user override values. None by default.
 
     Return:
@@ -99,10 +137,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
     user_inputs = {} if user_inputs is None else dict(user_inputs)
 
     # Heights (compute defaults from object if not provided)
-    # for typical meteors: begin ~ max(height), end ~ min(height)
-    h_beg_default  = float(np.max(object_meteor.height_lum))
-    h_end_default  = float(np.min(object_meteor.height_lum))
-    h_peak_default = float(object_meteor.height_lum[np.argmax(object_meteor.luminosity)])
+    h_beg_default, h_end_default, h_peak_default = lightCurveHeights(object_meteor)
 
     h_beg  = float(user_inputs.get("h_beg",  h_beg_default))
     h_end  = float(user_inputs.get("h_end",  h_end_default))
@@ -234,7 +269,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         eval_ctx = {
             "h_beg": h_beg, "h_end": h_end, "h_peak": h_peak,
             "v_0": v_0, "m_0": m_0, "zc_0": zc_0, "n_lag0": n_lag0, "n_lum0": n_lum0,
-            "lum_max": float(np.max(object_meteor.luminosity)),
+            "lum_max": float(np.max(object_meteor.luminosity)) if len(object_meteor.luminosity) else np.nan,
             "lum_min": faintestLuminosity(object_meteor.luminosity),
             "np": np
         }
@@ -249,7 +284,7 @@ def loadPriorsAndGenerateBounds(object_meteor, file_path="", user_inputs=None):
         available_data = getattr(object_meteor, 'available_data', DEFAULT_FIT_DATA)
         unused_noise = [FIT_DATA_NOISE[data] for data in FIT_DATA_NOISE if data not in available_data]
 
-        with open(file_path, 'r') as file:
+        with openPriorFile(file_path) as file:
             for line in file:
                 line = line.strip()
                 if line.startswith('#') or not line:
@@ -332,7 +367,7 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
         bounds: [list] Existing bounds list.
         flags_dict: [dict] Existing flags dictionary.
         fixed_values: [dict] Existing fixed values dictionary.
-        file_path: [str] Path to the extra prior file.
+        file_path: [str or list of str] Path to the extra prior file, or its lines.
 
     Keyword arguments:
         user_inputs: [dict] Dictionary of user override values. None by default.
@@ -347,10 +382,8 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
     # optional user overrides
     user_inputs = {} if user_inputs is None else dict(user_inputs)
 
-    # Heights (begin ~ max(height), end ~ min(height), peak ~ max luminosity)
-    h_beg_default  = float(np.max(object_meteor.height_lum))
-    h_end_default  = float(np.min(object_meteor.height_lum))
-    h_peak_default = float(object_meteor.height_lum[np.argmax(object_meteor.luminosity)])
+    # Heights (compute defaults from object if not provided)
+    h_beg_default, h_end_default, h_peak_default = lightCurveHeights(object_meteor)
 
     h_beg  = float(user_inputs.get("h_beg",  h_beg_default))
     h_end  = float(user_inputs.get("h_end",  h_end_default))
@@ -426,7 +459,7 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
         "h_beg": h_beg, "h_end": h_end, "h_peak": h_peak,
         "flare_start_init": flare_start_init, "flare_start_end": flare_start_end,
         "v_0": v_0, "m_0": m_0, "zc_0": zc_0, "n_lag0": n_lag0, "n_lum0": n_lum0,
-        "lum_max": float(np.max(object_meteor.luminosity)),
+        "lum_max": float(np.max(object_meteor.luminosity)) if len(object_meteor.luminosity) else np.nan,
         "lum_min": faintestLuminosity(object_meteor.luminosity),
         "np": np
     }
@@ -520,7 +553,7 @@ def appendExtraPriorsToBounds(object_meteor, bounds, flags_dict, fixed_values, f
 
         current_defined_vars.clear()
 
-    with open(file_path, 'r') as file:
+    with openPriorFile(file_path) as file:
         for line in file:
             line = line.strip()
             if line.startswith('#') or not line:
@@ -706,6 +739,10 @@ def findStrongestFlare(height, magnitude, preflare_points=-1, sigma_threshold=3)
         max_height: [float] Maximum height of the strongest flare onset range.
 
     """
+
+    # There are no flares without a light curve
+    if len(height) == 0:
+        return np.nan, np.nan
 
     def parabola(x, a, b, c):
         return a*x**2 + b*x + c

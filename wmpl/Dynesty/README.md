@@ -51,6 +51,7 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 | `Cameras.py` | `.camera` files, which choose the stations and their settings |
 | `Priors.py` | `.prior` and `.extraprior` files, prior transform |
 | `FitPriors.py` | Prior files made from a manual MetSim fit |
+| `FitProblem.py` | Observations, priors and start values of a fit made from the MetSim GUI |
 | `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
 | `Nautilus.py` | Run and results of the nautilus sampler |
 | `Results.py` | Results restored from the backup file |

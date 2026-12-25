@@ -9,7 +9,7 @@ from collections import defaultdict
 import numpy as np
 
 from wmpl.Dynesty.Priors import FINAL_MASS_PARAMETERS
-from wmpl.MetSim.GUI import loadConstants
+from wmpl.MetSim.GUI import copyConstants, loadConstants
 from wmpl.MetSim.MetSimErosion import constantsToInertial
 
 
@@ -145,6 +145,63 @@ def priorRange(value, value_range):
 
 
 
+def chosenRange(name, value, limits, value_range):
+    """ Check the range which was chosen for a parameter.
+
+    Arguments:
+        name: [str] Name of the parameter.
+        value: [float] Value of the manual fit.
+        limits: [tuple of float] Lowest and highest value.
+        value_range: [tuple] Range which is used if none is chosen, see MAIN_RANGES.
+
+    Return:
+        range_min, range_max, flag: [tuple] Limits of the range and the flag of the prior file. The logarithm
+            is used for the same parameters as without a chosen range, unless the range begins at zero.
+    """
+
+    range_min, range_max = limits
+    if not (range_min < range_max):
+        raise FitPriorsError("The range of {:s} from {:g} to {:g} is empty".format(name, range_min, \
+            range_max))
+
+    if not (range_min <= value <= range_max):
+        raise FitPriorsError("The range of {:s} from {:g} to {:g} does not include its value {:g}".format( \
+            name, range_min, range_max, value))
+
+    return range_min, range_max, 'log' if (value_range[0] == 'factor') and (range_min > 0) else ""
+
+
+
+def inertialRanges(const, ranges):
+    """ Convert the chosen ranges of the speed and the zenith angle to the inertial frame.
+
+    Arguments:
+        const: [Constants object] Constants of the manual fit relative to the ground, with their v_rotation.
+        ranges: [dict] Lowest and highest value of the parameters, by their name.
+
+    Return:
+        [dict] The ranges with the converted speed and zenith angle.
+    """
+
+    ranges = dict(ranges)
+    for name in ('v_init', 'zenith_angle'):
+
+        if name not in ranges:
+            continue
+
+        # Take the zenith angles at the speed of the manual fit
+        limits = []
+        for limit in ranges[name]:
+            const_limit = copy.copy(const)
+            setattr(const_limit, name, limit)
+            limits.append(getattr(constantsToInertial(const_limit), name))
+
+        ranges[name] = tuple(limits)
+
+    return ranges
+
+
+
 def fixedPriorLine(name, value):
     """ Write the line of the prior file for a fixed parameter.
 
@@ -192,6 +249,55 @@ def fragmentationHeightRanges(entries):
         height_ranges.append(('width', size, limit_min, limit_max))
 
     return height_ranges
+
+
+
+def fragmentationEntryNames(entries):
+    """ Name the fragmentation entries by their type and their number, as they are when the file with the
+        priors is read.
+
+    Arguments:
+        entries: [list] Fragmentation entries.
+
+    Return:
+        [list of str] Names, e.g. EF0.
+    """
+
+    entry_names = []
+    entry_count = defaultdict(int)
+    for entry in entries:
+        entry_names.append("{:s}{:d}".format(entry.frag_type, entry_count[entry.frag_type]))
+        entry_count[entry.frag_type] += 1
+
+    return entry_names
+
+
+
+def tiedParameters(const):
+    """ Find the parameters which are kept equal to another one, as they are equal in the manual fit. These
+        are the ones in TIED_PARAMETERS, and the heights of the fragmentation entries at the same height,
+        which are applied in their order.
+
+    Arguments:
+        const: [Constants object] Constants of the manual fit.
+
+    Return:
+        [dict] Name of the other parameter for every such parameter, e.g. {'height_EF1': 'height_EF0'}.
+    """
+
+    tied = {name: tied_name for name, tied_name in TIED_PARAMETERS.items() \
+        if getattr(const, name) == getattr(const, tied_name)}
+
+    first_heights = {}
+    for entry, entry_name in zip(const.fragmentation_entries, \
+        fragmentationEntryNames(const.fragmentation_entries)):
+
+        height_name = "height_{:s}".format(entry_name)
+        first_name = first_heights.setdefault((entry.height, entry.upward_only), height_name)
+        if first_name != height_name:
+            tied[height_name] = first_name
+
+    return tied
 
 
 
@@ -260,7 +366,7 @@ def isChosen(name, entry_name, fit_params):
 
 
 
-def priorsFromConstants(const, fit_params=None):
+def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False, rel_noise=False):
     """ Write the priors around the values of a manual MetSim fit. The parameters which are not sampled are
         fixed to the manual fit.
 
@@ -273,6 +379,12 @@ def priorsFromConstants(const, fit_params=None):
             fragmentation entry for all its parameters (e.g. EF0). None by default, which samples all
             parameters except for the zenith angle, the drag coefficient of the main fragment and the density
             of the grains.
+        ranges: [dict] Lowest and highest value of the parameters, by the same names and in the units of the
+            constants, e.g. {'rho': (2000, 4000)}. None by default, which uses the ranges around the values of
+            the manual fit. Parameters which are not sampled can be included.
+        keep_settings: [bool] Keep all settings of the manual fit, so that the simulation with its values is
+            the same. False by default, when the simulation continues to low speeds.
+        rel_noise: [bool] Sample also a noise relative to the luminosity. False by default.
 
     Return:
         prior_lines, extraprior_lines, sampled: [tuple] Lists of the lines of the prior and the extraprior
@@ -280,27 +392,48 @@ def priorsFromConstants(const, fit_params=None):
     """
 
     # The priors are inertial, as the speed of the trajectory
-    const = constantsToInertial(copy.deepcopy(const))
+    chosen_ranges = inertialRanges(const, ranges or {})
+    const = constantsToInertial(copyConstants(const))
+    if not const.fragmentation_on:
+        const.fragmentation_entries = []
 
-    # Simulate to low speeds, so that the simulation does not end before the last observed point
-    const.v_kill = min(const.v_kill, V_KILL_MAX)
+    tied_parameters = tiedParameters(const)
+    main_ranges = mainRanges(const)
+
+    if not keep_settings:
+
+        # Simulate to low speeds, so that the simulation does not end before the last observed point
+        const.v_kill = min(const.v_kill, V_KILL_MAX)
+
+        # Move a change which is not used to the ground, so that it does not undo the sampled parameters
+        if not hasErosionChange(const):
+            const.erosion_height_change = 1
+
+        # Only tie the parameters which are used
+        tied_parameters = {name: tied_name for name, tied_name in tied_parameters.items() \
+            if (name in main_ranges) or (name not in TIED_PARAMETERS)}
 
     sampled = {}
     available = []
 
-    def _priorLine(name, value, value_range, entry_name="", tied_name=None):
+    def _priorLine(name, value, value_range, entry_name=""):
 
         full_name = "{:s}_{:s}".format(name, entry_name) if entry_name else name
-        tied = (tied_name is not None) and (full_name not in (fit_params or []))
+        tied = (full_name in tied_parameters) and (full_name not in (fit_params or []))
 
         limits = None
         if (value_range is not None) and (value is not None):
             limits = priorRange(value, value_range)
 
-        if limits is not None:
-            available.append(full_name)
+            # A range can also be chosen for a value of zero
+            if (limits is not None) or (full_name in chosen_ranges):
+                available.append(full_name)
 
-            if isChosen(name, entry_name, fit_params) and (not tied):
+            if isChosen(name, entry_name, fit_params) and (not tied) and (full_name in available):
+
+                if full_name in chosen_ranges:
+                    limits = chosenRange(full_name, value, chosen_ranges[full_name], value_range)
+
                 sampled[full_name] = value
                 range_min, range_max, flag = limits
                 return "{:s},{!r},{!r}{:s}".format(name, float(range_min), float(range_max), \
@@ -308,61 +441,42 @@ def priorsFromConstants(const, fit_params=None):
 
         # The name of the other parameter is used in place of a value
         if tied:
-            return "{:s},{:s},fix".format(name, tied_name)
+            return "{:s},{:s},fix".format(name, tied_parameters[full_name])
 
         return fixedPriorLine(name, value)
 
 
     ### Main parameters ###
 
-    ranges = mainRanges(const)
-
-    # Move a change which is not used to the ground, so that it does not undo the sampled parameters
-    if not hasErosionChange(const):
-        const.erosion_height_change = 1
-
     # A density which decreases at the second height would be rejected if both densities are sampled
     if hasErosionChange(const) and (const.erosion_rho_change < const.rho) and isChosen('rho', "", fit_params):
         print("NOTE: erosion_rho_change is fixed, as it is lower than rho in the manual fit. To fit it, do " \
             "not fit rho.")
-        ranges.pop('erosion_rho_change')
+        main_ranges.pop('erosion_rho_change')
 
     prior_lines = []
     for all_ranges in (MAIN_RANGES, EROSION_RANGES, EROSION_CHANGE_RANGES, DISRUPTION_RANGES):
         for name in all_ranges:
-
-            value = getattr(const, name)
-            tied_name = TIED_PARAMETERS.get(name)
-            if (tied_name is not None) and ((name not in ranges) or (value != getattr(const, tied_name))):
-                tied_name = None
-
-            prior_lines.append(_priorLine(name, value, ranges.get(name), tied_name=tied_name))
+            prior_lines.append(_priorLine(name, getattr(const, name), main_ranges.get(name)))
 
     prior_lines += [fixedPriorLine(name, getattr(const, name)) for name in FIT_SETTINGS]
-    prior_lines += list(NOISE_LINES)
+    if keep_settings:
+        prior_lines.append(fixedPriorLine('erosion_grain_fractions', const.erosion_grain_fractions))
+
+    prior_lines += [line for line in NOISE_LINES if not (rel_noise and line.startswith('noise_lum,'))]
+    if rel_noise:
+        prior_lines += list(REL_NOISE_LINES)
 
 
     ### Fragmentation entries ###
 
     extraprior_lines = []
-    entry_names = []
-    entries = const.fragmentation_entries if const.fragmentation_on else []
-    entry_count = defaultdict(int)
-    first_heights = {}
-    for entry, height_range in zip(entries, fragmentationHeightRanges(entries)):
-
-        # Number the entries as they are when the file is read
-        entry_name = "{:s}{:d}".format(entry.frag_type, entry_count[entry.frag_type])
-        entry_count[entry.frag_type] += 1
-        entry_names.append(entry_name)
+    entries = const.fragmentation_entries
+    entry_names = fragmentationEntryNames(entries)
+    for entry, entry_name, height_range in zip(entries, entry_names, fragmentationHeightRanges(entries)):
 
         extraprior_lines += ["", "# {:s}".format(entry_name), "- {:s}".format(entry.frag_type)]
-
-        # Keep the entries at the same height together, as they are applied in their order
-        tied_name = first_heights.get((entry.height, entry.upward_only))
-        first_heights.setdefault((entry.height, entry.upward_only), "height_{:s}".format(entry_name))
-        extraprior_lines.append(_priorLine('height', entry.height, height_range, entry_name, \
-            tied_name=tied_name))
+        extraprior_lines.append(_priorLine('height', entry.height, height_range, entry_name))
 
         for name in FRAGMENTATION_PARAMETERS[entry.frag_type]:
 
@@ -382,6 +496,7 @@ def priorsFromConstants(const, fit_params=None):
 
     # Check the names of the chosen parameters
     unknown = [name for name in (fit_params or []) if name not in available + entry_names]
+    unknown += [name for name in chosen_ranges if name not in available + unknown]
     if unknown:
         raise FitPriorsError("The manual fit has no parameters {:s} which can be fitted, choose from: " \
             "{:s}".format(", ".join(unknown), ", ".join(entry_names + available)))
@@ -435,11 +550,8 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False
         print("NOTE: The run uses the tabulated atmosphere of the observations and not the polynomial one " \
             "of the manual fit, so the simulations are slightly different.")
 
-    prior_lines, extraprior_lines, sampled = priorsFromConstants(const, fit_params=fit_params)
-
-    if rel_noise and (not usg_input):
-        prior_lines = [line for line in prior_lines if not line.startswith('noise_lum,')]
-        prior_lines += list(REL_NOISE_LINES)
+    prior_lines, extraprior_lines, sampled = priorsFromConstants(const, fit_params=fit_params, \
+        rel_noise=(rel_noise and (not usg_input)))
 
     if usg_input:
         prior_lines = [line for line in prior_lines if line not in NOISE_LINES]
