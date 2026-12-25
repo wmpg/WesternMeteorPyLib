@@ -150,7 +150,7 @@ erosion_coeff_EF2             1.14965e-07  7.39502e-08  1.14965e-08  1.14965e-06
 
 RMS of the light curve (mag)       0.3402      0.09584
 RMS of the lag (m)                  155.4        30.13
-Log-likelihood                      -4762        -3995
+Log-likelihood                    -4761.5      -3994.8
 ```
 
 | Flag | Description |
