@@ -780,9 +780,11 @@ SQLite does not work reliably there. Stop the correlator, move the `*.db` files 
 ### "was written by a newer version of WMPL"
 
 `trajectories.db` was already used by a newer WMPL, and this process is an older one. Update WMPL and
-start the process again. All processes which use the same `--dbdir` need the same version. A parent
-computer prints the same message for the results of a newer child node. It keeps them and merges them
-after it was updated.
+start the process again. All processes which use the same `--dbdir` need the same version.
+
+A parent computer prints the same message for the database of a newer child node, and merges it after it was
+updated. **Always update the parent before the child nodes**, as this check does not cover the Monte Carlo
+solutions of the children, which are sent without a database.
 
 ### `database is locked` errors
 
