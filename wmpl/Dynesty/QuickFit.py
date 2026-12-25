@@ -43,12 +43,11 @@ NOISE_PARAMETERS = ('noise_lum', 'noise_lum_rel', 'noise_lag')
 # Limits of the parameters with a normal prior, in standard deviations from the mean
 NORMAL_PRIOR_LIMIT = 3.0
 
-# Largest distance of the heights at which every fitted fragmentation entry is tried (m). It is smaller than
-#   the length of a flare
+# Largest distance of the heights at which every fitted entry is tried (m), shorter than a typical flare
 SCAN_STEP = 400.0
 
-# Steps of the numerical derivatives, relative to the range of the parameters. They are much larger than the
-#   steps of less than 1e-4 at which the likelihood jumps, as the grains are released in groups
+# Steps of the numerical derivatives relative to the ranges, much larger than the ones of less than 1e-4 at
+#   which the likelihood jumps because the grains are released in groups
 DERIVATIVE_STEPS = (0.02, 0.005, 0.002)
 
 # Largest steps of the parameters which are tried in every iteration, relative to their ranges
@@ -63,7 +62,7 @@ LEAST_SQUARES_ITERATIONS = 30
 # Largest number of scans of the heights, each followed by a fit of all parameters
 MAX_SCANS = 3
 
-# Gain of the log-likelihood below which the fit has converged. The jumps are of the same size
+# Gain of the log-likelihood below which the fit has converged, about the size of its jumps
 CONVERGED_GAIN = 0.05
 
 # The same for the first fit, after which the heights are scanned
@@ -145,8 +144,8 @@ class QuickFitResult(object):
         self.at_limit = at_limit
         self.improved = improved
 
-        # Log-likelihood, and the root mean square of the residuals of the light curve (mag) and the lag (m).
-        #   They are -np.inf and None if the simulation cannot be compared with all points
+        # Log-likelihood and RMS of the light curve (mag) and the lag (m), which are -np.inf and None if the
+        #   simulation cannot be compared with all points
         self.log_likelihood, self.rms_mag, self.rms_lag = [best[name] for name in ('log_likelihood', \
             'rms_mag', 'rms_lag')]
         self.start_log_likelihood, self.start_rms_mag, self.start_rms_lag = [start[name] for name in \
@@ -254,7 +253,7 @@ def uncoveredPoints(simulation_results, obs_data):
         'ht_end': float(ht_arr[-1]), \
         'vel_end': float(simulation_results.leading_frag_vel_arr[n_descent - 1])}
 
-    # Check if the meteor goes on rising. If the leading fragment ends, the next one is also higher, but falls
+    # Check if the meteor goes on rising, and is not only followed by a higher fragment which is falling
     ht_after = simulation_results.leading_frag_height_arr[n_descent:]
     ht_after = ht_after[np.isfinite(ht_after)]
     uncovered['rises'] = bool(len(ht_after) and (ht_after[-1] > ht_after[0]))
@@ -929,8 +928,8 @@ def makeFitPool(n_processes):
         [ProcessPoolExecutor object] The pool.
     """
 
-    # Start new processes on all systems, as a copy of a process with a window can hang. They ignore Ctrl+C,
-    #   which ends the fit in the main process
+    # Start new processes on all systems, as a copy of a process with a window can hang, and let only the main
+    #   process react to Ctrl+C
     return ProcessPoolExecutor(max_workers=n_processes, mp_context=multiprocessing.get_context('spawn'), \
         initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN))
 
@@ -1005,7 +1004,10 @@ def parseFrameRates(texts, points_list):
             raise ValueError("There is no station '{:s}' for the frame rate {:s}, choose from: {:s}".format( \
                 station_id, text, ", ".join(sorted(set([points.station_id for points in points_list])))))
 
-        frame_rates.update({key: float(fps) for key in keys})
+        try:
+            frame_rates.update({key: float(fps) for key in keys})
+        except ValueError:
+            raise ValueError("The frame rate {:s} has to be given as STATION:FPS".format(text))
 
     return frame_rates
 
@@ -1223,8 +1225,8 @@ if __name__ == "__main__":
     n_cores = cml_args.cores or min(multiprocessing.cpu_count(), MAX_CORES)
     pool = makeFitPool(n_cores) if n_cores > 1 else None
 
-    print("\nFitting {:s} with {:d} processes...".format(", ".join([name for name in problem.flags_dict \
-        if name not in NOISE_PARAMETERS]), n_cores))
+    print("\nFitting {:s} (number of processes: {:d})...".format(", ".join([name for name in \
+        problem.flags_dict if name not in NOISE_PARAMETERS]), n_cores))
     time_start = time.time()
     result = quickFit(problem, pool=pool, callback=ProgressPrinter(), stop_event=stop_event, \
         max_sims=cml_args.max_sims)

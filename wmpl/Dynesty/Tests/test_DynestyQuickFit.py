@@ -43,7 +43,7 @@ FPS = 25.0
 FAINT = dict(v_init=30000.0, zenith_angle=np.radians(40.0), m_init=2e-5, rho=1000.0, sigma=0.02e-6, \
     erosion_on=False, disruption_on=False, h_init=120000.0, h_kill=60000.0)
 
-# Fireball with a weak and a strong flare. The dust which makes a flare is released at once
+# Fireball with a weak and a strong flare, whose dust is released at once
 FIREBALL = dict(FAINT, v_init=18000.0, m_init=5.0, rho=3300.0, sigma=0.008e-6, gamma=1.0, h_kill=25000.0, \
     v_kill=3000.0, dt=0.01, fragmentation_on=True, fragmentation_entries=[ \
         FragmentationEntry("D", 57000.0, None, 1.0, None, None, None, 1e-7, 1e-6, 2.0), \
@@ -474,8 +474,9 @@ def testFrameRatesOfTheOptions():
     assert parseFrameRates(['XX0001:25', 'site:2:12.5'], points_list) == {('trajectory', 'XX0001', 0): 25.0, \
         ('ECSV', 'XX0001', 0): 25.0, ('trajectory', 'site:2', 0): 12.5}
 
-    with pytest.raises(ValueError, match='XX0009'):
-        parseFrameRates(['XX0009:25'], points_list)
+    for text, message in (('XX0009:25', "no station 'XX0009'"), ('XX0001:fast', "STATION:FPS")):
+        with pytest.raises(ValueError, match=message):
+            parseFrameRates([text], points_list)
 
 
 
