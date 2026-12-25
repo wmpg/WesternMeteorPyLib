@@ -45,12 +45,12 @@ class FitStationsWindow(QDialog):
         # Add one row per station and file, in the order of the plots
         self.checkboxes = {}
         station_keys = []
-        for _, source, station_id in n_points:
+        for _, source, station_id, number in n_points:
 
-            if (source, station_id) in station_keys:
+            if (source, station_id, number) in station_keys:
                 continue
 
-            station_keys.append((source, station_id))
+            station_keys.append((source, station_id, number))
             row = len(station_keys)
 
             layout.addWidget(QLabel(station_id), row, 0)
@@ -58,7 +58,7 @@ class FitStationsWindow(QDialog):
 
             for column, kind in enumerate(['lum', 'len']):
 
-                key = (kind, source, station_id)
+                key = (kind, source, station_id, number)
                 if key not in n_points:
                     continue
 
@@ -80,7 +80,7 @@ class FitStationsWindow(QDialog):
         """ Use a station in the fits or leave it out.
 
         Arguments:
-            key: [tuple of str] 'lum' or 'len', the file with the points and the name of the station.
+            key: [tuple] 'lum' or 'len' and the key of the VisiblePoints object.
             used: [bool] Use the station.
         """
 

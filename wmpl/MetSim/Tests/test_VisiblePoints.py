@@ -7,8 +7,8 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import copy
 import os
-import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,7 +17,9 @@ matplotlib.use('Agg')
 import pytest
 
 from wmpl.MetSim.VisiblePoints import visibleLightCurves, visibleLengths, fitInputRows
+from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.Tests.OptionalModules import missingModuleReason
+from wmpl.Utils.TrajConversions import altAz2RADec_vect
 
 
 # A solved trajectory shipped with the repository (2019-10-23)
@@ -82,7 +84,7 @@ def testOnlyShownMagnitudesAreTaken():
     light_curves = visibleLightCurves(traj, ecsv_obs=makeContainer())
     lengths = visibleLengths(traj, ecsv_obs=makeContainer())
 
-    assert [points.key() for points in light_curves] == [('trajectory', "A"), ('ECSV', "B")]
+    assert [points.key() for points in light_curves] == [('trajectory', "A", 0), ('ECSV', "B", 0)]
     assert list(light_curves[0].abs_mag_data) == [1.0, 0.0]
     assert len(light_curves[1].abs_mag_data) == 3
 
@@ -98,7 +100,7 @@ def testLightCurveFileReplacesTheMagnitudes():
     light_curves = visibleLightCurves(traj, lc_data=makeContainer(n_points=4))
     rows = fitInputRows(light_curves, visibleLengths(traj))
 
-    assert [points.key() for points in light_curves] == [('light curve', "B")]
+    assert [points.key() for points in light_curves] == [('light curve', "B", 0)]
     assert np.sum(np.isfinite(rows[:, 1])) == 4
     assert np.sum(np.isfinite(rows[:, 3])) == 5
 
@@ -119,6 +121,45 @@ def testOnlyMirfitLengthsAreTaken(mirfit):
 
 
 
+def testRepeatedStationsAreSeparate():
+    """ Two observations of the same station have different keys, which are the same for the magnitudes and
+        the lengths also if the first one has no magnitudes.
+    """
+
+    traj = SimpleNamespace(observations=[makeObservations(magnitudes=6*[np.nan]), makeObservations()])
+
+    assert [points.key() for points in visibleLengths(traj)] == [('trajectory', "A", 0), \
+        ('trajectory', "A", 1)]
+    assert [points.key() for points in visibleLightCurves(traj)] == [('trajectory', "A", 1)]
+
+
+
+@needsGUI
+@pytest.mark.parametrize('t_late', [0.0, 0.5])
+def testLagOfAnECSVFileDoesNotDependOnItsReferenceTime(t_late):
+    """ The times in ECSV files are relative to the first frame of the files, which can be later than the
+        reference time of the trajectory. The station then gets the same times, lengths and lags as in the
+        trajectory.
+    """
+
+    from wmpl.MetSim.GUI import ECSVObservations
+
+    # Take one station of the trajectory as if it was loaded from an ECSV file
+    traj = loadPickle(*os.path.split(EXAMPLE_PICKLE))
+    obs = traj.observations[0]
+    ra_data, dec_data = altAz2RADec_vect(obs.azim_data, obs.elev_data, obs.JD_data, obs.lat, obs.lon)
+    meteor = SimpleNamespace(station_id=obs.station_id, time_data=obs.time_data - t_late, ra_data=ra_data, \
+        dec_data=dec_data, mag_data=np.zeros(len(ra_data)), latitude=obs.lat, longitude=obs.lon, \
+        height=obs.ele)
+
+    ecsv_obs = ECSVObservations((traj.jdt_ref + t_late/86400, [meteor]), traj)
+
+    assert np.allclose(ecsv_obs.time_data[obs.station_id], obs.time_data, atol=1e-4)
+    assert np.allclose(ecsv_obs.state_vect_dist_data[obs.station_id], obs.state_vect_dist, atol=5)
+    assert np.allclose(ecsv_obs.lag_data[obs.station_id], obs.lag, atol=5)
+
+
+
 def testObservationsWithoutLengths():
     """ USG data have a lag to plot but no lengths to fit, and no points give an empty input. """
 
@@ -134,7 +175,8 @@ def testObservationsWithoutLengths():
 @needsGUI
 def testStationsOfTheFitsCanBeChosen(tmp_path):
     """ The fit gets the points which are drawn, and unchecking the length of a station removes its lengths
-        from the fit, draws them faint and fits the time offset without them.
+        from the fit, draws them faint and fits the time offset without them. A station with all points
+        ignored is skipped.
     """
 
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -144,9 +186,15 @@ def testStationsOfTheFitsCanBeChosen(tmp_path):
 
     app = QApplication.instance() or QApplication([])
 
-    traj_path = str(tmp_path/"event_trajectory.pickle")
-    shutil.copy(EXAMPLE_PICKLE, traj_path)
-    gui = MetSimGUI(traj_path)
+    # Add a station which the solver rejected
+    traj = loadPickle(*os.path.split(EXAMPLE_PICKLE))
+    rejected = copy.deepcopy(traj.observations[0])
+    rejected.station_id = "rejected"
+    rejected.ignore_list = np.ones(len(rejected.time_data), dtype=int)
+    traj.observations.append(rejected)
+
+    savePickle(traj, str(tmp_path), "event_trajectory.pickle")
+    gui = MetSimGUI(str(tmp_path/"event_trajectory.pickle"))
 
 
     # Every point of the fit is drawn in the plot of the magnitudes or of the lag
@@ -157,7 +205,12 @@ def testStationsOfTheFitsCanBeChosen(tmp_path):
 
     assert len(drawn) == len(light_curves) > 1
     assert sum(len(line.get_xdata()) for line in drawn) == np.sum(np.isfinite(rows[:, 1]))
-    assert sum(len(points.len_data) for points in lengths) == np.sum(np.isfinite(rows[:, 3]))
+
+    names = [points.station_id for points in lengths]
+    drawn = [line for line in gui.lagPlot.canvas.figure.axes[0].lines if line.get_label() in names]
+
+    assert len(drawn) == len(lengths) > 1
+    assert sum(len(line.get_xdata()) for line in drawn) == np.sum(np.isfinite(rows[:, 3]))
 
 
     # Run a simulation with a fitted time offset
@@ -167,8 +220,13 @@ def testStationsOfTheFitsCanBeChosen(tmp_path):
     gui.runSimulationGUI()
 
 
-    # Uncheck the length of one station
+    # Uncheck the length of one station, in the second window which replaces the first one
     gui.fitStationsButton.click()
+    first_window = gui.fit_stations_window
+    gui.fitStationsButton.click()
+    assert not first_window.isVisible()
+    assert gui.fit_stations_window.isVisible()
+
     time_offset = gui.sim_time_offset
     key = ('len',) + lengths[0].key()
     gui.fit_stations_window.checkboxes[key].click()
@@ -181,6 +239,9 @@ def testStationsOfTheFitsCanBeChosen(tmp_path):
     lag_lines = gui.lagPlot.canvas.figure.axes[0].lines
     assert [line.get_alpha() for line in lag_lines if line.get_label() == lengths[0].station_id] \
         == [UNUSED_POINTS_ALPHA]
+
+    # The line at the height of the wake is drawn again
+    assert gui.lagPlotWakeLines[0] in list(lag_lines)
 
 
     # Check it again

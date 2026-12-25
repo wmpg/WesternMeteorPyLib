@@ -14,7 +14,7 @@ FAINTEST_MAGNITUDE = 8.0
 
 class VisiblePoints(object):
     def __init__(self, station_id, source, time_data, height_data, abs_mag_data=None, len_data=None, \
-        lag_data=None):
+        lag_data=None, number=0):
         """ Visible points of one station from one file.
 
         Arguments:
@@ -28,10 +28,13 @@ class VisiblePoints(object):
             len_data: [ndarray] Lengths, i.e. distances from the state vector (m). None by default, if they
                 were not measured.
             lag_data: [ndarray] Lags of the trajectory solution (m). None by default.
+            number: [int] Index of the observations in the trajectory, as a station can be there several
+                times. 0 by default.
         """
 
         self.station_id = str(station_id)
         self.source = source
+        self.number = number
 
         self.time_data = time_data
         self.height_data = height_data
@@ -44,10 +47,11 @@ class VisiblePoints(object):
         """ Identify the station and its file.
 
         Return:
-            (source, station_id): [tuple of str] File with the points and name of the station.
+            (source, station_id, number): [tuple] File with the points, name of the station and index of its
+                observations in the trajectory.
         """
 
-        return self.source, self.station_id
+        return self.source, self.station_id, self.number
 
 
 
@@ -70,7 +74,7 @@ def visibleLightCurves(traj, ecsv_obs=None, met_obs=None, lc_data=None):
     light_curves = []
 
     if lc_data is None:
-        for obs in traj.observations:
+        for i, obs in enumerate(traj.observations):
 
             if obs.absolute_magnitudes is None:
                 continue
@@ -80,7 +84,7 @@ def visibleLightCurves(traj, ecsv_obs=None, met_obs=None, lc_data=None):
                 < FAINTEST_MAGNITUDE)
 
             light_curves.append(VisiblePoints(obs.station_id, 'trajectory', obs.time_data[shown], \
-                obs.model_ht[shown], abs_mag_data=obs.absolute_magnitudes[shown]))
+                obs.model_ht[shown], abs_mag_data=obs.absolute_magnitudes[shown], number=i))
 
 
     # Add the stations of the additional files
@@ -128,7 +132,7 @@ def visibleLengths(traj, ecsv_obs=None, met_obs=None):
 
     lengths = []
 
-    for obs in traj.observations:
+    for i, obs in enumerate(traj.observations):
 
         shown = obs.ignore_list == 0
 
@@ -137,7 +141,7 @@ def visibleLengths(traj, ecsv_obs=None, met_obs=None):
             len_data = obs.state_vect_dist[shown]
 
         lengths.append(VisiblePoints(obs.station_id, 'trajectory', obs.time_data[shown], \
-            obs.model_ht[shown], len_data=len_data, lag_data=obs.lag[shown]))
+            obs.model_ht[shown], len_data=len_data, lag_data=obs.lag[shown], number=i))
 
 
     # Only the mirfit measurements of a .met file have precise positions

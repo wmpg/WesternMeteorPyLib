@@ -343,11 +343,14 @@ class ECSVObservations(object):
                 # Store the state vector distance
                 self.state_vect_dist_data[site] = state_vect_dist
 
+                # Compute the time relative to the reference time of the trajectory
+                time_data = np.array(meteor.time_data) + (jdt_ref - self.traj.jdt_ref)*86400
+
                 # Compute the lag
-                self.lag_data[site] = state_vect_dist - lineFunc(meteor.time_data, *self.traj.velocity_fit)
+                self.lag_data[site] = state_vect_dist - lineFunc(time_data, *self.traj.velocity_fit)
 
                 # Store the time, heights, magnitudes
-                self.time_data[site] = np.array(meteor.time_data)
+                self.time_data[site] = time_data
                 self.height_data[site] = np.array(height_data)
                 self.abs_mag_data[site] = np.array(abs_mag_data)
 
@@ -4556,6 +4559,10 @@ class MetSimGUI(QMainWindow):
 
             height_data = obs.model_ht[obs.ignore_list == 0]/1000
 
+            # Skip the stations with all points ignored
+            if len(height_data) == 0:
+                continue
+
             # Keep track of the height limits
             plot_beg_ht = max(plot_beg_ht, np.max(height_data))
             plot_end_ht = min(plot_end_ht, np.min(height_data))
@@ -5006,6 +5013,10 @@ class MetSimGUI(QMainWindow):
             # Extract data
             vel_data = obs.velocities[obs.ignore_list == 0][1:]/1000
             height_data = obs.model_ht[obs.ignore_list == 0][1:]/1000
+
+            # Skip the stations with all points ignored
+            if len(vel_data) == 0:
+                continue
 
             # If there is a simulation, correct the heights
             if (sr is not None) and (obs.state_vect_dist is not None):
@@ -5510,6 +5521,18 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def updateWakeHeightLines(self):
+        """ Plot lines on the magnitude, velocity and lag plots at the height at which the wake is shown. """
+
+        self.magnitudePlotWakeLines, self.magnitudePlotWakeLineLabels \
+            = self.redrawWakeHeightLine(self.magnitudePlot, self.magnitudePlotWakeLines, \
+                label_handles=self.magnitudePlotWakeLineLabels, draw_label=True)
+        self.velocityPlotWakeLines, _ = self.redrawWakeHeightLine(self.velocityPlot, \
+            self.velocityPlotWakeLines)
+        self.lagPlotWakeLines, _ = self.redrawWakeHeightLine(self.lagPlot, self.lagPlotWakeLines)
+
+
+
     def updateWakePlot(self, show_previous=False):
         """ Plot the wake. """
 
@@ -5528,12 +5551,7 @@ class MetSimGUI(QMainWindow):
 
 
         # Plot lines on mag, vel, lag plots indicating where the wake is shown
-        self.magnitudePlotWakeLines, self.magnitudePlotWakeLineLabels \
-            = self.redrawWakeHeightLine(self.magnitudePlot, self.magnitudePlotWakeLines, \
-                label_handles=self.magnitudePlotWakeLineLabels, draw_label=True)
-        self.velocityPlotWakeLines, _ = self.redrawWakeHeightLine(self.velocityPlot, \
-            self.velocityPlotWakeLines)
-        self.lagPlotWakeLines, _ = self.redrawWakeHeightLine(self.lagPlot, self.lagPlotWakeLines)
+        self.updateWakeHeightLines()
 
 
 
@@ -6320,6 +6338,10 @@ class MetSimGUI(QMainWindow):
     def openFitStationsWindow(self, event):
         """ Open the window in which the stations used in the fits are chosen. """
 
+        # Replace the window if it is already open
+        if self.fit_stations_window is not None:
+            self.fit_stations_window.close()
+
         light_curves, lengths = self.visiblePoints()
 
         self.fit_stations_window = FitStationsWindow(self, light_curves, lengths, self.fit_stations_off, \
@@ -6335,6 +6357,7 @@ class MetSimGUI(QMainWindow):
         self.updateMagnitudePlot()
         self.updateVelocityPlot()
         self.updateLagPlot()
+        self.updateWakeHeightLines()
 
 
 

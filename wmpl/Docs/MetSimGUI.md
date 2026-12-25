@@ -150,8 +150,9 @@ As the file is run as Python code, only open files you trust.
 - Points which were ignored in the trajectory solution are not used.
 
 Click `Stations` to leave out a station, separately for its light curve and its length, for example one whose
-light curve is saturated or whose clock is wrong. Its points stay in the plots, but they are faint. The choice is
-not saved, and all stations are used when the GUI is opened again.
+light curve is saturated or whose clock is wrong. Its points stay in the plots, but they are faint. A station which
+is in the trajectory more than once has a row for each of its observations. The choice is not saved, and all
+stations are used when the GUI is opened again.
 
 ![Lag plot with one station left out, and the window with the checkboxes](figures/MetSimGUI_stations.png)
 
