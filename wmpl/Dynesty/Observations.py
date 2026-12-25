@@ -715,8 +715,11 @@ class ObservationData:
                 return
             
         else:
-            lag_data = combined_obs_dict
             lum_data = combined_obs_dict
+
+            # Leave out the points which are ignored in the trajectory
+            used = combined_obs_dict['ignore_list'] == 0
+            lag_data = {key: combined_obs_dict[key][used] for key in combined_obs_dict.keys()}
             lum_files = self.file_name
             lag_files = self.file_name
 
@@ -791,10 +794,6 @@ class ObservationData:
             keep = (lum_data['absolute_magnitudes'] < 8) | np.isnan(lum_data['absolute_magnitudes'])
             lum_data = {key: lum_data[key][keep] for key in lum_data.keys()}
 
-        if not np.any(lum_data['absolute_magnitudes'] < 8):
-            raise NoLightCurveError("There is no light curve brighter than magnitude +8, which can also be " \
-                "given in a separate file with --lc")
-
         # Compute the height step of every point between the frames of its station (in the order of time),
         #   before the points without a magnitude are removed, for the pick position adjustment below
         height_step = np.zeros(len(lum_data['height']))
@@ -813,6 +812,17 @@ class ObservationData:
 
                 height_step[indices] = np.concatenate(([diffs[0]], diffs))[inverse.ravel()]
         lum_data['height_step'] = height_step
+
+        # Leave out the points which are ignored in the trajectory, as in the MetSim GUI
+        if ('ignore_list' in lum_data) and np.any(lum_data['ignore_list'] != 0):
+            used = lum_data['ignore_list'] == 0
+            print("Points of the light curve which are ignored in the trajectory and not used: {:d}".format( \
+                np.count_nonzero(~used & (lum_data['absolute_magnitudes'] < 8))))
+            lum_data = {key: lum_data[key][used] for key in lum_data.keys()}
+
+        if not np.any(lum_data['absolute_magnitudes'] < 8):
+            raise NoLightCurveError("There is no light curve brighter than magnitude +8, which can also be " \
+                "given in a separate file with --lc")
 
         # # print all the keys in the lag_data
         # print('Keys in lag_data:',lag_data.keys())
@@ -1140,8 +1150,9 @@ class ObservationData:
             mask = combined_obs_dict['flag_station'] == station
             n_lag_points[station] = np.sum(mask)
 
-            # The points fainter than magnitude 8 are not used
-            n_lum_points[station] = np.sum(combined_obs_dict['absolute_magnitudes'][mask] < 8)
+            # The points fainter than magnitude 8 and the ignored ones are not used
+            n_lum_points[station] = np.sum((combined_obs_dict['absolute_magnitudes'][mask] < 8) \
+                & (combined_obs_dict['ignore_list'][mask] == 0))
 
             # Compute the frame rate if it is not given
             fps = None if camera is None else camera['fps']
@@ -1289,7 +1300,8 @@ class ObservationData:
                 'luminosity': combined_obs_dict['luminosity'][combined_obs_dict['flag_station'] == camera],
                 'time': combined_obs_dict['time'][combined_obs_dict['flag_station'] == camera],
                 'flag_station': combined_obs_dict['flag_station'][combined_obs_dict['flag_station'] == camera],
-                'apparent_magnitudes': combined_obs_dict['apparent_magnitudes'][combined_obs_dict['flag_station'] == camera]
+                'apparent_magnitudes': combined_obs_dict['apparent_magnitudes'][combined_obs_dict['flag_station'] == camera],
+                'ignore_list': combined_obs_dict['ignore_list'][combined_obs_dict['flag_station'] == camera]
             }
             # Extract heights
             heights = lum_data['height']
