@@ -4543,8 +4543,14 @@ class RMSDataHandle(object):
 
         # Discard a stale input whose assignment, owner, status, or observation set is already obsolete
         is_stale = False
+        holds_claim = False
         if db_row is not None:
             status, ph1_only, claim_owner, claim_token, obs_json, ign_json, row_version = db_row
+
+            # The claim on a trajectory which already has its Monte Carlo solution ends with its input
+            holds_claim = (status == 2) and (ph1_only == 0) and (claim_token is not None) \
+                and (file_token == claim_token) and ((node_name is None) or (claim_owner == node_name)) \
+                and ((not load_ok) or (row_version == traj_version))
             if (status == 0) or (ph1_only == 0) or (load_ok and (row_version != traj_version)):
                 is_stale = True
             elif (claim_token is not None) and (file_token != claim_token):
@@ -4563,12 +4569,16 @@ class RMSDataHandle(object):
             if not load_ok:
                 self._quarantineBadUpload(full_src, os.path.join(self.phase1_dir, 'rejected'), name=src_name)
             else:
-                log.info("discarding stale phase1 input {:s} without releasing current claim".format( \
-                    src_name))
+                log.info("discarding stale phase1 input {:s} {:s} its claim".format(src_name, \
+                    "and releasing" if holds_claim else "without releasing"))
                 try:
                     os.remove(full_src)
                 except OSError:
                     pass
+
+            if holds_claim:
+                self.trajectory_db.unmarkBeingProcessed(traj_id, traj_version=row_version)
+
             return
 
         if not load_ok:

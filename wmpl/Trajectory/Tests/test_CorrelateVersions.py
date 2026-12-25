@@ -418,6 +418,28 @@ def testInputTakenBackFromAChild(makeCorrelator, tmp_path, version, queued_versi
 
 
 
+@pytest.mark.parametrize('claim_token, status', [(TOKEN, 1), ('newer', 2)])
+def testLeftoverInputOfASolvedTrajectory(makeCorrelator, tmp_path, claim_token, status):
+    """ Check that taking back the input of a trajectory which already has its Monte Carlo solution releases
+        the claim of that assignment, and not the one of a newer assignment.
+    """
+
+    home = _makeNodeHome(str(tmp_path), 'node2')
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1, nodes=[('node2', home, 200, 2)])
+    publish(dh, 1, status=2, claim_owner='node2', claim_token=claim_token, queued=False)
+    dh.trajectory_db.dbhandle.execute('update trajectories set phase_1_only=0')
+    dh.trajectory_db.dbhandle.commit()
+
+    child_dir = os.path.join(home, 'files', 'phase1')
+    child_name = makeDispatchedPhase1Name(INPUT_NAME, 'meteor', token=TOKEN)
+    savePickle(makeTraj(1, dh.output_dir), child_dir, child_name)
+    dh.returnPhase1Input(child_dir, child_name, node_name='node2')
+
+    assert not os.path.isfile(os.path.join(child_dir, child_name))
+    assert getState(dh)[1:4] == (None, 1, status)
+
+
+
 @pytest.mark.parametrize('version', [1, 2])
 def testMissingInputIsQueuedAgain(makeCorrelator, version):
     """ Check that only the receipt of the same version shows that a solution had its Monte Carlo run. """
