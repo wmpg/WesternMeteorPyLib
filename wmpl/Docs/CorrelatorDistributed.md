@@ -113,6 +113,10 @@ when the download is complete. It then moves the original on the parent into `in
 parent knows the file has been taken. While it solves, the child updates the file `files/heartbeat`
 on the parent, so a long Monte Carlo batch is not mistaken for a child which has died.
 
+Two solutions of the same meteor often have the same folder name, e.g. if a candidate with one more station
+arrived before the first one was solved. The child then keeps the first solution and solves the second
+candidate again in its next pass, after the first one was uploaded.
+
 ### Sending the results back
 
 The child uploads its results in a fixed order, so the parent never sees a result whose files are
@@ -130,7 +134,9 @@ not all there yet:
    or `files/phase1/processed/`). This is the receipt which tells the parent that the work is done.
 
 After a successful upload, the child deletes its local results and empties its databases, so it
-starts the next batch clean. If an upload fails, the results are kept and sent in the next pass.
+starts the next batch clean. If an upload fails, the results are kept and sent in the next pass. The child does
+not overwrite a complete trajectory folder which the parent has not imported yet, and tries again in the next
+pass. After three days it overwrites it, as a parent with older code can leave a folder there forever.
 
 ### Importing the results
 

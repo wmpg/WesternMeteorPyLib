@@ -2303,6 +2303,32 @@ class RMSDataHandle(object):
 
 
 
+    def overwritesUnsentSolution(self, traj):
+        """ Check whether a child node still has to upload the solution of another input which has the same
+            folder name. A solution of the same input is from an interrupted run, and is saved again.
+
+        Arguments:
+            traj: [Trajectory object] Solution which is ready to be saved.
+
+        Return:
+            [bool] True if the solution must not be saved yet.
+        """
+
+        try:
+            unsent_traj = loadPickle(self.generateTrajOutputDirectoryPath(traj), \
+                traj.file_name + '_trajectory.pickle')
+        except Exception:
+            return False
+
+        # Inputs differ in the assignment of the Monte Carlo stage or in their observations
+        token, unsent_token = [getattr(solution, 'assignment_token', None) for solution in \
+            (traj, unsent_traj)]
+
+        return (token != unsent_token) \
+            or (set(traj.obs_ids + traj.ign_obs_ids) != set(unsent_traj.obs_ids + unsent_traj.ign_obs_ids))
+
+
+
     def releaseUnusedObservations(self, obs_ids):
         """ Unpair the observations of a removed trajectory which no active trajectory uses, so they are
             paired again, e.g. when the trajectory was recorded but its files were never published.

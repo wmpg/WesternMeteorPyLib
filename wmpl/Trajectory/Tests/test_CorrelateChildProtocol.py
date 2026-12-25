@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shutil
+import time
 
 import pytest
 
@@ -17,13 +18,13 @@ import wmpl.Utils.remoteDataHandling as rdh_mod
 from wmpl.Trajectory.CorrelateDB import TrajectoryIDDatabase
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
 from wmpl.Trajectory.SolverVersion import TRAJ_DB_VERSION
-from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, ChildNode, SmallCorrelator, \
-    connectNodes, makeMatched, makeSolution
-from wmpl.Trajectory.Tests.test_CorrelateDistributed import _addTrajRow, _fakeTraj, _makeChild, \
+from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, OBS_D, ChildNode, \
+    SmallCorrelator, connectNodes, findProblems, makeMatched, makeSolution
+from wmpl.Trajectory.Tests.test_CorrelateDistributed import FakeSFTP, _addTrajRow, _fakeTraj, _makeChild, \
     _makeNodeHome, _makeParent, _uploadSimpleSolution, officialChildCode
 from wmpl.Trajectory.Tests.test_CorrelateVersions import setDatabaseValues
 from wmpl.Utils.Pickling import loadPickle, savePickle
-from wmpl.Utils.remoteDataHandling import SOLVER_VERSION_FILE, UPLOAD_COMPLETE_MARKER, \
+from wmpl.Utils.remoteDataHandling import SOLVER_VERSION_FILE, UPLOAD_COMPLETE_MARKER, UPLOAD_WAIT_TIME, \
     makeDispatchedPhase1Name
 
 
@@ -490,6 +491,52 @@ def testParentSendsTheAssignment(tmp_path, monkeypatch):
 
 
 
+@pytest.mark.parametrize('one_pass', [True, False])
+@pytest.mark.parametrize('first, second', [([OBS_A, OBS_B], [OBS_A, OBS_B, OBS_C]), \
+    ([OBS_A, OBS_B, OBS_C], [OBS_A, OBS_B]), ([OBS_A, OBS_B, OBS_D], [OBS_A, OBS_B])])
+def testChildKeepsAnUnsentSolution(tmp_path, monkeypatch, first, second, one_pass):
+    """ Check that a child which gets two candidates of a meteor, whose solutions have the same reference
+        time and mostly the same folder name, does not write one folder over the other, neither before it
+        uploads the first one nor before the parent has taken it.
+    """
+
+    full_id = 'ID_' + ''.join([obs_id[-1] for obs_id in max(first, second, key=len)])
+
+    parent, simple_node, mc_node = makeNetwork(tmp_path, monkeypatch)
+    cand_dir = os.path.join(simple_node.home, 'files', 'candidates')
+    for i, obs_ids in enumerate([first, second]):
+        savePickle(makeMatched(obs_ids), cand_dir, 'cand{0}__disp_{0}.pickle'.format(i))
+        if not one_pass:
+            simple_node.runPass()
+
+    if one_pass:
+        simple_node.runPass()
+
+    # The folder of the first solution is on the parent, and the second candidate is not reported as done
+    if OBS_D not in first:
+        upload_path, = glob.glob(os.path.join(simple_node.home, 'files', 'trajectories', '*', '*.pickle'))
+        assert sorted(loadPickle(*os.path.split(upload_path)).obs_ids) == first
+        assert os.listdir(os.path.join(cand_dir, 'processed')) == ['cand0__disp_0.pickle']
+
+    # The plots and the report also belong to the solution
+    for _ in range(4):
+        parent.runParent([])
+        assert not [problem for problem in findProblems(parent.getState(), first + second) \
+            if problem.startswith(('plot', 'report', 'row', 'folder', 'two'))]
+        simple_node.runPass()
+        mc_node.runPass()
+
+    parent.runParent([])
+    state = parent.getState()
+    assert [row[0] for row in state['rows'] if row[1] == 1] == [full_id]
+    assert findProblems(state, first + second) == []
+    assert listUploads(simple_node) == []
+
+    for small in (parent, simple_node, mc_node):
+        small.stop()
+
+
+
 def runNetwork(parent, simple_node, mc_node, obs_ids, n_pass=6):
     """ Run several passes of a parent and its nodes, and check that nothing waits for something which never
         comes.
@@ -524,6 +571,54 @@ def runNetwork(parent, simple_node, mc_node, obs_ids, n_pass=6):
         small.stop()
 
     return [row[0] for row in state['rows'] if (row[1] == 1) and (row[3] == 0)]
+
+
+
+@pytest.mark.parametrize('n_run', [1, 2])
+@pytest.mark.parametrize('candidates', [([OBS_A, OBS_B], [OBS_B, OBS_C]), ([OBS_A, OBS_B, OBS_C], \
+    [OBS_B, OBS_C]), ([OBS_A, OBS_B], [OBS_A, OBS_B, OBS_C])])
+def testCandidatesOfOneMeteorOnOneNode(tmp_path, monkeypatch, candidates, n_run):
+    """ Check that a node which holds two overlapping candidates of a meteor and runs twice before the parent
+        imports the first solution does not wait forever, although its database keeps only one of the two.
+    """
+
+    parent, simple_node, mc_node = makeNetwork(tmp_path, monkeypatch)
+    parent.start()
+    for obs_ids in candidates:
+        parent.saveCandidate(obs_ids)
+    for _ in range(n_run):
+        simple_node.runPass()
+
+    assert runNetwork(parent, simple_node, mc_node, [OBS_A, OBS_B, OBS_C]) == ['ID_ABC']
+
+
+
+@pytest.mark.parametrize('first', [[OBS_A, OBS_B], [OBS_A, OBS_C], [OBS_B, OBS_C]])
+def testConnectionBreaksBeforeTheDatabases(tmp_path, monkeypatch, first):
+    """ Check that solutions are imported whose databases were not uploaded, as the connection broke after the
+        folders, and which a later solution replaced in the database of the node.
+    """
+
+    parent, simple_node, mc_node = makeNetwork(tmp_path, monkeypatch)
+    parent.runParent(first)
+    parent.runParent([OBS_A, OBS_B, OBS_C])
+
+    real_put = FakeSFTP.put
+
+    def put(self, local, rem):
+        """ Upload only the folders and the inputs of the Monte Carlo stage. """
+
+        if rem.startswith(('files/trajectories-', 'files/observations-')) or ('/processed/' in rem):
+            raise IOError("connection lost")
+        real_put(self, local, rem)
+
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rdh_mod.time, 'sleep', lambda duration: None)
+        patch.setattr(FakeSFTP, 'put', put)
+        simple_node.runPass()
+
+    assert runNetwork(parent, simple_node, mc_node, [OBS_A, OBS_B, OBS_C]) == ['ID_ABC']
 
 
 
@@ -568,3 +663,101 @@ def testDamagedUploadIsSolvedAgain(tmp_path, monkeypatch, has_old, n_damaged):
 
     for small in (parent, simple_node, mc_node):
         small.stop()
+
+
+
+@pytest.fixture
+def waitingFolder(tmp_path):
+    """ Make a node which has a new solution to upload, whose folder has the name of one on the parent.
+
+    Arguments:
+        tmp_path: [Path] Temporary folder of the test.
+
+    Return:
+        [tuple] The data handler of the node, its output folder, and the folder on the parent.
+    """
+
+    home = _makeNodeHome(str(tmp_path), 'node1')
+    handler, output_dir = _makeChild(str(tmp_path), 'node1', home)
+    remote_dir = os.path.join(home, 'files', 'trajectories', LONG_NAME)
+    savePickle('old', remote_dir, PICKLE_NAME)
+    open(os.path.join(remote_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle('new', os.path.join(output_dir, DAY_DIR, LONG_NAME), PICKLE_NAME)
+
+    yield handler, output_dir, remote_dir
+
+    handler.closeSFTPConnection()
+
+
+
+def testWaitingFolderIsNotOverwrittenForAWhile(waitingFolder):
+    """ Check that a node does not overwrite a complete folder which the parent has not taken yet, but that it
+        does not wait forever, as a parent with older code never takes a folder without a database row.
+    """
+
+    handler, output_dir, remote_dir = waitingFolder
+    marker_path = os.path.join(remote_dir, UPLOAD_COMPLETE_MARKER)
+
+    for age, content in [(0, 'old'), (UPLOAD_WAIT_TIME - 3600, 'old'), (UPLOAD_WAIT_TIME + 3600, 'new')]:
+        os.utime(marker_path, (time.time() - age,)*2)
+        assert bool(handler.uploadToRemote(output_dir, db_names=())) == (content == 'new')
+        assert loadPickle(remote_dir, PICKLE_NAME) == content
+        assert os.path.isfile(marker_path)
+
+
+
+def testConnectionDropsBeforeTheUploadOfAFolder(waitingFolder, monkeypatch):
+    """ Check that a node connects again if the connection drops while it looks for a folder which waits on
+        the parent, so the folders after it are uploaded in the same pass.
+    """
+
+    handler, output_dir, remote_dir = waitingFolder
+    shutil.rmtree(remote_dir)
+    real_stat = FakeSFTP.stat
+    dropped = []
+
+    def stat(self, path):
+        """ Drop the connection when the first marker is looked for. """
+
+        if (not dropped) and path.endswith(UPLOAD_COMPLETE_MARKER):
+            dropped.append(self)
+        if self in dropped:
+            raise OSError("Socket is closed")
+
+        return real_stat(self, path)
+
+
+    monkeypatch.setattr(FakeSFTP, 'stat', stat)
+    assert handler.uploadToRemote(output_dir, db_names=())
+    assert len(dropped) == 1
+    assert loadPickle(remote_dir, PICKLE_NAME) == 'new'
+
+
+
+@pytest.mark.parametrize('second', [(1, 'token1'), (1, 'token2'), (2, 'token2')])
+def testChildKeepsAnUnsentMonteCarloSolution(tmp_path, monkeypatch, second):
+    """ Check that a Monte Carlo solution which could not be uploaded is not overwritten by the one of another
+        assignment or version of the trajectory, while the same input is saved again.
+    """
+
+    node = ChildNode(tmp_path, monkeypatch, 'mc', MCMODE_PHASE2)
+    phase1_dir = os.path.join(node.home, 'files', 'phase1')
+    first = (1, 'token1')
+    for i, (traj_version, token) in enumerate([first, second]):
+        traj = makeSolution([OBS_A, OBS_B])
+        traj.traj_version, traj.assignment_token = traj_version, token
+        savePickle(traj, phase1_dir, makeDispatchedPhase1Name(traj.longname + '_trajectory.pickle', \
+            traj.traj_id, token=token))
+
+        # The connection drops before the first solution is uploaded
+        node.start()
+        node.online = i > 0
+        node.solve()
+        node.online = True
+
+    node.upload()
+    node.stop()
+    trajs = [traj for traj in listUploads(node) if not traj.phase_1_only]
+    assert [(traj.traj_version, traj.assignment_token) for traj in trajs] == [first]*2
+    assert len(glob.glob(os.path.join(phase1_dir, 'inprogress', '*.pickle'))) == int(second != first)
+    assert len(glob.glob(os.path.join(phase1_dir, 'processed', '*.pickle'))) == 1

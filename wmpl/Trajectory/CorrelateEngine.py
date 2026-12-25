@@ -2116,6 +2116,15 @@ class TrajectoryCorrelator(object):
                 if saved_assignment is not None:
                     traj.assignment = saved_assignment
 
+                # A child node keeps its solution of another input of the meteor until it is uploaded
+                if getattr(self.dh, 'isRemoteChild', lambda: False)() \
+                    and hasattr(self.dh, 'overwritesUnsentSolution') \
+                    and self.dh.overwritesUnsentSolution(traj):
+                    log.info("{} would overwrite a solution which was not uploaded yet, deferring".format( \
+                        getattr(traj, 'traj_id', '')))
+                    self.last_solve_deferred = True
+                    return False
+
                 # Defer or reject stale local non-MC results before overwriting an existing superset or
                 #   claimed solution
                 if (mcmode != MCMODE_PHASE2) and (not getattr(self.dh, 'isRemoteChild', lambda: False)()):

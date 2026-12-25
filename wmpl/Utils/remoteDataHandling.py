@@ -50,6 +50,10 @@ log = logging.getLogger("wmpl_logger")
 # Name of the empty file uploaded last into a trajectory folder, which marks that the upload is complete
 UPLOAD_COMPLETE_MARKER = 'upload_complete'
 
+# Longest time for which a child waits for the parent to take a trajectory folder before it uploads another
+#   one with the same name (s)
+UPLOAD_WAIT_TIME = 3*86400
+
 # Name of the file in the database folder which marks that the last database upload failed
 DB_UPLOAD_PENDING_MARKER = 'db_upload_pending'
 
@@ -1405,6 +1409,34 @@ class RemoteDataHandler(object):
 
 
 
+    def _isUploadWaiting(self, rem_name):
+        """ Check whether a file uploaded earlier is still in the home folder of the node, so the parent has
+            not taken it yet.
+
+        Arguments:
+            rem_name: [str] Name of the file on the parent.
+
+        Return:
+            [bool] False if the file is not there or is older than UPLOAD_WAIT_TIME, True otherwise.
+        """
+
+        # Connect again and check once more if the connection dropped
+        for _ in range(2):
+            try:
+                if (self.sftp_client is None) and (not self.getSFTPConnection()):
+                    continue
+
+                return time.time() - self.sftp_client.stat(rem_name).st_mtime < UPLOAD_WAIT_TIME
+
+            except Exception as e:
+                if getattr(e, 'errno', None) == errno.ENOENT:
+                    return False
+                self.closeSFTPConnection()
+
+        return True
+
+
+
     def _receiptBlockedByFailedTraj(self, local_full_name, local_name, failed_traj_dirs):
         """ Check whether a phase1 receipt corresponds to a trajectory whose upload failed.
 
@@ -1538,6 +1570,16 @@ class RemoteDataHandler(object):
                     traj_success_flag = True
                     traj_basename = os.path.basename(dirpath)
                     rem_path = posixpath.join('files', 'trajectories', traj_basename)
+
+                    # A complete folder which the parent has not taken yet is not overwritten
+                    if self._isUploadWaiting(posixpath.join(rem_path, UPLOAD_COMPLETE_MARKER)):
+                        log.info('the parent has not taken {} yet, will retry on next loop'.format( \
+                            traj_basename))
+                        failed_traj_dirs.add(traj_basename)
+                        traj_ok = False
+                        success_flag = False
+                        continue
+
                     if self.sftp_client is None:
                         self.getSFTPConnection(verbose=verbose)
                     try:
