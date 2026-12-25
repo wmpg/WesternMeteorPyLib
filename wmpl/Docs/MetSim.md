@@ -86,6 +86,24 @@ Gravity does two things to a fragment:
 Without drag, the drop is the free fall `g*t^2/2`. With drag it is smaller: a fireball that slows from
 13 to 2.5 km/s drops by 86 m in 9 s, not 390 m.
 
+### Simulating a meteor on another planet
+
+The gravity at the surface is `g0` in the constants (9.81 m/s^2 by default), and it decreases with the height.
+Together with the radius and the atmosphere it can be changed to simulate a meteor on another planet, e.g. for
+Mars:
+
+```python
+const.g0 = 3.73
+const.r_earth = 3389500.0
+const.atm_table_ht = heights
+const.atm_table_log10_rho = np.log10(densities)
+```
+
+`heights` (m, from the bottom up) and `densities` (kg/m^3) are the density profile of the atmosphere, which has
+to be taken from a model of the planet. All constants are saved in the JSON file of the fit. The luminous
+efficiencies were measured or computed for the air of the Earth, so the brightness is less certain in another
+atmosphere.
+
 ## Stepping through time
 
 The equations cannot be solved on paper, so the simulation takes them in steps of `dt`. In each step, the

@@ -1831,7 +1831,7 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
     cdef bint disruption_on = const_obj.disruption_on
     cdef bint fragmentation_on = const_obj.fragmentation_on
     cdef bint show_individual_lcs = const_obj.fragmentation_show_individual_lcs
-    cdef double G0 = hooks.G0
+    cdef double G0 = getattr(const_obj, 'g0', hooks.G0)
     cdef object dens_co_poly = const_obj.dens_co
 
     # Distance of the beginning from the centre of the Earth times the cosine of the zenith angle, from which
