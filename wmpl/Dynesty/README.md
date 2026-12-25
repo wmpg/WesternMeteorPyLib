@@ -241,6 +241,8 @@ Every sample of the parameters is run with the [MetSim ablation model](../Docs/M
 * **Light curve:** the simulated luminosity (W) is compared with the observed one at the same heights. If the exposure of the camera is longer than the time step of the simulation, the luminosity is averaged over the exposure, and a step at the edge of a frame counts with the part of it which is in the frame.
 * **Lag:** the length along the path of the leading fragment is compared with the observed one at the same times (m). The observed and the simulated lag use the same speed.
 
+Points which are ignored in the trajectory solution are not used for either part, and the MetSim GUI does not show them either. Points of the light curve fainter than magnitude +8 are not used. The number of ignored points of the light curve is printed at the start.
+
 The light curves of USG/CNEOS fireballs are compared in time instead of in height, see [USG/CNEOS Fireballs](#usgcneos-fireballs).
 
 The wake can be compared too, see [The Wake](#the-wake).
