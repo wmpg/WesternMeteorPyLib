@@ -2170,6 +2170,22 @@
       <string>PSO particles</string>
      </property>
     </widget>
+    <widget class="QPushButton" name="fitStationsButton">
+     <property name="geometry">
+      <rect>
+       <x>280</x>
+       <y>2</y>
+       <width>101</width>
+       <height>23</height>
+      </rect>
+     </property>
+     <property name="toolTip">
+      <string>Choose the stations used in the auto fit and in the fit of the time offset</string>
+     </property>
+     <property name="text">
+      <string>Stations</string>
+     </property>
+    </widget>
     <widget class="QLineEdit" name="inputAutoFitLagWeightHtChange">
      <property name="geometry">
       <rect>
