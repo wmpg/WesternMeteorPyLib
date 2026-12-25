@@ -147,7 +147,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--wake` | Folder with the [wake profiles](#the-wake) measured with mirfit (`wid_*.txt`), which are fitted together with the light curve and the lag. |
 | `--n_wakes` | Number of wake profiles which are fitted, 10 by default, see [The Wake](#the-wake). `0` fits all. |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
-| `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
+| `--pick_pos` | Position of the picks in the frames (0 to 1), as the meteor moves during the exposure. The heights of the light curve are moved to the end of the frames. <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs).<br>• `1`: Trailing edge. |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
 | `--fit_data` | Data to fit: `lum` (light curve), `lag`, `wake` (needs `--wake`), or several of them separated by commas, e.g. `lum,lag`. All the available data by default, so the light curve and the lag, and the wake with `--wake`. The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
 | `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |

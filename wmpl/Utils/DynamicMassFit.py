@@ -1,4 +1,5 @@
 import os
+import sys
 
 import numpy as np
 import scipy.optimize
@@ -637,6 +638,12 @@ if __name__ == "__main__":
         print()
         print(single_body.summary())
         print()
+
+        # Stop if the body did not decelerate, as neither its mass nor its dark flight is known
+        if not single_body.massIsDetermined():
+            sys.exit("The dynamic mass was not computed. Give the heights HT_MAX and HT_MIN to compute it " \
+                "from the deceleration between them.")
+
         ht_max = single_body.windowHeight()/1000
 
     # Top height (if negative, e.g. -3, the last 3 km from the bottom will be taken)

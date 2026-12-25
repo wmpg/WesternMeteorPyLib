@@ -28,6 +28,7 @@ trajectories in `processed_trajectories.json`, see
 - [Stopping and restarting](#stopping-and-restarting)
 - [Command line reference](#command-line-reference)
 - [Inspecting the databases with CorrelateDB](#inspecting-the-databases-with-correlatedb)
+- [The history of the trajectory IDs](#the-history-of-the-trajectory-ids)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -64,7 +65,7 @@ Solving a meteor is done in three stages:
    station), and the intersection of the two planes of the lines of sight gives a plausible meteor:
    it begins between 50 and 150 km and ends between 20 and 130 km, below where it began, the
    average velocities measured by the two stations differ by no more than `--maxveldiff` percent, and
-   their mean is between 3 and 73 km/s. A group of paired observations is a candidate. Two
+   their mean is between 3 and 75 km/s. A group of paired observations is a candidate. Two
    candidates are compared by the mean times of their reference observations (the last observation
    of each candidate). If these are within `--maxtoffset` seconds and the candidates share two or more
    observations, they are merged; if they share only one observation, they are merged only if their
@@ -257,14 +258,16 @@ the stage to the file name:
 | `3` | `_simplemc` |
 | `0` or `7` | `_full` |
 
-## Final trajectory heights and station separation
+## Final trajectory heights, speed and station separation
 
-The correlator checks the heights above mean sea level of each simple and Monte Carlo solution before
-saving it or sending it to the geocentric pipeline. The begin height must be 50-200 km and the end height
-10-200 km, including the endpoints. At least two stations used in the final fit must be 5 km or more
-apart. Nearby cameras may still contribute when another retained station provides that separation.
-If adding observations puts a solution outside the limits, the previous solution stays in place. If a
-Monte Carlo result fails the check in mode 2, the simple solution stays in place.
+The correlator checks the heights above mean sea level and the average speed of each simple and Monte Carlo
+solution before saving it or sending it to the geocentric pipeline. The begin height must be 50-200 km, the
+end height 10-200 km and the average speed 3-75 km/s, including the endpoints. A meteor bound to the Sun can
+reach 73.6 km/s in early January, when the Earth is the fastest, and the rest is a margin for the measurement
+errors. At least two stations used in the final fit must be 5 km or more apart. Nearby cameras may still
+contribute when another retained station provides that separation. If adding observations puts a solution
+outside the limits, the previous solution stays in place. If a Monte Carlo result fails the check in mode 2,
+the simple solution stays in place.
 
 ## Objects bound to the Earth
 
@@ -277,7 +280,7 @@ handles them as it always has: the simple solution is saved in `trajectories/`, 
 rejects it with `The orbit could not be computed!`. Only the GMN main server runs with `--geocentric`.
 
 A simple solution whose speed before the atmosphere (`v_inf`) is below the escape velocity at its
-reference point, and whose average speed is in the accepted range of 3-73 km/s, is not saved in
+reference point, and whose average speed is in the accepted range of 3-75 km/s, is not saved in
 `trajectories/` and not handed to the Monte Carlo stage. The solution is saved into the queue of the
 geocentric pipeline instead, as `geocentric/queue/<traj_id>_trajectory.pickle` under `--outdir`, and its
 observations are marked as paired, as they belong to this object. It is not in the trajectories
@@ -344,6 +347,7 @@ The correlator keeps its state in SQLite databases in `--dbdir`:
 | `trajectories.db` | Every trajectory with its observations and the path of its folder (`trajectories`), the trajectories which failed to solve (`failed_trajectories`), the observations which failed to extend an existing trajectory (`rejected_obs`), and when each day of `trajectories/` was last checked (`disk_sync`) |
 | `candidates.db` | The candidates written to `candidates/` and whether they were solved |
 | `ingest.db` | The observations read from the night folders, only with `--ingestcache` |
+| `trajectory_ids.db` | All trajectory IDs and which ID replaced which, only if it is [filled separately](#the-history-of-the-trajectory-ids) |
 
 The databases are split because SQLite allows only one writer at a time, so the stages block each
 other less. They use write-ahead logging, which does not work on network file systems such as NFS
@@ -655,8 +659,8 @@ the command line to look into the databases.
 | Option | Description |
 | :--- | :--- |
 | `--dir_path` | Folder of the databases (`--dbdir`). |
-| `--database` | `observations`, `trajectories` or `candidates`. |
-| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. |
+| `--database` | `observations`, `trajectories`, `candidates` or `trajectory_ids`. |
+| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. For `trajectory_ids`, `status`, `fill` or `lookup`, see [The history of the trajectory IDs](#the-history-of-the-trajectory-ids). |
 | `--stmt` | SQL statement for `--action execute`. |
 | `-r`, `--timerange` | Time range for `purge` and `copy`, as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. |
 | `--logdir` | Folder of the log. A `logs` folder next to the databases by default. |
@@ -677,6 +681,86 @@ python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database t
 ```
 
 `execute` and `purge` change a live database, so stop the correlator first unless you only read.
+
+## The history of the trajectory IDs
+
+A trajectory gets a new ID every time it is solved again, e.g. when a station uploads its data late. The
+removed rows of `trajectories.db` still show which ID was replaced by which, but they are deleted 21 days
+after the meteor, or moved to the monthly archives. `trajectory_ids.db` keeps this record for good. The correlator does
+not use it, and it has to be filled with a separate command.
+
+It has the following tables:
+
+| Table | What it holds |
+| :--- | :--- |
+| `ids` | Every ID, with the status `1` if it is valid and `0` if it was removed |
+| `observations` | The observations of every ID, with the station, the mean time as a Julian date, and `ignored` set to `1` if the solver rejected the observation |
+| `links` | The old and the new ID, the kind of the change, and the date (UTC) of the run which recorded it. `trajectories.db` does not have the date of the change itself |
+
+Two solutions are of the same meteor if they used the same observation, or if the new one considered all
+the observations which the old one used and rejected them. The kinds are:
+
+| `kind` | Meaning |
+| :--- | :--- |
+| `replaced` | The meteor was solved again |
+| `merged` | The new ID also replaced an ID with other observations, or it existed before and was kept |
+| `split` | The observations of the old ID are now in several solutions |
+
+If another solution only rejected some of the observations of a removed ID, it can be of another meteor,
+so they are not linked. An ID which was removed and never solved again has no link either, and neither have
+old solutions without the IDs of their observations. An object whose published solution was later handed over
+to the [geocentric pipeline](#objects-bound-to-the-earth) is also shown as removed and not replaced.
+
+### Filling it every hour
+
+Run this every hour, e.g. with cron, as the same user as the correlator:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action fill
+```
+
+The correlator can keep running, as `trajectories.db` is opened read-only and only for a moment. A run
+which was interrupted is completed by the next one. The IDs which are removed and overwritten between two runs
+are not recorded, as a new solution with the same reference time overwrites the row of the old one. This is why
+once a day is not often enough.
+
+The first time, give the monthly archives too, from the oldest to the newest. Unpacked backups of
+`trajectories.db` can be given in the same way:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action fill --archives /home/user/traj_db/202610_trajectories.db /home/user/traj_db/202611_trajectories.db
+```
+
+The archives written before this command was added are not in the order in which the solutions were saved. The
+current ID is still right for their IDs, but the kinds and the order of the changes in between may not be, and a
+valid ID can rarely be shown as replaced if another solution rejected all its observations.
+
+A database with 160 000 trajectories takes about half a minute the first time and a few seconds
+afterwards, and `trajectory_ids.db` needs about 600 bytes for every ID. It is never purged and cannot be
+made again from the other databases, so back it up, and keep it when the other databases are deleted to
+process everything again.
+
+### Looking up an ID
+
+Give any old or current ID:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action lookup --traj_id 20261213021949_yyGPp
+```
+
+```
+Current ID: 20261213021949_snCw0
+20261213021949_IX4dO -> 20261213021949_yyGPp  replaced  2026-12-24 06:00:12
+20261213021949_yyGPp -> 20261213021949_XA2tC  replaced  2026-12-24 06:00:12
+20261213021949_XA2tC -> 20261213021949_mGMWU  replaced  2026-12-24 06:00:12
+20261213021949_mGMWU -> 20261213021949_snCw0  replaced  2026-12-24 06:00:12
+```
+
+There are two current IDs if the solution was split, and none if it was removed and not replaced.
+`--action status` prints the number of the IDs and links.
 
 ## Troubleshooting
 

@@ -138,6 +138,26 @@ As the file is run as Python code, only open files you trust.
 4. `Auto fit refinement` improves a fit which is already close. It finds the best values, but not their
    uncertainties.
 
+### Stations used in the fits
+
+`Auto fit refinement` and `Fit time offset t0` use the points which are shown in the plots:
+
+- **Light curve:** the magnitudes of all files, or those of the separate light curve instead of the ones in the
+  trajectory file if it is given with `--lc`. Magnitudes of +8 and fainter in the trajectory file are not used, as
+  cameras without photometry often have such values.
+- **Length:** the points of the trajectory and of the ECSV files, and those of a `.met` file if they were
+  measured with mirfit.
+- Points which were ignored in the trajectory solution are not used.
+
+Click `Stations` to leave out a station, separately for its light curve and its length, for example one whose
+light curve is saturated or whose clock is wrong. Its points stay in the plots, but they are faint. A station which
+is in the trajectory more than once has a row for each of its observations. The choice is not saved, and all
+stations are used when the GUI is opened again.
+
+![Lag plot with one station left out, and the window with the checkboxes](figures/MetSimGUI_stations.png)
+
+*The length of the station 01G is not used, so its points are faint.*
+
 ## Saved files
 
 The files are saved in the folder of the trajectory:

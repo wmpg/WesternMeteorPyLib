@@ -141,7 +141,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         only_plot: [bool] Flag to only generate plots and skip the Dynesty run. True by default.
         cores: [int] Number of CPU cores to use. None by default (uses all available).
         pool_MPI: [object] MPI pool object for parallel execution. None by default.
-        pick_position: [int] Index to pick specific position/station data. 0 by default.
+        pick_position: [float] Position of the picks in the frames, 0 for the leading edge of the meteor,
+            0.5 for its centre and 1 for the trailing edge. 0 by default.
         extraprior_file: [str] Path to an extra prior file. Empty string by default.
         save_backup: [bool] Flag to save a backup of the results. True by default.
         fit_lag_time_offset: [bool] Fit the time at which the simulation passes the height of the first lag
@@ -818,7 +819,8 @@ class autoSetupDynestyFiles:
             prior_file: [str] Path to the prior file. Empty string by default.
             output_dir: [str] Path to the output directory. Empty string by default.
             use_all_cameras: [bool] Flag to use all cameras. False by default.
-            pick_position: [int] Index to pick specific position/station data. 0 by default.
+            pick_position: [float] Position of the picks in the frames, 0 for the leading edge of the meteor,
+                0.5 for its centre and 1 for the trailing edge. 0 by default.
             extraprior_file: [str] Path to an extra prior file. Empty string by default.
             camera_file: [str] Path to a camera file. Empty string by default, which looks for one in the
                 folder of the observations.
@@ -1779,8 +1781,8 @@ if __name__ == "__main__":
         action="store_true")
 
     arg_parser.add_argument('--pick_pos', metavar='PICK_POSITION_REAL', type=float, default=0,
-        help="correction for pick position in the meteor frame raging from from 0 to 1, " \
-        "for leading edge picks is 0 for the centroid on the entire meteor is 0.5.")
+        help="Position of the picks in the frames from 0 to 1: 0 for the leading edge of the meteor, 0.5 " \
+        "for its centre and 1 for the trailing edge. 0 by default.")
 
     arg_parser.add_argument('--cores', metavar='CORES', type=int, default=None,
         help="Number of cores to use. Default = all available.")

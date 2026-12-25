@@ -63,7 +63,8 @@ def solvedFireball():
 
 
 
-def observedBody(ht_frags, sigma, growth=K_GROWTH, noise=LEN_NOISE, noise_time=None, seed=1):
+def observedBody(ht_frags, sigma, growth=K_GROWTH, noise=LEN_NOISE, noise_time=None, seed=1, \
+    k_first=K_FIRST):
     """ Give the synthetic fireball the lengths of a body which ablates and fragments at the given heights.
 
     Arguments:
@@ -75,6 +76,7 @@ def observedBody(ht_frags, sigma, growth=K_GROWTH, noise=LEN_NOISE, noise_time=N
         noise: [float] Noise of the lengths (m). LEN_NOISE by default.
         noise_time: [float] Correlation time of the noise (s). None by default, for independent points.
         seed: [int] Seed of the noise. 1 by default.
+        k_first: [float] Ballistic coefficient at the first point (m^2/kg). K_FIRST by default.
 
     Return:
         (traj, k_last): [tuple] Trajectory and the ballistic coefficient at its last point (m^2/kg).
@@ -94,7 +96,7 @@ def observedBody(ht_frags, sigma, growth=K_GROWTH, noise=LEN_NOISE, noise_time=N
 
     def ballisticCoeff(length, vel):
         n_frags = np.count_nonzero(length > len_frags)
-        return K_FIRST*growth**n_frags*np.exp(sigma*(vel_air_first**2 - (vel - geometry.v_rotation)**2)/6)
+        return k_first*growth**n_frags*np.exp(sigma*(vel_air_first**2 - (vel - geometry.v_rotation)**2)/6)
 
 
     def motion(_, state):
@@ -283,6 +285,37 @@ def testPicksWhichStopMovingAreNotAFragmentation(duration):
     # Take no speed for an outlier, which leaves only those after the last body
     inliers = fit_stopped.speedInliers(*pointToPointSpeeds(fit_stopped, obs), n_sigma=1e3)
     assert np.all(inliers[:-n_stopped - 10]) and not np.any(inliers[-n_stopped:])
+
+
+
+def testAMassWithoutDecelerationIsNotKnown(tmp_path):
+    """ A body which is too heavy to decelerate measurably gets a warning instead of a mass, also from
+        DynamicMassFit, and the usual one does not.
+    """
+
+    traj, _ = observedBody([], ABLATION_COEFF_CHONDRITE)
+    fit = fitSingleBody(traj)
+
+    assert fit.massIsDetermined()
+    assert "the mass is not known" not in fit.summary()
+
+
+    traj, _ = observedBody([], ABLATION_COEFF_CHONDRITE, k_first=1e-6)
+    fit = fitSingleBody(traj)
+
+    assert not fit.massIsDetermined()
+    assert "the mass is not known" in fit.summary()
+
+    # Run the program on it
+    savePickle(traj, str(tmp_path), "synthetic_trajectory.pickle")
+    res = subprocess.run([sys.executable, "-m", "wmpl.Utils.DynamicMassFit", \
+        str(tmp_path/"synthetic_trajectory.pickle"), "--atmsw", "constant"], stdout=subprocess.PIPE, \
+        stderr=subprocess.PIPE, universal_newlines=True, env=dict(os.environ, MPLBACKEND="Agg"))
+
+    assert res.returncode == 1
+    assert "The dynamic mass was not computed" in res.stderr
+    assert "Traceback" not in res.stderr
+    assert "Dynamic mass at" not in res.stdout
 
 
 
