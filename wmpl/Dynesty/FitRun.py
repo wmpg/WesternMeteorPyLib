@@ -228,7 +228,7 @@ def prepareRun(problem, sim_results):
     # All samples of the run have to be compared with all points
     if not np.isfinite(sample.log_likelihood):
         raise FitPriorsError("The run was not started, as the solution in the GUI cannot be compared with " \
-            "all points. {:s} Improve it first with Fit.".format(startProblem(sample.comparison)))
+            "all points. {:s} Improve it first.".format(startProblem(sample.comparison)))
 
     problem = copy.copy(run.problem)
     problem.start_log_likelihood = float(problem.logLikelihood())
@@ -799,6 +799,73 @@ def summarizeResults(results, bounds, flags_dict):
 
 
 
+class RunParameters(object):
+    def __init__(self, run_dir):
+        """ Parameters of a run, with the speed and the zenith angle relative to the ground, as in the GUI.
+
+        Arguments:
+            run_dir: [str] Path to the folder of the run.
+        """
+
+        self.problem = loadFitProblem(problemPath(run_dir))
+
+        # Start values, and lowest and highest values which are allowed, by the names of the parameters
+        limits = QuickFitRun(self.problem).result('finished').limits
+        self.start = self.relativeToGround({name: self.problem.start_values[name] for name in limits})
+        self.limits = {name: tuple([self.relativeToGround({name: limit})[name] for limit in values]) \
+            for name, values in limits.items()}
+
+
+
+    def relativeToGround(self, values):
+        """ Convert the values of the parameters from the inertial frame.
+
+        Arguments:
+            values: [dict] The values by the names of the parameters. The others are at their start values.
+
+        Return:
+            [dict] The values with the speed and the zenith angle relative to the ground.
+        """
+
+        return valuesRelativeToGround(self.problem, values, Constants())
+
+
+
+    def isNormal(self, name):
+        """ Check if a parameter has a normal prior.
+
+        Arguments:
+            name: [str] Name of the parameter.
+
+        Return:
+            [bool] True if it is normal.
+        """
+
+        return 'norm' in self.problem.flags_dict[name]
+
+
+
+    def posterior(self, summary):
+        """ Convert the result of the run.
+
+        Arguments:
+            summary: [dict] See summarizeResults.
+
+        Return:
+            [dict] Best value, median, and lower and upper limit of the 95% range by the name of the
+                parameter, without the noise.
+        """
+
+        # Convert the ranges of every parameter with the medians of the others
+        best = self.relativeToGround({name: summary[name]['best'] for name in self.start})
+        medians = {name: summary[name]['median'] for name in self.start}
+
+        return {name: (best[name], ) + tuple([self.relativeToGround(dict(medians, \
+            **{name: summary[name][key]}))[name] for key in ('median', 'lower', 'upper')]) \
+            for name in self.start}
+
+
+
 def loadRunResult(run_dir):
     """ Load the result of a finished run in the form of the result of a quick fit.
 
@@ -811,20 +878,15 @@ def loadRunResult(run_dir):
             values. The residuals are the ones of the most likely noise, as in the quick fit.
     """
 
-    problem = loadFitProblem(problemPath(run_dir))
+    run_parameters = RunParameters(run_dir)
+    problem = run_parameters.problem
     status = readStatus(run_dir)
     summary = status['result']
 
     names = fittedNames(problem)
     values = {name: summary[name]['best'] for name in names}
     best = compareWithObservations(problem, values)
-
-    # Convert the ranges of every parameter with the medians of the others
-    posterior = {}
-    medians = {name: summary[name]['median'] for name in names}
-    for name in names:
-        posterior[name] = tuple([valuesRelativeToGround(problem, dict(medians, \
-            **{name: summary[name][key]}), Constants())[name] for key in ('median', 'lower', 'upper')])
+    posterior = {name: values[1:] for name, values in run_parameters.posterior(summary).items()}
 
     limits = QuickFitRun(problem).result('finished').limits
     repeats_prior = [name for name in names if summary[name]['repeats_prior']]

@@ -28,7 +28,7 @@ from PyQt5.uic import loadUi
 
 from wmpl.Formats.Met import loadMet
 from wmpl.Formats.ECSV import loadECSVs
-from wmpl.MetSim.FitWindow import FitStationsWindow, FitWindow, HistoryWindow
+from wmpl.MetSim.FitWindow import FitWindow, HistoryWindow
 from wmpl.MetSim.GUITools import MatplotlibPopupWindow
 from wmpl.MetSim.MetSimErosion import runSimulation, Constants, zenithAngleAtSimulationBegin, \
     constantsRelativeToGround, loadedConstantsRelativeToGround, usesAtmDensityTable, atmDensityDescription
@@ -3363,7 +3363,9 @@ class MetSimGUI(QMainWindow):
 
         # Stations which are not used in the fits
         self.fit_stations_off = set()
-        self.fit_stations_window = None
+
+        # Lowest and highest height of the points used in the fit window (m), None if all are used
+        self.fit_heights = None
 
         # Window of the fit, and the simulation of its result until it is accepted
         self.fit_window = None
@@ -3533,7 +3535,6 @@ class MetSimGUI(QMainWindow):
 
 
         self.runSimButton.clicked.connect(self.runSimulationGUI)
-        self.fitStationsButton.clicked.connect(self.openFitStationsWindow)
         self.fitWindowButton.clicked.connect(self.openFitWindow)
 
 
@@ -4595,6 +4596,14 @@ class MetSimGUI(QMainWindow):
                     plt_handle.text(x_min, TEXT_LABEL_HT_PAD \
                         + self.const.disruption_height/1000, "Disruption", size=7, alpha=0.5)
 
+
+
+        # Shade the heights which are not used in the fit window
+        if self.fit_heights is not None:
+            for ht_min, ht_max in ((y_min, self.fit_heights[0]/1000), (self.fit_heights[1]/1000, y_max)):
+                if ht_max > ht_min:
+                    plt_handle.axhspan(max(ht_min, y_min), min(ht_max, y_max), facecolor='k', alpha=0.1, \
+                        zorder=0)
 
 
         # Overlay drag-fit unobserved gaps, peak dynamic pressure and detected sudden K changes when present
@@ -5856,7 +5865,46 @@ class MetSimGUI(QMainWindow):
                 number of all points.
         """
 
-        height_data, mag_data, time_data, len_data = self.fitInputData().T
+        return self.pointsRMS(self.fitInputData())
+
+
+
+    def stationRMS(self):
+        """ Compute how well the shown simulation fits the points of every station, also of the ones which are
+            not used in the fits.
+
+        Return:
+            [dict] Root mean square of the residuals of the magnitudes or the lengths (m), by the tuples of
+                'lum' or 'len' and the key of the points. NaN if there is nothing to compare.
+        """
+
+        light_curves, lengths = self.visiblePoints()
+
+        rms = {}
+        if self.simulation_results is not None:
+
+            for points in light_curves:
+                rms[('lum', ) + points.key()] = self.pointsRMS(fitInputRows([points], []))[0][0]
+
+            for points in lengths:
+                if points.len_data is not None:
+                    rms[('len', ) + points.key()] = self.pointsRMS(fitInputRows([], [points]))[1][0]
+
+        return rms
+
+
+
+    def pointsRMS(self, fit_input_data):
+        """ Compute how well the shown simulation fits the given points, as they are plotted.
+
+        Arguments:
+            fit_input_data: [ndarray] The points, see wmpl.MetSim.VisiblePoints.fitInputRows.
+
+        Return:
+            (rms_mag, rms_len): [tuple of tuples] See fitRMS.
+        """
+
+        height_data, mag_data, time_data, len_data = fit_input_data.T
 
         # Interpolate the simulated magnitude at the observed heights
         mag_sim = scipy.interpolate.interp1d(self.simulation_results.leading_frag_height_arr, \
@@ -6464,21 +6512,6 @@ class MetSimGUI(QMainWindow):
         """
 
         return fitInputRows(*self.fitPoints())
-
-
-
-    def openFitStationsWindow(self, event):
-        """ Open the window in which the stations used in the fits are chosen. """
-
-        # Replace the window if it is already open
-        if self.fit_stations_window is not None:
-            self.fit_stations_window.close()
-
-        light_curves, lengths = self.visiblePoints()
-
-        self.fit_stations_window = FitStationsWindow(self, light_curves, lengths, self.fit_stations_off, \
-            self.fitStationsChanged)
-        self.fit_stations_window.show()
 
 
 

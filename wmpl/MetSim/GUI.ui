@@ -1213,7 +1213,7 @@
       </rect>
      </property>
      <property name="toolTip">
-      <string>Fit the time at which the simulation passes the height of the first observed point, instead of fixing it to the time of that point</string>
+      <string>Fit the time at which the simulation passes the height of the first observed point, instead of fixing it to the time of that point. Click Fit to choose the stations which are used for it</string>
      </property>
      <property name="text">
       <string>Fit time offset t0</string>
@@ -2064,9 +2064,9 @@
      <property name="geometry">
       <rect>
        <x>10</x>
-       <y>25</y>
+       <y>35</y>
        <width>171</width>
-       <height>41</height>
+       <height>61</height>
       </rect>
      </property>
      <property name="toolTip">
@@ -2090,22 +2090,6 @@
      </property>
      <property name="wordWrap">
       <bool>true</bool>
-     </property>
-    </widget>
-    <widget class="QPushButton" name="fitStationsButton">
-     <property name="geometry">
-      <rect>
-       <x>10</x>
-       <y>75</y>
-       <width>171</width>
-       <height>31</height>
-      </rect>
-     </property>
-     <property name="toolTip">
-      <string>Choose the stations used in the fits and in the fit of the time offset</string>
-     </property>
-     <property name="text">
-      <string>Stations</string>
      </property>
     </widget>
    </widget>

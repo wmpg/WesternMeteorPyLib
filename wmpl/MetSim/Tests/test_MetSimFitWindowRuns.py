@@ -32,8 +32,9 @@ from wmpl.Dynesty import FitRun
 from wmpl.Dynesty.FitProblem import loadFitProblem, simulationDifferences
 from wmpl.Dynesty.QuickFit import valuesRelativeToGround
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT, FAINT_START
-from wmpl.MetSim.FitWindow import COLUMN_MAX, COLUMN_MEDIAN, COLUMN_MIN, COLUMN_RANGE, COLUMN_RESULT, \
-    COLUMN_VALUE, PRIOR_COLOR, RED_COLOR
+from wmpl.MetSim.FitWidgets import COLUMN_MAX, COLUMN_MIN, COLUMN_RESULT, COLUMN_VALUE, PRIOR_COLOR, \
+    RED_COLOR, RUN_BEST, RUN_MEDIAN, RUN_RANGE, RUN_START
+from wmpl.MetSim.FitWindow import STATION_FPS, STATION_NAME
 from wmpl.MetSim.GUI import MetSimGUI, changedConstants, copyConstants
 from wmpl.MetSim.Tests.ExampleGUI import qtApp
 from wmpl.MetSim.Tests.test_MetSimFitWindow import ENTRIES, candidateLines, chosenNames, fitPool, fitWindow, \
@@ -132,6 +133,21 @@ def finishRun(run_dir, result=None, repeats_prior=()):
 
 
 
+def runRow(window, name):
+    """ Take the row of a parameter in the table of the chosen run.
+
+    Arguments:
+        window: [FitWindow object] The window.
+        name: [str] Name of the parameter.
+
+    Return:
+        [QTreeWidgetItem] The row.
+    """
+
+    return window.run_table.topLevelItem(list(window.run_table.run_parameters.start).index(name))
+
+
+
 def testRunHasTheProblemOfTheWindow(qtApp, tmp_path, startedRuns):
     """ Check that the files of a run of one fragment have the choices of the window: the parameters, the
         ranges, the stations, the heights and the frame rates, and that the start has the same likelihood and
@@ -151,7 +167,7 @@ def testRunHasTheProblemOfTheWindow(qtApp, tmp_path, startedRuns):
 
     window.parameters['height_EF0'].item.setText(COLUMN_MIN, "85")
     window.parameters['height_EF0'].item.setText(COLUMN_MAX, "89.5")
-    window.station_table.item(1, 4).setText("50")
+    window.station_table.item(1, STATION_FPS).setText("50")
     window.height_boxes[0][1].setText("78")
     gui.fit_stations_off.add(('len', ) + light_curves[0].key())
     gui.runSimulationGUI()
@@ -178,7 +194,7 @@ def testRunHasTheProblemOfTheWindow(qtApp, tmp_path, startedRuns):
 
     # The window says what is fitted
     description = "It fits the light curve of XX0001, XX0002 and the lag of XX0002, above 78 km, with 300 " \
-        "live points. Typed frames/s: XX0002 50. Typed ranges: Height (EF0) 85 to 89.5 km."
+        "live points. Typed frames/s: XX0002 50. Changed priors: Height (EF0) uniform, 85 to 89.5 km."
     assert window.run_label.text().endswith("\n" + description)
     assert window.runs_box.itemData(0, Qt.ToolTipRole) == description
 
@@ -213,36 +229,38 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     window.updateRuns()
     assert window.run_label.text() == "There are no runs of this event yet."
     assert not (window.show_run_button.isEnabled() or window.stop_run_button.isEnabled())
-    assert window.tree.isColumnHidden(COLUMN_MEDIAN) and window.tree.isColumnHidden(COLUMN_RANGE)
+    assert window.run_table.topLevelItemCount() == 0
 
     window.run_button.click()
     run_dir = window.selectedRun()
     assert window.runs_box.currentText().startswith("Run 1, 20")
     assert window.runs_box.currentText().endswith(": v_init, m_init")
     assert (window.stop_run_button.text(), window.show_run_button.isEnabled()) == ("Resume", False)
+    assert [runRow(window, 'm_init').text(column) for column in (RUN_START, RUN_BEST, RUN_RANGE)] == \
+        ["3.000e-05", "", ""]
 
     finishRun(run_dir)
     window.updateRuns()
     assert window.run_label.text().startswith("Finished (1234 simulations in 1:02 h, 1:10 h with the plots)")
     assert not window.stop_run_button.isEnabled()
 
+    # The result is in the table without a click
+    rows = {name: runRow(window, name) for name in ('v_init', 'm_init')}
+    assert [rows['m_init'].text(column) for column in (RUN_BEST, RUN_MEDIAN, RUN_RANGE)] == \
+        ["2.020e-05", "2.010e-05", "1.900e-05 to 2.120e-05"]
+    assert rows['m_init'].foreground(RUN_RANGE).color() == QColor(RED_COLOR)
+    assert "highest value" in rows['m_init'].toolTip(RUN_RANGE)
+
+    # The limits of the run are the ones which were in the table of the parameters
+    for name, note in (('m_init', ""), ('v_init', " (+/-3 sigma of a normal prior)")):
+        parameter = window.parameters[name]
+        assert rows[name].toolTip(RUN_RANGE).endswith("The run allowed {:s} to {:s} {:s}{:s}".format( \
+            parameter.item.text(COLUMN_MIN), parameter.item.text(COLUMN_MAX), parameter.unit_name, note))
+
     # The run can be shown while other parameters are chosen
     tick(window, 'rho')
     window.show_run_button.click()
     assert chosenNames(window) == set(['v_init', 'm_init'])
-    rows = {name: window.parameters[name].item for name in ('v_init', 'm_init')}
-    assert not window.tree.isColumnHidden(COLUMN_MEDIAN)
-    assert window.tree.headerItem().text(COLUMN_RESULT) == "Best"
-    assert [rows['m_init'].text(column) for column in (COLUMN_RESULT, COLUMN_MEDIAN, COLUMN_RANGE)] == \
-        ["2.020e-05", "2.010e-05", "1.900e-05 to 2.120e-05"]
-    assert rows['m_init'].foreground(COLUMN_RANGE).color() == QColor(RED_COLOR)
-    assert "highest value" in rows['m_init'].toolTip(COLUMN_RANGE)
-
-    # The limits of the run are the ones which were in the table
-    for name, note in (('m_init', ""), ('v_init', " (+/-3 sigma of a normal prior)")):
-        assert rows[name].toolTip(COLUMN_RANGE).endswith("The run allowed {:s} to {:s} {:s}{:s}".format( \
-            rows[name].text(COLUMN_MIN), rows[name].text(COLUMN_MAX), window.parameters[name].unit_name, \
-            note))
     assert "reach a limit" in window.message_label.text()
     assert "other values" not in window.message_label.text()
     assert "other points" not in window.message_label.text()
@@ -250,9 +268,10 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     # The speed is relative to the ground, as in the GUI
     result = window.fit_result
     v_best = valuesRelativeToGround(result.problem, result.values, gui.const)['v_init']
-    assert float(rows['v_init'].text(COLUMN_RESULT)) == round(v_best/1000, 3)
-    assert rows['v_init'].text(COLUMN_MEDIAN) == "{:.3f}".format(v_best/1000 - 0.01)
-    assert rows['v_init'].foreground(COLUMN_RANGE).color() == QColor('black')
+    assert float(rows['v_init'].text(RUN_BEST)) == round(v_best/1000, 3)
+    assert rows['v_init'].text(RUN_MEDIAN) == "{:.3f}".format(v_best/1000 - 0.01)
+    assert rows['v_init'].foreground(RUN_RANGE).color() == QColor('black')
+    assert window.parameters['v_init'].item.text(COLUMN_RESULT) == rows['v_init'].text(RUN_BEST)
 
     # The GUI is not changed yet, and no run can be started from the result
     assert candidateLines(gui) == 3
@@ -261,7 +280,7 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     assert "Click Accept" in window.message_label.text()
     assert len(startedRuns) == 1
 
-    # The ranges are still shown after the best solution was accepted
+    # Accept the best solution
     sim_run = window.candidate_sim
     window.accept_button.click()
     assert "taken into the GUI" in window.message_label.text()
@@ -269,12 +288,12 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     assert not simulationDifferences(gui.simulation_results, sim_run)
     assert gui.history[-1].changed == "Nautilus run of v_init, m_init"
     assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "2.020e-05"
-    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
 
+    # The result of the run is kept in its table when the GUI goes back
     window.revert_button.click()
     assert not changedConstants(gui.const, const_start)
-    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == ""
-    assert window.tree.isColumnHidden(COLUMN_MEDIAN)
+    assert window.tree.isColumnHidden(COLUMN_RESULT)
+    assert runRow(window, 'm_init').text(RUN_RANGE) == "1.900e-05 to 2.120e-05"
 
     # The start of the run is not named if the GUI already has its best solution
     window.show_run_button.click()
@@ -284,8 +303,7 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
 
     # A quick fit replaces the result of the run
     runFit(window)
-    assert window.tree.isColumnHidden(COLUMN_RANGE)
-    assert window.tree.headerItem().text(COLUMN_RESULT) == "Result"
+    assert not window.tree.isColumnHidden(COLUMN_RESULT)
     assert abs(window.fit_result.values['m_init'] - FAINT['m_init']) < 1e-6
     window.revert_button.click()
 
@@ -378,8 +396,8 @@ def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
     """
 
     window = fitWindow
-    row = [window.station_table.item(i, 0).text() for i in range(2)].index('XX0001')
-    rate_item = window.station_table.item(row, 4)
+    row = [window.station_table.item(i, STATION_NAME).text() for i in range(2)].index('XX0001')
+    rate_item = window.station_table.item(row, STATION_FPS)
     rate = rate_item.text()
 
     rate_item.setText("5")
@@ -392,7 +410,7 @@ def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
     assert "frame rates" not in window.message_label.text()
 
     # Take the measured frame rate again
-    window.station_table.item(row, 4).setText("")
+    window.station_table.item(row, STATION_FPS).setText("")
     window.show_run_button.click()
     assert "The run has used other frame rates than the ones in the GUI: Frames/s (fitted: XX0001 5)." \
         in window.message_label.text()
@@ -400,7 +418,7 @@ def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
     questions = answerQuestions(monkeypatch, QMessageBox.Cancel)
     window.accept_button.click()
     assert questions[0][1].startswith("Different: Frames/s (fitted: XX0001 5).")
-    assert window.station_table.item(row, 4).text() == rate
+    assert window.station_table.item(row, STATION_FPS).text() == rate
 
     # The frame rates are not used for the lag
     window.revert_button.click()
@@ -409,7 +427,7 @@ def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
     finishRun(window.selectedRun(), result={name: RUN_RESULT[name] for name in ('v_init', 'm_init', \
         'noise_lag')})
     window.updateRuns()
-    window.station_table.item(row, 4).setText("5")
+    window.station_table.item(row, STATION_FPS).setText("5")
     assert len(startedRuns) == 2
     assert "frames/s" not in window.run_label.text()
     window.show_run_button.click()
@@ -435,8 +453,8 @@ def testRunsWithTheSameParameters(fitWindow, startedRuns):
     light_curve_and_lag = "It fits the light curve {:s} and the lag {:s}, at all heights, with 2000 live " \
         "points.".format(stations, stations)
     assert descriptions == [light_curve_and_lag, "It fits the lag {:s}, below 90 km, with 2000 live " \
-        "points.".format(stations), "{:s} Typed ranges: Mass 6.000e-06 to 1e-4 kg.".format( \
-        light_curve_and_lag)]
+        "points.".format(stations), "{:s} Changed priors: Mass logarithmic, 6.000e-06 " \
+        "to 1e-4 kg.".format(light_curve_and_lag)]
     assert [window.runs_box.itemData(i, Qt.ToolTipRole) for i in range(3)] == descriptions
 
     # The description of the chosen run is shown
@@ -456,75 +474,16 @@ def testRangeWhichRepeatsThePrior(fitWindow, startedRuns):
 
     # The explanation of a limit is not shown together with this one
     for name in ('v_init', 'm_init'):
-        item = window.parameters[name].item
-        assert item.text(COLUMN_RANGE).endswith(" (prior)")
-        assert item.foreground(COLUMN_RANGE).color() == QColor(PRIOR_COLOR)
-        assert item.foreground(COLUMN_MEDIAN).color() == QColor(PRIOR_COLOR)
-        assert item.toolTip(COLUMN_RANGE).startswith("The range is about as wide as 95% of what was allowed")
-        assert "The run allowed " in item.toolTip(COLUMN_RANGE)
-        assert "does not limit" not in item.toolTip(COLUMN_RANGE)
+        item = runRow(window, name)
+        assert item.text(RUN_RANGE).endswith(" (prior)")
+        assert item.foreground(RUN_RANGE).color() == QColor(PRIOR_COLOR)
+        assert item.foreground(RUN_MEDIAN).color() == QColor(PRIOR_COLOR)
+        assert item.toolTip(RUN_RANGE).startswith("The range is about as wide as 95% of what was allowed")
+        assert "The run allowed " in item.toolTip(RUN_RANGE)
+        assert "do not limit" not in item.toolTip(RUN_RANGE)
 
     assert "The ranges with (prior) are" in window.message_label.text()
     assert "red ranges" not in window.message_label.text()
-    assert "the zenith angle have normal priors" in window.run_button.toolTip()
-
-
-
-def testRangesBelongToTheAcceptedSolution(fitWindow, startedRuns):
-    """ Check that the medians and the ranges are only shown while the GUI has the accepted solution. """
-
-    window, gui = fitWindow, fitWindow.gui
-    window.run_button.click()
-    finishRun(window.selectedRun())
-    window.updateRuns()
-    window.show_run_button.click()
-    window.accept_button.click()
-    accepted = gui.solution
-    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
-
-    # Change another parameter by hand
-    gui.inputRho.setText("2000")
-    gui.runSimulationGUI()
-    item = window.parameters['m_init'].item
-    assert [item.text(column) for column in (COLUMN_RESULT, COLUMN_MEDIAN, COLUMN_RANGE)] == ["", "", ""]
-    assert window.tree.isColumnHidden(COLUMN_MEDIAN) and window.tree.isColumnHidden(COLUMN_RANGE)
-    assert "ranges of the run are hidden" in window.message_label.text()
-
-    # They come back with the solution
-    gui.restoreSolution(accepted)
-    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
-    assert not window.tree.isColumnHidden(COLUMN_RANGE)
-    assert "hidden" not in window.message_label.text()
-
-    # Leave out a station and add it again
-    station = ('len', ) + gui.visiblePoints()[1][0].key()
-    gui.fit_stations_off.add(station)
-    gui.runSimulationGUI()
-    assert window.tree.isColumnHidden(COLUMN_RANGE)
-    assert "do not belong to the points" in window.message_label.text()
-
-    gui.fit_stations_off.remove(station)
-    gui.runSimulationGUI()
-    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
-
-
-
-def testRangesOfARunWithOtherPoints(fitWindow, startedRuns, monkeypatch):
-    """ Check that the ranges stay in the table if a run of other points was accepted after the question. """
-
-    window, gui = fitWindow, fitWindow.gui
-    window.run_button.click()
-    finishRun(window.selectedRun())
-    window.updateRuns()
-    gui.fit_stations_off.add(('len', ) + gui.visiblePoints()[1][0].key())
-    window.show_run_button.click()
-
-    questions = answerQuestions(monkeypatch, QMessageBox.Ok)
-    window.accept_button.click()
-    assert len(questions) == 1
-    gui.runSimulationGUI()
-    assert not window.tree.isColumnHidden(COLUMN_RANGE)
-    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
 
 
 

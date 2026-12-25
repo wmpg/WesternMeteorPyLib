@@ -226,8 +226,9 @@ def makeFitProblem(const, lum_points, lag_points, height_ref, fit_params=None, r
     Keyword arguments:
         fit_params: [list of str] Fitted parameters or fragmentation entries, see priorsFromConstants. None by
             default, which fits the usual ones.
-        ranges: [dict] Lowest and highest value of the parameters in the units of the constants, see
-            priorsFromConstants. None by default, which uses the ranges around the manual fit.
+        ranges: [dict] Lowest and highest value of the parameters in the units of the constants, and the kind
+            of the prior, see priorsFromConstants. None by default, which uses the ranges around the manual
+            fit.
         fit_data: [tuple of str] Fitted data, lum and lag. None by default, which fits all which have points.
         rel_noise: [bool] Fit also a noise relative to the luminosity. None by default, which does it if the
             light curve covers more than REL_NOISE_MAG_RANGE.

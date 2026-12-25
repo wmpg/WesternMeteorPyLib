@@ -16,6 +16,7 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import pytest
+from scipy.stats import norm
 
 from wmpl.Utils.Tests.OptionalModules import missingModuleReason
 
@@ -27,6 +28,7 @@ if PYQT5_MISSING is not None:
 from wmpl.Dynesty.FitPriors import FitPriorsError
 from wmpl.Dynesty.FitProblem import checkSameSimulation, loadFitProblem, makeFitProblem, saveFitProblem
 from wmpl.Dynesty.Likelihood import lagResiduals, leadingFragmentDescent
+from wmpl.Dynesty.Priors import priorDynesty
 from wmpl.MetSim.GUI import FragmentationEntry, copyConstants
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial, usesAtmDensityTable
 from wmpl.MetSim.Tests.ExampleGUI import qtApp, openGUI, saveModel
@@ -495,6 +497,52 @@ def testChosenRanges(qtApp, tmp_path):
 
         with pytest.raises(FitPriorsError, match=message):
             problemOfTheGUI(gui, fit_params=fit_params, ranges={name: limits})
+
+
+
+def testChosenKindsOfPriors(qtApp, tmp_path):
+    """ Check that the kind of the prior can be chosen, that the values of a normal one are given relative to
+        the ground, and that the priors have the same distribution in the sampler.
+    """
+
+    gui = runManualFit(str(tmp_path), MANUAL_FITS['erosion'])
+    const, v_rotation = gui.const, gui.const.v_rotation
+    ranges = {'v_init': (const.v_init + 100.0, 300.0, 'norm'), 'zenith_angle': (const.zenith_angle, 0.02, \
+        'norm'), 'rho': (1000.0, 3000.0, 'uniform'), 'erosion_height_start': (110000.0, 115000.0, 'log'), \
+        'erosion_mass_index': (const.erosion_mass_index, 0.1, 'norm'), 'sigma': (const.sigma/2, \
+        2*const.sigma)}
+
+    problem = problemOfTheGUI(gui, fit_params=list(ranges), ranges=ranges)
+    bounds = dict(zip(problem.flags_dict, problem.bounds))
+    assert {name: problem.flags_dict[name] for name in ranges} == {'v_init': ['norm'], \
+        'zenith_angle': ['norm'], 'rho': [], 'erosion_height_start': ['log'], \
+        'erosion_mass_index': ['norm'], 'sigma': ['log']}
+    assert bounds['rho'] == (1000.0, 3000.0)
+    assert np.allclose(bounds['erosion_height_start'], np.log10((110000.0, 115000.0)), rtol=1e-12)
+    assert bounds['erosion_mass_index'] == (0.1, const.erosion_mass_index)
+
+    # The normal priors of the speed and the zenith angle are converted
+    assert np.allclose(bounds['v_init'], (300.0, const.v_init + 100.0 + v_rotation), rtol=1e-12)
+    sigma, mean = bounds['zenith_angle']
+    for sign in (-1, 1):
+        assert np.isclose(problem.fittedConstants({'zenith_angle': mean + sign*sigma}, const).zenith_angle, \
+            const.zenith_angle + sign*0.02, rtol=1e-5)
+
+    # Transform the median and one sigma of the samples
+    names = list(problem.flags_dict)
+    for quantile, sign in ((0.5, 0), (norm.cdf(1.0), 1)):
+        params = priorDynesty(np.full(len(names), quantile), problem.bounds, problem.flags_dict)
+        for name in ('v_init', 'erosion_mass_index'):
+            assert np.isclose(params[names.index(name)], bounds[name][1] + sign*bounds[name][0], rtol=1e-9)
+
+    for name, prior, message in (('rho', (const.rho, 2*const.rho, 'norm'), "sigma of rho"), \
+        ('rho', (const.rho, 0.0, 'norm'), "sigma of rho"), \
+        ('rho', (1.5*const.rho, 0.1*const.rho, 'norm'), "does not include its value"), \
+        ('rho', (0.0, 3000.0, 'log'), "begin above zero"), \
+        ('rho', (1000.0, 3000.0, 'normal'), "unknown kind")):
+
+        with pytest.raises(FitPriorsError, match=message):
+            problemOfTheGUI(gui, fit_params=['rho'], ranges={name: prior})
 
 
 

@@ -66,6 +66,12 @@ FRAGMENTATION_RANGES = {
     'grain_mass_max': ('factor', 10, None, None),
     'mass_index': ('width', 0.5, 1, 3)}
 
+# Kinds of the priors which can be chosen by the kinds of the usual ranges
+PRIOR_KINDS = {'norm': 'norm', 'factor': 'log', 'width': 'uniform'}
+
+# Limits of the parameters with a normal prior, in standard deviations from the mean
+NORMAL_PRIOR_LIMIT = 3.0
+
 # Parameters which are kept equal to another one if they are equal in the manual fit
 TIED_PARAMETERS = {'erosion_rho_change': 'rho', 'erosion_sigma_change': 'sigma', \
     'erosion_coeff_change': 'erosion_coeff', 'disruption_erosion_coeff': 'erosion_coeff'}
@@ -170,15 +176,34 @@ def chosenRange(name, value, limits, value_range):
     Arguments:
         name: [str] Name of the parameter.
         value: [float] Value of the manual fit.
-        limits: [tuple of float] Lowest and highest value.
+        limits: [tuple] Lowest and highest value, and the kind of the prior, see priorsFromConstants.
         value_range: [tuple] Range which is used if none is chosen, see MAIN_RANGES.
 
     Return:
-        range_min, range_max, flag: [tuple] Limits of the range and the flag of the prior file. The logarithm
-            is used for the same parameters as without a chosen range, unless the range begins at zero.
+        range_min, range_max, flag: [tuple] Limits of the range, or the standard deviation and the mean for
+            the normal distribution, and the flag of the prior file. If no kind is given, the logarithm is
+            used for the same parameters as without a chosen range, unless the range begins at zero.
     """
 
-    range_min, range_max = limits
+    range_min, range_max = limits[:2]
+    kind = limits[2] if len(limits) > 2 else None
+
+    if kind not in (None, ) + tuple(PRIOR_KINDS.values()):
+        raise FitPriorsError("The prior of {:s} has an unknown kind: {:s}".format(name, kind))
+
+    if kind == 'norm':
+
+        # The values are swapped when the file is read if the mean is below the standard deviation
+        mean, sigma = range_min, range_max
+        if not (0 < sigma < mean):
+            raise FitPriorsError("The sigma of {:s}, {:g}, has to be above zero and below its mean, " \
+                "{:g}".format(name, sigma, mean))
+
+        chosenRange(name, value, (mean - NORMAL_PRIOR_LIMIT*sigma, mean + NORMAL_PRIOR_LIMIT*sigma), \
+            value_range)
+
+        return sigma, mean, 'norm'
+
     if not (range_min < range_max):
         raise FitPriorsError("The range of {:s} from {:g} to {:g} is empty".format(name, range_min, \
             range_max))
@@ -187,7 +212,13 @@ def chosenRange(name, value, limits, value_range):
         raise FitPriorsError("The range of {:s} from {:g} to {:g} does not include its value {:g}".format( \
             name, range_min, range_max, value))
 
-    return range_min, range_max, 'log' if (value_range[0] == 'factor') and (range_min > 0) else ""
+    if (kind == 'log') and (range_min <= 0):
+        raise FitPriorsError("The logarithmic range of {:s} has to begin above zero".format(name))
+
+    if kind is None:
+        kind = 'log' if (value_range[0] == 'factor') and (range_min > 0) else 'uniform'
+
+    return range_min, range_max, 'log' if kind == 'log' else ""
 
 
 
@@ -196,7 +227,7 @@ def inertialRanges(const, ranges):
 
     Arguments:
         const: [Constants object] Constants of the manual fit relative to the ground, with their v_rotation.
-        ranges: [dict] Lowest and highest value of the parameters, by their name.
+        ranges: [dict] Ranges of the parameters by their name, see priorsFromConstants.
 
     Return:
         [dict] The ranges with the converted speed and zenith angle.
@@ -208,14 +239,23 @@ def inertialRanges(const, ranges):
         if name not in ranges:
             continue
 
+        # Convert the values at one standard deviation from the mean for a normal prior
+        limits, kind = ranges[name][:2], ranges[name][2:]
+        if kind == ('norm', ):
+            limits = (limits[0] - limits[1], limits[0] + limits[1])
+
         # Take the zenith angles at the speed of the manual fit
-        limits = []
-        for limit in ranges[name]:
+        limits_inertial = []
+        for limit in limits:
             const_limit = copy.copy(const)
             setattr(const_limit, name, limit)
-            limits.append(getattr(constantsToInertial(const_limit), name))
+            limits_inertial.append(getattr(constantsToInertial(const_limit), name))
 
-        ranges[name] = tuple(limits)
+        if kind == ('norm', ):
+            lower, upper = limits_inertial
+            limits_inertial = [(lower + upper)/2, (upper - lower)/2]
+
+        ranges[name] = tuple(limits_inertial) + tuple(kind)
 
     return ranges
 
@@ -435,8 +475,11 @@ def priorsFromConstants(const, fit_params=None, ranges=None, keep_settings=False
             parameters except for the zenith angle, the drag coefficient of the main fragment and the density
             of the grains.
         ranges: [dict] Lowest and highest value of the parameters, by the same names and in the units of the
-            constants, e.g. {'rho': (2000, 4000)}. None by default, which uses the ranges around the values of
-            the manual fit. Parameters which are not sampled can be included.
+            constants, e.g. {'rho': (2000, 4000)}. The kind of the prior can be given as a third value,
+            'uniform' or 'log', and the usual one of the parameter is used if it is not given. For a normal
+            prior these are the mean, the standard deviation and 'norm', e.g. {'rho': (3500, 200, 'norm')}.
+            None by default, which uses the ranges around the values of the manual fit. Parameters which are
+            not sampled can be included.
         keep_settings: [bool] Keep all settings of the manual fit, so that the simulation with its values is
             the same. False by default, when the simulation continues to low speeds.
         rel_noise: [bool] Sample also a noise relative to the luminosity. False by default.

@@ -18,8 +18,8 @@ from concurrent.futures.process import BrokenProcessPool
 import numpy as np
 import scipy.optimize
 
-from wmpl.Dynesty.FitPriors import V_KILL_MAX, fragmentationEntryNames, loadManualFitFile, parameterRanges, \
-    priorRange
+from wmpl.Dynesty.FitPriors import NORMAL_PRIOR_LIMIT, V_KILL_MAX, fragmentationEntryNames, \
+    loadManualFitFile, parameterRanges, priorRange
 from wmpl.Dynesty.FitProblem import REL_NOISE_MAG_RANGE, makeFitProblem
 from wmpl.Dynesty.Likelihood import finalMassDistances, lagResiduals, leadingFragmentDescent, \
     limitResidual, logLikelihoodFinalMass, logLikelihoodLag, logLikelihoodLum, logLikelihoodLumPoints, \
@@ -43,9 +43,6 @@ MAX_SIMS = 1000
 
 # Parameters of the noise, which are fitted to the residuals of every simulation
 NOISE_PARAMETERS = ('noise_lum', 'noise_lum_rel', 'noise_lag')
-
-# Limits of the parameters with a normal prior, in standard deviations from the mean
-NORMAL_PRIOR_LIMIT = 3.0
 
 # Largest distance of the heights at which every fitted entry is tried (m), shorter than a typical flare
 SCAN_STEP = 400.0
