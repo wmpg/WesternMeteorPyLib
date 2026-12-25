@@ -196,7 +196,7 @@ distribution is the same at any step, and so is the light curve (middle and righ
 
 ## Fragmentation entries
 
-The fragmentation file of the GUI lists events at given heights:
+The [fragmentation file of the GUI](MetSimGUI.md#fragmentation-file) lists events at given heights:
 
 | Type | What it does |
 |---|---|
