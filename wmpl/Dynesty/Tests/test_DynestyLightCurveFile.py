@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
-from wmpl.Dynesty.Observations import NoLightCurveError, loadLightCurveFile
-from wmpl.Dynesty.Tests.test_DynestyCameras import loadExample
+from wmpl.Dynesty.Observations import NoLagError, NoLightCurveError, loadLightCurveFile
+from wmpl.Dynesty.Tests.test_DynestyCameras import ignoreStations, loadExample
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE
 from wmpl.Dynesty.Tests.test_DynestyMetSim import makeObs
 from wmpl.Dynesty.Tests.test_DynestySampleChecks import SAMPLE, logLikelihood
@@ -188,6 +188,18 @@ def testNoLightCurveInTheTrajectory(tmp_path):
     assert obs.P_0m == 1500.0
     assert np.isclose(np.min(obs.absolute_magnitudes), np.min(loadExample().absolute_magnitudes) - 5.0)
     assert np.isclose(np.max(obs.luminosity), 1500*10**(-0.4*np.min(obs.absolute_magnitudes)))
+
+
+
+def testAllLagPointsIgnored(tmp_path):
+    """ Check that an event with a light curve from a file, but with all points ignored, is a clear error. """
+
+    lc_file = exampleLightCurve(tmp_path)
+    ignoreStations(tmp_path, ['01T', '02T', '01G', '02G'])
+
+    for use_all_cameras in (False, True):
+        with pytest.raises(NoLagError, match="used for the lag are ignored"):
+            loadExample(folder=str(tmp_path), lc_file=lc_file, use_all_cameras=use_all_cameras)
 
 
 

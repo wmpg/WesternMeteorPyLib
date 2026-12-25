@@ -33,7 +33,8 @@ except ImportError:
 
 # All names stay importable from this module, as they were before it was split
 from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique_sorted, \
-    buildGlobalTimeAxis, ObservationData, NoLightCurveError, defaultKillVelocity, USG_H_KILL, USG_V_KILL
+    buildGlobalTimeAxis, ObservationData, NoLightCurveError, NoLagError, defaultKillVelocity, USG_H_KILL, \
+    USG_V_KILL
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS, \
     loadPriorsAndGenerateBounds, addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, \
     findStrongestFlare, readSimParams, removeUnusedNoise, priorDynesty
@@ -1109,7 +1110,7 @@ class autoSetupDynestyFiles:
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
                 self.lc_file, usg_input=self.usg_input, wake_dir=self.wake_dir, n_wakes=self.n_wakes)
 
-        except (CameraFileError, NoLightCurveError, WakeError) as e:
+        except (CameraFileError, NoLightCurveError, NoLagError, WakeError) as e:
             print("Skipping {}: {}".format(input_file, e))
             return
 

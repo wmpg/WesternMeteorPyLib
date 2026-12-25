@@ -53,6 +53,11 @@ class NoLightCurveError(ValueError):
 
 
 
+class NoLagError(ValueError):
+    """ All points of the lag are ignored in the trajectory. """
+
+
+
 def meteorAbsMagnitudeToApparent(abs_mag, distance):
     """ Calculate apparent magnitude from absolute magnitude and distance.
 
@@ -877,6 +882,10 @@ class ObservationData:
             raise NoLightCurveError("There is no light curve brighter than magnitude +8, which can also be " \
                 "given in a separate file with --lc")
 
+        if len(lag_data['time']) == 0:
+            raise NoLagError("All points of the stations used for the lag are ignored in the trajectory, " \
+                "other stations can be chosen with a camera file")
+
         # # print all the keys in the lag_data
         # print('Keys in lag_data:',lag_data.keys())
         # # print all the keys in the lum_data
@@ -1201,11 +1210,11 @@ class ObservationData:
         for station in np.unique(combined_obs_dict['flag_station']):
             camera = matchCamera(station, cameras)
             mask = combined_obs_dict['flag_station'] == station
-            n_lag_points[station] = np.sum(mask)
 
             # The points fainter than magnitude 8 and the ignored ones are not used
-            n_lum_points[station] = np.sum((combined_obs_dict['absolute_magnitudes'][mask] < 8) \
-                & (combined_obs_dict['ignore_list'][mask] == 0))
+            used = combined_obs_dict['ignore_list'][mask] == 0
+            n_lag_points[station] = np.sum(used)
+            n_lum_points[station] = np.sum((combined_obs_dict['absolute_magnitudes'][mask] < 8) & used)
 
             # Compute the frame rate if it is not given
             fps = None if camera is None else camera['fps']
@@ -1324,7 +1333,10 @@ class ObservationData:
             lag_data = {key: lag_data[key][ignore_mask] for key in lag_data.keys()}
 
             lag_dict.append(lag_data)
-            lag_files.append(lag_file)
+
+            # Do not take the speed from the trajectory of a station which is not used
+            if np.any(ignore_mask):
+                lag_files.append(lag_file)
 
         # sort the indices by time in lag_dict
         for key in lag_dict[0].keys():
