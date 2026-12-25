@@ -18,12 +18,13 @@ import wmpl.Utils.remoteDataHandling as rdh_mod
 from wmpl.Trajectory.CorrelateDB import TrajectoryIDDatabase
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
 from wmpl.Trajectory.SolverVersion import TRAJ_DB_VERSION
-from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, OBS_D, ChildNode, \
-    SmallCorrelator, connectNodes, findProblems, makeMatched, makeSolution
+from wmpl.Trajectory.Tests.InterruptedCorrelator import DT_RANGE, OBS_A, OBS_B, OBS_C, OBS_D, ChildNode, \
+    SmallCorrelator, StepCounter, connectNodes, findProblems, makeMatched, makeSolution
 from wmpl.Trajectory.Tests.test_CorrelateDistributed import FakeSFTP, _addTrajRow, _fakeTraj, _makeChild, \
     _makeNodeHome, _makeParent, _uploadSimpleSolution, officialChildCode
 from wmpl.Trajectory.Tests.test_CorrelateVersions import setDatabaseValues
 from wmpl.Utils.Pickling import loadPickle, savePickle
+from wmpl.Utils.TrajConversions import datetime2JD
 from wmpl.Utils.remoteDataHandling import SOLVER_VERSION_FILE, UPLOAD_COMPLETE_MARKER, UPLOAD_WAIT_TIME, \
     makeDispatchedPhase1Name
 
@@ -441,6 +442,16 @@ def testResultReplacesTheSolutionItWasMadeFrom(makeParent, monkeypatch, has_assi
 
 
 
+# Order in which the stations of the meteor upload their data, one entry for every pass of the parent
+ARRIVALS = { \
+    'one by one': ([OBS_A, OBS_B], [], [OBS_C], [], [OBS_D]), \
+    'another country first': ([OBS_A, OBS_D], [OBS_B], [], [], [OBS_C]), \
+    'in every pass': ([OBS_C], [OBS_D], [OBS_A], [OBS_B]), \
+    'all at once': ([OBS_A, OBS_B, OBS_C, OBS_D],), \
+    }
+
+
+
 def makeNetwork(tmp_path, monkeypatch):
     """ Make a parent with only the candidate stage and a child node for each of the other stages.
 
@@ -458,6 +469,45 @@ def makeNetwork(tmp_path, monkeypatch):
     connectNodes(parent, [simple_node, mc_node])
 
     return parent, simple_node, mc_node
+
+
+
+@pytest.mark.parametrize('mc_shift', [0, 1])
+@pytest.mark.parametrize('n_late', [1, 2, 3])
+@pytest.mark.parametrize('arrivals', sorted(ARRIVALS))
+def testMeteorIsSolvedOnTwoNodes(tmp_path, monkeypatch, arrivals, n_late, mc_shift):
+    """ Check that a meteor whose stations arrive in different orders ends with one solution with all of them,
+        also if the nodes only run after every second or third pass of the parent.
+    """
+
+    parent, simple_node, mc_node = makeNetwork(tmp_path, monkeypatch)
+    obs_ids = []
+    for i in range(40):
+        if i < len(ARRIVALS[arrivals]):
+            obs_ids += ARRIVALS[arrivals][i]
+        parent.runParent(obs_ids)
+
+        # The folders always fit the database, and duplicates are removed in the next pass
+        problems = findProblems(parent.getState(), obs_ids)
+        assert not [problem for problem in problems if not problem.startswith(("claim left", \
+            "missing in the Monte Carlo", "solution which waits", "two solutions"))]
+        if i%n_late == 0:
+            simple_node.runPass()
+        if i%(n_late + 1) == 0:
+
+            # Every run shifts the time by another amount
+            mc_node.mc_shift = i*mc_shift
+            mc_node.runPass()
+
+    # One Monte Carlo solution is left
+    state = parent.getState()
+    valid_row, = [row for row in state['rows'] if row[1] == 1]
+    assert (sorted(json.loads(valid_row[4])), valid_row[3]) == ([OBS_A, OBS_B, OBS_C, OBS_D], 0)
+    assert findProblems(state, obs_ids) == []
+    assert (listUploads(simple_node), listUploads(mc_node)) == ([], [])
+
+    for small in (parent, simple_node, mc_node):
+        small.stop()
 
 
 
@@ -761,3 +811,211 @@ def testChildKeepsAnUnsentMonteCarloSolution(tmp_path, monkeypatch, second):
     assert [(traj.traj_version, traj.assignment_token) for traj in trajs] == [first]*2
     assert len(glob.glob(os.path.join(phase1_dir, 'inprogress', '*.pickle'))) == int(second != first)
     assert len(glob.glob(os.path.join(phase1_dir, 'processed', '*.pickle'))) == 1
+
+
+
+def getFiles(dir_path):
+    """ Read all files under a folder, without the databases and what a node reports in every pass.
+
+    Arguments:
+        dir_path: [str] The folder.
+
+    Return:
+        [dict] Contents of the files by their path.
+    """
+
+    files = {}
+    for path in glob.glob(os.path.join(dir_path, '**', '*'), recursive=True):
+        if os.path.isfile(path) and ('rejected' not in path) and (not path.endswith(('.db', '.json', \
+            'heartbeat'))):
+            with open(path, 'rb') as f:
+                files[os.path.relpath(path, dir_path)] = f.read()
+
+    return files
+
+
+
+def getNetworkState(parent, nodes):
+    """ Read everything which a repeated upload must not change.
+
+    Arguments:
+        parent: [SmallCorrelator] The parent.
+        nodes: [list] ChildNode objects.
+
+    Return:
+        [list] Rows of the databases, files of the parent and files in the home folders of the nodes.
+    """
+
+    rows = [db.dbhandle.execute('select {}'.format(query)).fetchall() for db, query in \
+        [(parent.dh.trajectory_db, '* from trajectories'), \
+        (parent.dh.observations_db, 'obs_id, status from paired_obs order by obs_id'), \
+        (parent.dh.candidate_db, '* from candidates')]]
+
+    return rows + [getFiles(parent.output_dir)] + [getFiles(node.home) for node in nodes]
+
+
+
+@pytest.mark.parametrize('mc_shift', [0, 7])
+@pytest.mark.parametrize('n_later', [0, 1, 2, 3])
+@pytest.mark.parametrize('is_simple', [True, False])
+def testRepeatedUploadChangesNothing(tmp_path, monkeypatch, is_simple, n_later, mc_shift):
+    """ Check that a second copy of an upload of either stage is discarded, right after the first one, or
+        after the Monte Carlo stage or a new station gave a new solution.
+    """
+
+    parent, simple_node, mc_node = makeNetwork(tmp_path, monkeypatch)
+    mc_node.mc_shift = mc_shift
+    nodes = [simple_node, mc_node]
+    files_dir = os.path.join(nodes[0 if is_simple else 1].home, 'files')
+    sent_dir = str(tmp_path/'sent')
+
+    # Keep a copy of the first upload
+    obs_ids = [OBS_A, OBS_B]
+    parent.runParent(obs_ids)
+    simple_node.runPass()
+    if not is_simple:
+        parent.runParent(obs_ids)
+        mc_node.runPass()
+    shutil.copytree(files_dir, sent_dir)
+    parent.runParent(obs_ids)
+
+    # The next solutions of the meteor are from the other stage and from a new station
+    stages = [mc_node, simple_node, mc_node] if is_simple else [simple_node, mc_node, simple_node]
+    for i in range(n_later):
+        if stages[i] == simple_node:
+            obs_ids = obs_ids + [[OBS_C, OBS_D][i//2]]
+        parent.runParent(obs_ids)
+        stages[i].runPass()
+        parent.runParent(obs_ids)
+    parent.runParent(obs_ids)
+
+    # Send it again
+    state = getNetworkState(parent, nodes)
+    for name in (['phase1', 'trajectories', os.path.join('candidates', 'processed')] if is_simple \
+        else ['trajectories', os.path.join('phase1', 'processed')]):
+        shutil.copytree(os.path.join(sent_dir, name), os.path.join(files_dir, name), dirs_exist_ok=True)
+    for db_path in glob.glob(os.path.join(sent_dir, '*.db')):
+        shutil.copy(db_path, files_dir)
+
+    for _ in range(2):
+        parent.runParent(obs_ids)
+        assert getNetworkState(parent, nodes) == state
+
+    for small in (parent, simple_node, mc_node):
+        small.stop()
+
+
+
+def testLateReceiptKeepsTheClaimOfAnother(makeParent):
+    """ Check that a late receipt of a candidate which was taken back does not release the claim of the
+        process which solves it now.
+    """
+
+    dh, home = makeParent(MCMODE_PHASE1)
+    receipt_dir = os.path.join(home, 'files', 'candidates', 'processed')
+    for owner, is_claimed in [('local', True), ('node2', True), ('node1', False)]:
+        cand_id = '20261201_000000_{}'.format(owner)
+        dh.candidate_db.checkAndAddCand(cand_id, 0.0, ['a', 'b'])
+        assert dh.candidate_db.markBeingProcessed(cand_id, owner=owner)
+        savePickle([], receipt_dir, cand_id + '__disp_1.pickle')
+        dh.moveUploadedData()
+        assert os.listdir(receipt_dir) == []
+        assert dh.candidate_db.getClaimOwner(cand_id) == (owner if is_claimed else None)
+
+
+
+def testInputIsNotSolvedTwice(tmp_path, monkeypatch):
+    """ Check that the input of the Monte Carlo stage which the parent gave to a node just before it stopped,
+        and which is still in its own queue, is not given out again after the node has solved it.
+    """
+
+    parent, simple_node, mc_node = makeNetwork(tmp_path, monkeypatch)
+    parent.runParent([OBS_A, OBS_B])
+    simple_node.runPass()
+    parent.runParent([OBS_A, OBS_B])
+
+    input_path, = glob.glob(os.path.join(mc_node.home, 'files', 'phase1', '*.pickle'))
+    traj = loadPickle(*os.path.split(input_path))
+    savePickle(traj, parent.dh.phase1_dir, traj.longname + '_trajectory.pickle')
+
+    # An unfinished file of an interrupted run is not published either
+    mc_node.runPass()
+    open(os.path.join(mc_node.home, 'files', 'trajectories', traj.longname, '_tmp_1'), 'w').close()
+
+    for _ in range(3):
+        parent.runParent([OBS_A, OBS_B])
+        assert findProblems(parent.getState(), [OBS_A, OBS_B]) == []
+        assert not glob.glob(os.path.join(mc_node.home, 'files', 'phase1', '*.pickle'))
+
+    for small in (parent, simple_node, mc_node):
+        small.stop()
+
+
+
+@pytest.mark.parametrize('new_obs', [OBS_C, OBS_D])
+@pytest.mark.parametrize('n_pass', [0, 1, 2, 3])
+def testMeteorSurvivesAStop(tmp_path, monkeypatch, n_pass, new_obs):
+    """ Stop the simple node, the parent which imports its solution, the Monte Carlo node or the parent which
+        imports its solution, while the solution of a meteor is replaced by one with a new station. Check that
+        the meteor is in the folders and the database all the time and ends with one Monte Carlo solution.
+    """
+
+    n_stop = 3
+    while n_stop is not None:
+        with monkeypatch.context() as patch:
+            base = tmp_path/str(n_stop)
+            base.mkdir()
+            counter = StepCounter(patch, str(base))
+            parent, simple_node, mc_node = makeNetwork(base, patch)
+            mc_node.mc_shift = 7
+
+            # Solve the meteor from two stations, and give the simple node the candidate with the new one
+            obs_ids = [OBS_A, OBS_B]
+            for node in (simple_node, mc_node):
+                parent.runParent(obs_ids)
+                node.runPass()
+            parent.runParent(obs_ids)
+            obs_ids = [OBS_A, OBS_B, new_obs]
+            parent.runParent(obs_ids)
+
+            def runParent():
+                """ Run a pass of the parent. """
+
+                parent.runParent(obs_ids)
+
+
+            passes = [(simple_node, simple_node.runPass), (parent, runParent), (mc_node, mc_node.runPass), \
+                (parent, runParent)]
+            for _, run in passes[:n_pass]:
+                run()
+
+            # Stop it after more steps every time, until the pass ends before that
+            small, run = passes[n_pass]
+            stopped = counter.run(run, stop_after=n_stop)
+            n_stop = (n_stop + 13) if stopped else None
+            if stopped:
+                small.dh = None
+
+            for _ in range(6):
+                parent.start()
+                parent.matchToDisk()
+                state = parent.getState()
+                assert not [problem for problem in findProblems(state, obs_ids) if problem.startswith(( \
+                    'folder', 'row', 'report', 'plot', 'hidden', 'temporary'))]
+                assert len([row for row in state['rows'] if row[1] != 0]) > 0
+
+                # Look for lost claims and interrupted imports, as the parent does after hours
+                for path in glob.glob(str(base/'homes'/'**'/'*.importing_*'), recursive=True):
+                    os.rename(path, path.split('.importing_')[0])
+                parent.runParent(obs_ids)
+                parent.dh.requeueMissingPhase1Inputs([datetime2JD(dt) for dt in DT_RANGE], min_age_s=0)
+                simple_node.runPass()
+                mc_node.runPass()
+
+            parent.runParent(obs_ids)
+            state = parent.getState()
+            valid_row, = [row for row in state['rows'] if row[1] == 1]
+            assert (json.loads(valid_row[4]), valid_row[3]) == (obs_ids, 0)
+            assert findProblems(state, obs_ids) == []
+            for small in (parent, simple_node, mc_node):
+                small.stop()

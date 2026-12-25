@@ -4689,9 +4689,11 @@ class RMSDataHandle(object):
                     except OSError:
                         continue
 
-                    # Release the candidate claim only if no newer dispatch of the same candidate is active
+                    # Release the candidate claim only if it is of this node and no newer dispatch of the same
+                    #   candidate is active
                     base_cand = stripDispatchToken(fil)
-                    if self.candidate_db and (not self._isCandDispatchedAnywhere(base_cand)):
+                    if self.candidate_db and (self.candidate_db.getClaimOwner(base_cand) == node.nodename) \
+                        and (not self._isCandDispatchedAnywhere(base_cand)):
                         self.candidate_db.unmarkBeingProcessed(base_cand)
 
                     safeCopyOrMove(claim_fil, remote_canddir, targ_dir, targ_name='{}-{}'.format(fil, \
@@ -4793,6 +4795,13 @@ class RMSDataHandle(object):
                     else:
                         self._quarantineBadUpload(claim_file, os.path.join(rejected_root, \
                             'phase1_processed'), name=fil)
+
+                    # Remove the copy of the input which is still in the queue if the parent stopped while it
+                    #   gave the input to the node, so it is not solved twice
+                    queued_path = os.path.join(self.phase1_dir, stripDispatchedPhase1Name(fil))
+                    if (receipt_traj is not None) and (self._loadSolution(queued_path, receipt_tid, \
+                        receipt_version) is not None):
+                        os.remove(queued_path)
 
                     if self.trajectory_db and (receipt_tid is not None) \
                         and (not self.isSupersededTrajectory(receipt_tid, obs_ids=receipt_obs, \
@@ -4992,7 +5001,8 @@ class RMSDataHandle(object):
 
 
     def _copyUploadedFiles(self, claim_path, targ_path):
-        """ Copy the files of a claimed upload into the folder of the trajectory.
+        """ Copy the files of a claimed upload into the folder of the trajectory, except the ones which were
+            not completely written or uploaded.
 
         Arguments:
             claim_path: [str] Path to the claimed folder.
@@ -5004,7 +5014,8 @@ class RMSDataHandle(object):
 
         copy_ok = True
         for src_name in os.listdir(claim_path):
-            if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
+            if ('filepart' in src_name) or src_name.startswith('_tmp_') \
+                or (src_name == UPLOAD_COMPLETE_MARKER):
                 continue
 
             if not os.path.isfile(os.path.join(claim_path, src_name)):
