@@ -368,6 +368,14 @@ trajectories, and a process which only solves candidates (`--mcmode 1`) clears t
 candidates. The other values of `claim_owner` are used in distributed processing and are described in
 [distributed processing](CorrelatorDistributed.md#claims-in-the-database).
 
+Every trajectory also has a version (`traj_version`), which will count the solutions with the same ID. All
+trajectories have version 1 now, as a new solution of a meteor still gets a new ID. The version is empty in rows
+from before this column was added, which also means 1.
+
+The column is added when the database is first opened by a version of WMPL which has it. The file
+also keeps the version of its tables. **A database which was written by a newer version of WMPL is not
+opened**, as the older one could damage it.
+
 Old records are removed at the start of every pass of a process which finds candidates (`--mcmode`
 `4`, `5` or `7`), so that only one process does it. Records older than 21 days, or older than the
 start of the lookback window minus two days if that is earlier, are deleted. With `--archivemonths
@@ -768,6 +776,15 @@ There are two current IDs if the solution was split, and none if it was removed 
 
 SQLite does not work reliably there. Stop the correlator, move the `*.db` files (with their `-wal` and
 `-shm` files, if any) to a local disk, and give that folder as `--dbdir`.
+
+### "was written by a newer version of WMPL"
+
+`trajectories.db` was already used by a newer WMPL, and this process is an older one. Update WMPL and
+start the process again. All processes which use the same `--dbdir` need the same version.
+
+A parent computer prints the same message for the database of a newer child node, and merges it after it was
+updated. **Always update the parent before the child nodes**, as this check does not cover the Monte Carlo
+solutions of the children, which are sent without a database.
 
 ### `database is locked` errors
 
