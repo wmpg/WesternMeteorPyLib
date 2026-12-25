@@ -127,13 +127,13 @@ holding a lock, the file `.import.lock` in `--dbdir`. Only one process holds it 
 others wait.
 
 Before such a change begins, it is written down in a journal, the table `publish_journal` in
-`trajectories.db`. The files of a new solution are first written to the hidden folder
-`trajectories/.publishing_N`. Once they are complete, the old solution is removed, the folder is moved
-into its place, and the databases and the Monte Carlo queue are updated. The entry is removed from the
-journal at the end. If the process is killed in between, the change is finished or undone later, see
-[After a crash](#after-a-crash).
+`trajectories.db`. The files of a new solution are first written to a hidden folder next to the other
+solutions of the same day, e.g. `trajectories/2026/202612/20261213/.publishing_3f2a9c1e`. Once they are
+complete, the old solution is removed, the folder is moved into its place, and the databases and the Monte
+Carlo queue are updated. The entry is removed from the journal at the end. If the process is killed in
+between, the change is finished or undone later, see [After a crash](#after-a-crash).
 
-The reports of the trajectories do not read `trajectories/.publishing_N`. If your own scripts read or copy
+The reports of the trajectories do not read these hidden folders. If your own scripts read or copy
 `trajectories/`, let them skip the folders whose names begin with a dot, otherwise they can find a meteor
 twice.
 
@@ -661,18 +661,24 @@ finished the publication of 20261213021949_yyGPp begun at 2026-12-24 06:00:12 UT
 undid the publication of 20261213021949_yyGPp begun at 2026-12-24 06:00:12 UTC, which was interrupted
 ```
 
-They are only for information. If the disk cannot be read or written, the line says
-`unable to finish or undo` with the reason, and it is tried again with every following publication until
-it works. Correct what the reason says, e.g. free some disk space.
+They are only for information. Other lines may need your attention:
 
-While the correlator runs, one entry in the journal is normal. To see the entries which are open:
+| Line | Meaning |
+| :--- | :--- |
+| `unable to finish or undo ..., trying again later` | The disk or a database cannot be read or written. It is tried again with every following publication. Correct the reason given in the line, e.g. free some disk space |
+| `the trajectory folder in ... was not found` | The disk with the trajectories is not mounted. The changes are finished or undone when it is back |
+| `the journal entry N ... is damaged and is set aside` | The entry cannot be used and stays in the journal with the status `0`. The other changes are not affected. The [disk checks](#disk-checks) correct the folders and the rows of the change, but its observations may stay paired |
+| `not deleting ..., which is not the folder of a solution` | The path of a removed solution in the database is damaged. Its folder may still be there |
+
+While the correlator runs, one entry in the journal is normal. To see the entries:
 
 ``` bash
 sqlite3 -readonly /home/user/traj_db/trajectories.db "select * from publish_journal"
 ```
 
-Do not delete the entries or the `trajectories/.publishing_N` folders by hand, the correlator removes
-both.
+Do not delete the entries with the status `1` or the hidden folders by hand, the correlator removes both. A
+hidden folder which is not in the journal, e.g. if the databases were deleted after a crash, is deleted by
+the disk check of its day when it is older than a day.
 
 After a power failure, the files written in the last seconds may be damaged. If the `.pickle` file of the
 open solution cannot be read, its observations are free again and the meteor is solved again. Damaged

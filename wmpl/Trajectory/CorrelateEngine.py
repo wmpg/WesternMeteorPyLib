@@ -2200,7 +2200,7 @@ class TrajectoryCorrelator(object):
                         self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, \
                             save_phase1=manage_phase1, publish_phase1=(mcmode == MCMODE_PHASE2))
                         if not self.dh.confirmPublication():
-                            raise RuntimeError("the journal could not be written")
+                            raise RuntimeError("the solution or the journal could not be saved")
 
                     if orig_traj:
                         log.info("Removing the previous solution {} ...".format( \
@@ -2282,11 +2282,13 @@ class TrajectoryCorrelator(object):
                         if use_journal:
                             self.dh.endPublication()
 
-                except Exception:
+                except Exception as e:
 
                     # Finish the publication, or undo it if the new solution could not be saved
                     if use_journal:
-                        self.dh.recoverPublications()
+                        if self.dh.recoverPublication():
+                            log.warning("{} was published after an error: {}".format(traj.traj_id, e))
+                            return successful_traj_fit
 
                     # Release the observations paired above if the new solution could not be saved
                     elif paired_early:

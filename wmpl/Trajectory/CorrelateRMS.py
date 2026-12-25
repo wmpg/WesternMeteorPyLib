@@ -54,9 +54,26 @@ from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MAR
 # Name of the output trajectory directory
 OUTPUT_TRAJ_DIR = "trajectories"
 
-# Beginning of the names of the folders in the output trajectory directory in which a solution is written
-#   before it is moved into its place
+# Beginning of the names of the hidden folders in which the solutions are written before they are published
 STAGING_DIR_PREFIX = ".publishing_"
+
+# Age after which a hidden folder that is not in the journal is deleted (s)
+STAGING_MAX_AGE = 86400
+
+# Folder of a solution relative to the output directory
+SOLUTION_DIR_PATTERN = OUTPUT_TRAJ_DIR + r'/\d{4}/\d{6}/\d{8}/[^/.][^/]*'
+
+# Fields of the entries in the journal for every kind of change
+PUBLICATION_FIELDS = ('mc_mode', 'traj_id', 'traj_version', 'jdt_ref', 'traj_file_path', 'staging_name', \
+    'complete', 'monte_carlo', 'queue_input', 'replaced', 'obs_ids')
+JOURNAL_FIELDS = {'solution': PUBLICATION_FIELDS, 'geocentric': PUBLICATION_FIELDS, \
+    'removal': ('mc_mode', 'traj_id', 'traj_version', 'obs_ids', 'only_active', 'traj_file_path'), \
+    'import': ('mc_mode', 'traj_id', 'traj_version', 'phase_1_only', 'claim_path', 'old_dir', \
+    'traj_file_path')}
+
+# How often a complete solution is moved into its place if the system refuses it, and the time between (s)
+INSTALL_TRIES = 10
+INSTALL_WAIT = 0.5
 
 # Name of json file with the list of processed directories
 JSON_DB_NAME = "processed_trajectories.json"
@@ -532,6 +549,9 @@ class RMSDataHandle(object):
 
         # Journal entry of the solution which is being published, as (entry_id, entry)
         self.publication = None
+
+        # The recovery was skipped as the trajectories are not reachable, which is logged once
+        self.recovery_skipped = False
 
         # Connection to the child nodes, opened once the databases are open
         self.remote_data_handler = None
@@ -1560,9 +1580,8 @@ class RMSDataHandle(object):
 
                 if not traj_found and not ph1_found:
 
-                    # Remove only the database row and never the folder. The row is retired only if it is
-                    #   still active, as the Monte Carlo dispatch may have claimed it and moved its input
-                    #   away since it was read
+                    # Remove only the database row, and only if it is still active, as the Monte Carlo
+                    #   dispatch may have claimed it and moved its input away since it was read
                     obs_ids = [obs_id for id_list in (traj['obs_ids'], traj['ign_obs_ids']) \
                         if isinstance(id_list, list) for obs_id in id_list]
                     if not self.retireTrajectory(traj['traj_id'], traj['traj_version'], obs_ids, \
@@ -1771,8 +1790,14 @@ class RMSDataHandle(object):
                 for traj_dir in day_listings[yyyymmdd]:
                     progress.update()
 
-                    # Skip the folders of trajectories already in the database
                     full_traj_dir = os.path.join(yyyymmdd_dir_path, traj_dir)
+
+                    # Skip the hidden folders, and delete old ones which are not in the journal any more
+                    if traj_dir.startswith(STAGING_DIR_PREFIX):
+                        self.removeOldStagedDir(full_traj_dir)
+                        continue
+
+                    # Skip the folders of trajectories already in the database
                     _, rel_probe = splitTrajFilePath(os.path.join(full_traj_dir, traj_dir))
                     if (rel_probe is not None) and (posixpath.dirname(rel_probe) in known_dirs):
                         continue
@@ -2102,7 +2127,7 @@ class RMSDataHandle(object):
         # The folder of a solution which is being published is moved into its place once it is complete
         output_dir = traj_dir
         if self.publication is not None:
-            output_dir = self.getStagedDir(self.publication[0])
+            output_dir = self.getStagedDir(self.publication[1])
         mkdirP(output_dir)
 
         # Save the report
@@ -2764,7 +2789,7 @@ class RMSDataHandle(object):
                 file_list = glob.glob(os.path.join(traj_dir, '*_trajectory.pickle'))
                 if os.path.isdir(traj_dir) and (not any(self._holdsNewerVersion(file_path, traj_reduced) \
                     for file_path in file_list)):
-                    shutil.rmtree(traj_dir, ignore_errors=True)
+                    self.deleteSolutionDir(traj_dir)
             return
 
         if (self.mc_mode & MCMODE_PHASE1 or self.mc_mode & MCMODE_CANDS) and remove_phase1:
@@ -3784,19 +3809,68 @@ class RMSDataHandle(object):
 
 
 
-    def getStagedDir(self, entry_id):
-        """ Folder in which a solution is written before it is moved into its place. It is on the same disk as
-            the trajectories, so moving it is one operation. Its name does not have the time of the meteor, so
-            the report generator does not take it for a published solution.
+    def getStagedDir(self, entry):
+        """ Folder in which a solution is written before it is moved into its place. It is in a hidden folder
+            of the same day, so both are on the same disk and moving it is one operation. The reports and the
+            disk checks skip the hidden folders.
 
         Arguments:
-            entry_id: [int] ID of the journal entry of the solution.
+            entry: [dict] Journal entry of the solution.
 
         Return:
             [str] Path to the folder.
         """
 
-        return os.path.join(self.output_dir, OUTPUT_TRAJ_DIR, STAGING_DIR_PREFIX + str(entry_id), 'solution')
+        day_dir = os.path.dirname(os.path.dirname(localPath(self.output_dir, entry['traj_file_path'])))
+
+        return os.path.join(day_dir, STAGING_DIR_PREFIX + entry['staging_name'], 'solution')
+
+
+
+    def removeOldStagedDir(self, hidden_dir):
+        """ Delete a hidden folder in which a solution was written if it is old and the journal has no open
+            changes, e.g. when the databases were deleted after a crash. The publication lock has to be held.
+
+        Arguments:
+            hidden_dir: [str] Path to the hidden folder.
+        """
+
+        try:
+            if (time.time() - os.path.getmtime(hidden_dir) > STAGING_MAX_AGE) \
+                and (not self.trajectory_db.getJournalEntries()):
+                log.info("   - removing {}, which was never published".format(hidden_dir))
+                shutil.rmtree(hidden_dir, ignore_errors=True)
+        except OSError as e:
+            log.warning("unable to check {}: {}".format(hidden_dir, e))
+
+
+
+    def isSolutionDir(self, traj_dir):
+        """ Check if a path is a folder of a solution, i.e. trajectories/YYYY/YYYYMM/YYYYMMDD/<name>.
+
+        Arguments:
+            traj_dir: [str] Path to the folder.
+
+        Return:
+            [bool] True if it is.
+        """
+
+        return re.fullmatch(SOLUTION_DIR_PATTERN, self.relativeTrajPath(traj_dir)) is not None
+
+
+
+    def deleteSolutionDir(self, traj_dir):
+        """ Delete the folder of a solution and nothing else, as a damaged path can point to a folder with
+            many of them.
+
+        Arguments:
+            traj_dir: [str] Path to the folder.
+        """
+
+        if self.isSolutionDir(traj_dir):
+            shutil.rmtree(traj_dir, ignore_errors=True)
+        else:
+            log.warning("not deleting {}, which is not the folder of a solution".format(traj_dir))
 
 
 
@@ -3839,8 +3913,9 @@ class RMSDataHandle(object):
 
         entry = {'kind': 'geocentric' if geocentric else 'solution', 'mc_mode': self.mc_mode, \
             'traj_id': traj.traj_id, 'traj_version': getTrajVersion(traj), 'jdt_ref': float(traj.jdt_ref), \
-            'traj_file_path': self.relativeTrajPath(traj_path), 'complete': geocentric, \
-            'monte_carlo': monte_carlo, 'queue_input': queue_input, 'replaced': replaced, \
+            'traj_file_path': self.relativeTrajPath(traj_path), 'staging_name': uuid.uuid4().hex[:8], \
+            'complete': geocentric, 'monte_carlo': monte_carlo, 'queue_input': queue_input, \
+            'replaced': replaced, \
             'obs_ids': [obs_entry[1].id for obs_entry in matched_obs or []]}
 
         entry_id = self.trajectory_db.addJournalEntry(entry)
@@ -3848,9 +3923,6 @@ class RMSDataHandle(object):
             return False
 
         self.publication = (entry_id, entry)
-
-        # Remove what could not be deleted after an earlier publication with the same number
-        shutil.rmtree(os.path.dirname(self.getStagedDir(entry_id)), ignore_errors=True)
 
         return True
 
@@ -3861,10 +3933,14 @@ class RMSDataHandle(object):
             before this is undone, and one which stops after it is finished.
 
         Return:
-            [bool] True if the journal was written, False otherwise.
+            [bool] True if the journal was written, False if it was not or if the solution is not there.
         """
 
         entry_id, entry = self.publication
+        if not os.path.isfile(os.path.join(self.getStagedDir(entry), \
+            posixpath.basename(entry['traj_file_path']))):
+            return False
+
         entry['complete'] = True
 
         return self.trajectory_db.updateJournalEntry(entry_id, entry)
@@ -3872,9 +3948,18 @@ class RMSDataHandle(object):
 
 
     def installPublication(self):
-        """ Move the complete folder of the solution into its place. """
+        """ Move the complete folder of the solution into its place. It is tried again for a few seconds if
+            the system refuses it, e.g. on Windows while another program reads a file in the folder.
+        """
 
-        self._installStagedDir(*self.publication)
+        for retry in range(INSTALL_TRIES):
+            try:
+                self._installStagedDir(self.publication[1])
+                break
+            except PermissionError:
+                if retry == INSTALL_TRIES - 1:
+                    raise
+                time.sleep(INSTALL_WAIT)
 
 
 
@@ -3887,18 +3972,15 @@ class RMSDataHandle(object):
 
 
 
-    def _installStagedDir(self, entry_id, entry):
-        """ Move the complete folder of a solution into its place, if it was not moved before.
+    def _installStagedDir(self, entry):
+        """ Move the complete folder of a solution into its place.
 
         Arguments:
-            entry_id: [int] ID of the journal entry of the solution.
-            entry: [dict] The journal entry.
+            entry: [dict] Journal entry of the solution.
         """
 
-        staged_dir = self.getStagedDir(entry_id)
-        if os.path.isdir(staged_dir):
-            replaceDir(staged_dir, os.path.dirname(localPath(self.output_dir, entry['traj_file_path'])))
-
+        staged_dir = self.getStagedDir(entry)
+        replaceDir(staged_dir, os.path.dirname(localPath(self.output_dir, entry['traj_file_path'])))
         shutil.rmtree(os.path.dirname(staged_dir), ignore_errors=True)
 
 
@@ -3917,63 +3999,152 @@ class RMSDataHandle(object):
 
 
 
+    def recoverPublication(self):
+        """ Finish or undo the publication of this process after an error, see recoverPublications().
+
+        Return:
+            [bool] True if it was finished, so the solution is published in spite of the error.
+        """
+
+        if self.publication is None:
+            return False
+
+        entry_id, _ = self.publication
+
+        return entry_id in self.recoverPublications()
+
+
+
     def recoverPublications(self):
         """ Finish or undo the changes in the journal, which a process left open when it stopped. The
             publication lock has to be held, so none of them belongs to a process which still runs.
+
+        Return:
+            finished_ids: [list] IDs of the journal entries which were finished.
         """
 
+        finished_ids = []
         self.publication = None
         if getattr(self, 'trajectory_db', None) is None:
-            return
+            return finished_ids
 
-        for entry_id, started, entry in self.trajectory_db.getJournalEntries():
+        entries = self.trajectory_db.getJournalEntries()
 
-            change = "the {:s} of {:s} begun at {:s} UTC, which was interrupted".format( \
-                {'removal': "removal", 'import': "import"}.get(entry['kind'], "publication"), \
-                str(entry['traj_id']), started)
+        # Wait if the trajectories are not reachable, e.g. on a network disk which is not mounted, as every
+        #   solution would look deleted
+        if entries and (not os.path.isdir(os.path.join(self.output_dir, OUTPUT_TRAJ_DIR))) \
+            and self.trajectory_db.hasTrajectories():
 
-            # Work in the mode of the stopped process, which may use more databases than this one
-            mc_mode, observations_db = self.mc_mode, self.observations_db
+            if not self.recovery_skipped:
+                log.warning("the trajectory folder in {} was not found, the interrupted changes are " \
+                    "finished or undone when it is back".format(self.output_dir))
+            self.recovery_skipped = True
+            return finished_ids
+
+        self.recovery_skipped = False
+
+        for entry_id, started, entry in entries:
+
+            # Leave a kind which is not known to the newer version of the correlator which wrote it
+            kind = entry.get('kind') if isinstance(entry, dict) else None
+            if isinstance(kind, str) and (kind not in JOURNAL_FIELDS):
+                continue
+
+            if not self._isUsableEntry(entry):
+                log.warning("the journal entry {} of {} UTC is damaged and is set aside".format(entry_id, \
+                    started))
+                self.trajectory_db.setJournalEntryAside(entry_id)
+                continue
+
+            change = "the {} of {} begun at {} UTC, which was interrupted".format( \
+                {'removal': "removal", 'import': "import"}.get(kind, "publication"), entry['traj_id'], \
+                started)
+
+            try:
+                finished = self._finishEntry(entry)
+            except Exception as e:
+                log.warning("unable to finish or undo {}, trying again later: {}".format(change, e))
+                continue
+
+            self.trajectory_db.removeJournalEntry(entry_id)
+            log.warning("{} {}".format("finished" if finished else "undid", change))
+            if finished:
+                finished_ids.append(entry_id)
+
+        return finished_ids
+
+
+
+    def _isUsableEntry(self, entry):
+        """ Check if a journal entry has everything which is needed to finish or undo it.
+
+        Arguments:
+            entry: [dict] The journal entry, or anything else if it is damaged.
+
+        Return:
+            [bool] True if it can be used.
+        """
+
+        if (not isinstance(entry, dict)) or (not isinstance(entry.get('kind'), str)) \
+            or any(field not in entry for field in JOURNAL_FIELDS[entry['kind']]):
+            return False
+
+        # The claimed upload is deleted at the end of its import
+        if (entry['kind'] == 'import') and ('.importing_' not in os.path.basename(entry['claim_path'])):
+            return False
+
+        # Only the removal of a missing trajectory has no files
+        if entry['traj_file_path'] is None:
+            return entry['kind'] == 'removal'
+
+        return isinstance(entry['traj_file_path'], str) and ((entry['kind'] == 'removal') \
+            or (re.fullmatch(SOLUTION_DIR_PATTERN, posixpath.dirname(entry['traj_file_path'])) is not None))
+
+
+
+    def _finishEntry(self, entry):
+        """ Finish or undo a change in the mode of the process which stopped, which may use more databases
+            than this one.
+
+        Arguments:
+            entry: [dict] The journal entry.
+
+        Return:
+            [bool] True if it was finished, False if it was undone.
+        """
+
+        mc_mode, observations_db = self.mc_mode, self.observations_db
+        try:
             self.mc_mode = entry['mc_mode']
             if observations_db is None:
                 self.observations_db = ObservationsDatabase(self.db_dir)
 
-            try:
-                if entry['kind'] == 'removal':
-                    finished = self._finishRemoval(entry)
-                elif entry['kind'] == 'import':
-                    finished = self._finishImport(entry)
-                else:
-                    finished = self._finishPublication(entry_id, entry)
+            if entry['kind'] == 'removal':
+                return self._finishRemoval(entry)
+            if entry['kind'] == 'import':
+                return self._finishImport(entry)
+            return self._finishPublication(entry)
 
-            except Exception as e:
-                log.warning("unable to finish or undo {:s}, trying again later: {}".format(change, e))
-                continue
-
-            finally:
-                self.mc_mode = mc_mode
-                if observations_db is None:
-                    self.observations_db.closeObsDatabase()
-                    self.observations_db = None
-
-            self.trajectory_db.removeJournalEntry(entry_id)
-            log.warning("{:s} {:s}".format("finished" if finished else "undid", change))
+        finally:
+            opened_db = self.observations_db
+            self.mc_mode, self.observations_db = mc_mode, observations_db
+            if (observations_db is None) and (opened_db is not None):
+                opened_db.closeObsDatabase()
 
 
 
-    def _finishPublication(self, entry_id, entry):
+    def _finishPublication(self, entry):
         """ Finish the publication of a solution whose folder is complete, or undo it otherwise. Every step
             can be repeated, so it does not matter which ones were done.
 
         Arguments:
-            entry_id: [int] ID of the journal entry of the solution.
             entry: [dict] The journal entry, see beginPublication().
 
         Return:
             [bool] True if it was finished, False if it was undone.
         """
 
-        staged_dir = self.getStagedDir(entry_id)
+        staged_dir = self.getStagedDir(entry)
         traj_path = localPath(self.output_dir, entry['traj_file_path'])
         is_staged = os.path.isdir(staged_dir)
 
@@ -3985,12 +4156,20 @@ class RMSDataHandle(object):
 
         if (traj is None) and (entry['kind'] == 'solution'):
 
-            # Remove the incomplete folder, and leave only the observations of the valid solutions paired
             shutil.rmtree(os.path.dirname(staged_dir), ignore_errors=True)
-            used_ids = sorted(self.trajectory_db.obsUsedByActive(entry['obs_ids']))
+
+            # Take also the observations of the replaced solution if it is removed already
+            obs_ids, replaced = list(entry['obs_ids']), entry['replaced']
+            if (replaced is not None) and (not self.trajectory_db.getTrajStatus(replaced['traj_id'])) \
+                and (not os.path.isfile(localPath(self.output_dir, replaced['traj_file_path']))):
+                obs_ids += [obs_id for obs_id in replaced['obs_ids'] + replaced['ign_obs_ids'] \
+                    if obs_id not in obs_ids]
+
+            # Leave only the observations of the valid solutions paired
+            used_ids = sorted(self.trajectory_db.obsUsedByActive(obs_ids))
             if used_ids:
                 self.observations_db.addPairedObservations(used_ids, [entry['jdt_ref']]*len(used_ids))
-            self.releaseUnusedObservations(entry['obs_ids'])
+            self.releaseUnusedObservations(obs_ids)
 
             return False
 
@@ -4018,9 +4197,13 @@ class RMSDataHandle(object):
                 self.retirePhase1Input(old_traj)
             return True
 
-        self._installStagedDir(entry_id, entry)
+        # Move the folder into its place, or only remove the empty hidden one if it was moved already
+        if is_staged:
+            self._installStagedDir(entry)
+        else:
+            shutil.rmtree(os.path.dirname(staged_dir), ignore_errors=True)
 
-        # A Monte Carlo solution updates its row and its input is done. If the row cannot be updated, the
+        # A Monte Carlo solution updates its row and its input is done, but if the row cannot be updated the
         #   input stays in the queue and is solved again
         if entry['monte_carlo']:
             if (not self.updateTrajectoryAfterMC(traj)) and self.last_mc_update_error:
@@ -4092,7 +4275,7 @@ class RMSDataHandle(object):
                 or (getTrajVersion(saved_traj) > getTrajVersion(traj)):
                 return
 
-        shutil.rmtree(traj_dir, ignore_errors=True)
+        self.deleteSolutionDir(traj_dir)
 
 
 
@@ -4109,7 +4292,8 @@ class RMSDataHandle(object):
             return
 
         try:
-            id_db = TrajectoryIDDatabase(self.db_dir)
+            # Do not hold up the publication for long while the database is being filled
+            id_db = TrajectoryIDDatabase(self.db_dir, timeout=5.0)
             try:
                 id_db.addReplacedID(*[(solution.traj_id, solution.obs_ids, solution.ign_obs_ids) \
                     for solution in (old_traj, traj)])
@@ -4173,7 +4357,7 @@ class RMSDataHandle(object):
 
         if entry['traj_file_path'] is not None:
             traj_path = localPath(self.output_dir, entry['traj_file_path'])
-            shutil.rmtree(os.path.dirname(traj_path), ignore_errors=True)
+            self.deleteSolutionDir(os.path.dirname(traj_path))
             if os.path.isfile(traj_path):
                 log.warning("unable to remove {}".format(traj_path))
             self.removePhase1Input(traj_path)

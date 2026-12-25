@@ -5,10 +5,14 @@
 from __future__ import print_function, division, absolute_import
 
 import datetime
+import errno
 import glob
+import json
 import logging
 import os
+import shutil
 import sqlite3
+import time
 import types
 
 import pytest
@@ -18,8 +22,8 @@ from wmpl.Trajectory.AggregateAndPlot import loadTrajectoryPickles
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, TrajectoryIDDatabase
 from wmpl.Trajectory.CorrelateEngine import MCMODE_ALL, MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
 from wmpl.Trajectory.Tests.AggregateTestArchive import QualityParams, solvedTrajectory, writeTrajectory
-from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, OBS_D, SmallCorrelator, \
-    StepCounter, findProblems, makeSolution
+from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, OBS_D, Killed, \
+    SmallCorrelator, StepCounter, findProblems, makeSolution
 from wmpl.Trajectory.Tests.test_CorrelateDistributed import _makeNodeHome
 from wmpl.Utils.Pickling import savePickle
 from wmpl.Utils.TrajConversions import jd2Date
@@ -248,7 +252,7 @@ def stopAtEveryStep(tmp_path, change, restart_mode=None):
 
     prepare, args = CHANGES[change]
     state, n_steps = None, 1
-    for n in range(-1, 100):
+    for n in range(-1, 1000):
         if n >= n_steps:
             break
 
@@ -288,6 +292,45 @@ def stopAtEveryStep(tmp_path, change, restart_mode=None):
 
 
 
+def stopBefore(small, monkeypatch, name, action):
+    """ Make a change and stop the process when it calls a method of the data handle.
+
+    Arguments:
+        small: [SmallCorrelator] The correlator, which has to be started again.
+        monkeypatch: [MonkeyPatch object] Changes attributes until the test ends.
+        name: [str] Name of the method.
+        action: [function] Makes the change.
+    """
+
+    def stop(*args, **kwargs):
+        """ Stop the process. """
+
+        raise Killed()
+
+
+    with monkeypatch.context() as patch:
+        patch.setattr(small.dh, name, stop)
+        with pytest.raises(Killed):
+            action()
+
+    small.stop()
+
+
+
+def validIDs(state):
+    """ List the valid solutions in the database.
+
+    Arguments:
+        state: [dict] State read by SmallCorrelator.getState().
+
+    Return:
+        [list] Trajectory IDs.
+    """
+
+    return [row[0] for row in state['rows'] if row[1] != 0]
+
+
+
 @pytest.mark.parametrize('change', sorted(CHANGES))
 def testStoppedChange(tmp_path, change):
     """ Check that a change which was stopped after any step ends as without the stop after the next start and
@@ -298,9 +341,8 @@ def testStoppedChange(tmp_path, change):
     for small, obs_ids, action, step, state in stopAtEveryStep(tmp_path, change):
         n_stops += 1
 
-        # Nothing is left in the journal and no files are left where they were written
+        # Nothing is left in the journal
         assert small.dh.trajectory_db.getJournalEntries() == [], step
-        assert glob.glob(os.path.join(small.output_dir, 'trajectories', '.*')) == [], step
 
         # At once after the start the folders fit the database, and the observations of a meteor whose
         #   solution is replaced are at most free to be paired again
@@ -342,7 +384,7 @@ def testStoppedChangeAndAnotherStage(tmp_path, mc_mode):
         state = small.getState()
         assert [problem for problem in findProblems(state, obs_ids) \
             if not problem.startswith(("unpaired observation", "claim left"))] == [], step
-        traj_ids.add(tuple(row[0] for row in state['rows'] if row[1] != 0))
+        traj_ids.add(tuple(validIDs(state)))
 
     # The change was undone after some steps and finished after the other ones
     assert traj_ids == set([('ID_AB',), ('ID_ABD',)])
@@ -397,12 +439,11 @@ def testFailedSavingKeepsTheOldSolution(tmp_path, monkeypatch):
 
     assert small.getState() == state
     assert small.dh.trajectory_db.getJournalEntries() == []
-    assert glob.glob(os.path.join(small.output_dir, 'trajectories', '.*')) == []
 
     action()
     state = small.getState()
     assert findProblems(state, obs_ids) == []
-    assert [row[0] for row in state['rows'] if row[1] != 0] == ['ID_ABD']
+    assert validIDs(state) == ['ID_ABD']
     small.stop()
 
 
@@ -436,7 +477,7 @@ def testFailureAfterTheRemovalIsFinished(tmp_path, monkeypatch):
     state = small.getState()
     assert small.dh.trajectory_db.getJournalEntries() == []
     assert findProblems(state, obs_ids) == []
-    assert [row[0] for row in state['rows'] if row[1] != 0] == ['ID_ABD']
+    assert validIDs(state) == ['ID_ABD']
     small.stop()
 
 
@@ -459,8 +500,8 @@ def testMonteCarloRowWhichCannotBeUpdated(tmp_path, monkeypatch):
 
     state = small.getState()
     assert state['queues']['phase1'] == input_names
-    assert [row[0] for row in state['rows'] if row[1] != 0] == ['ID_AB', 'ID_CD']
-    assert glob.glob(os.path.join(small.output_dir, 'trajectories', '.*')) == []
+    assert validIDs(state) == ['ID_AB', 'ID_CD']
+    assert state['hidden'] == []
     small.stop()
 
 
@@ -479,7 +520,7 @@ def testDamagedPublicationIsUndone(tmp_path, monkeypatch, damage):
     small.dh.confirmPublication()
     small.dh.observations_db.addPairedObservations(traj.obs_ids, [traj.jdt_ref]*2)
 
-    traj_path, = glob.glob(os.path.join(small.output_dir, 'trajectories', '.*', '*', '*.pickle'))
+    traj_path, = glob.glob(os.path.join(small.dh.getStagedDir(small.dh.publication[1]), '*.pickle'))
     if damage == 'missing':
         os.remove(traj_path)
     elif damage == 'empty':
@@ -490,7 +531,299 @@ def testDamagedPublicationIsUndone(tmp_path, monkeypatch, damage):
     small.start()
     state = small.getState()
     assert small.dh.trajectory_db.getJournalEntries() == []
-    assert (state['folders'], state['rows'], state['paired']) == ({}, [], [])
+    assert (state['folders'], state['hidden'], state['rows'], state['paired']) == ({}, [], [], [])
+    small.stop()
+
+
+
+def testDamagedPublicationOfARemovedSolution(tmp_path, monkeypatch):
+    """ Check that the observations of the old solution are free too if it was removed before the files of the
+        new one were damaged, also if only the added observation was to be paired.
+    """
+
+    small, obs_ids, action = addedStation(tmp_path, monkeypatch, MCMODE_SIMPLE, OBS_D)
+    traj, orig_traj = makeSolution(obs_ids), makeSolution([OBS_A, OBS_B])
+    orig_traj.traj_file_path = os.path.join(small.output_dir, small.getState()['rows'][0][2])
+
+    small.dh.beginPublication(traj, orig_traj=orig_traj, \
+        matched_obs=[(None, types.SimpleNamespace(id=OBS_D))])
+    small.dh.saveTrajectoryResults(traj, False, save_phase1=True, publish_phase1=False)
+    small.dh.confirmPublication()
+    small.dh.observations_db.addPairedObservations([OBS_D], [traj.jdt_ref])
+    small.dh.removeTrajectory(orig_traj, remove_phase1=True)
+    traj_path, = glob.glob(os.path.join(small.dh.getStagedDir(small.dh.publication[1]), '*.pickle'))
+    open(traj_path, 'w').close()
+
+    small.start()
+    assert small.getState()['paired'] == []
+
+    action()
+    state = small.getState()
+    assert (findProblems(state, obs_ids), validIDs(state)) == ([], ['ID_ABD'])
+    small.stop()
+
+
+
+@pytest.mark.parametrize('entry_str', ["{'kind': ", "", None, "[1, 2]", '{"traj_id": "X", "mc_mode": 5}', \
+    '{"kind": "solution", "traj_id": "X"}', '{"kind": "removal", "traj_id": "X", "mc_mode": 5}', \
+    json.dumps(dict(dict.fromkeys(correlate_rms.PUBLICATION_FIELDS), kind='solution')), \
+    json.dumps(dict(dict.fromkeys(correlate_rms.JOURNAL_FIELDS['import'], ""), kind='import', \
+    traj_file_path='trajectories/2026/202612/20261203/A/a_trajectory.pickle'))], \
+    ids=['not JSON', 'empty', 'NULL', 'list', 'no kind', 'no fields', 'no fields, removal', 'no path', \
+    'no upload'])
+def testDamagedEntryIsSetAside(tmp_path, monkeypatch, caplog, entry_str):
+    """ Check that a damaged entry of the journal is logged once, and that the correlator still starts,
+        publishes and finishes the other changes.
+    """
+
+    monkeypatch.setattr(logging.getLogger('wmpl_logger'), 'propagate', True)
+
+    small, obs_ids, action = addedStation(tmp_path, monkeypatch, MCMODE_SIMPLE, OBS_D)
+    small.dh.trajectory_db.dbhandle.execute('insert into publish_journal (started, entry) values (?, ?)', \
+        ('2026-12-03 05:00:00', entry_str))
+    small.dh.trajectory_db.dbhandle.commit()
+
+    stopBefore(small, monkeypatch, 'installPublication', action)
+    small.start()
+    small.matchToDisk()
+
+    state = small.getState()
+    assert (findProblems(state, obs_ids), validIDs(state)) == ([], ['ID_ABD'])
+    assert small.dh.trajectory_db.getJournalEntries() == []
+    assert small.dh.trajectory_db.dbhandle.execute('select status, entry from publish_journal').fetchall() \
+        == [(0, entry_str)]
+    assert len([record for record in caplog.records if 'is damaged' in record.getMessage()]) == 1
+    small.stop()
+
+
+
+def testEntryOfANewerVersionIsKept(tmp_path, monkeypatch, caplog):
+    """ Check that an entry of an unknown kind is left alone without a warning. """
+
+    monkeypatch.setattr(logging.getLogger('wmpl_logger'), 'propagate', True)
+
+    small, obs_ids, action = newMeteor(tmp_path, monkeypatch, MCMODE_SIMPLE)
+    small.dh.trajectory_db.addJournalEntry({'kind': 'unknown'})
+    action()
+    small.start()
+
+    assert findProblems(small.getState(), obs_ids) == []
+    assert [entry for _, _, entry in small.dh.trajectory_db.getJournalEntries()] == [{'kind': 'unknown'}]
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+    small.stop()
+
+
+
+def testSolutionsOnAnotherDisk(tmp_path, monkeypatch):
+    """ Check that a solution can be published if the folder of the year is on another disk. """
+
+    small, obs_ids, action = addedStation(tmp_path, monkeypatch, MCMODE_SIMPLE, OBS_D)
+    year_dir = os.path.join(small.output_dir, 'trajectories', '2026', '')
+    real_rename = os.rename
+
+    def renameOnOneDisk(src_path, dst_path):
+        """ Refuse to rename from one disk to another. """
+
+        if str(src_path).startswith(year_dir) != str(dst_path).startswith(year_dir):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_rename(src_path, dst_path)
+
+
+    monkeypatch.setattr(os, 'rename', renameOnOneDisk)
+    action()
+
+    state = small.getState()
+    assert (findProblems(state, obs_ids), validIDs(state)) == ([], ['ID_ABD'])
+    small.stop()
+
+
+
+@pytest.mark.parametrize('n_refused', [5, correlate_rms.INSTALL_TRIES])
+@pytest.mark.parametrize('change', ['station, one process, new folder', 'Monte Carlo, new folder'])
+def testRefusedMoveIsTriedAgain(tmp_path, monkeypatch, caplog, change, n_refused):
+    """ Check that the correlator goes on if the new folder cannot be moved into its place for a while, also
+        if only the recovery moves it.
+    """
+
+    monkeypatch.setattr(logging.getLogger('wmpl_logger'), 'propagate', True)
+    monkeypatch.setattr(correlate_rms, 'INSTALL_WAIT', 0.0)
+    prepare, args = CHANGES[change]
+    small, obs_ids, action = prepare(tmp_path, monkeypatch, *args)
+    real_replace, refused = correlate_rms.replaceDir, []
+
+    def refuseToReplace(src_dir, dst_dir):
+        """ Refuse to move the folder at first. """
+
+        if len(refused) < n_refused:
+            refused.append(src_dir)
+            raise PermissionError(errno.EACCES, "Access is denied")
+        real_replace(src_dir, dst_dir)
+
+
+    monkeypatch.setattr(correlate_rms, 'replaceDir', refuseToReplace)
+    action()
+
+    assert len(refused) == n_refused
+    assert ('was published after an error' in caplog.text) == (n_refused == correlate_rms.INSTALL_TRIES)
+    assert small.dh.trajectory_db.getJournalEntries() == []
+    assert findProblems(small.getState(), obs_ids) == []
+    small.stop()
+
+
+
+def testIncompleteSolutionIsNotConfirmed(tmp_path, monkeypatch):
+    """ Check that the old solution is kept if the files of the new one are gone before it is published. """
+
+    small, _, action = addedStation(tmp_path, monkeypatch, MCMODE_SIMPLE, OBS_D)
+    state = small.getState()
+    real_confirm = small.dh.confirmPublication
+
+    def confirmWithoutFiles():
+        """ Remove the files first. """
+
+        shutil.rmtree(small.dh.getStagedDir(small.dh.publication[1]))
+
+        return real_confirm()
+
+
+    monkeypatch.setattr(small.dh, 'confirmPublication', confirmWithoutFiles)
+    with pytest.raises(RuntimeError):
+        action()
+
+    assert small.getState() == state
+    small.stop()
+
+
+
+def testEmptyPathDeletesNothing(tmp_path, monkeypatch):
+    """ Check that the files of other meteors stay if the path of a removed solution is empty. """
+
+    small, _, action = addedStation(tmp_path, monkeypatch, MCMODE_SIMPLE, OBS_D)
+    other_dir = os.path.join(small.output_dir, 'trajectories', '2025', '202511', '20251111', \
+        '20251111_111111.111_CA')
+    os.makedirs(other_dir)
+    small.dh.trajectory_db.dbhandle.execute("update trajectories set traj_file_path=''")
+    small.dh.trajectory_db.dbhandle.commit()
+
+    # Stop the publication after the old solution was removed
+    stopBefore(small, monkeypatch, 'installPublication', action)
+    small.start()
+    assert validIDs(small.getState()) == ['ID_ABD']
+    assert os.path.isdir(other_dir)
+
+    # Remove a duplicate
+    for traj_file_path in ('', 'trajectories/2025/202511/20251111/'):
+        small.dh.retireTrajectory('ID_X', 1, [], \
+            traj_file_path=os.path.join(small.output_dir, traj_file_path))
+        assert os.path.isdir(other_dir)
+    small.stop()
+
+
+
+def testModeIsKeptIfTheDatabaseCannotBeOpened(tmp_path, monkeypatch):
+    """ Check that the Monte Carlo stage stays in its mode if it cannot open the database of the observations
+        to undo a publication of the simple stage, and undoes it later.
+    """
+
+    small, _, action = newMeteor(tmp_path, monkeypatch, MCMODE_SIMPLE)
+    stopBefore(small, monkeypatch, 'confirmPublication', action)
+
+    with monkeypatch.context() as patch:
+
+        def failOpening(*args, **kwargs):
+            """ The database cannot be opened. """
+
+            raise sqlite3.OperationalError("disk I/O error")
+
+
+        patch.setattr(correlate_rms, 'ObservationsDatabase', failOpening)
+        small.start(MCMODE_PHASE2)
+        assert (small.dh.mc_mode, small.dh.observations_db) == (MCMODE_PHASE2, None)
+        assert len(small.dh.trajectory_db.getJournalEntries()) == 1
+
+    small.start()
+    assert (small.dh.mc_mode, small.dh.observations_db) == (MCMODE_PHASE2, None)
+    assert small.dh.trajectory_db.getJournalEntries() == []
+    small.stop()
+
+
+
+def testRecoveryWaitsForTheDisk(tmp_path, monkeypatch, caplog):
+    """ Check that nothing is undone while the disk of the trajectories is not mounted, and that this is
+        logged once.
+    """
+
+    monkeypatch.setattr(logging.getLogger('wmpl_logger'), 'propagate', True)
+
+    small, obs_ids, action = addedStation(tmp_path, monkeypatch, MCMODE_SIMPLE, OBS_D)
+    stopBefore(small, monkeypatch, 'installPublication', action)
+    disk_dir = small.output_dir + '_disk'
+    os.rename(small.output_dir, disk_dir)
+
+    os.makedirs(small.output_dir)
+    small.start()
+    small.matchToDisk()
+    assert len(small.dh.trajectory_db.getJournalEntries()) == 1
+    assert len([record for record in caplog.records if 'when it is back' in record.getMessage()]) == 1
+
+    shutil.rmtree(small.output_dir)
+    os.rename(disk_dir, small.output_dir)
+    small.matchToDisk()
+    state = small.getState()
+    assert (findProblems(state, obs_ids), validIDs(state)) == ([], ['ID_ABD'])
+    small.stop()
+
+
+
+def testFirstImportIsFinished(tmp_path, monkeypatch):
+    """ Check that the import of the first solution of all is finished, although there is no folder of
+        trajectories yet.
+    """
+
+    small, obs_ids, _ = newMeteor(tmp_path, monkeypatch, MCMODE_SIMPLE)
+    traj = makeSolution(obs_ids)
+    pickle_name = traj.file_name + '_trajectory.pickle'
+    traj.traj_file_path = os.path.join(small.output_dir, 'trajectories', '2026', '202612', '20261203', \
+        traj.longname, pickle_name)
+
+    # The row of the upload was merged and its files were claimed
+    claim_path = str(tmp_path/(traj.longname + '.importing_1_2_3'))
+    savePickle(traj, claim_path, pickle_name)
+    small.dh.addTrajectory(traj)
+    small.dh.trajectory_db.dbhandle.execute("update trajectories set status=2, claim_owner='importing'")
+    small.dh.trajectory_db.dbhandle.commit()
+    small.dh.trajectory_db.addJournalEntry({'kind': 'import', 'mc_mode': MCMODE_SIMPLE, \
+        'traj_id': traj.traj_id, 'traj_version': 1, 'phase_1_only': True, 'claim_path': claim_path, \
+        'old_dir': None, 'traj_file_path': small.dh.relativeTrajPath(traj.traj_file_path)})
+
+    small.start()
+    state = small.getState()
+    assert (len(state['folders']), validIDs(state)) == (1, ['ID_AB'])
+    assert small.dh.trajectory_db.getJournalEntries() == []
+    small.stop()
+
+
+
+def testOldHiddenFolderIsDeleted(tmp_path, monkeypatch):
+    """ Check that a hidden folder which is not in the journal is deleted after a day, e.g. if the databases
+        were deleted after a crash.
+    """
+
+    small, _, action = newMeteor(tmp_path, monkeypatch, MCMODE_SIMPLE)
+    stopBefore(small, monkeypatch, 'confirmPublication', action)
+    shutil.rmtree(small.db_dir)
+    os.makedirs(small.db_dir)
+
+    small.start()
+    small.matchToDisk()
+    hidden_dir, = glob.glob(os.path.join(small.output_dir, 'trajectories', '*', '*', '*', '.*'))
+    assert small.getState()['rows'] == []
+
+    os.utime(hidden_dir, (time.time() - 2*correlate_rms.STAGING_MAX_AGE,)*2)
+    small.dh.trajectory_db.dbhandle.execute('delete from disk_sync')
+    small.dh.trajectory_db.dbhandle.commit()
+    small.matchToDisk()
+    assert (small.getState()['folders'], small.getState()['hidden']) == ({}, [])
     small.stop()
 
 
@@ -519,7 +852,8 @@ def testReportHasOnlyThePublishedSolution(tmp_path, solvedTrajectory, rms_dirs):
     traj_path = writeTrajectory(archive_dir, solvedTrajectory, 0, 'published')
 
     # Write the new solution, and the old folder while it is out of its place
-    staged_dir = correlate_rms.RMSDataHandle.getStagedDir(types.SimpleNamespace(output_dir=str(tmp_path)), 7)
+    staged_dir = correlate_rms.RMSDataHandle.getStagedDir(types.SimpleNamespace(output_dir=str(tmp_path)), \
+        {'traj_file_path': os.path.relpath(traj_path, str(tmp_path)), 'staging_name': '12345678'})
     for dir_path in (staged_dir, staged_dir + '.old'):
         savePickle(solvedTrajectory, dir_path, os.path.basename(traj_path))
 

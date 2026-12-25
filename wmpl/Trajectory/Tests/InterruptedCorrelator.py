@@ -41,6 +41,46 @@ class Killed(BaseException):
 
 
 
+class SortedEntries(object):
+    def __init__(self, entries):
+        """ Entries of a folder in place of the ones of os.scandir(), with the solution first, so a folder
+            which is removed only in part has no solution on every file system.
+
+        Arguments:
+            entries: [iterator] Entries returned by os.scandir().
+        """
+
+        with entries:
+            self.entries = iter(sorted(entries, key=lambda entry: (not entry.name.endswith('.pickle'), \
+                entry.name)))
+
+
+
+    def __iter__(self):
+        return self
+
+
+
+    def __next__(self):
+        return next(self.entries)
+
+
+
+    def __enter__(self):
+        return self
+
+
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+
+
+    def close(self):
+        """ The folder is closed already. """
+
+
+
 class StepCounter(object):
     def __init__(self, monkeypatch, root):
         """ Counts the changes of files under a folder and the commits to databases, and stops the process
@@ -60,6 +100,9 @@ class StepCounter(object):
 
         for name in OS_FUNCTIONS:
             monkeypatch.setattr(os, name, self.countCalls(name, getattr(os, name)))
+
+        real_scandir = os.scandir
+        monkeypatch.setattr(os, 'scandir', lambda *args: SortedEntries(real_scandir(*args)))
 
         # Creating or emptying a file is a step too
         real_open = builtins.open
@@ -300,6 +343,7 @@ class SmallCorrelator(object):
 
         self.constraints = TrajectoryConstraints()
         self.constraints.mc_cores = 1
+        self.constraints.save_plots = True
 
         monkeypatch.setattr(correlate_rms, 'Trajectory', LightTrajectory)
         self.dh = None
@@ -463,8 +507,9 @@ class SmallCorrelator(object):
             [dict] Solutions in the folders, rows of the databases and files in the queues.
         """
 
-        folders = {}
-        for dir_path, _, file_names in os.walk(os.path.join(self.output_dir, 'trajectories')):
+        folders, hidden = {}, []
+        for dir_path, dir_names, file_names in os.walk(os.path.join(self.output_dir, 'trajectories')):
+            hidden += [dir_name for dir_name in dir_names if dir_name.startswith('.')]
             if not file_names:
                 continue
 
@@ -489,7 +534,8 @@ class SmallCorrelator(object):
             queues[name] = sorted(os.path.basename(path) for path in glob.glob(os.path.join( \
                 self.output_dir, *(name.split('/') + ['*.pickle*']))))
 
-        return {'folders': folders, 'rows': rows, 'paired': [row[0] for row in paired], 'queues': queues}
+        return {'folders': folders, 'hidden': hidden, 'rows': rows, 'paired': [row[0] for row in paired], \
+            'queues': queues}
 
 
 
@@ -540,7 +586,7 @@ def findProblems(state, obs_ids):
         [list] Descriptions of the problems, which is empty if there are none.
     """
 
-    problems = []
+    problems = ["hidden folder left"]*len(state['hidden'])
 
     # The solutions in the folders and the valid rows of the database
     on_disk = {}

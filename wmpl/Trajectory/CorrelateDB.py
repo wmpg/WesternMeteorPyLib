@@ -801,7 +801,7 @@ class TrajectoryDatabase(object):
 
                 # Changes of the files and databases which are not finished, see addJournalEntry()
                 con.execute('CREATE TABLE IF NOT EXISTS publish_journal(' \
-                    'entry_id INTEGER PRIMARY KEY, started VARCHAR, entry VARCHAR)')
+                    'entry_id INTEGER PRIMARY KEY, started VARCHAR, entry VARCHAR, status INTEGER DEFAULT 1)')
                 con.commit()
                 break
             except sqlite3.OperationalError as e:
@@ -952,6 +952,21 @@ class TrajectoryDatabase(object):
 
 
 
+    def setJournalEntryAside(self, entry_id):
+        """ Keep a damaged entry in the journal without returning it again.
+
+        Arguments:
+            entry_id: [int] ID of the entry.
+
+        Return:
+            [bool] True if it was set aside, False otherwise.
+        """
+
+        return self._writeJournal('update publish_journal set status=0 where entry_id=?', \
+            (entry_id,)) is not None
+
+
+
     def _writeJournal(self, query, values):
         """ Change the journal, trying again while the database is locked.
 
@@ -981,17 +996,39 @@ class TrajectoryDatabase(object):
         """ Get the changes which were begun and not finished.
 
         Return:
-            [list] An (entry_id, started, entry) tuple of every change, from the oldest to the newest.
+            [list] An (entry_id, started, entry) tuple of every change, from the oldest to the newest. The
+                entry is None if it cannot be read.
         """
 
         try:
             rows = self.dbhandle.execute('select entry_id, started, entry from publish_journal ' \
-                'order by entry_id').fetchall()
+                'where status=1 order by entry_id').fetchall()
         except sqlite3.Error as e:
             log.warning("unable to read the journal: {}".format(e))
             return []
 
-        return [(entry_id, started, json.loads(entry)) for entry_id, started, entry in rows]
+        entries = []
+        for entry_id, started, entry_str in rows:
+            try:
+                entry = json.loads(entry_str)
+            except (TypeError, ValueError):
+                entry = None
+            entries.append((entry_id, started, entry))
+
+        return entries
+
+
+
+    def hasTrajectories(self):
+        """ Check if the database has any trajectories. The removed ones count too, but not the ones whose
+            files are still being imported.
+
+        Return:
+            [bool] True if it has at least one.
+        """
+
+        return self.dbhandle.execute("select 1 from trajectories where claim_owner is not 'importing' " \
+            "limit 1").fetchone() is not None
 
 
 
@@ -3347,7 +3384,7 @@ class TrajectoryIDDatabase(object):
         every ID and the links from the old IDs to the ones which replaced them, and it is never purged.
     """
 
-    def __init__(self, db_path, db_name=ID_DB_NAME):
+    def __init__(self, db_path, db_name=ID_DB_NAME, timeout=30.0):
         """ Open the database of trajectory IDs, and create it if it does not exist.
 
         Arguments:
@@ -3355,9 +3392,10 @@ class TrajectoryIDDatabase(object):
 
         Keyword arguments:
             db_name: [str] Name of the database file. trajectory_ids.db by default.
+            timeout: [float] Longest wait while another process writes to the database (s). 30 by default.
         """
 
-        self.dbhandle = sqlite3.connect(os.path.join(db_path, db_name), timeout=30.0)
+        self.dbhandle = sqlite3.connect(os.path.join(db_path, db_name), timeout=timeout)
 
         with self.dbhandle:
 
