@@ -683,8 +683,8 @@ python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database t
 ## The history of the trajectory IDs
 
 A trajectory gets a new ID every time it is solved again, e.g. when a station uploads its data late. The
-removed rows of `trajectories.db` still show which ID was replaced by which, but they are deleted after 21
-days, or moved to the monthly archives. `trajectory_ids.db` keeps this record for good. The correlator does
+removed rows of `trajectories.db` still show which ID was replaced by which, but they are deleted 21 days
+after the meteor, or moved to the monthly archives. `trajectory_ids.db` keeps this record for good. The correlator does
 not use it, and it has to be filled with a separate command.
 
 It has the following tables:
@@ -706,13 +706,12 @@ the observations which the old one used and rejected them. The kinds are:
 
 If another solution only rejected some of the observations of a removed ID, it can be of another meteor,
 so they are not linked. An ID which was removed and never solved again has no link either, and neither have
-old solutions without the IDs of their observations. An object which was handed over to the
-[geocentric pipeline](#objects-bound-to-the-earth) after the Monte Carlo run is also shown as removed, although
-it keeps its ID there.
+old solutions without the IDs of their observations. An object whose published solution was later handed over
+to the [geocentric pipeline](#objects-bound-to-the-earth) is also shown as removed and not replaced.
 
-### Filling it every day
+### Filling it every hour
 
-Run this once a day, e.g. with cron, as the same user as the correlator:
+Run this every hour, e.g. with cron, as the same user as the correlator:
 
 ``` bash
 python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
@@ -720,8 +719,9 @@ python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database t
 ```
 
 The correlator can keep running, as `trajectories.db` is opened read-only and only for a moment. A run
-which was interrupted is completed by the next one. Do not skip many days: a new solution with the same
-reference time overwrites the row of the old one, whose ID is only known if it was recorded before.
+which was interrupted is completed by the next one. The IDs which are removed and overwritten between two runs
+are not recorded, as a new solution with the same reference time overwrites the row of the old one. This is why
+once a day is not often enough.
 
 The first time, give the monthly archives too, from the oldest to the newest. Unpacked backups of
 `trajectories.db` can be given in the same way:
@@ -730,6 +730,10 @@ The first time, give the monthly archives too, from the oldest to the newest. Un
 python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
     --action fill --archives /home/user/traj_db/202610_trajectories.db /home/user/traj_db/202611_trajectories.db
 ```
+
+The archives written before this command was added are not in the order in which the solutions were saved. The
+current ID is still right for their IDs, but the kinds and the order of the changes in between may not be, and a
+valid ID can rarely be shown as replaced if another solution rejected all its observations.
 
 A database with 160 000 trajectories takes about half a minute the first time and a few seconds
 afterwards, and `trajectory_ids.db` needs about 600 bytes for every ID. It is never purged and cannot be

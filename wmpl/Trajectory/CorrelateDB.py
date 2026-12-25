@@ -137,7 +137,7 @@ def readTrajObservations(db_file_path):
 
     Return:
         [list] A (traj_id, status, obs_ids, ign_obs_ids) tuple of every trajectory, as they are stored and in
-            the order in which they were saved.
+            the order in which they were added to the file.
     """
 
     db_uri = "{:s}?mode=ro".format(pathlib.Path(db_file_path).resolve().as_uri())
@@ -1866,7 +1866,8 @@ class TrajectoryDatabase(object):
                             'pragma archdb.table_info({})'.format(table_name)).fetchall())
                         common_cols = ','.join([c for c in main_cols if c in arch_cols])
                         cur.execute( \
-                            'insert or replace into archdb.{} ({}) select {} from {} where {}'.format( \
+                            'insert or replace into archdb.{} ({}) select {} from {} where {} ' \
+                            'order by rowid'.format( \
                             table_name, common_cols, common_cols, table_name, where_clause), (archdate_jd,))
 
                     # Delete the copied records in the same transaction
@@ -3110,6 +3111,9 @@ class TrajectoryIDDatabase(object):
 
         date = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
+        # Take only the IDs recorded so far, as another run can add more of them before this one ends
+        new_ids = self.dbhandle.execute('select traj_id from ids where checked=0').fetchall()
+
         # Find the IDs which share an observation with a new or changed ID, the latest ones first, so the
         #   solutions which replaced an ID are linked before it
         rws = self.dbhandle.execute('select seq, traj_id, status from ids where traj_id in ' \
@@ -3133,7 +3137,7 @@ class TrajectoryIDDatabase(object):
                     self._linkRemovedID(traj_id, seq, date)
 
         with self.dbhandle:
-            self.dbhandle.execute('update ids set checked=1 where checked=0')
+            self.dbhandle.executemany('update ids set checked=1 where traj_id=?', new_ids)
 
 
 
@@ -3436,6 +3440,9 @@ if __name__ == '__main__':
 
     cml_args = arg_parser.parse_args()
 
+    if ((cml_args.action or "").lower() == 'lookup') and (cml_args.traj_id is None):
+        arg_parser.error("The lookup action needs --traj_id.")
+
     # Find the log directory
     log_dir = cml_args.logdir
     if log_dir is None:
@@ -3448,9 +3455,13 @@ if __name__ == '__main__':
         fmt='%(asctime)s-%(levelname)-5s-%(module)-15s:%(lineno)-5d- %(message)s', \
         datefmt='%Y/%m/%d %H:%M:%S')
 
+    # Use one log for all runs on the database of IDs, as it is filled every hour
+    log_suffix = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    if (cml_args.database or "").lower().startswith('trajectory_ids'):
+        log_suffix = 'trajectory_ids'
+
     # Init the file handler
-    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    log_file = os.path.join(log_dir, 'correlate_db_{}.log'.format(timestamp))
+    log_file = os.path.join(log_dir, 'correlate_db_{}.log'.format(log_suffix))
     file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when='midnight', backupCount=7)
     file_handler.setFormatter(log_formatter)
     log.addHandler(file_handler)
@@ -3626,16 +3637,16 @@ if __name__ == '__main__':
                 iddb.fillFromTrajDatabase(traj_db_path, archive_paths=cml_args.archives)
             if action in ['fill', 'status']:
                 for name, count in iddb.getCounts():
-                    print('{:>10d} {}'.format(count, name))
+                    print("{:>10d} {}".format(count, name))
             if action == 'lookup':
                 current_ids, links = iddb.lookupID(cml_args.traj_id)
                 if current_ids is None:
-                    print('{} is not recorded'.format(cml_args.traj_id))
+                    print("{} is not recorded".format(cml_args.traj_id))
                 else:
-                    print('Current ID: {}'.format(', '.join(current_ids) if current_ids \
-                        else 'none, the solution was removed and not replaced'))
+                    print("Current ID: {}".format(', '.join(current_ids) if current_ids \
+                        else "none, the solution was removed and not replaced"))
                     for old_id, new_id, kind, date in links:
-                        print('{} -> {}  {:8s}  {}'.format(old_id, new_id, kind, date))
+                        print("{} -> {}  {:8s}  {}".format(old_id, new_id, kind, date))
             iddb.closeIDDatabase()
 
         else:

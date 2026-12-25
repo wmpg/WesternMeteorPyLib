@@ -25,6 +25,30 @@ def makeObsID(name):
 
 
 
+def makeSolution(traj_id, obs, ign_obs, jdt_ref):
+    """ Make a reduced trajectory for the trajectory database.
+
+    Arguments:
+        traj_id: [str] Trajectory ID.
+        obs: [str] One letter for every used observation.
+        ign_obs: [str] One letter for every rejected observation.
+        jdt_ref: [float] Reference time.
+
+    Return:
+        [DummyTrajReduced object] Reduced trajectory.
+    """
+
+    traj_reduced = DummyTrajReduced(jdt_ref=jdt_ref, traj_id=traj_id)
+    traj_reduced.obs_ids = [makeObsID(name) for name in obs]
+    traj_reduced.ign_obs_ids = [makeObsID(name) for name in ign_obs]
+    traj_reduced.radiant_eci_mini = None
+    traj_reduced.state_vect_mini = None
+    traj_reduced.phase_1_only = 0
+
+    return traj_reduced
+
+
+
 def addSolution(trajdb, traj_id, obs, ign_obs="", removed_ids=(), jdt_ref=None):
     """ Remove the previous solutions of a meteor and add a new one, as the correlator does.
 
@@ -46,13 +70,7 @@ def addSolution(trajdb, traj_id, obs, ign_obs="", removed_ids=(), jdt_ref=None):
         n_rows = trajdb.dbhandle.execute('select ifnull(max(rowid), 0) from trajectories').fetchone()[0]
         jdt_ref = JDT_REF + 1e-6*(n_rows + 1)
 
-    traj_reduced = DummyTrajReduced(jdt_ref=jdt_ref, traj_id=traj_id)
-    traj_reduced.obs_ids = [makeObsID(name) for name in obs]
-    traj_reduced.ign_obs_ids = [makeObsID(name) for name in ign_obs]
-    traj_reduced.radiant_eci_mini = None
-    traj_reduced.state_vect_mini = None
-    traj_reduced.phase_1_only = 0
-    assert trajdb.addTrajectory(traj_reduced) == 1
+    assert trajdb.addTrajectory(makeSolution(traj_id, obs, ign_obs, jdt_ref)) == 1
 
 
 
@@ -351,8 +369,11 @@ def testArchives(tmp_path):
 
     dir_path = str(tmp_path)
     trajdb = TrajectoryDatabase(dir_path)
-    addSolution(trajdb, 'a1', 'AB')
-    addSolution(trajdb, 'a2', 'ABC', removed_ids=['a1'])
+
+    # The new stations saw the meteor earlier, so the reference times are in the opposite order
+    addSolution(trajdb, 'a1', 'AB', jdt_ref=JDT_REF + 2e-6)
+    addSolution(trajdb, 'a2', 'ABC', removed_ids=['a1'], jdt_ref=JDT_REF + 1e-6)
+    addSolution(trajdb, 'a3', 'ABCG', removed_ids=['a2'], jdt_ref=JDT_REF)
     assert trajdb.archiveTrajDatabase(dir_path, '202612', JDT_REF + 1)
     archive_paths = [os.path.join(dir_path, '202612_trajectories.db')]
 
@@ -368,10 +389,71 @@ def testArchives(tmp_path):
 
     for _ in range(2):
         fillIDs(dir_path, archive_paths=archive_paths)
-        assert lookupID(dir_path, 'a1') == (['a2'], [('a1', 'a2', 'replaced')])
+        assert lookupID(dir_path, 'a1') == (['a3'], [('a1', 'a2', 'replaced'), ('a2', 'a3', 'replaced')])
         assert lookupID(dir_path, 't1') == (['t2'], [('t1', 't2', 'replaced')])
         assert lookupID(dir_path, 'removed') == ([], [])
         assert trajdb.purgeTrajDatabase(archdate_jd=JDT_REF + 1)
+
+    trajdb.closeTrajDatabase()
+
+
+
+def testMonteCarloChangesTheObservations(tmp_path):
+    """ A solution which is being processed is still valid. If the Monte Carlo solution uses an observation
+        which was rejected before, or a new one, the removed solutions with it are linked to its ID.
+    """
+
+    dir_path = str(tmp_path)
+    trajdb = TrajectoryDatabase(dir_path)
+
+    # The valid solution rejects only one observation of the first one, so it can be of another meteor
+    addSolution(trajdb, 't1', 'AB')
+    addSolution(trajdb, 't2', 'EF')
+    addSolution(trajdb, 't3', 'CD', ign_obs='A', removed_ids=['t1', 't2'], jdt_ref=JDT_REF)
+    assert trajdb.markBeingProcessed('t3')
+
+    fillIDs(dir_path)
+    assert lookupID(dir_path, 't3') == (['t3'], [])
+    assert lookupID(dir_path, 't1') == ([], [])
+    assert lookupID(dir_path, 't2') == ([], [])
+
+    # Use the rejected observation
+    assert trajdb.updateTrajectoryAfterMC(makeSolution('t3', 'ACD', "", JDT_REF))
+    fillIDs(dir_path)
+    assert lookupID(dir_path, 't1')[0] == ['t3']
+    assert lookupID(dir_path, 't2') == ([], [])
+
+    # Add a new observation
+    assert trajdb.updateTrajectoryAfterMC(makeSolution('t3', 'ACDE', "", JDT_REF))
+    fillIDs(dir_path)
+    assert lookupID(dir_path, 't2')[0] == ['t3']
+
+    trajdb.closeTrajDatabase()
+
+
+
+def testOverlappingRuns(tmp_path, monkeypatch):
+    """ The IDs which another run records while the links are made are linked by the next run. """
+
+    dir_path = str(tmp_path)
+    trajdb = TrajectoryDatabase(dir_path)
+    addSolution(trajdb, 't1', 'AB')
+    addSolution(trajdb, 'other', 'XY', removed_ids=['t1'])
+
+    # Record the new solution in another run while the first one makes its links
+    original_function = TrajectoryIDDatabase._linkRemovedID
+
+    def recordNewSolution(iddb, *args):
+        original_function(iddb, *args)
+        addSolution(trajdb, 't2', 'ABC')
+        iddb._addTrajectories(os.path.join(dir_path, 'trajectories.db'))
+
+    with monkeypatch.context() as context:
+        context.setattr(TrajectoryIDDatabase, '_linkRemovedID', recordNewSolution)
+        fillIDs(dir_path)
+
+    fillIDs(dir_path)
+    assert lookupID(dir_path, 't1') == (['t2'], [('t1', 't2', 'replaced')])
 
     trajdb.closeTrajDatabase()
 
@@ -416,8 +498,9 @@ def testCommandLine(tmp_path):
         return subprocess.run([sys.executable, '-m', 'wmpl.Trajectory.CorrelateDB', '--dir_path', dir_path, \
             '--database', 'trajectory_ids', '--action'] + list(args), stdout=subprocess.PIPE, text=True)
 
-    for action in ['fill', 'lookup']:
-        assert runAction(action).returncode == 1
+    assert runAction('lookup').returncode == 2
+    for args in [('fill', ), ('lookup', '--traj_id', 't1')]:
+        assert runAction(*args).returncode == 1
     assert not (tmp_path/'trajectory_ids.db').exists()
 
     trajdb = TrajectoryDatabase(dir_path)
@@ -432,3 +515,4 @@ def testCommandLine(tmp_path):
     result = runAction('lookup', '--traj_id', 't1')
     assert 'Current ID: t2\nt1 -> t2  replaced  20' in result.stdout
     assert 't3 is not recorded' in runAction('lookup', '--traj_id', 't3').stdout
+    assert os.listdir(str(tmp_path/'logs')) == ['correlate_db_trajectory_ids.log']
