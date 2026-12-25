@@ -28,6 +28,7 @@ trajectories in `processed_trajectories.json`, see
 - [Stopping and restarting](#stopping-and-restarting)
 - [Command line reference](#command-line-reference)
 - [Inspecting the databases with CorrelateDB](#inspecting-the-databases-with-correlatedb)
+- [The history of the trajectory IDs](#the-history-of-the-trajectory-ids)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -344,6 +345,7 @@ The correlator keeps its state in SQLite databases in `--dbdir`:
 | `trajectories.db` | Every trajectory with its observations and the path of its folder (`trajectories`), the trajectories which failed to solve (`failed_trajectories`), the observations which failed to extend an existing trajectory (`rejected_obs`), and when each day of `trajectories/` was last checked (`disk_sync`) |
 | `candidates.db` | The candidates written to `candidates/` and whether they were solved |
 | `ingest.db` | The observations read from the night folders, only with `--ingestcache` |
+| `trajectory_ids.db` | All trajectory IDs and which ID replaced which, only if it is [filled separately](#the-history-of-the-trajectory-ids) |
 
 The databases are split because SQLite allows only one writer at a time, so the stages block each
 other less. They use write-ahead logging, which does not work on network file systems such as NFS
@@ -655,8 +657,8 @@ the command line to look into the databases.
 | Option | Description |
 | :--- | :--- |
 | `--dir_path` | Folder of the databases (`--dbdir`). |
-| `--database` | `observations`, `trajectories` or `candidates`. |
-| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. |
+| `--database` | `observations`, `trajectories`, `candidates` or `trajectory_ids`. |
+| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. For `trajectory_ids`, `status`, `fill` or `lookup`, see [The history of the trajectory IDs](#the-history-of-the-trajectory-ids). |
 | `--stmt` | SQL statement for `--action execute`. |
 | `-r`, `--timerange` | Time range for `purge` and `copy`, as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. |
 | `--logdir` | Folder of the log. A `logs` folder next to the databases by default. |
@@ -677,6 +679,82 @@ python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database t
 ```
 
 `execute` and `purge` change a live database, so stop the correlator first unless you only read.
+
+## The history of the trajectory IDs
+
+A trajectory gets a new ID every time it is solved again, e.g. when a station uploads its data late. The
+removed rows of `trajectories.db` still show which ID was replaced by which, but they are deleted after 21
+days, or moved to the monthly archives. `trajectory_ids.db` keeps this record for good. The correlator does
+not use it, and it has to be filled with a separate command.
+
+It has the following tables:
+
+| Table | What it holds |
+| :--- | :--- |
+| `ids` | Every ID, with the status `1` if it is valid and `0` if it was removed |
+| `observations` | The observations of every ID, with the station, the mean time as a Julian date, and `ignored` set to `1` if the solver rejected the observation |
+| `links` | The old and the new ID, the kind of the change, and the date (UTC) of the run which recorded it. `trajectories.db` does not have the date of the change itself |
+
+Two solutions are of the same meteor if they used the same observation, or if the new one considered all
+the observations which the old one used and rejected them. The kinds are:
+
+| `kind` | Meaning |
+| :--- | :--- |
+| `replaced` | The meteor was solved again |
+| `merged` | The new ID also replaced an ID with other observations, or it existed before and was kept |
+| `split` | The observations of the old ID are now in several solutions |
+
+If another solution only rejected some of the observations of a removed ID, it can be of another meteor,
+so they are not linked. An ID which was removed and never solved again has no link either, and neither have
+old solutions without the IDs of their observations. An object which was handed over to the
+[geocentric pipeline](#objects-bound-to-the-earth) after the Monte Carlo run is also shown as removed, although
+it keeps its ID there.
+
+### Filling it every day
+
+Run this once a day, e.g. with cron, as the same user as the correlator:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action fill
+```
+
+The correlator can keep running, as `trajectories.db` is opened read-only and only for a moment. A run
+which was interrupted is completed by the next one. Do not skip many days: a new solution with the same
+reference time overwrites the row of the old one, whose ID is only known if it was recorded before.
+
+The first time, give the monthly archives too, from the oldest to the newest. Unpacked backups of
+`trajectories.db` can be given in the same way:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action fill --archives /home/user/traj_db/202610_trajectories.db /home/user/traj_db/202611_trajectories.db
+```
+
+A database with 160 000 trajectories takes about half a minute the first time and a few seconds
+afterwards, and `trajectory_ids.db` needs about 600 bytes for every ID. It is never purged and cannot be
+made again from the other databases, so back it up, and keep it when the other databases are deleted to
+process everything again.
+
+### Looking up an ID
+
+Give any old or current ID:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action lookup --traj_id 20261213021949_yyGPp
+```
+
+```
+Current ID: 20261213021949_snCw0
+20261213021949_IX4dO -> 20261213021949_yyGPp  replaced  2026-12-24 06:00:12
+20261213021949_yyGPp -> 20261213021949_XA2tC  replaced  2026-12-24 06:00:12
+20261213021949_XA2tC -> 20261213021949_mGMWU  replaced  2026-12-24 06:00:12
+20261213021949_mGMWU -> 20261213021949_snCw0  replaced  2026-12-24 06:00:12
+```
+
+There are two current IDs if the solution was split, and none if it was removed and not replaced.
+`--action status` prints the number of the IDs and links.
 
 ## Troubleshooting
 
