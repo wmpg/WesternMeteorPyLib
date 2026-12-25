@@ -1044,15 +1044,7 @@ class FragmentationContainer(object):
     def sortByHeight(self):
         """ Sort the fragmentation entries by height, from highest to lowest. """
 
-        # Sort fragmentations when fireball is going down by decreasing height
-        frags_down = [frag_entry for frag_entry in self.fragmentation_entries if not frag_entry.upward_only]
-        frags_down = sorted(frags_down, key=lambda x: x.height, reverse=True)
-
-        # Sort fragmentations when fireball is going up by increasing height
-        frags_up = [frag_entry for frag_entry in self.fragmentation_entries if frag_entry.upward_only]
-        frags_up = sorted(frags_up, key=lambda x: x.height)
-
-        self.fragmentation_entries = frags_down + frags_up
+        self.fragmentation_entries = sortedFragmentationEntries(self.fragmentation_entries)
 
         # Simulate the entries in the same order in which they are written to the file
         self.gui.const.fragmentation_entries = self.fragmentation_entries
@@ -2136,6 +2128,29 @@ def saveConstants(const, dir_path, file_name):
     file_path = os.path.join(dir_path, file_name)
     with open(file_path, 'w') as f:
         json.dump(const, f, default=lambda o: o.__dict__, indent=4)
+
+
+
+def sortedFragmentationEntries(entries):
+    """ Sort the fragmentation entries in the order in which the meteoroid passes them.
+
+    Arguments:
+        entries: [list] Fragmentation entries.
+
+    Return:
+        [list] The same entries, first the ones for the way down from the highest to the lowest, and then the
+            ones for the way up from the lowest to the highest.
+    """
+
+    # Sort fragmentations when fireball is going down by decreasing height
+    frags_down = [frag_entry for frag_entry in entries if not frag_entry.upward_only]
+    frags_down = sorted(frags_down, key=lambda x: x.height, reverse=True)
+
+    # Sort fragmentations when fireball is going up by increasing height
+    frags_up = [frag_entry for frag_entry in entries if frag_entry.upward_only]
+    frags_up = sorted(frags_up, key=lambda x: x.height)
+
+    return frags_down + frags_up
 
 
 
@@ -6257,6 +6272,23 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def simulateConstants(self, const):
+        """ Show the given constants in the input boxes and simulate them, e.g. the ones of a fit.
+
+        Arguments:
+            const: [Constants object] Constants relative to the ground, which are not changed.
+        """
+
+        state = dict(self.simulationState(), const=const)
+
+        # Let the values differ from their reference values if they do
+        for name, (key, key_ref) in DIFFERENT_VALUES.items():
+            state[name] = state[name] or (getattr(const, key) != getattr(const, key_ref))
+
+        self.restoreSolution(SimulatedSolution(state, ""))
+
+
+
     def showPreviousResults(self):
         """ Show previous simulation results and parameters. """
 
@@ -6733,6 +6765,22 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def fitPoints(self):
+        """ Take the observed points which are used in the fits, i.e. the visible points of the chosen
+            stations.
+
+        Return:
+            (light_curves, lengths): [tuple of lists] VisiblePoints objects of the chosen stations with
+                magnitudes and of the chosen stations with lengths.
+        """
+
+        light_curves, lengths = self.visiblePoints()
+
+        return [points for points in light_curves if ('lum',) + points.key() not in self.fit_stations_off], \
+            [points for points in lengths if ('len',) + points.key() not in self.fit_stations_off]
+
+
+
     def fitInputData(self):
         """ Collect the observed points used by the automated fit and by the fit of the time offset, which are
             the visible points of the chosen stations.
@@ -6742,11 +6790,7 @@ class MetSimGUI(QMainWindow):
                 wmpl.MetSim.VisiblePoints.fitInputRows.
         """
 
-        light_curves, lengths = self.visiblePoints()
-
-        return fitInputRows( \
-            [points for points in light_curves if ('lum',) + points.key() not in self.fit_stations_off], \
-            [points for points in lengths if ('len',) + points.key() not in self.fit_stations_off])
+        return fitInputRows(*self.fitPoints())
 
 
 
