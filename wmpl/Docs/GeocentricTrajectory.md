@@ -488,7 +488,8 @@ Without an encounter the tag is `CLOSE ENCOUNTER: none, closest approach to the 
 and a path to the surface of the Moon adds `INTERSECTS THE MOON: yes, ... lunar radii (MC ...%)`. The Monte Carlo
 runs give the fraction of the runs with a close encounter and an intersection, the spread of the closest distance,
 and how long the runs stay within one lunar Hill radius of the nominal path, beyond which the backward path is not
-determined by the measurements.
+determined by the measurements. The closest distance of a run is the one of its whole path back, and the smaller
+one of the paths of the two bounds of the speed, as a run intersects the Moon if either path does.
 
 In the pickle, `geo_traj.encounter` has the nominal last close encounter, or the closest approach without one
 (`min_distance` in km, `min_lunar_radii`, `min_lunar_hill`, `jd`, `days_before_entry`, `rel_speed`, the
@@ -761,13 +762,16 @@ python -m wmpl.Trajectory.GeocentricAggregate /srv/meteor/rms/gmn/extracted_data
 | :--- | :--- |
 | `ROOT_DIR` | Root folder of the geocentric pipeline, with the solutions in `trajectories/`. |
 | `-o`, `--output` | Output folder. `ROOT_DIR/summary` by default. |
-| `--skipplots` | Do not save the plots. |
+| `--skipplots` | Do not save the plots, and leave those of an earlier rebuild out of the index page. |
 | `-a`, `--auto` | Rebuild periodically. |
 | `--autofreq` | Minutes between two rebuilds in the auto mode. 60 by default. |
 
 Every file is written to a temporary file and renamed, so a reader never sees it half written. The values of
 each object are kept in `summary/geocentric_rows.json` by the time and size of its pickle, so a rebuild loads
 only the new and changed pickles.
+
+When the solutions cannot be scanned, e.g. because the disk is not mounted, the files of the previous rebuild are
+kept. A single rebuild then exits with status 1, and with `--auto` it tries again at the next interval.
 
 **Summaries**, in the style of the `traj_summary` files of `AggregateAndPlot`: two lines of column titles, a line
 of dashes and one line per object, with `;` between the columns:
