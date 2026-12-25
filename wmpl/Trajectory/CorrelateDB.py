@@ -50,6 +50,10 @@ log = logging.getLogger("wmpl_logger")
 # Number of trajectories recorded in one transaction of the database of trajectory IDs
 ID_BATCH_SIZE = 1000
 
+# Version of the tables of trajectories.db, which is saved in the file. Raise it if the older code must not
+#   write to the database any more
+TRAJ_DB_VERSION = 1
+
 
 
 def splitTrajFilePath(traj_file_path):
@@ -125,6 +129,32 @@ def splitObservationID(obs_id):
         return None, None
 
     return station_id, obs_jd
+
+
+
+def checkTrajDBVersion(db_handle, db_file_path, schema='main'):
+    """ Check that a trajectory database was not written by a newer version of WMPL, as this one would not
+        know the rules by which its rows are changed.
+
+    Arguments:
+        db_handle: [Connection] Open connection to the database.
+        db_file_path: [str] Path to the database file, for the message.
+
+    Keyword arguments:
+        schema: [str] Name under which the database is attached. 'main' by default.
+
+    Return:
+        db_version: [int] Version of the tables. 0 if the database is empty or older than the versions. An
+            error is raised if the database is newer than this code.
+    """
+
+    db_version = db_handle.execute('pragma {:s}.user_version'.format(schema)).fetchone()[0]
+    if db_version > TRAJ_DB_VERSION:
+        raise RuntimeError("The database {:s} was written by a newer version of WMPL (tables of version " \
+            "{:d}, this version knows up to {:d}). Update WMPL on this computer, nothing was " \
+            "changed.".format(db_file_path, db_version, TRAJ_DB_VERSION))
+
+    return db_version
 
 
 
@@ -663,6 +693,9 @@ class TrajectoryDatabase(object):
         # Use write-ahead logging and idempotent DDL so concurrent stages can initialize the DB safely
         for retry in range(10):
             try:
+                # Do not touch the database if it is newer than this code
+                checkTrajDBVersion(con, db_full_name)
+
                 con.execute('pragma journal_mode=wal')
                 if purge_records:
                     con.execute('drop table if exists trajectories')
@@ -733,12 +766,15 @@ class TrajectoryDatabase(object):
 
 
     def checkAndAddNewCols(self):
-        """ Add any new columns missing from the trajectories and failed_trajectories tables. """
+        """ Add any new columns missing from the trajectories and failed_trajectories tables, and save the
+            version of the tables.
+        """
 
+        # The version of a solution is empty in rows from before the versions, which means 1
         table_cols = { \
             'trajectories': [('cand_id', 'VARCHAR'), ('claim_owner', 'VARCHAR'), \
-                ('claim_token', 'VARCHAR')], \
-            'failed_trajectories': [('cand_id', 'VARCHAR')]}
+                ('claim_token', 'VARCHAR'), ('traj_version', 'INTEGER')], \
+            'failed_trajectories': [('cand_id', 'VARCHAR'), ('traj_version', 'INTEGER')]}
 
         for retry in range(10):
             try:
@@ -753,6 +789,9 @@ class TrajectoryDatabase(object):
                             except sqlite3.OperationalError as e:
                                 if 'duplicate column name' not in str(e).lower():
                                     raise
+
+                if checkTrajDBVersion(self.dbhandle, self.db_name) < TRAJ_DB_VERSION:
+                    self.dbhandle.execute('pragma user_version={:d}'.format(TRAJ_DB_VERSION))
                 self.dbhandle.commit()
                 return
             except sqlite3.OperationalError as e:
@@ -910,6 +949,7 @@ class TrajectoryDatabase(object):
 
         # Records from the legacy JSON database do not have the newer fields
         vals['cand_id'] = getattr(traj_reduced, 'cand_id', None)
+        vals['traj_version'] = getattr(traj_reduced, 'traj_version', None) or 1
         vals['claim_owner'] = None
         for key in ['jdt_ref', 'phase_1_only', 'gravity_factor', 'v0z', 'v_avg', 'rbeg_jd', 'rend_jd', \
                 'rbeg_lat', 'rbeg_lon', 'rbeg_ele', 'rend_lat', 'rend_lon', 'rend_ele']:
@@ -1010,22 +1050,23 @@ class TrajectoryDatabase(object):
                     self.dbhandle.execute('insert or replace into failed_trajectories (' \
                         'jdt_ref,traj_id,traj_file_path,participating_stations,ignored_stations,' \
                         'radiant_eci_mini,state_vect_mini,phase_1_only,v_init,gravity_factor,' \
-                        'obs_ids,ign_obs_ids,status,cand_id) values(' \
+                        'obs_ids,ign_obs_ids,status,cand_id,traj_version) values(' \
                         ':jdt_ref,:traj_id,:traj_file_path,:participating_stations,:ignored_stations,' \
                         ':radiant_eci_mini,:state_vect_mini,:phase_1_only,:v_init,:gravity_factor,' \
-                        ':obs_ids,:ign_obs_ids,:status,:cand_id)', \
+                        ':obs_ids,:ign_obs_ids,:status,:cand_id,:traj_version)', \
                         vals)
                 else:
                     self.dbhandle.execute('insert or replace into trajectories (' \
                         'jdt_ref,traj_id,traj_file_path,participating_stations,ignored_stations,' \
                         'radiant_eci_mini,state_vect_mini,phase_1_only,v_init,gravity_factor,' \
                         'v0z,v_avg,rbeg_jd,rend_jd,rbeg_lat,rbeg_lon,rbeg_ele,' \
-                        'rend_lat,rend_lon,rend_ele,obs_ids,ign_obs_ids,status,cand_id,claim_owner) values(' \
+                        'rend_lat,rend_lon,rend_ele,obs_ids,ign_obs_ids,status,cand_id,claim_owner,' \
+                        'traj_version) values(' \
                         ':jdt_ref,:traj_id,:traj_file_path,:participating_stations,:ignored_stations,' \
                         ':radiant_eci_mini,:state_vect_mini,:phase_1_only,:v_init,:gravity_factor,' \
                         ':v0z,:v_avg,:rbeg_jd,:rend_jd,:rbeg_lat,:rbeg_lon,:rbeg_ele,' \
                         ':rend_lat,:rend_lon,:rend_ele,' \
-                        ':obs_ids,:ign_obs_ids,:status,:cand_id,:claim_owner)', \
+                        ':obs_ids,:ign_obs_ids,:status,:cand_id,:claim_owner,:traj_version)', \
                         vals)
                 self.dbhandle.commit()
                 return 1
@@ -1301,13 +1342,13 @@ class TrajectoryDatabase(object):
             'v0z', 'v_avg', 'rbeg_jd', 'rend_jd', \
             'rbeg_lat', 'rbeg_lon', 'rbeg_ele', \
             'rend_lat', 'rend_lon', 'rend_ele', \
-            'obs_ids', 'ign_obs_ids', 'cand_id', 'status'])
+            'obs_ids', 'ign_obs_ids', 'cand_id', 'status', 'ifnull(traj_version, 1)'])
 
         failed_traj_fields = ','.join(['jdt_ref', 'traj_id', 'traj_file_path', \
             'participating_stations', 'ignored_stations', \
             'radiant_eci_mini', 'state_vect_mini', \
             'phase_1_only', 'v_init', 'gravity_factor', \
-            'obs_ids', 'ign_obs_ids', 'cand_id'])
+            'obs_ids', 'ign_obs_ids', 'cand_id', 'ifnull(traj_version, 1)'])
 
         jdt_start, jdt_end = jdt_range
         if inc_deleted:
@@ -1348,7 +1389,7 @@ class TrajectoryDatabase(object):
                     'state_vect_mini': json.loads(rw[6]), \
                     'phase_1_only': rw[7], 'v_init': rw[8], 'gravity_factor': rw[9], \
                     'obs_ids': json.loads(rw[10]), 'ign_obs_ids': json.loads(rw[11]), \
-                    'cand_id': rw[12], \
+                    'cand_id': rw[12], 'traj_version': rw[13], \
                     }
             else:
                 json_dict = {'jdt_ref': rw[0], 'traj_id': rw[1], \
@@ -1363,7 +1404,7 @@ class TrajectoryDatabase(object):
                     'rbeg_lat': rw[14], 'rbeg_lon': rw[15], 'rbeg_ele': rw[16], \
                     'rend_lat': rw[17], 'rend_lon': rw[18], 'rend_ele': rw[19], \
                     'obs_ids': json.loads(rw[20]), 'ign_obs_ids': json.loads(rw[21]), \
-                    'cand_id': rw[22], 'being_processed': (rw[23] == 2), \
+                    'cand_id': rw[22], 'being_processed': (rw[23] == 2), 'traj_version': rw[24], \
                     }
 
             trajs.append(json_dict)
@@ -1392,7 +1433,8 @@ class TrajectoryDatabase(object):
 
         jdt_start, jdt_end = jdt_range
         table_name = 'failed_trajectories' if failed else 'trajectories'
-        col_list = ','.join(['jdt_ref', 'traj_id', 'traj_file_path', 'obs_ids', 'ign_obs_ids', 'cand_id'])
+        col_list = ','.join(['jdt_ref', 'traj_id', 'traj_file_path', 'obs_ids', 'ign_obs_ids', 'cand_id', \
+            'ifnull(traj_version, 1)'])
         if not jdt_start:
             rows = self.dbhandle.execute("SELECT {} FROM {} where status=1 order by jdt_ref".format( \
                 col_list, table_name)).fetchall()
@@ -1406,7 +1448,8 @@ class TrajectoryDatabase(object):
         for rw in rows:
             trajs.append({'jdt_ref': rw[0], 'traj_id': rw[1], \
                 'traj_file_path': localPath(output_dir, rw[2]), \
-                'obs_ids': json.loads(rw[3]), 'ign_obs_ids': json.loads(rw[4]), 'cand_id': rw[5]})
+                'obs_ids': json.loads(rw[3]), 'ign_obs_ids': json.loads(rw[4]), 'cand_id': rw[5], \
+                'traj_version': rw[6]})
         return trajs
 
 
@@ -1430,13 +1473,14 @@ class TrajectoryDatabase(object):
         """
 
         table_name = 'failed_trajectories' if failed else 'trajectories'
-        rows = self.dbhandle.execute("select jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids from " \
-            "{} where traj_id=?".format(table_name), (traj_id,)).fetchall()
+        rows = self.dbhandle.execute("select jdt_ref, traj_id, traj_file_path, obs_ids, ign_obs_ids, " \
+            "ifnull(traj_version, 1) from {} where traj_id=?".format(table_name), (traj_id,)).fetchall()
         trajs = []
         for rw in rows:
             trajs.append({'jdt_ref': rw[0], 'traj_id': rw[1], \
                 'traj_file_path': localPath(output_dir, rw[2]), \
-                'obs_ids': json.loads(rw[3] or '[]'), 'ign_obs_ids': json.loads(rw[4] or '[]')})
+                'obs_ids': json.loads(rw[3] or '[]'), 'ign_obs_ids': json.loads(rw[4] or '[]'), \
+                'traj_version': rw[5]})
         return trajs
 
 
@@ -2211,6 +2255,9 @@ class TrajectoryDatabase(object):
         for retry in range(10):
             try:
                 self.dbhandle.execute("attach database ? as sourcedb", (source_db_path,))
+
+                # The records of a newer child are kept in its file until this computer is updated, too
+                checkTrajDBVersion(self.dbhandle, source_db_path, schema='sourcedb')
 
                 # Check and insert in one write transaction, so a concurrent merge cannot commit a newer
                 #   solution between the checks and the insertion

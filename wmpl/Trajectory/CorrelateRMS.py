@@ -191,6 +191,9 @@ class TrajectoryReduced(object):
             if hasattr(traj, 'traj_id'):
                 self.traj_id = traj.traj_id
 
+            # Number of the solution with this ID, which is 1 for the solutions from before the versions
+            self.traj_version = getattr(traj, 'traj_version', None) or 1
+
             self.obs_ids = None
             if hasattr(traj, 'obs_ids'):
                 self.obs_ids = traj.obs_ids
@@ -209,6 +212,8 @@ class TrajectoryReduced(object):
                 json_dict['ign_obs_ids'] = None
             if 'cand_id' not in json_dict.keys():
                 json_dict['cand_id'] = None
+            if json_dict.get('traj_version') is None:
+                json_dict['traj_version'] = 1
             self.__dict__ = json_dict
 
 
