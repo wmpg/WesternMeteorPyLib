@@ -444,7 +444,7 @@ class TrajectoryConstraints(object):
 
         # Minimum and maximum average velocities (km/s)
         self.v_avg_min = 3.0
-        self.v_avg_max = 73.0
+        self.v_avg_max = 75.0
 
         ### ###
 

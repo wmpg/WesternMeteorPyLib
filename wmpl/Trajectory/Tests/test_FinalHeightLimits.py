@@ -173,7 +173,7 @@ def testSimpleStageRejectsHeightsOutsideTheLimits(tmp_path):
 
 
 def testSimpleStageRejectsSpeedsOutsideTheLimits(tmp_path):
-    """ The simple stage adds a solution with an average speed outside 3-73 km/s to the failed ones, instead
+    """ The simple stage adds a solution with an average speed outside 3-75 km/s to the failed ones, instead
         of publishing it and letting only the Monte Carlo stage reject it.
     """
 
@@ -181,7 +181,7 @@ def testSimpleStageRejectsSpeedsOutsideTheLimits(tmp_path):
     tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
     mcmode = MCMODE_CANDS | MCMODE_PHASE1
 
-    cases = [('T_SLOW', ['o1', 'o2'], 2.9), ('T_FAST', ['o3', 'o4'], 73.1), ('T_NONE', ['o5', 'o6'], None)]
+    cases = [('T_SLOW', ['o1', 'o2'], 2.9), ('T_FAST', ['o3', 'o4'], 75.1), ('T_NONE', ['o5', 'o6'], None)]
     for traj_id, obs_ids, v_avg in cases:
 
         traj = _heightsTraj(traj_id, obs_ids, 100.0, 80.0)
@@ -195,7 +195,7 @@ def testSimpleStageRejectsSpeedsOutsideTheLimits(tmp_path):
     assert failed == [case[0] for case in cases]
 
     # The limits are inclusive
-    for traj_id, obs_ids, v_avg in [('T_MIN', ['o7', 'o8'], 3.0), ('T_MAX', ['o9', 'o10'], 73.0)]:
+    for traj_id, obs_ids, v_avg in [('T_MIN', ['o7', 'o8'], 3.0), ('T_MAX', ['o9', 'o10'], 75.0)]:
 
         traj = _heightsTraj(traj_id, obs_ids, 100.0, 80.0)
         traj.orbit.v_avg = 1000*v_avg
