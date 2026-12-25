@@ -365,6 +365,7 @@ class FitParameter(object):
         """
 
         # Import it here, as it imports the GUI
+        from wmpl.Dynesty.FitPriors import isInRange
         from wmpl.Dynesty.Likelihood import isPhysicalValue
 
         limits = []
@@ -391,7 +392,7 @@ class FitParameter(object):
             raise ValueError("The lowest value of {:s}, {:s}, is not below the highest one, {:s}.".format( \
                 self.fullLabel(), *texts[:2]))
 
-        if not (limits[0] <= self.value <= limits[1]):
+        if not isInRange(self.value, *limits):
             raise ValueError("The range of {:s} from {:s} to {:s} does not include the value now, " \
                 "{:s}.".format(self.fullLabel(), *texts))
 
@@ -518,7 +519,7 @@ class FitThread(QThread):
                 stop_event=self.stop_event, max_sims=self.max_sims)
 
             if self.result.improved and (not self.closing):
-                self.sim_fit = self.problem.simulate(self.result.values)
+                self.sim_fit = self.result.problem.simulate(self.result.values)
 
         except Exception as e:
             traceback.print_exc()
@@ -553,9 +554,9 @@ class FitWindow(QDialog):
         self.start_const = None
         self.start_points = None
 
-        # Problem and result of the last fit
-        self.problem = None
+        # Result of the last fit, and the constants in the table when it was started
         self.fit_result = None
+        self.fit_const = None
 
         # Constants and simulation of a result which was not accepted yet, and the names of all parameters
         #   which were fitted since the start
@@ -596,7 +597,7 @@ class FitWindow(QDialog):
             checkbox.setChecked(len(points_list) > 0)
 
         self.updateStations()
-        self.showProgress(None, None)
+        self.showProgress(None)
         self.updateButtons()
 
         if self.gui.usg_data is not None:
@@ -809,8 +810,10 @@ class FitWindow(QDialog):
         const.fragmentation_entries = sortedFragmentationEntries(const.fragmentation_entries)
         entry_names = fragmentationEntryNames(const.fragmentation_entries) if const.fragmentation_on else []
 
-        # Forget the choices of the entries if there are others now, as they are only known by their number
-        same_entries = entry_names == [name for name in self.groups if name not in FIT_PARAMETERS]
+        # Forget the choices of the entries if there are others now, as they are only known by their number.
+        #   Entries of different types can have passed each other
+        same_entries = sorted(entry_names) == sorted([name for name in self.groups \
+            if name not in FIT_PARAMETERS])
         choices = {name: (parameter.isChosen(), parameter.typed) for name, parameter in \
             self.parameters.items() if same_entries or (parameter.group in FIT_PARAMETERS)}
 
@@ -1048,6 +1051,10 @@ class FitWindow(QDialog):
         light_curves, lengths = self.gui.visiblePoints()
         lengths = [points for points in lengths if points.len_data is not None]
         frame_rates = pointsFrameRates(light_curves + lengths)
+
+        # Take the same rates as the fit, which only knows the used points
+        light_curves_fit, lengths_fit = self.gui.fitPoints()
+        frame_rates.update(pointsFrameRates(light_curves_fit + lengths_fit))
 
         # Count the points of every station
         n_points = {'lum': {}, 'len': {}}
@@ -1289,6 +1296,7 @@ class FitWindow(QDialog):
             self.fitted_names = []
 
         self.start_points = (light_curves, lengths)
+        self.fit_const = self.const
 
         # Keep the processes between the fits
         if (self.pool is not None) and (self.pool_size != self.cores_box.value()):
@@ -1303,7 +1311,7 @@ class FitWindow(QDialog):
         self.fit_thread.finished.connect(self.fitFinished)
         self.fit_thread.start()
 
-        self.showProgress(None, None)
+        self.showProgress(None)
         self.showMessage("Starting the fit...")
         self.updateButtons()
 
@@ -1317,7 +1325,7 @@ class FitWindow(QDialog):
         """
 
         if (self.fit_thread is not None) and (not self.fit_thread.stop_event.is_set()):
-            self.showProgress(self.fit_thread.problem, result)
+            self.showProgress(result)
             self.showMessage("{:s}...".format(result.message))
 
 
@@ -1340,11 +1348,11 @@ class FitWindow(QDialog):
 
         if result is not None:
 
-            self.problem, self.fit_result = thread.problem, result
+            self.fit_result = result
 
             if thread.sim_fit is not None:
                 self.fitted_names += [name for name in result.limits if name not in self.fitted_names]
-                self.setCandidate(thread.problem.fittedConstants(result.values, self.start_const), \
+                self.setCandidate(result.problem.fittedConstants(result.values, self.start_const), \
                     thread.sim_fit)
 
         # Show the values of a solution which was simulated during the fit
@@ -1353,7 +1361,7 @@ class FitWindow(QDialog):
 
         # Show the result of the fit before this one if there is no new one
         if (result is not None) or (self.candidate_const is not None):
-            self.showProgress(self.problem, self.fit_result)
+            self.showProgress(self.fit_result)
 
         message = thread.error or result.message
         if (not thread.error) and result.improved and result.at_limit:
@@ -1381,16 +1389,16 @@ class FitWindow(QDialog):
 
 
 
-    def showProgress(self, problem, result):
+    def showProgress(self, result):
         """ Show the best values of the fit so far.
 
         Arguments:
-            problem: [FitProblem object] The problem.
             result: [QuickFitResult object] Result so far, None to remove the last one.
         """
 
         # Import it here, as it imports the GUI
         from wmpl.Dynesty.QuickFit import valuesRelativeToGround
+        from wmpl.MetSim.GUI import changedConstants
 
         self.n_sims_label.setText("" if result is None else "{:d} simulations".format(result.n_sims))
 
@@ -1408,11 +1416,18 @@ class FitWindow(QDialog):
         # Show the values of the fitted parameters if there is a simulation which covers all points
         values, at_limit = {}, {}
         if (result is not None) and np.isfinite(result.log_likelihood):
-            values = valuesRelativeToGround(problem, result.values, self.start_const)
+            values = valuesRelativeToGround(result.problem, result.values, self.start_const)
             at_limit = result.at_limit if result.improved else {}
+
+        # The entries in the table can be others than the ones of the fit, which have the same names
+        same_entries = (result is None) or ('fragmentation_entries' not in changedConstants(self.const, \
+            self.fit_const))
 
         self.writing = True
         for name, parameter in self.parameters.items():
+
+            if (parameter.group not in FIT_PARAMETERS) and (not same_entries):
+                continue
 
             # A parameter which stays equal to another one changes with it
             if (name not in values) and (parameter.tied_name in values):
@@ -1433,7 +1448,7 @@ class FitWindow(QDialog):
 
         # Keep the result which was not accepted yet
         if self.candidate_const is not None:
-            self.showProgress(self.problem, self.fit_result)
+            self.showProgress(self.fit_result)
 
 
 
@@ -1535,7 +1550,7 @@ class FitWindow(QDialog):
             self.updateParameters(self.gui.const)
 
         self.start_solution = None
-        self.showProgress(None, None)
+        self.showProgress(None)
         self.showMessage("The GUI shows the solution from before the fit.")
         self.updateButtons()
 
@@ -1608,7 +1623,7 @@ class FitWindow(QDialog):
 
             self.guiSimulated()
             if self.candidate_const is None:
-                self.showProgress(None, None)
+                self.showProgress(None)
             self.showMessage("The fit was stopped, as the window was closed.")
 
         self.endPool()

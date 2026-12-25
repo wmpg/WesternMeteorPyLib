@@ -465,6 +465,90 @@ def testFitAgainFromTheLimit(fitWindow):
 
 
 
+def testNextFitWithTheSameLimit(fitWindow):
+    """ Check that a fit can be started from an accepted value which is at a typed limit. """
+
+    window = fitWindow
+    gui = window.gui
+
+    # The logarithm of this limit is rounded
+    window.chooseOnly(['m_init', 'v_init', 'sigma'])
+    window.parameters['sigma'].item.setText(COLUMN_MIN, "0.025")
+    gui.inputAblationCoeff.setText("0.03")
+    runFit(window)
+    assert window.fit_result.at_limit == {'sigma': 'min'}
+
+    window.accept_button.click()
+    assert window.parameters['sigma'].item.text(COLUMN_MIN) == "0.025"
+    runFit(window)
+    assert window.fit_result.status == 'finished'
+
+
+
+def testKillSpeedIsLowered(fitWindow):
+    """ Check that a lower v_kill of the fit is accepted together with its result. """
+
+    window = fitWindow
+    gui = window.gui
+
+    gui.inputVelKill.setText("23")
+    runFit(window)
+    assert "has lowered v_kill from 23.0 to 1.0 km/s" in window.message_label.text()
+    assert gui.const.v_kill == 23000
+
+    simulation = window.candidate_sim
+    window.accept_button.click()
+    assert gui.const.v_kill == 1000
+    assert gui.inputVelKill.text() == "1.000"
+    assert np.array_equal(gui.simulation_results.luminosity_arr, simulation.luminosity_arr)
+
+    # The solution from before the fit has the old one
+    window.revert_button.click()
+    assert gui.const.v_kill == 23000
+
+
+
+def testEntriesWhichPassEachOther(qtApp, tmp_path, fitPool):
+    """ Check that the choices are kept if the height of an entry of another type is passed in the fit. """
+
+    def _entries(height_erosion, height_dust):
+        return [FragmentationEntry("EF", height_erosion, 1, 60.0, 0.02e-6, 1.0, 0.5e-6, 1e-11, 1e-9, 2.0), \
+            FragmentationEntry("D", height_dust, None, 40.0, None, None, None, 1e-10, 1e-9, 2.0)]
+
+
+    gui, window = openFit(str(tmp_path), start=dict(m_init=5.5e-5, \
+        fragmentation_entries=_entries(89500.0, 89300.0)), true_values=dict(m_init=5e-5, \
+        fragmentation_on=True, fragmentation_entries=_entries(87000.0, 91500.0)))
+    window.pool, window.pool_size = fitPool, 2
+    window.max_sims = 40
+
+    names = ['m_init', 'height_EF0', 'height_D0']
+    window.chooseOnly(names)
+    for name in names[1:]:
+        window.parameters[name].item.setText(COLUMN_MIN, "84")
+        window.parameters[name].item.setText(COLUMN_MAX, "94")
+
+    runFit(window)
+    assert window.fit_result.values['height_EF0'] < window.fit_result.values['height_D0']
+
+    runFit(window, window.again_button)
+    assert chosenNames(window) == set(window.fit_result.limits) == set(names)
+    assert window.parameters['height_D0'].item.text(COLUMN_MIN) == "84"
+
+    # Results are not shown for other entries with the same names
+    assert window.parameters['height_EF0'].item.text(COLUMN_RESULT) != ""
+    const = copyConstants(gui.const)
+    const.fragmentation_entries = _entries(90000.0, 88000.0)
+    gui.simulateConstants(const)
+    assert window.candidate_sim is not None
+    assert window.parameters['height_EF0'].item.text(COLUMN_RESULT) == ""
+    assert window.parameters['m_init'].item.text(COLUMN_RESULT) != ""
+
+    window.pool = None
+    gui.close()
+
+
+
 def testStopKeepsTheBestValues(fitWindow):
     """ Check that the GUI can be used during a fit, and that the best values are kept when it is stopped. """
 
@@ -656,11 +740,12 @@ def testStatuses(qtApp, tmp_path, fitPool, monkeypatch):
     assert "9 simulations" in window.message_label.text()
     assert window.accept_button.isEnabled()
 
-    # The simulation cannot reach the last points
-    gui.inputHtKill.setText("90")
+    # The simulation starts below the first points
+    window.max_sims = 1000
+    gui.inputHtInit.setText("95")
     runFit(window)
     assert window.fit_result.status == 'no start'
-    assert "h_kill" in window.message_label.text()
+    assert "starts at a height" in window.message_label.text()
     assert RED_COLOR in window.message_label.styleSheet()
     assert not window.accept_button.isEnabled()
     assert window.parameters['m_init'].item.text(COLUMN_RESULT) == ""
@@ -668,8 +753,7 @@ def testStatuses(qtApp, tmp_path, fitPool, monkeypatch):
 
     # A process of an own pool is lost
     window.pool = None
-    window.max_sims = 1000
-    gui.inputHtKill.setText("60")
+    gui.inputHtInit.setText("120")
     gui.inputTimeStep.setText("2e-4")
     window.fit_button.click()
     waitUntil(lambda: window.n_sims_label.text() != "")

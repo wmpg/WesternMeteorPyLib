@@ -202,8 +202,11 @@ at this limit (red).*
 - **There can be a better fit which was not found.** Start again from other values, especially if you fit heights.
 - The best values are the ones with the highest likelihood of the light curve and the lag together, so one of the two
   can fit less well than before.
-- **If the fit does not start**, the message says why. The simulation has to reach the last point, so `h_kill` and
-  `v_kill` often have to be lowered.
+- **If the fit does not start**, the message says why. This happens if no simulation in the ranges covers all points.
+- **`h_kill` and `v_kill` are lowered by the fit** if they would end the simulation above the last point or close to
+  it. The message tells you, and `Accept` takes the lower values into the GUI, too.
+- **There is a warning with the names of the stations whose light curves do not follow the simulation**, for example
+  as their magnitudes were not measured. Leave them out with `Stations`, or fit only the lag.
 - If you change parameters, stations or points after the start of a fit, `Accept` tells you what was changed and asks
   you first, as the result belongs to the old ones.
 - Closing the window stops a running fit without a result. A finished result which was not accepted is shown again
