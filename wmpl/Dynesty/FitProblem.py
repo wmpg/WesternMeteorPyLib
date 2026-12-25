@@ -9,15 +9,14 @@ import json
 
 import numpy as np
 
-from wmpl.Dynesty.FitPriors import FitPriorsError, fragmentationEntryNames, priorsFromConstants, \
-    tiedParameters
-from wmpl.Dynesty.Likelihood import fitConstantsRelativeToGround, logLikelihoodDynesty, residualsDynesty, \
-    runSimulationDynesty, splitFragmentationName
+from wmpl.Dynesty.FitPriors import FitPriorsError, priorsFromConstants
+from wmpl.Dynesty.Likelihood import constructConstants, logLikelihoodDynesty, residualsDynesty, \
+    runSimulationDynesty
 from wmpl.Dynesty.Observations import ObservationData
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS, appendExtraPriorsToBounds, \
     faintestLuminosity, loadPriorsAndGenerateBounds, removeUnusedNoise
 from wmpl.MetSim.GUI import changedConstants, copyConstants, sortedFragmentationEntries
-from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
+from wmpl.MetSim.MetSimErosion import Constants
 from wmpl.Utils.OSTools import jsonValues, writeFileAtomic
 
 
@@ -31,6 +30,11 @@ START_NOISE_LUM_REL = 0.1
 # Parameters of a fit which do not belong to the constants of the simulation
 NOT_CONSTANTS = ('noise_lum', 'noise_lum_rel', 'noise_lag', 'noise_wake', 'mag_offset', 'peak_height') \
     + FINAL_MASS_PARAMETERS
+
+# Settings of the wake and of the plots in the GUI, which do not change the simulation
+GUI_SETTINGS = ('wake_psf', 'wake_psf_weights', 'wake_extension', 'wake_heights', \
+    'fragmentation_show_individual_lcs', 'fragmentation_file_name', 'electron_density_meas_ht', \
+    'electron_density_meas_q')
 
 # Arrays of the simulation which have to be the same
 COMPARED_ARRAYS = ('time_arr', 'leading_frag_height_arr', 'leading_frag_length_arr', 'luminosity_arr', \
@@ -128,6 +132,40 @@ class FitProblem(object):
 
         # Use a copy of the observations, as the noise is set in it
         return residualsDynesty(guess, copy.copy(self.obs), flags_dict, self.fixed_values)
+
+
+
+    def fittedConstants(self, values, const_gui):
+        """ Make the constants with which the GUI gives the simulation of the fit, see simulate. All constants
+            of the simulation are the ones of the problem, also if they were changed in the GUI since then.
+
+        Arguments:
+            values: [dict] Linear values of the parameters which are not at the start.
+            const_gui: [Constants object] Constants of the GUI, which are not changed. Only the settings of
+                the wake and of the plots are taken from them.
+
+        Return:
+            [Constants object] Constants relative to the ground.
+        """
+
+        guess, flags_dict = self.linearSample(values)
+
+        # Convert the numpy numbers, so that the constants can be saved
+        const = constructConstants([float(value) for value in guess], self.obs, list(flags_dict), \
+            self.fixed_values)
+
+        for name in NOT_CONSTANTS:
+            vars(const).pop(name, None)
+
+        const.fit_lag_time_offset = self.obs.fit_lag_time_offset
+        for name in GUI_SETTINGS:
+            setattr(const, name, getattr(const_gui, name))
+
+        # Keep the fragmentation entries which are turned off, as the GUI writes them to its file
+        if not const.fragmentation_on:
+            const.fragmentation_entries = const_gui.fragmentation_entries
+
+        return copyConstants(const)
 
 
 
@@ -230,59 +268,6 @@ def checkSameSimulation(problem, sim_results):
     names = list(vars(Constants())) + ['v_rotation']
 
     return [name for name in changedConstants(sim_results.const, start.const) if name in names] or arrays
-
-
-
-def applyFitValues(const, values):
-    """ Set the fitted values in the constants of the manual fit from which the problem was made.
-
-    Arguments:
-        const: [Constants object] Constants of the manual fit relative to the ground, which are not changed.
-        values: [dict] Linear values of the fitted parameters by their name. The speed and the zenith angle
-            are in the inertial frame. The noise is skipped.
-
-    Return:
-        [Constants object] Constants relative to the ground, with which the GUI gives the simulation of the
-            fit.
-    """
-
-    const = copyConstants(const)
-    const.fragmentation_entries = sortedFragmentationEntries(const.fragmentation_entries)
-
-    # Take the fitted frame, and keep the motion of the manual fit to not round it if it is not fitted
-    v_rotation = getattr(const, 'v_rotation', 0.0)
-    manual_motion = {'ground': [const.v_init, const.zenith_angle]}
-    constantsToInertial(const)
-    manual_motion['inertial'] = [const.v_init, const.zenith_angle]
-
-    entries = dict(zip(fragmentationEntryNames(const.fragmentation_entries), const.fragmentation_entries))
-    tied_parameters = tiedParameters(const)
-
-    def _setValue(name, value):
-
-        parameter, entry_name = splitFragmentationName(name)
-        target = entries.get(entry_name.lstrip('_')) if entry_name else const
-
-        if (target is None) or (not hasattr(target, parameter)):
-            raise FitPriorsError("The manual fit has no parameter {:s}".format(name))
-
-        # Convert the numpy numbers, so that the constants can be saved
-        setattr(target, parameter, value.item() if isinstance(value, np.generic) else value)
-
-
-    for name, value in values.items():
-        if name not in NOT_CONSTANTS:
-            _setValue(name, value)
-
-    # Keep the parameters equal which were equal in the manual fit
-    for name, tied_name in tied_parameters.items():
-        if (name not in values) and (tied_name in values):
-            _setValue(name, values[tied_name])
-
-    # Sort the entries again, as their heights can be fitted
-    const.fragmentation_entries = sortedFragmentationEntries(const.fragmentation_entries)
-
-    return fitConstantsRelativeToGround(const, v_rotation, manual_motion)
 
 
 

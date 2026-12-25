@@ -25,8 +25,7 @@ if PYQT5_MISSING is not None:
     pytest.skip(PYQT5_MISSING, allow_module_level=True)
 
 from wmpl.Dynesty.FitPriors import FitPriorsError
-from wmpl.Dynesty.FitProblem import applyFitValues, checkSameSimulation, loadFitProblem, makeFitProblem, \
-    saveFitProblem
+from wmpl.Dynesty.FitProblem import checkSameSimulation, loadFitProblem, makeFitProblem, saveFitProblem
 from wmpl.Dynesty.Likelihood import lagResiduals, leadingFragmentDescent
 from wmpl.MetSim.GUI import FragmentationEntry, copyConstants
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial, usesAtmDensityTable
@@ -176,7 +175,7 @@ def testDifferentConstantsAreNamed(qtApp, tmp_path):
     assert checkSameSimulation(problem, gui.simulation_results) == ['fragmentation_entries']
 
     # The smallest change of a single value is found
-    gui.simulateConstants(applyFitValues(gui.const, problem.start_values))
+    gui.simulateConstants(problem.fittedConstants({}, gui.const))
     gui.simulation_results.luminosity_arr[40] *= 1 + 1e-15
     assert checkSameSimulation(problem, gui.simulation_results) == ['luminosity_arr']
 
@@ -188,7 +187,6 @@ def testAppliedFitIsTheSimulationOfTheFit(qtApp, tmp_path, name):
 
     gui = runManualFit(str(tmp_path), MANUAL_FITS[name])
     problem = problemOfTheGUI(gui)
-    const_manual = copyConstants(gui.const)
 
     # Fit all parameters, also the ones which are not fitted by default
     fit_params = ['zenith_angle', 'gamma', 'rho_grain'] + [param for param in problem.start_values \
@@ -197,7 +195,7 @@ def testAppliedFitIsTheSimulationOfTheFit(qtApp, tmp_path, name):
     values = changedValues(problem)
     fit = problem.simulate(values)
 
-    const = applyFitValues(gui.const, values)
+    const = problem.fittedConstants(values, gui.const)
     gui.simulateConstants(const)
     assertSameSimulation(gui.simulation_results, fit)
     assert entryInputs(gui.simulation_results.const) == entryInputs(fit.const)
@@ -214,7 +212,7 @@ def testAppliedFitIsTheSimulationOfTheFit(qtApp, tmp_path, name):
 
     # The fit is different from the manual fit, which is restored with the start values
     assert not np.array_equal(fit.luminosity_arr, problem.simulate().luminosity_arr)
-    gui.simulateConstants(applyFitValues(const_manual, problem.start_values))
+    gui.simulateConstants(problem.fittedConstants(problem.start_values, gui.const))
     assertSameSimulation(gui.simulation_results, problem.simulate())
 
 
@@ -239,7 +237,7 @@ def testEqualParametersAreAppliedTogether(qtApp, tmp_path):
     # Move the first entry below the others
     values = {'rho': 1300.0, 'sigma': 0.02e-6, 'erosion_coeff': 0.15e-6, 'height_D0': 103000.0, \
         'height_D1': 104500.0}
-    const = applyFitValues(gui.const, values)
+    const = problem.fittedConstants(values, gui.const)
     assert (const.erosion_rho_change, const.erosion_sigma_change, const.erosion_coeff_change, \
         const.disruption_erosion_coeff) == (1300.0, 0.02e-6, 0.15e-6, 0.15e-6)
     assert [(entry.height, entry.mass_percent) for entry in const.fragmentation_entries] == \
@@ -250,16 +248,75 @@ def testEqualParametersAreAppliedTogether(qtApp, tmp_path):
     gui.simulateConstants(const)
     assertSameSimulation(gui.simulation_results, fit)
 
+    # The parameters which are not given are the ones of the manual fit, and the equal ones follow them
+    const = problem.fittedConstants({'rho': 1400.0}, gui.const)
+    assert (const.rho, const.erosion_rho_change, const.sigma) == (1400.0, 1400.0, Constants().sigma)
+    gui.simulateConstants(const)
+    assertSameSimulation(gui.simulation_results, problem.simulate({'rho': 1400.0}))
+
     # A fitted value can also be different from the one it was equal to
-    const = applyFitValues(gui.const, {'erosion_rho_change': 2000.0})
+    gui.const.erosion_coeff_change = 0.3e-6
+    problem = problemOfTheGUI(gui, fit_params=['erosion_rho_change'])
+    const = problem.fittedConstants({'erosion_rho_change': 2000.0}, gui.const)
     gui.simulateConstants(const)
     assert (gui.simulation_results.const.rho, gui.simulation_results.const.erosion_rho_change) == \
-        (1300.0, 2000.0)
+        (1400.0, 2000.0)
 
-    with pytest.raises(FitPriorsError, match='height_D3'):
-        applyFitValues(gui.const, {'height_D3': 100000.0})
-    with pytest.raises(FitPriorsError, match='density'):
-        applyFitValues(gui.const, {'density': 100.0})
+    with pytest.raises(ValueError, match='height_D3'):
+        problem.fittedConstants({'height_D3': 100000.0}, gui.const)
+
+
+
+def testAppliedFitDoesNotDependOnTheGUI(qtApp, tmp_path):
+    """ Check that the simulation of a fit is the same if the constants of the GUI were changed since the
+        problem was made, e.g. by another result, and that only the settings of the wake and the plots and the
+        entries which are turned off are taken from the GUI.
+    """
+
+    # Use grains which are not denser than the meteoroid after a small change, and two entries which are close
+    gui = runManualFit(str(tmp_path), dict(FRAGMENTED, rho=2990.0, rho_grain=3000.0, erosion_rho_change=2990.0))
+    problem = problemOfTheGUI(gui, fit_params=['rho', 'height_D0', 'height_D1', 'mass_percent_D0'])
+    assert problem.start_values['height_D0'] - problem.start_values['height_D1'] < 0.1
+
+    # Apply a first result, which exchanges the entries and raises the density of the grains
+    first = {'rho': 3500.0, 'height_D0': 103200.0, 'height_D1': 103500.0, 'mass_percent_D0': 20.0}
+    gui.simulateConstants(problem.fittedConstants(first, gui.const))
+    assert gui.const.rho_grain == 3500.0
+    assertSameSimulation(gui.simulation_results, problem.simulate(first))
+
+    # Change the settings in the GUI
+    gui.const.P_0m, gui.const.dt, gui.const.v_init = 900.0, 0.007, 60000.0
+    gui.const.fit_lag_time_offset = not problem.obs.fit_lag_time_offset
+    gui.const.wake_psf, gui.const.wake_extension = [4.0, 30.0], 321.0
+    gui.const.fragmentation_show_individual_lcs = False
+    const_gui = copyConstants(gui.const)
+
+    for values in ({}, {'mass_percent_D0': 30.0}):
+
+        const = problem.fittedConstants(values, gui.const)
+        fit = problem.simulate(values)
+        gui.simulateConstants(const)
+        assertSameSimulation(gui.simulation_results, fit)
+        assert entryInputs(const) == entryInputs(fit.const)
+        assert (const.rho_grain, const.P_0m, const.dt) == (3000.0, 1234.5, MODEL_VALUES['dt'])
+        assert const.fit_lag_time_offset == problem.obs.fit_lag_time_offset
+        assert (const.wake_psf, const.wake_extension) == ([4.0, 30.0], 321.0)
+        assert not const.fragmentation_show_individual_lcs
+        assert not any([hasattr(const, name) for name in ('noise_lum', 'noise_lag', 'noise_lum_rel')])
+
+        # The result does not share any data
+        const.wake_psf.append(1.0)
+        const.atm_table_ht[0] += 1.0
+        assert len(gui.const.wake_psf) == 2
+        assertSameSimulation(problem.simulate(values), fit)
+        gui.simulateConstants(const_gui)
+
+    # Keep the entries which are turned off
+    gui.const.fragmentation_on = False
+    const = problemOfTheGUI(gui).fittedConstants({}, gui.const)
+    assert not const.fragmentation_on
+    assert entryInputs(const) == entryInputs(gui.const)
+    assert len(const.fragmentation_entries) == 4
 
 
 
@@ -422,8 +479,8 @@ def testChosenRanges(qtApp, tmp_path):
 
     # A zenith angle at the edge of the range is converted to the one which was chosen
     for zenith_angle, expected in zip(bounds['zenith_angle'], ranges['zenith_angle']):
-        assert np.isclose(applyFitValues(const, dict(problem.start_values, zenith_angle=zenith_angle) \
-            ).zenith_angle, expected, rtol=1e-12)
+        assert np.isclose(problem.fittedConstants({'zenith_angle': zenith_angle}, const).zenith_angle, \
+            expected, rtol=1e-12)
         assert abs(zenith_angle - expected) > 1e-4
 
     for name, limits, message in (('rho', (2000.0, 3000.0), "does not include"), \
