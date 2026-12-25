@@ -1370,9 +1370,14 @@ class TrajectoryDatabase(object):
             try:
                 cur = self.dbhandle.execute("update {} set status=0 where traj_id=?{}{}".format(table_name, \
                     condition, " and status=1" if only_active else ""), (traj_id,) + values)
-                if (only_active or condition) and (cur.rowcount == 0):
+
+                # The trajectory was claimed, or the row holds another version
+                if (cur.rowcount == 0) and (only_active or (condition and (self.dbhandle.execute( \
+                    'select 1 from {} where traj_id=?'.format(table_name), (traj_id,)).fetchone() \
+                    is not None))):
                     self.dbhandle.commit()
                     return False
+
                 if not failed:
                     self._deleteRejectedObs(traj_id, traj_version=traj_version)
                 self.dbhandle.commit()
