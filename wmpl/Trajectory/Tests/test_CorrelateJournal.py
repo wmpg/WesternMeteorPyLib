@@ -867,6 +867,36 @@ def testReportHasOnlyThePublishedSolution(tmp_path, solvedTrajectory, rms_dirs):
 
 
 
+def testObservationsOfADiscardedSolutionArePaired(tmp_path, monkeypatch):
+    """ The observations of a valid solution, which were left unpaired by a killed process, are paired again
+        when they are solved once more. The ones which no solution uses stay free.
+    """
+
+    small = solvePair(tmp_path, monkeypatch)
+    small.saveCandidate([OBS_A, OBS_B, OBS_C], rebuilt='ID_AB')
+    small.solve()
+    state = small.getState()
+    assert findProblems(state, [OBS_A, OBS_B, OBS_C]) == []
+
+    # The process was killed before the solution with another station was published
+    small.dh.observations_db.unpairObs([OBS_A, OBS_B, OBS_C])
+    small.start()
+    small.saveCandidate([OBS_A, OBS_B])
+    small.solve()
+
+    new_state = small.getState()
+    assert new_state['paired'] == [OBS_A, OBS_B]
+    assert new_state['folders'] == state['folders']
+    assert new_state['rows'] == state['rows']
+
+    # A discarded solution with an observation which the valid one does not have
+    monkeypatch.setattr(small.dh, 'isSupersededUpload', lambda *args: True)
+    small.saveCandidate([OBS_C, OBS_D])
+    small.solve()
+    assert small.getState()['paired'] == [OBS_A, OBS_B, OBS_C]
+
+
+
 def testDatabaseWithoutTheJournal(tmp_path):
     """ Check that a database of the earlier versions gets the journal when it is opened. """
 
