@@ -95,6 +95,10 @@ SINGLE_BODY_MAX_LATE_PROB = 0.25
 # Points below the last jump under which its uncertainty may be too small
 SINGLE_BODY_FEW_POINTS = 25
 
+# Standard deviation of ln K above which the mass is not determined, as it is then uncertain by more than a
+#   factor of 20 (1 sigma)
+SINGLE_BODY_LOG_K_STD_MAX = 1.0
+
 # Time over which the speeds are averaged for plotting (s)
 SINGLE_BODY_SPEED_TIME = 0.25
 
@@ -778,6 +782,17 @@ class SingleBodyFit(object):
 
 
 
+    def massIsDetermined(self):
+        """ Check if the deceleration was measured well enough to know the mass.
+
+        Return:
+            [bool] False if the meteor did not decelerate measurably.
+        """
+
+        return self.log_k_std < SINGLE_BODY_LOG_K_STD_MAX
+
+
+
     def dynamicMass(self, bulk_density, gamma_a, n_sigma=1.0):
         """ Compute the dynamic mass of the single body at the last point, and its limits.
 
@@ -875,5 +890,8 @@ class SingleBodyFit(object):
         if len(ht_jumps) and (n_points < SINGLE_BODY_FEW_POINTS):
             out.append(("WARNING: There are only {:d} points below the last fragmentation, so the " \
                 + "uncertainty may be too small.").format(n_points))
+
+        if not self.massIsDetermined():
+            out.append("WARNING: The deceleration is too small to be measured, so the mass is not known.")
 
         return "\n".join(out)
