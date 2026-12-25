@@ -189,6 +189,30 @@ def testLuminousEfficiencyKeepsTheOtherEdits(qtApp, tmp_path):
 
 
 
+def testLuminousEfficiencyWithAnUnreadableBox(qtApp, tmp_path, monkeypatch):
+    """ The mass is only rescaled once if another box cannot be read, although the message about it takes the
+        focus from the box of the luminous efficiency.
+    """
+
+    gui = openGUI(str(tmp_path))
+    m_init, lum_eff = gui.const.m_init, gui.const.lum_eff
+
+    def leaveBox(msg):
+        """ Leave the box of the luminous efficiency, as the message box takes the focus. """
+
+        gui.inputLumEff.editingFinished.emit()
+
+        return GUI.QMessageBox.Ok
+
+    monkeypatch.setattr(GUI.QMessageBox, 'exec_', leaveBox)
+
+    gui.inputRho.setText("")
+    gui.inputLumEff.setText(str(2*lum_eff))
+    gui.inputLumEff.editingFinished.emit()
+    assert gui.const.m_init == pytest.approx(m_init/2)
+
+
+
 def testCancelledFragmentationFile(qtApp, tmp_path, monkeypatch):
     """ No fragmentation entry is added if the choice of the new file is cancelled. """
 

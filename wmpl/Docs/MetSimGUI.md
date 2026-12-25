@@ -170,7 +170,8 @@ stations are used when the GUI is opened again.
 
 ### Going back to an earlier solution
 
-Hold `Show previous` to see the simulation before the last one. The values you typed since then are kept.
+Hold `Show previous` to see the simulation before the last one. The values you typed since then are kept. If one
+of them cannot be read, you get a message about it instead.
 
 Click `History` for a list of all solutions which were simulated since the GUI was opened:
 
@@ -201,14 +202,18 @@ Click `Load fit parameters` and choose a JSON file. This gives the same result a
 `--load`: all input boxes are set to the values in the file, also the time step, the heights at which the simulation
 begins and ends, and the power of a zero-magnitude meteor. The fragmentation entries replace those in the
 fragmentation file. The fit is then simulated and added to the history, from which you can go back to your
-earlier solution.
+earlier solution. Values which you typed but did not simulate are lost.
 
-You are asked before the fit is loaded if it can give another simulation than when it was saved:
+You are asked before the fit is loaded if the fragmentation file has entries which were not simulated since the
+GUI was opened, as they would be replaced and lost. Cancel and copy the file first if you need them.
+
+You are also asked if the fit can give another simulation than when it was saved:
 
 - **It is of another event**, i.e. the time of its atmosphere differs by more than a minute from the time of this
   event. The speed, the zenith angle and the heights are taken from the file, so change them for this event. The
   atmosphere and the rotation of the Earth are always those of this event.
-- **It was made with another atmosphere model.** The model with which the GUI was started is used.
+- **It was made with another atmosphere model, or with another solar and geomagnetic activity**, e.g. because the
+  measured activity was not available yet. The model and the activity with which the GUI was started are used.
 - **It was saved by an older version**, which used a polynomial for the air density or included the rotation of the
   Earth in the speed. The polynomial is taken from the file, unless the GUI was started with `--refitatm`, and the
   speed is converted.

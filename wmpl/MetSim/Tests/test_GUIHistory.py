@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 from wmpl.MetSim.GUI import FRAG_ENTRY_INPUTS, FragmentationEntry, changedConstants, copyConstants
 from wmpl.MetSim.Tests.ExampleGUI import qtApp, openGUI, saveModel
+from wmpl.Utils import AtmosphereDensity
 
 
 # Model of the example meteor with constants without an input box, with values which the input boxes and the
@@ -322,6 +323,7 @@ def testShowingThePreviousResultsDoesNotChangeTheModel(qtApp, tmp_path):
     gui.inputVelInit.setText("66.5")
 
     # Hold the button
+    gui.showPreviousButton.setDown(True)
     gui.showPreviousButton.pressed.emit()
 
     assert not gui.checkBoxErosion.isChecked()
@@ -330,6 +332,7 @@ def testShowingThePreviousResultsDoesNotChangeTheModel(qtApp, tmp_path):
     assert gui.inputLumEff.text() == "0.70"
 
     # Release it
+    gui.showPreviousButton.setDown(False)
     gui.showPreviousButton.released.emit()
 
     assert gui.checkBoxErosion.isChecked()
@@ -446,7 +449,8 @@ def testUnsuitableFilesAreReported(qtApp, tmp_path, monkeypatch):
         json.dump(const_json, f)
 
     messages = loadFile(gui, monkeypatch, str(tmp_path/"other.json"), answer=QMessageBox.Cancel)
-    assert "atmosphere is of 2019-10-24 09:12:25 UTC and this event was at 2019-10-23 09:12:25" in messages[0]
+    assert "atmosphere is of 2019-10-24 09:12:25 UTC and the one used now is of "\
+        "2019-10-23 09:12:25" in messages[0]
     assert "MSIS X" in messages[0]
     assert changedConstants(gui.const, const) == []
 
@@ -463,5 +467,164 @@ def testUnsuitableFilesAreReported(qtApp, tmp_path, monkeypatch):
         messages = loadFile(gui, monkeypatch, str(tmp_path/"wrong.json"))
         assert "wrong.json is not a file with fit parameters" in messages[0]
         assert gui.const.m_init == 7e-6
+
+    gui.close()
+
+
+
+def testUnreadableValueWhileShowingThePreviousResults(qtApp, tmp_path, monkeypatch):
+    """ The current results stay if a box cannot be read when the button is pressed, as the message about it
+        releases the button. The solutions in the history are not changed by the next run.
+    """
+
+    gui = openGUI(str(tmp_path))
+    gui.runSimulationGUI()
+    gui.inputMassInit.setText("3e-6")
+    gui.runSimulationGUI()
+    masses = [solution.state['const'].m_init for solution in gui.history]
+
+    def releaseButton(msg):
+        """ Release the button, as the message box takes the focus from it. """
+
+        gui.showPreviousButton.setDown(False)
+        gui.showPreviousButton.released.emit()
+
+        return QMessageBox.Ok
+
+    monkeypatch.setattr(QMessageBox, 'exec_', releaseButton)
+
+    gui.inputHtKill.setText("")
+    gui.inputVelInit.setText("66.5")
+    gui.showPreviousButton.setDown(True)
+    gui.showPreviousButton.pressed.emit()
+
+    assert gui.state_kept is None
+    assert gui.const.m_init == 3e-6
+    assert float(gui.inputVelInit.text()) == 66.5
+
+    gui.updateInputBoxes()
+    gui.inputMassInit.setText("9e-6")
+    gui.runSimulationGUI()
+
+    assert gui.simulation_results.const.m_init == gui.const.m_init == 9e-6
+    assert [solution.state['const'].m_init for solution in gui.history] == masses + [9e-6]
+
+    gui.close()
+
+
+
+def testLoadingWarnsAboutLostFragments(qtApp, tmp_path, monkeypatch):
+    """ It is asked before a fit replaces entries of the fragmentation file which were not simulated in this
+        session, but not if they are in the history.
+    """
+
+    const_json_file = saveModel(str(tmp_path), MODEL_VALUES)
+    gui = openGUI(str(tmp_path), const_json_file)
+    gui.runSimulationGUI()
+    gui.saveFitParameters(False, suffix="_saved")
+    saved_file = os.path.join(str(tmp_path), "event_sim_fit_saved.json")
+
+    # Nothing is lost if the file has the entries of the fit
+    assert loadFile(gui, monkeypatch, saved_file) == []
+
+    # Edit an entry and do not simulate it
+    editFragmentationFile(gui, "12.346", "12.999")
+    messages = loadFile(gui, monkeypatch, saved_file, answer=QMessageBox.Cancel)
+    assert len(messages) == 1
+    assert "The fragmentation entries in metsim_fragmentation.txt (4) differ" in messages[0]
+
+    with open(gui.fragmentation.fragmentation_file_path) as f:
+        assert "12.999" in f.read()
+
+    # After it is simulated, it can be restored from the history
+    gui.runSimulationGUI()
+    assert loadFile(gui, monkeypatch, saved_file) == []
+    gui.close()
+
+    # Entries of an earlier session, with the GUI started without them
+    gui = openGUI(str(tmp_path))
+    gui.runSimulationGUI()
+    assert loadFile(gui, monkeypatch, saved_file) == []
+
+    editFragmentationFile(gui, "12.346", "12.999")
+    gui.close()
+    gui = openGUI(str(tmp_path))
+    gui.runSimulationGUI()
+    messages = loadFile(gui, monkeypatch, saved_file, answer=QMessageBox.Cancel)
+    assert "They will be replaced and lost" in messages[0]
+
+    gui.close()
+
+
+
+def testFitWithTheFragmentationOnWithoutEntries(qtApp, tmp_path, monkeypatch):
+    """ A fit saved with the fragmentation turned on, but without entries, is loaded and simulated. """
+
+    const_json_file = saveModel(str(tmp_path), {'m_init': 2e-6, 'fragmentation_on': True})
+
+    gui = openGUI(str(tmp_path))
+    gui.runSimulationGUI()
+    loadFile(gui, monkeypatch, const_json_file)
+
+    assert gui.simulation_results.const.m_init == gui.const.m_init == 2e-6
+    assert len(gui.history) == 2
+    assert not gui.fragmentationGroup.isChecked()
+
+    gui.close()
+
+
+
+def testOtherSolarActivityIsReported(qtApp, tmp_path, monkeypatch):
+    """ It is asked before a fit of the same event is loaded if it was made with another solar activity, and
+        not if the time of the atmosphere was given on the command line both times.
+    """
+
+    gui = openGUI(str(tmp_path))
+    gui.runSimulationGUI()
+    gui.saveFitParameters(False)
+    file_path = str(tmp_path/"event_sim_fit.json")
+
+    with open(file_path) as f:
+        const_json = json.load(f)
+
+    const_json['atm_density_info']['f107'] += 80
+    with open(str(tmp_path/"active.json"), 'w') as f:
+        json.dump(const_json, f)
+
+    messages = loadFile(gui, monkeypatch, str(tmp_path/"active.json"), answer=QMessageBox.Cancel)
+    assert len(messages) == 1
+    assert "another solar and geomagnetic activity" in messages[0]
+    gui.close()
+
+    # The atmosphere of another day for this event
+    monkeypatch.setattr(AtmosphereDensity, 'MSIS_JD', 2458779.0)
+    gui = openGUI(str(tmp_path))
+    gui.runSimulationGUI()
+    assert "probably of another event" in loadFile(gui, monkeypatch, file_path, \
+        answer=QMessageBox.Cancel)[0]
+
+    gui.saveFitParameters(False)
+    assert loadFile(gui, monkeypatch, file_path) == []
+
+    gui.close()
+
+
+
+def testFragmentLightCurvesWithTheFragmentationTurnedOff(qtApp, tmp_path):
+    """ A shorter simulation without the fragmentation works while the individual light curves are on, as the
+        entries still have the outputs of the last simulation.
+    """
+
+    gui = openGUI(str(tmp_path), saveModel(str(tmp_path), MODEL_VALUES))
+    gui.runSimulationGUI()
+    n_solutions = len(gui.history)
+
+    gui.fragmentationGroup.setChecked(False)
+    gui.inputHtKill.setText("108")
+    gui.runSimulationGUI()
+
+    assert gui.const.fragmentation_show_individual_lcs
+    assert not gui.const.fragmentation_on
+    assert len(gui.history) == n_solutions + 1
 
     gui.close()

@@ -156,7 +156,7 @@ class SimulationResults(object):
 
         # Compute the absolute magnitude of individual fragmentation entries, and join them a height of the
         #   leading fragment
-        if self.const.fragmentation_show_individual_lcs:
+        if self.const.fragmentation_on and self.const.fragmentation_show_individual_lcs:
             for frag_entry in self.const.fragmentation_entries:
 
                 # Compute values for the main fragment
@@ -1010,6 +1010,20 @@ class FragmentationEntry(object):
 
 
 
+def fragmentLineInputs(line):
+    """ Take the texts of the inputs of a line of the fragmentation file, without the outputs.
+
+    Arguments:
+        line: [str] Line with a fragmentation entry.
+
+    Return:
+        [list] Texts of the 12 inputs, with the optional name and parent.
+    """
+
+    return ([entry.strip() for entry in line.split("#")[0].split(",")] + ["", ""])[:12]
+
+
+
 class FragmentationContainer(object):
     def __init__(self, gui, fragmentation_file_path):
         """ Class which handles fragmentation file I/O. 
@@ -1057,13 +1071,8 @@ class FragmentationContainer(object):
             exact values, as they are rounded in the line.
         """
 
-        def lineInputs(line):
-            """ Take the texts of the inputs of a line, with the optional name and parent. """
-
-            return ([entry.strip() for entry in line.split("#")[0].split(",")] + ["", ""])[:12]
-
         # Take the lines of the present entries
-        entries_written = [(lineInputs(frag_entry.toString(write_parent=True)), frag_entry) \
+        entries_written = [(fragmentLineInputs(frag_entry.toString(write_parent=True)), frag_entry) \
             for frag_entry in self.fragmentation_entries]
 
         # Reset fragmentation entries and reload
@@ -1072,7 +1081,7 @@ class FragmentationContainer(object):
         for line in string.split('\n'):
 
             # Skip comment lines
-            if line.startswith("#"):
+            if line.strip().startswith("#"):
                 continue
 
             line = line.replace('\n', '').replace('\r', '')
@@ -1099,7 +1108,7 @@ class FragmentationContainer(object):
 
             # Take the exact values if the line was not changed, once for every entry with the same line
             for i, (inputs, entry_written) in enumerate(entries_written):
-                if inputs == lineInputs(line):
+                if inputs == fragmentLineInputs(line):
                     frag_entry = entry_written.copyInputs()
                     del entries_written[i]
                     break
@@ -2194,15 +2203,15 @@ def changedConstants(const, const_ref):
 
 
 
-def savedFitWarnings(const, traj):
+def savedFitWarnings(const, atm_info_event):
     """ Describe why a saved fit may not belong to the given trajectory or may give another simulation.
 
     Arguments:
         const: [Constants object] Constants loaded with loadConstants().
-        traj: [Trajectory object] Trajectory of the event.
+        atm_info_event: [dict] Inputs of the atmosphere model for this event, see atmDensityTableInfo().
 
     Return:
-        [list] Texts, empty if the fit was made for this event with the same atmosphere model.
+        [list] Texts, empty if the fit was made for this event with the same atmosphere.
     """
 
     warnings = []
@@ -2212,21 +2221,29 @@ def savedFitWarnings(const, traj):
     if atm_info is None:
         warnings.append("The file does not say for which event the fit was made.")
 
-    elif abs(atm_info['jd'] - traj.jdt_ref) > SAME_EVENT_TOLERANCE:
-        warnings.append("The fit is probably of another event, as its atmosphere is of {:s} UTC and this " \
-            "event was at {:s} UTC. The speed, the zenith angle, the heights and all other parameters are " \
-            "taken from the file, but the atmosphere and the rotation of the Earth are of this " \
-            "event.".format(*[jd2Date(jd, dt_obj=True).strftime("%Y-%m-%d %H:%M:%S") for jd \
-            in (atm_info['jd'], traj.jdt_ref)]))
+    elif abs(atm_info['jd'] - atm_info_event['jd']) > SAME_EVENT_TOLERANCE:
+        warnings.append("The fit is probably of another event, as its atmosphere is of {:s} UTC and the one " \
+            "used now is of {:s} UTC. The speed, the zenith angle, the heights and all other parameters " \
+            "are taken from the file, but the atmosphere and the rotation of the Earth are of this " \
+            "event.".format(*[jd2Date(info['jd'], dt_obj=True).strftime("%Y-%m-%d %H:%M:%S") for info \
+            in (atm_info, atm_info_event)]))
+
+    # The activity can differ for the same event, as it is predicted at first and then measured
+    elif not np.allclose(*[[info.get(name, np.nan) for name in ('f107', 'f107a', 'ap')] for info in \
+        (atm_info, atm_info_event)]):
+
+        warnings.append("The fit was made with another solar and geomagnetic activity ({:s}) than the one " \
+            "used now ({:s}).".format(*["F10.7 = {:.1f}, Ap = {:.1f}, {:s}".format(info.get('f107', np.nan), \
+            info.get('ap', np.nan), str(info.get('space_weather'))) for info in (atm_info, atm_info_event)]))
 
     # Compare the settings with which the simulation was made
     if const.atm_density_model == 'polynomial':
         warnings.append("The fit was made with the old polynomial of the air density. It is taken from the " \
             "file, unless the GUI was started with --refitatm.")
 
-    elif (atm_info is not None) and (atm_info['model'] != msisModelName()):
+    elif (atm_info is not None) and (atm_info['model'] != atm_info_event['model']):
         warnings.append("The fit was made with the {:s} atmosphere, but {:s} is used now.".format( \
-            atm_info['model'], msisModelName()))
+            atm_info['model'], atm_info_event['model']))
 
     if not hasattr(const, 'v_rotation'):
         warnings.append("The speed and the zenith angle in the file include the rotation of the Earth, and " \
@@ -3739,7 +3756,7 @@ class MetSimGUI(QMainWindow):
 
         
         self.showPreviousButton.pressed.connect(self.showPreviousResults)
-        self.showPreviousButton.released.connect(self.showCurrentResults)
+        self.showPreviousButton.released.connect(self.hidePreviousResults)
 
         self.saveUpdatedOrbitButton.clicked.connect(self.saveUpdatedOrbit)
         self.saveFitParametersButton.clicked.connect(self.saveFitParameters)
@@ -3808,6 +3825,10 @@ class MetSimGUI(QMainWindow):
             # Overwrite the existing fragmentation file
             self.fragmentation.writeFragmentationFile()
 
+        # Turn off the fragmentation without entries, which gives the same simulation and needs no file
+        else:
+            self.const.fragmentation_on = False
+
 
         # Check if the density, the ablation and the erosion coefficients are changed after the erosion change
         #   and the disruption, which older files do not have
@@ -3817,6 +3838,7 @@ class MetSimGUI(QMainWindow):
 
         # Convert constants saved with the inertial speed to the ground
         loadedConstantsRelativeToGround(self.const, const_json, self.traj)
+
 
 
     def setAtmosphereDensity(self, keep_polynomial=False):
@@ -3837,6 +3859,7 @@ class MetSimGUI(QMainWindow):
         dens_co, atm_table, atm_info = self.fitAtmosphereDensity(self.dens_fit_ht_beg, self.dens_fit_ht_end)
         self.const.atm_table_ht, self.const.atm_table_log10_rho = atm_table
         self.const.atm_density_info = atm_info
+        self.atm_info_event = atm_info
 
         if keep_polynomial and (self.const.atm_density_model == 'polynomial'):
 
@@ -3853,6 +3876,7 @@ class MetSimGUI(QMainWindow):
 
         # Print the atmosphere the simulation uses
         print(atmDensityDescription(self.const))
+
 
 
     def fitAtmosphereDensity(self, dens_fit_ht_beg, dens_fit_ht_end):
@@ -4188,8 +4212,11 @@ class MetSimGUI(QMainWindow):
         # Keep the old luminous efficiency
         lum_eff_old = self.const.lum_eff
 
-        # Read the new value and the edits in the other input boxes, which the refresh below would discard
+        # Read the new value and the edits in the other input boxes, which the refresh below would discard.
+        #   A message about a value which cannot be read would call this function again
+        self.inputLumEff.blockSignals(True)
         self.readInputBoxes()
+        self.inputLumEff.blockSignals(False)
 
         # Rescale the initial mass using the new tau value
         self.const.m_init *= lum_eff_old/self.const.lum_eff
@@ -6188,11 +6215,16 @@ class MetSimGUI(QMainWindow):
         # Keep the values typed in the input boxes
         self.readInputBoxes()
 
+        # The button is released by the message about a value which cannot be read
+        if not self.showPreviousButton.isDown():
+            return None
+
         if self.simulation_results_prev is not None:
 
             # Take the previous state until the current results are shown again
             self.state_kept = self.simulationState()
             self.setSimulationState(self.solution_prev.state)
+            self.const = copyConstants(self.const)
 
             self.updateInputBoxes()
             self.updateInterpolations(show_previous=True)
@@ -6200,6 +6232,14 @@ class MetSimGUI(QMainWindow):
             self.updateVelocityPlot(show_previous=True)
             self.updateLagPlot(show_previous=True)
             self.updateWakePlot(show_previous=True)
+
+
+
+    def hidePreviousResults(self):
+        """ Show the current results again if the previous ones are shown. """
+
+        if self.state_kept is not None:
+            self.showCurrentResults()
 
 
 
@@ -7064,6 +7104,41 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def lostFragmentsWarning(self, const):
+        """ Check if loading a fit would overwrite entries of the fragmentation file which are not kept
+            anywhere else, e.g. as they were not simulated in this session.
+
+        Arguments:
+            const: [Constants object] Constants of the fit to load.
+
+        Return:
+            [list] Text of the warning, empty if nothing would be lost.
+        """
+
+        file_path = os.path.join(self.dir_path, const.fragmentation_file_name)
+        if (not const.fragmentation_entries) or (not os.path.isfile(file_path)):
+            return []
+
+        with open(file_path) as f:
+            lines_file = sorted([fragmentLineInputs(line) for line in f.read().splitlines() \
+                if line.split("#")[0].strip()])
+
+        if not lines_file:
+            return []
+
+        # Compare the file with the fit and with the solutions in the history
+        for const_kept in [const] + [solution.state['const'] for solution in self.history]:
+            if lines_file == sorted([fragmentLineInputs(frag_entry.toString(write_parent=True)) \
+                for frag_entry in const_kept.fragmentation_entries]):
+
+                return []
+
+        return ["The fragmentation entries in {:s} ({:d}) differ from those of the fit and of all solutions " \
+            "in the history. They will be replaced and lost, so copy the file first if you need " \
+            "them.".format(os.path.basename(file_path), len(lines_file))]
+
+
+
     def loadFitParameters(self, event):
         """ Choose a JSON file with saved fit parameters, load it and simulate it. """
 
@@ -7093,7 +7168,7 @@ class MetSimGUI(QMainWindow):
             return None
 
         # Ask if the simulation may not be the same as when the fit was saved
-        warnings = savedFitWarnings(const, self.traj)
+        warnings = savedFitWarnings(const, self.atm_info_event) + self.lostFragmentsWarning(const)
         if warnings:
             msg.setIcon(QMessageBox.Warning)
             msg.setText("Load {:s}?".format(file_name))
@@ -7116,7 +7191,6 @@ class MetSimGUI(QMainWindow):
             self.solution.changed = "loaded {:s}".format(file_name)
             if self.history_window is not None:
                 self.history_window.updateTable(self.solution)
-
 
 
 
