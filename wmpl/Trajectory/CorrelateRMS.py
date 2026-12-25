@@ -5634,7 +5634,8 @@ class RMSDataHandle(object):
                     payload = {'observations': matched_observations, 'rebuild': { \
                         'traj_reduced': rb['traj_reduced'], \
                         'unpair_ids': list(rb['unpair_ids']), \
-                        'new_obs_ids': list(rb['new_obs_ids'])}}
+                        'new_obs_ids': list(rb['new_obs_ids'])}, \
+                        'assignment': {'traj_id': rb['traj_reduced'].traj_id}}
 
                 if self.saveCandOrTraj(payload, picklename, 'candidates', verbose=True):
                     self.candidate_db.checkAndAddCand(cand_id, ref_dt.timestamp(), obs_ids, verbose=False)

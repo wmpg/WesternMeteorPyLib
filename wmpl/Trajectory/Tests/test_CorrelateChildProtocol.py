@@ -460,6 +460,36 @@ def makeNetwork(tmp_path, monkeypatch):
 
 
 
+def testParentSendsTheAssignment(tmp_path, monkeypatch):
+    """ Check that the parent gives a child the ID of the trajectory with a candidate which solves it again,
+        and that a new meteor has none.
+    """
+
+    parent, simple_node, mc_node = makeNetwork(tmp_path, monkeypatch)
+    cand_dir = os.path.join(simple_node.home, 'files', 'candidates')
+    parent.runParent([OBS_A, OBS_B])
+    cand_path, = glob.glob(os.path.join(cand_dir, '*.pickle'))
+    assert isinstance(loadPickle(*os.path.split(cand_path)), list)
+
+    # The Monte Carlo stage has the ID in its input
+    simple_node.runPass()
+    parent.runParent([OBS_A, OBS_B])
+    mc_node.runPass()
+
+    # A new station
+    parent.runParent([OBS_A, OBS_B, OBS_C])
+    parent.runParent([OBS_A, OBS_B, OBS_C])
+    cand_path, = glob.glob(os.path.join(cand_dir, '*.pickle'))
+    assert loadPickle(*os.path.split(cand_path))['assignment'] == {'traj_id': 'ID_AB'}
+    simple_node.runPass()
+    assert [(traj.traj_id, traj.assignment) for traj in listUploads(simple_node)] \
+        == [('ID_ABC', {'traj_id': 'ID_AB'})]*2
+
+    for small in (parent, simple_node, mc_node):
+        small.stop()
+
+
+
 def runNetwork(parent, simple_node, mc_node, obs_ids, n_pass=6):
     """ Run several passes of a parent and its nodes, and check that nothing waits for something which never
         comes.

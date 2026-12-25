@@ -102,6 +102,10 @@ A simple solution which is given to a child is claimed in the parent's database 
 name, so the parent's own processes leave it alone (see [Claims in the
 database](#claims-in-the-database)).
 
+If a candidate adds a station to a meteor which already has a trajectory, the parent also writes the ID of that
+trajectory into the file. The child returns it unchanged with its solution, so the parent knows which solution
+it replaces.
+
 ### Working on it
 
 When a child downloads its work, it first downloads each file under a temporary name and renames it
