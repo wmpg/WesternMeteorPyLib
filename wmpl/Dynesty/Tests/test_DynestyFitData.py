@@ -80,8 +80,9 @@ def testFitDataOption():
 
     assert DynestyMetSim.parseFitData("lag, LUM") == ('lum', 'lag')
     assert DynestyMetSim.parseFitData("lag") == ('lag', )
+    assert DynestyMetSim.parseFitData("wake,lum") == ('lum', 'wake')
 
-    for text in ("", "lum,wake", "lumlag"):
+    for text in ("", "lum,weight", "lumlag"):
         with pytest.raises(ValueError, match="Unknown data"):
             DynestyMetSim.parseFitData(text)
 

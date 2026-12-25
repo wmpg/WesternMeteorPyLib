@@ -19,6 +19,7 @@
   - [The Light Curve File](#the-light-curve-file)
   - [USG/CNEOS Fireballs](#usgcneos-fireballs)
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
+  - [The Wake](#the-wake)
   - [Relative Noise of the Light Curve](#relative-noise-of-the-light-curve)
   - [Recovered Mass and Calibration Error](#recovered-mass-and-calibration-error)
   - [Advanced Configuration](#advanced-configuration)
@@ -46,6 +47,7 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 |---|---|
 | `DynestyMetSim.py` | Command line, input and output folders, sampler run |
 | `Observations.py` | Light curve and lag of the meteor, noise estimates, initial mass |
+| `Wake.py` | Measured wake profiles and their comparison with the simulated wake |
 | `Cameras.py` | `.camera` files, which choose the stations and their settings |
 | `Priors.py` | `.prior` and `.extraprior` files, prior transform |
 | `FitPriors.py` | Prior files made from a manual MetSim fit |
@@ -105,6 +107,7 @@ Which options are needed depends on the observations:
 | Fireball with a separate light curve | [`--lc`](#the-light-curve-file) |
 | Fireball seen by US government sensors (CNEOS) | [`--usg`](#usgcneos-fireballs) with a manual fit or a prior file |
 | Fireball with a manual fit | [`--metsim_json`](#starting-from-a-manual-fit), [`--rel_noise`](#relative-noise-of-the-light-curve), and `--fit_params` if it has many fragments |
+| CAMO meteor with a measured wake | [`--wake`](#the-wake) |
 | Meteorite fall, or a light curve with an uncertain calibration | [`--final_mass`, `--mag_offset`](#recovered-mass-and-calibration-error) |
 | Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
 
@@ -141,10 +144,12 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--final_mass_error` | Relative error of `--final_mass` or `--final_mass_min`, 0.05 by default. |
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
 | `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
+| `--wake` | Folder with the [wake profiles](#the-wake) measured with mirfit (`wid_*.txt`), which are fitted together with the light curve and the lag. |
+| `--n_wakes` | Number of wake profiles which are fitted, 10 by default, see [The Wake](#the-wake). `0` fits all. |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
 | `--pick_pos` | Position of the picks in the frames (0 to 1), as the meteor moves during the exposure. The heights of the light curve are moved to the end of the frames. <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs).<br>• `1`: Trailing edge. |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
-| `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
+| `--fit_data` | Data to fit: `lum` (light curve), `lag`, `wake` (needs `--wake`), or several of them separated by commas, e.g. `lum,lag`. All the available data by default, so the light curve and the lag, and the wake with `--wake`. The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
 | `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |
 | `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
 | `--nlive` | Number of live points. By default 2000 for nautilus and 500 for dynesty. It is only used at the start of a new run, and a resumed run keeps its number. |
@@ -246,7 +251,9 @@ Points which are ignored in the trajectory solution are not used for either part
 
 The light curves of USG/CNEOS fireballs are compared in time instead of in height, see [USG/CNEOS Fireballs](#usgcneos-fireballs).
 
-The noise of both parts is a normal distribution with one width for all points, `noise_lum` in W and `noise_lag` in m (a [relative noise](#relative-noise-of-the-light-curve) can be added, and USG/CNEOS fireballs always have one). Both are fitted together with the other parameters. This has some consequences:
+The wake can be compared too, see [The Wake](#the-wake).
+
+The noise of the light curve and the lag is a normal distribution with one width for all points, `noise_lum` in W and `noise_lag` in m (a [relative noise](#relative-noise-of-the-light-curve) can be added, and USG/CNEOS fireballs always have one). Both are fitted together with the other parameters. This has some consequences:
 
 * The noise of the light curve is the same for the bright and the faint points. For a fireball which brightens by many magnitudes the brightest part decides the fit, and the faint beginning has almost no weight. Use a [relative noise](#relative-noise-of-the-light-curve) for it.
 * A simulation which ends before the last observed point is rejected.
@@ -427,6 +434,44 @@ The noise of the lag and the light curve is always fitted. The priors are saved 
 
 At the start the manual fit is compared with the observations. If a light curve was loaded into the GUI from a separate file, the same file has to be given with `--lc`. There is a warning if the light curves are different. An event is skipped if there is no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
 
+### The Wake
+The CAMO narrow-field cameras resolve the wake, the light of the grains which fall behind the leading fragment. Its shape shows how fast the meteoroid erodes and how fast the grains ablate, which the light curve and the lag alone often do not tell apart.
+
+Measure the wake in mirfit, which saves one `wid_<site>_<frame>.txt` file for every frame, and give the folder with these files:
+```bash
+python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE" --wake "PATH_TO_WAKE_FOLDER"
+```
+The files of the sites in the pickle file are used. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same folder is needed to resume or plot a run which fits the wake. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
+
+![Fit of a simulated CAMO meteor with the wake](../Docs/figures/Dynesty_wake.png)
+
+*A simulated CAMO meteor of magnitude +1.7 with a speed of 30 km/s. The upper panels show 6 of the 12 fitted wakes with a noise of 6%. Below are the medians and the 95% ranges of the 8 fitted parameters, with and without the wake, compared with the true values. The other parameters, such as the density, were fixed to their true values, so the ranges of a real meteor are wider.*
+
+How the wake is compared:
+* **Which frames:** 10 frames are fitted, not all of them, as neighbouring frames show almost the same wake. They are chosen automatically: the frames of every site are split by height into equal parts, and the frame with the brightest leading fragment compared to the noise is taken from every part. A site with only a few frames leaves the rest of its share to the other one. For simulated CAMO meteors with 30 frames, the ranges of the parameters from 10 frames were about 1.4 times wider than from all 30, and every simulation took about a third of the time. Choosing the frames between which the wake changes the most did not give narrower ranges. Change the number with `--n_wakes`; `--n_wakes 0` fits all frames. The other frames are plotted as "not fitted", so they are an independent check of the fit. A run which fits the wake can only be resumed or plotted with the same number.
+* **Which part:** from 200 m behind the leading fragment to 40 m in front of it, at the heights of the measured frames. The simulated wake is interpolated between the time steps.
+* **Only the shape counts.** The brightness scale of every frame is free, as the brightness is already in the light curve, and so is a small background. The leading fragment may be up to 20 m away from the measured position. The likelihood is averaged over all of these.
+* **Blur of the camera:** the simulated wake is blurred with a point spread function made of a narrow and a wide Gaussian. It is measured for every site on the front side of the wakes, where most of the light comes from the leading fragment. If there are fewer than 3 bright profiles, the usual function for the spacing of the points is used, which is wider where the track is foreshortened, and a note is printed. The grains close to it can make the function look slightly too wide. For six CAMO events, the narrow part was about 20% wider than across the track in the videos (2.4 and 2.1 pixels), where there is no wake, and the wide part was the same (14 pixels). The point spread function is fixed in the fit on purpose. If it was fitted, it would become narrower or wider to make up for a sharp peak or a wake which the simulation does not have. The uncertainties of the parameters therefore do not include its error. In 12 simulated meteors, a narrow part which was 23% too wide usually changed the erosion coefficient by about 2 of its uncertainties and the other parameters by about half of theirs. The largest changes were 10% in the ablation coefficient, 3% in the erosion coefficient and 0.2 km in the height at which the erosion starts.
+* **Noise:** the noise of the background is measured in front of the meteor. The error relative to the brightness is fitted as `noise_wake`, e.g. 0.1 for 10%. As for the [relative noise of the light curve](#relative-noise-of-the-light-curve), the difference is relative for the bright parts of the wake and absolute for the faint ones, so the faint end of the wake counts as much as the peak. Neighbouring points along the wake are not independent, which is taken into account.
+
+A `noise_wake` above about 0.3 means that the simulation does not have the shape of the wake, even if the light curve and the lag fit well. Compare the measured and the simulated wakes in `_best_fit_wake.png` in the `fit_plots` folder. With `--metsim_json`, the wake of the manual fit is plotted in `_manual_fit_wake.png` before the run starts, also with `-plot`. Look at it first.
+
+It is worth checking first if the light curve and the lag alone predict the wake, as a fit with the wake has narrow ranges even if the model cannot explain all the data:
+1. Fit only the light curve and the lag, but give the wake as well: `--wake "PATH_TO_WAKE_FOLDER" --fit_data lum,lag`. The best fit is then compared with all measured wakes in `_best_fit_wake.png`, and the relative error of the predicted wake is printed and saved in the log. Look at the plot too: most points are in the smooth tail, so the error can be small even if the simulated leading fragment is much too faint or too bright. A finished run without the wake can also be compared later, with `-plot --wake "PATH_TO_WAKE_FOLDER"`.
+2. Fit everything in another output folder, without `--fit_data`, and compare the ranges of the parameters.
+
+If the parameters of the second fit are inside the ranges of the first one, the wake only makes the solution more precise. If they are far outside of them, the model is missing something, e.g. a second erosion stage or a fragmentation, and the narrow ranges of the second fit should not be trusted. Do not use the result of the first fit as the prior of the second one, as the light curve and the lag would then be counted twice.
+
+With a prior file, `noise_wake` is added with a range from 0.02 to 1, unless the file has its own line:
+```text
+noise_wake, 0.02, 1, log   # Error relative to the brightness of the wake
+```
+Without limits, a prior with a peak has it at 0.2, with an alpha of 10 for `invgamma` and a sigma of 0.1 for `norm`.
+
+With the wake, the simulation releases fractions of a grain in every time step instead of whole grains (`erosion_grain_fractions` in MetSim). The wake is then the average of many meteoroids with the same parameters and changes smoothly with them. With whole grains, the wake jumps whenever a large grain is released a step earlier or later, and the sampler cannot find its way. A real wake with only a few large grains can therefore differ from the simulated one by individual grains, which `noise_wake` takes in. All simulations of the run use the fractions, also those of the light curve and the lag, and the option is saved in the `_sim_fit_dynesty_*.json` files, so MetSim gives the same wake.
+
+The simulations with the wake have a time step of at most 5 ms, which is short enough also for fast meteors: the log likelihood of the wake of an Orionid changed by less than 3 per frame with a 10 times shorter step. Correcting the samples of a fit of a real CAMO meteor with 10 wakes to a step of 1.25 ms moved the medians of all parameters by less than 10% of their 95% ranges. They take longer than the simulations without the wake, about 0.5 s for a typical CAMO meteor and several seconds for a slow one with large grains. A sample which takes longer than 60 s with the wake, or 20 s without it, is rejected. So do not make the time step much shorter for slow meteors, and do not use more `--cores` than there are free ones, as the simulations on a busy computer take longer.
+
 ### Relative Noise of the Light Curve
 A light curve which spans many magnitudes should be fitted with a noise relative to the luminosity besides the constant one. The constant noise `noise_lum` (W) is then the noise of the faint points, and `noise_lum_rel` the noise of the bright ones, e.g. 0.1 for 10%, or about 0.1 mag. The difference to the simulation is computed in watts for the faint points and in magnitudes for the bright ones, [as for the USG/CNEOS fireballs](#usgcneos-fireballs), so every part of the light curve counts.
 
@@ -461,15 +506,15 @@ final_mass_error, 0.05, fix           # Its relative error
 * **The final mass in the results.** The log file has the median and the 95% range of the final mass of the main fragment if it is above 1 g, also if no recovered mass was given, and the speed at which the simulation ends. Compare the mass with the recovered one before you use it in the fit, as a good agreement is a check of the model. Without a final mass, a run with a prior file ends just below the last observed point by default. Add `v_kill, 1000, fix` and `h_kill, 1000, fix` for this comparison, as the mass is too high if the ablation goes on below the observed part. The log says so if the speed at the end is above 3 km/s. The final mass is not computed with `-NoBackup`.
 * The simulated light curves in the plots include the fitted `mag_offset`, so they can be compared with the observations directly. The MetSim GUI does not use `mag_offset`, so the light curve is not shifted if the JSON file of a solution is opened there. A JSON file saved by the GUI has neither the offset nor the final mass, so its log likelihood in the plots cannot be compared with the one of the best fit.
 
-Twelve simulated falls of 2 to 27 kg show what the options do. The magnitudes of each fall are shifted by a random calibration error with a standard deviation of 0.5 mag:
+Twenty simulated falls of 2 to 28 kg show what the options do. The magnitudes of each fall are shifted by a random calibration error with a standard deviation of 0.5 mag:
 
 ![Fits of simulated falls with a calibration error](../Docs/figures/Dynesty_final_mass.png)
 
-*Medians and 95% ranges, divided by the true values. The grey ranges are smaller than the symbols.*
+*Medians and 95% ranges, divided by the true values. Most grey ranges are smaller than the symbols.*
 
-* Without the options, the ranges are about 1% wide and the true initial mass is outside them in all 12 falls.
-* With `--mag_offset 0.5`, it is inside in all 12, but the mass is only known to about a factor of 2.
-* With the recovered mass as well, the initial mass is known to +/- 11%, and it is inside the range in 10 of the 12 falls, and at its edge in the other two.
+* Without the options, the ranges are about 1% wide and the true initial mass is outside them in all 20 falls.
+* With `--mag_offset 0.5`, it is inside in all 20, but the mass is only known to about a factor of 2.
+* With the recovered mass as well, the initial mass is known to +/- 11%, and it is inside the range in 18 of the 20 falls, and at its edge in the other two.
 
 These are single bodies which do not fragment, so the results of real falls are less exact.
 
@@ -497,6 +542,7 @@ When finished, a `_results` folder is generated (e.g., `20191023_091225_results`
 * **`*.json`**: Solution files compatible with the MetSim GUI.
 * **`*_correlation_plot.png`**: Parameter correlations.
 * **`*_posterior_bands_vs_height.png`**: Shows the range where most solutions lie (generated only if the backup file is created).
+* **`fit_plots/*_best_fit_wake.png`**: Measured and best-fit wake, if the folder of the [wake](#the-wake) is given. Up to 32 frames are plotted, first of all the fitted ones.
 * **`*_USG_light_curve.png`**: Light curve of a USG/CNEOS fireball in time, in place of the plots in height.
 * **`*_rho_mass_weighted_distribution.png`**: Useful for multiple fragmentations; shows mass-weighted density.
 * **`*_tau_distribution.png`**: Luminous efficiency ($\tau$) derived from photometric mass ($\tau = 2 E_{rad} / (m_{init} v_0^2)$).

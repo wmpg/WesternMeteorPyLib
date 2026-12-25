@@ -9,17 +9,19 @@ import signal
 import numpy as np
 from scipy.special import log_ndtr
 
-from wmpl.Dynesty.Priors import FIT_DATA_NOISE, FINAL_MASS_PARAMETERS
+from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS
+from wmpl.Dynesty.Wake import WAKE_TIMEOUT_FACTOR, wakeExtension, wakeHeightsToSimulate, logLikelihoodWake
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
     lagTimeOffsetMax
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
+from wmpl.Utils.Math import scaleByNoise
 
 
 # Parameters which have to be larger than zero, without the suffix of the fragmentation entry
 POSITIVE_PARAMETERS = ('v_init', 'm_init', 'rho', 'rho_grain', 'gamma', 'shape_factor', 'lum_eff', \
     'erosion_mass_min', 'erosion_mass_max', 'erosion_rho_change', 'peak_height', 'disruption_mass_min_ratio', \
     'disruption_mass_max_ratio', 'mass_percent', 'grain_mass_min', 'grain_mass_max', 'noise_lag', \
-    'noise_lum', 'noise_lum_rel') + FINAL_MASS_PARAMETERS
+    'noise_lum', 'noise_lum_rel', 'noise_wake') + FINAL_MASS_PARAMETERS
 
 # Parameters which can also be zero, which turns the process off
 NON_NEGATIVE_PARAMETERS = ('sigma', 'erosion_coeff', 'erosion_coeff_change', 'erosion_sigma_change', \
@@ -146,6 +148,10 @@ def constructConstants(parameter_guess, real_event, var_names, fix_var, dir_path
 
     const_nominal.lum_eff_type = real_event.lum_eff_type
 
+    # Release the grains as fractions if the wake is fitted, as it would jump with every large grain released
+    #   as a whole
+    const_nominal.erosion_grain_fractions = 'wake' in getattr(real_event, 'fit_data', DEFAULT_FIT_DATA)
+
     # Minimum height [m]
     const_nominal.h_kill = real_event.h_kill 
 
@@ -240,7 +246,8 @@ def applyMagnitudeOffset(simulation_results, mag_offset):
 
 
 
-def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var):
+def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, compute_wake=False, \
+    all_wakes=False):
     """ Run the MetSim simulation with the given parameters.
 
     Arguments:
@@ -248,6 +255,11 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var):
         real_event: [object] Object containing the real event data (e.g. observation data).
         var_names: [list] List of variable names corresponding to `parameter_guess`.
         fix_var: [dict] Dictionary of fixed variables.
+
+    Keyword arguments:
+        compute_wake: [bool] Save the wake at the heights at which it was measured. False by default.
+        all_wakes: [bool] Also save the wake at the heights of the profiles which are not fitted. False by
+            default.
 
     Return:
         simulation_MetSim_object: [object] SimulationResults object containing the simulation results.
@@ -257,9 +269,17 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var):
     # build the const to run the
     const_nominal = constructConstants(parameter_guess, real_event, var_names, fix_var)
 
+    # Choose the heights and the length of the saved wake
+    if compute_wake:
+        profiles = [profile for profile in real_event.wake_profiles if all_wakes or profile.fitted]
+        const_nominal.wake_heights = wakeHeightsToSimulate(profiles, const_nominal)
+        const_nominal.wake_extension = wakeExtension(profiles)
+
     # Run the simulation, leaving a ZeroDivisionError of an unphysical draw to the caller to reject
-    frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=False)
-    simulation_MetSim_object = SimulationResults(const_nominal, frag_main, results_list, wake_results)
+    frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=compute_wake)
+    simulation_MetSim_object = SimulationResults(const_nominal, frag_main, results_list, \
+        [None]*len(results_list))
+    simulation_MetSim_object.wake_results = wake_results
 
     # Add the error of the observed magnitudes, if there is one in the prior file
     mag_offset = getattr(const_nominal, 'mag_offset', 0.0)
@@ -736,28 +756,6 @@ def simulatedLuminosityUSG(simulation_results, obs_data):
 
 
 
-def scaleLuminosity(luminosity, noise_lum, noise_lum_rel):
-    """ Convert the luminosity to a scale on which the noise is 1 at any brightness. The scale is linear for
-        faint points, where the constant noise dominates, and logarithmic for bright ones, where the relative
-        noise does. A simulation which is too bright by some factor is thus as unlikely as one which is too
-        faint by the same factor.
-
-    Arguments:
-        luminosity: [float or ndarray] Luminosity (W).
-        noise_lum: [float] Constant noise (W).
-        noise_lum_rel: [float] Noise relative to the luminosity, 0 if there is only the constant noise.
-
-    Return:
-        [float or ndarray] Scaled luminosity.
-    """
-
-    if noise_lum_rel == 0:
-        return luminosity/noise_lum
-
-    return np.arcsinh(noise_lum_rel*luminosity/noise_lum)/noise_lum_rel
-
-
-
 def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=0.0):
     """ Compute the log-likelihood of every point of a light curve.
 
@@ -779,8 +777,8 @@ def logLikelihoodLumPoints(luminosity, luminosity_sim, noise_lum, noise_lum_rel=
     if noise_lum_rel == 0:
         return -0.5*np.log(2*np.pi*variance) - 0.5/variance*(luminosity - luminosity_sim)**2
 
-    return -0.5*np.log(2*np.pi*variance) - 0.5*(scaleLuminosity(luminosity, noise_lum, noise_lum_rel) \
-        - scaleLuminosity(luminosity_sim, noise_lum, noise_lum_rel))**2
+    return -0.5*np.log(2*np.pi*variance) - 0.5*(scaleByNoise(luminosity, noise_lum, noise_lum_rel) \
+        - scaleByNoise(luminosity_sim, noise_lum, noise_lum_rel))**2
 
 
 
@@ -809,8 +807,8 @@ def logLikelihoodLum(simulation_results, obs_data):
         # Only use the noise floor as an upper limit of the light before and after the fireball
         outside = ~np.asarray(obs_data.lum_fitted)
         log_likelihood[outside] = log_ndtr( \
-            scaleLuminosity(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
-            - scaleLuminosity(luminosity_sim[outside], obs_data.noise_floor, noise_lum_rel))
+            scaleByNoise(obs_data.lum_upper_limit, obs_data.noise_floor, noise_lum_rel) \
+            - scaleByNoise(luminosity_sim[outside], obs_data.noise_floor, noise_lum_rel))
 
         return np.sum(log_likelihood)
 
@@ -918,7 +916,8 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         fix_var: [dict] Dictionary of fixed variables.
 
     Keyword arguments:
-        timeout: [int] Timeout in seconds for the simulation. 20 by default.
+        timeout: [int] Timeout in seconds for the simulation, WAKE_TIMEOUT_FACTOR times longer if the wake is
+            fitted. 20 by default.
 
     Return:
         log_likelihood: [float] Calculated log-likelihood (or -np.inf if invalid/timeout).
@@ -945,6 +944,8 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
             obs_metsim_obj.noise_lag = guess_var[i]
         if var_name == 'noise_lum':
             obs_metsim_obj.noise_lum = guess_var[i]
+        if var_name == 'noise_wake':
+            obs_metsim_obj.noise_wake = guess_var[i]
 
     # Take the relative noise, which is not used if it is not in the prior file
     obs_metsim_obj.noise_lum_rel = dict(fix_var, **dict(zip(var_names, guess_var))).get('noise_lum_rel', 0.0)
@@ -964,13 +965,21 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         if guess_var[var_names.index('rho')] > guess_var[var_names.index('erosion_rho_change')]:
             return -np.inf
 
+    fit_data = getattr(obs_metsim_obj, 'fit_data', DEFAULT_FIT_DATA)
+    fit_wake = 'wake' in fit_data
+
+    # Give more time to the simulations with the wake
+    if fit_wake:
+        timeout *= WAKE_TIMEOUT_FACTOR
+
     ### ONLY on LINUX ###
 
     # check if the OS is not Linux
     if os.name != 'posix':
         # If not Linux, run the simulation without timeout
         try:
-            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var)
+            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
+                compute_wake=fit_wake)
 
         # Reject an unphysical draw
         except ZeroDivisionError:
@@ -981,7 +990,8 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         signal.alarm(timeout)  # Start the timer for timeout
         # get simulated LC intensity on the object
         try: # try to run the simulation
-            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var)
+            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
+                compute_wake=fit_wake)
         except TimeoutException:
             print('timeout')
             return -np.inf  # immediately return -np.inf if times out
@@ -994,12 +1004,14 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
             signal.alarm(0)  # Cancel alarm
 
     # Add up the likelihoods of the fitted data
-    fit_data = getattr(obs_metsim_obj, 'fit_data', tuple(FIT_DATA_NOISE))
     log_likelihood_tot = 0.0
     if 'lum' in fit_data:
         log_likelihood_tot += logLikelihoodLum(simulation_results, obs_metsim_obj)
     if ('lag' in fit_data) and np.isfinite(log_likelihood_tot):
         log_likelihood_tot += logLikelihoodLag(simulation_results, obs_metsim_obj)
+    if fit_wake and np.isfinite(log_likelihood_tot):
+        log_likelihood_tot += logLikelihoodWake(simulation_results, obs_metsim_obj.wake_profiles, \
+            obs_metsim_obj.noise_wake)
 
     # Compare the final mass with the recovered one if it is given
     log_likelihood_tot += logLikelihoodFinalMass(simulation_results)

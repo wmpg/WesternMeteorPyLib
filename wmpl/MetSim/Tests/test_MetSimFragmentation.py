@@ -9,7 +9,8 @@ The tests check that:
     - the mass of an entry is limited to 100 %,
     - small values of an entry are kept in the fragmentation file,
     - the fragmentations are performed again in every run with the same constants,
-    - the constants can be saved after a run with the wake.
+    - the constants can be saved after a run with the wake,
+    - the wake has the light of all fractions of a grain in front of the leading fragment.
 
 Run with pytest:
     python -m pytest wmpl/MetSim/Tests/test_MetSimFragmentation.py -v
@@ -130,6 +131,99 @@ def testGrainMassesDoNotDependOnTheTimeStep():
     print("Mean grain masses (kg):", mean_masses)
 
     assert abs(mean_masses[0] - mean_masses[1])/mean_masses[1] < 0.02
+
+
+
+def testGrainFractionsCarryAllOfTheErodedMass():
+    """ Check that the fractions of a grain released in every step carry all of the eroded mass, and give
+        nearly the same light as whole grains.
+    """
+
+    energies = []
+    for grain_fractions in [False, True]:
+
+        const = erodingConstants(1e-5)
+        const.disruption_on = False
+        const.erosion_mass_min = 1e-10
+        const.erosion_mass_max = 1e-7
+        const.erosion_grain_fractions = grain_fractions
+
+        eroded_mass, grains, n_active = runAndTrackGrains(const)
+        grain_mass = sum([m*n for m, n in grains.values()])
+
+        # The grains carry the eroded mass, and all of them end
+        assert abs(grain_mass - eroded_mass)/eroded_mass < 1e-9
+        assert all([count == active for count, active in n_active])
+
+        # There are fractions among the grains
+        assert any([n%1 != 0 for _, n in grains.values()]) or (not grain_fractions)
+
+        _, results_list, _ = MetSimErosion.runSimulation(const)
+        energies.append(np.sum(np.array(results_list, dtype=np.float64)[:, 1]))
+
+    print("Energy with whole grains and fractions:", energies)
+
+    assert abs(energies[0] - energies[1])/energies[1] < 0.02
+
+
+
+def testGrainFractionsMakeTheSimulationSmooth():
+    """ Check that with the fractions of a grain, the light curve changes smoothly with the initial mass, and
+        that it jumps with whole grains, whose release times jump.
+    """
+
+    roughness = []
+    for grain_fractions in [False, True]:
+
+        # Make the light curves for small changes of the mass
+        light_curves = []
+        for scale in np.linspace(1.0, 1.002, 11):
+
+            const = erodingConstants(1e-5*scale)
+            const.disruption_on = False
+            const.erosion_mass_min = 1e-9
+            const.erosion_mass_max = 1e-6
+            const.erosion_grain_fractions = grain_fractions
+
+            _, results_list, _ = MetSimErosion.runSimulation(const)
+            light_curves.append(np.array(results_list, dtype=np.float64)[:, 1])
+
+        # The second difference is close to zero if the light changes smoothly
+        n_steps = min([len(light_curve) for light_curve in light_curves])
+        light_curves = np.array([light_curve[:n_steps] for light_curve in light_curves])
+        roughness.append(np.max(np.abs(np.diff(light_curves, 2, axis=0)))/np.max(light_curves))
+
+    print("Largest jump of the light with whole grains and fractions:", roughness)
+
+    assert roughness[1] < 0.1*roughness[0]
+
+
+
+def testWakeKeepsTheFractionsInFront():
+    """ Check that the wake has the light of all fractions of a grain which fly in front of the leading
+        fragment, however far they are.
+    """
+
+    const = erodingConstants(1e-6)
+    const.v_init = 60000.0
+    const.disruption_on = False
+    const.erosion_mass_min = 1e-10
+    const.erosion_mass_max = 1e-7
+    const.erosion_grain_fractions = True
+    const.wake_extension = 1e6
+
+    _, results_list, wake_results = MetSimErosion.runSimulation(const, compute_wake=True)
+    luminosity = np.array(results_list, dtype=np.float64)[:, 1]
+
+    # Compare the light in the wake to all light of the meteor, except in the step which is split at the
+    #   height of the erosion change
+    lum_wake = [np.sum(wake.luminosity_points) for wake in wake_results if wake is not None]
+    lum_total = [lum for lum, wake in zip(luminosity, wake_results) if wake is not None]
+    assert np.sum(~np.isclose(lum_wake, lum_total, rtol=1e-6)) <= 1
+
+    # Some of the light is in front of the leading fragment, beyond the usual end of the wake
+    front = max([np.max(wake.length_points) for wake in wake_results if wake is not None])
+    assert front > 3*const.wake_psf[0]
 
 
 

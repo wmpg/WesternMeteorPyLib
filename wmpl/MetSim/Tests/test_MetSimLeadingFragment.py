@@ -264,6 +264,27 @@ def testOnlyAFractionOfAGrainLeft():
 
 
 
+def testLeadingFragmentAmongFractions():
+    """ Check that the leading fragment among fractions of a grain is the one at which the grains counted from
+        the front reach a whole one.
+    """
+
+    # Make fragments which stand for fractions of a grain, in a mixed order along the path
+    fragments = []
+    for length, n_grains in [(100.0, 0.5), (400.0, 0.3), (200.0, 0.5), (300.0, 0.4)]:
+        frag, _ = initFragment(MetSimErosion)
+        frag.length = length
+        frag.n_grains = n_grains
+        fragments.append(frag)
+
+    # The count from the front is 0.3, 0.7 and 1.2 grains
+    assert MetSimErosion.leadingOfFractions(fragments).length == 200.0
+
+    # Two fragments have less than one grain
+    assert MetSimErosion.leadingOfFractions(fragments[:2]) is None
+
+
+
 @pytest.mark.parametrize('m_init, v_init, disruption_on', EROSION_CASES)
 def testLeadingFragmentStaysInFrontWhenTheMainFragmentEnds(m_init, v_init, disruption_on):
     """ Check that the leading fragment moves forward through the end of the main fragment, as the grains
