@@ -9,7 +9,6 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import os
-import shutil
 
 import matplotlib
 matplotlib.use('Agg')
@@ -22,15 +21,10 @@ PYQT5_MISSING = missingModuleReason('PyQt5.QtWidgets')
 if PYQT5_MISSING is not None:
     pytest.skip(PYQT5_MISSING, allow_module_level=True)
 
-from PyQt5.QtWidgets import QApplication
+import wmpl.MetSim.GUI as GUI
+from wmpl.MetSim.GUI import loadConstants
+from wmpl.MetSim.Tests.ExampleGUI import qtApp, openGUI, saveModel
 
-from wmpl.MetSim.GUI import MetSimGUI, loadConstants, saveConstants
-from wmpl.MetSim.MetSimErosion import Constants
-
-
-# A solved trajectory shipped with the repository (2019-10-23)
-EXAMPLE_PICKLE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), \
-    "Dynesty", "examples", "20191023_091225", "20191023_091225_trajectory.pickle")
 
 # Model values which the shown digits of the input boxes round, in the units of the model
 MODEL_VALUES = {
@@ -75,42 +69,6 @@ MODEL_VALUES = {
 
 
 
-@pytest.fixture(scope='module')
-def qtApp():
-    """ Make the Qt application which the GUI needs, without a display. """
-
-    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-
-    return QApplication.instance() or QApplication([])
-
-
-
-def openGUI(dir_path, model_values):
-    """ Save the given model to a constants file next to the example trajectory and open it in the GUI.
-
-    Arguments:
-        dir_path: [str] Directory of the event.
-        model_values: [dict] Values of the constants, in the units of the model.
-
-    Return:
-        gui: [MetSimGUI object] The GUI with the loaded constants.
-    """
-
-    traj_path = os.path.join(dir_path, "event_trajectory.pickle")
-    shutil.copy(EXAMPLE_PICKLE, traj_path)
-
-    # Save the constants relative to the ground, so they are loaded unchanged
-    const = Constants()
-    const.v_rotation = 0.0
-    for key in model_values:
-        setattr(const, key, model_values[key])
-
-    saveConstants(const, dir_path, "event_sim_fit.json")
-
-    return MetSimGUI(traj_path, const_json_file=os.path.join(dir_path, "event_sim_fit.json"))
-
-
-
 def checkModel(const, model_values):
     """ Check that the constants have exactly the given values.
 
@@ -133,7 +91,7 @@ def testDisruptionErosionCoeffIsKept(qtApp, tmp_path):
     model_values = {'erosion_on': True, 'disruption_on': True, 'erosion_coeff': 0.25e-6, \
         'disruption_erosion_coeff': 0.75e-6, 'fragmentation_show_individual_lcs': False}
 
-    gui = openGUI(str(tmp_path), model_values)
+    gui = openGUI(str(tmp_path), saveModel(str(tmp_path), model_values))
 
     assert gui.checkBoxDisruptionErosionCoeff.isChecked()
     assert gui.disruption_different_erosion_coeff
@@ -153,7 +111,7 @@ def testRoundTripKeepsEveryConstant(qtApp, tmp_path):
         exactly, also those the boxes show rounded, and small values are shown with their digits.
     """
 
-    gui = openGUI(str(tmp_path), MODEL_VALUES)
+    gui = openGUI(str(tmp_path), saveModel(str(tmp_path), MODEL_VALUES))
     checkModel(gui.const, MODEL_VALUES)
 
     # Settings of the automated fit which the boxes show rounded
@@ -188,7 +146,7 @@ def testEditedBoxIsReadAsTyped(qtApp, tmp_path):
         keep their exact values.
     """
 
-    gui = openGUI(str(tmp_path), MODEL_VALUES)
+    gui = openGUI(str(tmp_path), saveModel(str(tmp_path), MODEL_VALUES))
 
     gui.inputErosionCoeff.setText("0.0004321")
     gui.inputCompressiveStrength.setText("0.25")
@@ -205,3 +163,63 @@ def testEditedBoxIsReadAsTyped(qtApp, tmp_path):
     model_values = {key: MODEL_VALUES[key] for key in MODEL_VALUES \
         if key not in ['erosion_coeff', 'compressive_strength', 'h_init']}
     checkModel(gui.const, model_values)
+
+
+
+def testLuminousEfficiencyKeepsTheOtherEdits(qtApp, tmp_path):
+    """ Leaving the box of the luminous efficiency keeps the values typed in the other boxes, and the mass is
+        only rescaled if the efficiency was changed.
+    """
+
+    gui = openGUI(str(tmp_path))
+    lum_eff = gui.const.lum_eff
+
+    gui.inputMassInit.setText("9.0e-06")
+    gui.inputVelInit.setText("66.5")
+    gui.inputLumEff.editingFinished.emit()
+    assert gui.const.m_init == pytest.approx(9.0e-6)
+    assert gui.const.v_init == pytest.approx(66500.0)
+    assert float(gui.inputVelInit.text()) == 66.5
+
+    gui.inputLumEff.setText(str(2*lum_eff))
+    gui.inputLumEff.editingFinished.emit()
+    assert gui.const.lum_eff == pytest.approx(2*lum_eff)
+    assert gui.const.m_init == pytest.approx(4.5e-6)
+    assert gui.const.v_init == pytest.approx(66500.0)
+
+
+
+def testLuminousEfficiencyWithAnUnreadableBox(qtApp, tmp_path, monkeypatch):
+    """ The mass is only rescaled once if another box cannot be read, although the message about it takes the
+        focus from the box of the luminous efficiency.
+    """
+
+    gui = openGUI(str(tmp_path))
+    m_init, lum_eff = gui.const.m_init, gui.const.lum_eff
+
+    def leaveBox(msg):
+        """ Leave the box of the luminous efficiency, as the message box takes the focus. """
+
+        gui.inputLumEff.editingFinished.emit()
+
+        return GUI.QMessageBox.Ok
+
+    monkeypatch.setattr(GUI.QMessageBox, 'exec_', leaveBox)
+
+    gui.inputRho.setText("")
+    gui.inputLumEff.setText(str(2*lum_eff))
+    gui.inputLumEff.editingFinished.emit()
+    assert gui.const.m_init == pytest.approx(m_init/2)
+
+
+
+def testCancelledFragmentationFile(qtApp, tmp_path, monkeypatch):
+    """ No fragmentation entry is added if the choice of the new file is cancelled. """
+
+    gui = openGUI(str(tmp_path))
+    monkeypatch.setattr(GUI.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: ("", ""))
+
+    gui.addFragmentation("EF")
+
+    assert gui.fragmentation is None
+    assert not gui.fragmentationGroup.isChecked()

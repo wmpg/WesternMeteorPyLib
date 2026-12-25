@@ -1969,7 +1969,7 @@
      <rect>
       <x>1510</x>
       <y>930</y>
-      <width>171</width>
+      <width>101</width>
       <height>31</height>
      </rect>
     </property>
@@ -1977,11 +1977,27 @@
      <string>Show previous</string>
     </property>
    </widget>
+   <widget class="QPushButton" name="historyButton">
+    <property name="geometry">
+     <rect>
+      <x>1615</x>
+      <y>930</y>
+      <width>66</width>
+      <height>31</height>
+     </rect>
+    </property>
+    <property name="toolTip">
+     <string>Show the simulated solutions, and restore one of them</string>
+    </property>
+    <property name="text">
+     <string>History</string>
+    </property>
+   </widget>
    <widget class="QPushButton" name="saveUpdatedOrbitButton">
     <property name="geometry">
      <rect>
       <x>1720</x>
-      <y>960</y>
+      <y>947</y>
       <width>171</width>
       <height>21</height>
      </rect>
@@ -1994,13 +2010,29 @@
     <property name="geometry">
      <rect>
       <x>1720</x>
-      <y>990</y>
+      <y>970</y>
       <width>171</width>
       <height>21</height>
      </rect>
     </property>
     <property name="text">
      <string>Save fit parameters</string>
+    </property>
+   </widget>
+   <widget class="QPushButton" name="loadFitParametersButton">
+    <property name="geometry">
+     <rect>
+      <x>1720</x>
+      <y>993</y>
+      <width>171</width>
+      <height>21</height>
+     </rect>
+    </property>
+    <property name="toolTip">
+     <string>Load a saved fit and simulate it</string>
+    </property>
+    <property name="text">
+     <string>Load fit parameters</string>
     </property>
    </widget>
    <widget class="VelocityMplWidget" name="velocityPlot" native="true">
@@ -2231,7 +2263,7 @@ p, li { white-space: pre-wrap; }
     <property name="geometry">
      <rect>
       <x>1720</x>
-      <y>930</y>
+      <y>924</y>
       <width>171</width>
       <height>21</height>
      </rect>
