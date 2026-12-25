@@ -340,7 +340,7 @@ def testChooseThePrior(fitWindow, startedRuns):
     assert np.isclose(valuesRelativeToGround(problem, {'v_init': bounds['v_init'][1]}, gui.const)['v_init'], \
         30100.0, rtol=1e-9)
     assert "Changed priors: Mass uniform, 8.000x10^-6 to 9x10^-5 kg; Speed normal, 30.1 +/- 0.2 km/s; Bulk " \
-        "density normal" in window.run_label.text()
+        "density normal" in window.run_data_label.text()
 
     # Reset one of them
     selectParameter(window, 'v_init').reset_button.click()
@@ -536,13 +536,13 @@ def testSettings(fitWindow, startedRuns):
     assert 'noise_lum_rel' in problem.flags_dict
     assert problem.obs.pick_position == 0.0
     assert "with 400 live points. Noise of the light curve: also relative to the brightness. Position in " \
-        "the frames: 0." in window.run_label.text()
+        "the frames: 0." in window.run_data_label.text()
 
     # The usual ones are not described
     window.noise_box.setCurrentIndex(0)
     window.pick_box.setValue(0.5)
     clickRunButton(window.run_button)
-    assert window.run_label.text().endswith("with 400 live points.")
+    assert window.run_data_label.text().endswith("with 400 live points.")
     problem = loadFitProblem(FitRun.problemPath(window.selectedRun()))
     assert 'noise_lum_rel' not in problem.flags_dict
 

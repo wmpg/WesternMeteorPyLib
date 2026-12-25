@@ -23,14 +23,15 @@ if PYQT5_MISSING is not None:
     pytest.skip(PYQT5_MISSING, allow_module_level=True)
 
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QMessageBox
+from PyQt5.QtWidgets import QMessageBox, QPushButton
 
 from wmpl.Dynesty import FitRun
 from wmpl.Dynesty.FitProgress import HISTORY_FILE, expectedRunTime
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT, FAINT_START
 from wmpl.MetSim.FitWidgets import COLUMN_VALUE, PRIOR_COLOR, RUN_BEST, RUN_MEDIAN, RUN_NAME, RUN_RANGE, \
     RUN_START, describeConstants
-from wmpl.MetSim.FitWindow import MAX_CHANGES, STEP_FIT, STEP_SETTINGS
+from wmpl.MetSim.FitWindow import MAX_CHANGES, MESSAGE_LINES, START_COLOR, STEP_FIT, STEP_PARAMETERS, \
+    STEP_SETTINGS
 from wmpl.MetSim.Tests.ExampleGUI import qtApp
 from wmpl.MetSim.Tests.test_MetSimFitWindow import ENTRIES, candidateLines, fitPool, fitWindow, openFit, tick
 from wmpl.MetSim.Tests.test_MetSimFitWindowRuns import answerQuestions, clickRunButton, failToRead, \
@@ -207,8 +208,8 @@ def testLivePlots(runningRun, monkeypatch):
     axes = plots.canvas.figure.axes
 
     assert "Preliminary" in plots.note_label.text()
-    assert [plot.get_title() for plot in axes] == [window.run_table.topLevelItem(i).text(RUN_NAME) for i in \
-        range(len(plots.run_parameters.start))]
+    assert [plot.get_title(loc='right') for plot in axes] == [window.run_table.topLevelItem(i).text( \
+        RUN_NAME) for i in range(len(plots.run_parameters.start))]
     assert not plots.legend_label.isHidden()
 
     # The range of the prior is on the axis, whose ends are the next powers of ten
@@ -331,6 +332,82 @@ def testWindowWithARunFitsOnASmallScreen(runningRun):
     assert (window.minimumSizeHint().width() <= LARGEST_SIZE[0]) and (window.minimumSizeHint().height() \
         <= LARGEST_SIZE[1])
     assert (window.width() <= LARGEST_SIZE[0]) and (window.height() <= LARGEST_SIZE[1])
+
+
+
+def testPlotsHaveMostOfTheSpace(runningRun, qtApp):
+    """ Check that the table is only as high and as wide as its values, that the start is only shown if there
+        is space for it, and that a long message is scrolled and does not cover anything.
+    """
+
+    window, _ = runningRun
+    window.show()
+    window.goToStep(STEP_FIT)
+    table, plots = window.run_table, window.live_plots
+
+    for width, with_start in ((LARGEST_SIZE[0], True), (110*window.char_width, False)):
+
+        window.resize(width, LARGEST_SIZE[1])
+        for _ in range(3):
+            qtApp.processEvents()
+
+        assert table.isColumnHidden(RUN_START) != with_start
+        assert table.visualItemRect(table.topLevelItem(table.topLevelItemCount() - 1)).bottom() \
+            < table.viewport().height()
+        assert table.height() < 0.5*plots.height()
+        assert plots.width() > 0.38*window.width()
+
+    window.showMessage("word "*300)
+    qtApp.processEvents()
+    assert window.message_area.verticalScrollBar().maximum() > 0
+    window.goToStep(STEP_PARAMETERS)
+    qtApp.processEvents()
+    assert window.message_area.height() == MESSAGE_LINES*window.line_height
+    window.showMessage("word")
+    qtApp.processEvents()
+    assert window.message_area.height() == 2*window.line_height
+    window.showMessage("")
+    assert window.message_area.isHidden()
+
+
+
+def testNextButtonIsMarked(runningRun, monkeypatch):
+    """ Check that only the button is green with which the fit goes on, and that a second run is not
+        suggested.
+    """
+
+    window, run_dir = runningRun
+
+
+    def _markedButtons():
+
+        window.updateRuns()
+        return [button.text() for button in window.findChildren(QPushButton) if START_COLOR in \
+            button.styleSheet()]
+
+
+    assert _markedButtons() == ["Next >"]
+    window.goToStep(STEP_FIT)
+    assert _markedButtons() == []
+    assert window.run_button.text() == "New run"
+
+    status = FitRun.readStatus(run_dir)
+    FitRun.writeStatus(run_dir, dict(status, state='stopped'))
+    assert _markedButtons() == ["Resume"]
+
+    finishRun(run_dir)
+    assert _markedButtons() == ["Show the result"]
+    window.show_run_button.click()
+    assert _markedButtons() == ["Accept"]
+    window.goToStep(STEP_PARAMETERS)
+    assert _markedButtons() == ["Accept"]
+    window.goToStep(STEP_FIT)
+    window.accept_button.click()
+    assert _markedButtons() == []
+
+    # The first run of an event
+    monkeypatch.setattr(FitRun, 'findRuns', lambda traj_path: {})
+    assert _markedButtons() == ["Start"]
 
 
 

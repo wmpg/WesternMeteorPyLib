@@ -195,7 +195,7 @@ def testRunHasTheProblemOfTheWindow(qtApp, tmp_path, startedRuns):
     # The window says what is fitted
     description = "It fits the light curve of XX0001, XX0002 and the lag of XX0002, above 78 km, with 300 " \
         "live points. Typed frames/s: XX0002 50. Changed priors: Height (EF0) uniform, 85 to 89.5 km."
-    assert window.run_label.text().endswith("\n" + description)
+    assert window.run_data_label.text() == description
     assert window.runs_box.itemData(0, Qt.ToolTipRole) == description
 
     assert np.min(problem.obs.height_lum) >= 78000.0
@@ -227,7 +227,7 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     const_start, sim_start = copyConstants(gui.const), gui.simulation_results
 
     window.updateRuns()
-    assert window.run_label.text() == "There are no runs of this event yet."
+    assert window.run_label.text().startswith("There are no runs of this event yet.")
     assert not (window.show_run_button.isEnabled() or window.stop_run_button.isEnabled())
     assert window.run_table.topLevelItemCount() == 0
 
@@ -402,7 +402,7 @@ def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
 
     rate_item.setText("5")
     clickRunButton(window.run_button)
-    assert window.run_label.text().endswith("Typed frames/s: XX0001 5.")
+    assert window.run_data_label.text().endswith("Typed frames/s: XX0001 5.")
     finishRun(window.selectedRun())
     window.updateRuns()
 
@@ -428,7 +428,7 @@ def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
     window.updateRuns()
     window.station_table.item(row, STATION_FPS).setText("5")
     assert len(startedRuns) == 2
-    assert "frames/s" not in window.run_label.text()
+    assert "frames/s" not in window.run_data_label.text()
     window.show_run_button.click()
     assert "Differences" not in window.message_label.text()
 
@@ -446,7 +446,7 @@ def testRunsWithTheSameParameters(fitWindow, startedRuns):
         if mass_range is not None:
             window.parameters['m_init'].item.setText(COLUMN_MAX, mass_range)
         clickRunButton(window.run_button)
-        descriptions.append(window.run_label.text().split("\n")[-1])
+        descriptions.append(window.run_data_label.text())
 
     stations = "of XX0001, XX0002"
     light_curve_and_lag = "It fits the light curve {:s} and the lag {:s}, at all heights, with 2000 live " \
@@ -458,7 +458,7 @@ def testRunsWithTheSameParameters(fitWindow, startedRuns):
 
     # The description of the chosen run is shown
     window.runs_box.setCurrentIndex(1)
-    assert window.run_label.text().endswith(descriptions[1])
+    assert window.run_data_label.text() == descriptions[1]
 
 
 

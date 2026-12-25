@@ -14,9 +14,10 @@ import numpy as np
 from PyQt5.QtCore import Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QDesktopServices
 from PyQt5.QtWidgets import QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, \
-    QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, \
-    QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget, QStyle, QTableWidget, QTableWidgetItem, \
-    QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+    QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, \
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QStyle, \
+    QTableWidget, QTableWidgetItem, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, \
+    QWIDGETSIZE_MAX
 
 from wmpl.MetSim.FitWidgets import COLUMN_MAX, COLUMN_MIN, COLUMN_NAME, COLUMN_PRIOR, COLUMN_RESULT, \
     COLUMN_UNIT, COLUMN_VALUE, EDITABLE_COLOR, FIT_PARAMETERS, RED_COLOR, TABLE_STYLE, FitParameter, \
@@ -36,8 +37,15 @@ MASS_AND_SPEED = ('m_init', 'v_init')
 EXPANDED_ENTRIES = 2
 
 # Size of the fit window in characters and in lines, which fits on the screen of a small laptop
-WINDOW_WIDTH = 150
-WINDOW_HEIGHT = 38
+WINDOW_WIDTH = 160
+WINDOW_HEIGHT = 42
+
+# Largest height of a message below the steps (lines)
+MESSAGE_LINES = 5
+
+# Largest part of the width of the last step for the table of a run, with and without the values of the start
+FULL_TABLE_PART = 0.5
+TABLE_PART = 0.6
 
 # Columns of the table of the stations
 STATION_NAME, STATION_FILE, STATION_LUM, STATION_LUM_RMS, STATION_LEN, STATION_LEN_RMS, \
@@ -51,6 +59,10 @@ FAR_STATION_MIN = {'lum': 0.5, 'len': 50.0}
 # Colors of the buttons which start and stop the fits
 START_COLOR = '#b1eea6'
 STOP_COLOR = '#ffb0a0'
+
+# Message if no run was started yet
+NO_RUNS_MESSAGE = "There are no runs of this event yet. A run finds the best values and their " \
+    "uncertainties. It goes on if this window or the GUI is closed."
 
 # Default number of live points
 LIVE_POINTS = 2000
@@ -364,6 +376,9 @@ class FitWindow(QDialog):
         # Ranges of the parameters during the chosen run, and the folder and the time of the file with them
         self.run_records = []
         self.records_version = (None, None)
+
+        # Folder of the run whose best solution was shown last
+        self.shown_run = None
 
         # Timer which runs after a click on a button of the runs
         self.click_timer = QTimer(self)
@@ -709,9 +724,6 @@ class FitWindow(QDialog):
             layout: [QVBoxLayout] Layout of the step.
         """
 
-        self.addHint(layout, "The run finds the best values and their uncertainties. It goes on if this " \
-            "window or the GUI is closed.")
-
         self.run_button = QPushButton("Start")
         self.run_button.setToolTip("Start a new run with the choices of the steps 1 to 3, from the values " \
             "in the GUI")
@@ -751,20 +763,27 @@ class FitWindow(QDialog):
         row.addWidget(self.run_time_label)
         layout.addLayout(row)
 
-        self.run_label = QLabel()
-        self.run_label.setWordWrap(True)
-        self.run_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.run_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.run_label.setMinimumHeight(2*self.line_height)
-        layout.addWidget(self.run_label)
+        # State of the run, and what it fits
+        self.run_label, self.run_data_label = QLabel(), QLabel()
+        for label in (self.run_label, self.run_data_label):
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.insertWidget(0, self.run_label)
 
-        # Show the numbers next to their history
+        # Show the numbers and the messages next to the plots, which have the whole height
         self.run_table = RunTable()
         self.live_plots = LivePlots()
-        self.table_width = None
+        numbers_widget = QWidget()
+        self.numbers_layout = QVBoxLayout(numbers_widget)
+        self.numbers_layout.setContentsMargins(0, 0, 0, 0)
+        self.numbers_layout.addWidget(self.run_data_label)
+        self.numbers_layout.addWidget(self.run_table)
+
+        # Widths of both and of the table for which the border between them was placed
+        self.table_widths = None
         self.run_splitter = QSplitter()
         self.run_splitter.setChildrenCollapsible(False)
-        self.run_splitter.addWidget(self.run_table)
+        self.run_splitter.addWidget(numbers_widget)
         self.run_splitter.addWidget(self.live_plots)
         layout.addWidget(self.run_splitter, 1)
 
@@ -772,10 +791,11 @@ class FitWindow(QDialog):
 
     def addResultRow(self):
         """ Add the comparison of a result with the start values, and the buttons which take it into the GUI,
-            and the messages.
+            and the messages. They are below the steps, and next to the plots of a run in the last one.
         """
 
         self.comparison_label = QLabel()
+        self.comparison_label.setWordWrap(True)
         self.comparison_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
         self.accept_button = QPushButton("Accept")
@@ -792,15 +812,26 @@ class FitWindow(QDialog):
         row.addWidget(self.comparison_label, 1)
         row.addWidget(self.accept_button)
         row.addWidget(self.revert_button)
-        self.layout_window.addWidget(self.result_row)
 
         self.message, self.message_notes = "", []
         self.message_label = QLabel()
         self.message_label.setWordWrap(True)
         self.message_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.message_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.message_label.setMinimumHeight(2*self.line_height)
-        self.layout_window.addWidget(self.message_label)
+
+        # A long message can be scrolled, so that it does not cover anything
+        self.message_area = QScrollArea()
+        self.message_area.setFrameShape(QFrame.NoFrame)
+        self.message_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.message_area.setWidgetResizable(True)
+        self.message_area.setWidget(self.message_label)
+
+        self.result_area = QWidget()
+        layout = QVBoxLayout(self.result_area)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.result_row)
+        layout.addWidget(self.message_area, 1)
+        self.layout_window.addWidget(self.result_area)
 
 
 
@@ -815,8 +846,6 @@ class FitWindow(QDialog):
         self.back_button.clicked.connect(lambda checked: self.goToStep(self.step - 1))
 
         self.next_button = QPushButton("Next >")
-        self.next_button.setStyleSheet("QPushButton:enabled {{background-color: {:s}; color: " \
-            "black}}".format(START_COLOR))
         self.next_button.clicked.connect(lambda checked: self.goToStep(self.step + 1))
 
         self.close_button = QPushButton("Close")
@@ -850,11 +879,69 @@ class FitWindow(QDialog):
         self.back_button.setEnabled(step > 0)
         self.next_button.setVisible(step < len(STEP_NAMES) - 1)
         self.result_row.setVisible(step in (STEP_PARAMETERS, STEP_FIT))
+
+        if step == STEP_FIT:
+            self.numbers_layout.addWidget(self.result_area, 1)
+        else:
+            self.layout_window.insertWidget(self.layout_window.indexOf(self.pages) + 1, self.result_area)
         self.message_label.setText("\n".join([self.message] + (self.message_notes if step == STEP_FIT else \
             [])))
+        self.placeTable()
+        self.fitMessageArea()
 
         self.showHeights()
         self.updateSteps()
+
+
+
+    def fitMessageArea(self):
+        """ Make the area of the message as high as its text, up to MESSAGE_LINES, and hide it if there is no
+            message. In the last step it has all of the space below the table.
+        """
+
+        lowest, highest = 2*self.line_height, MESSAGE_LINES*self.line_height
+        height = min(max(self.message_label.heightForWidth(self.message_area.viewport().width()), lowest), \
+            highest)
+        self.message_area.setMinimumHeight(height if self.step != STEP_FIT else lowest)
+        self.message_area.setMaximumHeight(height if self.step != STEP_FIT else QWIDGETSIZE_MAX)
+        self.message_area.setVisible((self.step == STEP_FIT) or bool(self.message_label.text()))
+
+
+
+    def resizeEvent(self, event):
+        """ Fit the area of the message to the new width. """
+
+        QDialog.resizeEvent(self, event)
+        self.placeTable()
+        self.fitMessageArea()
+
+
+
+    def markNextButton(self):
+        """ Mark the button with which the fit goes on now, and only this one. """
+
+        state = None if self.run_status is None else self.run_status['state']
+
+        if self.fit_thread is not None:
+            next_button = None
+        elif (self.candidate_const is not None) and (self.step in (STEP_PARAMETERS, STEP_FIT)):
+            next_button = self.accept_button
+        elif self.step != STEP_FIT:
+            next_button = self.next_button
+        elif state is None:
+            next_button = self.run_button
+        elif state in ('stopped', 'failed'):
+            next_button = self.stop_run_button
+        elif ('result' in self.run_status) and (self.shown_run != self.selectedRun()):
+            next_button = self.show_run_button
+        else:
+            next_button = None
+
+        for button in (self.next_button, self.run_button, self.stop_run_button, self.show_run_button, \
+            self.accept_button):
+
+            button.setStyleSheet("QPushButton:enabled {{background-color: {:s}; color: black}}".format( \
+                START_COLOR) if button is next_button else "")
 
 
 
@@ -906,6 +993,7 @@ class FitWindow(QDialog):
 
         # Do not write the same as the message
         self.problem_label.setText("" if problem == self.message_label.text() else problem)
+        self.markNextButton()
 
         if self.step == STEP_SETTINGS:
             self.summary_text.setHtml(self.describeChoices(problems))
@@ -2108,12 +2196,11 @@ class FitWindow(QDialog):
 
         run_dir = self.selectedRun()
         self.run_status = None
-        text = "There are no runs of this event yet."
+        text, description = NO_RUNS_MESSAGE, ""
         if run_dir is not None:
             try:
                 status = currentStatus(run_dir, process=self.run_processes.get(run_dir))
-                text = "\n".join([line for line in (describeStatus(status), status.get('description')) \
-                    if line])
+                text, description = describeStatus(status), status.get('description', "")
                 self.run_status = status
 
             except (OSError, KeyError, ValueError) as e:
@@ -2126,6 +2213,8 @@ class FitWindow(QDialog):
             self.run_label.setText(text)
             failed = (self.run_status is not None) and (self.run_status['state'] == 'failed')
             self.run_label.setStyleSheet("color: {:s}".format(RED_COLOR) if failed else "")
+        if description != self.run_data_label.text():
+            self.run_data_label.setText(description)
 
         self.updateRunButtons()
         self.updateSteps()
@@ -2180,11 +2269,25 @@ class FitWindow(QDialog):
         self.live_plots.showRun(self.run_table.run_parameters, self.run_records, finished=('result' in \
             status))
 
-        # Give the table the width which it needs, unless the user has moved the border
-        width = self.run_splitter.width()
-        if (self.run_table.neededWidth() != self.table_width) and self.isVisible():
-            self.table_width = self.run_table.neededWidth()
-            self.run_splitter.setSizes([self.table_width, max(width - self.table_width, 1)])
+        self.placeTable()
+
+
+
+    def placeTable(self):
+        """ Give the table of the run the width which it needs, unless the user has moved the border. The
+            values of the start are only shown if there is enough space for the plots.
+        """
+
+        width = self.run_splitter.width() - self.run_splitter.handleWidth()
+        needed_width = self.run_table.neededWidth()
+        if ((width, needed_width) == self.table_widths) or (self.step != STEP_FIT) or (not self.isVisible()):
+            return None
+
+        self.table_widths = (width, needed_width)
+        if needed_width > FULL_TABLE_PART*width:
+            needed_width = min(self.run_table.neededWidth(with_start=False), int(TABLE_PART*width))
+
+        self.run_splitter.setSizes([needed_width, width - needed_width])
 
 
 
@@ -2199,9 +2302,8 @@ class FitWindow(QDialog):
         status = self.run_status or {'state': None}
         active = status['state'] in ACTIVE_STATES
 
+        self.run_button.setText("Start" if self.run_status is None else "New run")
         self.run_button.setEnabled((self.gui.usg_data is None) and (not fitting) and (not clicked))
-        self.run_button.setStyleSheet("" if self.gui.usg_data is not None else \
-            "background-color: {:s}; color: black".format(START_COLOR))
 
         self.stop_run_button.setText("Resume" if status['state'] in ('stopped', 'failed') else "Stop")
         self.stop_run_button.setToolTip("Stop the run, which can be resumed later" if active else \
@@ -2212,6 +2314,7 @@ class FitWindow(QDialog):
         self.show_run_button.setText("Show the result" if 'result' in status else "Show the best so far")
         self.show_run_button.setEnabled((('result' in status) or bool(self.run_records)) and (not fitting))
         self.run_folder_button.setEnabled(self.run_status is not None)
+        self.markNextButton()
 
 
 
@@ -2433,6 +2536,8 @@ class FitWindow(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
 
+        self.shown_run = self.selectedRun() if 'result' in self.run_status else None
+
         # The run can have been started from other values than the ones in the GUI
         self.start_solution = self.gui.solution
         self.start_problem = result.problem
@@ -2497,6 +2602,7 @@ class FitWindow(QDialog):
 
         self.message, self.message_notes = text, list(notes)
         self.message_label.setText("\n".join([text] + self.message_notes))
+        self.fitMessageArea()
         self.message_label.setStyleSheet("color: {:s}".format(RED_COLOR) if error else "")
         self.updateSteps()
 

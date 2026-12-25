@@ -5,10 +5,10 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtGui import QBrush, QColor
 from PyQt5.QtWidgets import QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QLabel, QLineEdit, \
-    QPushButton, QScrollArea, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QWidget
+    QPushButton, QScrollArea, QSizePolicy, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QWidget
 
 from wmpl.Utils.Misc import plainFormat, powerText, precisionText, rangeTexts, readNumber
 from wmpl.Utils.Plotting import logAxis, numberLabel
@@ -85,7 +85,7 @@ OTHER_CONSTANTS = {
 COLUMN_NAME, COLUMN_UNIT, COLUMN_VALUE, COLUMN_PRIOR, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT = range(7)
 
 # Columns of the table with the result of a run
-RUN_NAME, RUN_START, RUN_BEST, RUN_MEDIAN, RUN_RANGE = range(5)
+RUN_NAME, RUN_BEST, RUN_MEDIAN, RUN_RANGE, RUN_START = range(5)
 
 # Style of the tables, and colors of the cells which can be edited, of the wrong ones, of the limits which are
 #   not used, and of the errors and the results at a limit
@@ -110,6 +110,9 @@ SEARCH_COLOR = '#ececec'
 # Number of plots of the ranges next to each other, and the height of a plot in lines of text
 LIVE_COLUMNS = 2
 LIVE_PLOT_LINES = 5
+
+# Largest number of plots which are all below each other
+MAX_SINGLE_COLUMN = 3
 
 # Descriptions of the kinds of the priors
 PRIOR_LABELS = {'uniform': "uniform", 'log': "logarithmic", 'norm': "normal"}
@@ -880,14 +883,21 @@ class RunTable(QTreeWidget):
 
         QTreeWidget.__init__(self)
 
-        self.setHeaderLabels(["Parameter", "Start", "Best", "Median", "95% range"])
+        self.setHeaderLabels(["Parameter", "Best", "Median", "95% range", "Start"])
         self.setRootIsDecorated(False)
         self.setStyleSheet(TABLE_STYLE)
-        for column in range(RUN_START, RUN_RANGE + 1):
+        for column in range(RUN_BEST, RUN_START + 1):
             self.headerItem().setTextAlignment(column, Qt.AlignRight)
 
         # Keep the ranges next to the medians
         self.header().setStretchLastSection(False)
+
+        # Leave the space below the rows to the messages
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.setMinimumHeight(5*self.fontMetrics().lineSpacing())
+
+        # Width of the last column, which is hidden in a narrow table
+        self.start_width = self.columnWidth(RUN_START)
 
         # Folder, parameters and shown result of the run, and if it still changes
         self.run_dir = None
@@ -942,11 +952,12 @@ class RunTable(QTreeWidget):
         for name, value in self.run_parameters.start.items():
 
             label, _, unit, value_format = runDescription(self.run_parameters, name)
-            item = QTreeWidgetItem(self, [label, numberText(value/unit, value_format)])
-            for column in range(RUN_START, RUN_RANGE + 1):
+            item = QTreeWidgetItem(self, [label, "", "", "", numberText(value/unit, value_format)])
+            for column in range(RUN_BEST, RUN_START + 1):
                 item.setTextAlignment(column, Qt.AlignRight | Qt.AlignVCenter)
 
-        self.resizeColumnToContents(RUN_NAME)
+        self.fitColumns()
+        self.updateGeometry()
 
 
 
@@ -998,20 +1009,63 @@ class RunTable(QTreeWidget):
             font.setBold(at_limit is not None)
             item.setFont(RUN_RANGE, font)
 
-        for column in range(RUN_START, RUN_RANGE + 1):
+        self.fitColumns()
+
+
+
+    def fitColumns(self):
+        """ Make the columns as wide as their texts. """
+
+        # A hidden column has no width
+        self.setColumnHidden(RUN_START, False)
+        for column in range(RUN_START + 1):
             self.resizeColumnToContents(column)
 
+        self.start_width = self.columnWidth(RUN_START)
+        self.setColumnHidden(RUN_START, self.width() < self.neededWidth())
 
 
-    def neededWidth(self):
+
+    def sizeHint(self):
+        """ Compute the size with which all rows and columns can be seen.
+
+        Return:
+            [QSize] The size.
+        """
+
+        n_rows = self.topLevelItemCount()
+        height = self.header().sizeHint().height() + 2*self.frameWidth()
+        if n_rows > 0:
+            height += n_rows*self.sizeHintForRow(0) + self.fontMetrics().lineSpacing()//2
+
+        return QSize(self.neededWidth(), height)
+
+
+
+    def neededWidth(self, with_start=True):
         """ Compute the width with which all columns can be seen.
+
+        Keyword arguments:
+            with_start: [bool] Include the values of the start, which are in the last column. True by default.
 
         Return:
             [int] The width (pixels).
         """
 
+        width = sum([self.columnWidth(column) for column in range(RUN_START)])
+        if with_start:
+            width += self.start_width
+
         # The bar appears if there are more rows than fit into the table
-        return self.header().length() + self.verticalScrollBar().sizeHint().width() + 2*self.frameWidth()
+        return width + self.verticalScrollBar().sizeHint().width() + 2*self.frameWidth()
+
+
+
+    def resizeEvent(self, event):
+        """ Hide the values of the start if there is not enough space for them. """
+
+        QTreeWidget.resizeEvent(self, event)
+        self.setColumnHidden(RUN_START, self.width() < self.neededWidth())
 
 
 
@@ -1043,7 +1097,7 @@ class LivePlots(QWidget):
         scroll_area.setMinimumWidth(45*self.fontMetrics().averageCharWidth())
 
         self.legend_label = QLabel("Blue: 95%, 68%, median. <span style='color: {:s}'>Orange</span>: best. " \
-            "Dotted: start. Grey: ends of the prior.".format(BEST_COLOR))
+            "Dotted: start. Grey: prior.".format(BEST_COLOR))
         self.legend_label.setWordWrap(True)
         for widget in (self.legend_label, self.zoom_checkbox):
             widget.hide()
@@ -1061,6 +1115,9 @@ class LivePlots(QWidget):
         self.run_parameters = None
         self.records = []
         self.ranges = {}
+
+        # Number of plots next to each other
+        self.n_columns = LIVE_COLUMNS
 
 
 
@@ -1086,7 +1143,7 @@ class LivePlots(QWidget):
         elif records[-1]['explored']:
             text = "The search (grey) is finished, the ranges become more exact"
         else:
-            text = "<b>Preliminary:</b> values which the search has not excluded yet"
+            text = "<b>Preliminary:</b> not excluded by the search yet"
 
         if text != self.note_label.text():
             self.note_label.setText(text)
@@ -1113,7 +1170,8 @@ class LivePlots(QWidget):
         figure.clear()
 
         names = list(self.run_parameters.start) if self.records else []
-        n_rows = int(np.ceil(len(names)/LIVE_COLUMNS))
+        self.n_columns = 1 if len(names) <= MAX_SINGLE_COLUMN else LIVE_COLUMNS
+        n_rows = int(np.ceil(len(names)/self.n_columns))
         self.canvas.setMinimumHeight(n_rows*LIVE_PLOT_LINES*self.fontMetrics().lineSpacing())
 
         # Choose a readable unit of the time
@@ -1123,7 +1181,7 @@ class LivePlots(QWidget):
 
         for i, name in enumerate(names):
 
-            axes = figure.add_subplot(n_rows, LIVE_COLUMNS, i + 1)
+            axes = figure.add_subplot(n_rows, self.n_columns, i + 1)
             label, _, unit, _ = runDescription(self.run_parameters, name)
 
             lower, lower_68, median, upper_68, upper, best = np.transpose([self.ranges[record['time']][name] \
@@ -1166,10 +1224,10 @@ class LivePlots(QWidget):
             axes.set_yticklabels([numberLabel(tick, power=isGrainMass(name)) for tick in ticks], fontsize=8)
             axes.set_xlim(times[0]/time_unit, max(times[-1], times[0] + 1.0)/time_unit)
             axes.tick_params(axis='x', labelsize=8)
-            axes.set_title(label, fontsize=9, pad=3)
+            axes.set_title(label, fontsize=9, pad=3, loc='right')
 
             # The plots of a column have the same times
-            if i >= len(names) - LIVE_COLUMNS:
+            if i >= len(names) - self.n_columns:
                 axes.set_xlabel("Time ({:s})".format(time_label), fontsize=8, labelpad=1)
             else:
                 axes.set_xticklabels([])
@@ -1184,14 +1242,14 @@ class LivePlots(QWidget):
         width, height = max(self.canvas.width(), 1), max(self.canvas.height(), 1)
         line, char = self.fontMetrics().lineSpacing(), self.fontMetrics().averageCharWidth()
 
-        n_rows = max(int(np.ceil(len(self.canvas.figure.axes)/LIVE_COLUMNS)), 1)
+        n_rows = max(int(np.ceil(len(self.canvas.figure.axes)/self.n_columns)), 1)
         margins = {'left': 8*char/width, 'right': 1 - 2*char/width, 'top': 1 - 1.3*line/height, \
-            'bottom': 2.4*line/height}
+            'bottom': 2.0*line/height}
         if (margins['left'] < margins['right']) and (margins['bottom'] < margins['top']):
 
             # The space between the plots is given relative to their mean size
-            plot_width = (width - 10*char - 9*char*(LIVE_COLUMNS - 1))/LIVE_COLUMNS
-            plot_height = (height - 3.7*line - 1.8*line*(n_rows - 1))/n_rows
+            plot_width = (width - 10*char - 9*char*(self.n_columns - 1))/self.n_columns
+            plot_height = (height - 3.3*line - 1.8*line*(n_rows - 1))/n_rows
             self.canvas.figure.subplots_adjust(wspace=max(9*char/plot_width, 0), \
                 hspace=max(1.8*line/plot_height, 0), **margins)
 
