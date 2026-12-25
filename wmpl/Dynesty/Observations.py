@@ -500,6 +500,8 @@ class ObservationData:
 
         obs = cls.__new__(cls)
         obs.file_name = file_name
+        obs.height_window = None if height_window is None else tuple([float(height) for height in \
+            height_window])
 
         # Name the stations which are in several files by the file too
         keys = set([points.key() for points in list(lum_points) + list(lag_points)])

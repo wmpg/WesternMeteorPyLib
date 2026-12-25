@@ -9,7 +9,7 @@ import json
 
 import numpy as np
 
-from wmpl.Dynesty.FitPriors import FitPriorsError, priorsFromConstants
+from wmpl.Dynesty.FitPriors import FitPriorsError, fixedPriorLine, priorsFromConstants
 from wmpl.Dynesty.Likelihood import constructConstants, logLikelihoodDynesty, residualsDynesty, \
     runSimulationDynesty
 from wmpl.Dynesty.Observations import ObservationData
@@ -44,7 +44,7 @@ COMPARED_ARRAYS = ('time_arr', 'leading_frag_height_arr', 'leading_frag_length_a
 
 class FitProblem(object):
     def __init__(self, obs, bounds, flags_dict, fixed_values, start_values, prior_lines=None, \
-        extraprior_lines=None, start_log_likelihood=None):
+        extraprior_lines=None, start_log_likelihood=None, lowered=None):
         """ Observations, parameters and start values of a fit. The speed and the zenith angle are in the
             inertial frame of the trajectory, as the priors of the nested sampling.
 
@@ -62,6 +62,8 @@ class FitProblem(object):
             extraprior_lines: [list of str] Lines of the extraprior file. None by default.
             start_log_likelihood: [float] Log-likelihood of the start values when the problem was saved, with
                 which a run in another process is checked. None by default.
+            lowered: [dict] Values of h_kill (m) and v_kill (m/s) in the manual fit and in the problem, only
+                of the ones which were lowered, see lowerKill. None by default, if there are none.
         """
 
         self.obs = obs
@@ -72,6 +74,37 @@ class FitProblem(object):
         self.prior_lines = prior_lines
         self.extraprior_lines = extraprior_lines
         self.start_log_likelihood = start_log_likelihood
+        self.lowered = lowered or {}
+
+
+
+    def lowerKill(self, lowered):
+        """ Lower h_kill and v_kill, so that they do not end the simulation above or close to the last point.
+
+        Arguments:
+            lowered: [dict] The given and the lower values of the settings which are changed, see
+                wmpl.Dynesty.QuickFit.lowerKillSettings.
+
+        Return:
+            [FitProblem object] A copy of the problem with the lower values.
+        """
+
+        problem = copy.copy(self)
+        problem.obs = copy.copy(self.obs)
+        problem.fixed_values = dict(self.fixed_values)
+        problem.lowered = dict(lowered)
+
+        for name, (_, value) in lowered.items():
+
+            setattr(problem.obs, name, value)
+            problem.fixed_values[name] = value
+
+            # Change it also in the prior file
+            if self.prior_lines is not None:
+                problem.prior_lines = [fixedPriorLine(name, value) if line.startswith(name + ",") else line \
+                    for line in problem.prior_lines]
+
+        return problem
 
 
 
@@ -297,12 +330,14 @@ def checkSameSimulation(problem, sim_results):
 
 
 
-def saveFitProblem(problem, file_path):
-    """ Save a problem to a JSON file, from which it is loaded exactly.
+def fitProblemText(problem):
+    """ Write a problem as JSON, from which it is loaded exactly.
 
     Arguments:
         problem: [FitProblem object] The problem.
-        file_path: [str] Path to the file.
+
+    Return:
+        [str] The text, which is the same for two problems which are the same.
     """
 
     # Mark the arrays and the tuples, which JSON does not have
@@ -323,8 +358,19 @@ def saveFitProblem(problem, file_path):
         return jsonValues(obj)
 
 
-    problem_dict = dict(vars(problem), obs=vars(problem.obs))
-    writeFileAtomic(file_path, json.dumps(_toJSON(problem_dict), indent=1))
+    return json.dumps(_toJSON(dict(vars(problem), obs=vars(problem.obs))), indent=1)
+
+
+
+def saveFitProblem(problem, file_path):
+    """ Save a problem to a JSON file.
+
+    Arguments:
+        problem: [FitProblem object] The problem.
+        file_path: [str] Path to the file.
+    """
+
+    writeFileAtomic(file_path, fitProblemText(problem))
 
 
 

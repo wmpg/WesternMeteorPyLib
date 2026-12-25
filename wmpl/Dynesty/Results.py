@@ -10,6 +10,13 @@ from typing import Any, Iterator
 import numpy as np
 
 
+# End of the name of the file with the problem of a run started in the MetSim GUI, and the name of the file
+#   with its state, which are JSON files as the MetSim solutions
+PROBLEM_SUFFIX = '_fit_problem.json'
+STATUS_FILE = 'run_status.json'
+
+
+
 def priorVolumeFromWeights(logl, logwt):
     """ Compute the prior volume above the likelihood of every sample from the weights of the samples.
 

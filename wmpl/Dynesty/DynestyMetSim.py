@@ -46,13 +46,14 @@ from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrate
     logLikelihoodLum, logLikelihoodLag, logLikelihoodFinalMass, logLikelihoodDynesty, FINAL_MASS_ERROR
 from wmpl.Dynesty.FitPriors import V_KILL_MAX, FitPriorsError, writePriorsFromFit
 from wmpl.Dynesty.FitProblem import loadFitProblem
-from wmpl.Dynesty.FitRun import LOCK_FILE, PROBLEM_SUFFIX, RunStatus, fittedNames
+from wmpl.Dynesty.FitRun import LOCK_FILE, N_BAND_SAMPLES, RunStatus, fittedNames, missingPackages, \
+    packagesMessage
 from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, N_EFFECTIVE, \
     RunStopped, nautilusFilePath, isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, \
     runNautilus, restoreNautilusResults
 from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile
-from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
+from wmpl.Dynesty.Results import PROBLEM_SUFFIX, RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, plotJSONDataVsObs, \
     plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
@@ -684,7 +685,7 @@ def runFitProblem(problem_file, output_dir="", resume=True, only_plot=False, cor
         runOrPlotProblem(problem_file, out_folder, **run_options)
         return True
 
-    # Only one process can work on the run. The GUI takes the lock for a moment to see if it is free
+    # Let only one process work on the run, and wait if the GUI takes the lock to see if it is free
     locked, lock_file = lockFileProcess(os.path.join(out_folder, LOCK_FILE), timeout=5.0)
     if not locked:
         print("The run in {:s} is already running".format(out_folder))
@@ -740,8 +741,9 @@ def runOrPlotProblem(problem_file, out_folder, run_status=None, resume=True, cor
         resume, cores, save_backup, n_live: See runFitProblem.
     """
 
-    if not DYNESTY_FOUND:
-        raise ImportError("Dynesty package not found, which is needed for the plots")
+    missing = missingPackages()
+    if missing:
+        raise ImportError(packagesMessage(missing))
 
     problem = loadFitProblem(problem_file)
     obs_data, bounds, flags_dict, fixed_values = problem.obs, problem.bounds, problem.flags_dict, \
@@ -788,7 +790,8 @@ def runOrPlotProblem(problem_file, out_folder, run_status=None, resume=True, cor
     if run_status is not None:
         dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, cores, \
             output_folder=out_folder, base_name=base_name, log_file_path=log_file_path, \
-            save_backup=save_backup, n_live=n_live, run_status=run_status)
+            save_backup=save_backup, n_live=n_live, run_status=run_status, \
+            n_band_samples=N_BAND_SAMPLES)
         return None
 
     restored_run = restoreRunResults(dynesty_file, os.path.join(out_folder, \
@@ -798,7 +801,7 @@ def runOrPlotProblem(problem_file, out_folder, run_status=None, resume=True, cor
         return None
 
     plotDynestyResults(restored_run[0], obs_data, flags_dict, fixed_values, out_folder, base_name, \
-        log_file_path, cores, save_backup=save_backup)
+        log_file_path, cores, save_backup=save_backup, n_band_samples=N_BAND_SAMPLES)
 
 
 
@@ -1686,7 +1689,7 @@ def replayInTheFrameOfTheRun(obs_data, ground_frame, source):
 
 def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_core=1, output_folder="", 
                     base_name="",log_file_path="", pool_MPI=None, save_backup=True, n_live=None, \
-                    run_status=None):
+                    run_status=None, n_band_samples=None):
     """ Main function to run the nested sampling with dynesty, or with nautilus for a nautilus checkpoint.
 
     Arguments:
@@ -1706,6 +1709,8 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         n_live: [int] Number of live points of a new run. None by default, which uses the one of the sampler.
         run_status: [RunStatus object] Receives the progress of nautilus and the results, and can stop the
             run, see wmpl.Dynesty.FitRun. None by default.
+        n_band_samples: [int] Largest number of samples for the uncertainty bands, see plotDynestyResults.
+            None by default, which uses all of them.
 
     Return:
         None
@@ -1871,7 +1876,8 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             shutil.copy(priorsRecordPath(dynesty_file), output_folder)
         print("dynesty file copied to:", output_folder)
     
-    plotDynestyResults(results, obs_data, flags_dict, fixed_values, output_folder, base_name, log_file_path, n_core, save_backup=save_backup, finish_run=True)
+    plotDynestyResults(results, obs_data, flags_dict, fixed_values, output_folder, base_name, log_file_path, n_core, save_backup=save_backup, finish_run=True, \
+        n_band_samples=n_band_samples)
 
 
 

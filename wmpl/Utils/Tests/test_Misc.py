@@ -56,6 +56,10 @@ def testRangeTextsShowTheWidthOfTheRange():
     assert rangeTexts([2.0123e-5, 2.0101e-5, 2.0149e-5], "{:.2e}") == ["2.0123e-05", "2.0101e-05", \
         "2.0149e-05"]
 
+    # A small value keeps two significant digits next to a large one
+    assert rangeTexts([0.0015, 0.0001, 0.00002, 0.0123], "{:.4f}") == ["0.0015", "0.0001", "2e-05", "0.0123"]
+    assert rangeTexts([0.0, 0.00012, 0.0123], "{:.4f}") == ["0.0000", "0.00012", "0.0123"]
+
     # Equal values keep the format, and the number of digits is limited
     assert rangeTexts([5.0, 5.0], "{:.1f}") == ["5.0", "5.0"]
     assert rangeTexts([5.0, 5.0 + 1e-12], "{:.1f}", max_digits=4) == ["5.0000", "5.0000"]

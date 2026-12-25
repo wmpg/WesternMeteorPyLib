@@ -36,10 +36,9 @@ except ImportError:
 from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
     leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
     logLikelihoodDynesty
-from wmpl.Dynesty.FitRun import PROBLEM_SUFFIX, STATUS_FILE
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
 from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes
-from wmpl.Dynesty.Results import RestoredDynestyResults
+from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE, RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
 from wmpl.Utils.Physics import calcRadiatedEnergy, trapezoid
@@ -2065,7 +2064,8 @@ def plotSimulatedLuminousEfficiency(obs_data, sim_data, output_folder, file_name
 
 
 
-def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False):
+def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False, \
+    n_band_samples=None):
     """ Plot the dynesty results (trace plots, corner plots) and save them.
     
     Arguments:
@@ -2080,6 +2080,9 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         log_file: [str] Path to log file. '' by default.
         cores: [int] Number of cores (unused in this function but kept for signature compatibility). None by default.
         save_backup: [bool] Flag to save backup json files. False by default.
+        n_band_samples: [int] Largest number of samples which are simulated again for the uncertainty bands
+            and the density weighted by the mass. They are drawn in proportion to their weights. None by
+            default, which uses all samples. The table of the parameters always uses all of them.
 
     Return:
         None
@@ -2793,7 +2796,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                 fixed_values=fixed_values,
                 output_folder=output_folder,
                 file_name=f'{file_name}',
-                nsamples=None,  # use all samples
+                nsamples=n_band_samples,
                 n_workers=cores,
             )
 

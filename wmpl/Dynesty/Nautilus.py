@@ -27,6 +27,7 @@ except ImportError:
 from wmpl.Dynesty.Likelihood import logLikelihoodDynesty
 from wmpl.Dynesty.Priors import priorDynesty
 from wmpl.Dynesty.Results import RestoredDynestyResults, priorVolumeFromWeights
+from wmpl.Utils.OSTools import temporaryPath
 
 
 # Message if nautilus is needed but not installed
@@ -35,6 +36,10 @@ NAUTILUS_MISSING = "Nautilus not found, install it with 'pip install nautilus-sa
 
 # End of the name of the nautilus checkpoint files, which have to be HDF5 files
 NAUTILUS_SUFFIX = '_nautilus.h5'
+
+# End of the name of the copy of a checkpoint, and the time after which it is made again (s)
+CHECKPOINT_COPY_SUFFIX = '.copy'
+CHECKPOINT_COPY_INTERVAL = 600.0
 
 # Timeout of a simulation in seconds
 SIMULATION_TIMEOUT = 20
@@ -270,6 +275,64 @@ def logLikelihoodNautilus(params, bounds, obs_metsim_obj, flags_dict, fix_var, t
 
 
 
+def replaceFile(file_path, writeFunc):
+    """ Write a file through a temporary file in the same folder, so that the last one is kept if there is an
+        error.
+
+    Arguments:
+        file_path: [str] Path to the file.
+        writeFunc: [function] Function which writes the file to the path which it is called with.
+    """
+
+    temp_file = temporaryPath(file_path)
+    try:
+        writeFunc(temp_file)
+        os.replace(temp_file, file_path)
+
+    finally:
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+
+
+
+def protectCheckpoint(sampler, nautilus_file):
+    """ Let a sampler keep its last checkpoint until a new one is complete, and copy the checkpoint before it
+        is changed. A write which fails, e.g. on a full disk, leaves a file which cannot be read. The samples
+        are not changed.
+
+    Arguments:
+        sampler: [nautilus.Sampler] The sampler.
+        nautilus_file: [str] Path to its checkpoint file, which is closed between the writes.
+    """
+
+    write, writeShell = sampler.write, sampler.write_shell_update
+    time_copied = -np.inf
+
+
+    def _writeAll(file_path, overwrite=False):
+        replaceFile(nautilus_file, lambda temp_file: write(temp_file, overwrite=True))
+
+
+    def _writeShell(file_path, shell):
+
+        nonlocal time_copied
+        if time.time() - time_copied > CHECKPOINT_COPY_INTERVAL:
+            time_copied = time.time()
+
+            # Go on without a new copy if there is no space for it
+            try:
+                replaceFile(nautilus_file + CHECKPOINT_COPY_SUFFIX, \
+                    lambda temp_file: shutil.copyfile(nautilus_file, temp_file))
+            except OSError as e:
+                print("NOTE: The checkpoint could not be copied: {}".format(e))
+
+        writeShell(file_path, shell)
+
+
+    sampler.write, sampler.write_shell_update = _writeAll, _writeShell
+
+
+
 def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_values, pool=None, n_live=None, \
     seed=None):
     """ Make the nautilus sampler, which continues the run if the checkpoint exists.
@@ -349,6 +412,40 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
 
 
 
+def loadNautilusSampler(nautilus_file, *args, **kwargs):
+    """ Make the nautilus sampler with makeNautilusSampler. If the checkpoint cannot be read, it is replaced
+        with its last copy.
+
+    Arguments:
+        nautilus_file: [str] Path to the nautilus checkpoint file.
+        *args, **kwargs: Other arguments of makeNautilusSampler.
+
+    Return:
+        (sampler, uniform_normal_priors): See makeNautilusSampler.
+    """
+
+    copy_file = nautilus_file + CHECKPOINT_COPY_SUFFIX
+    try:
+        return makeNautilusSampler(nautilus_file, *args, **kwargs)
+
+    # Keep the checkpoint if another process has locked it
+    except BlockingIOError:
+        raise
+
+    except (OSError, KeyError, RuntimeError) as e:
+        if not (os.path.isfile(nautilus_file) and os.path.isfile(copy_file)):
+            raise
+
+        print("NOTE: {:s} cannot be read, so the run goes on from its copy of {:s}. {:s}: {}".format( \
+            nautilus_file, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(copy_file))), \
+            type(e).__name__, e))
+
+    replaceFile(nautilus_file, lambda temp_file: shutil.copyfile(copy_file, temp_file))
+
+    return makeNautilusSampler(nautilus_file, *args, **kwargs)
+
+
+
 def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_core=1, pool_MPI=None, \
     n_live=None, seed=None, verbose=True, reportProgress=None):
     """ Run nautilus, or continue the run if the checkpoint exists.
@@ -379,12 +476,14 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
         signal_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     try:
-        sampler, uniform_normal_priors = makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, \
+        sampler, uniform_normal_priors = loadNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, \
             fixed_values, pool=(n_core if pool_MPI is None else pool_MPI), n_live=n_live, seed=seed)
 
     finally:
         if is_main_thread:
             signal.signal(signal.SIGINT, signal_handler or signal.default_int_handler)
+
+    protectCheckpoint(sampler, nautilus_file)
 
     # Draw new samples in the final regions, as the ones which were used to find the regions are biased
     run_options = {'n_eff': N_EFFECTIVE, 'discard_exploration': True}
@@ -477,7 +576,8 @@ def nautilusToResults(sampler, bounds, flags_dict, uniform_normal_priors):
 
 def restoreNautilusResults(nautilus_file, bounds, flags_dict, fixed_values):
     """ Load the results of a nautilus run without running simulations. A copy of the checkpoint is read, as
-        the run would stop if it cannot write to the checkpoint because another process reads it.
+        the run would stop if it cannot write to the checkpoint because another process reads it. The last
+        copy made by the run is used if the checkpoint cannot be read.
 
     Arguments:
         nautilus_file: [str] Path to the nautilus checkpoint file.
@@ -489,26 +589,33 @@ def restoreNautilusResults(nautilus_file, bounds, flags_dict, fixed_values):
         [RestoredDynestyResults] Results in the format of dynesty.
     """
 
-    n_tries = 3
-    for i in range(n_tries):
+    if not os.path.isfile(nautilus_file):
+        raise FileNotFoundError("{:s} not found".format(nautilus_file))
+
+    # Read the checkpoint again if it was being written, and take the last copy after that
+    source_files = 3*[nautilus_file]
+    if os.path.isfile(nautilus_file + CHECKPOINT_COPY_SUFFIX):
+        source_files.append(nautilus_file + CHECKPOINT_COPY_SUFFIX)
+
+    for i, source_file in enumerate(source_files):
+
+        if source_file != nautilus_file:
+            print("NOTE: {:s} cannot be read, so its last copy is used".format(nautilus_file))
+
         with tempfile.TemporaryDirectory() as temp_dir:
-            for file_path in (nautilus_file, priorsRecordPath(nautilus_file)):
-                if os.path.isfile(file_path):
-                    shutil.copy(file_path, temp_dir)
-
             temp_file = os.path.join(temp_dir, os.path.basename(nautilus_file))
-            if not os.path.isfile(temp_file):
-                raise FileNotFoundError("{:s} not found".format(nautilus_file))
+            shutil.copy(source_file, temp_file)
+            if os.path.isfile(priorsRecordPath(nautilus_file)):
+                shutil.copy(priorsRecordPath(nautilus_file), temp_dir)
 
-            # Copy the file again if it was being written
             try:
                 sampler, uniform_normal_priors = makeNautilusSampler(temp_file, None, bounds, flags_dict, \
                     fixed_values)
 
                 return nautilusToResults(sampler, bounds, flags_dict, uniform_normal_priors)
 
-            except (OSError, KeyError):
-                if i == n_tries - 1:
+            except (OSError, KeyError, RuntimeError):
+                if i == len(source_files) - 1:
                     raise
 
         time.sleep(1)

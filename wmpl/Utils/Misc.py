@@ -149,7 +149,8 @@ def precisionText(value, value_format, rel_error=0.01, sig_digits=6):
 
 def rangeTexts(values, value_format, max_digits=8):
     """ Values in the same format, with more digits if their range would have less than two significant ones,
-        e.g. "13.8801" and "13.8812" instead of "13.880" and "13.881" for "{:.3f}".
+        e.g. "13.8801" and "13.8812" instead of "13.880" and "13.881" for "{:.3f}". A value which would still
+        be rounded by more than 5% is given with two significant digits.
 
     Arguments:
         values: [list of float] The values, e.g. the median and the limits of its range.
@@ -172,4 +173,5 @@ def rangeTexts(values, value_format, max_digits=8):
             n_needed += int(np.floor(np.log10(np.max(np.abs(values)))))
         n_digits = max(n_digits, min(n_needed, max_digits))
 
-    return ["{:.{:d}{:s}}".format(value, n_digits, kind) for value in values]
+    return [precisionText(value, "{{:.{:d}{:s}}}".format(n_digits, kind), rel_error=0.05, sig_digits=2) \
+        for value in values]

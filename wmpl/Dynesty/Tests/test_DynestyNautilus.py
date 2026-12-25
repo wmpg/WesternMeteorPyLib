@@ -295,6 +295,142 @@ def testStoppedRunGoesOnAsBefore(tmp_path, monkeypatch):
 
 
 
+def testCheckpointIsKeptIfItCannotBeWritten(tmp_path, monkeypatch, capsys):
+    """ Check that a checkpoint is not lost if it cannot be written, e.g. on a full disk, that the run goes on
+        from the last copy if the checkpoint cannot be read, and that the samples are not changed by this.
+    """
+
+    nautilus = pytest.importorskip('nautilus')
+
+    monkeypatch.setattr(Nautilus, 'logLikelihoodDynesty', gaussianLogLikelihood)
+    monkeypatch.setattr(Nautilus, 'N_EFFECTIVE', 2000)
+    nautilus_file = str(tmp_path/'event2_nautilus.h5')
+    copy_file = nautilus_file + Nautilus.CHECKPOINT_COPY_SUFFIX
+
+
+    def _run(file_path):
+        return Nautilus.runNautilus(file_path, None, BOUNDS, FLAGS, {}, n_live=300, seed=1, verbose=False)
+
+
+    # Run once without any protection of the checkpoint
+    with monkeypatch.context() as m:
+        m.setattr(Nautilus, 'protectCheckpoint', lambda sampler, nautilus_file: None)
+        expected = _run(str(tmp_path/'event1_nautilus.h5'))
+
+    # Fail in the middle of some of the writes and leave a file which cannot be read
+    n_writes = {'write': 0, 'write_shell_update': 0}
+
+    def failAt(name, number):
+
+        writeFunc = getattr(nautilus.Sampler, name)
+
+        def _write(sampler, file_path, *args, **kwargs):
+
+            n_writes[name] += 1
+            writeFunc(sampler, file_path, *args, **kwargs)
+            if n_writes[name] == number:
+                os.truncate(str(file_path), os.path.getsize(str(file_path))//2)
+                raise OSError("No space left on device")
+
+        monkeypatch.setattr(nautilus.Sampler, name, _write)
+
+    failAt('write', 3)
+    failAt('write_shell_update', 20)
+
+    # The last checkpoint is still there if a new one could not be written
+    with pytest.raises(OSError, match="No space"):
+        _run(nautilus_file)
+    assert n_writes['write'] == 3
+    results = Nautilus.restoreNautilusResults(nautilus_file, BOUNDS, FLAGS, {})
+    assert results.ncall > 100
+    assert [name for name in os.listdir(str(tmp_path)) if name.startswith('.')] == []
+
+    # The checkpoint is broken if it was changed in place, but there is a copy from the start of the run
+    with pytest.raises(OSError, match="No space"):
+        _run(nautilus_file)
+    assert n_writes['write_shell_update'] == 20
+    with pytest.raises((OSError, KeyError, RuntimeError)):
+        Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {})
+    assert os.path.isfile(copy_file)
+    capsys.readouterr()
+
+    # The plots can be made from the copy
+    results_copy = Nautilus.restoreNautilusResults(nautilus_file, BOUNDS, FLAGS, {})
+    assert results_copy.ncall >= results.ncall
+    assert "so its last copy is used" in capsys.readouterr().out
+
+    # The run goes on from the copy to the same samples
+    results = _run(nautilus_file)
+    assert "the run goes on from its copy of 20" in capsys.readouterr().out
+    assert np.array_equal(results.samples, expected.samples)
+    assert np.array_equal(results.logwt, expected.logwt)
+
+
+
+def testCopiesOfTheCheckpoint(tmp_path, monkeypatch, capsys):
+    """ Check that the copy is only made again after some time, that a run without a readable copy is not
+        started again, that a locked checkpoint is not replaced, and that a run goes on without a copy.
+    """
+
+    pytest.importorskip('nautilus')
+
+    monkeypatch.setattr(Nautilus, 'logLikelihoodDynesty', gaussianLogLikelihood)
+    monkeypatch.setattr(Nautilus, 'N_EFFECTIVE', 500)
+    nautilus_file = str(tmp_path/'event_nautilus.h5')
+    copy_file = nautilus_file + Nautilus.CHECKPOINT_COPY_SUFFIX
+    args = (nautilus_file, None, BOUNDS, FLAGS, {})
+
+    copied = []
+    copyFile = Nautilus.shutil.copyfile
+
+    def keepCopies(source, target):
+        copied.append(source)
+        return copyFile(source, target)
+
+    monkeypatch.setattr(Nautilus.shutil, 'copyfile', keepCopies)
+    Nautilus.runNautilus(*args, n_live=100, seed=1, verbose=False)
+    assert copied == [nautilus_file]
+    assert Nautilus.h5py.is_hdf5(copy_file)
+
+    monkeypatch.setattr(Nautilus, 'CHECKPOINT_COPY_INTERVAL', 0.0)
+    os.remove(nautilus_file)
+    Nautilus.runNautilus(*args, n_live=100, seed=1, verbose=False)
+    assert len(copied) > 10
+
+    # The copy is not taken as another run
+    assert DynestyMetSim.selectRunFile(str(tmp_path/'event.dynesty'), str(tmp_path))[0] == nautilus_file
+
+    # Another process writes to the checkpoint
+    with open(nautilus_file, 'rb') as f:
+        checkpoint = f.read()
+    with patch.object(Nautilus, 'makeNautilusSampler', side_effect=BlockingIOError("locked")):
+        with pytest.raises(BlockingIOError):
+            Nautilus.runNautilus(*args, verbose=False)
+    with open(nautilus_file, 'rb') as f:
+        assert f.read() == checkpoint
+
+    # The error is given if there is no copy
+    os.truncate(nautilus_file, len(checkpoint)//2)
+    os.remove(copy_file)
+    with pytest.raises((OSError, KeyError, RuntimeError)):
+        Nautilus.runNautilus(*args, verbose=False)
+
+    # The run does not end if there is no space for the copy
+    os.remove(nautilus_file)
+    monkeypatch.setattr(Nautilus.shutil, 'copyfile', failToCopy)
+    assert Nautilus.runNautilus(*args, n_live=100, seed=1, verbose=False).ncall > 100
+    assert "could not be copied: No space" in capsys.readouterr().out
+    assert not os.path.isfile(copy_file)
+
+
+
+def failToCopy(source, target):
+    """ Fail as on a full disk. """
+
+    raise OSError("No space left on device")
+
+
+
 def slowLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
     """ Take 0.3 s for every sample, and make the file given as the observations at the start. """
 

@@ -126,7 +126,7 @@ The [fit window of the MetSim GUI](../Docs/MetSimGUI.md#starting-a-run-from-the-
 python -m wmpl.Dynesty.DynestyMetSim event_nautilus_1/event_fit_problem.json --fit_problem --cores 8 --nlive 2000
 ```
 
-The `_fit_problem.json` file is written by the GUI. It has the observed points, the priors and all settings of the simulation, so the run is the same on every computer. Only `--output_dir`, `--cores`, `--nlive`, `-new`, `-plot` and `-NoBackup` can be used with it. The same command resumes a run, and the run stops and saves its checkpoint if there is a file `run.stop` in its folder. At the start it is checked that the log-likelihood of the manual fit is the same as in the GUI.
+The `_fit_problem.json` file is written by the GUI. It has the observed points, the priors and all settings of the simulation, so the run is the same on every computer. Only `--output_dir`, `--cores`, `--nlive`, `-new`, `-plot` and `-NoBackup` can be used with it. The same command resumes a run, and the run stops and saves its checkpoint if there is a file `run.stop` in its folder. At the start it is checked that the log-likelihood of the manual fit is the same as in the GUI. The bands in the plots of these runs are made from 2000 samples, which are drawn in proportion to their weights, while the tables use all samples.
 
 ### Quick Fit
 The quick fit improves a manual fit saved by the MetSim GUI in seconds to a few minutes. It finds the most likely values of the parameters you choose, e.g. the mass and the speed, or one fragment while everything else stays fixed. It gives **no uncertainties**, so it does not replace the nested sampling, but it saves the work of the last small changes by hand and gives the nested sampling a good start. It needs neither nautilus nor dynesty.
@@ -353,7 +353,7 @@ Both samplers give the same parameters and evidence within the scatter between r
 * Runs which were started before this was added have no `"sampled uniformly"` in their `.priors.json` file. They can still be plotted and continued, but keep their old way of sampling and can have too narrow ranges in such a case. A note is printed, and it is best to repeat them with `-new`.
 * The plots, tables and the backup file are the same as for dynesty, except for the `_dynesty_runplot.png` which needs the live points of dynesty.
 * The plots of a run which is not finished are preliminary, and a note is added to the summary.
-* The checkpoint is written after every batch of simulations. If the computer is switched off while it is written, it can happen that the file cannot be read and a new run is needed, so copy it from time to time during very long runs.
+* The checkpoint is written after every batch of simulations. During the sampling it is changed in place, so it can be damaged if the computer is switched off or the disk is full. A copy of it is therefore saved about every 10 minutes in a file ending with `_nautilus.h5.copy`. If the checkpoint cannot be read, the run goes on from the copy and prints a note, and the samples are the same as without the interruption.
 
 ---
 

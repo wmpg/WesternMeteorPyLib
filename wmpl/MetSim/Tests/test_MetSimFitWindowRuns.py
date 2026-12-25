@@ -25,13 +25,15 @@ if PYQT5_MISSING is not None:
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QMessageBox
 
 from wmpl.Dynesty import FitRun
 from wmpl.Dynesty.FitProblem import loadFitProblem, simulationDifferences
 from wmpl.Dynesty.QuickFit import valuesRelativeToGround
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT, FAINT_START
 from wmpl.MetSim.FitWindow import COLUMN_MAX, COLUMN_MEDIAN, COLUMN_MIN, COLUMN_RANGE, COLUMN_RESULT, \
-    COLUMN_VALUE, RED_COLOR
+    COLUMN_VALUE, PRIOR_COLOR, RED_COLOR
 from wmpl.MetSim.GUI import MetSimGUI, changedConstants, copyConstants
 from wmpl.MetSim.Tests.ExampleGUI import qtApp
 from wmpl.MetSim.Tests.test_MetSimFitWindow import ENTRIES, candidateLines, chosenNames, fitPool, fitWindow, \
@@ -73,7 +75,42 @@ def startedRuns(monkeypatch):
 
 
 
-def finishRun(run_dir, result=None):
+def clickRunButton(button):
+    """ Click a button of the runs when it can be clicked again after the last click.
+
+    Arguments:
+        button: [QPushButton] The button.
+    """
+
+    waitUntil(button.isEnabled)
+    button.click()
+
+
+
+def answerQuestions(monkeypatch, answer):
+    """ Answer all questions of the windows.
+
+    Arguments:
+        monkeypatch: [object] Fixture with which the windows of the questions are replaced.
+        answer: [int] The answer, QMessageBox.Ok or QMessageBox.Cancel.
+
+    Return:
+        [list of tuple] The questions and their explanations, which are added when they are asked.
+    """
+
+    questions = []
+
+    def _answer(msg):
+        questions.append((msg.text(), msg.informativeText()))
+        return answer
+
+    monkeypatch.setattr(QMessageBox, 'exec_', _answer)
+
+    return questions
+
+
+
+def finishRun(run_dir, result=None, repeats_prior=()):
     """ Save the state of a run which has finished.
 
     Arguments:
@@ -82,15 +119,16 @@ def finishRun(run_dir, result=None):
     Keyword arguments:
         result: [dict] Best value, median, and lower and upper limit of the range by the name of the
             parameter. RUN_RESULT by default.
+        repeats_prior: [list of str] Parameters whose range repeats the prior. Empty by default.
     """
 
     summary = {}
     for name, values in (result or RUN_RESULT).items():
         summary[name] = dict(zip(('best', 'median', 'lower', 'upper'), values), \
-            at_limit=('max' if name == 'm_init' else None))
+            at_limit=('max' if name == 'm_init' else None), repeats_prior=(name in repeats_prior))
 
     FitRun.writeStatus(run_dir, dict(FitRun.readStatus(run_dir), state='finished', n_sims=1234, \
-        run_time=3720.0, result=summary))
+        sampling_time=3720.0, plot_time=480.0, result=summary))
 
 
 
@@ -118,7 +156,7 @@ def testRunHasTheProblemOfTheWindow(qtApp, tmp_path, startedRuns):
     gui.fit_stations_off.add(('len', ) + light_curves[0].key())
     gui.runSimulationGUI()
 
-    expected, _ = window.makeProblem(gui.const)
+    expected = window.makeProblem(gui.const)
     window.live_points_box.setValue(300)
     window.run_button.click()
 
@@ -137,6 +175,13 @@ def testRunHasTheProblemOfTheWindow(qtApp, tmp_path, startedRuns):
     for name in ('height_lum', 'absolute_magnitudes', 'time_lum', 'height_lag', 'length', 'time_lag'):
         assert np.array_equal(getattr(problem.obs, name), getattr(expected.obs, name)), name
     assert problem.obs.frame_rates == expected.obs.frame_rates
+
+    # The window says what is fitted
+    description = "It fits the light curve of XX0001, XX0002 and the lag of XX0002, above 78 km, with 300 " \
+        "live points. Typed ranges: Height (EF0) 85 to 89.5 km."
+    assert window.run_label.text().endswith("\n" + description)
+    assert window.runs_box.itemData(0, Qt.ToolTipRole) == description
+
     assert np.min(problem.obs.height_lum) >= 78000.0
     assert set(problem.obs.stations_lag) == set(['XX0002'])
 
@@ -172,12 +217,13 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
 
     window.run_button.click()
     run_dir = window.selectedRun()
-    assert window.runs_box.currentText() == "Run 1: v_init, m_init"
+    assert window.runs_box.currentText().startswith("Run 1, 20")
+    assert window.runs_box.currentText().endswith(": v_init, m_init")
     assert (window.stop_run_button.text(), window.show_run_button.isEnabled()) == ("Resume", False)
 
     finishRun(run_dir)
     window.updateRuns()
-    assert window.run_label.text().startswith("Finished (1:02 h, 1234 simulations)")
+    assert window.run_label.text().startswith("Finished (1234 simulations in 1:02 h, 1:10 h with the plots)")
     assert not window.stop_run_button.isEnabled()
 
     # The run can be shown while other parameters are chosen
@@ -191,8 +237,15 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
         ["2.020e-05", "2.010e-05", "1.900e-05 to 2.120e-05"]
     assert rows['m_init'].foreground(COLUMN_RANGE).color() == QColor(RED_COLOR)
     assert "highest value" in rows['m_init'].toolTip(COLUMN_RANGE)
+
+    # The limits of the run are the ones which were in the table
+    for name, note in (('m_init', ""), ('v_init', " (+/-3 sigma of a normal prior)")):
+        assert rows[name].toolTip(COLUMN_RANGE).endswith("The run allowed {:s} to {:s} {:s}{:s}".format( \
+            rows[name].text(COLUMN_MIN), rows[name].text(COLUMN_MAX), window.parameters[name].unit_name, \
+            note))
     assert "reach a limit" in window.message_label.text()
     assert "other values" not in window.message_label.text()
+    assert "other points" not in window.message_label.text()
 
     # The speed is relative to the ground, as in the GUI
     result = window.fit_result
@@ -204,7 +257,7 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
     # The GUI is not changed yet, and no run can be started from the result
     assert candidateLines(gui) == 3
     assert gui.simulation_results is sim_start
-    window.run_button.click()
+    clickRunButton(window.run_button)
     assert "Click Accept" in window.message_label.text()
     assert len(startedRuns) == 1
 
@@ -262,6 +315,252 @@ def testRunFromOtherValues(fitWindow, startedRuns):
 
 
 
+@pytest.mark.parametrize('change', ['points', 'stations', 'trajectory'])
+def testRunOfOtherPoints(fitWindow, startedRuns, monkeypatch, change):
+    """ Check that it is said when a run is shown and accepted that it has fitted other points or stations
+        than the ones which are in the GUI now, or that it is a run of another trajectory in the same folder.
+    """
+
+    window, gui = fitWindow, fitWindow.gui
+    light_curves, lengths = gui.visiblePoints()
+
+    # Fit only the lag above a height
+    window.lum_checkbox.setChecked(False)
+    window.height_boxes[0][1].setText("80")
+    window.run_button.click()
+    finishRun(window.selectedRun(), result={name: RUN_RESULT[name] for name in ('v_init', 'm_init', \
+        'noise_lag')})
+    window.updateRuns()
+
+    # Changes of what was not fitted do not matter
+    gui.fit_stations_off.add(('lum', ) + light_curves[0].key())
+    lengths[0].len_data[lengths[0].height_data < 80000.0] += 100.0
+    window.height_boxes[0][1].setText("")
+    questions = answerQuestions(monkeypatch, QMessageBox.Cancel)
+    window.show_run_button.click()
+    assert "other points" not in window.message_label.text()
+    window.accept_button.click()
+    assert (questions, len(gui.history)) == ([], 2)
+    window.revert_button.click()
+
+    if change == 'points':
+        lengths[0].len_data[0] += 5.0
+        expected = "Points of the lag"
+    elif change == 'stations':
+        gui.fit_stations_off.add(('len', ) + lengths[1].key())
+        gui.fitStationsChanged()
+        expected = "Stations of the lag (fitted: XX0001, XX0002)"
+    else:
+        gui.traj.rbeg_ele += 50.0
+        expected = "Trajectory (fitted: event_trajectory.pickle)"
+
+    window.show_run_button.click()
+    assert "The run has fitted other points than the ones in the GUI: {:s}.".format(expected) \
+        in window.message_label.text()
+
+    # The result is only accepted after a question
+    sim_now, sim_run = gui.simulation_results, window.candidate_sim
+    window.accept_button.click()
+    assert gui.simulation_results is sim_now
+    assert "fitted something else" in questions[0][0]
+    assert questions[0][1].startswith("Different: {:s}.".format(expected))
+
+    questions = answerQuestions(monkeypatch, QMessageBox.Ok)
+    window.accept_button.click()
+    assert len(questions) == 1
+    assert not simulationDifferences(gui.simulation_results, sim_run)
+
+
+
+def testRunsWithTheSameParameters(fitWindow, startedRuns):
+    """ Check that runs of the same parameters are distinguished by what they fit. """
+
+    window = fitWindow
+    descriptions = []
+    for lum_fitted, highest, mass_range in ((True, "", None), (False, "90", None), (True, "", "1e-4")):
+
+        window.lum_checkbox.setChecked(lum_fitted)
+        window.height_boxes[1][1].setText(highest)
+        if mass_range is not None:
+            window.parameters['m_init'].item.setText(COLUMN_MAX, mass_range)
+        clickRunButton(window.run_button)
+        descriptions.append(window.run_label.text().split("\n")[-1])
+
+    stations = "of XX0001, XX0002"
+    light_curve_and_lag = "It fits the light curve {:s} and the lag {:s}, at all heights, with 2000 live " \
+        "points.".format(stations, stations)
+    assert descriptions == [light_curve_and_lag, "It fits the lag {:s}, below 90 km, with 2000 live " \
+        "points.".format(stations), "{:s} Typed ranges: Mass 6.000e-06 to 1e-4 kg.".format( \
+        light_curve_and_lag)]
+    assert [window.runs_box.itemData(i, Qt.ToolTipRole) for i in range(3)] == descriptions
+
+    # The description of the chosen run is shown
+    window.runs_box.setCurrentIndex(1)
+    assert window.run_label.text().endswith(descriptions[1])
+
+
+
+def testRangeWhichRepeatsThePrior(fitWindow, startedRuns):
+    """ Check that a range which was already known before the fit does not look like a measurement. """
+
+    window = fitWindow
+    window.run_button.click()
+    finishRun(window.selectedRun(), repeats_prior=['v_init', 'm_init'])
+    window.updateRuns()
+    window.show_run_button.click()
+
+    # The explanation of a limit is not shown together with this one
+    for name in ('v_init', 'm_init'):
+        item = window.parameters[name].item
+        assert item.text(COLUMN_RANGE).endswith(" (prior)")
+        assert item.foreground(COLUMN_RANGE).color() == QColor(PRIOR_COLOR)
+        assert item.foreground(COLUMN_MEDIAN).color() == QColor(PRIOR_COLOR)
+        assert item.toolTip(COLUMN_RANGE).startswith("The range is about as wide as 95% of what was allowed")
+        assert "The run allowed " in item.toolTip(COLUMN_RANGE)
+        assert "does not limit" not in item.toolTip(COLUMN_RANGE)
+
+    assert "The ranges with (prior) are" in window.message_label.text()
+    assert "red ranges" not in window.message_label.text()
+    assert "the zenith angle have normal priors" in window.run_button.toolTip()
+
+
+
+def testRangesBelongToTheAcceptedSolution(fitWindow, startedRuns):
+    """ Check that the medians and the ranges are only shown while the GUI has the accepted solution. """
+
+    window, gui = fitWindow, fitWindow.gui
+    window.run_button.click()
+    finishRun(window.selectedRun())
+    window.updateRuns()
+    window.show_run_button.click()
+    window.accept_button.click()
+    accepted = gui.solution
+    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
+
+    # Change another parameter by hand
+    gui.inputRho.setText("2000")
+    gui.runSimulationGUI()
+    item = window.parameters['m_init'].item
+    assert [item.text(column) for column in (COLUMN_RESULT, COLUMN_MEDIAN, COLUMN_RANGE)] == ["", "", ""]
+    assert window.tree.isColumnHidden(COLUMN_MEDIAN) and window.tree.isColumnHidden(COLUMN_RANGE)
+    assert "ranges of the run are hidden" in window.message_label.text()
+
+    # They come back with the solution
+    gui.restoreSolution(accepted)
+    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
+    assert not window.tree.isColumnHidden(COLUMN_RANGE)
+    assert "hidden" not in window.message_label.text()
+
+
+
+def testDoubleClickStartsOneRun(fitWindow, startedRuns):
+    """ Check that only one run is started by a double click, and that the button can be used again. """
+
+    window = fitWindow
+    window.gui.show()
+    n_clicks = []
+    window.run_button.clicked.connect(lambda checked: n_clicks.append(1))
+
+    QTest.mouseDClick(window.run_button, Qt.LeftButton)
+    QTest.mouseClick(window.run_button, Qt.LeftButton)
+    assert (len(n_clicks), len(startedRuns)) == (1, 1)
+    assert not (window.run_button.isEnabled() or window.stop_run_button.isEnabled())
+
+    # The state of the runs is updated in the meantime
+    window.updateRuns()
+    assert not window.run_button.isEnabled()
+
+    clickRunButton(window.run_button)
+    assert len(startedRuns) == 2
+
+
+
+def testSameRunIsNotStartedTwice(fitWindow, startedRuns, monkeypatch):
+    """ Check that there is a question if a run with the same problem is still running. """
+
+    window = fitWindow
+    questions = answerQuestions(monkeypatch, QMessageBox.Cancel)
+    window.run_button.click()
+    run_dir = window.selectedRun()
+    FitRun.writeStatus(run_dir, dict(FitRun.readStatus(run_dir), state='starting', n_processes=1))
+
+    window.live_points_box.setValue(500)
+    clickRunButton(window.run_button)
+    assert (len(startedRuns), len(window.runs)) == (1, 1)
+    assert questions[0][0].startswith("Run 1 with the same parameters, ranges and points")
+
+    # Another problem is started without a question, and the same one if the user wants it
+    window.lag_checkbox.setChecked(False)
+    clickRunButton(window.run_button)
+    assert (len(startedRuns), len(questions)) == (2, 1)
+
+    window.lag_checkbox.setChecked(True)
+    questions = answerQuestions(monkeypatch, QMessageBox.Ok)
+    clickRunButton(window.run_button)
+    assert (len(startedRuns), len(questions)) == (3, 1)
+
+
+
+def testRunDoesNotReplaceAFit(fitWindow, startedRuns, monkeypatch):
+    """ Check that there is a question before the result of a run replaces a fit which was not accepted, but
+        not before it replaces the result of another run.
+    """
+
+    window = fitWindow
+    window.run_button.click()
+    finishRun(window.selectedRun())
+    runFit(window)
+    window.updateRuns()
+    sim_fit = window.candidate_sim
+
+    questions = answerQuestions(monkeypatch, QMessageBox.Cancel)
+    window.show_run_button.click()
+    assert "was not accepted yet" in questions[0][0]
+    assert window.candidate_sim is sim_fit
+    assert window.fit_result.posterior is None
+
+    questions = answerQuestions(monkeypatch, QMessageBox.Ok)
+    window.show_run_button.click()
+    assert window.fit_result.posterior is not None
+    window.show_run_button.click()
+    assert len(questions) == 1
+
+
+
+def testRunLowersTheKillSettings(qtApp, tmp_path, startedRuns, monkeypatch):
+    """ Check that a run is started with a lower h_kill if the one of the GUI is too high, that this is said,
+        and that the lower value is taken into the GUI together with the best solution, as after a quick fit.
+    """
+
+    gui, window = openFit(str(tmp_path), start=dict(FAINT_START, h_kill=74000.0))
+    questions = answerQuestions(monkeypatch, QMessageBox.Cancel)
+
+    window.run_button.click()
+    assert len(startedRuns) == 1, window.message_label.text()
+    assert "The run has lowered h_kill from 74.0 to " in window.message_label.text()
+    assert gui.const.h_kill == 74000.0
+
+    finishRun(window.selectedRun())
+    window.updateRuns()
+    window.show_run_button.click()
+    h_kill = window.fit_result.problem.obs.h_kill
+    assert h_kill < 74000.0
+    assert "The run has lowered h_kill from 74.0 to " in window.message_label.text()
+    assert "other values" not in window.message_label.text()
+
+    # The same settings are used after a quick fit
+    window.accept_button.click()
+    assert questions == []
+    assert gui.const.h_kill == h_kill
+    assert gui.history[-1].changed == "Nautilus run of v_init, m_init with a lower h_kill"
+    assert "with a lower h_kill" in window.message_label.text()
+
+    window.revert_button.click()
+    assert gui.const.h_kill == 74000.0
+    gui.close()
+
+
+
 def testTwoRunsOfOneEvent(fitWindow, startedRuns, monkeypatch):
     """ Check that the second run has its own folder, that the first one is not changed, and that both can be
         chosen.
@@ -275,15 +574,16 @@ def testTwoRunsOfOneEvent(fitWindow, startedRuns, monkeypatch):
 
     window.mass_speed_button.click()
     tick(window, 'v_init', chosen=False)
-    window.run_button.click()
+    clickRunButton(window.run_button)
     assert [os.path.basename(path) for path, _ in startedRuns] == ["event_nautilus_1", "event_nautilus_2"]
     assert {name: os.path.getmtime(os.path.join(run_dir, name)) for name in os.listdir(run_dir)} == files
 
     # The new run is chosen
-    assert window.runs_box.currentText() == "Run 2: m_init"
+    assert window.runs_box.currentText().startswith("Run 2, 20")
+    assert window.runs_box.currentText().endswith(": m_init")
     assert "Finished" not in window.run_label.text()
     window.runs_box.setCurrentIndex(0)
-    assert window.runs_box.currentText() == "Run 1: v_init, m_init"
+    assert window.selectedRun() == run_dir
     assert "Finished" in window.run_label.text()
 
     # The choice is kept when the runs are updated, also if the folder cannot be read for some time
@@ -309,7 +609,7 @@ def testRunWithoutThePackages(fitWindow, monkeypatch):
         'no_module_h5py', 'numpy': 'numpy'})
 
     window.run_button.click()
-    assert "pip install nautilus-sampler h5py" in window.message_label.text()
+    assert "pip install --upgrade nautilus-sampler h5py" in window.message_label.text()
     assert RED_COLOR in window.message_label.styleSheet()
     assert window.runs == {}
 
@@ -332,7 +632,7 @@ def testRunWhichCannotBeStarted(fitWindow, monkeypatch):
 
     window.parameters['v_init'].item.setText(COLUMN_MAX, "")
     monkeypatch.setattr(FitRun.os, 'mkdir', failToRead)
-    window.run_button.click()
+    clickRunButton(window.run_button)
     assert "no access" in window.message_label.text()
     assert window.runs == {}
 
@@ -378,10 +678,10 @@ def testStopResumeAndReopen(qtApp, tmp_path):
         waitUntil(isRunning)
         window.updateRuns()
         assert window.run_label.text().startswith("Running (2 processes")
-        assert (window.stop_run_button.text(), window.stop_run_button.isEnabled()) == ("Stop", True)
+        assert window.stop_run_button.text() == "Stop"
 
         # Stop it, which is only possible once
-        window.stop_run_button.click()
+        clickRunButton(window.stop_run_button)
         assert window.run_label.text().startswith("Stopping")
         assert not window.stop_run_button.isEnabled()
         waitUntil(lambda: window.run_status['state'] == 'stopped')
@@ -392,8 +692,11 @@ def testStopResumeAndReopen(qtApp, tmp_path):
 
         # Resume it with another number of processes
         window.cores_box.setValue(1)
-        window.stop_run_button.click()
-        assert window.run_label.text() == "Starting..."
+        clickRunButton(window.stop_run_button)
+        assert window.run_label.text().startswith("Starting...")
+
+        # A double click does not stop it again
+        assert (window.stop_run_button.text(), window.stop_run_button.isEnabled()) == ("Stop", False)
         waitUntil(isRunning)
         window.updateRuns()
         assert window.run_label.text().startswith("Running (1 process,")
@@ -430,6 +733,7 @@ def testFailedRunIsShown(fitWindow):
     waitUntil(lambda: window.run_status['state'] == 'failed')
     assert window.run_label.text().startswith("Failed: ")
     assert RED_COLOR in window.run_label.styleSheet()
-    assert (window.stop_run_button.text(), window.stop_run_button.isEnabled()) == ("Resume", True)
+    assert window.stop_run_button.text() == "Resume"
+    waitUntil(window.stop_run_button.isEnabled)
     assert not window.show_run_button.isEnabled()
     assert window.run_processes[run_dir].wait(timeout=30) == 1

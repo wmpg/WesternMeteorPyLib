@@ -5,6 +5,8 @@ through which the GUI follows, stops and finds it.
 
 from __future__ import print_function, division, absolute_import
 
+import copy
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -14,15 +16,17 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
 
 import wmpl
 from wmpl.Dynesty.FitPriors import FitPriorsError
-from wmpl.Dynesty.FitProblem import checkSameSimulation, loadFitProblem, saveFitProblem
+from wmpl.Dynesty.FitProblem import checkSameSimulation, fitProblemText, loadFitProblem, saveFitProblem
 from wmpl.Dynesty.QuickFit import QuickFitResult, QuickFitRun, compareWithObservations, dataProblem, \
-    loweredSettings, lowerKillSettings, startProblem, valuesRelativeToGround
+    lowerKillSettings, loweredNote, startProblem, valuesRelativeToGround
+from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE
 from wmpl.MetSim.GUI import saveConstants
 from wmpl.MetSim.MetSimErosion import Constants
 from wmpl.Utils.OSTools import jsonValues, lockFileProcess, startIndependentProcess, unlockFileProcess, \
@@ -32,15 +36,16 @@ from wmpl.Utils.OSTools import jsonValues, lockFileProcess, startIndependentProc
 # Modules which are needed for a run by the names of their packages
 RUN_PACKAGES = {'nautilus-sampler': 'nautilus', 'h5py': 'h5py', 'dynesty': 'dynesty'}
 
+# Oldest versions with which a run works, as older ones cannot be interrupted or have another pool
+MIN_VERSIONS = {'nautilus-sampler': (1, 0, 4)}
+
 # Text between the name of the event and the number of the run in the name of the folder
 RUN_DIR_LABEL = '_nautilus_'
 
-# Ends of the names of the input files, which begin with the name of the event
-PROBLEM_SUFFIX = '_fit_problem.json'
+# End of the name of the manual fit from which a run was started, which begins with the name of the event
 MANUAL_FIT_SUFFIX = '_manual_fit.json'
 
-# Names of the other files with which a run is controlled
-STATUS_FILE = 'run_status.json'
+# Names of the files with which a run is controlled, besides the problem and the state
 OUTPUT_FILE = 'run_output.txt'
 COMMAND_FILE = 'command.txt'
 LOCK_FILE = 'run.lock'
@@ -55,20 +60,64 @@ START_TIMEOUT = 120.0
 # Time after which a run on another computer has ended if it did not report its state (s)
 OTHER_COMPUTER_TIMEOUT = 1800.0
 
+# Time between two saves of the state while the plots are made (s)
+PLOT_STATUS_INTERVAL = 60.0
+
+# Largest number of samples which are simulated again for the uncertainty bands
+N_BAND_SAMPLES = 2000
+
 # Distance of the 95% range from a limit of a uniform prior, relative to the width of the prior, below which
-#   the data do not limit the parameter there. It is 0.025 for a parameter without any effect
+#   the data do not limit the parameter there, which is 0.025 for a parameter without any effect
 PRIOR_LIMIT_DISTANCE = 0.03
+
+# Width of the 95% range relative to the one of the prior from which on it only repeats the prior
+PRIOR_WIDTH_RATIO = 0.8
+
+# Half of the 95% range of a normal distribution (sigma)
+NORMAL_95_RANGE = 1.96
 
 
 
 def missingPackages():
-    """ Find the optional packages which are needed for a run but not installed, without importing them.
+    """ Find the optional packages which are needed for a run but not installed or too old, without importing
+        them.
 
     Return:
         [list of str] Names of the packages.
     """
 
-    return [package for package, module in RUN_PACKAGES.items() if importlib.util.find_spec(module) is None]
+    missing = []
+    for package, module in RUN_PACKAGES.items():
+
+        if importlib.util.find_spec(module) is None:
+            missing.append(package)
+            continue
+
+        # Take a package without a version as new enough
+        try:
+            version = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+
+        if tuple([int(number) for number in re.findall(r"\d+", version)[:3]]) < MIN_VERSIONS.get(package, ()):
+            missing.append(package)
+
+    return missing
+
+
+
+def packagesMessage(missing):
+    """ Describe how the missing packages are installed.
+
+    Arguments:
+        missing: [list of str] Names of the packages, see missingPackages.
+
+    Return:
+        [str] The description.
+    """
+
+    return "A run needs packages which are not installed or too old. Install them with:\n" \
+        "pip install --upgrade {:s}".format(" ".join(missing))
 
 
 
@@ -147,21 +196,18 @@ def runCommand(run_dir, n_processes, n_live):
 
 
 
-def saveRun(problem, const, sim_results, traj_path, n_processes, n_live):
-    """ Check a problem and save the input files of a run in a new folder next to the event.
+def prepareRun(problem, sim_results):
+    """ Check that a problem starts from the solution in the GUI and can be sampled. The settings h_kill and
+        v_kill are lowered as in the quick fit if they end the simulation too early.
 
     Arguments:
         problem: [FitProblem object] The problem.
-        const: [Constants object] Constants of the manual fit, relative to the ground.
         sim_results: [SimulationResults object] Simulation of the manual fit in the GUI.
-        traj_path: [str] Path to the trajectory file of the event.
-        n_processes: [int] Number of simulations at the same time.
-        n_live: [int] Number of live points.
 
     Return:
-        run_dir, note: [tuple of str] Path to the folder, and a description of a possible problem of the
-            observations, which is empty if there is none. An error with a description is raised if the run
-            cannot be started.
+        problem, note: [tuple] The problem of the run (FitProblem), and what the user has to know about it,
+            which is empty if there is nothing. An error with a description is raised if the run cannot be
+            started.
     """
 
     different = checkSameSimulation(problem, sim_results)
@@ -169,17 +215,66 @@ def saveRun(problem, const, sim_results, traj_path, n_processes, n_live):
         raise FitPriorsError("The run was not started, as it does not simulate the same meteor as the GUI. " \
             "These are different: {:s}".format(", ".join(different)))
 
-    # All samples of the run have to be compared with all points
-    comparison = compareWithObservations(problem, {})
-    if not np.isfinite(comparison['log_likelihood']):
-        raise FitPriorsError("The run was not started, as the solution in the GUI cannot be compared with " \
-            "all points. {:s} Improve it first with Fit.".format(startProblem(comparison)))
+    # Lower the settings only as much as the solution needs it
+    run = QuickFitRun(problem)
+    sample = run.simulateStart()
+    if np.isfinite(sample.log_likelihood):
+        sample = run.adjustKill(sample)
 
-    lowered = lowerKillSettings(problem, problem, comparison)
-    if lowered:
-        raise FitPriorsError("The run was not started, as the simulation ends close to the last point, so " \
-            "solutions which end a bit earlier would be left out. Change {:s} in the GUI and start the run " \
-            "again.".format(loweredSettings(lowered)))
+    # All samples of the run have to be compared with all points
+    if not np.isfinite(sample.log_likelihood):
+        raise FitPriorsError("The run was not started, as the solution in the GUI cannot be compared with " \
+            "all points. {:s} Improve it first with Fit.".format(startProblem(sample.comparison)))
+
+    problem = copy.copy(run.problem)
+    problem.start_log_likelihood = float(problem.logLikelihood())
+
+    note = " {:s}".format(loweredNote("run", run.lowered)) if run.lowered else ""
+
+    return problem, note + dataProblem(problem, sample.comparison)
+
+
+
+def sameRuns(problem, traj_path):
+    """ Find the runs which are simulating the same problem now.
+
+    Arguments:
+        problem: [FitProblem object] The problem made by prepareRun.
+        traj_path: [str] Path to the trajectory file of the event.
+
+    Return:
+        [list of int] Numbers of the runs.
+    """
+
+    text = fitProblemText(problem)
+
+    numbers = []
+    for number, run_dir in findRuns(traj_path).items():
+        if currentStatus(run_dir)['state'] in ('starting', 'running'):
+            with open(problemPath(run_dir)) as f:
+                if f.read() == text:
+                    numbers.append(number)
+
+    return numbers
+
+
+
+def saveRun(problem, const, traj_path, n_processes, n_live, description=""):
+    """ Save the input files of a run in a new folder next to the event.
+
+    Arguments:
+        problem: [FitProblem object] The problem made by prepareRun.
+        const: [Constants object] Constants of the manual fit, relative to the ground.
+        traj_path: [str] Path to the trajectory file of the event.
+        n_processes: [int] Number of simulations at the same time.
+        n_live: [int] Number of live points.
+
+    Keyword arguments:
+        description: [str] What the run fits, which is shown in the GUI. Empty string by default.
+
+    Return:
+        [str] Path to the folder.
+    """
 
     # Make a new folder, also if another window makes one at the same time
     event_dir, event_name = os.path.dirname(os.path.abspath(traj_path)), eventName(traj_path)
@@ -192,7 +287,6 @@ def saveRun(problem, const, sim_results, traj_path, n_processes, n_live):
         except FileExistsError:
             number += 1
 
-    problem.start_log_likelihood = float(problem.logLikelihood())
     saveFitProblem(problem, os.path.join(run_dir, event_name + PROBLEM_SUFFIX))
     saveConstants(const, run_dir, event_name + MANUAL_FIT_SUFFIX)
 
@@ -206,13 +300,14 @@ def saveRun(problem, const, sim_results, traj_path, n_processes, n_live):
     command = runCommand(run_dir, n_processes, n_live)
     command_text = subprocess.list2cmdline(command) if sys.platform == 'win32' else \
         " ".join([shlex.quote(arg) for arg in command])
-    with open(os.path.join(run_dir, COMMAND_FILE), 'w') as f:
+    with open(os.path.join(run_dir, COMMAND_FILE), 'w', encoding='utf-8') as f:
         f.write("# This command starts the run, resumes it if it was stopped, and makes the plots again if " \
             "it has finished.\n# Use it in the folder {:s}\n{:s}\n".format(packageRoot(), command_text))
 
-    writeStatus(run_dir, {'state': 'stopped', 'fit_params': fittedNames(problem), 'n_live': n_live})
+    writeStatus(run_dir, {'state': 'stopped', 'fit_params': fittedNames(problem), 'n_live': n_live, \
+        'created': time.time(), 'description': description})
 
-    return run_dir, dataProblem(problem, comparison)
+    return run_dir
 
 
 
@@ -406,7 +501,8 @@ def currentStatus(run_dir, process=None):
         status['message'] = (lastOutputLines(run_dir) or ["It has not printed anything."])[-1]
     else:
         status['state'] = 'stopped'
-        status['message'] = "It ended unexpectedly, e.g. as the computer was turned off."
+        status['message'] = "It ended unexpectedly, e.g. as the computer was turned off or the disk was " \
+            "full."
 
     return status
 
@@ -437,6 +533,25 @@ def lastOutputLines(run_dir, n_bytes=2000):
 
 
 
+def describeRun(number, status):
+    """ Name a run in the list of all runs of an event.
+
+    Arguments:
+        number: [int] Number of the run.
+        status: [dict] See readStatus.
+
+    Return:
+        [str] Number, start and fitted parameters.
+    """
+
+    created = ""
+    if 'created' in status:
+        created = time.strftime(", %Y-%m-%d %H:%M", time.localtime(status['created']))
+
+    return "Run {:d}{:s}: {:s}".format(number, created, ", ".join(status.get('fit_params', [])))
+
+
+
 def describeStatus(status):
     """ Describe the state and the progress of a run.
 
@@ -448,8 +563,9 @@ def describeStatus(status):
     """
 
     state = status['state']
-    run_time = "{:d}:{:02d} h".format(*divmod(int(status.get('run_time', 0.0)/60), 60))
-    n_sims = "{:d} simulations".format(status.get('n_sims', 0))
+    sampling_time, total_time = ["{:d}:{:02d} h".format(*divmod(int(seconds/60), 60)) for seconds in \
+        (status.get('sampling_time', 0.0), status.get('sampling_time', 0.0) + status.get('plot_time', 0.0))]
+    samples = "{:d} simulations in {:s}".format(status.get('n_sims', 0), sampling_time)
 
     progress = ""
     if 'result' in status:
@@ -468,19 +584,20 @@ def describeStatus(status):
         text = "Stopping, which can take a few minutes" if status['stopping'] else "Running"
         n_processes = "{:d} process{:s}".format(status['n_processes'], \
             "" if status['n_processes'] == 1 else "es")
-        return "{:s} ({:s}, {:s}, {:s}). {:s}".format(text, n_processes, run_time, n_sims, progress)
+        return "{:s} ({:s}, {:s}). {:s}".format(text, n_processes, samples, progress)
 
     if state == 'plotting':
-        return "Finished ({:s}, {:s}). The plots and the tables are being made, which takes a while. " \
-            "{:s}".format(run_time, n_sims, status['message'])
+        return "Finished ({:s}). The plots and the tables are being made, which takes a while. " \
+            "{:s}".format(samples, status['message'])
 
     if state == 'finished':
-        return "Finished ({:s}, {:s}). {:s}".format(run_time, n_sims, status.get('message', ""))
+        return "Finished ({:s}, {:s} with the plots). {:s}".format(samples, total_time, \
+            status.get('message', ""))
 
     if state == 'stopped':
         if not status.get('n_sims'):
             return "Not running. {:s}".format(status.get('message', ""))
-        return "Stopped ({:s}, {:s}). {:s} {:s}".format(run_time, n_sims, status.get('message', ""), progress)
+        return "Stopped ({:s}). {:s} {:s}".format(samples, status.get('message', ""), progress)
 
     if state == 'failed':
         return "Failed: {:s} See {:s} in the folder of the run.".format(status.get('message', ""), \
@@ -506,9 +623,14 @@ class RunStatus(object):
         self.values = readStatus(run_dir)
         self.values.pop('result', None)
         self.values.update({'n_processes': n_processes, 'n_eff_needed': n_eff_needed, 'pid': os.getpid()})
+        self.values.setdefault('state', 'starting')
 
-        self.run_time_before = self.values.get('run_time', 0.0)
-        self.time_start = time.time()
+        # Time until which the times of the sampling and of the plots were counted
+        self.time_counted = time.time()
+
+        # Thread which saves the state during the plots, and the event which ends it
+        self.plot_thread = None
+        self.plots_ended = threading.Event()
 
 
 
@@ -529,8 +651,19 @@ class RunStatus(object):
             **values: Other values which are kept until they are changed.
         """
 
-        self.values.update(values, state=state, message=message, \
-            run_time=self.run_time_before + time.time() - self.time_start)
+        # Do not let the state of the plots replace this one
+        if (state != 'plotting') and (self.plot_thread is not None):
+            self.plots_ended.set()
+            self.plot_thread.join()
+            self.plot_thread = None
+
+        # Count the time since the last update for what the run was doing
+        time_now = time.time()
+        time_name = 'plot_time' if self.values['state'] == 'plotting' else 'sampling_time'
+        self.values[time_name] = self.values.get(time_name, 0.0) + time_now - self.time_counted
+        self.time_counted = time_now
+
+        self.values.update(values, state=state, message=message)
         writeStatus(self.run_dir, self.values)
 
 
@@ -567,6 +700,19 @@ class RunStatus(object):
         self.update('plotting', n_sims=int(results.ncall), \
             result=summarizeResults(results, bounds, flags_dict))
 
+        # Save the state regularly, as another computer only sees from it that the run goes on
+        self.plots_ended.clear()
+        self.plot_thread = threading.Thread(target=self.keepUpdated, daemon=True)
+        self.plot_thread.start()
+
+
+
+    def keepUpdated(self):
+        """ Save the state again and again until the plots are made. """
+
+        while not self.plots_ended.wait(PLOT_STATUS_INTERVAL):
+            self.update('plotting')
+
 
 
     def removeStopFile(self):
@@ -590,6 +736,8 @@ def summarizeResults(results, bounds, flags_dict):
             - best: [float] Value of the sample with the highest likelihood.
             - median, lower, upper: [float] Median and limits of the 95% range.
             - at_limit: [str] 'min' or 'max' if the range reaches this limit of a uniform prior, or None.
+            - repeats_prior: [bool] True if the range is about as wide as the 95% range of the prior, so the
+                data say nothing new about the parameter.
     """
 
     # Import it here, as dynesty is an optional package
@@ -604,9 +752,14 @@ def summarizeResults(results, bounds, flags_dict):
         lower, median, upper = quantile(results.samples[:, i], [0.025, 0.5, 0.975], weights=weights)
         values = {'best': best_sample[i], 'median': median, 'lower': lower, 'upper': upper}
 
-        # Compare the range with the limits on the scale of the prior
+        # Compare the range with the prior on its scale, whose bounds are sigma and the mean if it is normal
         at_limit = None
-        if ('norm' not in flags) and ('invgamma' not in flags):
+        prior_width = np.inf
+        if 'norm' in flags:
+            prior_width = 2*NORMAL_95_RANGE*bounds[i][0]
+
+        elif 'invgamma' not in flags:
+            prior_width = 0.95*(bounds[i][1] - bounds[i][0])
             distance = PRIOR_LIMIT_DISTANCE*(bounds[i][1] - bounds[i][0])
             if lower < bounds[i][0] + distance:
                 at_limit = 'min'
@@ -615,6 +768,7 @@ def summarizeResults(results, bounds, flags_dict):
 
         summary[name] = {key: float(10**value if 'log' in flags else value) for key, value in values.items()}
         summary[name]['at_limit'] = at_limit
+        summary[name]['repeats_prior'] = bool(upper - lower > PRIOR_WIDTH_RATIO*prior_width)
 
     return summary
 
@@ -648,8 +802,19 @@ def loadRunResult(run_dir):
             **{name: summary[name][key]}), Constants())[name] for key in ('median', 'lower', 'upper')])
 
     limits = QuickFitRun(problem).result('finished').limits
-    at_limit = {name: summary[name]['at_limit'] for name in names if summary[name]['at_limit']}
+    repeats_prior = [name for name in names if summary[name]['repeats_prior']]
+    at_limit = {name: summary[name]['at_limit'] for name in names if summary[name]['at_limit'] \
+        and (name not in repeats_prior)}
     values_all = {name: summary[name]['best'] for name in summary}
 
-    return QuickFitResult('finished', "", values_all, compareWithObservations(problem, {}), best, \
-        status['n_sims'], limits, at_limit, True, problem, {}, posterior=posterior)
+    # The best solution can end earlier than the start, for which the settings were checked
+    message = ""
+    too_high = lowerKillSettings(problem, problem, best)
+    if too_high:
+        message = "The best solution ends close to the last point because of {:s}, so solutions which end " \
+            "a bit earlier were left out. Accept it and start another run, which lowers this.".format( \
+            " and ".join(too_high))
+
+    return QuickFitResult('finished', message, values_all, compareWithObservations(problem, {}), best, \
+        status['n_sims'], limits, at_limit, True, problem, problem.lowered, posterior=posterior, \
+        repeats_prior=repeats_prior)
