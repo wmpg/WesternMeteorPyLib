@@ -14,6 +14,7 @@ import signal
 import time
 import numpy as np
 
+from wmpl.Trajectory.CorrelateDB import getTrajVersion
 from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MARGIN, LONG_PASS_MAX_GAP, boundToEarth, \
     isLongPass, loadTriedCandidates, observationSpan, queuedObjects, saveTriedCandidates, spansClose
 from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajectory, moveStateVector
@@ -627,43 +628,45 @@ class TrajectoryCorrelator(object):
 
 
 
-    def _getRejectedRebuildObs(self, traj_id):
+    def _getRejectedRebuildObs(self, traj_reduced):
         """ Return observations previously recorded as unable to extend the given trajectory.
 
         Arguments:
-            traj_id: [str] Trajectory ID.
+            traj_reduced: [TrajectoryReduced object] The trajectory.
 
         Return:
             [set] Rejected observation IDs.
         """
 
+        traj_id, traj_version = getattr(traj_reduced, 'traj_id', None), getTrajVersion(traj_reduced)
         if traj_id is None:
             return set()
 
-        rejected = set(self.rejected_rebuild_obs.get(traj_id, set()))
+        rejected = set(self.rejected_rebuild_obs.get((traj_id, traj_version), set()))
         traj_db = getattr(self.dh, 'trajectory_db', None)
         if (traj_db is not None) and hasattr(traj_db, 'getRejectedObs'):
-            rejected |= traj_db.getRejectedObs(traj_id)
+            rejected |= traj_db.getRejectedObs(traj_id, traj_version=traj_version)
         return rejected
 
 
 
-    def _addRejectedRebuildObs(self, traj_id, obs_ids):
+    def _addRejectedRebuildObs(self, traj_reduced, obs_ids):
         """ Record observations that failed to extend a trajectory so step 1b skips them on future passes.
 
         Arguments:
-            traj_id: [str] Trajectory ID.
+            traj_reduced: [TrajectoryReduced object] The trajectory.
             obs_ids: [iterable] Observation IDs to record.
         """
 
+        traj_id, traj_version = getattr(traj_reduced, 'traj_id', None), getTrajVersion(traj_reduced)
         if (traj_id is None) or (not obs_ids):
             return
 
         obs_set = set(obs_ids)
-        self.rejected_rebuild_obs.setdefault(traj_id, set()).update(obs_set)
+        self.rejected_rebuild_obs.setdefault((traj_id, traj_version), set()).update(obs_set)
         traj_db = getattr(self.dh, 'trajectory_db', None)
         if (traj_db is not None) and hasattr(traj_db, 'addRejectedObs'):
-            traj_db.addRejectedObs(traj_id, obs_set)
+            traj_db.addRejectedObs(traj_id, obs_set, traj_version=traj_version)
 
     def trajectoryRangeCheck(self, traj_reduced, platepar):
         """ Check that the trajectory is within the range limits. 
@@ -1556,7 +1559,12 @@ class TrajectoryCorrelator(object):
         if not candidate_observations:
             return False
 
-        key = "{:s}+{:s}".format(str(queued_traj.traj_id), ",".join(sorted([met_obs.id \
+        # The observations are tried again with the next solution of the object
+        queued_name = str(queued_traj.traj_id)
+        if getTrajVersion(queued_traj) > 1:
+            queued_name += "v{:d}".format(getTrajVersion(queued_traj))
+
+        key = "{:s}+{:s}".format(queued_name, ",".join(sorted([met_obs.id \
             for _, met_obs in candidate_observations])))
         if key in tried:
             return False
@@ -1798,6 +1806,7 @@ class TrajectoryCorrelator(object):
         self.last_solve_cancelled = False
         jdt_ref = traj.jdt_ref
         saved_traj_id = traj.traj_id
+        saved_version = getTrajVersion(traj)
         saved_cand_id = traj.cand_id
         saved_token = getattr(traj, 'assignment_token', None)
         log.info("")
@@ -1908,7 +1917,7 @@ class TrajectoryCorrelator(object):
             # Skip the Monte Carlo run if the trajectory was already removed or replaced since it was loaded
             if (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
                 and self.dh.isSupersededTrajectory(saved_traj_id, \
-                obs_ids=saved_obs_ids if saved_obs_ids else None):
+                obs_ids=saved_obs_ids if saved_obs_ids else None, traj_version=saved_version):
                 log.info("{} was removed before the Monte Carlo run, skipping".format(saved_traj_id))
                 return False
 
@@ -2068,7 +2077,7 @@ class TrajectoryCorrelator(object):
             #   discarded before any files are touched, as a rebuilt trajectory may use the same output folder
             if successful_traj_fit and (mcmode == MCMODE_PHASE2) and (not self.dh.isRemoteChild()) \
                 and self.dh.isSupersededTrajectory(saved_traj_id, \
-                obs_ids=saved_obs_ids if saved_obs_ids else None):
+                obs_ids=saved_obs_ids if saved_obs_ids else None, traj_version=saved_version):
                 log.info("{} was removed during the Monte Carlo run, discarding the solution".format( \
                     saved_traj_id))
                 return False
@@ -2078,6 +2087,7 @@ class TrajectoryCorrelator(object):
                 # Restore the original traj_id so that the phase1 and phase 2 results use the same ID
                 if mcmode == MCMODE_PHASE2:
                     traj.traj_id = saved_traj_id
+                    traj.traj_version = saved_version
                     traj.assignment_token = saved_token
                     traj.phase_1_only = False
                     if (orig_traj is not None) and hasattr(orig_traj, 'phase1_input_name'):
@@ -2131,6 +2141,7 @@ class TrajectoryCorrelator(object):
                 #   solution is removed, so it is never lost if the process stops
                 if route_geocentric and (queue_id is not None):
                     traj.traj_id = queue_id
+                    traj.traj_version = saved_version
 
                 if route_geocentric and (not self.dh.queueGeocentric(traj)):
                     self.last_solve_deferred = True
@@ -2181,7 +2192,8 @@ class TrajectoryCorrelator(object):
                         #   retired, the input is kept and the routing is done again in the next pass
                         if (mcmode == MCMODE_PHASE2) \
                             and (getattr(self.dh, 'trajectory_db', None) is not None) \
-                            and (not self.dh.trajectory_db.removeTrajectoryById(traj.traj_id)):
+                            and (not self.dh.trajectory_db.removeTrajectoryById(traj.traj_id, \
+                                traj_version=getTrajVersion(traj))):
 
                             log.warning("unable to retire {} in the database, keeping its input for " \
                                 "retry".format(traj.traj_id))
@@ -2685,7 +2697,7 @@ class TrajectoryCorrelator(object):
                                 continue
 
                             # Skip trajectory if all nearby unpaired observations already failed to extend it
-                            rejected_ids = self._getRejectedRebuildObs(getattr(traj_reduced, 'traj_id', None))
+                            rejected_ids = self._getRejectedRebuildObs(traj_reduced)
                             if rejected_ids \
                                 and all(met_obs.id in rejected_ids for met_obs in traj_time_pairs):
                                 continue
@@ -2935,7 +2947,7 @@ class TrajectoryCorrelator(object):
 
                                     # Remember the observations which failed to extend the trajectory, so the
                                     #   later passes try it again only with other observations
-                                    self._addRejectedRebuildObs(getattr(traj_reduced, 'traj_id', None), \
+                                    self._addRejectedRebuildObs(traj_reduced, \
                                         [met_obs.id for _, met_obs in candidate_observations])
 
                         ### ###
@@ -3130,7 +3142,7 @@ class TrajectoryCorrelator(object):
                                     if not rb.get('queued', False):
                                         rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
                                             if obs_id not in kept_cand_obs]
-                                        self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
+                                        self._addRejectedRebuildObs(old_tr, rejected_new)
 
                         num_obs_paired = sum(len(traj_cand) for traj_cand in candidate_trajectories)
 
@@ -3373,7 +3385,8 @@ class TrajectoryCorrelator(object):
                     if (matched_rebuild is not None) and (not is_remote_child):
                         old_tr = matched_rebuild['traj_reduced']
                         if (traj_db is not None) \
-                            and (traj_db.getTrajStatus(old_tr.traj_id) in (None, 0)):
+                            and (traj_db.getTrajStatus(old_tr.traj_id, \
+                                traj_version=getTrajVersion(old_tr)) in (None, 0)):
                             matched_rebuild['replaced'] = True
                         elif (traj_db is not None) and hasattr(traj_db, 'isBeingProcessed') \
                             and traj_db.isBeingProcessed(old_tr.traj_id):
@@ -3453,7 +3466,8 @@ class TrajectoryCorrelator(object):
                         traj_db = getattr(self.dh, 'trajectory_db', None)
                         if (not is_remote_child) and (traj_db is not None):
                             try:
-                                traj_db.unmarkBeingProcessed(traj.traj_id)
+                                traj_db.unmarkBeingProcessed(traj.traj_id, \
+                                    traj_version=getTrajVersion(traj))
                             except Exception:
                                 pass
                         continue
@@ -3479,7 +3493,8 @@ class TrajectoryCorrelator(object):
                     if not rb['replaced']:
                         old_tr = rb['traj_reduced']
                         if (traj_db is not None) \
-                            and (traj_db.getTrajStatus(old_tr.traj_id) in (None, 0)):
+                            and (traj_db.getTrajStatus(old_tr.traj_id, \
+                                traj_version=getTrajVersion(old_tr)) in (None, 0)):
                             continue
                         if rb['unpair_ids']:
                             self.dh.observations_db.addPairedObservations(rb['unpair_ids'], \
@@ -3490,7 +3505,7 @@ class TrajectoryCorrelator(object):
                             continue
                         rejected_new = [obs_id for obs_id in rb['new_obs_ids'] \
                             if not self.dh.checkIfObsPaired(obs_id, verbose=verbose)]
-                        self._addRejectedRebuildObs(old_tr.traj_id, rejected_new)
+                        self._addRejectedRebuildObs(old_tr, rejected_new)
 
             # Pair the long passes of the objects bound to the Earth among the observations left unpaired
             if (mcmode != MCMODE_PHASE2) and self.longPassesOn(mcmode):

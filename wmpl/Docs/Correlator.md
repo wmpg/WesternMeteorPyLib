@@ -372,6 +372,16 @@ Every trajectory also has a version (`traj_version`), which will count the solut
 trajectories have version 1 now, as a new solution of a meteor still gets a new ID. The version is empty in rows
 from before this column was added, which also means 1.
 
+If there are several solutions with the same ID, the one with the highest version is used:
+
+- Files, Monte Carlo results and uploads of an older solution do not replace a newer one, and their end does not
+  release the claim of the newer one. Such an upload is discarded.
+- The queued input of an older solution is moved to `phase1/processed`.
+- An older folder found on the disk is deleted if the folder of the newer solution exists.
+- An observation which did not extend one solution is tried again with the next one.
+
+The number of observations only decides between solutions with the same version.
+
 The column is added when the database is first opened by a version of WMPL which has it. The file
 also keeps the version of its tables. **A database which was written by a newer version of WMPL is not
 opened**, as the older one could damage it.

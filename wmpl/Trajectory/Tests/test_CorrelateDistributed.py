@@ -2989,13 +2989,13 @@ def testMonteCarloLoaderDoesNotRetireAReplacedInput(tmp_path, monkeypatch):
     # The simple stage replaces A/B with A/B/C under the same name after the loader read the input
     claim = dh.trajectory_db.markBeingProcessed
 
-    def publishBeforeClaim(traj_id):
+    def publishBeforeClaim(traj_id, **kwargs):
         if traj_id == 'T_AB':
             dh.trajectory_db.dbhandle.execute('update trajectories set traj_id=?, obs_ids=? where traj_id=?', \
                 ('T_ABC', json.dumps(obs_new), 'T_AB'))
             dh.trajectory_db.dbhandle.commit()
             savePickle(_fakeTraj('T_ABC', ln, jdt_ref=jdt, obs_ids=obs_new), dh.phase1_dir, pick)
-        return claim(traj_id)
+        return claim(traj_id, **kwargs)
 
     monkeypatch.setattr(dh.trajectory_db, 'markBeingProcessed', publishBeforeClaim)
     monkeypatch.setattr(dh, 'generateTrajOutputDirectoryPath', \
