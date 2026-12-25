@@ -514,7 +514,13 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
             sampler.pool_l.pool.terminate()
             sampler.pool_l.pool.join()
 
-    return nautilusToResults(sampler, bounds, flags_dict, uniform_normal_priors)
+    results = nautilusToResults(sampler, bounds, flags_dict, uniform_normal_priors)
+
+    # The checkpoint of a finished run is not changed any more, so its copy is not needed
+    if os.path.isfile(nautilus_file + CHECKPOINT_COPY_SUFFIX):
+        os.remove(nautilus_file + CHECKPOINT_COPY_SUFFIX)
+
+    return results
 
 
 

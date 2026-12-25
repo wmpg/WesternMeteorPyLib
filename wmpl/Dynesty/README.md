@@ -353,7 +353,7 @@ Both samplers give the same parameters and evidence within the scatter between r
 * Runs which were started before this was added have no `"sampled uniformly"` in their `.priors.json` file. They can still be plotted and continued, but keep their old way of sampling and can have too narrow ranges in such a case. A note is printed, and it is best to repeat them with `-new`.
 * The plots, tables and the backup file are the same as for dynesty, except for the `_dynesty_runplot.png` which needs the live points of dynesty.
 * The plots of a run which is not finished are preliminary, and a note is added to the summary.
-* The checkpoint is written after every batch of simulations. During the sampling it is changed in place, so it can be damaged if the computer is switched off or the disk is full. A copy of it is therefore saved about every 10 minutes in a file ending with `_nautilus.h5.copy`. If the checkpoint cannot be read, the run goes on from the copy and prints a note, and the samples are the same as without the interruption.
+* The checkpoint is written after every batch of simulations. During the sampling it is changed in place, so it can be damaged if the computer is switched off or the disk is full. A copy of it is therefore saved about every 10 minutes in a file ending with `_nautilus.h5.copy`, which is deleted when the run has finished. If the checkpoint cannot be read, the run goes on from the copy and prints a note, and the samples are the same as without the interruption.
 
 ---
 

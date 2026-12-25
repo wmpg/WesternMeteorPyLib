@@ -398,7 +398,7 @@ gets the next number, and no run is ever overwritten. Delete the folder of a run
 | `*_fit_problem.json` | Everything the run needs: the points, the ranges, the fixed values and the settings of the simulation. Copy it to another computer to run it there. |
 | `*_manual_fit.json` | The solution in the GUI from which the run was started, which can be opened with `--load`. |
 | `run_status.json`, `run_output.txt` | The state of the run with the values in the table of the GUI, and everything it has printed. |
-| `*_nautilus.h5` and the files which begin with its name | The checkpoint from which the run is resumed, and `*_nautilus.h5.copy`, an earlier copy of it. |
+| `*_nautilus.h5` and the files which begin with its name | The checkpoint from which the run is resumed, and `*_nautilus.h5.copy`, an earlier copy of it which is deleted when the run has finished. |
 | `*.prior`, `*.extraprior` | The ranges in the form of the [prior files](../Dynesty/README.md#the-prior-file). |
 | all others | The usual [plots and tables](../Dynesty/README.md#output-description) of the nested sampling. The speed and the zenith angle in them are the ones before the effect of the rotation of the Earth, so they differ from the ones in the GUI, which are relative to the ground. |
 

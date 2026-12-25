@@ -368,8 +368,9 @@ def testCheckpointIsKeptIfItCannotBeWritten(tmp_path, monkeypatch, capsys):
 
 
 def testCopiesOfTheCheckpoint(tmp_path, monkeypatch, capsys):
-    """ Check that the copy is only made again after some time, that a run without a readable copy is not
-        started again, that a locked checkpoint is not replaced, and that a run goes on without a copy.
+    """ Check that the copy is only made again after some time and is deleted when the run has finished, that
+        a run without a readable copy is not started again, that a locked checkpoint is not replaced, and
+        that a run goes on without a copy.
     """
 
     pytest.importorskip('nautilus')
@@ -390,14 +391,15 @@ def testCopiesOfTheCheckpoint(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(Nautilus.shutil, 'copyfile', keepCopies)
     Nautilus.runNautilus(*args, n_live=100, seed=1, verbose=False)
     assert copied == [nautilus_file]
-    assert Nautilus.h5py.is_hdf5(copy_file)
+    assert not os.path.exists(copy_file)
 
     monkeypatch.setattr(Nautilus, 'CHECKPOINT_COPY_INTERVAL', 0.0)
     os.remove(nautilus_file)
     Nautilus.runNautilus(*args, n_live=100, seed=1, verbose=False)
     assert len(copied) > 10
 
-    # The copy is not taken as another run
+    # The copy of an unfinished run is not taken as another run
+    copyFile(nautilus_file, copy_file)
     assert DynestyMetSim.selectRunFile(str(tmp_path/'event.dynesty'), str(tmp_path))[0] == nautilus_file
 
     # Another process writes to the checkpoint
