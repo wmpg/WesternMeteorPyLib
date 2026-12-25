@@ -9,7 +9,6 @@ simplekml
 # https://github.com/matplotlib/basemap/archive/master.zip
 PyQt5!=5.15.12 ; platform_machine != 'aarch64'
 pyyaml
-pyswarms
 pkgconfig
 ml-dtypes
 keras

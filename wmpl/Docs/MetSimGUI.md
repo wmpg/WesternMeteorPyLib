@@ -142,10 +142,9 @@ As the file is run as Python code, only open files you trust.
    of its entries are listed in [Fragmentation entries](MetSim.md#fragmentation-entries).
    The erosion and the fragmentation happen exactly at the given heights, so also small changes of a height
    change the simulation.
-4. Click `Fit window` when the simulation is close to the observations. The window finds the best values of the
-   parameters you choose, see [below](#fitting-parameters-in-the-fit-window). It can also start a long run
-   which finds their [uncertainties](#starting-a-run-from-the-fit-window).
-5. `Auto fit refinement` is the older fit of all parameters at the same time.
+4. Click `Fit` when the simulation is close to the observations. The window finds the best values of the parameters
+   you choose, see [below](#fitting-parameters-in-the-fit-window). It can also start a long run which finds their
+   [uncertainties](#starting-a-run-from-the-fit-window), whose state is shown next to the button.
 
 ### Fitting parameters in the fit window
 
@@ -160,7 +159,7 @@ The magenta lines are the result after 63 simulations, which was not accepted ye
 to the 12.5 kg of the careful manual fit.*
 
 1. **Simulate a rough fit by hand**, and leave out bad stations with `Stations`.
-2. **Click `Fit window`.** The mass and the speed are ticked at first.
+2. **Click `Fit`.** The mass and the speed are ticked at first.
 3. **Choose the parameters.** Fit the mass and the speed first, then a few others such as the ablation coefficient
    or the start of the erosion, and the heights of the fragments at the end. A tick at a group chooses all of its
    parameters. To fit one fragment, select its row and click `This fragment only`.
@@ -229,7 +228,7 @@ do not change its line. If you change anything in a line, all values of that lin
 
 ### Stations used in the fits
 
-The fit window, `Auto fit refinement` and `Fit time offset t0` use the points which are shown in the plots:
+The fit window and `Fit time offset t0` use the points which are shown in the plots:
 
 - **Light curve:** the magnitudes of all files, or those of the separate light curve instead of the ones in the
   trajectory file if it is given with `--lc`. Magnitudes of +8 and fainter in the trajectory file are not used, as
@@ -269,8 +268,7 @@ Click `History` for a list of all solutions which were simulated since the GUI w
 Select a solution and click `Restore`, or double-click it. All parameters are set back, also those without an input
 box, and the solution is simulated again, which gives exactly the same result. **Its fragmentation entries are
 written to the fragmentation file**, so open the file again if you have it in a text editor. Values which you typed
-or wrote to the file but did not simulate are lost. The chosen stations and the settings of the auto fit stay as
-they are.
+or wrote to the file but did not simulate are lost. The chosen stations stay as they are.
 
 The same solution is only listed once. The options of the plots and of the wake do not make a new solution. The
 list is not saved when the GUI is closed, so click `Save fit parameters` to keep a solution.

@@ -1,5 +1,5 @@
 """ Tests that the comparison plot of the GUI does not change the observations from a .met file, which the
-automated fit and the time offset of the simulation use afterwards, and that its legend names the renamed
+fits and the time offset of the simulation use afterwards, and that its legend names the renamed
 CAMO sites.
 
 Run with pytest:

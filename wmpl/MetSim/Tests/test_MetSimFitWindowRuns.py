@@ -636,6 +636,34 @@ def testRunLowersTheKillSettings(qtApp, tmp_path, startedRuns, monkeypatch):
 
 
 
+def testStateNextToTheButton(fitWindow, startedRuns):
+    """ Check that the main window shows the state of the active run, or of the last one, also if the fit
+        window was not opened.
+    """
+
+    window, gui = fitWindow, fitWindow.gui
+    assert gui.fitStateLabel.text().startswith("Finds the best values")
+
+    # A run which is active is shown and not the last one
+    window.run_button.click()
+    run_dir = window.selectedRun()
+    FitRun.writeStatus(run_dir, dict(FitRun.readStatus(run_dir), state='starting'))
+    tick(window, 'v_init', chosen=False)
+    clickRunButton(window.run_button)
+    gui.updateFitState()
+    assert gui.fitStateLabel.text() == "Fit starting"
+
+    finishRun(run_dir)
+    gui.updateFitState()
+    assert gui.fitStateLabel.text() == "Fit stopped"
+
+    finishRun(window.selectedRun())
+    gui_new = MetSimGUI(gui.traj_path)
+    assert gui_new.fitStateLabel.text() == "Fit finished"
+    gui_new.close()
+
+
+
 def testTwoRunsOfOneEvent(fitWindow, startedRuns, monkeypatch):
     """ Check that the second run has its own folder, that the first one is not changed, and that both can be
         chosen.

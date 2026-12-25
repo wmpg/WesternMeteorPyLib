@@ -54,6 +54,10 @@ STOP_FILE = 'run.stop'
 # States in which a run has a process
 ACTIVE_STATES = ('starting', 'running', 'plotting')
 
+# Descriptions of the states in the main window of the GUI
+SHORT_STATES = {'starting': "Fit starting", 'running': "Fit running", 'plotting': "Fit finished, the plots " \
+    "are being made", 'finished': "Fit finished", 'stopped': "Fit stopped", 'failed': "Fit failed"}
+
 # Longest time until a new process takes the lock of its run (s)
 START_TIMEOUT = 120.0
 
@@ -549,6 +553,26 @@ def describeRun(number, status):
         created = time.strftime(", %Y-%m-%d %H:%M", time.localtime(status['created']))
 
     return "Run {:d}{:s}: {:s}".format(number, created, ", ".join(status.get('fit_params', [])))
+
+
+
+def describeEvent(traj_path):
+    """ Describe the run of an event which is active, or the last one if there is none, in a few words.
+
+    Arguments:
+        traj_path: [str] Path to the trajectory file of the event.
+
+    Return:
+        [str] The description, empty if there are no runs.
+    """
+
+    statuses = [currentStatus(run_dir) for run_dir in findRuns(traj_path).values()]
+    if not statuses:
+        return ""
+
+    status = ([status for status in statuses if status['state'] in ACTIVE_STATES] or statuses)[-1]
+
+    return SHORT_STATES.get(status['state'], "The state of the fit cannot be read")
 
 
 

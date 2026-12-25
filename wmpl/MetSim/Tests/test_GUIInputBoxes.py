@@ -114,19 +114,11 @@ def testRoundTripKeepsEveryConstant(qtApp, tmp_path):
     gui = openGUI(str(tmp_path), saveModel(str(tmp_path), MODEL_VALUES))
     checkModel(gui.const, MODEL_VALUES)
 
-    # Settings of the automated fit which the boxes show rounded
-    gui.autofit_mag_weight = 0.01234
-    gui.autofit_lag_weight_ht_change = 81234.5
-    gui.autofit_lag_weights = [0.333, 0.12345]
-
     for _ in range(3):
         gui.updateInputBoxes()
         gui.readInputBoxes()
 
     checkModel(gui.const, MODEL_VALUES)
-    assert gui.autofit_mag_weight == 0.01234
-    assert gui.autofit_lag_weight_ht_change == 81234.5
-    assert gui.autofit_lag_weights == [0.333, 0.12345]
 
     # Small values are shown with their digits, the others as before
     assert gui.inputErosionCoeff.text() == "0.00032"
