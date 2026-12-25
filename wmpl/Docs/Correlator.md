@@ -865,9 +865,8 @@ SQLite does not work reliably there. Stop the correlator, move the `*.db` files 
 `trajectories.db` was already used by a newer WMPL, and this process is an older one. Update WMPL and
 start the process again. All processes which use the same `--dbdir` need the same version.
 
-A parent computer prints the same message for the database of a newer child node, and merges it after it was
-updated. **Always update the parent before the child nodes**, as this check does not cover the Monte Carlo
-solutions of the children, which are sent without a database.
+**Always update a parent computer before its child nodes.** It skips a child node with newer tables until it
+is updated itself, see [Versions of the children](CorrelatorDistributed.md#versions-of-the-children).
 
 ### `database is locked` errors
 

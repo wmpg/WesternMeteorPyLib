@@ -41,7 +41,8 @@ import paramiko
 
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.OSTools import writeTextAtomic, wmplGitInfo, runGit, isDirChecked
-from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION, formatSolverVersion
+from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION, TRAJ_DB_VERSION, \
+    formatSolverVersion
 
 
 log = logging.getLogger("wmpl_logger")
@@ -114,8 +115,8 @@ def readNodeReport(files_dir):
         files_dir: [str] The 'files' folder of the child on the parent.
 
     Return:
-        [dict] The report, with the keys 'solver_version', 'commit', 'branch', 'origin' and 'dirty', or None
-            if the child did not report.
+        [dict] The report, with the keys 'solver_version', 'traj_db_version', 'commit', 'branch', 'origin'
+            and 'dirty', or None if the child did not report.
     """
 
     report_path = os.path.join(files_dir, SOLVER_VERSION_FILE)
@@ -128,6 +129,9 @@ def readNodeReport(files_dir):
             with open(report_path) as f:
                 report = json.load(f)
             report['solver_version'] = int(report['solver_version'])
+
+            # The first version of the tables was not reported
+            report['traj_db_version'] = int(report.get('traj_db_version', 1))
             return report
 
         except FileNotFoundError:
@@ -810,6 +814,7 @@ class RemoteDataHandler(object):
 
         report = wmplGitInfo()
         report['solver_version'] = SOLVER_VERSION
+        report['traj_db_version'] = TRAJ_DB_VERSION
 
         # Write the report of this child
         tmp_path = None
@@ -935,6 +940,23 @@ class RemoteDataHandler(object):
         """
 
         return self.nodeRejection(files_dir) is None
+
+
+
+    def isNodeNewer(self, files_dir):
+        """ Check whether a child node uses newer database tables than this parent, which does not know how to
+            handle its results.
+
+        Arguments:
+            files_dir: [str] The 'files' folder of the child on the parent.
+
+        Return:
+            [bool] True if the parent has to be updated before it exchanges data with the child.
+        """
+
+        report = readNodeReport(files_dir)
+
+        return (report is not None) and (report['traj_db_version'] > TRAJ_DB_VERSION)
 
 
 

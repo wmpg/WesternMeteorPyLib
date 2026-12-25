@@ -4496,6 +4496,21 @@ class RMSDataHandle(object):
 
 
 
+    def _warnNewerNode(self, node):
+        """ Warn once for each node that it runs a newer version of WMPL than this parent.
+
+        Arguments:
+            node: [RemoteNode] The child node.
+        """
+
+        if node.nodename not in self.outdated_nodes_warned:
+            self.outdated_nodes_warned.add(node.nodename)
+            log.warning("node {:s} runs a newer version of WMPL than this computer, so it is skipped. Its " \
+                "results stay in its folder and it gets no new work until WMPL is updated " \
+                "here".format(node.nodename))
+
+
+
     def _rejectOutdatedNode(self, node, files_dir, reason, report):
         """ Keep the results of a node whose code the parent does not accept out of the archive, see
             RemoteDataHandler.nodeRejection(). Everything it uploaded is quarantined in
@@ -4576,6 +4591,11 @@ class RMSDataHandle(object):
                 continue
 
             rejected_root = os.path.join(files_dir, 'rejected')
+
+            # Leave everything in the folder of a newer node until this computer is updated
+            if self.remote_data_handler.isNodeNewer(files_dir):
+                self._warnNewerNode(node)
+                continue
 
             # Use nothing from a node whose code the parent does not accept, and tell its operator why
             reason, report = self.remote_data_handler.updateNodeNotices(files_dir)
@@ -5385,7 +5405,8 @@ class RMSDataHandle(object):
                 continue
 
             # Take back all work of a node with a stop file, or whose code the parent does not accept
-            version_ok = self.remote_data_handler.nodeAccepted(files_dir)
+            is_newer = self.remote_data_handler.isNodeNewer(files_dir)
+            version_ok = is_newer or self.remote_data_handler.nodeAccepted(files_dir)
             stop_present = os.path.isfile(os.path.join(files_dir, 'stop')) or (not version_ok)
             drain_only = (node.capacity == 0)
 
@@ -5420,6 +5441,8 @@ class RMSDataHandle(object):
                                 src_path, src_name = os.path.split(full_name)
                                 self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0), \
                                     node_name=node.nodename)
+            elif is_newer:
+                self._warnNewerNode(node)
             else:
                 # If the stop file isn't present and the node is idle (both queue and inprogress empty),
                 #   top it up from the local pool
@@ -5841,8 +5864,9 @@ class RMSDataHandle(object):
                         stop_sts = os.path.isfile(os.path.join(bucket.dirpath, 'files', 'stop'))
                     except Exception:
                         continue
-                    if stop_sts or (not self.remote_data_handler.nodeAccepted(os.path.join(bucket.dirpath, \
-                        'files'))):
+                    files_dir = os.path.join(bucket.dirpath, 'files')
+                    if stop_sts or self.remote_data_handler.isNodeNewer(files_dir) \
+                        or (not self.remote_data_handler.nodeAccepted(files_dir)):
                         continue
 
                     tmp_save_dir = os.path.join(bucket.dirpath, 'files', savetype)

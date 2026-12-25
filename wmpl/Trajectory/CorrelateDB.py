@@ -43,6 +43,7 @@ import numpy as np
 
 from wmpl.Utils.OSTools import storedPath, localPath
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
+from wmpl.Trajectory.SolverVersion import TRAJ_DB_VERSION
 
 
 log = logging.getLogger("wmpl_logger")
@@ -52,10 +53,6 @@ ID_BATCH_SIZE = 1000
 
 # Name of the database with the history of the trajectory IDs
 ID_DB_NAME = 'trajectory_ids.db'
-
-# Version of the tables of trajectories.db, which is saved in the file. Raise it if the older code must not
-#   write to the database any more
-TRAJ_DB_VERSION = 1
 
 
 

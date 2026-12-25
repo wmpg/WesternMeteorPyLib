@@ -232,6 +232,14 @@ judges everything a child has uploaded by the code the child reports now, so res
 which are still waiting to be uploaded or imported would otherwise be taken as results of the new
 code.
 
+The child also reports the version of its database tables (`TRAJ_DB_VERSION` in the same file). If it is
+newer than the one of the parent, the parent does not know how to use the results, so it leaves the whole
+node alone: it imports nothing, moves nothing to `files/rejected/`, and gives the child no new work (work which
+the child does not finish is still [taken back](#taking-work-back)). This
+includes the Monte Carlo children. The log says once that the node "runs a newer version of WMPL than this
+computer". Everything is imported after the parent is updated. Update the parent before the children, then
+this never happens.
+
 The solver version is the UTC time of a commit, written as `YYYYMMDDHHMM`. A commit which changes the
 solutions sets `SOLVER_VERSION` to its own UTC time. Raising `MIN_REMOTE_SOLVER_VERSION` is a separate,
 deliberate decision, taken when the solutions of older code are no longer good enough.
@@ -484,6 +492,9 @@ Check, in this order: the `stop` file left from the setup, a capacity or stage o
 not match what the parent writes (a simple-solution child needs a `--mcmode 4` parent, see [Which
 stages can run on a child](#which-stages-can-run-on-a-child)), and whether the child already holds as
 many files as its capacity, waiting or in `inprogress/`.
+
+If the parent's log says that the node "runs a newer version of WMPL than this computer", update the parent
+(see [Versions of the children](#versions-of-the-children)).
 
 ### A child's backlog keeps growing
 
