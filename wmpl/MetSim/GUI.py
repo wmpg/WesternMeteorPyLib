@@ -10,11 +10,13 @@ import time
 import datetime
 import json
 import glob
+import multiprocessing as mp
 import importlib.machinery
 
 import numpy as np
 import scipy.stats
 import scipy.interpolate
+import scipy.optimize
 import scipy.signal
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
@@ -1391,6 +1393,198 @@ class FragmentationContainer(object):
 
 
 
+class MinimizationParameterNormalization(object):
+    def __init__(self, params):
+        """ Normalize the fit parameters so that they are approx in the 0 to 1 range.
+
+            The normalization can be done by giving the fit bounds, in which case all parameters will be
+            normalized to the 0 to 1 range. Or, a fixed value can be given for every parameter which should
+            bring it approx to the 0 to 1 range.
+
+        Arguments:
+            params: [list] A list of fit parameters.
+
+
+        """
+
+        self.params = params
+
+        self.normalization_method = None
+        self.bounds = None
+        self.scaling_list = None
+
+
+
+    def normalizeBounds(self, bounds):
+        """ Normalize the parameters given the fit bounds. 
+        
+        Arguments:
+            bounds: [list] A list of bounds for every parameter.
+
+        Return:
+            params_normed: [list] A list of normalized parameters.
+            bounds_normed: [list] A list of normalized boundaries to the [0, 1] range.
+        """
+
+        self.normalization_method = 'bounds'
+        self.bounds = bounds
+
+        # Normalize every parameter
+        params_normed = []
+        bounds_normed = []
+        for p, bound in zip(self.params, self.bounds):
+
+            bound_min, bound_max = bound
+
+            # Normalize the parameter to [0, 1] range
+            p_normed = (p - bound_min)/(bound_max - bound_min)
+
+            params_normed.append(p_normed)
+
+            bounds_normed.append([0, 1])
+
+
+        return params_normed, bounds_normed
+
+
+
+    def normalizeScaling(self, scaling_list, bounds=None):
+        """ Normalize the parameters by specifying a scale for every parameter. 
+    
+        Arguments:
+            scaling_list: [list] A list of values used for scaling each parameter to approx the 0 to 1 range
+                using multiplication.
+
+        Keyword arguments:
+            bounds: [list] A list of bounds which will be scaled. None by default.
+
+
+        Return;
+            if bounds is None:
+                params_normed: [list] A list of scaled parameters.
+            else:
+                params_normed: [list] A list of scaled parameters.
+                bounds_normed: [list] A list of scaled boundaries.
+        """
+
+        self.normalization_method = 'scaling'
+        self.scaling_list = scaling_list
+        self.bounds = bounds
+
+        params_normed = []
+        bounds_normed = []
+
+        for i, (p, scale) in enumerate(zip(self.params, self.scaling_list)):
+
+            # Scale the parameter
+            p_normed = p*scale
+
+            params_normed.append(p_normed)
+
+            # Scale the bounds, if given
+            if bounds is not None:
+                bound = bounds[i]
+                bound_normed = [b*scale for b in bound]
+                bounds_normed.append(bound_normed)
+
+        
+        if bounds is None:
+            return params_normed
+
+        else:
+            return params_normed, bounds_normed
+
+
+
+    def denormalize(self, params_normed):
+        """ Denormalize the given normalized parameters. 
+        
+        Arguments:
+            params_normed: [list] A list of normalized parameters.
+
+        Return:
+            params: [list] A list of denormalized parameters.
+        """
+
+        # Denormalize using bounds
+        if self.normalization_method == 'bounds':
+
+            if self.bounds is None:
+                raise ValueError("Boundaries for parameter denormalization not specified!")
+
+
+            params = []
+
+            for p_normed, bound in zip(params_normed, self.bounds):
+
+                bound_min, bound_max = bound
+
+                # Denormalize the parameter to original bounds
+                p = p_normed*(bound_max - bound_min) + bound_min
+
+                params.append(p)
+
+
+        # Denormalize using scaling
+        elif self.normalization_method == 'scaling':
+
+            if self.scaling_list is None:
+                raise ValueError("Scaling list for parameter denormalization not specified!")
+
+            params = []
+
+            for p_normed, scale in zip(params_normed, self.scaling_list):
+
+                p = p_normed/scale
+
+                params.append(p)
+
+
+        return params
+
+
+
+
+def extractConstantParams(const_original, params, param_string, mini_norm_handle):
+    """ Assign parameters to a Constants object given an array of parameters. """
+
+    # Create a copy of fit parameters
+    const = copy.deepcopy(const_original)
+
+
+    ### Extract fit parameters ###
+
+
+    # Denormalize the fit parameters from the [0, 1] range
+    params = mini_norm_handle.denormalize(params)
+
+    # Read meteoroid properties
+    param_index = 4
+    const.m_init, const.v_init, const.rho, const.sigma = params[:param_index]
+
+    # Read erosion parameters if the erosion is on
+    if 'e' in param_string:
+        const.erosion_height_start, const.erosion_coeff, const.erosion_height_change, \
+            const.erosion_coeff_change, const.erosion_mass_index, const.erosion_mass_min, \
+            const.erosion_mass_max = params[param_index:param_index + 7]
+
+        param_index += 7
+
+
+    # Read distuption parameters if the disruption is on
+    if 'd' in param_string:
+        const.compressive_strength, const.disruption_erosion_coeff, const.disruption_mass_index, \
+            const.disruption_mass_min_ratio, const.disruption_mass_max_ratio, \
+            const.disruption_mass_grain_ratio = params[param_index:param_index + 6]
+
+        param_index += 6
+
+    ### ###
+    
+    return const
+
+
+
 def lagTimeOffsetMax(time_data_list):
     """ Largest time offset of the simulation from the first observed point, a few intervals between the
         observed points. The offset takes up the along-track error of the first point and of the time zero,
@@ -1542,6 +1736,195 @@ def nanFunction(x):
     """
 
     return np.zeros_like(np.asarray(x, dtype=np.float64)) + np.nan
+
+
+
+def lagWeights(height_data, lag_weights, lag_weight_ht_change):
+    """ Weights of the lag residuals of the automated fit, which change at the given height.
+
+    Arguments:
+        height_data: [ndarray] Heights of the points (m).
+        lag_weights: [list] Weights of the points above and below the change height.
+        lag_weight_ht_change: [float] Height at which the weight changes (m).
+
+    Return:
+        [ndarray] Weights of the points.
+    """
+
+    return np.where(np.asarray(height_data) > lag_weight_ht_change, lag_weights[0], lag_weights[1])
+
+
+
+def fitResiduals(params, fit_input_data, param_string, const_original, traj, mini_norm_handle, 
+    mag_weight=10.0, lag_weights=None, lag_weight_ht_change=0.0, verbose=True, gui_handle=None, \
+    fit_time_offset=True):
+    """ Compute the fit residual. The magnitudes are compared at the observed heights, and the lengths at
+        the observed times, with the simulation passing the height of the first observed point at the time
+        offset fitted to all lengths (see fitLagTimeOffset).
+
+    Arguments:
+        params: [ndarray] Normalized fit parameters.
+        fit_input_data: [ndarray] One row per point with the height (m), the absolute magnitude, the
+            relative time (s) and the length, i.e. the distance from the state vector (m). The magnitude or
+            the length is NaN if it was not measured.
+        param_string: [str] Groups of fitted parameters, see extractConstantParams.
+        const_original: [Constants object] Constants which are not fitted.
+        traj: [Trajectory object] Trajectory solution.
+        mini_norm_handle: [MinimizationParameterNormalization object] Normalization of the parameters.
+
+    Keyword arguments:
+        mag_weight: [float] Weight of the magnitude residuals. 10.0 by default.
+        lag_weights: [list] Weights of the lag residuals above and below lag_weight_ht_change. None by
+            default, in which case both are 1.
+        lag_weight_ht_change: [float] Height at which the lag weight changes (m). 0 by default.
+        verbose: [bool] Print the parameters and the residual, and show the fit in the GUI. True by default.
+        gui_handle: [MetSimGUI object] GUI in which the fit is shown. None by default.
+        fit_time_offset: [bool] Fit the time at which the simulation passes the height of the first point,
+            instead of fixing it to 0. True by default.
+
+    Return:
+        total_residual: [float] Sum of the mean weighted magnitude and lag residuals.
+    """
+
+    if verbose:
+        print()
+        print('Params:')
+        # print(params)
+        print(mini_norm_handle.denormalize(params))
+
+
+    if lag_weights is None:
+        lag_weights = [1.0, 1.0]
+
+
+    # Assign fit parameters to a constants object
+    const = extractConstantParams(const_original, params, param_string, mini_norm_handle)
+
+
+    # Run the simulation
+    frag_main, results_list, wake_results = runSimulation(const, compute_wake=False)
+
+    # Store simulation results
+    sr = SimulationResults(const, frag_main, results_list, wake_results)
+
+
+    ### Compute the residuals ###
+
+    # Count the length and magnitude points with a measurement
+    mag_point_count = max(np.sum(~np.isnan(fit_input_data[:, 1])), 1)
+    lag_point_count = max(np.sum(~np.isnan(fit_input_data[:, 3])), 1)
+
+    # Interpolate simulated magnitude
+    mag_sim_interpol = scipy.interpolate.interp1d(sr.brightest_height_arr, sr.abs_magnitude, \
+        bounds_error=False, fill_value=10)
+
+
+    # Find the simulated length and time of the leading fragment at the height of the first point
+    begin_length_sim = scipy.interpolate.interp1d(sr.leading_frag_height_arr, sr.leading_frag_length_arr, \
+        bounds_error=False, fill_value='extrapolate')(traj.rbeg_ele)
+    begin_time_sim = scipy.interpolate.interp1d(sr.leading_frag_height_arr, sr.time_arr, \
+        bounds_error=False, fill_value='extrapolate')(traj.rbeg_ele)
+
+    # Set the simulated length and time at the first point to zero
+    norm_sim_len = sr.leading_frag_length_arr - begin_length_sim
+    norm_sim_time = (sr.time_arr - begin_time_sim)[norm_sim_len > 0]
+    norm_sim_vel = sr.leading_frag_vel_arr[norm_sim_len > 0]
+    norm_sim_len = norm_sim_len[norm_sim_len > 0]
+
+    # Compute the weights of the lag residuals
+    lag_weight_data = lagWeights(fit_input_data[:, 0], lag_weights, lag_weight_ht_change)
+
+    # Fit the time at which the simulation passes the height of the first point
+    time_offset = 0.0
+    if fit_time_offset:
+        time_offset_max = lagTimeOffsetMax([obs.time_data[obs.ignore_list == 0] \
+            for obs in traj.observations])
+        time_offset = fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, fit_input_data[:, 2], \
+            fit_input_data[:, 3], weights=lag_weight_data, time_offset_max=time_offset_max)
+
+    # Interpolate the simulated length by the observed time, unless the simulation stops before it reaches the
+    #   first point, in which case the length residuals get the penalty below
+    if len(norm_sim_time) >= 2:
+        len_sim_interpol = scipy.interpolate.interp1d(norm_sim_time + time_offset, norm_sim_len, \
+            bounds_error=False, fill_value='extrapolate')
+
+    else:
+        len_sim_interpol = nanFunction
+
+
+    # Go through every height point and compute the residual contribution
+    total_mag_residual = 0
+    total_lag_residual = 0
+    for entry, lag_weight in zip(fit_input_data, lag_weight_data):
+
+        height, mag, time_rel, length = entry
+
+
+        # Find the corresponding magnitude from the simulation to the observation
+        mag_sim = mag_sim_interpol(height)
+
+
+        # # Compute the magnitude residual 
+        # mag_res = 0
+        # if not np.isnan(mag):
+        #     mag_res = abs((mag - mag_sim)*mag_weight)
+
+        # if np.isnan(mag_res):
+        #     mag_res = 10.0
+
+        # Compute the magnitude residual in linear luminosity units, for the points with a magnitude
+        mag_res = 0
+        if not np.isnan(mag):
+            lum_obs = const.P_0m*10**(-0.4*mag)
+            lum_sim = const.P_0m*10**(-0.4*mag_sim)
+
+            mag_res = mag_weight*(lum_obs - lum_sim)**2
+
+            if np.isnan(mag_res):
+                mag_res = 1e6**2
+
+
+        # Compute the length residual, which is equal to the lag residual as the observed and the simulated
+        #   lag are computed with the same velocity
+        lag_res = 0
+        if not np.isnan(length):
+            lag_res = lag_weight*(length - len_sim_interpol(time_rel))**2
+
+        # Penalize a length without a simulated value, unless the lengths are not fitted
+        if np.isnan(lag_res):
+            lag_res = lag_weight*10000**2
+
+
+        total_mag_residual += mag_res
+        total_lag_residual += lag_res
+
+    total_residual = total_mag_residual/mag_point_count + total_lag_residual/lag_point_count
+
+
+    # If the total residual is zero, make it very high
+    if total_residual == 0:
+        total_residual = 1e8
+
+
+    if verbose:
+        print('Total residual:', total_residual)
+
+        if gui_handle is not None:
+
+            # Plot the results of the current fit
+            gui_handle.simulation_results = sr
+            gui_handle.const = const
+            gui_handle.showCurrentResults()
+            gui_handle.repaint()
+
+
+    return total_residual
+
+
+
+# Modify the residuals function so that it takes a list of arguments
+def fitResidualsListArguments(params, *args, **kwargs):
+    return [fitResiduals(param_line, *args, **kwargs) for param_line in params]
 
 
 
@@ -3355,7 +3738,18 @@ class MetSimGUI(QMainWindow):
         ### ###
 
 
-        ### Fits ###
+        ### Autofit parameters ###
+
+
+        self.autofit_method = "Local"
+        self.autoFitMethodToggle(self.autofit_method)
+
+        self.pso_iterations = 10
+        self.pso_particles = 100
+
+        self.autofit_mag_weight = 0.1
+        self.autofit_lag_weight_ht_change = self.traj.rend_ele - 10000
+        self.autofit_lag_weights = [1.0, 1.0]
 
         # Stations which are not used in the fits
         self.fit_stations_off = set()
@@ -3513,6 +3907,9 @@ class MetSimGUI(QMainWindow):
         #self.addToolBar(NavigationToolbar(self.magnitudePlot.canvas, self))
 
 
+        self.autoFitMethodComboBox.activated[str].connect(self.autoFitMethodToggle)
+
+
         self.checkBoxWake.stateChanged.connect(self.checkBoxWakeSignal)
         self.checkBoxWakeMassBins.stateChanged.connect(self.checkBoxWakeMassBinsSignal)
         self.checkBoxErosion.stateChanged.connect(self.checkBoxErosionSignal)
@@ -3523,6 +3920,7 @@ class MetSimGUI(QMainWindow):
 
 
         self.runSimButton.clicked.connect(self.runSimulationGUI)
+        self.autoFitButton.clicked.connect(self.autoFit)
         self.fitStationsButton.clicked.connect(self.openFitStationsWindow)
         self.fitWindowButton.clicked.connect(self.openFitWindow)
 
@@ -3893,6 +4291,19 @@ class MetSimGUI(QMainWindow):
         ### ###
 
 
+        ### Autofit parameters ###
+
+        self._writeBox(self.inputAutoFitPSOIterations, self.pso_iterations, "{:d}")
+        self._writeBox(self.inputAutoFitPSOParticles, self.pso_particles, "{:d}")
+
+        self._writeBox(self.inputAutoFitMagWeight, self.autofit_mag_weight, "{:.1f}")
+        self._writeBox(self.inputAutoFitLagWeightHtChange, self.autofit_lag_weight_ht_change, "{:.2f}", \
+            unit=1000)
+        self._writeBox(self.inputAutoFitLagWeights, self.autofit_lag_weights, ["{:.1f}", "{:.2f}"])
+
+        ### ###
+
+
         ### Fragmentation parameters ###
         self.fragmentationGroup.setChecked(const.fragmentation_on)
         self.checkBoxFragmentationShowIndividualLCs.setChecked(const.fragmentation_show_individual_lcs)
@@ -4207,9 +4618,9 @@ class MetSimGUI(QMainWindow):
 
         Arguments:
             input_box: [QLineEdit] The input box.
-            value: [float] The value in the units of the model.
-            text_format: [str] Format of the shown value, e.g. "{:.3f}". Values which the format would round
-                away are shown with more significant digits.
+            value: [float] The value in the units of the model, or a list of values.
+            text_format: [str] Format of the shown value, e.g. "{:.3f}", or a list of formats for a list of
+                values. Values which the format would round away are shown with more significant digits.
 
         Keyword arguments:
             unit: [float] Size of the unit the box shows the value in, in the units of the model, e.g. 1000
@@ -4219,6 +4630,11 @@ class MetSimGUI(QMainWindow):
         # Show integers truncated
         if text_format == "{:d}":
             text = text_format.format(int(value/unit))
+
+        # Show the values of a list separated by commas
+        elif isinstance(value, list):
+            text = ", ".join([precisionText(val/unit, val_format) for val, val_format \
+                in zip(value, text_format)])
 
         else:
             text = precisionText(value/unit, text_format)
@@ -4230,7 +4646,7 @@ class MetSimGUI(QMainWindow):
 
 
 
-    def _tryReadBox(self, input_box, value, unit=1.0):
+    def _tryReadBox(self, input_box, value, value_type=float, unit=1.0):
         """ Read the value of an input box. While the box shows the text written by _writeBox(), the exact
             value is returned, otherwise the text is read as typed.
 
@@ -4239,6 +4655,7 @@ class MetSimGUI(QMainWindow):
             value: [float] The value in the units of the model, kept if the text cannot be read.
 
         Keyword arguments:
+            value_type: [function] Function which reads the value from the text. float by default.
             unit: [float] Size of the unit the box shows the value in, in the units of the model, e.g. 1000
                 for km. 1.0 by default.
 
@@ -4253,7 +4670,7 @@ class MetSimGUI(QMainWindow):
             return copy.copy(value_written)
 
         try:
-            value_read = float(input_box.text())
+            value_read = value_type(input_box.text())
 
             # Convert the value to the units of the model
             if unit != 1.0:
@@ -4445,6 +4862,22 @@ class MetSimGUI(QMainWindow):
             self.const.disruption_mass_max_ratio, unit=0.01)
 
         ### ###
+
+
+        ### Autofit parameters ###
+
+        self.pso_iterations = self._tryReadBox(self.inputAutoFitPSOIterations, self.pso_iterations, \
+            value_type=int)
+        self.pso_particles = self._tryReadBox(self.inputAutoFitPSOParticles, self.pso_particles, \
+            value_type=int)
+
+        self.autofit_mag_weight = self._tryReadBox(self.inputAutoFitMagWeight, self.autofit_mag_weight)
+        self.autofit_lag_weight_ht_change = self._tryReadBox(self.inputAutoFitLagWeightHtChange, \
+            self.autofit_lag_weight_ht_change, unit=1000)
+        self.autofit_lag_weights = self._tryReadBox(self.inputAutoFitLagWeights, self.autofit_lag_weights, \
+            value_type=lambda x: list(map(float, x.split(","))))
+
+        ###
 
 
         ### Radar measurements ###
@@ -4824,8 +5257,8 @@ class MetSimGUI(QMainWindow):
 
 
     def fitTimeOffset(self, norm_sim_time, norm_sim_len, norm_sim_vel):
-        """ Fit the time at which a simulation passes the height of the first point to the lengths used in the
-            fits.
+        """ Fit the time at which a simulation passes the height of the first point to the lengths used by the
+            automated fit, with the same weights.
 
         Arguments:
             norm_sim_time: [ndarray] Simulated times from the height of the first point (s).
@@ -4844,7 +5277,8 @@ class MetSimGUI(QMainWindow):
             for obs in self.traj.observations])
 
         return fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, fit_input_data[:, 2], \
-            fit_input_data[:, 3], time_offset_max=time_offset_max)
+            fit_input_data[:, 3], weights=lagWeights(fit_input_data[:, 0], self.autofit_lag_weights, \
+            self.autofit_lag_weight_ht_change), time_offset_max=time_offset_max)
 
 
 
@@ -6399,6 +6833,18 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def autoFitMethodToggle(self, text):
+        """ Select method of auto fit. """
+
+        self.autofit_method = text        
+
+        # Enable/disable PSO options
+        self.inputAutoFitPSOIterations.setDisabled("PSO" not in text)
+        self.inputAutoFitPSOParticles.setDisabled("PSO" not in text)
+
+
+
+
     def visiblePoints(self):
         """ Take the observed points which are shown in the plots.
 
@@ -6444,7 +6890,8 @@ class MetSimGUI(QMainWindow):
 
 
     def fitInputData(self):
-        """ Collect the observed points used in the fits, which are the visible points of the chosen stations.
+        """ Collect the observed points used by the automated fit and by the fit of the time offset, which are
+            the visible points of the chosen stations.
 
         Return:
             fit_input_data: [ndarray] One row per magnitude or length, see
@@ -6538,6 +6985,221 @@ class MetSimGUI(QMainWindow):
 
         QMainWindow.closeEvent(self, event)
 
+
+
+    def autoFit(self):
+        """ Run the auto fit procedure. """
+
+        # Read inputs
+        self.readInputBoxes()
+
+        # Construct the input data matrix
+        fit_input_data = self.fitInputData()
+        if not len(fit_input_data):
+            print("No station is chosen, so there is nothing to fit!")
+            return None
+
+
+        # Disable the fit button (have to force update by calling "repaint")
+        self.autoFitButton.setStyleSheet("background-color: red")
+        self.autoFitButton.setDisabled(True)
+        self.repaint()
+
+
+        print()
+        print("===================")
+        print("AUTO FIT REFINEMENT")
+        print("===================")
+        print()
+
+
+        # Store original constants
+        const_original = copy.deepcopy(self.const)
+
+        # Save current simulation results
+        simulation_results_prefit = self.simulation_results
+
+
+        ### Only fit parameters of fragmentation processes which are used ###
+
+        p0 = []
+        bounds = []
+        param_string = 'm'
+        const = copy.deepcopy(self.const)
+
+
+        # Select meteoroid parameters
+        meteoroid_params = [const.m_init, const.v_init, const.rho, const.sigma]
+        meteoroid_bounds = [[0.1*const.m_init, 2*const.m_init],
+                            [0.9*const.v_init, 1.1*const.v_init],
+                            [100, 6000],
+                            [0.25*const.sigma, 4*const.sigma]]
+
+        p0 += meteoroid_params
+        bounds += meteoroid_bounds
+
+
+        # Add erosion parameters if the erosion is on
+        if const.erosion_on:
+
+            erosion_params = [const.erosion_height_start, const.erosion_coeff, \
+                const.erosion_height_change, const.erosion_coeff_change, \
+                const.erosion_mass_index, const.erosion_mass_min, const.erosion_mass_max]
+
+            erosion_bounds = [[70000, 130000],
+                              [0.0, 5.0/1e6],
+                              [70000, 130000],
+                              [0.0, 5.0/1e6],
+                              [1.0, 3.0],
+                              [1e-12, 1e-9],
+                              [1e-11, 1e-7]]
+
+            p0 += erosion_params
+            bounds += erosion_bounds
+
+            param_string += 'e'
+
+
+        # Add distuption parameters if the disruption is on
+        if const.disruption_on:
+
+            disruption_params = [const.compressive_strength, const.disruption_erosion_coeff, \
+                const.disruption_mass_index, const.disruption_mass_min_ratio, \
+                const.disruption_mass_max_ratio, const.disruption_mass_grain_ratio]
+
+            disruption_bounds = [[0.1*const.compressive_strength, 10*const.compressive_strength],
+                                 [0.0, 1.0/1e6],
+                                 [1.0, 3.0],
+                                 [0.01, 50.0],
+                                 [0.1, 80.0],
+                                 [0.0, 100.0]]
+
+            p0 += disruption_params
+            bounds += disruption_bounds
+
+            param_string += 'd'
+
+
+        ### ###
+
+
+
+        # Normalize the fit parameters to the [0, 1] range
+        mini_norm_handle = MinimizationParameterNormalization(p0)
+        p0_normed, bounds_normed = mini_norm_handle.normalizeBounds(bounds)
+
+
+        # Print residual value
+        print("Starting residual value: {:.5f}".format(fitResiduals(p0_normed, fit_input_data, \
+            param_string, const, self.traj, mini_norm_handle, mag_weight=self.autofit_mag_weight, \
+            lag_weights=self.autofit_lag_weights, lag_weight_ht_change=self.autofit_lag_weight_ht_change, \
+            verbose=False, fit_time_offset=const.fit_lag_time_offset)))
+        print()
+
+
+
+        print("Method:", self.autofit_method)
+
+
+        if self.autofit_method == "Local":
+
+            ### scipy minimize ###
+
+            # Run the fit
+            res = scipy.optimize.minimize(fitResiduals, p0_normed, args=(fit_input_data, param_string, \
+                const, self.traj, mini_norm_handle, self.autofit_mag_weight, self.autofit_lag_weights, \
+                self.autofit_lag_weight_ht_change, True, self, const.fit_lag_time_offset), \
+                bounds=bounds_normed, tol=0.001)
+
+            print(res)
+
+            fit_params = res.x
+
+
+            ### ###
+
+
+        # PSO optimization
+        else:
+
+            print()
+            print("N particles:", self.pso_particles)
+            print("Iterations:", self.pso_iterations)
+
+            ### pyswarms ###
+
+            import pyswarms as ps
+            from pyswarms.utils.plotters import plot_cost_history
+
+
+            # Set up hyperparameters
+            #options = {'c1': 0.5, 'c2': 0.7, 'w':0.9}
+            options = {'c1': 0.6, 'c2': 0.3, 'w': 0.9, 'k': 10, 'p': 1}
+
+
+            # Set up bounds (min, max) are (0, 1)
+            pso_bounds = (np.zeros(len(p0_normed)), np.ones(len(p0_normed)))
+
+
+            init_pos = None
+
+
+            # If PSO local optimization is desired, create a tight cluster of particles around the initial
+            #   parameters
+            if self.autofit_method == "PSO local":
+
+                # Create particles in a tight Gaussian around the initial parameters
+                init_pos = np.random.normal(loc=p0_normed, scale=0.2 + np.zeros_like(p0_normed), \
+                    size=(self.pso_particles - 1, len(p0_normed)))
+                init_pos[init_pos < 0] = abs(init_pos[init_pos < 0])
+                init_pos[init_pos > 1] = 1 - init_pos[init_pos > 1] + 1
+
+                # Add manual fit to initial positions
+                init_pos = np.append(init_pos, np.array([p0_normed]), axis=0)
+
+
+            # Call instance of PSO with bounds argument
+            optimizer = ps.single.LocalBestPSO(n_particles=self.pso_particles, dimensions=len(p0_normed), \
+                options=options, bounds=pso_bounds, bh_strategy='reflective', vh_strategy='invert', \
+                init_pos=init_pos)
+
+
+            # Run PSO
+            cost, pos = optimizer.optimize(fitResidualsListArguments, iters=self.pso_iterations, \
+                n_processes=mp.cpu_count() - 1, fit_input_data=fit_input_data, param_string=param_string, \
+                const_original=const, traj=self.traj, mini_norm_handle=mini_norm_handle, \
+                mag_weight=self.autofit_mag_weight, lag_weights=self.autofit_lag_weights, \
+                lag_weight_ht_change=self.autofit_lag_weight_ht_change, verbose=False, \
+                fit_time_offset=const.fit_lag_time_offset)
+
+            print(cost, pos)
+
+            fit_params = pos
+
+
+            # Plot the cost history
+            plot_cost_history(optimizer.cost_history)
+            plt.show()
+
+            ### ###
+
+
+
+        # Enable the fit button
+        self.autoFitButton.setDisabled(False)
+        self.autoFitButton.setStyleSheet("background-color: #efebe7")
+
+
+        # Init a Constants instance with fitted parameters
+        const_fit = extractConstantParams(const_original, fit_params, param_string, mini_norm_handle)
+
+        # Take the simulation results prior to auto fit, which become the previous simulation results
+        self.simulation_results = simulation_results_prefit
+
+        # Assign fitted parameters and run the Simulation
+        self.const = const_fit
+        self.updateInputBoxes()
+        self.runSimulationGUI()
 
 
     def toggleFragmentation(self, event):
