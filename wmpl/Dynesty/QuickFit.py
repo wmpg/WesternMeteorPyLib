@@ -131,8 +131,9 @@ class FitStopped(Exception):
 
 class QuickFitResult(object):
     def __init__(self, status, message, values, start, best, n_sims, limits, at_limit, improved, problem, \
-        lowered):
-        """ Result of a quick fit, or of its progress so far.
+        lowered, posterior=None):
+        """ Result of a quick fit, or of its progress so far. The result of a nested sampling run has the
+            same form, see wmpl.Dynesty.FitRun.loadRunResult.
 
         Arguments:
             status: [str] One of:
@@ -156,6 +157,10 @@ class QuickFitResult(object):
                 if no settings were lowered.
             lowered: [dict] Values of h_kill (m) and v_kill (m/s) in the manual fit and in the simulations of
                 the fit, only of the ones which were lowered.
+
+        Keyword arguments:
+            posterior: [dict] Median and the lower and the upper limit of the 95% range of every parameter,
+                as a tuple by its name. None by default, as the quick fit does not find them.
         """
 
         self.status = status
@@ -167,6 +172,7 @@ class QuickFitResult(object):
         self.improved = improved
         self.problem = problem
         self.lowered = lowered
+        self.posterior = posterior
 
         # Log-likelihood and RMS of the light curve (mag) and the lag (m), which are -np.inf and None if the
         #   simulation cannot be compared with all points

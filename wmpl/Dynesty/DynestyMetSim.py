@@ -20,6 +20,7 @@ import shutil
 import sys
 import tempfile
 import time
+import traceback
 
 import numpy as np
 import pandas as pd
@@ -44,10 +45,12 @@ from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrate
     isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodFinalMass, logLikelihoodDynesty, FINAL_MASS_ERROR
 from wmpl.Dynesty.FitPriors import V_KILL_MAX, FitPriorsError, writePriorsFromFit
+from wmpl.Dynesty.FitProblem import loadFitProblem
+from wmpl.Dynesty.FitRun import LOCK_FILE, PROBLEM_SUFFIX, RunStatus, fittedNames
 from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
-from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, nautilusFilePath, \
-    isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, runNautilus, \
-    restoreNautilusResults
+from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, N_EFFECTIVE, \
+    RunStopped, nautilusFilePath, isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, \
+    runNautilus, restoreNautilusResults
 from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, plotJSONDataVsObs, \
@@ -58,6 +61,7 @@ from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, p
     plotUSGLightCurve, plotUSGSimulation, plotWake, plotDynestyResults
 from wmpl.MetSim.MetSimErosion import Fragment
 from wmpl.Utils.AtmosphereDensity import addAtmosphereArguments, setAtmosphere
+from wmpl.Utils.OSTools import lockFileProcess, mkdirP, unlockFileProcess
 from wmpl.Utils.Pickling import loadPickle
 
 
@@ -646,6 +650,155 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, m
 
         setupDirAndRunDynesty(input_dir, prior=prior_file, extraprior_file=extraprior_file, \
             manual_fit=manual_fit, **kwargs)
+
+
+
+def runFitProblem(problem_file, output_dir="", resume=True, only_plot=False, cores=None, save_backup=True, \
+    n_live=None):
+    """ Run a fit which was saved by the fit window of the MetSim GUI. The state of the run is saved in the
+        output folder for the GUI, and the run stops if there is a stop file, see wmpl.Dynesty.FitRun.
+
+    Arguments:
+        problem_file: [str] Path to the file, see wmpl.Dynesty.FitProblem.saveFitProblem.
+
+    Keyword arguments:
+        output_dir: [str] Path to the output folder. Empty string by default, which uses the one of the file.
+        resume: [bool] Resume the last run instead of starting a new one. True by default.
+        only_plot: [bool] Only make the plots of the last run. False by default.
+        cores: [int] Number of processes. None by default, which uses all available cores.
+        save_backup: [bool] Save a backup of the results. True by default.
+        n_live: [int] Number of live points of a new run. None by default, which uses the one of nautilus.
+
+    Return:
+        [bool] False if the run has failed.
+    """
+
+    out_folder = os.path.abspath(output_dir or os.path.dirname(os.path.abspath(problem_file)))
+    mkdirP(out_folder)
+
+    run_options = dict(resume=resume, cores=(cores or multiprocessing.cpu_count()), save_backup=save_backup, \
+        n_live=n_live)
+
+    # The plots can also be made while the run goes on
+    if only_plot:
+        runOrPlotProblem(problem_file, out_folder, **run_options)
+        return True
+
+    # Only one process can work on the run. The GUI takes the lock for a moment to see if it is free
+    locked, lock_file = lockFileProcess(os.path.join(out_folder, LOCK_FILE), timeout=5.0)
+    if not locked:
+        print("The run in {:s} is already running".format(out_folder))
+        return False
+
+    run_status = RunStatus(out_folder, run_options['cores'], N_EFFECTIVE)
+    try:
+        run_status.update('running')
+        runOrPlotProblem(problem_file, out_folder, run_status=run_status, **run_options)
+        run_status.update('finished')
+
+    except RunStopped as e:
+        print("\n{}".format(e))
+        run_status.update('stopped')
+
+    except KeyboardInterrupt:
+        run_status.update('stopped')
+        raise
+
+    except Exception as e:
+
+        traceback.print_exc()
+        error = "{:s}: {}".format(type(e).__name__, e)
+
+        # The result is complete if only the plots have failed
+        if run_status.values['state'] == 'plotting':
+            run_status.update('finished', \
+                message="Not all plots and tables could be made. {:s}".format(error))
+        else:
+            run_status.update('failed', message=error)
+
+        return False
+
+    finally:
+        run_status.removeStopFile()
+        unlockFileProcess(lock_file)
+
+    return True
+
+
+
+def runOrPlotProblem(problem_file, out_folder, run_status=None, resume=True, cores=1, save_backup=True, \
+    n_live=None):
+    """ Set up the output folder of a saved fit, and run it or make the plots of the last run. The
+        observations, the priors and all settings of the simulation are used as they are in the file.
+
+    Arguments:
+        problem_file: [str] Path to the file with the fit.
+        out_folder: [str] Path to the output folder.
+
+    Keyword arguments:
+        run_status: [RunStatus object] State of the run. None by default, which only makes the plots.
+        resume, cores, save_backup, n_live: See runFitProblem.
+    """
+
+    if not DYNESTY_FOUND:
+        raise ImportError("Dynesty package not found, which is needed for the plots")
+
+    problem = loadFitProblem(problem_file)
+    obs_data, bounds, flags_dict, fixed_values = problem.obs, problem.bounds, problem.flags_dict, \
+        problem.fixed_values
+
+    if run_status is not None:
+        run_status.update('running', fit_params=fittedNames(problem))
+
+    # Check that the run starts from the solution which was shown in the GUI
+    log_likelihood = problem.logLikelihood()
+    print("Log-likelihood of the start values: {!r}".format(float(log_likelihood)))
+    if (problem.start_log_likelihood is not None) and (not np.isclose(log_likelihood, \
+        problem.start_log_likelihood, rtol=1e-6, atol=0)):
+
+        raise ValueError("The log-likelihood of the start values was {!r} in the GUI, so the simulations " \
+            "are different here".format(problem.start_log_likelihood))
+
+    # Select the checkpoint, with the number of the run in the names of all files
+    event_name = os.path.basename(problem_file).replace(PROBLEM_SUFFIX, "")
+    dynesty_file, _, run_suffix = selectRunFile(os.path.join(out_folder, event_name + '.dynesty'), \
+        out_folder, 'nautilus', resume or (run_status is None))
+    base_name = event_name + run_suffix
+    log_file_path = os.path.join(out_folder, "log_{:s}.txt".format(base_name))
+
+    # Save the priors in the usual form
+    prior_files = []
+    for lines, extension in ((problem.prior_lines, '.prior'), (problem.extraprior_lines, '.extraprior')):
+        if lines:
+            prior_files.append(os.path.join(out_folder, event_name + extension))
+            with open(prior_files[-1], 'w') as f:
+                f.write("# Priors of {:s}, which has also the observations and the settings of the " \
+                    "simulation\n".format(os.path.basename(problem_file)))
+                f.write("\n".join(lines) + "\n")
+
+    setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values, dynesty_file=dynesty_file, \
+        prior_path=prior_files, base_name=base_name, log_file_path=log_file_path)
+
+    # Plot the manual fit
+    plotJSONDataVsObs(obs_data, out_folder)
+
+    with open(os.path.join(out_folder, "obs_data_{:s}.json".format(base_name)), 'w') as f:
+        json.dump(vars(obs_data), f, indent=4, default=jsonDefault)
+
+    if run_status is not None:
+        dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, cores, \
+            output_folder=out_folder, base_name=base_name, log_file_path=log_file_path, \
+            save_backup=save_backup, n_live=n_live, run_status=run_status)
+        return None
+
+    restored_run = restoreRunResults(dynesty_file, os.path.join(out_folder, \
+        "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path, bounds, flags_dict, fixed_values)
+    if restored_run is None:
+        print("The results of {:s} could not be loaded, skipping the plots".format(base_name))
+        return None
+
+    plotDynestyResults(restored_run[0], obs_data, flags_dict, fixed_values, out_folder, base_name, \
+        log_file_path, cores, save_backup=save_backup)
 
 
 
@@ -1532,7 +1685,8 @@ def replayInTheFrameOfTheRun(obs_data, ground_frame, source):
 
 
 def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_core=1, output_folder="", 
-                    base_name="",log_file_path="", pool_MPI=None, save_backup=True, n_live=None):
+                    base_name="",log_file_path="", pool_MPI=None, save_backup=True, n_live=None, \
+                    run_status=None):
     """ Main function to run the nested sampling with dynesty, or with nautilus for a nautilus checkpoint.
 
     Arguments:
@@ -1550,6 +1704,8 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         pool_MPI: [object] MPI pool object for parallel execution. None by default.
         save_backup: [bool] Save a backup of the results. True by default.
         n_live: [int] Number of live points of a new run. None by default, which uses the one of the sampler.
+        run_status: [RunStatus object] Receives the progress of nautilus and the results, and can stop the
+            run, see wmpl.Dynesty.FitRun. None by default.
 
     Return:
         None
@@ -1637,7 +1793,8 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
     if isNautilusFile(dynesty_file):
         print("Resuming previous run:" if os.path.exists(dynesty_file) else "Starting new run:")
         results = runNautilus(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_core=n_core, \
-            pool_MPI=pool_MPI, n_live=n_live)
+            pool_MPI=pool_MPI, n_live=n_live, \
+            reportProgress=(None if run_status is None else run_status.reportProgress))
 
     # If using MPI, set up the dynamic sampler with the pool
     elif pool_MPI is not None:
@@ -1701,6 +1858,9 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
         results = dsampler.results
 
     print("SUCCESS: results ready!\n")
+
+    if run_status is not None:
+        run_status.saveResult(results, bounds, flags_dict)
 
     # check if output_folder is different from the dynesty_file folder
     if output_folder != os.path.dirname(dynesty_file):
@@ -1803,6 +1963,10 @@ if __name__ == "__main__":
         help="The input is a USG/CNEOS input file, in the format of the MetSim GUI. Only its light curve is " \
         "fitted, and a prior file or --metsim_json is needed.")
 
+    arg_parser.add_argument('--fit_problem', action="store_true", \
+        help="The input is a run saved by the fit window of the MetSim GUI, a file whose name ends with " \
+        "{:s}. The observations, the priors and all settings are taken from it.".format(PROBLEM_SUFFIX))
+
     arg_parser.add_argument('--metsim_json', metavar='METSIM_JSON', type=str, default="",
         help="Path to a JSON file saved by the MetSim GUI. The priors are made around the values of this " \
         "manual fit, instead of taking them from the prior files.")
@@ -1858,6 +2022,22 @@ if __name__ == "__main__":
         sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera, \
         lc_file=cml_args.lc, usg_input=cml_args.usg, wake_dir=cml_args.wake, \
         n_wakes=cml_args.n_wakes)
+
+    # Run a fit saved by the GUI, which has everything that the other options would change
+    if cml_args.fit_problem:
+
+        used_options = ('input_dir', 'fit_problem', 'output_dir', 'new_dynesty', 'only_plot', 'cores', \
+            'save_backup', 'nlive')
+        wrong_options = [name for name, value in vars(cml_args).items() if (name not in used_options) \
+            and (value != arg_parser.get_default(name))]
+        if wrong_options:
+            arg_parser.error("These options cannot be used with --fit_problem: {:s}".format( \
+                ", ".join(wrong_options)))
+
+        finished = runFitProblem(cml_args.input_dir, output_dir=cml_args.output_dir, \
+            resume=cml_args.new_dynesty, only_plot=cml_args.only_plot, cores=cml_args.cores, \
+            save_backup=cml_args.save_backup, n_live=cml_args.nlive)
+        sys.exit(0 if finished else 1)
 
     # Check the options which add lines to the priors made from the manual fit
     manual_fit_options = {name: getattr(cml_args, name) for name in ('mag_offset', ) + FINAL_MASS_PARAMETERS}

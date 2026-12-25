@@ -45,12 +45,20 @@ N_LIVE = 2000
 # Number of effective samples at which a run is finished
 N_EFFECTIVE = 10000
 
+# Time between the reports of the progress of a run (s)
+PROGRESS_INTERVAL = 5.0
+
 # Range of the parameters with a normal prior in standard deviations, the same as in priorDynesty
 NORMAL_PRIOR_RANGE = 8.0
 
 # Flag of the normal priors in the record of a run whose samples were made with priorNautilus. An older
 #   version of the code, which would read these samples wrongly, takes it as another prior and refuses the run
 UNIFORM_SAMPLES_FLAG = 'sampled uniformly'
+
+
+
+class RunStopped(Exception):
+    """ The run was stopped before it has finished, and can be resumed from its checkpoint. """
 
 
 
@@ -342,7 +350,7 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
 
 
 def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_core=1, pool_MPI=None, \
-    n_live=None, seed=None, verbose=True):
+    n_live=None, seed=None, verbose=True, reportProgress=None):
     """ Run nautilus, or continue the run if the checkpoint exists.
 
     Arguments:
@@ -358,6 +366,8 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
         n_live: [int] Number of live points of a new run. None by default, which uses 2000.
         seed: [int] Seed of the random numbers. None by default.
         verbose: [bool] Print the progress. True by default.
+        reportProgress: [function] Function called with the sampler every PROGRESS_INTERVAL. The run ends with
+            the exception RunStopped if it returns False. None by default.
 
     Return:
         [RestoredDynestyResults] Results in the format of dynesty.
@@ -377,8 +387,27 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
             signal.signal(signal.SIGINT, signal_handler or signal.default_int_handler)
 
     # Draw new samples in the final regions, as the ones which were used to find the regions are biased
+    run_options = {'n_eff': N_EFFECTIVE, 'discard_exploration': True}
+
     try:
-        sampler.run(n_eff=N_EFFECTIVE, discard_exploration=True, verbose=verbose)
+        if reportProgress is None:
+            sampler.run(verbose=verbose, **run_options)
+
+        else:
+            if verbose:
+                sampler.print_status(header=True)
+
+            # Interrupt the run for the reports, which nautilus does after it has saved the checkpoint
+            while not sampler.run(timeout=PROGRESS_INTERVAL, **run_options):
+
+                if verbose:
+                    sampler.print_status('Running', end='\r')
+
+                if not reportProgress(sampler):
+                    raise RunStopped("The run was stopped, and can be resumed")
+
+            if verbose:
+                sampler.print_status('Finished')
 
     # Stop the processes started by nautilus, without waiting for simulations which were interrupted
     finally:

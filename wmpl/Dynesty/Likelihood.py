@@ -579,6 +579,9 @@ def simulatedLengthsDynesty(simulation_results, obs_metsim_obj):
     time_data = np.asarray(obs_metsim_obj.time_lag, dtype=np.float64)
     len_data = np.asarray(obs_metsim_obj.length, dtype=np.float64)
 
+    if not len(len_data):
+        return len_data, 0.0
+
     # Find the simulated length and time at the height where the observed length is zero
     height_ref = getattr(obs_metsim_obj, 'height_ref', obs_metsim_obj.height_lag[0])
     len_beg = np.interp(height_ref, np.flip(ht_arr), np.flip(len_arr), left=np.nan, right=np.nan)

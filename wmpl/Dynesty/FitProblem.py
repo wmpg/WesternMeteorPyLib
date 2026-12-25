@@ -43,7 +43,8 @@ COMPARED_ARRAYS = ('time_arr', 'leading_frag_height_arr', 'leading_frag_length_a
 
 
 class FitProblem(object):
-    def __init__(self, obs, bounds, flags_dict, fixed_values, start_values):
+    def __init__(self, obs, bounds, flags_dict, fixed_values, start_values, prior_lines=None, \
+        extraprior_lines=None, start_log_likelihood=None):
         """ Observations, parameters and start values of a fit. The speed and the zenith angle are in the
             inertial frame of the trajectory, as the priors of the nested sampling.
 
@@ -54,6 +55,13 @@ class FitProblem(object):
             fixed_values: [dict] Values of the parameters which are not fitted.
             start_values: [dict] Values of the fitted parameters in the manual fit. They are linear, also for
                 the parameters whose bounds are logarithmic.
+
+        Keyword arguments:
+            prior_lines: [list of str] Lines of the prior file from which the bounds were made. None by
+                default.
+            extraprior_lines: [list of str] Lines of the extraprior file. None by default.
+            start_log_likelihood: [float] Log-likelihood of the start values when the problem was saved, with
+                which a run in another process is checked. None by default.
         """
 
         self.obs = obs
@@ -61,6 +69,9 @@ class FitProblem(object):
         self.flags_dict = flags_dict
         self.fixed_values = fixed_values
         self.start_values = start_values
+        self.prior_lines = prior_lines
+        self.extraprior_lines = extraprior_lines
+        self.start_log_likelihood = start_log_likelihood
 
 
 
@@ -241,7 +252,8 @@ def makeFitProblem(const, lum_points, lag_points, height_ref, fit_params=None, r
         noise_lag=obs.noise_lag)
     start_values = {name: start_values[name] for name in flags_dict}
 
-    return FitProblem(obs, bounds, flags_dict, fixed_values, start_values)
+    return FitProblem(obs, bounds, flags_dict, fixed_values, start_values, prior_lines=prior_lines, \
+        extraprior_lines=extraprior_lines)
 
 
 

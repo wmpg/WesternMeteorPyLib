@@ -255,6 +255,46 @@ def testUnfinishedRun(tmp_path):
 
 
 
+def testStoppedRunGoesOnAsBefore(tmp_path, monkeypatch):
+    """ Check that the reports of the progress and a stop with a later resume do not change the samples. """
+
+    pytest.importorskip('nautilus')
+
+    monkeypatch.setattr(Nautilus, 'logLikelihoodDynesty', gaussianLogLikelihood)
+    monkeypatch.setattr(Nautilus, 'N_EFFECTIVE', 2000)
+    monkeypatch.setattr(Nautilus, 'PROGRESS_INTERVAL', 0.1)
+
+
+    def runWithReports(name, reportProgress):
+
+        return Nautilus.runNautilus(str(tmp_path/name), None, BOUNDS, FLAGS, {}, n_live=300, seed=1, \
+            verbose=False, reportProgress=reportProgress)
+
+
+    expected = runWithReports('event1_nautilus.h5', None)
+
+    # Stop the run in the search and in the final sampling
+    explored = []
+
+    def stopTwice(sampler):
+
+        explored.append(bool(sampler.explored))
+        return not ((len(explored) == 2) or (sampler.explored and (explored.count(True) == 1)))
+
+    n_stops = 0
+    while True:
+        try:
+            results = runWithReports('event2_nautilus.h5', stopTwice)
+            break
+        except Nautilus.RunStopped:
+            n_stops += 1
+
+    assert (n_stops == 2) and (not explored[1])
+    assert np.array_equal(results.samples, expected.samples)
+    assert np.array_equal(results.logwt, expected.logwt)
+
+
+
 def slowLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
     """ Take 0.3 s for every sample, and make the file given as the observations at the start. """
 

@@ -8,6 +8,7 @@
 - [Installation & Setup](#installation--setup)
 - [Usage](#usage)
   - [Step by Step: from a Manual Fit to the Uncertainties](#step-by-step-from-a-manual-fit-to-the-uncertainties)
+  - [Runs Started in the MetSim GUI](#runs-started-in-the-metsim-gui)
   - [Quick Fit](#quick-fit)
   - [Basic Command](#basic-command)
   - [Monitoring Progress](#monitoring-progress)
@@ -54,6 +55,7 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 | `FitPriors.py` | Prior files made from a manual MetSim fit |
 | `FitProblem.py` | Observations, priors and start values of a fit made from the MetSim GUI |
 | `QuickFit.py` | [Quick fit](#quick-fit), which improves a manual fit without the nested sampling |
+| `FitRun.py` | [Runs started in the MetSim GUI](#runs-started-in-the-metsim-gui): their folders, state and results |
 | `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
 | `Nautilus.py` | Run and results of the nautilus sampler |
 | `Results.py` | Results restored from the backup file |
@@ -114,6 +116,17 @@ Which options are needed depends on the observations:
 | CAMO meteor with a measured wake | [`--wake`](#the-wake) |
 | Meteorite fall, or a light curve with an uncertain calibration | [`--final_mass`, `--mag_offset`](#recovered-mass-and-calibration-error) |
 | Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
+
+The easiest way for a meteor which was fitted in the MetSim GUI is to start the run there, see [Runs Started in the MetSim GUI](#runs-started-in-the-metsim-gui).
+
+### Runs Started in the MetSim GUI
+The [fit window of the MetSim GUI](../Docs/MetSimGUI.md#starting-a-run-from-the-fit-window) starts a run with the parameters which are ticked there, follows it, and shows the best values and the 95% ranges next to the parameters. No prior file is needed. The run is a separate process of this program with the option `--fit_problem`:
+
+```
+python -m wmpl.Dynesty.DynestyMetSim event_nautilus_1/event_fit_problem.json --fit_problem --cores 8 --nlive 2000
+```
+
+The `_fit_problem.json` file is written by the GUI. It has the observed points, the priors and all settings of the simulation, so the run is the same on every computer. Only `--output_dir`, `--cores`, `--nlive`, `-new`, `-plot` and `-NoBackup` can be used with it. The same command resumes a run, and the run stops and saves its checkpoint if there is a file `run.stop` in its folder. At the start it is checked that the log-likelihood of the manual fit is the same as in the GUI.
 
 ### Quick Fit
 The quick fit improves a manual fit saved by the MetSim GUI in seconds to a few minutes. It finds the most likely values of the parameters you choose, e.g. the mass and the speed, or one fragment while everything else stays fixed. It gives **no uncertainties**, so it does not replace the nested sampling, but it saves the work of the last small changes by hand and gives the nested sampling a good start. It needs neither nautilus nor dynesty.
@@ -249,6 +262,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
 | `--wake` | Folder with the [wake profiles](#the-wake) measured with mirfit (`wid_*.txt`), which are fitted together with the light curve and the lag. |
 | `--n_wakes` | Number of wake profiles which are fitted, 10 by default, see [The Wake](#the-wake). `0` fits all. |
+| `--fit_problem` | The input is a `_fit_problem.json` file saved by the MetSim GUI, see [Runs Started in the MetSim GUI](#runs-started-in-the-metsim-gui). |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
 | `--pick_pos` | Position of the picks in the frames (0 to 1), as the meteor moves during the exposure. The heights of the light curve are moved to the end of the frames. <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs).<br>• `1`: Trailing edge. |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |

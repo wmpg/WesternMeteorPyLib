@@ -13,6 +13,7 @@ import ntpath
 import os
 import posixpath
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -24,7 +25,8 @@ from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFilePro
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, isFileChecked, jsonValues, keepSigintHandler, \
     exitWorkerOnSignal, reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, LogStream, \
-    initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace
+    initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace, \
+    startIndependentProcess
 
 
 
@@ -644,6 +646,49 @@ def testStopProcessStopsTheProcess():
 
     stopProcess(proc, timeout=10.0)
     assert not proc.is_alive()
+
+
+
+def testIndependentProcessGoesOnAfterItsParent(tmp_path):
+    """ A process goes on when the program which started it has ended, and its output is added to a file. """
+
+    output_path = str(tmp_path/"output.txt")
+    writeTextAtomic(output_path, "earlier\n")
+
+    # Write the last line after the program has ended
+    child_code = "import os, time; print(os.environ['TEXT'], flush=True); time.sleep(2.0); print('end')"
+    code = "import sys; from wmpl.Utils.OSTools import startIndependentProcess; " \
+        "startIndependentProcess([sys.executable, '-c', {!r}], {!r}, env={{'TEXT': 'beginning'}})".format( \
+        child_code, output_path)
+    subprocess.run([sys.executable, '-W', 'ignore', '-c', code], check=True, timeout=60.0)
+
+    with open(output_path) as f:
+        assert "end" not in f.read()
+
+    # Wait for the last line
+    time_start = time.time()
+    while time.time() - time_start < 20.0:
+        with open(output_path) as f:
+            lines = f.read().split()
+        if lines[-1] == "end":
+            break
+        time.sleep(0.1)
+
+    assert lines == ["earlier", "beginning", "end"]
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="Windows has no process groups with sessions")
+def testIndependentProcessHasItsOwnSession(tmp_path):
+    """ A process is not in the group of the program which started it, so it does not receive its CTRL-C. """
+
+    proc = startIndependentProcess([sys.executable, '-c', "import time; time.sleep(60)"], \
+        str(tmp_path/"output.txt"))
+
+    assert os.getsid(proc.pid) == proc.pid != os.getsid(0)
+
+    proc.kill()
+    proc.wait(timeout=10.0)
 
 
 
