@@ -126,6 +126,17 @@ replacing an old trajectory with a rebuilt one, importing results from a child) 
 holding a lock, the file `.import.lock` in `--dbdir`. Only one process holds it at a time, and the
 others wait.
 
+Before such a change begins, it is written down in a journal, the table `publish_journal` in
+`trajectories.db`. The files of a new solution are first written to the hidden folder
+`trajectories/.publishing_N`. Once they are complete, the old solution is removed, the folder is moved
+into its place, and the databases and the Monte Carlo queue are updated. The entry is removed from the
+journal at the end. If the process is killed in between, the change is finished or undone later, see
+[After a crash](#after-a-crash).
+
+The reports of the trajectories do not read `trajectories/.publishing_N`. If your own scripts read or copy
+`trajectories/`, let them skip the folders whose names begin with a dot, otherwise they can find a meteor
+twice.
+
 A trajectory which is being solved by one process is claimed in the database, so another process
 does not rebuild it at the same time. New observations of a trajectory which is in the Monte Carlo
 stage are held back and added in a later pass, once the Monte Carlo solution is saved.
@@ -344,7 +355,7 @@ The correlator keeps its state in SQLite databases in `--dbdir`:
 | Database | What it holds |
 | :--- | :--- |
 | `observations.db` | The observations which are paired into a trajectory (`paired_obs`) |
-| `trajectories.db` | Every trajectory with its observations and the path of its folder (`trajectories`), the trajectories which failed to solve (`failed_trajectories`), the observations which failed to extend an existing trajectory (`rejected_obs`), and when each day of `trajectories/` was last checked (`disk_sync`) |
+| `trajectories.db` | Every trajectory with its observations and the path of its folder (`trajectories`), the trajectories which failed to solve (`failed_trajectories`), the observations which failed to extend an existing trajectory (`rejected_obs`), when each day of `trajectories/` was last checked (`disk_sync`), and the changes which are being made now (`publish_journal`) |
 | `candidates.db` | The candidates written to `candidates/` and whether they were solved |
 | `ingest.db` | The observations read from the night folders, only with `--ingestcache` |
 | `trajectory_ids.db` | All trajectory IDs and which ID replaced which, only if it is [filled separately](#the-history-of-the-trajectory-ids) |
@@ -615,7 +626,8 @@ ls /data/rms_data/phase1/*.pickle | wc -l
 Stop a process with CTRL-C, or by sending it `SIGINT`. It logs `CTRL-C pressed, exiting
 gracefully....`, stops the worker processes and exits. A process can be stopped at any point:
 
-- A solution is either saved completely, with its files and database records, or not at all.
+- A solution is either saved completely, with its files and database records, or not at all, see
+  [After a crash](#after-a-crash).
 - Claims left by a stopped process are cleared when the correlator starts again, and the candidates
   and simple solutions which were being worked on are picked up again.
 - Observations are marked as paired only after their solution is saved, so nothing is lost; at worst
@@ -627,6 +639,51 @@ processes, update the code, and start them again.
 If a process is stopped while it solves, the meteors of that bin may be grouped slightly differently
 after the restart than they would have been without the interruption, because a part of the bin was
 already saved. This is normal and happens in the same way when data arrives late.
+
+### After a crash
+
+If a process is killed while it publishes a solution, start the correlator again. Nothing has to be
+repaired by hand. The change which was open is taken from the journal and:
+
+- **finished**, if the files of the new solution were complete. The old solution is removed and the new one
+  takes its place.
+- **undone**, if they were not. The incomplete files are deleted, the old solution stays, and the meteor is
+  solved again in one of the next passes.
+
+This is done when a process starts, and also when another process which is still running publishes its next
+solution. The removal of duplicate solutions is always finished. The import of a solution from a child node
+is finished if its files can still be read, otherwise it is imported again an hour later.
+
+The log then has a line like one of these:
+
+```
+finished the publication of 20261213021949_yyGPp begun at 2026-12-24 06:00:12 UTC, which was interrupted
+undid the publication of 20261213021949_yyGPp begun at 2026-12-24 06:00:12 UTC, which was interrupted
+```
+
+They are only for information. If the disk cannot be read or written, the line says
+`unable to finish or undo` with the reason, and it is tried again with every following publication until
+it works. Correct what the reason says, e.g. free some disk space.
+
+While the correlator runs, one entry in the journal is normal. To see the entries which are open:
+
+``` bash
+sqlite3 -readonly /home/user/traj_db/trajectories.db "select * from publish_journal"
+```
+
+Do not delete the entries or the `trajectories/.publishing_N` folders by hand, the correlator removes
+both.
+
+After a power failure, the files written in the last seconds may be damaged. If the `.pickle` file of the
+open solution cannot be read, its observations are free again and the meteor is solved again. Damaged
+reports and plots are not noticed.
+
+A new solution of an object [bound to the Earth](#objects-bound-to-the-earth) is put into the queue of the
+geocentric pipeline before the journal is written. If the process is killed just then, the old solution
+stays until the meteor is solved again in the next pass.
+
+A version of WMPL without the journal ignores it. Before going back to such a version after a crash, start
+the current one once, so nothing is left open.
 
 ## Command line reference
 
@@ -705,7 +762,9 @@ python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database t
 A trajectory gets a new ID every time it is solved again, e.g. when a station uploads its data late. The
 removed rows of `trajectories.db` still show which ID was replaced by which, but they are deleted 21 days
 after the meteor, or moved to the monthly archives. `trajectory_ids.db` keeps this record for good. The correlator does
-not use it, and it has to be filled with a separate command.
+not make this database and never reads it. It is made and filled with a separate command. Once it exists, the
+correlator adds every solution which replaces another one, with the link between their IDs, when it publishes
+it.
 
 It has the following tables:
 
@@ -713,7 +772,7 @@ It has the following tables:
 | :--- | :--- |
 | `ids` | Every ID, with the status `1` if it is valid and `0` if it was removed |
 | `observations` | The observations of every ID, with the station, the mean time as a Julian date, and `ignored` set to `1` if the solver rejected the observation |
-| `links` | The old and the new ID, the kind of the change, and the date (UTC) of the run which recorded it. `trajectories.db` does not have the date of the change itself |
+| `links` | The old and the new ID, the kind of the change, and the date (UTC) when it was recorded. This is the date of the publication if the correlator recorded it, and otherwise the date of the run which filled the database |
 
 Two solutions are of the same meteor if they used the same observation, or if the new one considered all
 the observations which the old one used and rejected them. The kinds are:
@@ -739,8 +798,12 @@ python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database t
 ```
 
 The correlator can keep running, as `trajectories.db` is opened read-only and only for a moment. A run
-which was interrupted is completed by the next one. The IDs which are removed and overwritten between two runs
-are not recorded, as a new solution with the same reference time overwrites the row of the old one. This is why
+which was interrupted is completed by the next one. It adds the new meteors, the solutions of the child
+nodes and the removed duplicates. It also adds the links which the correlator could not write, e.g. as the
+database was locked (the log then says `unable to record that ... replaced ...`).
+
+An ID which is removed and overwritten between two runs is only missing if it was replaced by a solution of
+a child node, as a new solution with the same reference time overwrites the row of the old one. This is why
 once a day is not often enough.
 
 The first time, give the monthly archives too, from the oldest to the newest. Unpacked backups of

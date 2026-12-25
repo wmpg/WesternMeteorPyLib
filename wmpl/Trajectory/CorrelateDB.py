@@ -50,6 +50,9 @@ log = logging.getLogger("wmpl_logger")
 # Number of trajectories recorded in one transaction of the database of trajectory IDs
 ID_BATCH_SIZE = 1000
 
+# Name of the database with the history of the trajectory IDs
+ID_DB_NAME = 'trajectory_ids.db'
+
 # Version of the tables of trajectories.db, which is saved in the file. Raise it if the older code must not
 #   write to the database any more
 TRAJ_DB_VERSION = 1
@@ -740,6 +743,7 @@ class TrajectoryDatabase(object):
                     con.execute('drop table if exists rejected_obs')
                     con.execute('drop table if exists rejected_obs_versions')
                     con.execute('drop table if exists disk_sync')
+                    con.execute('drop table if exists publish_journal')
                     con.commit()
                 con.execute("""CREATE TABLE IF NOT EXISTS trajectories(
                             jdt_ref REAL UNIQUE,
@@ -794,6 +798,10 @@ class TrajectoryDatabase(object):
                 # Time when each day folder of trajectories was last matched to the database
                 con.execute('CREATE TABLE IF NOT EXISTS disk_sync(' \
                     'day VARCHAR UNIQUE, listed_at REAL, exact_at REAL)')
+
+                # Changes of the files and databases which are not finished, see addJournalEntry()
+                con.execute('CREATE TABLE IF NOT EXISTS publish_journal(' \
+                    'entry_id INTEGER PRIMARY KEY, started VARCHAR, entry VARCHAR)')
                 con.commit()
                 break
             except sqlite3.OperationalError as e:
@@ -893,6 +901,97 @@ class TrajectoryDatabase(object):
 
         # If we got this far, the retries failed
         return
+
+
+
+    def addJournalEntry(self, entry):
+        """ Write down a change of several files and databases before it begins, so it can be finished or
+            undone if the process stops in the middle of it.
+
+        Arguments:
+            entry: [dict] Description of the change, which can be saved as JSON.
+
+        Return:
+            [int] ID of the entry, or None if it could not be saved.
+        """
+
+        started = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+
+        return self._writeJournal('insert into publish_journal (started, entry) values (?, ?)', \
+            (started, json.dumps(entry)))
+
+
+
+    def updateJournalEntry(self, entry_id, entry):
+        """ Replace the description of a change in the journal.
+
+        Arguments:
+            entry_id: [int] ID of the entry.
+            entry: [dict] New description.
+
+        Return:
+            [bool] True if it was saved, False otherwise.
+        """
+
+        return self._writeJournal('update publish_journal set entry=? where entry_id=?', \
+            (json.dumps(entry), entry_id)) is not None
+
+
+
+    def removeJournalEntry(self, entry_id):
+        """ Remove a change from the journal once it is finished or undone.
+
+        Arguments:
+            entry_id: [int] ID of the entry.
+
+        Return:
+            [bool] True if it was removed, False otherwise.
+        """
+
+        return self._writeJournal('delete from publish_journal where entry_id=?', (entry_id,)) is not None
+
+
+
+    def _writeJournal(self, query, values):
+        """ Change the journal, trying again while the database is locked.
+
+        Arguments:
+            query: [str] SQL query.
+            values: [tuple] Values of the query.
+
+        Return:
+            [int] ID of the last added entry, or None if the change could not be saved.
+        """
+
+        for retry in range(10):
+            try:
+                cur = self.dbhandle.execute(query, values)
+                self.dbhandle.commit()
+                return cur.lastrowid
+            except sqlite3.OperationalError as e:
+                log.warning("failed to write to the journal, try {}/10".format(retry + 1))
+                log.warning("reason: {}".format(e))
+                sleep(1)
+
+        return None
+
+
+
+    def getJournalEntries(self):
+        """ Get the changes which were begun and not finished.
+
+        Return:
+            [list] An (entry_id, started, entry) tuple of every change, from the oldest to the newest.
+        """
+
+        try:
+            rows = self.dbhandle.execute('select entry_id, started, entry from publish_journal ' \
+                'order by entry_id').fetchall()
+        except sqlite3.Error as e:
+            log.warning("unable to read the journal: {}".format(e))
+            return []
+
+        return [(entry_id, started, json.loads(entry)) for entry_id, started, entry in rows]
 
 
 
@@ -3248,7 +3347,7 @@ class TrajectoryIDDatabase(object):
         every ID and the links from the old IDs to the ones which replaced them, and it is never purged.
     """
 
-    def __init__(self, db_path, db_name='trajectory_ids.db'):
+    def __init__(self, db_path, db_name=ID_DB_NAME):
         """ Open the database of trajectory IDs, and create it if it does not exist.
 
         Arguments:
@@ -3323,38 +3422,75 @@ class TrajectoryIDDatabase(object):
         for i in range(0, len(rws), ID_BATCH_SIZE):
             with self.dbhandle:
                 for traj_id, status, obs_json, ign_json in rws[i:i + ID_BATCH_SIZE]:
-                    status = 0 if status == 0 else 1
-
-                    # Add the ID or update its status
-                    row = self.dbhandle.execute('select status from ids where traj_id=?', \
-                        (traj_id,)).fetchone()
-                    if row is None:
-                        self.dbhandle.execute('insert into ids (traj_id, status, checked) values (?, ?, 0)', \
-                            (traj_id, status))
-                    elif (row[0] != status) and not (archive and status):
-                        self.dbhandle.execute('update ids set status=?, checked=0 where traj_id=?', \
-                            (status, traj_id))
-
-                    # Take the used and the rejected observations, without the numbers which some old
-                    #   solutions have instead of the IDs
-                    observations = {}
-                    for obs_str, ignored in [(ign_json, 1), (obs_json, 0)]:
-                        for obs_id in json.loads(obs_str or '[]'):
-                            if isinstance(obs_id, str):
-                                observations[obs_id] = ignored
-
-                    # Add the new observations and update the ones which were used or rejected since
-                    known_obs = dict(self.dbhandle.execute( \
-                        'select obs_id, ignored from observations where traj_id=?', (traj_id,)).fetchall())
-                    new_obs = [(traj_id, obs_id) + splitObservationID(obs_id) + (ignored,) \
-                        for obs_id, ignored in observations.items() if (obs_id not in known_obs) \
-                        or ((known_obs[obs_id] != ignored) and not archive)]
-                    if new_obs:
-                        self.dbhandle.executemany('insert or replace into observations values (?,?,?,?,?)', \
-                            new_obs)
-                        self.dbhandle.execute('update ids set checked=0 where traj_id=?', (traj_id,))
+                    self._addTrajectory(traj_id, status, json.loads(obs_json or '[]'), \
+                        json.loads(ign_json or '[]'), archive=archive)
 
         return set(rw[0] for rw in rws)
+
+
+
+    def _addTrajectory(self, traj_id, status, obs_ids, ign_obs_ids, archive=False):
+        """ Record an ID with its status and observations, without committing it.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+            status: [int] Status in the trajectory database, 0 if the solution was removed.
+            obs_ids: [list] IDs of the used observations.
+            ign_obs_ids: [list] IDs of the rejected observations.
+
+        Keyword arguments:
+            archive: [bool] Only add what is missing and mark an ID removed, see _addTrajectories(). False by
+                default.
+        """
+
+        status = 0 if status == 0 else 1
+
+        # Add the ID or update its status
+        row = self.dbhandle.execute('select status from ids where traj_id=?', (traj_id,)).fetchone()
+        if row is None:
+            self.dbhandle.execute('insert into ids (traj_id, status, checked) values (?, ?, 0)', \
+                (traj_id, status))
+        elif (row[0] != status) and not (archive and status):
+            self.dbhandle.execute('update ids set status=?, checked=0 where traj_id=?', (status, traj_id))
+
+        # Take the used and the rejected observations, without the numbers which some old solutions have
+        #   instead of the IDs
+        observations = {}
+        for id_list, ignored in [(ign_obs_ids, 1), (obs_ids, 0)]:
+            for obs_id in id_list:
+                if isinstance(obs_id, str):
+                    observations[obs_id] = ignored
+
+        # Add the new observations and update the ones which were used or rejected since
+        known_obs = dict(self.dbhandle.execute('select obs_id, ignored from observations where traj_id=?', \
+            (traj_id,)).fetchall())
+        new_obs = [(traj_id, obs_id) + splitObservationID(obs_id) + (ignored,) \
+            for obs_id, ignored in observations.items() if (obs_id not in known_obs) \
+            or ((known_obs[obs_id] != ignored) and not archive)]
+        if new_obs:
+            self.dbhandle.executemany('insert or replace into observations values (?,?,?,?,?)', new_obs)
+            self.dbhandle.execute('update ids set checked=0 where traj_id=?', (traj_id,))
+
+
+
+    def addReplacedID(self, old_solution, new_solution):
+        """ Record that a solution was replaced by another one and link their IDs. Nothing changes if it was
+            recorded before.
+
+        Arguments:
+            old_solution: [tuple] Trajectory ID, used observations and rejected observations of the old
+                solution.
+            new_solution: [tuple] The same of the new solution.
+        """
+
+        date = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        with self.dbhandle:
+            for (traj_id, obs_ids, ign_obs_ids), status in [(old_solution, 0), (new_solution, 1)]:
+                self._addTrajectory(traj_id, status, obs_ids or [], ign_obs_ids or [])
+
+            seq = self.dbhandle.execute('select seq from ids where traj_id=?', \
+                (old_solution[0],)).fetchone()[0]
+            self._linkRemovedID(old_solution[0], seq, date)
 
 
 

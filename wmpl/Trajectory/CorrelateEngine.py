@@ -2065,6 +2065,10 @@ class TrajectoryCorrelator(object):
 
 
 
+        # The parent writes every publication down in the journal, so it survives a stop of the process
+        use_journal = hasattr(self.dh, 'beginPublication') \
+            and (not getattr(self.dh, 'isRemoteChild', lambda: False)())
+
         # Check and publish the solution in one process at a time, so a concurrent import cannot install
         #   another solution of the same meteor between the checks and the saving
         lock_file = None
@@ -2147,6 +2151,31 @@ class TrajectoryCorrelator(object):
                     self.last_solve_deferred = True
                     return False
 
+                # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage, whereas
+                #   a solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a phase1 input
+                manage_phase1 = bool((mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2))
+
+                # A candidate of a long pass pairs only the observations its solution uses
+                if geocentric_only and (matched_obs is not None):
+                    matched_obs = [entry for entry in matched_obs if entry[1].id in traj.obs_ids]
+
+                if orig_traj:
+                    orig_traj.pre_mc_longname = os.path.split( \
+                        self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+                    traj.pre_mc_longname = orig_traj.pre_mc_longname
+
+                # Write down what is replaced before the first change, so the next start finishes or undoes it
+                #   if the process stops
+                if use_journal and (not self.dh.beginPublication(traj, orig_traj=orig_traj, \
+                    matched_obs=(matched_obs if mcmode != MCMODE_PHASE2 else None), \
+                    monte_carlo=(mcmode == MCMODE_PHASE2), geocentric=route_geocentric, \
+                    queue_input=manage_phase1)):
+
+                    log.warning("unable to write {} to the journal, keeping its input for retry".format( \
+                        getattr(traj, 'traj_id', "")))
+                    self.last_solve_deferred = True
+                    return False
+
                 # When an existing solution is replaced, the new observations are recorded as paired before
                 #   the old solution is removed, so a failed update keeps the old solution for the next pass
                 paired_early = False
@@ -2155,35 +2184,40 @@ class TrajectoryCorrelator(object):
                         log.warning("unable to record the paired observations of {}, keeping the previous " \
                             "solution {} for retry".format(getattr(traj, 'traj_id', ""), \
                             getattr(orig_traj, 'traj_id', "")))
+                        if use_journal:
+                            self.dh.endPublication()
                         self.last_solve_deferred = True
                         return False
                     paired_early = True
 
                 try:
+
+                    # The files of a new solution are complete before the previous solution is removed, except
+                    #   on a child node, whose input the parent gives out again if the node stops
+                    save_first = use_journal and (not route_geocentric)
+                    if save_first:
+                        log.info('Saving trajectory....')
+                        self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, \
+                            save_phase1=manage_phase1, publish_phase1=(mcmode == MCMODE_PHASE2))
+                        if not self.dh.confirmPublication():
+                            raise RuntimeError("the journal could not be written")
+
                     if orig_traj:
                         log.info("Removing the previous solution {} ...".format( \
                             os.path.dirname(orig_traj.traj_file_path)))
-                        remove_old_phase1 = (mcmode != MCMODE_PHASE2)
-                        orig_traj.pre_mc_longname = os.path.split( \
-                            self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
-                        self.dh.removeTrajectory(orig_traj, remove_phase1=remove_old_phase1)
-
-                        traj.pre_mc_longname = os.path.split( \
-                            self.dh.generateTrajOutputDirectoryPath(orig_traj, make_dirs=False))[-1]
+                        self.dh.removeTrajectory(orig_traj, remove_phase1=(mcmode != MCMODE_PHASE2))
 
                     # A queued object of the geocentric pipeline is not saved with the trajectories, but its
                     #   observations stay paired to it, so they are not paired into other trajectories
                     if route_geocentric:
-
-                        # A candidate of a long pass pairs only the observations its solution uses
-                        if geocentric_only and (matched_obs is not None):
-                            matched_obs = [entry for entry in matched_obs if entry[1].id in traj.obs_ids]
 
                         if (mcmode != MCMODE_PHASE2) and matched_obs and (not paired_early) \
                             and (self.dh.addPairedObs(matched_obs, traj.jdt_ref, verbose=verbose) is False):
 
                             log.warning("unable to record the paired observations of {}, keeping the " \
                                 "candidate for retry".format(getattr(traj, 'traj_id', "")))
+                            if use_journal:
+                                self.dh.endPublication()
                             self.last_solve_deferred = True
                             return False
 
@@ -2197,22 +2231,27 @@ class TrajectoryCorrelator(object):
 
                             log.warning("unable to retire {} in the database, keeping its input for " \
                                 "retry".format(traj.traj_id))
+                            if use_journal:
+                                self.dh.endPublication()
                             self.last_solve_deferred = True
                             return False
 
-                        return True
+                        if use_journal:
+                            if mcmode == MCMODE_PHASE2:
+                                self.dh.retirePhase1Input(orig_traj or traj)
+                            self.dh.endPublication()
 
-                    # A solution without the Monte Carlo phase is always handed to the Monte Carlo stage,
-                    #   whereas a solution that already ran Monte Carlo (modes 2, 3 and 7) must not write a
-                    #   phase1 input
-                    manage_phase1 = bool((mcmode & MCMODE_PHASE1) and not (mcmode & MCMODE_PHASE2))
+                        return True
 
                     # A new solution is saved, then recorded in the database, and only then queued for the
                     #   Monte Carlo stage, so the clean-up never sees a row without its files and the Monte
                     #   Carlo stage (local or remote) always finds the row
-                    log.info('Saving trajectory....')
-                    self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, \
-                        save_phase1=manage_phase1, publish_phase1=(mcmode == MCMODE_PHASE2))
+                    if save_first:
+                        self.dh.installPublication()
+                    else:
+                        log.info('Saving trajectory....')
+                        self.dh.saveTrajectoryResults(traj, self.traj_constraints.save_plots, \
+                            save_phase1=manage_phase1, publish_phase1=(mcmode == MCMODE_PHASE2))
 
                     if mcmode != MCMODE_PHASE2:
                         log.info('Updating database....')
@@ -2230,15 +2269,27 @@ class TrajectoryCorrelator(object):
                                 "solution and keeping the candidate for retry".format( \
                                 getattr(traj, 'traj_id', "")))
                             self.dh.withdrawTrajectory(traj)
+                            if use_journal:
+                                self.dh.endPublication()
                             self.last_solve_deferred = True
                             return False
 
+                        if use_journal and orig_traj:
+                            self.dh.linkReplacedID(orig_traj, traj)
+
                         self.dh.publishPhase1Input(traj, save_phase1=manage_phase1, verbose=verbose)
+
+                        if use_journal:
+                            self.dh.endPublication()
 
                 except Exception:
 
+                    # Finish the publication, or undo it if the new solution could not be saved
+                    if use_journal:
+                        self.dh.recoverPublications()
+
                     # Release the observations paired above if the new solution could not be saved
-                    if paired_early:
+                    elif paired_early:
                         self.dh.observations_db.unpairObs([entry[1].id for entry in matched_obs])
                     raise
 
@@ -2252,6 +2303,14 @@ class TrajectoryCorrelator(object):
                             getattr(traj, 'traj_id', '')))
                         self.last_solve_deferred = True
                         successful_traj_fit = False
+
+                    # The input is done too, so it is not solved again if the process stops before the caller
+                    #   retires it
+                    elif use_journal:
+                        self.dh.retirePhase1Input(orig_traj or traj)
+
+                    if use_journal:
+                        self.dh.endPublication()
             else:
                 log.info('unable to fit trajectory')
 

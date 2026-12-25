@@ -4371,8 +4371,7 @@ def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch,
 
     def _flakyIsfile(path):
         caller = sys._getframe(1)
-        if fail_once['active'] and (caller.f_code.co_name == '_importUploadedData') \
-            and (path == caller.f_locals.get('full_src_name')) \
+        if fail_once['active'] and (caller.f_code.co_name == '_copyUploadedFiles') \
             and str(path).endswith('20261205_010000_trajectory.pickle'):
             return False
         return orig_isfile(path)

@@ -575,6 +575,8 @@ def testMarkTrajAsProcessedChecksTrajIdAndPreMCSupersession(tmp_path):
     class _StubDH(object):
         lockPublication = RMSDataHandle.lockPublication
         unlockPublication = RMSDataHandle.unlockPublication
+        recoverPublications = RMSDataHandle.recoverPublications
+        retirePhase1Input = RMSDataHandle.retirePhase1Input
 
     dh = _StubDH()
     dh.db_dir = str(tmp_path)
