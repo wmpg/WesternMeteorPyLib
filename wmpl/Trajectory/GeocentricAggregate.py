@@ -25,6 +25,7 @@ import datetime
 import html
 import json
 import os
+import re
 import sys
 import time
 
@@ -1216,6 +1217,29 @@ def writeSummaries(rows, summary_dir):
 
 
 
+def removeOldSummaries(summary_dir, files):
+    """ Remove the summaries of the days, months and years which have no objects any more. Other files in the
+        folders are kept.
+
+    Arguments:
+        summary_dir: [str] The summary folder.
+        files: [list] (title, path relative to the summary folder) of the current summaries, from
+            writeSummaries().
+    """
+
+    current = [path for _, path in files]
+
+    for kind in [DAILY_DIR, MONTHLY_DIR, YEARLY_DIR]:
+
+        pattern = "{:s}_{:s}_[0-9]+[.]txt$".format(SUMMARY_PREFIX, kind)
+        for file_name in os.listdir(os.path.join(summary_dir, kind)):
+
+            path = os.path.join(kind, file_name)
+            if re.match(pattern, file_name) and (path not in current):
+                os.remove(os.path.join(summary_dir, path))
+
+
+
 def aggregate(root_dir, summary_dir=None, plots=True, verbose=True):
     """ Scan the geocentric solutions and write the summaries, the tally of the candidates, the plots and the
         index page.
@@ -1261,6 +1285,9 @@ def aggregate(root_dir, summary_dir=None, plots=True, verbose=True):
 
     writeFileAtomic(os.path.join(summary_dir, INDEX_FILE), indexHtml(rows, files, root_link=root_link, \
         plot_files=plot_files))
+
+    # The periods whose objects are gone, after the index which linked them is replaced
+    removeOldSummaries(summary_dir, files)
 
     if verbose:
         print("Wrote the summaries, the candidates and the index to {:s}".format(summary_dir))

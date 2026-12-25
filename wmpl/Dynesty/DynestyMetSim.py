@@ -34,25 +34,27 @@ except ImportError:
 # All names stay importable from this module, as they were before it was split
 from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique_sorted, \
     buildGlobalTimeAxis, ObservationData, NoLightCurveError, defaultKillVelocity, USG_H_KILL, USG_V_KILL
-from wmpl.Dynesty.Priors import FIT_DATA_NOISE, loadPriorsAndGenerateBounds, \
-    appendExtraPriorsToBounds, boundsMinMaxFlags, findStrongestFlare, readSimParams, removeUnusedNoise, \
-    priorDynesty
+from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS, \
+    loadPriorsAndGenerateBounds, addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, \
+    findStrongestFlare, readSimParams, removeUnusedNoise, priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
     isPhysicalSample, checkFixedValues, \
-    logLikelihoodLum, logLikelihoodLag, logLikelihoodDynesty
-from wmpl.Dynesty.FitPriors import FitPriorsError, writePriorsFromFit
+    logLikelihoodLum, logLikelihoodLag, logLikelihoodFinalMass, logLikelihoodDynesty, FINAL_MASS_ERROR
+from wmpl.Dynesty.FitPriors import V_KILL_MAX, FitPriorsError, writePriorsFromFit
 from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, nautilusFilePath, \
     isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, runNautilus, \
     restoreNautilusResults
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile
 from wmpl.Dynesty.Results import RestoredDynestyResults, restoreBackupDynesty
-from wmpl.Dynesty.Plots import plotJSONDataVsObs, plotSimVsObsResiduals, _init_worker, \
+from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, plotJSONDataVsObs, \
+    plotSimVsObsResiduals, _init_worker, \
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
     weightedHistogram, parameterSamples, _maybe_integrate_luminosity, _plot_distrib_weighted, \
     posteriorBandsVsHeightParallel, _plot_bands_obs_best, posteriorBandsTopkCheck, plotObsVsHeight, \
-    plotUSGLightCurve, plotUSGSimulation, plotDynestyResults
+    plotUSGLightCurve, plotUSGSimulation, plotWake, plotDynestyResults
 from wmpl.MetSim.MetSimErosion import Fragment
 from wmpl.Utils.AtmosphereDensity import addAtmosphereArguments, setAtmosphere
 from wmpl.Utils.Pickling import loadPickle
@@ -63,6 +65,9 @@ FIT_DATA_LABEL = "Fitted data:"
 
 # Beginning of the line with the stations from the camera file in the marker file of a run
 CAMERAS_LABEL = "Cameras:"
+
+# Height to which the simulation continues if its final mass is compared with a meteorite (m)
+FINAL_MASS_H_KILL = 1000.0
 
 
 # create a txt file where you save everything that has been printed
@@ -105,8 +110,9 @@ def jsonDefault(o):
     if isinstance(o, set):
         return list(o)
 
-    # fragments -> dict of all their attributes, most of which are not in their __dict__
-    if isinstance(o, Fragment):
+    # fragments -> dict of all their attributes, most of which are not in their __dict__, and wake profiles ->
+    #   dict of their measurements
+    if isinstance(o, (Fragment, WakeProfile)):
         return o.toDict()
 
     # custom objects -> dict (best effort)
@@ -121,7 +127,7 @@ def jsonDefault(o):
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
     fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file="", manual_fit=None, \
-    lc_file="", usg_input=False):
+    lc_file="", usg_input=False, wake_dir="", n_wakes=WAKE_N_PROFILES):
     """ Create the output folder if it doesn't exist and run the Dynesty simulation.
 
     Arguments:
@@ -154,6 +160,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             in the trajectory file. The input can then only have one event. Empty string by default.
         usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI, of which only the light curve
             is fitted. False by default.
+        wake_dir: [str] Path to the folder with the wake profiles measured with mirfit, which are fitted too.
+            The input can then only have one event. Empty string by default.
+        n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
     Return:
         None
@@ -200,12 +209,15 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
     if lc_file and (not os.path.isfile(lc_file)):
         sys.exit("The light curve file {:s} was not found".format(lc_file))
 
+    if wake_dir and (not os.path.isdir(wake_dir)):
+        sys.exit("The folder with the wake profiles {:s} was not found".format(wake_dir))
+
     # Check the options which cannot be used with a USG file
     if usg_input:
         if not os.path.isfile(input_dir):
             sys.exit("The USG input file {:s} was not found".format(input_dir))
-        if lc_file or camera_file:
-            sys.exit("A light curve or a camera file cannot be used with a USG input file.")
+        if lc_file or camera_file or wake_dir:
+            sys.exit("A light curve, a camera file or the wake cannot be used with a USG input file.")
 
     # Handle comma-separated input paths
     if ',' in cml_args.input_dir:
@@ -228,7 +240,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             extraprior_file=cml_args.extraprior_file,
             camera_file=camera_file,
             lc_file=lc_file,
-            usg_input=usg_input
+            usg_input=usg_input,
+            wake_dir=wake_dir,
+            n_wakes=n_wakes
         )
 
         # check if finder is empty
@@ -236,11 +250,11 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             print("No files found in the input directory.")
             continue
 
-        if ((manual_fit is not None) or lc_file) \
+        if ((manual_fit is not None) or lc_file or wake_dir) \
             and (len(cml_args.input_dir) > 1 or len(finder.base_names) > 1):
 
-            sys.exit("The manual fit or the light curve file is only for one event, but the input has more " \
-                "than one.")
+            sys.exit("The manual fit, the light curve file or the wake is only for one event, but the " \
+                "input has more than one.")
 
         # Each discovered or created .dynesty is in input_folder_file
         # with its matching prior info
@@ -277,27 +291,35 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                     "start a new run.".format(base_name, ",".join(run_fit_data), ",".join(fit_data)))
                 continue
 
-            # An existing run can only be continued with the same stations
-            run_cameras = readRunCameras(existing_file)
-            if (run_cameras is not None) and (run_cameras != getattr(obs_data, 'camera_settings', "")):
-                print("Skipping {:s}, the existing run uses other stations, camera settings or light curve " \
-                    "({:s}). Use the -new option to start a new run. Only the last run is used, to plot an " \
-                    "earlier one copy its files to another folder.".format(base_name, run_cameras or "no camera file"))
-                continue
-
             # Fit the data which has a station in the camera file
-            available_data = getattr(obs_data, 'available_data', tuple(FIT_DATA_NOISE))
+            available_data = getattr(obs_data, 'available_data', DEFAULT_FIT_DATA)
             obs_data.fit_data = run_fit_data or fit_data or available_data
             if any([name not in available_data for name in obs_data.fit_data]):
                 print("Skipping {:s}, there are only observations of {:s} and not of {:s}.".format( \
                     base_name, ",".join(available_data), ",".join(obs_data.fit_data)))
                 continue
 
+            # An existing run can only be continued with the same stations
+            run_cameras = readRunCameras(existing_file)
+            if (run_cameras is not None) and (run_cameras != describeRunSettings(obs_data)):
+                print("Skipping {:s}, the existing run uses other stations, camera settings, light curve or " \
+                    "wake ({:s}). Use the -new option to start a new run. Only the last run is used, to " \
+                    "plot an earlier one copy its files to another folder.".format(base_name, \
+                    run_cameras or "no camera file"))
+                continue
+
             bounds, flags_dict, fixed_values = removeUnusedNoise(bounds, flags_dict, fixed_values, \
                 obs_data.fit_data)
+            bounds, flags_dict = addWakeNoise(bounds, flags_dict, fixed_values, obs_data.fit_data)
             print("Fitted data:", ", ".join(obs_data.fit_data))
 
             fixed_values = lowerKillHeight(obs_data, fixed_values)
+
+            # The wake needs short time steps
+            if ('wake' in obs_data.fit_data) and (fixed_values.get('dt', 0) > WAKE_MAX_DT):
+                print("NOTE: The time step is reduced from {:g} s to {:g} s to fit the wake.".format( \
+                    fixed_values['dt'], WAKE_MAX_DT))
+                fixed_values = dict(fixed_values, dt=WAKE_MAX_DT)
 
             # The priors of an existing run cannot be changed, which older dynesty runs have no record of
             if os.path.isfile(existing_file) and (isNautilusFile(existing_file) \
@@ -326,6 +348,9 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                 obs_data.dt = 0.005
                 # const_nominal.erosion_bins_per_10mass = 10
 
+            if 'wake' in obs_data.fit_data:
+                obs_data.dt = min(obs_data.dt, WAKE_MAX_DT)
+
             obs_data.disruption_on = False
 
             obs_data.lum_eff_type = 5
@@ -333,7 +358,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             # Fit the time offset of the simulation from the first lag point
             obs_data.fit_lag_time_offset = fit_lag_time_offset
 
-            obs_data.h_kill = np.min([np.min(obs_data.height_lum),np.min(obs_data.height_lag)])-1000
+            obs_data.h_kill = np.min([np.min(obs_data.height_lum),np.min(obs_data.height_lag)] \
+                + [profile.height for profile in getattr(obs_data, 'wake_profiles', [])])-1000
             # check if the h_kill is smaller than 0
             if obs_data.h_kill < 0:
                 obs_data.h_kill = 1
@@ -346,11 +372,27 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
             else:
                 obs_data.h_kill, obs_data.v_kill = USG_H_KILL, USG_V_KILL
 
+            # Continue the simulation until the ablation stops if the final mass is compared
+            if ('final_mass' in fixed_values) or ('final_mass_min' in fixed_values):
+
+                obs_data.h_kill = min(obs_data.h_kill, FINAL_MASS_H_KILL)
+                obs_data.v_kill = min(obs_data.v_kill, V_KILL_MAX)
+
+                if fixed_values.get('v_kill', 0) > ABLATION_END_VELOCITY:
+                    print("WARNING: The simulations end at v_kill = {:.1f} km/s, before the ablation " \
+                        "stops, so their final mass is not comparable with a meteorite.".format( \
+                        fixed_values['v_kill']/1000))
+
             # Show the manual fit in time, as it was made by the heights computed at a constant speed
             if usg_input and (manual_fit is not None):
                 _, manual_results = simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
                 plotUSGSimulation(obs_data, manual_results, out_folder, base_name + '_manual_fit', \
                     label_sim='Manual fit')
+
+            # Show the wake of the manual fit
+            if ('wake' in obs_data.fit_data) and (manual_fit is not None):
+                _, manual_results = simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values)
+                plotWake(obs_data, manual_results, out_folder, base_name + '_manual_fit')
 
             # Check that the manual fit can be compared with all observations
             if (manual_fit is not None) and (not only_plot):
@@ -458,6 +500,8 @@ def lowerKillHeight(obs_data, fixed_values):
     """
 
     heights = {'lum': obs_data.height_lum, 'lag': obs_data.height_lag}
+    if 'wake' in obs_data.fit_data:
+        heights['wake'] = [profile.height for profile in obs_data.wake_profiles]
     lowest_height = float(min([np.min(heights[name]) for name in obs_data.fit_data]))
 
     # Only the height of the peak is measured for the USG fireballs
@@ -492,9 +536,11 @@ def simulateManualFit(manual_fit, obs_data, flags_dict, fixed_values):
     values = dict(manual_fit, noise_lag=obs_data.noise_lag, noise_lum=obs_data.noise_lum)
     values.setdefault('peak_height', getattr(obs_data, 'peak_height', None))
     values.setdefault('noise_lum_rel', 0.1)
+    values.setdefault('noise_wake', 0.2)
     sample = [values[name] for name in flags_dict]
 
-    return sample, runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values)
+    return sample, runSimulationDynesty(sample, obs_data, list(flags_dict), fixed_values, \
+        compute_wake='wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA), all_wakes=True)
 
 
 
@@ -540,6 +586,21 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
             messages.append("RMS of the lag of the manual fit: {:.0f} m".format( \
                 np.sqrt(np.nanmean((obs_data.length - len_sim)**2))))
 
+    # Compare the mass of the main fragment with the recovered one
+    if ('final_mass' in fixed_values) or ('final_mass_min' in fixed_values):
+        frag_main = simulation_results.frag_main
+        messages.append("Final mass of the main fragment in the manual fit: {:.3g} kg at " \
+            "{:.1f} km/s".format(frag_main.m, frag_main.v/1000))
+
+        if frag_main.m < FINAL_MASS_REPORTED_MIN:
+            messages.append("WARNING: Nothing is left of the main fragment at the end of the manual fit, " \
+                "so it cannot be compared with a meteorite. The mass of a fragment released on the way " \
+                "cannot be used.")
+
+        elif frag_main.v > ABLATION_END_VELOCITY:
+            messages.append("WARNING: The simulation of the manual fit ends before the ablation stops, so " \
+                "the final mass is not comparable with a meteorite. Lower h_kill in the manual fit.")
+
     log_likelihood = logLikelihoodDynesty([np.log10(value) if 'log' in flags_dict[name] else value \
         for name, value in zip(flags_dict, sample)], obs_data, flags_dict, fixed_values)
 
@@ -552,7 +613,8 @@ def checkManualFit(manual_fit, obs_data, flags_dict, fixed_values):
 
 
 
-def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, **kwargs):
+def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, mag_offset=None, \
+    final_mass=None, final_mass_min=None, final_mass_error=None, **kwargs):
     """ Run the sampler with the priors made around the values of a manual MetSim fit of the event. The prior
         files are saved in the output folder with the other files of the run.
 
@@ -564,6 +626,11 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, *
         fit_params: [list of str] Parameters to fit, see FitPriors.priorsFromConstants. None by default, which
             fits the usual ones.
         rel_noise: [bool] Fit also a noise relative to the luminosity. False by default.
+        mag_offset: [float] Standard deviation of the error of the magnitudes (mag), which is then also
+            fitted. None by default.
+        final_mass: [float] Mass of the recovered meteorite (kg). None by default.
+        final_mass_min: [float] Lower limit of the final mass (kg). None by default.
+        final_mass_error: [float] Relative error of the final mass or its limit. None by default.
         **kwargs: Other options of setupDirAndRunDynesty.
     """
 
@@ -571,7 +638,9 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, *
     with tempfile.TemporaryDirectory() as temp_dir:
 
         prior_file, extraprior_file, manual_fit = writePriorsFromFit(metsim_json, temp_dir, \
-            fit_params=fit_params, usg_input=kwargs.get('usg_input', False), rel_noise=rel_noise)
+            fit_params=fit_params, usg_input=kwargs.get('usg_input', False), rel_noise=rel_noise, \
+            mag_offset=mag_offset, final_mass=final_mass, final_mass_min=final_mass_min, \
+            final_mass_error=final_mass_error)
 
         setupDirAndRunDynesty(input_dir, prior=prior_file, extraprior_file=extraprior_file, \
             manual_fit=manual_fit, **kwargs)
@@ -603,8 +672,8 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
     print("  Report file: ", report_txt)
     print("  Dynesty file: ", dynesty_file)
     print("  Prior file:   ", prior_path)
-    if getattr(obs_data, 'camera_settings', ""):
-        print("  Cameras:      ", obs_data.camera_settings)
+    if describeRunSettings(obs_data):
+        print("  Cameras:      ", describeRunSettings(obs_data))
     print("  Output folder:", out_folder)
     print("  Bounds:")
     param_names = list(flags_dict.keys())
@@ -738,7 +807,8 @@ class autoSetupDynestyFiles:
     """
 
     def __init__(self, input_dir_or_file, prior_file="", output_dir="", use_all_cameras=False,
-                 pick_position=0, extraprior_file="", camera_file="", lc_file="", usg_input=False):
+                 pick_position=0, extraprior_file="", camera_file="", lc_file="", usg_input=False,
+                 wake_dir="", n_wakes=WAKE_N_PROFILES):
         """ Initialize the autoSetupDynestyFiles class.
 
         Arguments:
@@ -754,6 +824,8 @@ class autoSetupDynestyFiles:
                 folder of the observations.
             lc_file: [str] Path to a CSV file with the light curve. Empty string by default.
             usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI. False by default.
+            wake_dir: [str] Path to the folder with the measured wake profiles. Empty string by default.
+            n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
         """
         self.input_dir_or_file = input_dir_or_file
@@ -765,6 +837,8 @@ class autoSetupDynestyFiles:
         self.camera_file = camera_file
         self.lc_file = lc_file
         self.usg_input = usg_input
+        self.wake_dir = wake_dir
+        self.n_wakes = n_wakes
 
         # Prepare placeholders
         self.base_names = []        # [base_name, ...] (no extension)
@@ -1033,9 +1107,9 @@ class autoSetupDynestyFiles:
 
             observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
-                self.lc_file, usg_input=self.usg_input)
+                self.lc_file, usg_input=self.usg_input, wake_dir=self.wake_dir, n_wakes=self.n_wakes)
 
-        except (CameraFileError, NoLightCurveError) as e:
+        except (CameraFileError, NoLightCurveError, WakeError) as e:
             print("Skipping {}: {}".format(input_file, e))
             return
 
@@ -1251,7 +1325,7 @@ def parseFitData(text):
     """ Read which data is fitted.
 
     Arguments:
-        text: [str] Names of the data, lum (light curve) and lag, separated by commas.
+        text: [str] Names of the data, lum (light curve), lag and wake, separated by commas.
 
     Return:
         [tuple of str] Names of the data, always in the same order.
@@ -1261,8 +1335,8 @@ def parseFitData(text):
 
     for name in names:
         if name not in FIT_DATA_NOISE:
-            raise ValueError("Unknown data to fit '{:s}', use {:s} or both separated by a comma".format( \
-                name, " or ".join(FIT_DATA_NOISE)))
+            raise ValueError("Unknown data to fit '{:s}', use {:s} separated by commas".format(name, \
+                ", ".join(FIT_DATA_NOISE)))
 
     return tuple([name for name in FIT_DATA_NOISE if name in names])
 
@@ -1293,7 +1367,7 @@ def readFittedData(dynesty_file):
         return None
 
     # The older runs fitted all data
-    return tuple(FIT_DATA_NOISE)
+    return DEFAULT_FIT_DATA
 
 
 
@@ -1319,6 +1393,24 @@ def readRunCameras(dynesty_file):
                     return line[len(CAMERAS_LABEL):].strip()
 
     return ""
+
+
+
+def describeRunSettings(obs_data):
+    """ Describe the stations, the camera settings and the files on which the fit depends.
+
+    Arguments:
+        obs_data: [object] Observations with the fitted data.
+
+    Return:
+        [str] Settings, which have to be the same to resume or plot a run.
+    """
+
+    # A run which does not fit the wake can be compared with any wake
+    fits_wake = 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA)
+
+    return "; ".join([text for text in (getattr(obs_data, 'camera_settings', ""), \
+        getattr(obs_data, 'wake_settings', "") if fits_wake else "") if text])
 
 
 
@@ -1496,18 +1588,18 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             "resumed. Start a new run.".format(dynesty_file))
 
     # Refuse to resume a run which fits other data
-    fit_data = getattr(obs_data, 'fit_data', tuple(FIT_DATA_NOISE))
+    fit_data = getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA)
     run_fit_data = readFittedData(dynesty_file)
     if (run_fit_data is not None) and (run_fit_data != fit_data):
         raise ValueError("{:s} fits {:s} and not {:s}, and cannot be resumed. Start a new run.".format( \
             dynesty_file, ",".join(run_fit_data), ",".join(fit_data)))
 
     # Refuse to resume a run with other stations or camera settings
-    camera_settings = getattr(obs_data, 'camera_settings', "")
+    camera_settings = describeRunSettings(obs_data)
     run_cameras = readRunCameras(dynesty_file)
     if (run_cameras is not None) and (run_cameras != camera_settings):
-        raise ValueError("{:s} uses other stations, camera settings or light curve ({:s}) and cannot be " \
-            "resumed. Start a new run.".format(dynesty_file, run_cameras or "no camera file"))
+        raise ValueError("{:s} uses other stations, camera settings, light curve or wake ({:s}) and cannot " \
+            "be resumed. Start a new run.".format(dynesty_file, run_cameras or "no camera file"))
 
     # Mark the run as simulated relative to the ground, and save which data it fits
     with open(marker_file, 'w') as f:
@@ -1543,6 +1635,10 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             # if so, set the noise_lag to the fixed value
             obs_data.noise_lag = fixed_values['noise_lag']
             print("Fixed noise in lag to:", fixed_values['noise_lag'])
+        if 'noise_wake' in var_names_fix:
+            # if so, set the noise_wake to the fixed value
+            obs_data.noise_wake = fixed_values['noise_wake']
+            print("Fixed relative error of the wake to:", fixed_values['noise_wake'])
     
     # Stop if the noise is not sampled and could not be estimated, as all samples would be equally likely
     for noise_name in [FIT_DATA_NOISE[name] for name in fit_data]:
@@ -1694,8 +1790,8 @@ if __name__ == "__main__":
         "which it passes the height of that point to the lengths of every simulation.")
 
     arg_parser.add_argument('--fit_data', metavar='FIT_DATA', type=str, default=None,
-        help="Data to fit: lum (light curve), lag, or lum,lag. Both by default, and the same as before if " \
-        "an existing run is resumed or plotted.")
+        help="Data to fit, separated by commas: lum (light curve), lag and wake. All available data by " \
+        "default, and the same as before if an existing run is resumed or plotted.")
 
     arg_parser.add_argument('--sampler', metavar='SAMPLER', type=str, choices=('nautilus', 'dynesty'), \
         default=None, help="Sampler, nautilus or dynesty. The sampler of an existing run by default, and " \
@@ -1712,6 +1808,14 @@ if __name__ == "__main__":
     arg_parser.add_argument('--lc', metavar='LIGHT_CURVE', type=str, default="",
         help="Path to a CSV file with the light curve, in the format of the MetSim GUI. It is used in place " \
         "of the light curve in the pickle file.")
+
+    arg_parser.add_argument('--wake', metavar='WAKE_DIR', type=str, default="",
+        help="Path to the folder with the wake profiles measured with mirfit (wid_<site>_<frame>.txt), " \
+        "which are fitted together with the light curve and the lag.")
+
+    arg_parser.add_argument('--n_wakes', metavar='N_WAKES', type=int, default=WAKE_N_PROFILES, \
+        help="Number of wake profiles which are fitted, {:d} by default. They are spread over the whole " \
+        "track, and the others are only plotted. 0 fits all.".format(WAKE_N_PROFILES))
 
     arg_parser.add_argument('--usg', action="store_true", \
         help="The input is a USG/CNEOS input file, in the format of the MetSim GUI. Only its light curve is " \
@@ -1730,6 +1834,23 @@ if __name__ == "__main__":
         help="Fit also a noise relative to the luminosity with --metsim_json, so that the faint part of a " \
         "fireball which brightens by many magnitudes is fitted as well as the bright one. With a prior " \
         "file, add the parameter noise_lum_rel to it instead.")
+
+    arg_parser.add_argument('--mag_offset', metavar='SIGMA', type=float, default=None,
+        help="Fit also the error in the calibration of the light curve with --metsim_json, with a normal " \
+        "prior of this standard deviation (mag). With a prior file, add the parameter mag_offset to it.")
+
+    final_mass_group = arg_parser.add_mutually_exclusive_group()
+
+    final_mass_group.add_argument('--final_mass', metavar='MASS', type=float, default=None,
+        help="Mass of the recovered main meteorite (kg), with --metsim_json. The simulations have to end " \
+        "with this mass of the main fragment. With a prior file, add final_mass to it as a fixed value.")
+
+    final_mass_group.add_argument('--final_mass_min', metavar='MASS', type=float, default=None,
+        help="As --final_mass, but the final mass can also be larger, e.g. if a part of the meteorite was " \
+        "not found.")
+
+    arg_parser.add_argument('--final_mass_error', metavar='ERROR', type=float, default=None,
+        help="Relative error of --final_mass or --final_mass_min. {:g} by default.".format(FINAL_MASS_ERROR))
 
     # Optional: suppress warnings
     # warnings.filterwarnings('ignore')
@@ -1753,7 +1874,19 @@ if __name__ == "__main__":
         fit_lag_time_offset=cml_args.fit_lag_time_offset, \
         fit_data=(None if cml_args.fit_data is None else parseFitData(cml_args.fit_data)), \
         sampler=cml_args.sampler, n_live=cml_args.nlive, camera_file=cml_args.camera, \
-        lc_file=cml_args.lc, usg_input=cml_args.usg)
+        lc_file=cml_args.lc, usg_input=cml_args.usg, wake_dir=cml_args.wake, \
+        n_wakes=cml_args.n_wakes)
+
+    # Check the options which add lines to the priors made from the manual fit
+    manual_fit_options = {name: getattr(cml_args, name) for name in ('mag_offset', ) + FINAL_MASS_PARAMETERS}
+    for name, value in manual_fit_options.items():
+
+        if (value is not None) and (value <= 0):
+            arg_parser.error("--{:s} has to be larger than zero.".format(name))
+
+        if (value is not None) and (not cml_args.metsim_json):
+            arg_parser.error("--{:s} can only be used with --metsim_json. Add {:s} to the prior file " \
+                "instead.".format(name, name))
 
     # Take the priors from the manual fit
     if cml_args.metsim_json:
@@ -1767,7 +1900,7 @@ if __name__ == "__main__":
 
         try:
             runFromManualFit(cml_args.metsim_json, cml_args.input_dir, fit_params=fit_params, \
-                rel_noise=cml_args.rel_noise, **run_options)
+                rel_noise=cml_args.rel_noise, **manual_fit_options, **run_options)
         except FitPriorsError as e:
             sys.exit(str(e))
 

@@ -36,7 +36,8 @@ except ImportError:
 from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
     leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
     logLikelihoodDynesty
-from wmpl.Dynesty.Priors import FIT_DATA_NOISE
+from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes
 from wmpl.Dynesty.Results import RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
@@ -45,6 +46,12 @@ from wmpl.Utils.Physics import calcRadiatedEnergy, trapezoid
 
 # Largest typical difference between the simulations and a USG light curve for which the mass can be used
 USG_MAX_NOISE_LUM_REL = 0.3
+
+# Smallest final mass of the main fragment which is reported (kg)
+FINAL_MASS_REPORTED_MIN = 0.001
+
+# Speed below which the ablation of a meteorite has stopped (m/s)
+ABLATION_END_VELOCITY = 3000.0
 
 
 def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, best_noise_lum_rel=0):
@@ -107,6 +114,12 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, 
             for key in const_manual.__dict__.keys():
                 # put all the keys in fixed_values_manual
                 fixed_values_manual[key] = const_manual.__dict__[key]
+
+            # Simulate the grains and the time steps as in the run if the wake is fitted
+            if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
+                fixed_values_manual['erosion_grain_fractions'] = True
+                fixed_values_manual['dt'] = min(const_manual.dt, WAKE_MAX_DT)
+
             flags_dict_manual = {"v_init": ["norm"],
                                     "zenith_angle": ["norm"]}
             guess_manual = [const_manual.v_init, const_manual.zenith_angle]
@@ -942,7 +955,9 @@ def _worker_simulate_and_interp(sample_equal_row):
         "energy_per_cs_before_erosion": const_saved.energy_per_cs_before_erosion if hasattr(const_saved, 'energy_per_cs_before_erosion') else None,
         "energy_per_mass_before_erosion": const_saved.energy_per_mass_before_erosion if hasattr(const_saved, 'energy_per_mass_before_erosion') else None,
         "main_mass_exhaustion_ht": const_saved.main_mass_exhaustion_ht if hasattr(const_saved, 'main_mass_exhaustion_ht') else None,
-        "main_bottom_ht": const_saved.main_bottom_ht if hasattr(const_saved, 'main_bottom_ht') else None
+        "main_bottom_ht": const_saved.main_bottom_ht if hasattr(const_saved, 'main_bottom_ht') else None,
+        "final_mass": float(sim.frag_main.m),
+        "final_speed": float(sim.frag_main.v)
         }
 
         return lum_hl, mag_hl, vel_hv, lag_hv, const_backup
@@ -1100,6 +1115,41 @@ def parameterSamples(name, samples, variables, const):
         return samples[:, variables.index(name)].astype(float)
 
     return np.full(len(samples), float(getattr(const, name)))
+
+
+
+def describeFinalMass(const_backups):
+    """ Describe the mass of the main fragment at the end of the simulations of the samples.
+
+    Arguments:
+        const_backups: [list of dict] Values of the simulations of the samples, which have equal weights. A
+            simulation which failed is None.
+
+    Return:
+        [str] Median and the 95% range of the final mass, and the median speed at the end. It is empty if the
+            main fragment ablates to less than a gram, or if the masses were not saved by the version of the
+            code which made the run.
+    """
+
+    final_values = [(const['final_mass'], const['final_speed']) for const in const_backups \
+        if const and ('final_speed' in const)]
+    if len(final_values) == 0:
+        return ""
+
+    final_masses, final_speeds = np.array(final_values).T
+    mass_low95, mass_median, mass_high95 = _quantile(final_masses, [0.025, 0.5, 0.975])
+    if mass_median < FINAL_MASS_REPORTED_MIN:
+        return ""
+
+    final_speed = np.median(final_speeds)
+    text = "Final mass of the main fragment: {:.3g} 95CI ({:.3g} - {:.3g}) kg at {:.1f} km/s".format( \
+        mass_median, mass_low95, mass_high95, final_speed/1000)
+
+    # Do not let the mass at an early end of the simulation look like the one of a meteorite
+    if final_speed > ABLATION_END_VELOCITY:
+        text += ", where the simulation ends before the ablation stops. It is not the mass of a meteorite."
+
+    return text
 
 
 
@@ -1831,6 +1881,125 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
 
 
 
+def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
+    """ Plot the measured wake profiles and the simulated ones.
+
+    Arguments:
+        obs_data: [object] Observations with the wake profiles and the relative error of the wake.
+        sim_data: [SimulationResults object] Simulation with the wakes of all profiles.
+        output_folder: [str] Path to the output folder.
+        file_name: [str] Beginning of the name of the plot.
+
+    Keyword arguments:
+        max_plots: [int] Largest number of plotted profiles, 32 by default. If there are more, the fitted ones
+            are taken first, and both kinds evenly in height.
+    """
+
+    # Take the fitted profiles and fill the plot up with the others
+    profiles = obs_data.wake_profiles
+    matched = matchWakes(profiles, sim_data)
+    chosen = []
+    for fitted in (True, False):
+        indices = [i for i, profile in enumerate(profiles) if profile.fitted == fitted]
+        n_plots = min(max_plots - len(chosen), len(indices))
+        chosen += [indices[i] for i in np.linspace(0, len(indices) - 1, n_plots).astype(int)]
+    chosen = sorted(chosen)
+
+    n_columns = min(8, len(chosen))
+    n_rows = int(np.ceil(len(chosen)/n_columns))
+    fig, axes = plt.subplots(n_rows, n_columns, figsize=(2.8*n_columns, 2.4*n_rows), sharex=True, \
+        squeeze=False, constrained_layout=True)
+
+    for ax, index in zip(axes.ravel(), chosen):
+
+        profile = profiles[index]
+        sim_length, sim_luminosity = profile.simulatedProfile(matched[index])
+        _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, \
+            obs_data.noise_wake, return_fit=True)
+
+        # Take the simulated profile where the camera measured it
+        simulated = np.zeros(len(profile.length))
+        if sim_length is not None:
+            simulated = scale*np.interp(profile.length - shift, sim_length, \
+                sim_luminosity/np.max(sim_luminosity), left=0, right=0)
+
+        # Plot everything relative to the peak of the measured profile, without the background
+        peak = np.max(profile.smoothIntensity())
+        error = np.hypot(profile.noise_floor, obs_data.noise_wake*simulated)
+        ax.fill_between(profile.length, (simulated - error)/peak, (simulated + error)/peak, color='0.85', \
+            linewidth=0)
+        ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
+        ax.plot(profile.length, simulated/peak, color='tab:red', linewidth=1)
+
+        ax.set_title("{:.2f} km, site {:s}{:s}".format(profile.height/1000, profile.site_id, \
+            "" if profile.fitted else ", not fitted"), fontsize=8, color='k' if profile.fitted else '0.5')
+        ax.tick_params(labelsize=7)
+
+    # Remove the empty plots, and label the axis of the plots above them
+    for i in range(len(chosen), n_rows*n_columns):
+        axes.ravel()[i].axis('off')
+        axes.ravel()[i - n_columns].tick_params(labelbottom=True)
+
+    fig.supxlabel("Distance from the leading fragment (m)", fontsize=9)
+    fig.supylabel("Relative brightness", fontsize=9)
+    fig.suptitle("Wake: measured (black), simulated (red) and the noise (gray)", fontsize=9)
+
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+    fig.savefig(os.path.join(output_folder, file_name + '_wake.png'), dpi=200)
+    plt.close(fig)
+
+
+
+def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, file_name, log_file_path=""):
+    """ Plot the wake which the fit of the other data predicts, and print how well it agrees with the
+        measured one.
+
+    Arguments:
+        obs_data: [object] Observations with the wake profiles, which were not fitted.
+        guess: [list/ndarray] Linear values of the sampled parameters.
+        variables: [list] Names of the sampled parameters.
+        fixed_values: [dict] Values of the fixed parameters.
+        output_folder: [str] Path to the output folder.
+        file_name: [str] Beginning of the name of the plot.
+
+    Keyword arguments:
+        log_file_path: [str] Path to the log file, to which the agreement is added. Empty string by default.
+
+    Return:
+        noise_wake: [float] Relative error of the wake for which the simulation is the most likely.
+    """
+
+    # Simulate the wake as if it was fitted, with fractions of grains and a short time step
+    obs_wake = copy.copy(obs_data)
+    obs_wake.fit_data = tuple(obs_data.fit_data) + ('wake', )
+    obs_wake.dt = min(obs_data.dt, WAKE_MAX_DT)
+    fixed_values = dict(fixed_values, dt=min(fixed_values.get('dt', WAKE_MAX_DT), WAKE_MAX_DT))
+    simulation_results = runSimulationDynesty(guess, obs_wake, variables, fixed_values, compute_wake=True, \
+        all_wakes=True)
+
+    # Use all measured profiles, and mark them as not fitted in the plot
+    profiles = [copy.copy(profile) for profile in obs_data.wake_profiles]
+    for profile in profiles:
+        profile.fitted = True
+    obs_wake.noise_wake = noise_wake = bestWakeNoise(simulation_results, profiles)
+
+    for profile in profiles:
+        profile.fitted = False
+    obs_wake.wake_profiles = profiles
+    plotWake(obs_wake, simulation_results, output_folder, file_name)
+
+    message = "The best fit without the wake predicts the wake with a relative error of {:.0f}%".format( \
+        100*noise_wake)
+    print(message)
+    if log_file_path:
+        with open(log_file_path, 'a') as f:
+            f.write("\n" + message + "\n")
+
+    return noise_wake
+
+
+
 def plotSimulatedLuminousEfficiency(obs_data, sim_data, output_folder, file_name):
     """ Plot the luminous efficiency of the simulation against height, over the heights at which the meteor
         was observed.
@@ -1976,7 +2145,11 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]",
-        'noise_lum_rel': r"$\sigma_{rel}$"
+        'noise_lum_rel': r"$\sigma_{rel}$",
+        'noise_wake': r"$\sigma_{wake}$",
+        'mag_offset': r"$\Delta_{mag}$ [mag]",
+        'gamma': r"$\Gamma$",
+        'rho_grain': r"$\rho_{g}$ [kg/m$^3$]"
     }
 
     # Mapping of original variable names to LaTeX-style labels
@@ -2012,7 +2185,11 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         'shape_change_coeff': r"$\mu$",
         'noise_lag': r"$\sigma_{lag}$ [m]",
         'noise_lum': r"$\sigma_{lum}$ [W]",
-        'noise_lum_rel': r"$\sigma_{rel}$"
+        'noise_lum_rel': r"$\sigma_{rel}$",
+        'noise_wake': r"$\sigma_{wake}$",
+        'mag_offset': r"$\Delta_{mag}$ [mag]",
+        'gamma': r"$\Gamma$",
+        'rho_grain': r"$\rho_{g}$ [kg/m$^3$]"
     }
 
     # check if there are variables in the flags_dict that are not in the variable_map
@@ -2135,6 +2312,13 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
             # add in the fixed_values_real the noise_lum value that was introduced
             fixed_values_real['noise_lum'] = obs_data.noise_lum
 
+        # The simulated observations have no error in the calibration and no relative noise
+        for variable in ('mag_offset', 'noise_lum_rel'):
+            if (variable in variables_real) and (variable not in obs_data.const):
+                variables_real.remove(variable)
+                del flags_dict_real[variable]
+                fixed_values_real[variable] = 0.0
+
         # feed variables in the obs_data.const of obs_data as guess_var
         guess_real = [obs_data.const[variable] for variable in variables_real if variable in obs_data.const]
 
@@ -2174,8 +2358,19 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         radiated_energy = trapezoid(obs_data.luminosity, x=obs_data.time_lum)
     else:
         v_init_ground = obs_data.velocities[0] - getattr(obs_data, 'v_rotation', 0.0)
-        radiated_energy = calcRadiatedEnergy(np.array(obs_data.time_lum), \
-            np.array(obs_data.absolute_magnitudes), P_0m=obs_data.P_0m)
+
+        # Skip the points without a magnitude, where the noise made the light negative
+        magnitudes = np.array(obs_data.absolute_magnitudes)
+        has_magnitude = np.isfinite(magnitudes)
+        radiated_energy = calcRadiatedEnergy(np.array(obs_data.time_lum)[has_magnitude], \
+            magnitudes[has_magnitude], P_0m=obs_data.P_0m)
+
+    # Correct the observed energy for the error of the magnitudes
+    if hasattr(best_guess_obj_plot.const, 'mag_offset'):
+        mag_offset_samples = parameterSamples('mag_offset', samples_equal, variables, \
+            best_guess_obj_plot.const)
+        radiated_energy = radiated_energy*10**(0.4*mag_offset_samples)
+
     tau = radiated_energy*2/(m_init_samples*v_init_ground**2)*100
 
     # calculate the weights calculate the weighted median and the 95 CI for tau
@@ -2472,6 +2667,18 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
     _ = constructConstants(all_samples_median, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_median.json')
 
+    # Plot the wake of the best fit with the noise of the best sample
+    if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
+        obs_data.noise_wake = dict(fixed_values, **dict(zip(variables, best_guess)))['noise_wake']
+        plotWake(obs_data, runSimulationDynesty(best_guess, obs_data, variables, fixed_values, \
+            compute_wake=True, all_wakes=True), os.path.join(output_folder, 'fit_plots'), \
+            file_name + '_best_fit')
+
+    # Compare the best fit with the measured wake if it was given but not fitted
+    elif getattr(obs_data, 'wake_profiles', None):
+        plotPredictedWake(obs_data, best_guess, variables, fixed_values, \
+            os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit', log_file_path=log_file)
+
     ### PLOT JSON DATA VS OBS ###
 
     # Take the noise of the best sample, with the parameters sampled in the logarithm as linear values
@@ -2616,6 +2823,10 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
             f"Real mass weighted $\\rho$ : {rho_median_real:.2f} 95CI ({rho_lo_real:.2f} - {rho_hi_real:.2f}) kg/m^3"
         )
 
+        final_mass_description = describeFinalMass(backup_small['dynesty']['const_backups'])
+        if final_mass_description:
+            print(final_mass_description)
+
 
     ### GENERATE LATEX TABLE ###
 
@@ -2745,7 +2956,9 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         f.write(f"Approx. mass weighted $\\rho$ : {rho_median_approx:.2f} 95CI ({rho_low95_approx:.2f} - {rho_high95_approx:.2f}) kg/m^3\n")
         if save_backup:
             f.write(f"Real mass weighted $\\rho$ : {rho_median_real:.2f} 95CI ({rho_lo_real:.2f} - {rho_hi_real:.2f}) kg/m^3\n")
-        f.write("Fitted data: {:s}\n".format(", ".join(getattr(obs_data, 'fit_data', FIT_DATA_NOISE))))
+            if final_mass_description:
+                f.write(final_mass_description + "\n")
+        f.write("Fitted data: {:s}\n".format(", ".join(getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA))))
         f.write("\nBest fit Noise:\n")
         f.write("{:<8}|{:>12}|{:>12}|{:>12}|{:>12}|\n".format(
             "Noise:", "Abs.Mag [-]", "Lum [W]", "Vel [km/s]", "Lag [m]"))
@@ -2892,7 +3105,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     try:
         if hasattr(obs_data, 'const'):
             # 25310it [5:59:39,  1.32s/it, batch: 0 | bound: 10 | nc: 30 | ncall: 395112 | eff(%):  6.326 | loglstar:   -inf < -16256.467 <    inf | logz: -16269.475 +/-  0.049 | dlogz: 15670.753 >  0.010]
-            truth_plot = np.array([truth_values_plot[variable] for variable in variables])
+            truth_plot = [truth_values_plot.get(variable) for variable in variables]
             fig, axes = dyplot.traceplot(dynesty_run_results, truths=truth_plot, labels=labels_plot,
                                         label_kwargs={"fontsize": 15},  # Reduce axis label size
                                         title_kwargs={"fontsize": 15},  # Reduce title font size

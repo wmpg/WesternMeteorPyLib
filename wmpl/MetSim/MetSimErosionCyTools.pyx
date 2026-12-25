@@ -1788,6 +1788,8 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
     cdef FragmentCy frag
     cdef FragmentCy leading_frag = None
     cdef FragmentCy front_frag = None
+    cdef FragmentCy fraction_frag
+    cdef bint grain_fractions = const_obj.erosion_grain_fractions
     cdef Py_ssize_t i, n_data
 
     # Results of the Runge-Kutta integration of a fragment, written by ablationStepRK4C
@@ -2212,6 +2214,15 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
 
         if (leading_frag is None) or (frag.length > leading_frag.length):
             leading_frag = frag
+
+    # If fractions of a grain are released in every step, the leading fragment can be a fraction in front of
+    #   the whole grains, at which the grains counted from the front reach a whole one
+    if grain_fractions and (front_frag is not leading_frag):
+        fraction_frag = hooks.leadingOfFractions([frag_obj for frag_obj in fragments_active_at_tick_start \
+            if (leading_frag is None) or ((<FragmentCy?>frag_obj).length > leading_frag.length)])
+
+        if fraction_frag is not None:
+            leading_frag = fraction_frag
 
     # If only fractions of a grain fly, the front-most of them leads, as all of the light comes from them
     if leading_frag is None:

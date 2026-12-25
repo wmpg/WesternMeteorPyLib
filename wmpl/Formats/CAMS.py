@@ -529,12 +529,8 @@ if __name__ == "__main__":
         help='Path to the FTPdetectinfo file. It is assumed that the CameraSites.txt and CameraTimeOffsets.txt are in the same folder.')
 
     # Add other solver options
-    arg_parser = addSolverOptions(arg_parser, skip_velpart=True)
+    arg_parser = addSolverOptions(arg_parser)
     arg_parser = addKMLOptions(arg_parser)
-
-    arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', \
-        help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. Only used with --disabledragfit. Default is 0.4, but for noisier data this might be bumped up to 0.5.', \
-        type=float, default=0.4)
 
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
