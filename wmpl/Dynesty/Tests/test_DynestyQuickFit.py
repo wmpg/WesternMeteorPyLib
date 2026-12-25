@@ -27,7 +27,8 @@ if PYQT5_MISSING is not None:
 
 from wmpl.Dynesty import QuickFit
 from wmpl.Dynesty.FitProblem import makeFitProblem
-from wmpl.Dynesty.QuickFit import compareWithObservations, makeFitPool, parseFrameRates, quickFit
+from wmpl.Dynesty.QuickFit import LOWER_H_KILL, compareWithObservations, lowestHeight, makeFitPool, \
+    parseFrameRates, quickFit, startProblem
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.MetSim.Tests.ExampleGUI import EXAMPLE_PICKLE, openGUI, qtApp, saveModel
@@ -379,6 +380,53 @@ def testKillSettingsAreLowered():
     result = quickFit(simulatedProblem(FIREBALL, start, ['m_init', 'v_init'], faintest_magnitude=-1.0))
     assert result.lowered == {'v_kill': (2500.0, 1000.0)}
     assert result.values['m_init'] == pytest.approx(FIREBALL['m_init'], rel=0.03)
+
+
+
+def testBothKillSettingsAreTooHigh():
+    """ Check that v_kill is also lowered if it only ends the simulation after h_kill was lowered, and that
+        h_kill is lowered by more if the simulation is further down at the last point than the meteor.
+    """
+
+    result_low = quickFit(faintProblem())
+    lowest = lowestHeight(faintProblem().obs)
+
+    # Too high settings do not change the result
+    for start, names in ((dict(v_kill=23000.0, h_kill=90000.0), ['h_kill', 'v_kill']), \
+        (dict(h_kill=lowest - 100.0), ['h_kill'])):
+
+        result = quickFit(faintProblem(dict(FAINT_START, **start)))
+        assert list(result.lowered) == names
+        assert result.log_likelihood == pytest.approx(result_low.log_likelihood, abs=0.1)
+        assert result.values['m_init'] == pytest.approx(result_low.values['m_init'], rel=1e-3)
+
+    # The meteoroid of the manual fit is ahead, as its mass is too large
+    assert result.lowered['h_kill'][1] < lowest - LOWER_H_KILL
+
+    # The fireball is still fast at the high h_kill, and slower than v_kill at the last point. The speed alone
+    #   cannot make the simulation long enough
+    start = dict(v_init=17900.0, v_kill=6000.0, h_kill=60000.0)
+    result = quickFit(simulatedProblem(FIREBALL, start, ['v_init'], faintest_magnitude=-1.0))
+    assert (result.status, list(result.lowered)) == ('finished', ['h_kill', 'v_kill'])
+    assert result.values['v_init'] == pytest.approx(FIREBALL['v_init'], abs=30.0)
+
+
+
+def testReasonForAShortSimulation():
+    """ Check that a fireball which ends at h_kill is not described as a meteor which rises again. """
+
+    # The fragments behind the main one take the lead when it has ended, and the smallest ones fly the longest
+    fireball = dict(FIREBALL, fragmentation_entries=[ \
+        FragmentationEntry("F", 57000.0, 10, 20.0, None, None, None, None, None, None), \
+        FragmentationEntry("F", 57000.0, 1000, 5.0, None, None, None, None, None, None)])
+    problem = simulatedProblem(fireball, dict(h_kill=45000.0, v_kill=500.0), ['m_init'], \
+        faintest_magnitude=-1.0)
+    heights = problem.simulate({}).leading_frag_height_arr
+    assert np.nanmax(np.diff(heights)) > 100
+
+    comparison = compareWithObservations(problem, {})
+    assert not comparison['uncovered']['rises']
+    assert "Its simulation ends at a height of 4" in startProblem(comparison)
 
 
 

@@ -172,7 +172,7 @@ Log-likelihood                    -4761.5      -3994.8
 * **Parameters at the limit** of their range are marked in the table. The best value can then be outside of the range. Run the quick fit again from the new file, as the ranges are always around its values. This often happens with heights, which can only be moved to the middle between two entries.
 * **Stop it with Ctrl+C.** The best values so far are kept.
 * **The simulation has to cover all points.** If the one of the manual fit is too short, values are searched with which it is long enough. If there are none, the fit does not start and prints the reason.
-* **`h_kill` and `v_kill` are lowered if they are in the way.** They end the simulation, so with a `v_kill` of 3 km/s a meteor which was observed down to 2.5 km/s could only be fitted with a wrong mass or speed. The fit lowers `h_kill` to 1 km below the last point if it is higher, and `v_kill` to 1 km/s if the simulated speed at the last point is less than twice `v_kill`. The message tells you if this was done, the lower values are saved with the improved fit, and "Before" in the table is the manual fit with the lower values.
+* **`h_kill` and `v_kill` are lowered if they are in the way.** They end the simulation, so with a `v_kill` of 3 km/s a meteor which was observed down to 2.5 km/s could only be fitted with a wrong mass or speed. The fit lowers `h_kill` to 5 km below the last point if the simulation gets closer than 2 km to it, and `v_kill` to 1 km/s if the simulated speed at the last point is less than twice `v_kill`. The last point is the lowest one or the last one of the lag, whichever the simulation reaches later. The message tells you if this was done, the lower values are saved with the improved fit, and "Before" in the table is the manual fit with the lower values.
 * **The magnitudes have to be measured.** Trajectory files of cameras without photometry often have a constant magnitude, e.g. +6.5. There is a warning with the names of the stations whose light curve is more than 3 mag from the simulation, or hardly changes while the simulated one does. Use another light curve with `--lc` then, or fit only the lag with `--fit_data lag`.
 * Look at the result in the GUI before you use it. A good fit with unphysical values usually means that a fixed parameter is wrong, or that an entry is missing.
 
@@ -184,8 +184,8 @@ Log-likelihood                    -4761.5      -3994.8
 | :--- | :--- | :--- | :--- | :--- |
 | Faint | Mass, speed | 24 of 24 | 19 | 23 of 24 |
 | Faint | Mass, speed, ablation, erosion height and coefficient | 24 of 24 | 51 | 4 of 24 |
-| Fireballs | Mass, speed | 24 of 24 | 18 | 10 of 24 |
-| Fireballs | Mass, speed, ablation, erosion coefficients of one or two entries | 24 of 24 | 42 | 3 of 24 |
+| Fireballs | Mass, speed | 24 of 24 | 19 | 13 of 24 |
+| Fireballs | Mass, speed, ablation, erosion coefficients of one or two entries | 24 of 24 | 44 | 3 of 24 |
 | Fireballs | Height, mass and erosion coefficient of one entry | 24 of 24 | 57 | 23 of 24 |
 | Fireballs with 4 to 10 entries | All heights | 27 of 28 | 226 | 18 of 28 |
 

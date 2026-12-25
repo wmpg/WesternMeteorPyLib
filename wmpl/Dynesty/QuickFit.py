@@ -79,9 +79,15 @@ COVER_STEPS = (0.05, 0.2)
 # Largest number of iterations of this search
 COVER_ITERATIONS = 6
 
-# Height above h_kill (m) and speed relative to v_kill of the last point below which they are lowered
-H_KILL_DISTANCE = 1000.0
+# Height above h_kill (m) and speed relative to v_kill at the last point below which they are lowered, and the
+#   distance (m) of the lower h_kill to the last point
+H_KILL_DISTANCE = 2000.0
 V_KILL_RATIO = 2.0
+LOWER_H_KILL = 5000.0
+
+# Largest number of times the settings are changed for a simulation, and the fit is repeated with them
+MAX_KILL_CHANGES = 20
+MAX_KILL_FITS = 3
 
 # RMS (mag) above which a light curve is far from the simulation, and the change of its magnitudes relative to
 #   the simulated ones below which it does not follow them if they change by more than the last value (mag)
@@ -92,7 +98,7 @@ FLAT_RANGE = 2.0
 # Comparison of a simulation which cannot be compared with the observations
 NO_COMPARISON = {'log_likelihood': -np.inf, 'rms_mag': None, 'rms_lag': None, 'noise': {}, \
     'luminosity_sim': None, 'lag_residuals': None, 'mass_residuals': [], 'uncovered': None, \
-    'vel_last': None}
+    'ht_last': None, 'vel_last': None}
 
 # Time after which the stop event is checked again during the simulations (s)
 STOP_CHECK_TIME = 0.1
@@ -258,6 +264,27 @@ def fitNoise(problem, luminosity_sim, lag_residuals):
 
 
 
+def lagEndTime(simulation_results, obs_data):
+    """ Compute the time of the simulation at which the last point of the lag was observed.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [ObservationData object] Observations.
+
+    Return:
+        [float] Time (s), which can be after the end of the simulation.
+    """
+
+    n_descent = leadingFragmentDescent(simulation_results)
+
+    _, time_offset = simulatedLengthsDynesty(simulation_results, obs_data)
+    time_ref = np.interp(-obs_data.height_ref, -simulation_results.leading_frag_height_arr[:n_descent], \
+        simulation_results.time_arr[:n_descent])
+
+    return float(time_ref + np.max(obs_data.time_lag) - time_offset)
+
+
+
 def uncoveredPoints(simulation_results, obs_data):
     """ Find out by how much the simulation is too short to be compared with all observed points.
 
@@ -285,10 +312,14 @@ def uncoveredPoints(simulation_results, obs_data):
         'ht_end': float(ht_arr[-1]), \
         'vel_end': float(simulation_results.leading_frag_vel_arr[n_descent - 1])}
 
-    # Check if the meteor goes on rising, and is not only followed by a higher fragment which is falling
-    ht_after = simulation_results.leading_frag_height_arr[n_descent:]
+    # Check if the same fragment goes on rising. If it has ended, the next one can be much higher and falls
+    ht_after = simulation_results.leading_frag_height_arr[n_descent - 1:]
     ht_after = ht_after[np.isfinite(ht_after)]
-    uncovered['rises'] = bool(len(ht_after) and (ht_after[-1] > ht_after[0]))
+    uncovered['rises'] = False
+    if len(ht_after) > 2:
+        largest_step = uncovered['vel_end']*simulation_results.const.dt
+        uncovered['rises'] = bool((ht_after[1] - ht_after[0] < largest_step) \
+            and (np.median(np.diff(ht_after)) > 0))
 
     ht_highest = -np.inf
     if 'lum' in obs_data.fit_data:
@@ -300,9 +331,7 @@ def uncoveredPoints(simulation_results, obs_data):
 
         ht_highest = max(ht_highest, obs_data.height_ref)
 
-        _, time_offset = simulatedLengthsDynesty(simulation_results, obs_data)
-        time_ref = np.interp(-obs_data.height_ref, -ht_arr, time_arr)
-        time_missing = np.max(obs_data.time_lag) - time_offset - (time_arr[-1] - time_ref)
+        time_missing = lagEndTime(simulation_results, obs_data) - time_arr[-1]
         uncovered['after'] = float(max(time_missing, 0.0)*uncovered['vel_end'])
 
     uncovered['above'] = float(max(ht_highest - ht_arr[0], 0.0))
@@ -311,21 +340,30 @@ def uncoveredPoints(simulation_results, obs_data):
 
 
 
-def lastPointSpeed(simulation_results, obs_data):
-    """ Take the simulated speed at the lowest observed point.
+def lastPointState(simulation_results, obs_data):
+    """ Take the simulated height and speed at the last observed point, which is the lowest one or the last
+        one of the lag, whichever the simulation reaches later.
 
     Arguments:
         simulation_results: [SimulationResults object] The simulation.
         obs_data: [ObservationData object] Observations.
 
     Return:
-        [float] Speed of the leading fragment (m/s), the last one if the simulation ends above the point.
+        height, velocity: [tuple of float] Height (m) and speed (m/s) of the leading fragment. The last ones
+            if the simulation ends before the point.
     """
 
     n_descent = leadingFragmentDescent(simulation_results)
+    ht_arr = simulation_results.leading_frag_height_arr[:n_descent]
+    time_arr = simulation_results.time_arr[:n_descent]
 
-    return float(np.interp(-lowestHeight(obs_data), -simulation_results.leading_frag_height_arr[:n_descent], \
-        simulation_results.leading_frag_vel_arr[:n_descent]))
+    # The light curve is compared in height, and the lag in time
+    time_last = np.interp(-lowestHeight(obs_data), -ht_arr, time_arr)
+    if 'lag' in obs_data.fit_data:
+        time_last = max(time_last, lagEndTime(simulation_results, obs_data))
+
+    return float(np.interp(time_last, time_arr, ht_arr)), \
+        float(np.interp(time_last, time_arr, simulation_results.leading_frag_vel_arr[:n_descent]))
 
 
 
@@ -364,7 +402,8 @@ def compareWithObservations(problem, values):
             - mass_residuals: [list of float] Residuals of the final mass, empty if it is not given.
             - uncovered: [dict] See uncoveredPoints, only for a simulation which does not cover all points.
                 None if there is no simulation.
-            - vel_last: [float] Simulated speed at the lowest point (m/s), see lastPointSpeed.
+            - ht_last, vel_last: [float] Simulated height (m) and speed (m/s) at the last point, see
+                lastPointState.
     """
 
     # Work on a copy of the observations, as the noise is set in it
@@ -377,7 +416,7 @@ def compareWithObservations(problem, values):
     if simulation_results is None:
         return comparison
 
-    comparison['vel_last'] = lastPointSpeed(simulation_results, obs_data)
+    comparison['ht_last'], comparison['vel_last'] = lastPointState(simulation_results, obs_data)
 
     # Compare the light curve and the lag
     covered = True
@@ -868,7 +907,8 @@ class QuickFitRun(object):
 
     def adjustKill(self, sample):
         """ Lower h_kill and v_kill if they end the simulation above or close to the last point, as the mass
-            and the speed would otherwise be changed until it is long enough.
+            and the speed would otherwise be changed until it is long enough. They are set back to the given
+            values if these are low enough for the sample.
 
         Arguments:
             sample: [FitSample object] A simulated sample.
@@ -877,9 +917,18 @@ class QuickFitRun(object):
             [FitSample object] The sample, which is simulated again if the settings were changed.
         """
 
-        lowered = lowerKillSettings(self.given_problem, sample.comparison['vel_last'])
+        # The simulation gets longer with every change, so the other setting can be too high then
+        for _ in range(MAX_KILL_CHANGES):
 
-        return sample if lowered == self.lowered else self.changeKill(lowered, sample)
+            if sample.comparison['ht_last'] is None:
+                break
+
+            lowered = lowerKillSettings(self.given_problem, self.problem, sample.comparison)
+            if lowered == self.lowered:
+                break
+            sample = self.changeKill(lowered, sample)
+
+        return sample
 
 
 
@@ -892,6 +941,10 @@ class QuickFitRun(object):
 
         self.message = "Simulating the manual fit"
         sample = self.adjustKill(self.simulate([self.start_position])[0])
+
+        # Do not let the settings end the longer simulations for which is searched
+        if not np.isfinite(sample.log_likelihood):
+            sample = self.changeKill(lowerKillSettings(self.given_problem, self.problem, None), sample)
 
         if not np.isfinite(sample.log_likelihood):
             sample = self.coverObservations(sample)
@@ -911,9 +964,16 @@ class QuickFitRun(object):
             self.message = "Fitting all parameters"
             sample = self.fitLeastSquares(sample_scan)
 
-        # The speed at the last point can be different than in the manual fit
-        if self.adjustKill(sample) is not sample:
-            self.fitLeastSquares(self.best)
+        # The height and the speed at the last point can be different than in the manual fit
+        for _ in range(MAX_KILL_FITS):
+
+            settings = self.problem.obs
+            sample = self.adjustKill(self.best)
+
+            # The given settings do not change the best values if they are low enough
+            if (self.problem.obs.h_kill >= settings.h_kill) and (self.problem.obs.v_kill >= settings.v_kill):
+                break
+            self.fitLeastSquares(sample)
 
         return True
 
@@ -933,30 +993,39 @@ def bestSample(samples):
 
 
 
-def lowerKillSettings(problem, vel_last):
+def lowerKillSettings(given_problem, problem, comparison):
     """ Find out if h_kill and v_kill have to be lowered, as they end the simulation above or close to the
         last point.
 
     Arguments:
-        problem: [FitProblem object] The problem.
-        vel_last: [float] Simulated speed at the lowest point (m/s), None if there is no simulation.
+        given_problem: [FitProblem object] The problem with the settings of the manual fit.
+        problem: [FitProblem object] The problem with the settings of the simulation.
+        comparison: [dict] Comparison of the simulation with the observations, see compareWithObservations.
+            None to lower both settings.
 
     Return:
-        [dict] Present and lower values of h_kill (m) and v_kill (m/s), only of the ones which are too high.
+        [dict] Given and lower values of h_kill (m) and v_kill (m/s), only of the ones which are too high.
     """
 
-    obs_data = problem.obs
+    h_kill, v_kill = given_problem.obs.h_kill, given_problem.obs.v_kill
+    lowest = lowestHeight(given_problem.obs)
+
+    # The simulation can be further down than the meteor at the time of the last point
+    ht_last, vel_last = lowest, 0.0
+    if comparison is not None:
+        ht_last, vel_last = min(lowest, comparison['ht_last']), comparison['vel_last']
+
+    # Go on lowering h_kill if the simulation has also ended because of the lower one
+    h_kill_lower = problem.obs.h_kill
+    if (h_kill_lower == h_kill) or (ht_last - h_kill_lower < H_KILL_DISTANCE):
+        h_kill_lower = max(ht_last - LOWER_H_KILL, 1.0)
+
     lowered = {}
+    if (h_kill_lower < h_kill) and ((comparison is None) or (ht_last - h_kill < H_KILL_DISTANCE)):
+        lowered['h_kill'] = (h_kill, h_kill_lower)
 
-    # Go a bit below the lowest point, as the lag is compared in time
-    h_kill = max(lowestHeight(obs_data) - H_KILL_DISTANCE, 1.0)
-    if h_kill < obs_data.h_kill:
-        lowered['h_kill'] = (obs_data.h_kill, h_kill)
-
-    if (V_KILL_MAX < obs_data.v_kill) and (vel_last is not None) \
-        and (vel_last < V_KILL_RATIO*obs_data.v_kill):
-
-        lowered['v_kill'] = (obs_data.v_kill, float(V_KILL_MAX))
+    if (V_KILL_MAX < v_kill) and (vel_last < V_KILL_RATIO*v_kill):
+        lowered['v_kill'] = (v_kill, float(V_KILL_MAX))
 
     return lowered
 
