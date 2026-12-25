@@ -574,6 +574,34 @@ def testFitWithTheFragmentationOnWithoutEntries(qtApp, tmp_path, monkeypatch):
 
 
 
+def testMagnitudeErrorOfTheSamplingIsNotLoaded(qtApp, tmp_path, monkeypatch):
+    """ The error of the magnitudes in a fit saved by the nested sampling is removed, as the GUI does not use
+        it and would write it to the fits which are saved later.
+    """
+
+    dir_paths = [str(tmp_path/name) for name in ('files', 'started', 'loaded')]
+    for dir_path in dir_paths:
+        os.mkdir(dir_path)
+
+    const_json_file = saveModel(dir_paths[0], MODEL_VALUES)
+    with open(const_json_file) as f:
+        const_json = json.load(f)
+
+    const_json['mag_offset'] = 0.3
+    with open(const_json_file, 'w') as f:
+        json.dump(const_json, f)
+
+    # Start with the file and load it into the running GUI
+    gui_started = openGUI(dir_paths[1], const_json_file)
+    gui = openGUI(dir_paths[2])
+    loadFile(gui, monkeypatch, const_json_file)
+
+    assert gui.const.m_init == gui_started.const.m_init
+    assert not hasattr(gui_started.const, 'mag_offset')
+    assert not hasattr(gui.const, 'mag_offset')
+
+
+
 def testOtherSolarActivityIsReported(qtApp, tmp_path, monkeypatch):
     """ It is asked before a fit of the same event is loaded if it was made with another solar activity, and
         not if the time of the atmosphere was given on the command line both times.

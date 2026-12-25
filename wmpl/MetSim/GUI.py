@@ -3814,6 +3814,9 @@ class MetSimGUI(QMainWindow):
 
         self.const = const
 
+        # Remove the error of the magnitudes found by the nested sampling, as it is not used here
+        self.const.__dict__.pop('mag_offset', None)
+
         # Init the fragmentation container for the GUI
         self.fragmentation = None
         if len(self.const.fragmentation_entries):

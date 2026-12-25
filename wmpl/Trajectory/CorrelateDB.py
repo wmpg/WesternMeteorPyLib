@@ -47,6 +47,9 @@ from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 
 log = logging.getLogger("wmpl_logger")
 
+# Number of trajectories recorded in one transaction of the database of trajectory IDs
+ID_BATCH_SIZE = 1000
+
 
 
 def splitTrajFilePath(traj_file_path):
@@ -100,6 +103,50 @@ def trajPayloadExists(root_path, traj_file_path):
             return True
 
     return False
+
+
+
+def splitObservationID(obs_id):
+    """ Get the station and the time from an observation ID of the form STATIONID_YYYYMMDD-HHMMSS.us_CHECKSUM.
+
+    Arguments:
+        obs_id: [str] Observation ID.
+
+    Return:
+        (station_id, obs_jd):
+            - station_id: [str] Station ID, or None if the ID has another form.
+            - obs_jd: [float] Julian date of the mean time of the observation, or None.
+    """
+
+    try:
+        station_id, obs_time, _ = obs_id.split('_')
+        obs_jd = datetime2JD(datetime.datetime.strptime(obs_time, '%Y%m%d-%H%M%S.%f'))
+    except ValueError:
+        return None, None
+
+    return station_id, obs_jd
+
+
+
+def readTrajObservations(db_file_path):
+    """ Read the IDs of all trajectories and their observations from a trajectory database or its archive. The
+        database is opened read-only and only for one query, so a running correlator is not held up.
+
+    Arguments:
+        db_file_path: [str] Path to the database file.
+
+    Return:
+        [list] A (traj_id, status, obs_ids, ign_obs_ids) tuple of every trajectory, as they are stored and in
+            the order in which they were added to the file.
+    """
+
+    db_uri = "{:s}?mode=ro".format(pathlib.Path(db_file_path).resolve().as_uri())
+    con = sqlite3.connect(db_uri, uri=True, timeout=30.0)
+    try:
+        return con.execute('select traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
+            'where traj_id is not NULL order by rowid').fetchall()
+    finally:
+        con.close()
 
 
 ############################################################
@@ -1819,7 +1866,8 @@ class TrajectoryDatabase(object):
                             'pragma archdb.table_info({})'.format(table_name)).fetchall())
                         common_cols = ','.join([c for c in main_cols if c in arch_cols])
                         cur.execute( \
-                            'insert or replace into archdb.{} ({}) select {} from {} where {}'.format( \
+                            'insert or replace into archdb.{} ({}) select {} from {} where {} ' \
+                            'order by rowid'.format( \
                             table_name, common_cols, common_cols, table_name, where_clause), (archdate_jd,))
 
                     # Delete the copied records in the same transaction
@@ -2938,6 +2986,361 @@ class CandidateDatabase(object):
         return  False
 
 
+
+class TrajectoryIDDatabase(object):
+    """ A class to handle the database with the history of the trajectory IDs. It keeps the observations of
+        every ID and the links from the old IDs to the ones which replaced them, and it is never purged.
+    """
+
+    def __init__(self, db_path, db_name='trajectory_ids.db'):
+        """ Open the database of trajectory IDs, and create it if it does not exist.
+
+        Arguments:
+            db_path: [str] Path to the location of the database.
+
+        Keyword arguments:
+            db_name: [str] Name of the database file. trajectory_ids.db by default.
+        """
+
+        self.dbhandle = sqlite3.connect(os.path.join(db_path, db_name), timeout=30.0)
+
+        with self.dbhandle:
+
+            # The seq column is the order in which the solutions were saved, and checked is 0 until the links
+            #   of a new or changed ID are made
+            self.dbhandle.execute('CREATE TABLE IF NOT EXISTS ids(' \
+                'seq INTEGER PRIMARY KEY, traj_id VARCHAR UNIQUE, status INTEGER, checked INTEGER)')
+            self.dbhandle.execute('CREATE TABLE IF NOT EXISTS observations(' \
+                'traj_id VARCHAR, obs_id VARCHAR, station_id VARCHAR, obs_jd REAL, ignored INTEGER, ' \
+                'PRIMARY KEY(traj_id, obs_id)) WITHOUT ROWID')
+            self.dbhandle.execute('CREATE INDEX IF NOT EXISTS observations_obs_id ON observations(obs_id)')
+            self.dbhandle.execute('CREATE TABLE IF NOT EXISTS links(' \
+                'old_id VARCHAR, new_id VARCHAR, kind VARCHAR, date VARCHAR, ' \
+                'PRIMARY KEY(old_id, new_id)) WITHOUT ROWID')
+            self.dbhandle.execute('CREATE INDEX IF NOT EXISTS links_new_id ON links(new_id)')
+
+
+
+    def closeIDDatabase(self):
+        """ Close the database. """
+
+        self.dbhandle.close()
+
+
+
+    def fillFromTrajDatabase(self, traj_db_path, archive_paths=None):
+        """ Record the IDs in a trajectory database and the links between them. Nothing recorded before is
+            removed, and a run which was interrupted is completed by the next one.
+
+        Arguments:
+            traj_db_path: [str] Path to the trajectory database, which is only read.
+
+        Keyword arguments:
+            archive_paths: [list] Paths to the archives of the database, which are read before it, from the
+                oldest to the newest. None by default.
+        """
+
+        for archive_path in (archive_paths or []):
+            self._addTrajectories(archive_path, archive=True)
+
+        self._updateLinks(self._addTrajectories(traj_db_path))
+
+
+
+    def _addTrajectories(self, db_file_path, archive=False):
+        """ Record the IDs in a trajectory database with their status and observations.
+
+        Arguments:
+            db_file_path: [str] Path to the trajectory database.
+
+        Keyword arguments:
+            archive: [bool] The database is an archive, which may be older than what is recorded, so it only
+                adds what is missing and marks IDs removed. False by default.
+
+        Return:
+            [set] IDs in the trajectory database.
+        """
+
+        log.info("reading {:s}".format(db_file_path))
+        rws = readTrajObservations(db_file_path)
+
+        for i in range(0, len(rws), ID_BATCH_SIZE):
+            with self.dbhandle:
+                for traj_id, status, obs_json, ign_json in rws[i:i + ID_BATCH_SIZE]:
+                    status = 0 if status == 0 else 1
+
+                    # Add the ID or update its status
+                    row = self.dbhandle.execute('select status from ids where traj_id=?', \
+                        (traj_id,)).fetchone()
+                    if row is None:
+                        self.dbhandle.execute('insert into ids (traj_id, status, checked) values (?, ?, 0)', \
+                            (traj_id, status))
+                    elif (row[0] != status) and not (archive and status):
+                        self.dbhandle.execute('update ids set status=?, checked=0 where traj_id=?', \
+                            (status, traj_id))
+
+                    # Take the used and the rejected observations, without the numbers which some old
+                    #   solutions have instead of the IDs
+                    observations = {}
+                    for obs_str, ignored in [(ign_json, 1), (obs_json, 0)]:
+                        for obs_id in json.loads(obs_str or '[]'):
+                            if isinstance(obs_id, str):
+                                observations[obs_id] = ignored
+
+                    # Add the new observations and update the ones which were used or rejected since
+                    known_obs = dict(self.dbhandle.execute( \
+                        'select obs_id, ignored from observations where traj_id=?', (traj_id,)).fetchall())
+                    new_obs = [(traj_id, obs_id) + splitObservationID(obs_id) + (ignored,) \
+                        for obs_id, ignored in observations.items() if (obs_id not in known_obs) \
+                        or ((known_obs[obs_id] != ignored) and not archive)]
+                    if new_obs:
+                        self.dbhandle.executemany('insert or replace into observations values (?,?,?,?,?)', \
+                            new_obs)
+                        self.dbhandle.execute('update ids set checked=0 where traj_id=?', (traj_id,))
+
+        return set(rw[0] for rw in rws)
+
+
+
+    def _updateLinks(self, current_ids):
+        """ Link the replaced IDs to the ones which replaced them.
+
+        Arguments:
+            current_ids: [set] IDs which are in the trajectory database now.
+        """
+
+        date = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+
+        # Take only the IDs recorded so far, as another run can add more of them before this one ends
+        new_ids = self.dbhandle.execute('select traj_id from ids where checked=0').fetchall()
+
+        # Find the IDs which share an observation with a new or changed ID, the latest ones first, so the
+        #   solutions which replaced an ID are linked before it
+        rws = self.dbhandle.execute('select seq, traj_id, status from ids where traj_id in ' \
+            '(select o.traj_id from ids i join observations n on n.traj_id=i.traj_id ' \
+            'join observations o on o.obs_id=n.obs_id where i.checked=0) order by seq desc').fetchall()
+
+        # Take the removed IDs, and the ones whose row is gone as it was overwritten or purged
+        rws = [rw for rw in rws if (rw[2] == 0) or (rw[1] not in current_ids)]
+
+        for i in range(0, len(rws), ID_BATCH_SIZE):
+            with self.dbhandle:
+                for seq, traj_id, status in rws[i:i + ID_BATCH_SIZE]:
+
+                    # An ID whose row is gone was replaced only if a valid solution has its observations
+                    if status == 1:
+                        if not any(rel_status and ((rel_id in current_ids) or (rel_seq > seq)) \
+                            for rel_id, rel_seq, rel_status in self._getRelatedIDs(traj_id)):
+                            continue
+                        self.dbhandle.execute('update ids set status=0 where traj_id=?', (traj_id,))
+
+                    self._linkRemovedID(traj_id, seq, date)
+
+        with self.dbhandle:
+            self.dbhandle.executemany('update ids set checked=1 where traj_id=?', new_ids)
+
+
+
+    def _getRelatedIDs(self, traj_id):
+        """ Get the IDs of the other solutions of the same meteor. These solutions either used an observation
+            which the given one used, or they considered all of its observations and rejected them. A solution
+            which only rejected some of them can be of another meteor and is not included.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [list] A (traj_id, seq, status) tuple of every ID, in the order in which they were saved.
+        """
+
+        n_obs = self.dbhandle.execute('select count(*) from observations where traj_id=? and ignored=0', \
+            (traj_id,)).fetchone()[0]
+        rws = self.dbhandle.execute('select i.traj_id, i.seq, i.status, min(n.ignored), count(*) ' \
+            'from observations o join observations n on n.obs_id=o.obs_id and n.traj_id<>o.traj_id ' \
+            'join ids i on i.traj_id=n.traj_id where o.traj_id=? and o.ignored=0 ' \
+            'group by i.traj_id order by i.seq', (traj_id,)).fetchall()
+
+        return [(rel_id, seq, status) for rel_id, seq, status, ignored, n_shared in rws \
+            if (ignored == 0) or (n_shared == n_obs)]
+
+
+
+    def _linkRemovedID(self, traj_id, seq, date):
+        """ Link a removed ID to the next solution of the same meteor. It is linked to several IDs only if
+            these do not share observations or lead to the same ID, i.e. if the removed solution was split.
+
+        Arguments:
+            traj_id: [str] Removed trajectory ID.
+            seq: [int] Position of the ID in the order in which the solutions were saved.
+            date: [str] Date to record.
+        """
+
+        # Take the later solutions first, and then the earlier ones which are still valid
+        next_ids = [(rel_seq < seq, rel_seq, rel_id) for rel_id, rel_seq, status in \
+            self._getRelatedIDs(traj_id) if (rel_seq > seq) or status]
+
+        new_ids = self._getNewIDs(traj_id)
+        added = False
+        for _, _, next_id in sorted(next_ids):
+
+            # Find all IDs of the meteors which are linked already
+            linked_ids = set()
+            for new_id in new_ids:
+                found_ids = self._followLinks(new_id)
+                if traj_id not in found_ids:
+                    linked_ids.update(found_ids + [rel[0] for rel in self._getRelatedIDs(new_id)])
+
+            # Skip the solutions of these meteors, and the ones which the given ID replaced
+            found_ids = self._followLinks(next_id)
+            if (traj_id in found_ids) or linked_ids.intersection(found_ids):
+                continue
+
+            self.dbhandle.execute('insert into links values (?, ?, ?, ?)', \
+                (traj_id, next_id, 'replaced', date))
+            new_ids.append(next_id)
+            added = True
+
+        # Set the kinds of all links to the same IDs, as they depend on each other
+        if added:
+            for new_id in new_ids:
+                self._setLinkKinds(new_id)
+
+
+
+    def _setLinkKinds(self, new_id):
+        """ Set the kinds of all links to the given ID. The kind is 'split' if the old ID was replaced by
+            several IDs, 'merged' if the new ID existed before or if it also replaced an ID with other
+            observations, and 'replaced' otherwise.
+
+        Arguments:
+            new_id: [str] Trajectory ID.
+        """
+
+        rws = self.dbhandle.execute('select l.old_id, i.seq > n.seq from links l ' \
+            'join ids i on i.traj_id=l.old_id join ids n on n.traj_id=l.new_id where l.new_id=?', \
+            (new_id,)).fetchall()
+
+        for old_id, new_existed in rws:
+            related_ids = [rel[0] for rel in self._getRelatedIDs(old_id)]
+            if len(self._getNewIDs(old_id)) > 1:
+                kind = 'split'
+            elif new_existed or any((rw[0] != old_id) and (rw[0] not in related_ids) for rw in rws):
+                kind = 'merged'
+            else:
+                kind = 'replaced'
+
+            self.dbhandle.execute('update links set kind=? where old_id=? and new_id=?', \
+                (kind, old_id, new_id))
+
+
+
+    def _getNewIDs(self, traj_id):
+        """ Get the IDs which directly replaced the given ID.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [list] Trajectory IDs.
+        """
+
+        return [rw[0] for rw in self.dbhandle.execute('select new_id from links where old_id=?', \
+            (traj_id,)).fetchall()]
+
+
+
+    def _isValid(self, traj_id):
+        """ Check if an ID is recorded and its solution was not removed.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [bool] True if the ID is valid, False otherwise.
+        """
+
+        return self.dbhandle.execute('select status from ids where traj_id=?', \
+            (traj_id,)).fetchone() == (1,)
+
+
+
+    def _followLinks(self, traj_id):
+        """ Follow the links from an ID up to the valid IDs.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Return:
+            [list] The given ID and all the IDs which replaced it.
+        """
+
+        found_ids = [traj_id]
+        for cur_id in found_ids:
+            if not self._isValid(cur_id):
+                found_ids += [new_id for new_id in self._getNewIDs(cur_id) if new_id not in found_ids]
+
+        return found_ids
+
+
+
+    def lookupID(self, traj_id):
+        """ Get the current ID of a trajectory and the history of its IDs.
+
+        Arguments:
+            traj_id: [str] Old or current trajectory ID.
+
+        Return:
+            (current_ids, links):
+                - current_ids: [list] Valid IDs. There are several if the solution was split, and none if it
+                    was removed and not replaced. None if the ID is not recorded.
+                - links: [list] A (old_id, new_id, kind, date) tuple of every link which leads to these IDs,
+                    in the order in which the old solutions were saved.
+        """
+
+        if self.dbhandle.execute('select seq from ids where traj_id=?', (traj_id,)).fetchone() is None:
+            return None, []
+
+        found_ids = self._followLinks(traj_id)
+        current_ids = [found_id for found_id in found_ids if self._isValid(found_id)]
+
+        # Go back from all found IDs to the first ones
+        links = []
+        for found_id in found_ids:
+            for link in self.dbhandle.execute('select i.seq, l.old_id, l.new_id, l.kind, l.date ' \
+                'from links l join ids i on i.traj_id=l.old_id where l.new_id=?', (found_id,)).fetchall():
+                links.append(link)
+                if link[1] not in found_ids:
+                    found_ids.append(link[1])
+
+        return current_ids, [link[1:] for link in sorted(links)]
+
+
+
+    def getCounts(self):
+        """ Count the recorded IDs and links.
+
+        Return:
+            counts: [list] A (name, count) tuple of every quantity.
+        """
+
+        counts = []
+        for name, query in [ \
+                ('IDs', 'ids'), \
+                ('valid IDs', 'ids where status=1'), \
+                ('removed IDs which were not replaced', \
+                    'ids where status=0 and traj_id not in (select old_id from links)'), \
+                ('observations', 'observations')]:
+            counts.append((name, self.dbhandle.execute('select count(*) from {}'.format( \
+                query)).fetchone()[0]))
+
+        # An ID which was split has several links
+        for kind in ['replaced', 'merged', 'split']:
+            counts.append(('{} IDs'.format(kind), self.dbhandle.execute( \
+                'select count(distinct old_id) from links where kind=?', (kind,)).fetchone()[0]))
+
+        return counts
+
+
 ##################################################################################
 # Dummy classes for use in the above, which cannot be imported from CorrelateRMS as this would create a
 #   circular reference
@@ -3018,11 +3421,16 @@ if __name__ == '__main__':
 
     arg_parser.add_argument('--dir_path', type=str, default=None, help='Path to the directory containing the databases.')
 
-    arg_parser.add_argument('--database', type=str, default=None, help='Database to process: observations, trajectories or candidates.')
+    arg_parser.add_argument('--database', type=str, default=None, help='Database to process: observations, trajectories, candidates or trajectory_ids.')
 
-    arg_parser.add_argument('--action', type=str, default=None, help='Action to take on the database: status, describe, purge, execute or copy.')
+    arg_parser.add_argument('--action', type=str, default=None, help='Action to take on the database: status, describe, purge, execute or copy. For trajectory_ids: status, fill or lookup.')
 
     arg_parser.add_argument('--stmt', type=str, default=None, help='SQL statement for the execute action, e.g. "select * from paired_obs".')
+
+    arg_parser.add_argument('--traj_id', type=str, default=None, help='Old or current trajectory ID for the lookup action.')
+
+    arg_parser.add_argument('--archives', metavar='ARCHIVE_PATH', nargs='+', type=str, default=None, \
+        help='Archives or backups of trajectories.db which the fill action reads too, from the oldest to the newest.')
 
     arg_parser.add_argument('--logdir', type=str, default=None, \
         help="Path to the directory where the log files will be stored. If not given, a logs folder will be created in the database folder")
@@ -3031,6 +3439,9 @@ if __name__ == '__main__':
         help="""Apply action to this date range in the format: "(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)".""", type=str)
 
     cml_args = arg_parser.parse_args()
+
+    if ((cml_args.action or "").lower() == 'lookup') and (cml_args.traj_id is None):
+        arg_parser.error("The lookup action needs --traj_id.")
 
     # Find the log directory
     log_dir = cml_args.logdir
@@ -3044,9 +3455,13 @@ if __name__ == '__main__':
         fmt='%(asctime)s-%(levelname)-5s-%(module)-15s:%(lineno)-5d- %(message)s', \
         datefmt='%Y/%m/%d %H:%M:%S')
 
+    # Use one log for all runs on the database of IDs, as it is filled every hour
+    log_suffix = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    if (cml_args.database or "").lower().startswith('trajectory_ids'):
+        log_suffix = 'trajectory_ids'
+
     # Init the file handler
-    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    log_file = os.path.join(log_dir, 'correlate_db_{}.log'.format(timestamp))
+    log_file = os.path.join(log_dir, 'correlate_db_{}.log'.format(log_suffix))
     file_handler = logging.handlers.TimedRotatingFileHandler(log_file, when='midnight', backupCount=7)
     file_handler.setFormatter(log_formatter)
     log.addHandler(file_handler)
@@ -3061,7 +3476,7 @@ if __name__ == '__main__':
         dbname = cml_args.database.lower()
 
         # The documented selectors name the databases without the extension
-        if dbname in ['observations', 'trajectories', 'candidates']:
+        if dbname in ['observations', 'trajectories', 'candidates', 'trajectory_ids']:
             dbname = dbname + '.db'
 
     if cml_args.action is None:
@@ -3207,5 +3622,32 @@ if __name__ == '__main__':
                     print('removed {} trajectories'.format(orig_count - final_count))
                     trajdb._commitTrajDatabase()
             trajdb.closeTrajDatabase()
+
+        elif dbname.startswith('trajectory_ids'):
+
+            # Do not create an empty database in a wrong folder
+            traj_db_path = os.path.join(cml_args.dir_path, 'trajectories.db')
+            needed_path = traj_db_path if action == 'fill' else os.path.join(cml_args.dir_path, dbname)
+            if not os.path.isfile(needed_path):
+                log.error('{} does not exist'.format(needed_path))
+                sys.exit(1)
+
+            iddb = TrajectoryIDDatabase(cml_args.dir_path, dbname)
+            if action == 'fill':
+                iddb.fillFromTrajDatabase(traj_db_path, archive_paths=cml_args.archives)
+            if action in ['fill', 'status']:
+                for name, count in iddb.getCounts():
+                    print("{:>10d} {}".format(count, name))
+            if action == 'lookup':
+                current_ids, links = iddb.lookupID(cml_args.traj_id)
+                if current_ids is None:
+                    print("{} is not recorded".format(cml_args.traj_id))
+                else:
+                    print("Current ID: {}".format(', '.join(current_ids) if current_ids \
+                        else "none, the solution was removed and not replaced"))
+                    for old_id, new_id, kind, date in links:
+                        print("{} -> {}  {:8s}  {}".format(old_id, new_id, kind, date))
+            iddb.closeIDDatabase()
+
         else:
             log.info('valid database not specified')

@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import copy
 import glob
 import os
+import shutil
 import subprocess
 import sys
 
@@ -27,7 +28,7 @@ from wmpl.Trajectory.GeocentricForces import GM_EARTH
 from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.OSTools import wmplGitCommit
-from wmpl.Utils.Pickling import loadPickle
+from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.Tests.OptionalModules import requires_rebound
 
 
@@ -253,6 +254,58 @@ def testFailedScanKeepsThePublishedFiles(solvedRoot, tmp_path):
 
     with open(summary_path) as f:
         assert f.read() == published
+
+
+
+@requires_rebound
+def testSummariesOfRemovedObjectsAreRemoved(solvedRoot, tmp_path):
+    """ The summaries of a day, a month and a year are removed with their last object, but not when the
+        solutions cannot be scanned, and other files in their folders are kept.
+    """
+
+    root = str(tmp_path/"geocentric")
+    pickle_path = os.path.join(solvedRoot, aggregate(solvedRoot, plots=False, verbose=False)[0]['pickle'])
+    geo_traj = loadPickle(*os.path.split(pickle_path))
+
+    # The same object in two different years
+    trajectories = os.path.join(root, TRAJECTORIES_DIR)
+    pickle_name = os.path.basename(pickle_path)
+    for name in ["first", "second"]:
+        os.makedirs(os.path.join(trajectories, name))
+        savePickle(geo_traj, os.path.join(trajectories, name), pickle_name)
+        geo_traj.nominal['first']['jd'] += 400.0
+
+    summary_dir = os.path.join(root, SUMMARY_DIR)
+
+    def _dated():
+        return sorted(glob.glob(os.path.join(summary_dir, "*", "geocentric_summary_*.txt")))
+
+    aggregate(root, plots=False, verbose=False)
+    both = _dated()
+    assert len(both) == 6
+
+    notes_path = os.path.join(summary_dir, "daily", "notes.txt")
+    with open(notes_path, 'w') as f:
+        f.write("kept\n")
+
+    # A scan which fails removes nothing
+    os.rename(trajectories, trajectories + "_moved")
+    assert aggregate(root, plots=False, verbose=False) is None
+    os.rename(trajectories + "_moved", trajectories)
+    assert _dated() == both
+
+    # The day, the month and the year of the removed object
+    shutil.rmtree(os.path.join(trajectories, "second"))
+    rows = aggregate(root, plots=False, verbose=False)
+    assert len(rows) == 1
+    kept = _dated()
+    assert (len(kept) == 3) and all([rows[0]['utc'][:4] in os.path.basename(path) for path in kept])
+
+    # Without any objects
+    shutil.rmtree(os.path.join(trajectories, "first"))
+    assert aggregate(root, plots=False, verbose=False) == []
+    assert not _dated()
+    assert os.path.isfile(notes_path)
 
 
 

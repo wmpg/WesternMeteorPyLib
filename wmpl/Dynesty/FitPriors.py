@@ -8,6 +8,7 @@ from collections import defaultdict
 
 import numpy as np
 
+from wmpl.Dynesty.Priors import FINAL_MASS_PARAMETERS
 from wmpl.MetSim.GUI import loadConstants
 from wmpl.MetSim.MetSimErosion import constantsToInertial
 
@@ -389,7 +390,8 @@ def priorsFromConstants(const, fit_params=None):
 
 
 
-def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False, rel_noise=False):
+def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False, rel_noise=False, \
+    mag_offset=None, final_mass=None, final_mass_min=None, final_mass_error=None):
     """ Write the prior and the extraprior file from a manual MetSim fit.
 
     Arguments:
@@ -403,6 +405,12 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False
             False by default.
         rel_noise: [bool] Sample also a noise relative to the luminosity, as for the USG light curves, where
             it is always sampled. False by default.
+        mag_offset: [float] Standard deviation of the error in the calibration of the light curve (mag),
+            which is then also sampled. None by default, which does not sample it.
+        final_mass: [float] Mass of the recovered meteorite (kg). None by default.
+        final_mass_min: [float] Lower limit of the final mass (kg). None by default.
+        final_mass_error: [float] Relative error of the final mass or its limit. None by default, which takes
+            Likelihood.FINAL_MASS_ERROR.
 
     Return:
         prior_file, extraprior_file, sampled: [tuple] Paths to the files, and the values of the sampled
@@ -440,6 +448,14 @@ def writePriorsFromFit(metsim_json, output_dir, fit_params=None, usg_input=False
         # Keep the height of the peak of an earlier fit
         if getattr(const, 'peak_height', None):
             sampled['peak_height'] = float(const.peak_height)
+
+    if mag_offset is not None:
+        prior_lines.append('mag_offset,{!r},0,norm'.format(float(mag_offset)))
+        sampled['mag_offset'] = 0.0
+
+    # Add the measured final mass
+    prior_lines += [fixedPriorLine(name, float(value)) for name, value \
+        in zip(FINAL_MASS_PARAMETERS, (final_mass, final_mass_min, final_mass_error)) if value is not None]
 
     name = os.path.splitext(os.path.basename(metsim_json))[0]
     file_paths = []
