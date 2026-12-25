@@ -1180,7 +1180,7 @@ class FitWindow(QDialog):
             return None
 
         self.fit_thread.stop_event.set()
-        self.fit_button.setEnabled(False)
+        self.updateButtons()
         self.showMessage("Stopping the fit...")
 
 
@@ -1567,7 +1567,8 @@ class FitWindow(QDialog):
         self.fit_button.setText("Stop" if running else "Fit")
         self.fit_button.setToolTip("End the fit and keep the best values so far" if running else \
             "Fit the chosen parameters, starting from the values in the GUI")
-        self.fit_button.setEnabled(self.gui.usg_data is None)
+        stopping = running and self.fit_thread.stop_event.is_set()
+        self.fit_button.setEnabled((self.gui.usg_data is None) and (not stopping))
         self.fit_button.setStyleSheet("" if self.gui.usg_data is not None else \
             "background-color: {:s}; color: black".format(STOP_COLOR if running else START_COLOR))
 

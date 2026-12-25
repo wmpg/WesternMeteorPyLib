@@ -31,9 +31,10 @@ from PyQt5.QtWidgets import QApplication, QMessageBox
 from wmpl.Dynesty.FitProblem import simulationDifferences
 from wmpl.Dynesty.QuickFit import endFitPool, makeFitPool, parameterLimits
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT, FAINT_START, observeMeteor
+from wmpl.Dynesty.Tests.test_DynestyUSG import makeEvent
 from wmpl.MetSim import FitWindow as FitWindowModule
 from wmpl.MetSim.FitWindow import COLUMN_MAX, COLUMN_MIN, COLUMN_RESULT, COLUMN_VALUE, RED_COLOR
-from wmpl.MetSim.GUI import FragmentationEntry, changedConstants, copyConstants
+from wmpl.MetSim.GUI import FragmentationEntry, MetSimGUI, changedConstants, copyConstants
 from wmpl.MetSim.Tests.ExampleGUI import openGUI, qtApp, saveModel
 
 
@@ -489,6 +490,8 @@ def testStopKeepsTheBestValues(fitWindow):
     assert window.parameters['m_init'].item.text(COLUMN_RESULT) != ""
 
     window.fit_button.click()
+    window.tree.setCurrentItem(window.groups['Main'])
+    assert not window.fit_button.isEnabled()
     waitUntil(lambda: window.fit_thread is None)
     assert (window.fit_result.status, window.fit_result.improved) == ('stopped', True)
     assert "stopped" in window.message_label.text()
@@ -690,6 +693,26 @@ def testStatuses(qtApp, tmp_path, fitPool, monkeypatch):
     runFit(window)
     assert "something is wrong" in window.message_label.text()
     assert window.fit_button.isEnabled()
+
+    gui.close()
+
+
+
+def testUSGFireballsAreNotFitted(qtApp, tmp_path):
+    """ Check that the fit cannot be started for a USG light curve, whose heights are not measured, and that
+        the reason is given.
+    """
+
+    gui = MetSimGUI(str(makeEvent(tmp_path)[0]), usg_input=True)
+    gui.runSimulationGUI()
+    gui.openFitWindow(None)
+
+    # The button stays off after another simulation and after the parameters are chosen
+    gui.runSimulationGUI()
+    gui.fit_window.mass_speed_button.click()
+    gui.fit_window.tree.setCurrentItem(gui.fit_window.groups['Main'])
+    assert not gui.fit_window.fit_button.isEnabled()
+    assert "USG light curves cannot be fitted here" in gui.fit_window.message_label.text()
 
     gui.close()
 
