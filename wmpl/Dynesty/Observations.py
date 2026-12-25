@@ -380,7 +380,8 @@ class ObservationData:
         lum_noise_prior: [float] Prior estimate for luminosity noise (in mag). 2.5 by default.
         fps_prior: [float] Prior override for FPS. np.nan by default.
         P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
-        pick_position: [int] Index to pick specific position/station data. 0 by default.
+        pick_position: [float] Position of the picks in the frames, 0 for the leading edge of the meteor,
+            0.5 for its centre and 1 for the trailing edge. 0 by default.
         prior_file_path: [str] Path to a prior file. Empty string by default.
         camera_file: [str] Path to a camera file, which chooses the stations and has priority over
             use_all_cameras, fps_prior and P_0m_prior. Only used for pickle files. Empty string by default.
@@ -794,7 +795,8 @@ class ObservationData:
         
         Keyword arguments:
             use_all_cameras: [bool] Flag to use all cameras (i.e. not filtering for specific types). False by default.
-            pick_position: [int] Index to pick specific position/station data. 0 by default.
+            pick_position: [float] Position of the picks in the frames, 0 for the leading edge of the meteor,
+                0.5 for its centre and 1 for the trailing edge. 0 by default.
             prior_file_path: [str] Path to a prior file. Empty string by default.
             fps_prior: [float] Prior override for FPS. np.nan by default.
             P_0m_prior: [float] Prior override for P_0m (power of zero magnitude, in Watts). np.nan by default.
@@ -1177,18 +1179,9 @@ class ObservationData:
         if hasattr(self, 'fps_stations_lum') and (len(np.unique(list(self.fps_stations_lum.values()))) > 1):
             self.fps_lum_points = np.array([self.fps_stations_lum[station] for station in self.stations_lum])
 
-        # adjusy the pick position to the leading edge of the luminosity if already leading edge useless
-        unique_stations = np.unique(self.stations_lum)
-        # for each station in unique_stations find the index of the first value of self.height_lum
-        for station in unique_stations:
-            # Get all indices where this station appears
-            indices = np.where(self.stations_lum == station)[0]
-
-            # Take the height steps between the frames, computed before the points were filtered
-            diffheight = lum_data['height_step'][indices]
-            
-            # Subtract half of diffheight from the heights
-            self.height_lum[indices] = self.height_lum[indices] - diffheight*pick_position
+        # Move the heights from the picked position to the end of the frames, at which the simulated light is
+        #   compared
+        self.height_lum = self.height_lum + lum_data['height_step']*pick_position
 
         # for lag measurements start from 0 for length and time
         self.length = self.length-self.length[0]

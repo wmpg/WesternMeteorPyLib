@@ -1,4 +1,4 @@
-""" Tests of the limits on the begin and end heights of the final solutions in the correlator: a solution
+""" Tests of the limits on the heights and the speed of the final solutions in the correlator: a solution
     outside them fails like any other failed solution, and is neither saved, queued for the Monte Carlo stage,
     nor queued for the geocentric pipeline.
 
@@ -167,6 +167,39 @@ def testSimpleStageRejectsHeightsOutsideTheLimits(tmp_path):
     assert saved == ['T_GOOD', 'T_GOOD_phase1']
     assert failed == [case[0] for case in cases] + ['T_COMBINED']
     assert all(dh.observations_db.checkObsPaired(obs_id) for obs_id in ['o7', 'o8'])
+
+    _closeDatabases(dh)
+
+
+
+def testSimpleStageRejectsSpeedsOutsideTheLimits(tmp_path):
+    """ The simple stage adds a solution with an average speed outside 3-75 km/s to the failed ones, instead
+        of publishing it and letting only the Monte Carlo stage reject it.
+    """
+
+    dh, saved, failed = _simpleStageHandle(str(tmp_path))
+    tc = TrajectoryCorrelator(dh, TrajectoryConstraints(), 0.4, enableOSM=False)
+    mcmode = MCMODE_CANDS | MCMODE_PHASE1
+
+    cases = [('T_SLOW', ['o1', 'o2'], 2.9), ('T_FAST', ['o3', 'o4'], 75.1), ('T_NONE', ['o5', 'o6'], None)]
+    for traj_id, obs_ids, v_avg in cases:
+
+        traj = _heightsTraj(traj_id, obs_ids, 100.0, 80.0)
+        traj.orbit.v_avg = v_avg if v_avg is None else 1000*v_avg
+        assert tc.solveTrajectory(traj, 10, mcmode=mcmode, matched_obs=_matched(obs_ids), \
+            fit_result=('ok', traj)) is False
+
+        assert not any(dh.observations_db.checkObsPaired(obs_id) for obs_id in obs_ids)
+
+    assert saved == []
+    assert failed == [case[0] for case in cases]
+
+    # The limits are inclusive
+    for traj_id, obs_ids, v_avg in [('T_MIN', ['o7', 'o8'], 3.0), ('T_MAX', ['o9', 'o10'], 75.0)]:
+
+        traj = _heightsTraj(traj_id, obs_ids, 100.0, 80.0)
+        traj.orbit.v_avg = 1000*v_avg
+        assert finalSolutionError(traj) is None
 
     _closeDatabases(dh)
 
