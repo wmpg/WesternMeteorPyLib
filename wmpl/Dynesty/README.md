@@ -142,7 +142,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
 | `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
-| `--pick_pos` | Adjusts the pick position in the meteor frame (0 to 1). <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs). |
+| `--pick_pos` | Position of the picks in the frames (0 to 1), as the meteor moves during the exposure. The heights of the light curve are moved to the end of the frames. <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs).<br>• `1`: Trailing edge. |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
 | `--fit_data` | Data to fit: `lum` (light curve only), `lag` (lag only) or `lum,lag` (both, the default). The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
 | `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |
