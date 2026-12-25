@@ -204,7 +204,8 @@ at this limit (red).*
   can fit less well than before.
 - **If the fit does not start**, the message says why. This happens if no simulation in the ranges covers all points.
 - **`h_kill` and `v_kill` are lowered by the fit** if they would end the simulation above the last point or close to
-  it. The message tells you, and `Accept` takes the lower values into the GUI, too.
+  it. The message tells you, and `Accept` takes the lower values into the GUI, too. The name of the solution in the
+  history says so.
 - **There is a warning with the names of the stations whose light curves do not follow the simulation**, for example
   as their magnitudes were not measured. Leave them out with `Stations`, or fit only the lag.
 - If you change parameters, stations or points after the start of a fit, `Accept` tells you what was changed and asks

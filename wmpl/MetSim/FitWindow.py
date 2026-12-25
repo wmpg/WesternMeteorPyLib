@@ -1420,8 +1420,8 @@ class FitWindow(QDialog):
             at_limit = result.at_limit if result.improved else {}
 
         # The entries in the table can be others than the ones of the fit, which have the same names
-        same_entries = (result is None) or ('fragmentation_entries' not in changedConstants(self.const, \
-            self.fit_const))
+        same_entries = (result is None) or any(['fragmentation_entries' not in changedConstants(self.const, \
+            const) for const in (self.fit_const, self.start_const)])
 
         self.writing = True
         for name, parameter in self.parameters.items():
@@ -1523,7 +1523,14 @@ class FitWindow(QDialog):
         self.setCandidate(None, None)
         n_solutions = len(self.gui.history)
         self.gui.simulateConstants(const)
-        self.gui.nameSolution("fit of {:s}".format(", ".join(self.fitted_names)), n_solutions)
+
+        # Name the settings which were lowered by one of the fits
+        name = "fit of {:s}".format(", ".join(self.fitted_names))
+        lowered = [setting for setting in ('h_kill', 'v_kill') \
+            if getattr(const, setting) < getattr(self.start_const, setting)]
+        if lowered:
+            name += " with a lower {:s}".format(" and ".join(lowered))
+        self.gui.nameSolution(name, n_solutions)
 
         # Check that the GUI shows the result
         different = simulationDifferences(self.gui.simulation_results, sim_results)
@@ -1531,8 +1538,9 @@ class FitWindow(QDialog):
             self.showMessage("The GUI does not simulate the same meteor as the fit. These are different: " \
                 "{:s}".format(", ".join(different)), error=True)
         else:
-            self.showMessage("The result was taken into the GUI and added to the history. Click Save fit " \
-                "parameters to keep it.")
+            self.showMessage("The result was taken into the GUI and added to the history{:s}. Click Save " \
+                "fit parameters to keep it.".format(", with a lower " + " and ".join(lowered) if lowered \
+                else ""))
 
         self.updateButtons()
 

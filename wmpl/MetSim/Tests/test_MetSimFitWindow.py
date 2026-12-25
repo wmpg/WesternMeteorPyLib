@@ -496,8 +496,14 @@ def testKillSpeedIsLowered(fitWindow):
     assert "has lowered v_kill from 23.0 to 1.0 km/s" in window.message_label.text()
     assert gui.const.v_kill == 23000
 
+    # The next fit begins with the lower one
+    runFit(window, window.again_button)
+    assert "lowered" not in window.message_label.text()
+
     simulation = window.candidate_sim
     window.accept_button.click()
+    assert "with a lower v_kill" in window.message_label.text()
+    assert "with a lower v_kill" in gui.solution.changed
     assert gui.const.v_kill == 1000
     assert gui.inputVelKill.text() == "1.000"
     assert np.array_equal(gui.simulation_results.luminosity_arr, simulation.luminosity_arr)
@@ -535,8 +541,14 @@ def testEntriesWhichPassEachOther(qtApp, tmp_path, fitPool):
     assert chosenNames(window) == set(window.fit_result.limits) == set(names)
     assert window.parameters['height_D0'].item.text(COLUMN_MIN) == "84"
 
+    # The results of the second fit are kept if another value is simulated in the GUI
+    height = window.parameters['height_EF0'].item.text(COLUMN_RESULT)
+    assert height != ""
+    gui.inputRho.setText("1100")
+    gui.runSimulationGUI()
+    assert window.parameters['height_EF0'].item.text(COLUMN_RESULT) == height
+
     # Results are not shown for other entries with the same names
-    assert window.parameters['height_EF0'].item.text(COLUMN_RESULT) != ""
     const = copyConstants(gui.const)
     const.fragmentation_entries = _entries(90000.0, 88000.0)
     gui.simulateConstants(const)
