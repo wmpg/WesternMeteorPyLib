@@ -443,6 +443,10 @@ python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO
 ```
 The files of the sites in the pickle file are used. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same folder is needed to resume or plot a run which fits the wake. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
 
+![Fit of a simulated CAMO meteor with the wake](../Docs/figures/Dynesty_wake.png)
+
+*A simulated CAMO meteor of magnitude +1.7 with a speed of 30 km/s. The upper panels show 6 of the 12 fitted wakes with a noise of 6%. Below are the medians and the 95% ranges of the 8 fitted parameters, with and without the wake, compared with the true values. The other parameters, such as the density, were fixed to their true values, so the ranges of a real meteor are wider.*
+
 How the wake is compared:
 * **Which frames:** 10 frames are fitted, not all of them, as neighbouring frames show almost the same wake. They are chosen automatically: the frames of every site are split by height into equal parts, and the frame with the brightest leading fragment compared to the noise is taken from every part. A site with only a few frames leaves the rest of its share to the other one. For simulated CAMO meteors with 30 frames, the ranges of the parameters from 10 frames were about 1.4 times wider than from all 30, and every simulation took about a third of the time. Choosing the frames between which the wake changes the most did not give narrower ranges. Change the number with `--n_wakes`; `--n_wakes 0` fits all frames. The other frames are plotted as "not fitted", so they are an independent check of the fit. A run which fits the wake can only be resumed or plotted with the same number.
 * **Which part:** from 200 m behind the leading fragment to 40 m in front of it, at the heights of the measured frames. The simulated wake is interpolated between the time steps.
