@@ -17,7 +17,7 @@ import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 from wmpl.Dynesty.FitPriors import FitPriorsError, fragmentationHeightRanges, priorsFromConstants, \
     writePriorsFromFit
 from wmpl.Dynesty.Likelihood import addFragToConst, checkFixedValues, constructConstants, \
-    logLikelihoodDynesty
+    logLikelihoodDynesty, runSimulationDynesty
 from wmpl.Dynesty.Observations import NoLightCurveError
 from wmpl.Dynesty.Priors import appendExtraPriorsToBounds, loadPriorsAndGenerateBounds, splitPriorLine
 from wmpl.Dynesty.Tests.test_DynestyCameras import loadExample
@@ -216,6 +216,26 @@ def testEqualParametersStayEqual(tmp_path):
     _, _, flags_dict, _, _ = loadManualFit(tmp_path, const, fit_params=['rho', 'erosion_rho_change', \
         'height_EF1'])
     assert {'rho', 'erosion_rho_change', 'height_EF1'} <= set(flags_dict)
+
+
+
+def testGrainDistributionOfTheManualFitIsSimulated(tmp_path):
+    """ Check that a manual fit with the gamma distribution of the grains is simulated with it, and that its
+        name is not taken for the drag coefficient gamma, which gives the power law.
+    """
+
+    luminosity = {}
+    for distribution in ('powerlaw', 'gamma'):
+
+        obs, _, flags_dict, fixed_values, manual_fit = loadManualFit(tmp_path, \
+            manualFit(erosion_grain_distribution=distribution, fragmentation_on=False))
+        values = dict(manual_fit, noise_lag=10.0, noise_lum=5.0)
+        sr = runSimulationDynesty([values[name] for name in flags_dict], obs, list(flags_dict), fixed_values)
+
+        assert sr.const.erosion_grain_distribution == distribution
+        luminosity[distribution] = np.max(sr.luminosity_arr)
+
+    assert not np.isclose(luminosity['gamma'], luminosity['powerlaw'], rtol=0.01)
 
 
 

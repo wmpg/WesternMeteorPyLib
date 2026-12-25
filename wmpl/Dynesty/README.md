@@ -404,7 +404,7 @@ Every parameter gets a range around its value in the manual fit, including the p
 | Heights | +/- 3 km, for the fragmentation entries only to the middle between two entries |
 | Mass percentage of a fragmentation entry | 1/2 to 2 times, up to 100% |
 
-The zenith angle, the drag coefficient of the main fragment and the grain density are fixed if they are not chosen, and so are the number of fragments and the values which are zero or empty in the manual fit. The other settings, e.g. the luminous efficiency model, are taken from the manual fit, with these exceptions:
+The zenith angle, the drag coefficient of the main fragment and the grain density are fixed if they are not chosen, and so are the number of fragments and the values which are zero or empty in the manual fit. The other settings, e.g. the luminous efficiency model and the distribution of the grain masses, are taken from the manual fit, with these exceptions:
 * The run always uses the tabulated atmosphere of the observations. Manual fits saved by older versions used a polynomial one, so their simulated light curve and lag are slightly different (up to about 0.5 mag and 500 m for the fireballs this was tested on).
 * The simulation is only stopped below 1 km/s and below the lowest fitted observation, so that it covers all observed points.
 
