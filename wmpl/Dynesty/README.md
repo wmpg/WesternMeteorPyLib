@@ -502,15 +502,15 @@ final_mass_error, 0.05, fix           # Its relative error
 * **The final mass in the results.** The log file has the median and the 95% range of the final mass of the main fragment if it is above 1 g, also if no recovered mass was given, and the speed at which the simulation ends. Compare the mass with the recovered one before you use it in the fit, as a good agreement is a check of the model. Without a final mass, a run with a prior file ends just below the last observed point by default. Add `v_kill, 1000, fix` and `h_kill, 1000, fix` for this comparison, as the mass is too high if the ablation goes on below the observed part. The log says so if the speed at the end is above 3 km/s. The final mass is not computed with `-NoBackup`.
 * The simulated light curves in the plots include the fitted `mag_offset`, so they can be compared with the observations directly. The MetSim GUI does not use `mag_offset`, so the light curve is not shifted if the JSON file of a solution is opened there. A JSON file saved by the GUI has neither the offset nor the final mass, so its log likelihood in the plots cannot be compared with the one of the best fit.
 
-Twelve simulated falls of 2 to 27 kg show what the options do. The magnitudes of each fall are shifted by a random calibration error with a standard deviation of 0.5 mag:
+Twenty simulated falls of 2 to 28 kg show what the options do. The magnitudes of each fall are shifted by a random calibration error with a standard deviation of 0.5 mag:
 
 ![Fits of simulated falls with a calibration error](../Docs/figures/Dynesty_final_mass.png)
 
-*Medians and 95% ranges, divided by the true values. The grey ranges are smaller than the symbols.*
+*Medians and 95% ranges, divided by the true values. Most grey ranges are smaller than the symbols.*
 
-* Without the options, the ranges are about 1% wide and the true initial mass is outside them in all 12 falls.
-* With `--mag_offset 0.5`, it is inside in all 12, but the mass is only known to about a factor of 2.
-* With the recovered mass as well, the initial mass is known to +/- 11%, and it is inside the range in 10 of the 12 falls, and at its edge in the other two.
+* Without the options, the ranges are about 1% wide and the true initial mass is outside them in all 20 falls.
+* With `--mag_offset 0.5`, it is inside in all 20, but the mass is only known to about a factor of 2.
+* With the recovered mass as well, the initial mass is known to +/- 11%, and it is inside the range in 18 of the 20 falls, and at its edge in the other two.
 
 These are single bodies which do not fragment, so the results of real falls are less exact.
 
