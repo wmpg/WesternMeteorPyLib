@@ -349,8 +349,8 @@ def queueName(traj):
 
 def queueTrajectory(traj, root_dir):
     """ Put a solution into the queue of the geocentric pipeline. The pickle is written to a temporary file
-        and renamed, so the queue processor never reads it half written. A newer solution of the object in the
-        queue is kept.
+        and renamed, so the queue processor never reads it half written. An older solution than the one in
+        the queue is refused with a ValueError.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory with a trajectory ID.
@@ -364,7 +364,6 @@ def queueTrajectory(traj, root_dir):
         raise ValueError("The trajectory has no ID, it cannot be queued")
 
     queue_dir = os.path.join(root_dir, QUEUE_DIR)
-    queue_path = os.path.join(queue_dir, queueName(traj))
 
     # The queued solution, if there is one which can be read
     try:
@@ -372,10 +371,12 @@ def queueTrajectory(traj, root_dir):
     except Exception:
         queued_version = 0
 
-    if queued_version <= getTrajVersion(traj):
-        savePickle(traj, queue_dir, queueName(traj))
+    if queued_version > getTrajVersion(traj):
+        raise ValueError("A newer solution of {:s} is in the queue".format(str(traj.traj_id)))
 
-    return queue_path
+    savePickle(traj, queue_dir, queueName(traj))
+
+    return os.path.join(queue_dir, queueName(traj))
 
 
 

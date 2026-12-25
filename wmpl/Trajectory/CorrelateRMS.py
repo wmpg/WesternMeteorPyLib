@@ -2577,6 +2577,10 @@ class RMSDataHandle(object):
             except Exception:
                 continue
 
+            # The folder still holds an older solution
+            if getTrajVersion(traj) < traj_version:
+                continue
+
             if not hasattr(traj, 'longname'):
                 traj.longname = os.path.basename(os.path.dirname(traj_file))
 
@@ -2752,7 +2756,9 @@ class RMSDataHandle(object):
                 traj_dir = os.path.dirname(traj_reduced.traj_file_path)
                 base_dir = os.path.split(traj_dir)[0]
                 traj_dir = os.path.join(base_dir, traj_reduced.pre_mc_longname)
-                if os.path.isdir(traj_dir):
+                file_list = glob.glob(os.path.join(traj_dir, '*_trajectory.pickle'))
+                if os.path.isdir(traj_dir) and (not any(self._holdsNewerVersion(file_path, traj_reduced) \
+                    for file_path in file_list)):
                     shutil.rmtree(traj_dir, ignore_errors=True)
             return
 
@@ -2904,7 +2910,12 @@ class RMSDataHandle(object):
             log.info('{} was replaced by {}, keeping it queued'.format(traj.traj_id, current_traj_id))
             return False
 
-        safeCopyOrMove(pick, self.phase1_dir, os.path.join(self.phase1_dir, 'processed'), move=True)
+        # Keep the input of a newer solution which was already processed
+        processed_dir = os.path.join(self.phase1_dir, 'processed')
+        if self._holdsNewerVersion(os.path.join(processed_dir, pick), traj):
+            os.remove(os.path.join(self.phase1_dir, pick))
+        else:
+            safeCopyOrMove(pick, self.phase1_dir, processed_dir, move=True)
 
         return True
 
@@ -2940,15 +2951,16 @@ class RMSDataHandle(object):
                 self._retirePhase1Input(pick, traj)
                 return False
 
-            # A row which exists is claimed by another worker
-            if row_status is not None:
+            # The row, or the one of the older solution which this one replaces, is claimed by another worker
+            if (row_status is not None) or self.trajectory_db.isBeingProcessed(traj.traj_id):
                 log.info('{} could not be claimed, skipped for now'.format(traj.traj_id))
                 return False
 
             # If the database row is missing, check whether another active row took its jdt_ref
             #   (superseded) or the row was purged/missing (re-insert from the pickle and claim it)
             other_rows = self.trajectory_db.dbhandle.execute( \
-                'select traj_id from trajectories where jdt_ref=? and status>=1', (traj.jdt_ref,)).fetchall()
+                'select traj_id from trajectories where jdt_ref=? and traj_id<>? and status>=1', \
+                (traj.jdt_ref, traj.traj_id)).fetchall()
             if other_rows:
                 log.info('{} was replaced at the same jdt_ref, retiring its input'.format(traj.traj_id))
                 self._retirePhase1Input(pick, traj)

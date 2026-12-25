@@ -14,9 +14,11 @@ from wmpl.Trajectory.AggregateAndPlot import bestSolution
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, \
     TrajectoryConstraints, TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced
-from wmpl.Trajectory.GeocentricCorrelate import queueItems, queueTrajectory
+from wmpl.Trajectory.GeocentricCorrelate import QUEUE_DIR, queueItems, queueTrajectory
 from wmpl.Trajectory.Tests.test_CorrelateDistributed import _addTrajRow, _fakeTraj, _makeNodeHome, \
     _makeParent
+from wmpl.Trajectory.Tests.test_CorrelateGeocentricRouting import _boundTraj, _keepFileName, \
+    _matched
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.remoteDataHandling import UPLOAD_COMPLETE_MARKER, makeDispatchedPhase1Name
 
@@ -86,7 +88,7 @@ def makeCorrelator(tmp_path, monkeypatch):
         dh = _makeParent(str(tmp_path), nodes, mcmode=mc_mode)
         monkeypatch.setattr(dh, 'generateTrajOutputDirectoryPath', lambda traj, make_dirs=False: \
             os.path.join(dh.output_dir, TRAJ_DIR))
-        os.makedirs(os.path.join(dh.output_dir, TRAJ_DIR))
+        os.makedirs(os.path.join(dh.output_dir, TRAJ_DIR), exist_ok=True)
         handles.append(dh)
 
         return dh
@@ -169,6 +171,23 @@ def testRemovalKeepsTheNewerSolution(makeCorrelator, mc_mode):
 
 
 
+def testRemovalOfAMovedSolution(makeCorrelator):
+    """ Check that the Monte Carlo process keeps the folder of a newer solution if the older one moved. """
+
+    dh = makeCorrelator(MCMODE_PHASE2)
+    publish(dh, 2)
+    traj = makeTraj(1, dh.output_dir)
+    traj.traj_file_path = os.path.join(traj.output_dir, 'moved_trajectory.pickle')
+
+    dh.removeTrajectory(traj)
+    assert getState(dh) == (2, 2, 2, 1, None)
+
+    traj.traj_version = 2
+    dh.removeTrajectory(traj)
+    assert getState(dh) == (None, 2, 2, 1, None)
+
+
+
 def testWithdrawnSolution(makeCorrelator):
     """ Check that only the withdrawn solution is deleted. """
 
@@ -195,6 +214,41 @@ def testOldInputIsRetired(makeCorrelator, status, claim_owner):
     dh.loadPhase1Trajectories()
     assert dh.phase1Trajectories == []
     assert getState(dh) == (2, None, 2, status, claim_owner)
+
+
+
+def testOldInputKeepsTheProcessedOne(makeCorrelator):
+    """ Check that the retired input of an older solution does not replace the processed one of the newer. """
+
+    dh = makeCorrelator(MCMODE_PHASE2)
+    publish(dh, 2, queued=False)
+    processed_dir = os.path.join(dh.phase1_dir, 'processed')
+    savePickle(makeTraj(2, dh.output_dir), processed_dir, INPUT_NAME)
+    savePickle(makeTraj(1, dh.output_dir), dh.phase1_dir, INPUT_NAME)
+
+    dh.loadPhase1Trajectories()
+    assert loadPickle(processed_dir, INPUT_NAME).traj_version == 2
+    assert getState(dh) == (2, None, 2, 1, None)
+
+
+
+@pytest.mark.parametrize('status, claim_owner', [(0, None), (1, None), (2, 'local')])
+def testNewInputReplacesTheOldRow(makeCorrelator, status, claim_owner):
+    """ Check that the input of a newer solution, whose row was not written, replaces the row of the older one
+        when no run holds it.
+    """
+
+    dh = makeCorrelator(MCMODE_PHASE2)
+    publish(dh, 1, status=status, claim_owner=claim_owner, queued=False)
+    savePickle(makeTraj(2, dh.output_dir), dh.phase1_dir, INPUT_NAME)
+
+    dh.loadPhase1Trajectories()
+    if status == 2:
+        assert dh.phase1Trajectories == []
+        assert getState(dh) == (1, 2, 1, 2, 'local')
+    else:
+        assert [traj.traj_version for traj in dh.phase1Trajectories] == [2]
+        assert getState(dh) == (1, 2, 2, 2, 'local')
 
 
 
@@ -278,6 +332,40 @@ def testUploadedMonteCarloSolution(makeCorrelator, tmp_path, version):
 
 
 
+def testOldUploadDoesNotHoldTheReceipt(makeCorrelator, tmp_path):
+    """ Check that a late solution with an observation which the newer one does not have is discarded, so the
+        receipt of the newer one, whose run failed, releases the claim.
+    """
+
+    home = _makeNodeHome(str(tmp_path), 'node2')
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1, nodes=[('node2', home, 200, 2)])
+    publish(dh, 2, status=2, claim_owner='node2', claim_token=TOKEN, queued=False)
+
+    traj = makeTraj(1, dh.output_dir, phase_1_only=False)
+    traj.obs_ids = ['a', 'c']
+    upload_dir = os.path.join(home, 'files', 'trajectories', LONG_NAME)
+    savePickle(traj, upload_dir, PICKLE_NAME)
+    open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(makeTraj(2, dh.output_dir), os.path.join(home, 'files', 'phase1', 'processed'), INPUT_NAME)
+    dh.moveUploadedData()
+
+    assert not os.path.isdir(upload_dir)
+    assert getState(dh) == (2, None, 2, 1, None)
+
+
+
+def testClaimOfTheOlderSolutionBlocks(makeCorrelator):
+    """ Check that a solution waits only for the run of an older one, also with the same observations. """
+
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1)
+    publish(dh, 2, status=2, claim_owner='local')
+    for version, blocked in ((1, False), (2, False), (3, True)):
+        traj = makeTraj(version, dh.output_dir)
+        assert dh.trajectory_db.isBlockedByLiveClaim(traj) == blocked
+        assert dh.trajectory_db.isBlockedByLiveClaim(traj, orig_traj_id='meteor') == blocked
+
+
+
 @pytest.mark.parametrize('version', [1, 2])
 def testUploadedSimpleSolution(makeCorrelator, tmp_path, version):
     """ Check that a pending row waits for the files of its own version, and an upload of an older one is
@@ -341,6 +429,15 @@ def testMissingInputIsQueuedAgain(makeCorrelator, version):
     dh.requeueMissingPhase1Inputs((JDT_REF - 0.1, JDT_REF + 0.1), min_age_s=0)
     assert getState(dh) == (2, 2 if version == 1 else None, 2, 1, None)
 
+    # The files of an older solution are not queued for the newer one
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1)
+    for file_dir in (dh.phase1_dir, os.path.join(dh.phase1_dir, 'processed')):
+        if os.path.isfile(os.path.join(file_dir, INPUT_NAME)):
+            os.remove(os.path.join(file_dir, INPUT_NAME))
+    savePickle(makeTraj(1, dh.output_dir), os.path.join(dh.output_dir, TRAJ_DIR), PICKLE_NAME)
+    dh.requeueMissingPhase1Inputs((JDT_REF - 0.1, JDT_REF + 0.1), min_age_s=0)
+    assert getState(dh) == (1, None, 2, 1, None)
+
 
 
 def testFoldersOfTwoVersions(makeCorrelator):
@@ -386,7 +483,32 @@ def testNewestSolutionIsUsed(tmp_path):
     trajs[1].traj_version = 1
     assert bestSolution(trajs[:2]) is trajs[0]
 
-    for version, queued_version in ((2, 2), (1, 2), (3, 3)):
+    for version in (2, 3):
         queueTrajectory(makeTraj(version, str(tmp_path)), str(tmp_path))
+        with pytest.raises(ValueError):
+            queueTrajectory(makeTraj(1, str(tmp_path)), str(tmp_path))
         file_name, = queueItems(str(tmp_path))
-        assert loadPickle(os.path.join(str(tmp_path), 'queue'), file_name).traj_version == queued_version
+        assert loadPickle(os.path.join(str(tmp_path), QUEUE_DIR), file_name).traj_version == version
+
+
+
+def testExtendedGeocentricObject(makeCorrelator):
+    """ Check that a queued geocentric object keeps its version when a new observation is added to it. """
+
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1)
+    dh.geocentric_dir = os.path.join(dh.output_dir, 'geocentric')
+    queued, extended = _boundTraj('meteor', ['a', 'b']), _boundTraj('other', ['a', 'b', 'c'])
+    queued.traj_version = 2
+    for traj in (queued, extended):
+        traj.orbit.fixMissingParameters = _keepFileName
+    queueTrajectory(queued, dh.geocentric_dir)
+
+    # The fit rejected a station, so it made a new object without a version
+    correlator = TrajectoryCorrelator(dh, TrajectoryConstraints(), None, data_in_j2000=True)
+    assert correlator.solveTrajectory(queued, 10, mcmode=MCMODE_PHASE1, matched_obs=_matched(['c']), \
+        geocentric_only=True, queue_id='meteor', required_obs_ids=['c'], \
+        fit_result=('ok', extended))
+
+    file_name, = queueItems(dh.geocentric_dir)
+    traj = loadPickle(os.path.join(dh.geocentric_dir, QUEUE_DIR), file_name)
+    assert (traj.traj_id, traj.traj_version, traj.obs_ids) == ('meteor', 2, ['a', 'b', 'c'])

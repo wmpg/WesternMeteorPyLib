@@ -1030,10 +1030,9 @@ class TrajectoryDatabase(object):
 
         # Do not replace a newer solution of the same trajectory
         check_traj_id = vals['traj_id']
-        if check_traj_id != 'None':
-            row = self.dbhandle.execute('select status, traj_file_path from {} where traj_id=? and ' \
-                'ifnull(traj_version, 1)>?'.format(tblname), \
-                (check_traj_id, vals['traj_version'])).fetchone()
+        if (not failed) and (check_traj_id != 'None'):
+            row = self.dbhandle.execute('select status, traj_file_path from trajectories where traj_id=? ' \
+                'and ifnull(traj_version, 1)>?', (check_traj_id, vals['traj_version'])).fetchone()
             if row is not None:
                 log.info("{} is not added, as there is a newer solution of it".format(check_traj_id))
 
@@ -2364,10 +2363,17 @@ class TrajectoryDatabase(object):
 
         if (traj_id is not None) and (traj_id != orig_traj_id):
             rws = self.dbhandle.execute( \
-                "select status, claim_owner, obs_ids, ign_obs_ids from trajectories " \
+                "select obs_ids, ign_obs_ids, ifnull(traj_version, 1) from trajectories " \
                 "where traj_id=? and status=2 and (claim_owner is NULL or claim_owner<>'importing')", \
                 (traj_id,)).fetchall()
-            for _, _, row_obs_json, row_ign_json in rws:
+            for row_obs_json, row_ign_json, row_version in rws:
+
+                # An older solution does not wait for the run of a newer one, while a newer one always waits
+                if row_version > traj_version:
+                    continue
+                if row_version < traj_version:
+                    return True
+
                 parent_obs = set(json.loads(row_obs_json or '[]') + json.loads(row_ign_json or '[]'))
                 if child_obs and (not (child_obs <= parent_obs)):
                     return True

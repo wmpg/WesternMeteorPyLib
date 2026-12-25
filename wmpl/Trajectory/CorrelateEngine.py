@@ -2141,6 +2141,7 @@ class TrajectoryCorrelator(object):
                 #   solution is removed, so it is never lost if the process stops
                 if route_geocentric and (queue_id is not None):
                     traj.traj_id = queue_id
+                    traj.traj_version = saved_version
 
                 if route_geocentric and (not self.dh.queueGeocentric(traj)):
                     self.last_solve_deferred = True
