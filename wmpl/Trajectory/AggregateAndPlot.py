@@ -1845,6 +1845,10 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
 
         traj_dir_path, dir_list, file_names = entry
 
+        # Skip the hidden folders in which the correlator writes the solutions before it publishes them
+        if not walk_rms_traj_dirs:
+            dir_list[:] = [dir_name for dir_name in dir_list if not dir_name.startswith('.')]
+
         # If walking through RMS standard directories, the trajectory directories MUST satisfy the timestamp
         #   format, and that has already been checked
         time_read_failed_dir = False

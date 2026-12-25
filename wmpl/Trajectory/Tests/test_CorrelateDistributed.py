@@ -2077,14 +2077,13 @@ def testFailedPairingWithdrawsTheSolutionAndKeepsTheCandidate(tmp_path):
     traj.cand_id = cand_id
     traj.file_name = '20261203_050000'
 
-    # Saving writes the trajectory folder and the phase1 input, and recording adds the row
+    # Saving writes the hidden folder and the phase1 input, and recording adds the row
     traj_dir = os.path.dirname(os.path.join(dh.output_dir, rel))
     phase1_name = longname + '_trajectory.pickle'
 
     def saveTrajectoryResults(traj_obj, save_plots, save_phase1=False, publish_phase1=True, verbose=False):
-        os.makedirs(traj_dir, exist_ok=True)
         saved = _fakeTraj('TR_P', longname, jdt_ref=jdt, obs_ids=obs_ids, phase_1_only=True)
-        savePickle(saved, traj_dir, os.path.basename(rel))
+        savePickle(saved, dh.getStagedDir(dh.publication[1]), os.path.basename(rel))
         if save_phase1:
             savePickle(saved, dh.phase1_dir, phase1_name)
         traj_obj.output_dir = traj_dir
@@ -2187,9 +2186,8 @@ def testFailedPairingOfAnExtensionKeepsTheOldSolution(tmp_path):
     traj.file_name = '20261203_050000'
 
     def saveTrajectoryResults(traj_obj, save_plots, save_phase1=False, publish_phase1=True, verbose=False):
-        os.makedirs(new_dir, exist_ok=True)
-        savePickle(_fakeTraj('TR_NEW', new_longname, jdt_ref=jdt, obs_ids=obs_ids), new_dir, \
-            os.path.basename(rel_new))
+        savePickle(_fakeTraj('TR_NEW', new_longname, jdt_ref=jdt, obs_ids=obs_ids), \
+            dh.getStagedDir(dh.publication[1]), os.path.basename(rel_new))
         traj_obj.output_dir = new_dir
 
     dh.saveTrajectoryResults = saveTrajectoryResults
@@ -4371,8 +4369,7 @@ def testFailedMCFolderCopyDefersReceiptAndRecoversOnRetry(tmp_path, monkeypatch,
 
     def _flakyIsfile(path):
         caller = sys._getframe(1)
-        if fail_once['active'] and (caller.f_code.co_name == '_importUploadedData') \
-            and (path == caller.f_locals.get('full_src_name')) \
+        if fail_once['active'] and (caller.f_code.co_name == '_copyUploadedFiles') \
             and str(path).endswith('20261205_010000_trajectory.pickle'):
             return False
         return orig_isfile(path)
@@ -6231,7 +6228,7 @@ def testLocalMCDatabaseErrorKeepsPhase1InputAndPairedObs(tmp_path, monkeypatch):
             return tr_mc
 
     def _saveMC(traj, save_plots, save_phase1=False, publish_phase1=True, verbose=False):
-        out_dir = dh.generateTrajOutputDirectoryPath(traj, make_dirs=True)
+        out_dir = dh.getStagedDir(dh.publication[1])
         # Strip unpickleable lambda before saving
         traj_copy = copy.copy(traj)
         del traj_copy.generateFileName
