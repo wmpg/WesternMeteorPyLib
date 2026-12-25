@@ -592,12 +592,13 @@ def describeStatus(status):
 
     if state == 'finished':
         return "Finished ({:s}, {:s} with the plots). {:s}".format(samples, total_time, \
-            status.get('message', ""))
+            status.get('message', "").strip()).strip()
 
     if state == 'stopped':
         if not status.get('n_sims'):
-            return "Not running. {:s}".format(status.get('message', ""))
-        return "Stopped ({:s}). {:s} {:s}".format(samples, status.get('message', ""), progress)
+            return "Not running. {:s}".format(status.get('message', "")).strip()
+        return " ".join([text.strip() for text in ("Stopped ({:s}).".format(samples), \
+            status.get('message', ""), progress) if text.strip()])
 
     if state == 'failed':
         return "Failed: {:s} See {:s} in the folder of the run.".format(status.get('message', ""), \

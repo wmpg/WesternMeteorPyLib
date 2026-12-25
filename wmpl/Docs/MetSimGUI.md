@@ -347,15 +347,17 @@ all other parameters fixed.*
 5. **Choose the number of processes and click `Start a run`.** The run has the same data as a quick fit: the chosen
    stations, the light curve, the lag or both, the heights and the frame rates.
 6. **Follow the run in the lines below the button**, which are updated every few seconds. They also say what the run
-   fits: the stations, the light curve or the lag, the heights, the live points and the ranges you typed. **You can go
-   on with the GUI, start another run or close the GUI, as the run is a separate program.** It is shown again when you
-   open the fit window of the same event. The list has the start time and the parameters of all runs of the event.
+   fits: the stations, the light curve or the lag, the heights, the live points, and the frame rates and ranges you
+   typed. **You can go on with the GUI, start another run or close the GUI, as the run is a separate program.** It is
+   shown again when you open the fit window of the same event. The list has the start time and the parameters of all
+   runs of the event.
    `Stop` saves the run and ends it, and `Resume` goes on from there, also with another number of processes or after
    the computer was turned off.
 7. **Click `Show the result`** when the run has finished. The table shows the best value, the median and the 95%
    range of every parameter, and the magenta line in the plots of the GUI is the best solution. Hold the mouse over a
    range to see what the run allowed. `Accept` and `Revert` work as for a quick fit. The medians and the ranges belong
-   to this solution, so they are hidden when you simulate another one, and shown again when you go back to it.
+   to this solution and the fitted points, so they are hidden when you simulate another solution or leave out a
+   station, and shown again when you go back.
 
 **What you should know:**
 

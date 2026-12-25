@@ -601,9 +601,11 @@ class FitWindow(QDialog):
         self.start_const = None
         self.start_problem = None
 
-        # Result of the last fit or run, and the constants in the table when it was started or accepted
+        # Result of the last fit or run, the constants in the table when it was started or accepted, and the
+        #   points in the GUI when it was accepted
         self.fit_result = None
         self.fit_const = None
+        self.accepted_obs = None
 
         # Constants and simulation of a result which was not accepted yet, and the names of all parameters
         #   which were fitted since the start
@@ -1312,14 +1314,30 @@ class FitWindow(QDialog):
         if height_window != [-np.inf, np.inf]:
             options['height_window'] = height_window
 
-        # Take the typed frame rates of the fitted light curves
-        options['frame_rates'] = {}
+        options['frame_rates'] = self.readFrameRates(light_curves)
+
+        return options
+
+
+
+    def readFrameRates(self, light_curves):
+        """ Read the typed frame rates of the fitted light curves.
+
+        Arguments:
+            light_curves: [list] VisiblePoints objects of the fitted light curves.
+
+        Return:
+            [dict] Frames per second by the key() of the points. A ValueError with a description is raised if
+                one of them cannot be used.
+        """
+
+        frame_rates = {}
         for key in [points.key() for points in light_curves]:
             if key in self.typed_frame_rates:
 
                 text = self.typed_frame_rates[key]
                 try:
-                    options['frame_rates'][key] = float(text)
+                    frame_rates[key] = float(text)
                     if not 0 < float(text) < np.inf:
                         raise ValueError
 
@@ -1327,7 +1345,7 @@ class FitWindow(QDialog):
                     raise ValueError("The frame rate of the station {:s} is not a number above zero: " \
                         "{:s}".format(key[1], text))
 
-        return options
+        return frame_rates
 
 
 
@@ -1631,7 +1649,8 @@ class FitWindow(QDialog):
         elif (self.fit_result is not None) and (self.fit_result.posterior is not None):
 
             hidden = self.tree.isColumnHidden(COLUMN_RANGE)
-            if not changedConstants(self.gui.const, self.fit_const):
+            values_changed = changedConstants(self.gui.const, self.fit_const)
+            if not (values_changed or self.pointChanges(self.accepted_obs)):
                 self.showProgress(self.fit_result)
                 if hidden:
                     self.showMessage("The GUI has the best solution of the run again.")
@@ -1639,7 +1658,7 @@ class FitWindow(QDialog):
             elif not hidden:
                 self.showProgress(None)
                 self.showMessage("The medians and the ranges of the run are hidden, as they do not belong " \
-                    "to the values which are in the GUI now.")
+                    "to the {:s} which are in the GUI now.".format("values" if values_changed else "points"))
 
 
 
@@ -1675,21 +1694,34 @@ class FitWindow(QDialog):
 
 
 
-    def pointChanges(self):
-        """ Compare the points in the GUI with the ones which were fitted. Only the light curve or the lag is
-            compared if the other one was not fitted, and only the points in the fitted range of heights.
+    def combinePoints(self):
+        """ Combine the points which are in the GUI now in the same way as for the fit or the run, in the same
+            range of heights.
 
         Return:
-            [list of str] Descriptions of the changes.
+            [ObservationData object] The points.
         """
 
         # Import it here, as it imports the GUI
         from wmpl.Dynesty.Observations import ObservationData
 
-        # Combine the points in the same way as for the fit
-        obs = self.start_problem.obs
-        obs_now = ObservationData.fromPoints(*self.gui.fitPoints(), self.gui.const, self.gui.traj.rbeg_ele, \
-            height_window=obs.height_window)
+        return ObservationData.fromPoints(*self.gui.fitPoints(), self.gui.const, self.gui.traj.rbeg_ele, \
+            height_window=self.start_problem.obs.height_window)
+
+
+
+    def pointChanges(self, obs):
+        """ Compare the points in the GUI with other ones. Only the light curve or the lag is compared if the
+            other one was not fitted, and only the points in the fitted range of heights.
+
+        Arguments:
+            obs: [ObservationData object] The points which were fitted, or the ones from an earlier time.
+
+        Return:
+            [list of str] Descriptions of the changes.
+        """
+
+        obs_now = self.combinePoints()
 
 
         def _isSame(name):
@@ -1702,12 +1734,13 @@ class FitWindow(QDialog):
 
         # The run can be of another trajectory in the same folder
         if not (_isSame('height_ref') and _isSame('v_rotation')):
-            changes.append("Trajectory (fitted: {:s})".format(os.path.basename(obs.file_name)))
+            changes.append("Trajectory (fitted: {:s})".format(os.path.basename( \
+                self.start_problem.obs.file_name)))
 
         for data_name, label, names in (('lum', "light curve", ('time_lum', 'height_lum', \
             'absolute_magnitudes')), ('lag', "lag", ('time_lag', 'height_lag', 'length'))):
 
-            if data_name not in obs.fit_data:
+            if data_name not in self.start_problem.obs.fit_data:
                 continue
 
             stations, stations_now = [sorted(set([name.strip() for name in \
@@ -1722,6 +1755,36 @@ class FitWindow(QDialog):
 
 
 
+    def frameRateChanges(self):
+        """ Compare the frame rates in the table of the stations with the ones which were used in the fit.
+
+        Return:
+            [list of str] Descriptions of the changes.
+        """
+
+        # Import it here, as it imports the GUI
+        from wmpl.Dynesty.Observations import pointsFrameRates
+
+        # The frame rates are only used for the light curve
+        obs = self.start_problem.obs
+        if 'lum' not in obs.fit_data:
+            return []
+
+        light_curves, lengths = self.gui.fitPoints()
+        try:
+            rates_now = pointsFrameRates(light_curves + lengths, \
+                frame_rates=self.readFrameRates(light_curves))
+        except ValueError as e:
+            return [str(e).rstrip(".")]
+
+        rates, keys = dict(obs.frame_rates), [points.key() for points in light_curves]
+        changed = ["{:s} {:.4g}".format(key[1], rates[key]) for key in keys if (key in rates) \
+            and (not np.isclose(rates[key], rates_now[key], rtol=1e-6, equal_nan=True))]
+
+        return ["Frames/s (fitted: {:s})".format(", ".join(changed))] if changed else []
+
+
+
     def changesSinceStart(self):
         """ Find what is different in the GUI than at the start of the fit or the run.
 
@@ -1729,7 +1792,7 @@ class FitWindow(QDialog):
             [list of str] Descriptions of the changes.
         """
 
-        return self.constantChanges() + self.pointChanges()
+        return self.constantChanges() + self.pointChanges(self.start_problem.obs) + self.frameRateChanges()
 
 
 
@@ -1767,6 +1830,7 @@ class FitWindow(QDialog):
         # The entries of the GUI are the ones of the result now
         self.setCandidate(None, None)
         self.fit_const = const
+        self.accepted_obs = self.combinePoints()
         n_solutions = len(self.gui.history)
         self.gui.simulateConstants(const)
 
@@ -1797,6 +1861,7 @@ class FitWindow(QDialog):
         """ Go back to the solution from before the fit. """
 
         self.setCandidate(None, None)
+        self.fit_result = None
 
         # Simulate the solution only if the GUI shows something else
         if (self.gui.solution is not self.start_solution) or self.changesSinceStart():
@@ -1805,7 +1870,6 @@ class FitWindow(QDialog):
             self.updateParameters(self.gui.const)
 
         self.start_solution = None
-        self.fit_result = None
         self.showProgress(None)
         self.showMessage("The GUI shows the solution from before the fit.")
         self.updateButtons()
@@ -1939,7 +2003,8 @@ class FitWindow(QDialog):
             n_live: [int] Number of live points.
 
         Return:
-            [str] The data, the stations, the heights, the live points and the typed ranges.
+            [str] The data, the stations, the heights, the live points, and the typed frame rates and
+                ranges.
         """
 
         obs = problem.obs
@@ -1958,7 +2023,12 @@ class FitWindow(QDialog):
 
         text = "It fits {:s}, {:s}, with {:d} live points.".format(" and ".join(fitted), heights, n_live)
 
-        # Name the typed ranges, as the others are always the same for the same start
+        # Name the typed frame rates and ranges, as the others are always the same for the same start
+        frame_rates = ["{:s} {:.4g}".format(key[1], fps) for key, fps in obs.frame_rates \
+            if (key in self.typed_frame_rates) and ('lum' in obs.fit_data)]
+        if frame_rates:
+            text += " Typed frames/s: {:s}.".format(", ".join(frame_rates))
+
         ranges = ["{:s} {:s} to {:s} {:s}".format(parameter.fullLabel(), parameter.item.text(COLUMN_MIN), \
             parameter.item.text(COLUMN_MAX), parameter.unit_name).strip() for parameter in \
             self.chosenParameters() if parameter.typed != [None, None]]
@@ -2125,7 +2195,8 @@ class FitWindow(QDialog):
 
         # Name what is different from the GUI
         for text, changes in (("was started from other values", self.constantChanges()), \
-            ("has fitted other points", self.pointChanges())):
+            ("has fitted other points", self.pointChanges(self.start_problem.obs)), \
+            ("has used other frame rates", self.frameRateChanges())):
 
             if changes:
                 message += " The run {:s} than the ones in the GUI: {:s}.".format(text, ", ".join(changes))

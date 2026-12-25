@@ -411,6 +411,25 @@ def testCopiesOfTheCheckpoint(tmp_path, monkeypatch, capsys):
     with open(nautilus_file, 'rb') as f:
         assert f.read() == checkpoint
 
+    # There is no memory for the processes
+    makeSampler = Nautilus.makeNautilusSampler
+
+    def _failWithProcesses(*args, **kwargs):
+        if kwargs.get('pool') is not None:
+            raise OSError("Cannot allocate memory")
+        return makeSampler(*args, **kwargs)
+
+    with patch.object(Nautilus, 'makeNautilusSampler', side_effect=_failWithProcesses):
+        with pytest.raises(OSError, match="Cannot allocate memory"):
+            Nautilus.runNautilus(*args, verbose=False)
+    with open(nautilus_file, 'rb') as f:
+        assert f.read() == checkpoint
+
+    # The copy is used by another program at the end of the run
+    with patch.object(Nautilus.os, 'remove', side_effect=PermissionError("in use")):
+        assert Nautilus.runNautilus(*args, verbose=False).ncall > 100
+    assert "copy of the checkpoint could not be deleted" in capsys.readouterr().out
+
     # The error is given if there is no copy
     os.truncate(nautilus_file, len(checkpoint)//2)
     os.remove(copy_file)

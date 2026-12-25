@@ -178,7 +178,7 @@ def testRunHasTheProblemOfTheWindow(qtApp, tmp_path, startedRuns):
 
     # The window says what is fitted
     description = "It fits the light curve of XX0001, XX0002 and the lag of XX0002, above 78 km, with 300 " \
-        "live points. Typed ranges: Height (EF0) 85 to 89.5 km."
+        "live points. Typed frames/s: XX0002 50. Typed ranges: Height (EF0) 85 to 89.5 km."
     assert window.run_label.text().endswith("\n" + description)
     assert window.runs_box.itemData(0, Qt.ToolTipRole) == description
 
@@ -372,6 +372,51 @@ def testRunOfOtherPoints(fitWindow, startedRuns, monkeypatch, change):
 
 
 
+def testRunWithOtherFrameRates(fitWindow, startedRuns, monkeypatch):
+    """ Check that the typed frame rates of a run are named, and that it is said when the table has other
+        ones, but only if the light curve was fitted.
+    """
+
+    window = fitWindow
+    row = [window.station_table.item(i, 0).text() for i in range(2)].index('XX0001')
+    rate_item = window.station_table.item(row, 4)
+    rate = rate_item.text()
+
+    rate_item.setText("5")
+    clickRunButton(window.run_button)
+    assert window.run_label.text().endswith("Typed frames/s: XX0001 5.")
+    finishRun(window.selectedRun())
+    window.updateRuns()
+
+    window.show_run_button.click()
+    assert "frame rates" not in window.message_label.text()
+
+    # Take the measured frame rate again
+    window.station_table.item(row, 4).setText("")
+    window.show_run_button.click()
+    assert "The run has used other frame rates than the ones in the GUI: Frames/s (fitted: XX0001 5)." \
+        in window.message_label.text()
+
+    questions = answerQuestions(monkeypatch, QMessageBox.Cancel)
+    window.accept_button.click()
+    assert questions[0][1].startswith("Different: Frames/s (fitted: XX0001 5).")
+    assert window.station_table.item(row, 4).text() == rate
+
+    # The frame rates are not used for the lag
+    window.revert_button.click()
+    window.lum_checkbox.setChecked(False)
+    clickRunButton(window.run_button)
+    finishRun(window.selectedRun(), result={name: RUN_RESULT[name] for name in ('v_init', 'm_init', \
+        'noise_lag')})
+    window.updateRuns()
+    window.station_table.item(row, 4).setText("5")
+    assert len(startedRuns) == 2
+    assert "frames/s" not in window.run_label.text()
+    window.show_run_button.click()
+    assert "frame rates" not in window.message_label.text()
+
+
+
 def testRunsWithTheSameParameters(fitWindow, startedRuns):
     """ Check that runs of the same parameters are distinguished by what they fit. """
 
@@ -450,6 +495,36 @@ def testRangesBelongToTheAcceptedSolution(fitWindow, startedRuns):
     assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
     assert not window.tree.isColumnHidden(COLUMN_RANGE)
     assert "hidden" not in window.message_label.text()
+
+    # Leave out a station and add it again
+    station = ('len', ) + gui.visiblePoints()[1][0].key()
+    gui.fit_stations_off.add(station)
+    gui.runSimulationGUI()
+    assert window.tree.isColumnHidden(COLUMN_RANGE)
+    assert "do not belong to the points" in window.message_label.text()
+
+    gui.fit_stations_off.remove(station)
+    gui.runSimulationGUI()
+    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
+
+
+
+def testRangesOfARunWithOtherPoints(fitWindow, startedRuns, monkeypatch):
+    """ Check that the ranges stay in the table if a run of other points was accepted after the question. """
+
+    window, gui = fitWindow, fitWindow.gui
+    window.run_button.click()
+    finishRun(window.selectedRun())
+    window.updateRuns()
+    gui.fit_stations_off.add(('len', ) + gui.visiblePoints()[1][0].key())
+    window.show_run_button.click()
+
+    questions = answerQuestions(monkeypatch, QMessageBox.Ok)
+    window.accept_button.click()
+    assert len(questions) == 1
+    gui.runSimulationGUI()
+    assert not window.tree.isColumnHidden(COLUMN_RANGE)
+    assert window.parameters['m_init'].item.text(COLUMN_RANGE) == "1.900e-05 to 2.120e-05"
 
 
 

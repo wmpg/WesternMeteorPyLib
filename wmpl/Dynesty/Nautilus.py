@@ -414,7 +414,8 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
 
 def loadNautilusSampler(nautilus_file, *args, **kwargs):
     """ Make the nautilus sampler with makeNautilusSampler. If the checkpoint cannot be read, it is replaced
-        with its last copy.
+        with its last copy. It is kept if something else went wrong, e.g. if there is no memory for the
+        processes.
 
     Arguments:
         nautilus_file: [str] Path to the nautilus checkpoint file.
@@ -434,6 +435,14 @@ def loadNautilusSampler(nautilus_file, *args, **kwargs):
 
     except (OSError, KeyError, RuntimeError) as e:
         if not (os.path.isfile(nautilus_file) and os.path.isfile(copy_file)):
+            raise
+
+        # Read the checkpoint alone, without starting the processes
+        try:
+            makeNautilusSampler(nautilus_file, *args)
+        except (OSError, KeyError, RuntimeError):
+            pass
+        else:
             raise
 
         print("NOTE: {:s} cannot be read, so the run goes on from its copy of {:s}. {:s}: {}".format( \
@@ -518,7 +527,10 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
 
     # The checkpoint of a finished run is not changed any more, so its copy is not needed
     if os.path.isfile(nautilus_file + CHECKPOINT_COPY_SUFFIX):
-        os.remove(nautilus_file + CHECKPOINT_COPY_SUFFIX)
+        try:
+            os.remove(nautilus_file + CHECKPOINT_COPY_SUFFIX)
+        except OSError as e:
+            print("NOTE: The copy of the checkpoint could not be deleted: {}".format(e))
 
     return results
 
