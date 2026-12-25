@@ -20,8 +20,8 @@ import pytest
 
 import wmpl.Trajectory.Trajectory as TrajectoryModule
 from wmpl.Trajectory.GeocentricForces import GM_EARTH, AtmosphereProfile
-from wmpl.Trajectory.GeocentricTrajectory import LONG_TRACK_DURATION, GeocentricMeasurements, \
-    GeocentricTrajectory, captureCriteria, geocentricElements, stateQuantities
+from wmpl.Trajectory.GeocentricTrajectory import LONG_TRACK_DURATION, GeocentricFit, \
+    GeocentricMeasurements, GeocentricTrajectory, captureCriteria, geocentricElements, stateQuantities
 from wmpl.Trajectory.Tests.GeocentricSimulation import GeocentricReentry, observeReentry
 from wmpl.Utils.OSTools import wmplGitCommit
 from wmpl.Utils.Pickling import loadPickle, savePickle
@@ -335,6 +335,56 @@ def testCommandLinePickleLoadsInAnotherScript(tmp_path):
 
     # And its plots
     assert len(older.savePlots(str(tmp_path/"older"), "older")) > 0
+
+
+
+@requires_rebound
+def testPickleOfAMuchOlderVersionGivesTheReportAndThePlots(tmp_path, monkeypatch):
+    """ The pickle of a version from before the survival test, the interpretation and the bounds of the speed,
+        whose saved states have no radiant, energy and height above sea level, gives the report with these
+        quantities from the saved state vectors, and the plots. The parts which were never computed are left
+        out or said to be missing.
+    """
+
+    reentry = GeocentricReentry(20.0, 30.0, 90.0, 45.0, 10.6, 0.02)
+    geo_traj, _, _ = solveReentry(reentry, 7, mc_runs=2, mc_runs_density=0, drag_models=['constant'], \
+        encounter_days=10.0)
+    full_text = geo_traj.reportText()
+
+    # The shape of a pickle written on 2026-12-14
+    older = copy.deepcopy(geo_traj)
+    for name in ['survival', 'survival_mc', 'find_survival', 'propagated_back', 'interpretation', \
+        'interpretation_class', 'flags', 'uncertainties', 'formal_cov', 'entry_bound', 'entry_systematic', \
+        'density_mc', 'mc_results_density', 'mc_runs_density', 'unbound_fraction_upper', 'solved_time']:
+        del older.__dict__[name]
+    for name in ['last', 'lowest', 'offsets', 'entry_upper', 'entry_lower', 'apogee_upper', 'apogee_lower']:
+        del older.nominal[name]
+    added = ['ra', 'dec', 'azim', 'elev', 'ra_ground', 'dec_ground', 'azim_ground', 'elev_ground', \
+        'energy', 'perigee_dist', 'apogee_dist', 'ht_msl']
+    for epoch in ['first', 'entry']:
+        for key in added:
+            del older.nominal[epoch][key]
+    del older.fit.grid_cache
+    with monkeypatch.context() as patch:
+        patch.delattr(GeocentricFit, '__getstate__')
+        data = pickle.dumps(older)
+
+    # The missing quantities are those of the full solution, and the saved ones are not changed
+    loaded = pickle.loads(data)
+    for epoch in ['first', 'entry']:
+        for key, value in geo_traj.nominal[epoch].items():
+            assert np.all(loaded.nominal[epoch][key] == value)
+
+    text = loaded.reportText()
+    assert "Status flags" in full_text and "Status flags" not in text
+    assert "  Ht MSL   = {:>11.4f} km".format(geo_traj.nominal['first']['ht_msl']) in text
+    assert "  R.A.      = {:>10.5f} deg".format(geo_traj.nominal['first']['ra']) in text
+
+    # The survival test was not done, and the routing was not decided under the lower speed bound
+    assert "Not done: the solution is of an older version" in text
+    assert "under the lower" in full_text and "under the lower" not in text
+
+    assert len(loaded.savePlots(str(tmp_path), "older")) > 0
 
 
 
