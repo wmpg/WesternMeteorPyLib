@@ -27,6 +27,7 @@ import os
 import pickle
 from types import SimpleNamespace
 
+from wmpl.Trajectory.Trajectory import DragTimingFit
 from wmpl.Utils.Pickling import loadPickle, savePickle
 
 
@@ -231,6 +232,9 @@ def testTrajectorySavedByAScript(tmp_path):
     if traj is None:
         return
 
+    # Add the result of the drag fit, which is saved since the example was solved
+    traj.drag_timing_fit = DragTimingFit.__new__(DragTimingFit)
+
     # Replace the modules, which are saved as lines of text in this protocol
     content = pickle.dumps(traj, protocol=0)
     assert b"cwmpl.Trajectory.Trajectory\n" in content
@@ -242,6 +246,7 @@ def testTrajectorySavedByAScript(tmp_path):
     loaded = loadPickle(str(tmp_path), "script_trajectory.pickle")
     assert type(loaded) is type(traj)
     assert type(loaded.observations[0]) is type(traj.observations[0])
+    assert type(loaded.drag_timing_fit) is DragTimingFit
     assert loaded.v_init == traj.v_init
 
 

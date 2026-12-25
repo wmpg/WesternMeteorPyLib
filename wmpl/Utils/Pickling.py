@@ -52,7 +52,8 @@ WMPL_PACKAGES = [module_info.name for module_info \
 
 
 # Classes of a trajectory, which are saved without their module if the trajectory solver was run as a script
-TRAJECTORY_CLASSES = ('Trajectory', 'ObservedPoints', 'PlaneIntersection', 'MCUncertainties')
+TRAJECTORY_CLASSES = ('Trajectory', 'ObservedPoints', 'PlaneIntersection', 'MCUncertainties', \
+    'DragTimingFit')
 
 
 
