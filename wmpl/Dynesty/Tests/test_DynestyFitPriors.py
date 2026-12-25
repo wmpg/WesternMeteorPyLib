@@ -254,6 +254,9 @@ def testDecreasingDensityIsFittedAlone(tmp_path):
     _, _, flags_dict, _, _ = loadManualFit(tmp_path, const, fit_params=['erosion_rho_change'])
     assert 'erosion_rho_change' in flags_dict
 
+    with pytest.raises(FitPriorsError, match="cannot be fitted together"):
+        priorsFromConstants(const, fit_params=['rho', 'erosion_rho_change'])
+
 
 
 def testHeightRangesKeepTheOrderOfTheEntries():
