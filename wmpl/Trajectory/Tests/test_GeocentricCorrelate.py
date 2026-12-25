@@ -88,7 +88,7 @@ def _queuedTraj(traj_id="20261203050000_AbCdE"):
     observations = [types.SimpleNamespace(lat=0.7, lon=lon, ignore_station=False) for lon in (0.0, 0.01)]
     return types.SimpleNamespace(traj_id=traj_id, observations=observations, jdt_ref=JDT_REF, \
         obs_ids=['o1', 'o2'], \
-        rbeg_ele=100000.0, rend_ele=80000.0)
+        rbeg_ele=100000.0, rend_ele=80000.0, orbit=types.SimpleNamespace(v_avg=7900.0))
 
 
 
@@ -413,9 +413,9 @@ def testQueueRejectsColocatedStations(tmp_path, fakeSolver):
 
 
 
-def testSolutionOutsideTheHeightLimitsIsNotSolved(tmp_path, fakeSolver):
-    """ A queued solution which ends below 10 km (or begins below 50 km) is moved to the failed ones with the
-        reason, without a solve, while one within the limits is solved.
+def testSolutionOutsideTheLimitsIsNotSolved(tmp_path, fakeSolver):
+    """ A queued solution which ends below 10 km (or begins below 50 km), or is slower than 3 km/s, is moved to
+        the failed ones with the reason, without a solve, while one within the limits is solved.
     """
 
     calls = []
@@ -435,6 +435,14 @@ def testSolutionOutsideTheHeightLimitsIsNotSolved(tmp_path, fakeSolver):
             assert "heights outside the allowed range: begin {:.1f} km, end {:.1f} km".format(ht_beg, \
                 ht_end) in f.read()
         assert not os.path.isdir(solutionDir(root, traj))
+
+    # A solution with an impossible average speed is not solved either
+    traj = _queuedTraj(traj_id="20261203070000_KlMnO")
+    traj.orbit.v_avg = 2000.0
+    queueTrajectory(traj, root)
+    assert solveQueueItem(root, queueName(traj), separate_process=False) == 'failed'
+    with open(os.path.join(failed_dir, queueName(traj) + ERROR_SUFFIX)) as f:
+        assert "Average velocity outside range" in f.read()
 
     assert calls == []
 
