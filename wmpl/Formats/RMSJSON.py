@@ -114,11 +114,7 @@ if __name__ == "__main__":
         help='Path to 2 of more JSON files.')
 
         # Add other solver options
-    arg_parser = addSolverOptions(arg_parser, skip_velpart=True)
-
-    arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', \
-        help="Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. Only used with --disabledragfit. Default is 0.4, but for noisier data this might be bumped up to 0.5.", \
-        type=float, default=0.4)
+    arg_parser = addSolverOptions(arg_parser)
 
     arg_parser.add_argument('-w', '--walk', \
         help="Recursively find all manual reduction JSON files in the given folder and use them for trajectory estimation.", \

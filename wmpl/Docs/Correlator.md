@@ -622,7 +622,7 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `-m`, `--minerr` | Fit error in arcsec below which a station is never rejected. `30` by default. |
 | `-M`, `--maxerr` | Fit error in arcsec above which a station is rejected. `180` by default. |
 | `-v`, `--maxveldiff` | Largest difference between the velocities measured by two stations, in percent. `25` by default. |
-| `-p`, `--velpart` | Fraction of the points from the beginning of the meteor at which the fit of the initial velocity starts. `0.4` by default. Not used by the drag-coupled solver. |
+| `-p`, `--velpart` | Fraction of the points from the beginning of the meteor at which the fit of the initial velocity starts. `0.25` by default. Not used by the drag-coupled solver. |
 | `--dragfit` | Use the drag-coupled solver: `on` for all meteors (default), `auto` only for meteors with gaps, shallow or long deep tracks, `off` never. See [Trajectory.md](Trajectory.md#drag-coupled-timing-and-initial-velocity-estimation). |
 | `--drag-initial-velocity-method` | How the drag-coupled solver estimates the deceleration at the beginning of faint meteors. `early_decel_from_late_drag` by default, which needs no photometry. |
 | `-x`, `--maxstations` | Use only the best N stations in a solution, `-1` for all. `15` by default. |
