@@ -132,7 +132,7 @@ class FitProblem(object):
 
 
 def makeFitProblem(const, lum_points, lag_points, height_ref, fit_params=None, ranges=None, fit_data=None, \
-    rel_noise=None, height_window=None, pick_position=0.5, usg_input=False, file_name=""):
+    rel_noise=None, height_window=None, pick_position=0.5, frame_rates=None, usg_input=False, file_name=""):
     """ Make the problem of a fit from a manual fit and the points it is compared with.
 
     Arguments:
@@ -152,6 +152,9 @@ def makeFitProblem(const, lum_points, lag_points, height_ref, fit_params=None, r
         height_window: [tuple of float] Lowest and highest height of the fitted points (m). None by default.
         pick_position: [float] Where the meteor was picked in the frames, see ObservationData.fromPoints. 0.5
             by default.
+        frame_rates: [dict] Frames per second of the stations by the key() of their points, over which the
+            simulated light is averaged. None by default, which computes them from the times of the points.
+            They have to be given if the meteor was not measured on every frame.
         usg_input: [bool] The points are a USG light curve. False by default.
         file_name: [str] Path to the file of the trajectory. Empty string by default.
 
@@ -167,7 +170,7 @@ def makeFitProblem(const, lum_points, lag_points, height_ref, fit_params=None, r
     const.fragmentation_entries = sortedFragmentationEntries(const.fragmentation_entries)
 
     obs = ObservationData.fromPoints(lum_points, lag_points, const, height_ref, height_window=height_window, \
-        pick_position=pick_position, file_name=file_name)
+        pick_position=pick_position, frame_rates=frame_rates, file_name=file_name)
 
     # Check that there are points for all fitted data
     if fit_data is None:

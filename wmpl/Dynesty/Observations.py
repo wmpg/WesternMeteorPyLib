@@ -310,29 +310,23 @@ def loadLightCurveFile(lc_file, P_0m):
 
 
 
-def stationFrameRates(stations, time_data):
-    """ Compute the frame rate of every station from the times of its points.
+def stationFrameRates(stations, fps_stations):
+    """ Take the frame rates of the stations which have points, and the one of the main station.
 
     Arguments:
         stations: [ndarray] Station of every point.
-        time_data: [ndarray] Time of every point (s), NaN if it is not known.
+        fps_stations: [dict] Frames per second of the stations, NaN if they are not known.
 
     Return:
-        fps_stations, fps_main: [tuple] Frames per second of every station (dictionary), and of the station
-            with the most points (float). They are NaN if they are not known.
+        fps_stations, fps_main: [tuple] Frames per second of the stations with points (dictionary), and of the
+            station with the most points (float), NaN if there are no points.
     """
 
-    fps_stations = {}
-    n_points = {}
-    for station in np.unique(stations):
-        time_station = time_data[(stations == station) & np.isfinite(time_data)]
-        fps_stations[str(station)] = float(medianFrameRate(time_station, np.zeros(len(time_station))))
-        n_points[str(station)] = np.count_nonzero(stations == station)
+    names, n_points = np.unique(stations, return_counts=True)
+    if len(names) == 0:
+        return {}, np.nan
 
-    if not n_points:
-        return fps_stations, np.nan
-
-    return fps_stations, fps_stations[max(n_points, key=n_points.get)]
+    return {str(name): fps_stations[name] for name in names}, fps_stations[names[np.argmax(n_points)]]
 
 
 
@@ -429,9 +423,11 @@ class ObservationData:
             # file type not supported
             raise ValueError("File type not supported, only .json and .pickle files are supported")
 
+
+
     @classmethod
     def fromPoints(cls, lum_points, lag_points, const, height_ref, height_window=None, pick_position=0.5, \
-        file_name=""):
+        frame_rates=None, file_name=""):
         """ Make the observations from points which are already chosen, e.g. the ones shown in the MetSim GUI.
             All points are taken as they are, so no stations are chosen, the clocks of the stations are not
             aligned and faint points are not removed. The settings of the simulation are taken from the
@@ -448,10 +444,14 @@ class ObservationData:
                 which uses all points.
             pick_position: [float] Where the meteor was picked in the frames, 0 for the leading edge, 0.5 for
                 the middle and 1 for the trailing edge. 0.5 by default.
+            frame_rates: [dict] Frames per second of the stations, by the key() of their points. None by
+                default. The rates which are not given are computed from the times between the points, which
+                is only correct if the meteor was measured on every frame.
             file_name: [str] Path to the file of the trajectory. Empty string by default.
 
         Return:
-            obs: [ObservationData object] Observations, ready for the likelihood.
+            obs: [ObservationData object] Observations, ready for the likelihood. The frame rates which are
+                used are in its frame_rates, as pairs of the key and the rate.
         """
 
         obs = cls.__new__(cls)
@@ -464,6 +464,33 @@ class ObservationData:
             names[(source, station_id, number)] = station_id
             if len([key for key in keys if key[1] == station_id]) > 1:
                 names[(source, station_id, number)] = "{:s} ({:s} {:d})".format(station_id, source, number)
+
+
+        ### Frame rates ###
+
+        frame_rates = dict(frame_rates or {})
+        for key, fps in frame_rates.items():
+            if key not in keys:
+                raise ValueError("There are no points of the station {} to use the frame rate for".format(key))
+            if not (np.isfinite(fps) and (fps > 0)):
+                raise ValueError("The frame rate of the station {} is not above zero".format(key))
+
+        # Compute the other rates from all points of the station, also the ones outside of the height window
+        n_times = {}
+        for points in list(lum_points) + list(lag_points):
+
+            times = np.array(points.time_data, dtype=float)
+            times = times[np.isfinite(times)]
+
+            # Take the light curve or the lengths, whichever has more points
+            if (points.key() not in frame_rates) or (len(times) > n_times.get(points.key(), np.inf)):
+                frame_rates[points.key()] = float(medianFrameRate(times, np.zeros(len(times))))
+                n_times[points.key()] = len(times)
+
+        obs.frame_rates = [(key, float(frame_rates[key])) for key in sorted(keys)]
+
+        ### ###
+
 
         def _combine(points_list, value_name):
 
@@ -560,9 +587,10 @@ class ObservationData:
         ### ###
 
 
-        # Compute the frame rate of every station, which is not known without times
-        obs.fps_stations_lum, obs.fps_lum = stationFrameRates(obs.stations_lum, obs.time_lum)
-        _, obs.fps_lag = stationFrameRates(obs.stations_lag, obs.time_lag)
+        # Take the frame rate of every station and of the one with the most points
+        fps_stations = {names[key]: fps for key, fps in obs.frame_rates}
+        obs.fps_stations_lum, obs.fps_lum = stationFrameRates(obs.stations_lum, fps_stations)
+        _, obs.fps_lag = stationFrameRates(obs.stations_lag, fps_stations)
         obs.fps_lum_points = np.array([obs.fps_stations_lum[station] for station in obs.stations_lum])
         obs.noise_vel = obs.noise_lag*np.sqrt(2)*obs.fps_lag
 

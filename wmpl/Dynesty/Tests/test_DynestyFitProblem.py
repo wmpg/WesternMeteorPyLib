@@ -350,6 +350,7 @@ def testPointsOfSeveralFiles(qtApp, tmp_path):
     light_curves[1].time_data = np.full(n_points, np.nan)
     problem = makeFitProblem(gui.const, light_curves, lengths, gui.traj.rbeg_ele)
     assert np.count_nonzero(np.isnan(problem.obs.fps_lum_points)) == n_points - 1
+    assert np.isnan(dict(problem.obs.frame_rates)[light_curves[1].key()])
     assert np.isfinite(problem.logLikelihood(noise))
 
     # The noise is computed from the points with times
@@ -500,6 +501,57 @@ def testLightIsAveragedOverTheFrames(qtApp, tmp_path):
 
 
 
+def testFrameRatesOfTheStations(qtApp, tmp_path):
+    """ Check that the simulated light is averaged over the given exposure and not over the time between the
+        points if only every second frame was measured, and that the frame rate does not depend on the range of
+        heights.
+    """
+
+    gui = runManualFit(str(tmp_path), MANUAL_FITS['erosion change'])
+    light_curves, lengths = gui.fitPoints()
+
+    def _problem(points, points_lag, **kwargs):
+        return makeFitProblem(gui.const, points, points_lag, gui.traj.rbeg_ele, fit_data=('lum', ), \
+            rel_noise=False, **kwargs)
+
+
+    def _simulatedLuminosity(problem):
+        return problem.obs.luminosity - problem.residuals()*problem.start_values['noise_lum']
+
+
+    problem = _problem(light_curves, lengths)
+    frame_rates = dict(problem.obs.frame_rates)
+    assert all([20 < frame_rates[points.key()] < 120 for points in light_curves])
+
+    # Take every second frame of the light curves, and no lengths
+    points_sparse = [VisiblePoints(points.station_id, points.source, points.time_data[::2], \
+        points.height_data[::2], abs_mag_data=points.abs_mag_data[::2], number=points.number) \
+        for points in light_curves]
+    problem_given = _problem(points_sparse, [], frame_rates={points.key(): frame_rates[points.key()] \
+        for points in light_curves})
+    problem_computed = _problem(points_sparse, [])
+
+    kept = np.isin(problem.obs.height_lum, problem_given.obs.height_lum)
+    luminosity = _simulatedLuminosity(problem)[kept]
+    assert np.allclose(_simulatedLuminosity(problem_given), luminosity, rtol=1e-10)
+    assert np.max(np.abs(_simulatedLuminosity(problem_computed)/luminosity - 1.0)) > 0.02
+    for points in light_curves:
+        assert np.isclose(dict(problem_computed.obs.frame_rates)[points.key()], \
+            frame_rates[points.key()]/2, rtol=0.05)
+
+    # Leave only the highest point
+    height = np.max(problem.obs.height_lum)
+    problem_window = _problem(light_curves, lengths, height_window=(height - 1.0, height + 1.0))
+    assert len(problem_window.obs.luminosity) == 1
+    assert problem_window.obs.frame_rates == problem.obs.frame_rates
+    assert np.isclose(_simulatedLuminosity(problem_window)[0], _simulatedLuminosity(problem)[0], rtol=1e-12)
+
+    for key, fps in ((('trajectory', 'XX0001', 0), 25.0), (light_curves[0].key(), 0.0)):
+        with pytest.raises(ValueError, match='frame rate'):
+            _problem(light_curves, lengths, frame_rates={key: fps})
+
+
+
 def testSavedProblemIsTheSame(qtApp, tmp_path):
     """ Check that a problem is plain data, which gives the same likelihood after it was saved and loaded in a
         process without the packages of the nested sampling.
@@ -523,6 +575,10 @@ def testSavedProblemIsTheSame(qtApp, tmp_path):
     assert checkSameSimulation(loaded, gui.simulation_results) == []
     for name, value in vars(problem.obs).items():
         loaded_value = getattr(loaded.obs, name)
+        if name == 'frame_rates':
+            assert loaded_value == value
+            continue
+
         assert type(loaded_value) in (type(value), float), name
         assert np.array_equal(loaded_value, value, equal_nan=(np.asarray(value).dtype.kind == 'f')), name
 
