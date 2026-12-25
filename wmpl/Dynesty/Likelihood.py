@@ -28,6 +28,9 @@ NON_NEGATIVE_PARAMETERS = ('sigma', 'erosion_coeff', 'erosion_coeff_change', 'er
     'compressive_strength', 'disruption_erosion_coeff', 'disruption_mass_grain_ratio', 'shape_change_coeff', \
     'zenith_angle')
 
+# Parameters whose values are texts and not the names of other parameters
+TEXT_PARAMETERS = ('name', 'parent', 'erosion_grain_distribution')
+
 # Limits of the grain masses which cannot be swapped
 ORDERED_PARAMETERS = (('erosion_mass_min', 'erosion_mass_max'), \
     ('disruption_mass_min_ratio', 'disruption_mass_max_ratio'), ('grain_mass_min', 'grain_mass_max'))
@@ -627,7 +630,8 @@ def splitFragmentationName(var_name):
 
 
 def resolveTiedValues(values):
-    """ Replace the fixed values given as the name of another parameter by the value of that parameter.
+    """ Replace the fixed values given as the name of another parameter by the value of that parameter. The
+        settings which are texts are kept, as the grain distribution can also be called gamma.
 
     Arguments:
         values: [dict] Values of all parameters, e.g. {'rho': 400, 'erosion_rho_change': 'rho'}.
@@ -637,7 +641,7 @@ def resolveTiedValues(values):
     """
 
     return {var_name: values[value] if isinstance(value, str) and (value in values) \
-        and (splitFragmentationName(var_name)[0] not in ('name', 'parent')) else value \
+        and (splitFragmentationName(var_name)[0] not in TEXT_PARAMETERS) else value \
         for var_name, value in values.items()}
 
 

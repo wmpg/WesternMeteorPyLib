@@ -48,11 +48,12 @@ from zipfile import ZipFile
 import numpy as np
 import pytest
 
-from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, CandidateDatabase, ObservationsDatabase, \
-    DummyTrajReduced
+from wmpl.Trajectory.CorrelateDB import TRAJ_DB_VERSION, TrajectoryDatabase, CandidateDatabase, \
+    ObservationsDatabase, DummyTrajReduced, readTrajObservations
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced, RMSDataHandle
 from wmpl.Utils.TrajConversions import date2JD, datetime2JD
+from wmpl.Utils.Pickling import loadPickle
 
 dbloc = os.path.split(__file__)[0]
 jdt_beg = date2JD(2026, 7, 2, 0, 0, 0)
@@ -1538,6 +1539,340 @@ def testMergeTrajDb():
     assert rws[0][0] == 71
     cdb.closeTrajDatabase()
     os.remove(os.path.join(dbloc, 'trajectories.db'))
+
+
+def makeOldTrajDatabase(db_path):
+    """ Extract the example database, which is from before the versions. The extracted one of the other tests
+        was already updated by them.
+
+    Arguments:
+        db_path: [str] Path to the new database file.
+
+    Return:
+        [list] Rows of its trajectories, in the order of their IDs.
+    """
+
+    with ZipFile(os.path.join(dbloc, 'test_dbs.zip'), 'r') as zip_ref:
+        with open(db_path, 'wb') as f:
+            f.write(zip_ref.read('test_traj.db'))
+
+    con = sqlite3.connect(db_path)
+    assert con.execute('pragma user_version').fetchone()[0] == 0
+    assert 'traj_version' not in [rw[1] for rw in con.execute('pragma table_info(trajectories)')]
+    rows = con.execute('select * from trajectories order by traj_id').fetchall()
+    con.close()
+
+    return rows
+
+
+
+def testSolutionsOfOldDatabasesHaveTheFirstVersion(tmp_path):
+    """ Check that the version is added to a database from before the versions, without changing its rows. """
+
+    old_path = str(tmp_path / 'trajectories.db')
+    old_rows = makeOldTrajDatabase(old_path)
+    assert len(old_rows) > 0
+
+    # Open the database twice, as it is only changed the first time
+    for _ in range(2):
+        cdb = TrajectoryDatabase(str(tmp_path))
+        assert cdb.dbhandle.execute('pragma user_version').fetchone()[0] == TRAJ_DB_VERSION
+        cols = [rw[1] for rw in cdb.dbhandle.execute('pragma table_info(trajectories)')]
+        assert cols.count('traj_version') == 1
+
+        rows = cdb.dbhandle.execute('select * from trajectories order by traj_id').fetchall()
+        assert [rw[:len(old_rows[0])] for rw in rows] == old_rows
+        assert set(rw[cols.index('traj_version')] for rw in rows) == {None}
+        cdb.closeTrajDatabase()
+
+    # An empty version is read as the first one
+    cdb = TrajectoryDatabase(str(tmp_path))
+    trajs = cdb.getTrajectories("", (0, None)) + cdb.getTrajectories("", (0, None), failed=True) \
+        + cdb.getTrajBasics("", (None, None)) + cdb.getTrajById("", old_rows[0][1])
+    assert len(trajs) > 0
+    assert set(traj['traj_version'] for traj in trajs) == {1}
+    assert TrajectoryReduced(None, json_dict={'traj_id': 'a'}).traj_version == 1
+
+    # It is also read from the trajectory files
+    traj = loadPickle(dbloc, loaded_traj_path)
+    assert TrajectoryReduced(None, traj_obj=traj).traj_version == 1
+    traj.traj_version = 2
+    assert TrajectoryReduced(None, traj_obj=traj).traj_version == 2
+
+    # The version of a new solution is saved, also of a failed one
+    traj = TrajectoryReduced(None, json_dict=dict(cdb.getTrajectories("", (0, None))[0], traj_version=3))
+    for failed in (False, True):
+        assert cdb.addTrajectory(traj, failed=failed) == 1
+        assert cdb.getTrajById("", traj.traj_id, failed=failed)[0]['traj_version'] == 3
+    cdb.closeTrajDatabase()
+
+
+
+def testSnapshotOfAnOldChildIsMerged(tmp_path):
+    """ Check that the trajectories of a child without the versions are merged as first versions. """
+
+    child_path = str(tmp_path / 'child.db')
+    child_rows = makeOldTrajDatabase(child_path)
+
+    cdb = TrajectoryDatabase(str(tmp_path))
+    assert cdb.mergeTrajDatabase(child_path)
+    trajs = cdb.getTrajectories("", (0, None), inc_deleted=True)
+    assert 0 < len(trajs) <= len(child_rows)
+    assert set(traj['traj_version'] for traj in trajs) == {1}
+    cdb.closeTrajDatabase()
+
+
+
+def testDatabaseOfANewerVersionIsNotChanged(tmp_path):
+    """ Check that a database which was written by a newer version of WMPL is neither opened nor merged. """
+
+    newer_path = str(tmp_path / 'newer.db')
+    makeOldTrajDatabase(newer_path)
+    con = sqlite3.connect(newer_path)
+    con.execute('pragma user_version={:d}'.format(TRAJ_DB_VERSION + 1))
+    con.close()
+
+    def _content():
+        con = sqlite3.connect(newer_path)
+        content = [con.execute(sql).fetchall() for sql in ('select * from trajectories', \
+            'select * from failed_trajectories', 'select sql from sqlite_master', 'pragma user_version')]
+        con.close()
+
+        return content
+
+
+    content = _content()
+    assert (len(content[0]) > 0) and (len(content[1]) > 0)
+
+    for purge_records in (False, True):
+        with pytest.raises(RuntimeError, match="newer version of WMPL"):
+            TrajectoryDatabase(str(tmp_path), 'newer.db', purge_records=purge_records)
+        assert _content() == content
+
+    with pytest.raises(RuntimeError, match="newer version of WMPL"):
+        readTrajObservations(newer_path)
+
+    cdb = TrajectoryDatabase(str(tmp_path))
+    assert not cdb.mergeTrajDatabase(newer_path)
+    assert _content() == content
+
+    # The database can still be used after the refused merge
+    assert cdb.mergeTrajDatabase(os.path.join(dbloc, 'test_mt.db'))
+    cdb.closeTrajDatabase()
+
+
+def makeVersionedTraj(traj_version, obs_ids=("A", "B"), traj_id='meteor', phase_1_only=False, \
+    jdt_ref=2461200.5):
+    """ Make a reduced trajectory with a version.
+
+    Arguments:
+        traj_version: [int] Version of the solution.
+
+    Keyword arguments:
+        obs_ids: [iterable] Observation IDs. Two of them by default.
+        traj_id: [str] Trajectory ID.
+        phase_1_only: [bool] True for a simple solution. False by default.
+        jdt_ref: [float] Reference Julian date.
+
+    Return:
+        [TrajectoryReduced object] The trajectory.
+    """
+
+    traj = TrajectoryReduced(None, json_dict={'traj_id': traj_id, 'traj_version': traj_version, \
+        'jdt_ref': jdt_ref, 'traj_file_path': 'trajectories/{}_v{}.pickle'.format(traj_id, traj_version), \
+        'obs_ids': list(obs_ids), 'ign_obs_ids': [], 'participating_stations': ["XX0001", "XX0002"], \
+        'ignored_stations': [], 'phase_1_only': phase_1_only, 'v_init': 20000.0, 'gravity_factor': 1.0, \
+        'radiant_eci_mini': [0, 0, 1], 'state_vect_mini': [1, 0, 0]})
+
+    return traj
+
+
+
+def getRow(traj_db, traj_id='meteor'):
+    """ Read the state of a trajectory.
+
+    Arguments:
+        traj_db: [TrajectoryDatabase object] The database.
+
+    Keyword arguments:
+        traj_id: [str] Trajectory ID.
+
+    Return:
+        [tuple] Version, status, number of observations, claim owner and claim token. None if there is no row.
+    """
+
+    row = traj_db.dbhandle.execute('select ifnull(traj_version, 1), status, obs_ids, claim_owner, ' \
+        'claim_token from trajectories where traj_id=?', (traj_id,)).fetchone()
+
+    return None if row is None else (row[0], row[1], len(json.loads(row[2])), row[3], row[4])
+
+
+
+@pytest.mark.parametrize('obs_ids', [("A",), ("A", "B"), ("A", "B", "C"), ("C", "D")])
+@pytest.mark.parametrize('status', [0, 1, 2])
+def testSolutionOfAnotherVersion(tmp_path, status, obs_ids):
+    """ Check that a solution never replaces a newer one of the same trajectory, whichever observations it has
+        and also if the newer one was removed, and that a newer one is accepted.
+    """
+
+    traj_db = TrajectoryDatabase(str(tmp_path))
+
+    def _reset():
+        traj_db.dbhandle.execute('delete from trajectories')
+        assert traj_db.addTrajectory(makeVersionedTraj(2)) == 1
+        traj_db.dbhandle.execute('update trajectories set status=?', (status,))
+        traj_db.dbhandle.commit()
+
+        return getRow(traj_db)
+
+
+    # The older solution
+    row = _reset()
+    older = makeVersionedTraj(1, obs_ids)
+    assert traj_db.isTrajectoryRejected(older)
+    assert traj_db.addTrajectory(older) == traj_db.addTrajectory(older, force_add=False) == 0
+    assert not traj_db.updateTrajectoryAfterMC(older)
+    assert not traj_db.last_mc_update_error
+    assert getRow(traj_db) == row
+
+    # The Monte Carlo solution of the same version is accepted under the same conditions as without versions
+    same = makeVersionedTraj(2, obs_ids)
+    accepted = (status > 0) and (len(obs_ids) > 1)
+    assert traj_db.updateTrajectoryAfterMC(same) == accepted
+    assert getRow(traj_db)[:2] == (2, 1 if accepted else status)
+    _reset()
+    assert traj_db.isTrajectoryRejected(same) == (not accepted)
+
+    # A Monte Carlo solution of a version which was not published yet
+    newer = makeVersionedTraj(3, obs_ids)
+    assert not traj_db.updateTrajectoryAfterMC(newer)
+
+    # The newer solution is not rejected by the older one, also if this one was removed
+    assert not traj_db.isTrajectoryRejected(newer)
+    assert traj_db.isBlockedByLiveClaim(newer, orig_traj_id='meteor') == (status == 2)
+    assert traj_db.addTrajectory(newer) == 1
+    assert getRow(traj_db) == (3, 1, len(obs_ids), None, None)
+    traj_db.closeTrajDatabase()
+
+
+
+def testClaimsOfAnotherVersion(tmp_path):
+    """ Check that a solution can neither claim, release nor remove another version of the trajectory. """
+
+    traj_db = TrajectoryDatabase(str(tmp_path))
+    traj_db.addTrajectory(makeVersionedTraj(2))
+
+    for version in (1, 3):
+
+        # An active row
+        assert not traj_db.markBeingProcessed('meteor', traj_version=version)
+        assert traj_db.getTrajStatus('meteor', traj_version=version) is None
+        assert not traj_db.removeTrajectoryById('meteor', traj_version=version)
+        assert getRow(traj_db) == (2, 1, 2, None, None)
+
+        # A claimed row
+        assert traj_db.markBeingProcessed('meteor', owner='node', token='t', traj_version=2)
+        assert not traj_db.unmarkBeingProcessed('meteor', traj_version=version)
+        assert not traj_db.isBeingProcessed('meteor', traj_version=version)
+        assert traj_db.getClaimToken('meteor', traj_version=version) == (None, None)
+        assert traj_db.deleteTrajectoryById('meteor', traj_version=version)
+        assert getRow(traj_db) == (2, 2, 2, 'node', 't')
+        assert traj_db.getClaimToken('meteor', traj_version=2) == ('node', 't')
+        assert traj_db.unmarkBeingProcessed('meteor', traj_version=2)
+
+        # A pending import
+        assert traj_db.markBeingProcessed('meteor', owner='importing')
+        assert not traj_db.retireImportedTrajectory('meteor', traj_version=version)
+        assert not traj_db.retireImportedTrajectory('meteor', obs_ids=["A", "B"], traj_version=version)
+        assert not traj_db.activateImportedTrajectory('meteor', traj_version=version)
+        assert traj_db.activateImportedTrajectory('meteor', traj_version=2)
+
+    # The functions work with every version if none is given
+    assert traj_db.getTrajStatus('meteor') == traj_db.getTrajStatus('meteor', traj_version=2) == 1
+    assert traj_db.markBeingProcessed('meteor') and traj_db.isBeingProcessed('meteor')
+    assert traj_db.unmarkBeingProcessed('meteor') and traj_db.removeTrajectoryById('meteor')
+    assert getRow(traj_db)[:2] == (2, 0)
+    assert traj_db.deleteTrajectoryById('meteor') and (getRow(traj_db) is None)
+    traj_db.closeTrajDatabase()
+
+
+
+def testRejectedObservationsOfAnotherVersion(tmp_path):
+    """ Check that an observation which was rejected for a solution can be tried again with the next one. """
+
+    traj_db = TrajectoryDatabase(str(tmp_path))
+    traj_db.addTrajectory(makeVersionedTraj(2))
+    traj_db.addRejectedObs('meteor', ["C"])
+    traj_db.addRejectedObs('meteor', ["D", "E"], traj_version=2)
+    traj_db.addRejectedObs('other', ["F"], traj_version=2)
+
+    assert traj_db.getRejectedObs('meteor') == set(["C"])
+    assert traj_db.getRejectedObs('meteor', traj_version=2) == set(["D", "E"])
+    assert traj_db.getRejectedObs('meteor', traj_version=3) == set()
+
+    # Only the ones of trajectories in the database are kept
+    traj_db.deleteUnusedRejectedObs()
+    assert traj_db.getRejectedObs('other', traj_version=2) == set()
+    assert traj_db.getRejectedObs('meteor', traj_version=2) == set(["D", "E"])
+
+    # They are deleted together with their solution
+    assert not traj_db.removeTrajectoryById('meteor', traj_version=1)
+    assert traj_db.getRejectedObs('meteor') == set(["C"])
+    assert traj_db.removeTrajectoryById('meteor', traj_version=2)
+    assert traj_db.getRejectedObs('meteor', traj_version=2) == set()
+    assert traj_db.removeTrajectoryById('meteor')
+    assert traj_db.getRejectedObs('meteor') == set()
+    traj_db.closeTrajDatabase()
+
+
+@pytest.mark.parametrize('pending_import', [False, True])
+@pytest.mark.parametrize('obs_ids', [("A",), ("A", "B"), ("A", "B", "C"), ("C", "D")])
+@pytest.mark.parametrize('status, claim_owner', [(0, None), (1, None), (2, 'local'), (2, 'importing')])
+@pytest.mark.parametrize('version', [1, 2, 3])
+def testMergeOfAnotherVersion(tmp_path, version, status, claim_owner, obs_ids, pending_import):
+    """ Check what happens to the solution of a child if the parent has the second version of the same
+        trajectory, in every state of the row of the parent.
+    """
+
+    traj_db = TrajectoryDatabase(str(tmp_path))
+    traj_db.addTrajectory(makeVersionedTraj(2))
+    traj_db.dbhandle.execute('update trajectories set status=?, claim_owner=?', (status, claim_owner))
+    traj_db.dbhandle.commit()
+    parent_row = getRow(traj_db)
+
+    child_db = TrajectoryDatabase(str(tmp_path), 'child.db')
+    child_db.addTrajectory(makeVersionedTraj(version, obs_ids, jdt_ref=2461200.6))
+    child_db.closeTrajDatabase()
+
+    assert traj_db.mergeTrajDatabase(str(tmp_path / 'child.db'), pending_import=pending_import)
+
+    # A newer version is accepted, or waits until the claim on the older one ends
+    claimed = claim_owner == 'local'
+    accepted, deferred = (version == 3) and (not claimed), (version == 3) and claimed
+
+    # The rules for the observations are only used for the same version
+    if version == 2:
+        accepted = (status > 0) and (not claimed) and (len(obs_ids) > 1)
+        deferred = claimed and ("C" in obs_ids)
+
+    # The active row of the parent counts as the accepted one if the version is the same
+    merged_obs = obs_ids if accepted else ()
+    is_active = (status == 1) or (pending_import and (claim_owner == 'importing'))
+    if (version == 2) and (not accepted) and is_active:
+        merged_obs = ("A", "B")
+
+    assert traj_db.deferred_traj_ids == (set(['meteor']) if deferred else set())
+    assert traj_db.rejected_traj_ids == (set() if deferred or merged_obs else set(['meteor']))
+    assert sorted(obs_id for obs_id, _ in traj_db.merged_obs) == sorted(merged_obs)
+
+    if accepted:
+        assert getRow(traj_db)[:4] == (version, 2 if pending_import else 1, len(obs_ids), \
+            'importing' if pending_import else None)
+    else:
+        assert getRow(traj_db) == parent_row
+
+    traj_db.closeTrajDatabase()
+
 
 ###################################################
 # Test for locking strategies
