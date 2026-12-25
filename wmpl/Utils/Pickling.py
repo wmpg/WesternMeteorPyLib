@@ -51,11 +51,21 @@ WMPL_PACKAGES = [module_info.name for module_info \
 
 
 
+# Classes of a trajectory, which are saved without their module if the trajectory solver was run as a script
+TRAJECTORY_CLASSES = ('Trajectory', 'ObservedPoints', 'PlaneIntersection', 'MCUncertainties', \
+    'DragTimingFit')
+
+
+
 class NPCompatUnpickler(pickle.Unpickler):
     def find_class(self, module, name):
-        """ Special unpickler to handle numpy._core rename to numpy.core, and the wmpl classes saved with the
-            module names without wmpl that older versions of wmpl also loaded, e.g. Trajectory.Trajectory.
+        """ Special unpickler to handle numpy._core rename to numpy.core, the wmpl classes saved with the
+            module names without wmpl that older versions of wmpl also loaded, e.g. Trajectory.Trajectory, and
+            the trajectories saved by a script.
         """
+
+        if (module == '__main__') and (name in TRAJECTORY_CLASSES):
+            module = 'wmpl.Trajectory.Trajectory'
 
         if module.startswith('numpy._core'):
             module = module.replace('numpy._core', 'numpy.core')
@@ -92,10 +102,15 @@ def loadPickle(dir_path, file_name):
     try:
         p = _loads_compat(buf)
 
-    except ModuleNotFoundError as e:
+    except (ModuleNotFoundError, AttributeError) as e:
 
-        # Fall back only for the numpy._core rename and the wmpl modules saved without the prefix
-        if ("numpy._core" not in str(e)) and (str(e.name).split('.')[0] not in WMPL_PACKAGES):
+        # Fall back only for the numpy._core rename, the wmpl modules saved without the prefix and the
+        #   trajectories saved by a script
+        if isinstance(e, AttributeError):
+            renamed = any(["'{:s}'".format(name) in str(e) for name in TRAJECTORY_CLASSES])
+        else:
+            renamed = ("numpy._core" in str(e)) or (str(e.name).split('.')[0] in WMPL_PACKAGES)
+        if not renamed:
             raise
 
         # Unpickle with the renamed modules

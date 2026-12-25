@@ -24,8 +24,10 @@ or standalone (no pytest required):
 from __future__ import print_function, division, absolute_import
 
 import os
+import pickle
 from types import SimpleNamespace
 
+from wmpl.Trajectory.Trajectory import DragTimingFit
 from wmpl.Utils.Pickling import loadPickle, savePickle
 
 
@@ -220,6 +222,35 @@ def testLoadBackFillsTheLbfgsbCutoff(tmp_path):
     assert loadPickle(tmp_dir, "explicit_trajectory.pickle").l_bfgs_b_cutoff == 7
 
 
+def testTrajectorySavedByAScript(tmp_path):
+    """ A trajectory which was solved by running the solver as a script names its classes as part of that
+        script, and can also be loaded by other programs.
+    """
+
+    traj = _loadExample()
+
+    if traj is None:
+        return
+
+    # Add the result of the drag fit, which is saved since the example was solved
+    traj.drag_timing_fit = DragTimingFit.__new__(DragTimingFit)
+
+    # Replace the modules, which are saved as lines of text in this protocol
+    content = pickle.dumps(traj, protocol=0)
+    assert b"cwmpl.Trajectory.Trajectory\n" in content
+    content = content.replace(b"cwmpl.Trajectory.Trajectory\n", b"c__main__\n")
+
+    with open(os.path.join(str(tmp_path), "script_trajectory.pickle"), 'wb') as f:
+        f.write(content)
+
+    loaded = loadPickle(str(tmp_path), "script_trajectory.pickle")
+    assert type(loaded) is type(traj)
+    assert type(loaded.observations[0]) is type(traj.observations[0])
+    assert type(loaded.drag_timing_fit) is DragTimingFit
+    assert loaded.v_init == traj.v_init
+
+
+
 def testOrbitSurvivesTheRoundTrip():
     """ The orbit hangs off the trajectory and is the part most often read from an archived file. """
 
@@ -247,6 +278,7 @@ if __name__ == "__main__":
         testLoadBackFillsTheLegacyMisspelling, \
         testSavePickleSurvivesAnyFileName, \
         testLoadBackFillsTheLbfgsbCutoff, \
+        testTrajectorySavedByAScript, \
         ]
 
     tmp_holder = tempfile.mkdtemp()
@@ -256,7 +288,7 @@ if __name__ == "__main__":
 
         try:
             if test_func in (testLoadBackFillsTheLegacyMisspelling, testSavePickleSurvivesAnyFileName, \
-                             testLoadBackFillsTheLbfgsbCutoff):
+                             testLoadBackFillsTheLbfgsbCutoff, testTrajectorySavedByAScript):
                 test_func(tmp_holder)
             else:
                 test_func()

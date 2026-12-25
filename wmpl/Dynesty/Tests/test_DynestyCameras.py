@@ -15,7 +15,7 @@ import pytest
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, matchCamera, findCameraFile, medianFrameRate
 from wmpl.Dynesty.Likelihood import integrateLuminosity
-from wmpl.Dynesty.Observations import ObservationData
+from wmpl.Dynesty.Observations import NoLagError, ObservationData
 from wmpl.Dynesty.Plots import applyCameraExposures
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE
 from wmpl.Dynesty.Tests.test_DynestyMetSim import makeObs
@@ -281,6 +281,76 @@ def testIgnoredPointsAreNotUsed(tmp_path, settings):
 
     # The frame rate does not depend on the ignored points
     assert (obs.fps_lum, obs.fps_lag) == (obs_all.fps_lum, obs_all.fps_lag)
+
+
+
+def ignoreStations(tmp_path, stations):
+    """ Save the example event with all points of the given stations ignored.
+
+    Arguments:
+        tmp_path: [Path object] Folder for the file.
+        stations: [list of str] Names of the stations.
+    """
+
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+    for obs_traj in traj.observations:
+        if obs_traj.station_id in stations:
+            obs_traj.ignore_list = np.ones(len(obs_traj.time_data), dtype=int)
+
+    savePickle(traj, str(tmp_path), EXAMPLE_PICKLE)
+
+
+
+def testIgnoredStationsAreNotUsedForTheLag(tmp_path):
+    """ Check that the frame rate of the lag is not taken from a station with all points ignored, and that the
+        other stations are used alone.
+    """
+
+    # Ignore the station with the most points
+    ignoreStations(tmp_path, ['02T'])
+    text = "ID = 1G,2G\nP_0m = 935\nfps = 32\nID = 1T\nfps = 50\ndata = lag\nID = 2T\nfps = 100\ndata = lag\n"
+    assert loadExample(tmp_path, text).fps_lag == 100
+
+    obs = loadExample(tmp_path, text, folder=str(tmp_path))
+    assert set(obs.stations_lag) == {'01G', '02G', '01T'}
+    assert obs.fps_lag == 50
+
+    # The stations chosen without a camera file are used in the same way
+    assert set(loadExample(folder=str(tmp_path)).stations_lag) == {'01T'}
+
+
+
+def testSpeedOfIgnoredStations(tmp_path):
+    """ Check that the speed is not taken from a file in which all points of the lag are ignored. """
+
+    # Save a second trajectory of the event with other stations and another speed
+    ignoreStations(tmp_path, ['01T', '02T'])
+    traj = loadPickle(str(tmp_path), EXAMPLE_PICKLE)
+    traj.orbit.v_init += 1000.0
+    for obs_traj in traj.observations:
+        obs_traj.station_id = '1' + obs_traj.station_id[1:]
+    savePickle(traj, str(tmp_path), 'other_trajectory.pickle')
+
+    obs = ObservationData([os.path.join(EXAMPLE_DIR, EXAMPLE_PICKLE), \
+        str(tmp_path/'other_trajectory.pickle')])
+    assert obs.v_init == loadExample().v_init
+    assert set(obs.stations_lag) == {'01T', '02T'}
+    assert '11G' in obs.stations_lum
+
+
+
+@pytest.mark.parametrize("settings", [{}, {'camera_file': EMCCD_CAMO_FILE}])
+def testAllLagPointsIgnored(tmp_path, settings):
+    """ Check that an event with a light curve, but with all points of the lag ignored, is a clear error. """
+
+    ignoreStations(tmp_path, ['01T', '02T'])
+
+    with pytest.raises(NoLagError, match="used for the lag are ignored"):
+        loadExample(folder=str(tmp_path), **settings)
+
+    # The event is skipped, and does not stop the script
+    finder = DynestyMetSim.autoSetupDynestyFiles(str(tmp_path/EXAMPLE_PICKLE), **settings)
+    assert not finder.base_names
 
 
 

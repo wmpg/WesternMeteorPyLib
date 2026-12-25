@@ -33,10 +33,11 @@ except ImportError:
 
 # All names stay importable from this module, as they were before it was split
 from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique_sorted, \
-    buildGlobalTimeAxis, ObservationData, NoLightCurveError, defaultKillVelocity, USG_H_KILL, USG_V_KILL
+    buildGlobalTimeAxis, ObservationData, NoLightCurveError, NoLagError, defaultKillVelocity, USG_H_KILL, \
+    USG_V_KILL
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS, \
     loadPriorsAndGenerateBounds, addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, \
-    findStrongestFlare, readSimParams, removeUnusedNoise, priorDynesty
+    findStrongestFlare, parseFitData, readSimParams, removeUnusedNoise, priorDynesty
 from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
     constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
@@ -1111,7 +1112,7 @@ class autoSetupDynestyFiles:
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
                 self.lc_file, usg_input=self.usg_input, wake_dir=self.wake_dir, n_wakes=self.n_wakes)
 
-        except (CameraFileError, NoLightCurveError, WakeError) as e:
+        except (CameraFileError, NoLightCurveError, NoLagError, WakeError) as e:
             print("Skipping {}: {}".format(input_file, e))
             return
 
@@ -1320,27 +1321,6 @@ def groundFrameMarkerPath(dynesty_file):
     """
 
     return dynesty_file + '.ground_frame'
-
-
-
-def parseFitData(text):
-    """ Read which data is fitted.
-
-    Arguments:
-        text: [str] Names of the data, lum (light curve), lag and wake, separated by commas.
-
-    Return:
-        [tuple of str] Names of the data, always in the same order.
-    """
-
-    names = [name.strip().lower() for name in text.split(',')]
-
-    for name in names:
-        if name not in FIT_DATA_NOISE:
-            raise ValueError("Unknown data to fit '{:s}', use {:s} separated by commas".format(name, \
-                ", ".join(FIT_DATA_NOISE)))
-
-    return tuple([name for name in FIT_DATA_NOISE if name in names])
 
 
 
