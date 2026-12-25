@@ -38,7 +38,7 @@ from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, run
     logLikelihoodDynesty
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
 from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes
-from wmpl.Dynesty.Results import RestoredDynestyResults
+from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE, RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
 from wmpl.Utils.Physics import calcRadiatedEnergy, trapezoid
@@ -83,8 +83,8 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, 
     # delete any json file that ends with _with_noise.json
     json_files = [f for f in json_files if not f.endswith('_with_noise.json')]
 
-    # Skip the priors saved with the nautilus runs
-    json_files = [f for f in json_files if not f.endswith('.priors.json')]
+    # Skip the priors saved with the nautilus runs, and the input and the state of a run of the GUI
+    json_files = [f for f in json_files if not f.endswith(('.priors.json', PROBLEM_SUFFIX, STATUS_FILE))]
     
     for const_json_name in json_files:
         print(f"Plotting simulation from json file: {const_json_name}")
@@ -168,6 +168,46 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, 
 
         except Exception as e:
             print(f"Error encountered loading json file {const_json_file}: {e}")
+
+
+
+def valueRange(values):
+    """ Find the lowest and the highest value.
+
+    Arguments:
+        values: [ndarray] The values.
+
+    Return:
+        [ndarray] The two values, NaN if there are no values, so that nothing is plotted between them.
+    """
+
+    if not len(values):
+        return np.array([np.nan, np.nan])
+
+    return np.array([np.min(values), np.max(values)])
+
+
+
+def lagReferenceHeight(obs_data):
+    """ Find the height at which the observed lag is zero.
+
+    Arguments:
+        obs_data: [object] Observations.
+
+    Return:
+        [float] The height_ref of the observations if they have it, and otherwise the height of the highest
+            point of the lag, or of the light curve if there is no lag (m).
+    """
+
+    height_ref = getattr(obs_data, 'height_ref', None)
+    if height_ref is not None:
+        return height_ref
+
+    height_lag = getattr(obs_data, 'height_lag', None)
+    if (height_lag is None) or (len(height_lag) == 0):
+        return np.max(obs_data.height_lum)
+
+    return np.nanmax(height_lag)
 
 
 
@@ -337,7 +377,7 @@ def plotLuminosityNoise(ax, obs_data, sim_data=None):
             noise_lum_rel*obs_data.luminosity[order])
 
     else:
-        height = np.array([np.min(obs_data.height_lum), np.max(obs_data.height_lum)])/1000
+        height = valueRange(obs_data.height_lum)/1000
         noise_lum = np.full(2, float(obs_data.noise_lum))
 
     ax.fill_betweenx(height, -noise_lum, noise_lum, color='darkgray', alpha=0.2)
@@ -451,9 +491,9 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
     ax0.set_ylim(ylim_abs_mag)
     
 
-    ax1.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_mag, obs_data.noise_mag, color='darkgray', alpha=0.2)
-    ax1.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_mag*2, obs_data.noise_mag*2, color='lightgray', alpha=0.2)
-    ax1.plot([0, 0], [np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000],color='lightgray')
+    ax1.fill_betweenx(valueRange(obs_data.height_lum)/1000, -obs_data.noise_mag, obs_data.noise_mag, color='darkgray', alpha=0.2)
+    ax1.fill_betweenx(valueRange(obs_data.height_lum)/1000, -obs_data.noise_mag*2, obs_data.noise_mag*2, color='lightgray', alpha=0.2)
+    ax1.plot([0, 0], valueRange(obs_data.height_lum)/1000,color='lightgray')
     ax1.set_xlabel('Res.Mag')
     # flip the x-axis
     # ax1.invert_xaxis()
@@ -498,7 +538,7 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
     ax4.set_ylim(ylim_lum)
 
     plotLuminosityNoise(ax5, obs_data, sim_data)
-    ax5.plot([0, 0], [np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000],color='lightgray')
+    ax5.plot([0, 0], valueRange(obs_data.height_lum)/1000,color='lightgray')
     ax5.set_xlabel('Res.Lum [J/s]')
     # ax5.tick_params(axis='x', rotation=45)
     ax5.tick_params(labelleft=False)  # Hide y-axis tick labels
@@ -546,14 +586,14 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
             second_times.append(station_time[0])
 
     if len(second_times) == 0:
-        second_time = np.nanmin(obs_data.time_lag)
+        second_time = valueRange(obs_data.time_lag)[0]
     else:
         second_time = np.nanmin(second_times)
 
     # Plot 6: Res.Vel vs. Time
-    ax6.fill_between([second_time, np.max(obs_data.time_lag)], -obs_data.noise_vel/1000, obs_data.noise_vel/1000, color='darkgray', alpha=0.2)
-    ax6.fill_between([second_time, np.max(obs_data.time_lag)], -obs_data.noise_vel*2/1000, obs_data.noise_vel*2/1000, color='lightgray', alpha=0.2)
-    ax6.plot([second_time, np.max(obs_data.time_lag)], [0, 0], color='lightgray')
+    ax6.fill_between([second_time, valueRange(obs_data.time_lag)[1]], -obs_data.noise_vel/1000, obs_data.noise_vel/1000, color='darkgray', alpha=0.2)
+    ax6.fill_between([second_time, valueRange(obs_data.time_lag)[1]], -obs_data.noise_vel*2/1000, obs_data.noise_vel*2/1000, color='lightgray', alpha=0.2)
+    ax6.plot([second_time, valueRange(obs_data.time_lag)[1]], [0, 0], color='lightgray')
     ax6.set_xlabel('Time [s]')
     ax6.set_ylabel('Res.Vel [km/s]')
     ax6.grid(True, linestyle='--', color='lightgray')
@@ -587,9 +627,9 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
     ax3.set_ylim(ylim_lag)
 
     # Plot 7: Res.Vel vs. Time
-    ax7.fill_between([np.min(obs_data.time_lag), np.max(obs_data.time_lag)], -obs_data.noise_lag, obs_data.noise_lag, color='darkgray', alpha=0.2)
-    ax7.fill_between([np.min(obs_data.time_lag), np.max(obs_data.time_lag)], -obs_data.noise_lag*2, obs_data.noise_lag*2, color='lightgray', alpha=0.2)
-    ax7.plot([np.min(obs_data.time_lag), np.max(obs_data.time_lag)], [0, 0], color='lightgray')
+    ax7.fill_between(valueRange(obs_data.time_lag), -obs_data.noise_lag, obs_data.noise_lag, color='darkgray', alpha=0.2)
+    ax7.fill_between(valueRange(obs_data.time_lag), -obs_data.noise_lag*2, obs_data.noise_lag*2, color='lightgray', alpha=0.2)
+    ax7.plot(valueRange(obs_data.time_lag), [0, 0], color='lightgray')
     ax7.set_xlabel('Time [s]')
     ax7.set_ylabel('Res.Lag [m]')
     ax7.grid(True, linestyle='--', color='lightgray')
@@ -639,7 +679,7 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
 
 
         # find the obs_data.leading_frag_height_arr index is close to np.max(obs_data.height_lum) wihouth nan
-        index = np.argmin(np.abs(obs_data.leading_frag_height_arr[~np.isnan(obs_data.leading_frag_height_arr)]-np.max(obs_data.height_lag)))
+        index = np.argmin(np.abs(obs_data.leading_frag_height_arr[~np.isnan(obs_data.leading_frag_height_arr)]-lagReferenceHeight(obs_data)))
         # plot velocity_arr vs leading_frag_time_arr
         ax2.plot(obs_data.time_arr-obs_data.time_arr[index], \
                  obs_data.leading_frag_vel_arr/1000, '--', color='black', linewidth=0.5, label='No Noise', zorder=2)
@@ -729,7 +769,7 @@ def plotSimVsObsResiduals(obs_data, sim_data=None, output_folder='', file_name='
                     color=station_colors[station], label=station)
 
         # find the obs_data.leading_frag_height_arr index is close to np.max(obs_data.height_lum) wihouth nan
-        index = np.argmin(np.abs(sim_data.leading_frag_height_arr[~np.isnan(sim_data.leading_frag_height_arr)]-np.max(obs_data.height_lag)))
+        index = np.argmin(np.abs(sim_data.leading_frag_height_arr[~np.isnan(sim_data.leading_frag_height_arr)]-lagReferenceHeight(obs_data)))
         # plot velocity_arr vs leading_frag_time_arr
         ax2.plot(sim_data.time_arr-sim_data.time_arr[index], sim_data.leading_frag_vel_arr/1000, color=color_sim, label=label_sim)
         ax2.legend()
@@ -819,7 +859,7 @@ def _apply_log_flags_to_sample(sample, variables, flags_dict):
 def _compute_sim_lag(sim, obs_data):
     """
     Compute lag exactly as in your snippet:
-        index = argmin |h - np.max(obs_data.height_lag)|
+        index = argmin |h - lagReferenceHeight(obs_data)|
         lag = (L - L[index]) - obs_data.v_init*(t - t[index])
         lag -= lag[index]
     Uses the closest *valid* height index (maps back to full array index).
@@ -828,12 +868,7 @@ def _compute_sim_lag(sim, obs_data):
     t = np.asarray(sim.time_arr)
     L = np.asarray(sim.leading_frag_length_arr)
 
-    # Fallback if no height_lag in obs_data
-    height_lag = getattr(obs_data, 'height_lag', None)
-    if height_lag is None or len(height_lag) == 0:
-        ref_h = np.asarray(getattr(obs_data, 'height_lum', [np.nan]))[0]
-    else:
-        ref_h = np.nanmax(np.asarray(height_lag))
+    ref_h = lagReferenceHeight(obs_data)
 
     valid = ~np.isnan(h)
     if not np.any(valid):
@@ -1261,7 +1296,7 @@ def posteriorBandsVsHeightParallel(
         samples_eq = samples_eq[idx_keep]
 
     H_l = len(obs_data.height_lum)
-    H_v = len(obs_data.height_lag) if hasattr(obs_data, 'height_lag') and len(obs_data.height_lag) > 0 else len(obs_data.height_lum)
+    H_v = len(obs_data.height_lag)
     S = samples_eq.shape[0]
 
     lum_samples = np.full((S, H_l), np.nan)
@@ -1270,8 +1305,7 @@ def posteriorBandsVsHeightParallel(
     lag_samples = np.full((S, H_v), np.nan)
     const_backups = [None]*S  # to store const backups if needed
 
-    align_height = np.max(obs_data.height_lag) if hasattr(obs_data, 'height_lag') and len(obs_data.height_lag) > 0 \
-                   else np.max(obs_data.height_lum)
+    align_height = lagReferenceHeight(obs_data)
 
     if n_workers is None:
         n_workers = max(1, (os.cpu_count() or 2) - 1)
@@ -1740,8 +1774,8 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
     ax_mag.invert_xaxis()
     ax_mag.grid(True, linestyle='--', color='lightgray')
 
-    ax_mag_res.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -obs_data.noise_mag, obs_data.noise_mag, color='darkgray', alpha=0.2)
-    ax_mag_res.fill_betweenx([np.min(obs_data.height_lum)/1000,np.max(obs_data.height_lum)/1000], -2*obs_data.noise_mag, 2*obs_data.noise_mag, color='lightgray', alpha=0.2)
+    ax_mag_res.fill_betweenx(valueRange(obs_data.height_lum)/1000, -obs_data.noise_mag, obs_data.noise_mag, color='darkgray', alpha=0.2)
+    ax_mag_res.fill_betweenx(valueRange(obs_data.height_lum)/1000, -2*obs_data.noise_mag, 2*obs_data.noise_mag, color='lightgray', alpha=0.2)
     ax_mag_res.plot([0, 0], ax_mag.get_ylim(), color='lightgray')
     ax_mag_res.set_xlabel("Res. Mag")
     ax_mag_res.grid(True, linestyle='--', color='lightgray')
@@ -1757,8 +1791,8 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
     ax_vel.set_xlabel("Velocity [km/s]")
     ax_vel.grid(True, linestyle='--', color='lightgray')
 
-    ax_vel_res.fill_betweenx([np.min(obs_data.height_lag)/1000,np.max(obs_data.height_lag)/1000], -obs_data.noise_vel/1000, obs_data.noise_vel/1000, color='darkgray', alpha=0.2)
-    ax_vel_res.fill_betweenx([np.min(obs_data.height_lag)/1000,np.max(obs_data.height_lag)/1000], -2*obs_data.noise_vel/1000, 2*obs_data.noise_vel/1000, color='lightgray', alpha=0.2)
+    ax_vel_res.fill_betweenx(valueRange(obs_data.height_lag)/1000, -obs_data.noise_vel/1000, obs_data.noise_vel/1000, color='darkgray', alpha=0.2)
+    ax_vel_res.fill_betweenx(valueRange(obs_data.height_lag)/1000, -2*obs_data.noise_vel/1000, 2*obs_data.noise_vel/1000, color='lightgray', alpha=0.2)
     ax_vel_res.plot([0, 0], ax_vel.get_ylim(), color='lightgray')
     ax_vel_res.set_xlabel("Res. Vel")
     ax_vel_res.grid(True, linestyle='--', color='lightgray')
@@ -1774,8 +1808,8 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
     ax_lag.set_xlabel("Lag [m]")
     ax_lag.grid(True, linestyle='--', color='lightgray')
 
-    ax_lag_res.fill_betweenx([np.min(obs_data.height_lag)/1000,np.max(obs_data.height_lag)/1000], -obs_data.noise_lag, obs_data.noise_lag, color='darkgray', alpha=0.2)
-    ax_lag_res.fill_betweenx([np.min(obs_data.height_lag)/1000,np.max(obs_data.height_lag)/1000], -2*obs_data.noise_lag, 2*obs_data.noise_lag, color='lightgray', alpha=0.2)
+    ax_lag_res.fill_betweenx(valueRange(obs_data.height_lag)/1000, -obs_data.noise_lag, obs_data.noise_lag, color='darkgray', alpha=0.2)
+    ax_lag_res.fill_betweenx(valueRange(obs_data.height_lag)/1000, -2*obs_data.noise_lag, 2*obs_data.noise_lag, color='lightgray', alpha=0.2)
     ax_lag_res.plot([0, 0], ax_lag.get_ylim(), color='lightgray')
     ax_lag_res.set_xlabel("Res. Lag")
     ax_lag_res.grid(True, linestyle='--', color='lightgray')
@@ -1810,7 +1844,7 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
         ax_mag.plot(sim_data.abs_magnitude, sim_data.leading_frag_height_arr/1000, color=color_sim)
         ax_vel.plot(sim_data.leading_frag_vel_arr/1000, sim_data.leading_frag_height_arr/1000, color=color_sim)
 
-        index = np.argmin(np.abs(sim_data.leading_frag_height_arr[~np.isnan(sim_data.leading_frag_height_arr)]-np.max(obs_data.height_lag)))
+        index = np.argmin(np.abs(sim_data.leading_frag_height_arr[~np.isnan(sim_data.leading_frag_height_arr)]-lagReferenceHeight(obs_data)))
         # plot lag_arr vs leading_frag_time_arr without nan values
         sim_lag = (sim_data.leading_frag_length_arr-sim_data.leading_frag_length_arr[index])\
               - ((obs_data.v_init)*(sim_data.time_arr-sim_data.time_arr[index]))
@@ -2016,7 +2050,7 @@ def plotSimulatedLuminousEfficiency(obs_data, sim_data, output_folder, file_name
         bright = sim_data.luminosity_arr > 0.01*np.nanmax(sim_data.luminosity_arr)
         heights = sim_data.leading_frag_height_arr[bright]
     else:
-        heights = obs_data.height_lum
+        heights = obs_data.height_lum if len(obs_data.height_lum) else obs_data.height_lag
 
     fig, ax = plt.subplots(figsize=(6, 6))
 
@@ -2030,7 +2064,8 @@ def plotSimulatedLuminousEfficiency(obs_data, sim_data, output_folder, file_name
 
 
 
-def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False):
+def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False, \
+    n_band_samples=None):
     """ Plot the dynesty results (trace plots, corner plots) and save them.
     
     Arguments:
@@ -2045,6 +2080,9 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         log_file: [str] Path to log file. '' by default.
         cores: [int] Number of cores (unused in this function but kept for signature compatibility). None by default.
         save_backup: [bool] Flag to save backup json files. False by default.
+        n_band_samples: [int] Largest number of samples which are simulated again for the uncertainty bands
+            and the density weighted by the mass. They are drawn in proportion to their weights. None by
+            default, which uses all samples. The table of the parameters always uses all of them.
 
     Return:
         None
@@ -2357,7 +2395,12 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
         v_init_ground = obs_data.v_init
         radiated_energy = trapezoid(obs_data.luminosity, x=obs_data.time_lum)
     else:
-        v_init_ground = obs_data.velocities[0] - getattr(obs_data, 'v_rotation', 0.0)
+
+        # Take the initial speed of the manual fit if there is no speed at the first point
+        v_init_ground = obs_data.velocities[0] if len(obs_data.velocities) else np.nan
+        if not np.isfinite(v_init_ground):
+            v_init_ground = obs_data.v_init
+        v_init_ground = v_init_ground - getattr(obs_data, 'v_rotation', 0.0)
 
         # Skip the points without a magnitude, where the noise made the light negative
         magnitudes = np.array(obs_data.absolute_magnitudes)
@@ -2753,7 +2796,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
                 fixed_values=fixed_values,
                 output_folder=output_folder,
                 file_name=f'{file_name}',
-                nsamples=None,  # use all samples
+                nsamples=n_band_samples,
                 n_workers=cores,
             )
 

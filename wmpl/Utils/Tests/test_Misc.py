@@ -6,7 +6,7 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
-from wmpl.Utils.Misc import precisionText, spreadText, valueText
+from wmpl.Utils.Misc import precisionText, rangeTexts, spreadText, valueText
 
 
 
@@ -45,3 +45,21 @@ def testPrecisionTextKeepsSmallValues():
     assert precisionText(3.2e-4, "{:.3f}") == "0.00032"
     assert precisionText(0.1645, "{:.1f}") == "0.1645"
     assert precisionText(-0.0123456789, "{:.2f}") == "-0.0123457"
+
+
+
+def testRangeTextsShowTheWidthOfTheRange():
+    """ The values are given in their format, with more digits if the range is too narrow for it. """
+
+    assert rangeTexts([30.0, 29.5, 30.6], "{:.3f}") == ["30.000", "29.500", "30.600"]
+    assert rangeTexts([13.8801, 13.8795, 13.8812], "{:.3f}") == ["13.8801", "13.8795", "13.8812"]
+    assert rangeTexts([2.0123e-5, 2.0101e-5, 2.0149e-5], "{:.2e}") == ["2.0123e-05", "2.0101e-05", \
+        "2.0149e-05"]
+
+    # A small value keeps two significant digits next to a large one
+    assert rangeTexts([0.0015, 0.0001, 0.00002, 0.0123], "{:.4f}") == ["0.0015", "0.0001", "2e-05", "0.0123"]
+    assert rangeTexts([0.0, 0.00012, 0.0123], "{:.4f}") == ["0.0000", "0.00012", "0.0123"]
+
+    # Equal values keep the format, and the number of digits is limited
+    assert rangeTexts([5.0, 5.0], "{:.1f}") == ["5.0", "5.0"]
+    assert rangeTexts([5.0, 5.0 + 1e-12], "{:.1f}", max_digits=4) == ["5.0000", "5.0000"]

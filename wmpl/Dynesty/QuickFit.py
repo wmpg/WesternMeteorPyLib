@@ -131,8 +131,9 @@ class FitStopped(Exception):
 
 class QuickFitResult(object):
     def __init__(self, status, message, values, start, best, n_sims, limits, at_limit, improved, problem, \
-        lowered):
-        """ Result of a quick fit, or of its progress so far.
+        lowered, posterior=None, repeats_prior=()):
+        """ Result of a quick fit, or of its progress so far. The result of a nested sampling run has the
+            same form, see wmpl.Dynesty.FitRun.loadRunResult.
 
         Arguments:
             status: [str] One of:
@@ -156,6 +157,12 @@ class QuickFitResult(object):
                 if no settings were lowered.
             lowered: [dict] Values of h_kill (m) and v_kill (m/s) in the manual fit and in the simulations of
                 the fit, only of the ones which were lowered.
+
+        Keyword arguments:
+            posterior: [dict] Median and the lower and the upper limit of the 95% range of every parameter,
+                as a tuple by its name. None by default, as the quick fit does not find them.
+            repeats_prior: [list of str] Parameters whose range is about as wide as the one of their prior.
+                Empty by default.
         """
 
         self.status = status
@@ -167,6 +174,8 @@ class QuickFitResult(object):
         self.improved = improved
         self.problem = problem
         self.lowered = lowered
+        self.posterior = posterior
+        self.repeats_prior = repeats_prior
 
         # Log-likelihood and RMS of the light curve (mag) and the lag (m), which are -np.inf and None if the
         #   simulation cannot be compared with all points
@@ -887,12 +896,7 @@ class QuickFitRun(object):
         self.problem = self.given_problem
         self.lowered = lowered
         if lowered:
-            settings = {name: value for name, (_, value) in lowered.items()}
-            self.problem = copy.copy(self.given_problem)
-            self.problem.obs = copy.copy(self.given_problem.obs)
-            self.problem.fixed_values = dict(self.given_problem.fixed_values, **settings)
-            for name, value in settings.items():
-                setattr(self.problem.obs, name, value)
+            self.problem = self.given_problem.lowerKill(lowered)
 
         # Keep the last best values if the fit ends during these simulations
         self.samples = {}
@@ -934,6 +938,24 @@ class QuickFitRun(object):
 
 
 
+    def simulateStart(self):
+        """ Simulate the start values, with a lower h_kill and v_kill if the given ones are too high.
+
+        Return:
+            [FitSample object] The sample. It cannot be compared with the observations if the simulation does
+                not cover all points.
+        """
+
+        sample = self.adjustKill(self.simulate([self.start_position])[0])
+
+        # Do not let the settings end the longer simulations for which is searched
+        if not np.isfinite(sample.log_likelihood):
+            sample = self.changeKill(lowerKillSettings(self.given_problem, self.problem, None), sample)
+
+        return sample
+
+
+
     def fit(self):
         """ Fit the parameters. The best values are kept in the best sample.
 
@@ -942,11 +964,7 @@ class QuickFitRun(object):
         """
 
         self.message = "Simulating the manual fit"
-        sample = self.adjustKill(self.simulate([self.start_position])[0])
-
-        # Do not let the settings end the longer simulations for which is searched
-        if not np.isfinite(sample.log_likelihood):
-            sample = self.changeKill(lowerKillSettings(self.given_problem, self.problem, None), sample)
+        sample = self.simulateStart()
 
         if not np.isfinite(sample.log_likelihood):
             sample = self.coverObservations(sample)
@@ -1047,6 +1065,22 @@ def loweredSettings(lowered):
 
     return " and ".join(["{:s} from {:.1f} to {:.1f} {:s}".format(name, value/1000, value_lower/1000, \
         units[name]) for name, (value, value_lower) in lowered.items()])
+
+
+
+def loweredNote(name, lowered):
+    """ Say that settings were lowered.
+
+    Arguments:
+        name: [str] What has lowered them, i.e. fit or run.
+        lowered: [dict] See QuickFitResult.
+
+    Return:
+        [str] The note.
+    """
+
+    return "The {:s} has lowered {:s}, as the simulation would end above the last point or close to " \
+        "it.".format(name, loweredSettings(lowered))
 
 
 
@@ -1202,8 +1236,7 @@ def quickFit(problem, pool=None, callback=None, stop_event=None, max_sims=MAX_SI
                 "change.".format(len(run.names))
 
     if run.lowered:
-        message += " The fit has lowered {:s}, as the simulation would end above the last point or close " \
-            "to it.".format(loweredSettings(run.lowered))
+        message += " {:s}".format(loweredNote("fit", run.lowered))
         if not run.result(status).improved:
             message += " Change this also in the manual fit."
 

@@ -996,6 +996,32 @@ def stopProcess(proc, timeout=30.0):
 
 
 
+def startIndependentProcess(args, output_path, env=None):
+    """ Start a process which goes on when this program or its terminal is closed, and which does not receive
+        CTRL-C from them.
+
+    Arguments:
+        args: [list of str] Program and its arguments.
+        output_path: [str] Path to the file to which everything printed by the process is added.
+
+    Keyword arguments:
+        env: [dict] Environment variables which are different in the process. None by default.
+
+    Return:
+        [Popen object] The process.
+    """
+
+    # Start a new group of processes, on Windows with a hidden console which is shared with the workers
+    options = {'start_new_session': True}
+    if sys.platform == 'win32':
+        options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+
+    with open(output_path, 'a') as f:
+        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, \
+            env=dict(os.environ, **(env or {})), **options)
+
+
+
 class LogStream(object):
     def __init__(self, logger, level=logging.INFO):
         """ A file-like object which writes each line given to it to a logger, so the printed progress of a

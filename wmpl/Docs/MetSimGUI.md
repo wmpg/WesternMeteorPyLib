@@ -23,6 +23,8 @@ computes is explained in [the MetSim ablation model](MetSim.md).
   - [Loading a saved fit](#loading-a-saved-fit)
 - [Saved files](#saved-files)
 - [From the manual fit to the uncertainties](#from-the-manual-fit-to-the-uncertainties)
+  - [Starting a run from the fit window](#starting-a-run-from-the-fit-window)
+  - [Starting a run from the command line](#starting-a-run-from-the-command-line)
 
 ---
 
@@ -141,7 +143,8 @@ As the file is run as Python code, only open files you trust.
    The erosion and the fragmentation happen exactly at the given heights, so also small changes of a height
    change the simulation.
 4. Click `Fit window` when the simulation is close to the observations. The window finds the best values of the
-   parameters you choose, see [below](#fitting-parameters-in-the-fit-window). It gives no uncertainties.
+   parameters you choose, see [below](#fitting-parameters-in-the-fit-window). It can also start a long run
+   which finds their [uncertainties](#starting-a-run-from-the-fit-window).
 5. `Auto fit refinement` is the older fit of all parameters at the same time.
 
 ### Fitting parameters in the fit window
@@ -153,7 +156,7 @@ how it works and how well. You can use the GUI while a fit is running.
 ![Fit window after a fit, with the result in the plots](figures/MetSimGUI_fit_window.png)
 
 *The Winchcombe fireball, starting from a rough fit with a too low mass and one fragment released too high (grey).
-The magenta lines are the result after 63 simulations (44 s), which was not accepted yet. The mass of 12.6 kg is close
+The magenta lines are the result after 63 simulations, which was not accepted yet. The mass of 12.6 kg is close
 to the 12.5 kg of the careful manual fit.*
 
 1. **Simulate a rough fit by hand**, and leave out bad stations with `Stations`.
@@ -317,13 +320,108 @@ python -m wmpl.Dynesty.QuickFit 20240313_080411_trajectory.pickle --metsim_json 
     --lc light_curve.csv --fit_params m_init,v_init
 ```
 
-A fit gives one solution, but not how well the parameters are known. Start a
-[nested-sampling fit](../Dynesty/README.md#step-by-step-from-a-manual-fit-to-the-uncertainties) from the saved
-JSON file:
+A fit gives one solution, but not how well the parameters are known. The
+[nested sampling](../Dynesty/README.md) (Nautilus) simulates the meteor with tens of thousands of different values and
+finds the range of every parameter which agrees with the observations. It takes minutes to many hours, and it can be
+started from the fit window or from the command line.
+
+### Starting a run from the fit window
+
+![Fit window with the result of a run](figures/MetSimGUI_run.png)
+
+*The Winchcombe fireball, with a run of the mass, the speed and the height of one fragment, which was started from the
+manual fit. It needed 21 900 simulations with 150 live points, which took 20 minutes with 4 processes and a time step of
+0.02 s, and 3 minutes for the plots. **The ranges are only a demonstration**, as they are for few live points and with
+all other parameters fixed.*
+
+1. **Install the packages** once with `pip install --upgrade nautilus-sampler h5py dynesty`. The rest of the GUI
+   works without them. If a package is missing or too old, the button gives the command for it.
+2. **Improve the manual fit first** with the [quick fit](#fitting-parameters-in-the-fit-window), and click `Accept`.
+   The run starts from the solution in the GUI.
+3. **Tick the parameters** whose uncertainties you want to know, e.g. the mass and the speed, or one fragment with
+   `This fragment only`. All others stay fixed at the values in the GUI.
+4. **Check `Lowest` and `Highest`.** The run only tries values between them, and all of them are equally probable at
+   the start, on a logarithmic scale for most parameters, e.g. the mass. The speed and the zenith angle are different
+   if you do not type their limits: the values close to the manual fit are more probable, with a normal distribution
+   of 500 m/s and 0.6 deg. The table shows +/-3 sigma of it, which are not strict limits.
+5. **Choose the number of processes and click `Start a run`.** The run has the same data as a quick fit: the chosen
+   stations, the light curve, the lag or both, the heights and the frame rates.
+6. **Follow the run in the lines below the button**, which are updated every few seconds. They also say what the run
+   fits: the stations, the light curve or the lag, the heights, the live points, and the frame rates and ranges you
+   typed. **You can go on with the GUI, start another run or close the GUI, as the run is a separate program.** It is
+   shown again when you open the fit window of the same event. The list has the start time and the parameters of all
+   runs of the event.
+   `Stop` saves the run and ends it, and `Resume` goes on from there, also with another number of processes or after
+   the computer was turned off.
+7. **Click `Show the result`** when the run has finished. The table shows the best value, the median and the 95%
+   range of every parameter, and the magenta line in the plots of the GUI is the best solution. Hold the mouse over a
+   range to see what the run allowed. `Accept` and `Revert` work as for a quick fit. The medians and the ranges belong
+   to this solution and the fitted points, so they are hidden when you simulate another solution or leave out a
+   station, and shown again when you go back.
+
+**What you should know:**
+
+- **The time** is the number of simulations times the time of one simulation, divided by the number of processes. One
+  simulation takes a few milliseconds for a faint meteor and up to a few seconds for a fireball with many fragments,
+  and its time is written in the terminal after `Run simulation`. A larger time step makes it faster. The final plots
+  take more time, which is given separately, but the result can be shown before they are finished.
+- **The bands in the final plots are made from 2000 solutions** of the run, which are chosen at random in proportion to
+  their probability. The edges of the 3 sigma band are therefore only approximate. The values in the window and in the
+  table of the results are computed from all solutions.
+- **Use fewer `Live points`, e.g. 300, for a first look**, and 2000 for the final result. The mass and the speed of a
+  simulated meteor needed 23 000 simulations with 300 live points and 79 000 with 2000, and the ranges were the same.
+  With more parameters there can be other groups of good solutions, which a run with few live points can miss.
+- **The ranges do not include the errors of the fixed parameters**, such as the luminous efficiency or the heights of
+  the other fragments, or the error of the model itself. If the best solution does not follow the points, the ranges
+  mean nothing.
+- **A range with `(prior)` is not a measurement.** It is about as wide as 95% of the values which were allowed before
+  the fit, so the observations say little or nothing about this parameter. This happens e.g. for the speed and the
+  zenith angle if only the light curve is fitted.
+- **A red range reaches `Lowest` or `Highest`.** The observations do not limit the parameter there. Use a wider range,
+  or accept that they cannot tell its value.
+- The noise of the light curve and of the lag is always fitted, too. It is only given in the files of the run.
+- **The run is not started** if it would not simulate exactly the solution in the GUI, or if this solution does not
+  cover all points. You are asked first if a run with the same parameters, ranges and points is still running.
+- **`h_kill` and `v_kill` are lowered for the run** if they end the simulation too close to the last point, as in a
+  quick fit. The message gives the new values, and `Accept` takes them into the GUI together with the best solution.
+- If you change the GUI after the start of a run, the run is not affected. `Show the result` names the values, points
+  and stations which are different now, and `Accept` asks first, as the ranges are only valid for what was fitted.
+- A run whose process has ended without a reason, e.g. as the computer was turned off, is shown as stopped. If a run
+  has failed, e.g. as the disk was full, the last line of the error is shown, and all of it is in `run_output.txt`.
+  Click `Resume` when the reason is gone. If the checkpoint is damaged, the run goes on from its copy, which is usually
+  not more than 10 minutes older.
+
+**The files** are in a new folder next to the trajectory, e.g. `20210228_215416_nautilus_1`. The next run of the event
+gets the next number, and no run is ever overwritten. Delete the folder of a run which you do not need any more.
+
+| File | Content |
+|---|---|
+| `command.txt` | The command which starts, resumes or plots this run without the GUI. |
+| `*_fit_problem.json` | Everything the run needs: the points, the ranges, the fixed values and the settings of the simulation. Copy it to another computer to run it there. |
+| `*_manual_fit.json` | The solution in the GUI from which the run was started, which can be opened with `--load`. |
+| `run_status.json`, `run_output.txt` | The state of the run with the values in the table of the GUI, and everything it has printed. |
+| `*_nautilus.h5` and the files which begin with its name | The checkpoint from which the run is resumed, and `*_nautilus.h5.copy`, an earlier copy of it which is deleted when the run has finished. |
+| `*.prior`, `*.extraprior` | The ranges in the form of the [prior files](../Dynesty/README.md#the-prior-file). |
+| all others | The usual [plots and tables](../Dynesty/README.md#output-description) of the nested sampling. The speed and the zenith angle in them are the ones before the effect of the rotation of the Earth, so they differ from the ones in the GUI, which are relative to the ground. |
+
+To repeat the same run by hand, add another output folder to the command in `command.txt`:
+
+```
+python -m wmpl.Dynesty.DynestyMetSim 20210228_215416_nautilus_1/20210228_215416_fit_problem.json --fit_problem \
+    --cores 8 --nlive 2000 --output_dir repeated_run
+```
+
+USG/CNEOS light curves cannot be run from the window. Use the command line with the option `--usg`.
+
+### Starting a run from the command line
+
+A run can also be made from a fit which was saved with `Save fit parameters`. This has more options, such as the
+measured wake or the mass of a recovered meteorite, see the
+[guide of the nested sampling](../Dynesty/README.md#step-by-step-from-a-manual-fit-to-the-uncertainties):
 
 ```
 python -m wmpl.Dynesty.DynestyMetSim 20240313_080411_trajectory.pickle --output_dir results \
     --metsim_json 20240313_080411_sim_fit.json --lc light_curve.csv --fit_params m_init,v_init,sigma
 ```
 
-Its results are saved as JSON files too, which can be opened in the GUI with `--load`.
+The results of all runs are saved as JSON files too, which can be opened in the GUI with `--load`.

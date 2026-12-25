@@ -144,3 +144,34 @@ def precisionText(value, value_format, rel_error=0.01, sig_digits=6):
         text = "{:.{:d}g}".format(value, sig_digits)
 
     return text
+
+
+
+def rangeTexts(values, value_format, max_digits=8):
+    """ Values in the same format, with more digits if their range would have less than two significant ones,
+        e.g. "13.8801" and "13.8812" instead of "13.880" and "13.881" for "{:.3f}". A value which would still
+        be rounded by more than 5% is given with two significant digits.
+
+    Arguments:
+        values: [list of float] The values, e.g. the median and the limits of its range.
+        value_format: [str] The format, which has to be "{:.Nf}" or "{:.Ne}" with a number N.
+
+    Keyword arguments:
+        max_digits: [int] The largest number of digits after the point. 8 by default.
+
+    Return:
+        [list of str] The texts.
+    """
+
+    n_digits, kind = int(value_format[3:-2]), value_format[-2]
+
+    # Compute the digits which the range needs, counted from the first digit if there is an exponent
+    width = max(values) - min(values)
+    if width > 0:
+        n_needed = 1 - int(np.floor(np.log10(width)))
+        if kind == 'e':
+            n_needed += int(np.floor(np.log10(np.max(np.abs(values)))))
+        n_digits = max(n_digits, min(n_needed, max_digits))
+
+    return [precisionText(value, "{{:.{:d}{:s}}}".format(n_digits, kind), rel_error=0.05, sig_digits=2) \
+        for value in values]

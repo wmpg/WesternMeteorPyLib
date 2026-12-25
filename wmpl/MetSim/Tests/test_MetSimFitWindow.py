@@ -359,7 +359,7 @@ def testOptions(fitWindow):
     assert window.station_table.item(0, 2).text() == "not used"
     assert window.station_table.item(0, 4).text() == ""
     runFit(window)
-    assert [points.key() for points in window.start_points[0]] == keys[1:]
+    assert set(window.start_problem.obs.stations_lum) == set([key[1] for key in keys[1:]])
     assert window.fit_result.rms_lag is None
 
 
@@ -614,7 +614,7 @@ def testChangesDuringTheFit(fitWindow, monkeypatch, change):
     elif change == 'stations':
         gui.fit_stations_off.add(('len', ) + lengths[0].key())
         gui.fitStationsChanged()
-        expected = "Changed: Stations of the lag."
+        expected = "Changed: Stations of the lag (fitted: XX0001, XX0002)."
     elif change == 'points':
         light_curve = light_curves[1]
         light_curves[1] = type(light_curve)(light_curve.station_id, light_curve.source, \
