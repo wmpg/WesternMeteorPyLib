@@ -145,6 +145,25 @@ def priorRange(value, value_range):
 
 
 
+def isInRange(value, range_min, range_max):
+    """ Check if a value is in a range. A value at one of the limits can be outside of it by the rounding of
+        its logarithm.
+
+    Arguments:
+        value: [float] The value.
+        range_min: [float] Lowest value.
+        range_max: [float] Highest value.
+
+    Return:
+        [bool] True if it is in the range.
+    """
+
+    margin = 1e-9*(range_max - range_min)
+
+    return range_min - margin <= value <= range_max + margin
+
+
+
 def chosenRange(name, value, limits, value_range):
     """ Check the range which was chosen for a parameter.
 
@@ -164,7 +183,7 @@ def chosenRange(name, value, limits, value_range):
         raise FitPriorsError("The range of {:s} from {:g} to {:g} is empty".format(name, range_min, \
             range_max))
 
-    if not (range_min <= value <= range_max):
+    if not isInRange(value, range_min, range_max):
         raise FitPriorsError("The range of {:s} from {:g} to {:g} does not include its value {:g}".format( \
             name, range_min, range_max, value))
 

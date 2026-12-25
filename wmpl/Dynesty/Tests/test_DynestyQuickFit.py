@@ -310,7 +310,7 @@ def testStartWhichDoesNotCoverAllPoints():
     """
 
     # The mass is too small to reach the last points
-    problem = faintProblem(dict(m_init=2e-6), ranges={'m_init': (1e-6, 1e-4)})
+    problem = faintProblem(dict(m_init=5e-7), ranges={'m_init': (1e-7, 1e-4)})
     assert problem.residuals() is None
     result = quickFit(problem)
     truth = compareWithObservations(problem, {'m_init': FAINT['m_init'], 'v_init': FAINT['v_init']})
@@ -320,23 +320,16 @@ def testStartWhichDoesNotCoverAllPoints():
     assert result.log_likelihood >= truth['log_likelihood']
     assert "km above the lowest point" in result.message
 
-    # The simulation is ended by h_kill, or it starts below the first point
-    for start, reason, max_sims in ((dict(h_kill=90000.0), "because of h_kill", 1), \
-        (dict(h_init=95000.0), "starts at", 50)):
+    # Only the small mass is slow at the end
+    assert (result.lowered, result.problem) == ({}, problem)
 
-        problem = faintProblem(start)
-        result = quickFit(problem)
-        assert (result.status, result.improved) == ('no start', False)
-        assert reason in result.message
-        assert result.values == problem.start_values
-        assert result.log_likelihood == result.start_log_likelihood == -np.inf
-        assert result.n_sims <= max_sims
-
-    # The simulation is ended by v_kill
-    problem = simulatedProblem(FAINT, dict(v_kill=29000.0), ['m_init'], ranges={'m_init': (1.9e-5, 2.1e-5)})
+    # The simulation starts below the first point
+    problem = faintProblem(dict(h_init=95000.0))
     result = quickFit(problem)
-    assert (result.status, result.values) == ('no start', problem.start_values)
-    assert "because of v_kill" in result.message
+    assert (result.status, result.improved, result.values) == ('no start', False, problem.start_values)
+    assert "starts at" in result.message
+    assert result.log_likelihood == result.start_log_likelihood == -np.inf
+    assert result.n_sims <= 50
 
     # An Earth grazer rises again from its lowest point at about 95 km
     r_earth = Constants().r_earth
@@ -347,31 +340,82 @@ def testStartWhichDoesNotCoverAllPoints():
 
 
 
-def testKillSpeedDoesNotChangeTheFit():
-    """ Check that a good manual fit is not made worse to get a simulation above v_kill at the last point, and
-        that a fit which is held back by v_kill says so.
+def testKillSettingsAreLowered():
+    """ Check that h_kill and v_kill are lowered if they end the simulation above the last points or close to
+        them, as the mass and the speed would otherwise be changed to get around them.
     """
 
-    # The manual fit has the true values, but is slower than v_kill at the last point
-    problem = faintProblem(dict(v_kill=23000.0))
-    assert problem.residuals() is None
-    result = quickFit(problem)
-    assert (result.status, result.improved, result.values) == ('no start', False, problem.start_values)
-    assert "because of v_kill" in result.message
-    assert "Lower v_kill to 1.0 km/s and fit again." in result.message
+    # The manual fit has the true mass and speed, or a mass which is large enough to reach the last point
+    for start, name in ((dict(v_kill=23000.0), 'v_kill'), (dict(m_init=2.6e-5, v_kill=23000.0), 'v_kill'), \
+        (dict(h_kill=90000.0), 'h_kill')):
 
-    # The larger mass is fast enough at the last point, but the most likely one is not
-    start = dict(m_init=2.6e-5, v_kill=23000.0)
-    result = quickFit(faintProblem(start))
-    assert (result.status, result.improved) == ('finished', True)
-    assert "More likely values were not used" in result.message
-    assert "Lower v_kill to 1.0 km/s and fit again." in result.message
+        problem = faintProblem(start)
+        value = getattr(problem.obs, name)
+        result = quickFit(problem)
 
-    # Follow the advice
-    result_lower = quickFit(faintProblem(dict(start, v_kill=1000.0)))
-    assert result_lower.log_likelihood > result.log_likelihood + 10
-    assert result_lower.values['m_init'] == pytest.approx(FAINT['m_init'], rel=0.03)
-    assert "v_kill" not in result_lower.message
+        # The result is the one with a low value
+        problem_low = faintProblem(dict(start, **{name: dict(v_kill=1000.0, h_kill=60000.0)[name]}))
+        result_low = quickFit(problem_low)
+        assert result.status == result_low.status == 'finished'
+        assert result.log_likelihood == pytest.approx(result_low.log_likelihood, abs=0.1)
+        assert result.values['m_init'] == pytest.approx(FAINT['m_init'], rel=0.03)
+
+        # The settings are part of the result, and the given problem is not changed
+        assert list(result.lowered) == [name]
+        assert result.lowered[name][0] == value > result.lowered[name][1]
+        assert "has lowered {:s} from".format(name) in result.message
+        assert getattr(problem.obs, name) == value
+        const = result.problem.fittedConstants(result.values, makeConstants(FAINT))
+        assert getattr(const, name) == result.lowered[name][1]
+        assert result.lowered.keys().isdisjoint(result_low.lowered)
+        assert result_low.problem is problem_low
+
+    # A meteor which is fast at the last point keeps its settings
+    result = quickFit(faintProblem(dict(FAINT_START, v_kill=9000.0)))
+    assert (result.lowered, result.improved) == ({}, True)
+
+    # The meteor is only slow at the last point with the best values
+    start = dict(m_init=20.0, v_init=18000.0, v_kill=2500.0)
+    result = quickFit(simulatedProblem(FIREBALL, start, ['m_init', 'v_init'], faintest_magnitude=-1.0))
+    assert result.lowered == {'v_kill': (2500.0, 1000.0)}
+    assert result.values['m_init'] == pytest.approx(FIREBALL['m_init'], rel=0.03)
+
+
+
+def testStopWhileTheSettingsAreLowered():
+    """ Check that the result belongs to the settings which it names if the fit ends at any simulation. """
+
+    start = dict(m_init=20.0, v_init=18000.0, v_kill=2500.0)
+    problem = simulatedProblem(FIREBALL, start, ['m_init', 'v_init'], faintest_magnitude=-1.0)
+    n_sims = quickFit(problem).n_sims
+
+    for max_sims in range(1, n_sims + 1):
+        result = quickFit(problem, max_sims=max_sims)
+        assert result.n_sims <= max_sims
+        assert (result.problem is problem) == (not result.lowered)
+        assert result.log_likelihood == result.problem.logLikelihood(result.values)
+
+
+
+def testFitGoesOnFromALimit():
+    """ Check that a result which is at a chosen limit can be the start of a fit with the same limits. """
+
+    # The logarithm of some limits is rounded so that the value is outside of them
+    for sigma_min in (0.025e-6, 0.026e-6, 0.027e-6):
+
+        options = dict(ranges={'sigma': (sigma_min, 0.1e-6)}, fit_params=['m_init', 'v_init', 'sigma'])
+        observations = observeMeteor(FAINT, 5.0)
+        const = makeConstants(dict(FAINT, sigma=0.03e-6))
+
+        problem = makeFitProblem(const, *observations, **options)
+        result = quickFit(problem)
+        assert result.at_limit == {'sigma': 'min'}
+
+        const = problem.fittedConstants(result.values, const)
+        const.v_rotation = 0.0
+        result_next = quickFit(makeFitProblem(const, *observations, **options))
+        assert result_next.log_likelihood == pytest.approx(result.log_likelihood, abs=0.1)
+        assert result_next.at_limit == {'sigma': 'min'}
 
 
 
@@ -390,8 +434,27 @@ def testMagnitudesWhichAreNotMeasured():
 
     assert results[0].improved
     assert results[0].rms_lag < 1.02*results[1].rms_lag < 1.1*LENGTH_NOISE
-    assert "The light curve is far from the simulation" in results[0].message
-    assert "far from" not in results[1].message
+    assert "do not follow the simulation: {:s}.".format(", ".join([points.station_id for points in \
+        light_curves])) in results[0].message
+    assert "do not follow" not in results[1].message
+
+
+
+def testOneStationWithoutMeasuredMagnitudes():
+    """ Check that only the station is named whose magnitudes were not measured, and none otherwise. """
+
+    # Take a meteor which changes by a few magnitudes, which are similar to the ones not measured
+    light_curves, lengths, height_ref = observeMeteor(FAINT, 5.0)
+    const = makeConstants(dict(FAINT, **FAINT_START))
+
+    result = quickFit(makeFitProblem(const, light_curves, lengths, height_ref, \
+        fit_params=['m_init', 'v_init']))
+    assert "do not follow" not in result.message
+
+    light_curves[0].abs_mag_data = 3.5 + 0.2*np.sin(np.arange(len(light_curves[0].time_data)))
+    result = quickFit(makeFitProblem(const, light_curves, lengths, height_ref, \
+        fit_params=['m_init', 'v_init']))
+    assert "do not follow the simulation: {:s}. If".format(light_curves[0].station_id) in result.message
 
 
 

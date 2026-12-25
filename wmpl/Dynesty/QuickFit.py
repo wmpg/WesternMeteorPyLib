@@ -79,17 +79,20 @@ COVER_STEPS = (0.05, 0.2)
 # Largest number of iterations of this search
 COVER_ITERATIONS = 6
 
-# Distance to h_kill (m) and speed relative to v_kill below which they are the reason why a simulation ends
-H_KILL_DISTANCE = 500.0
-V_KILL_RATIO = 1.1
+# Height above h_kill (m) and speed relative to v_kill of the last point below which they are lowered
+H_KILL_DISTANCE = 1000.0
+V_KILL_RATIO = 2.0
 
-# Distance to the best values, relative to the ranges, in which simulations which end too early hold the fit
-#   back
-HELD_BACK_DISTANCE = 0.03
+# RMS (mag) above which a light curve is far from the simulation, and the change of its magnitudes relative to
+#   the simulated ones below which it does not follow them if they change by more than the last value (mag)
+FAR_LIGHT_CURVE = 3.0
+FLAT_RATIO = 0.25
+FLAT_RANGE = 2.0
 
 # Comparison of a simulation which cannot be compared with the observations
 NO_COMPARISON = {'log_likelihood': -np.inf, 'rms_mag': None, 'rms_lag': None, 'noise': {}, \
-    'luminosity_sim': None, 'lag_residuals': None, 'mass_residuals': [], 'uncovered': None}
+    'luminosity_sim': None, 'lag_residuals': None, 'mass_residuals': [], 'uncovered': None, \
+    'vel_last': None}
 
 # Time after which the stop event is checked again during the simulations (s)
 STOP_CHECK_TIME = 0.1
@@ -119,7 +122,8 @@ class FitStopped(Exception):
 
 
 class QuickFitResult(object):
-    def __init__(self, status, message, values, start, best, n_sims, limits, at_limit, improved):
+    def __init__(self, status, message, values, start, best, n_sims, limits, at_limit, improved, problem, \
+        lowered):
         """ Result of a quick fit, or of its progress so far.
 
         Arguments:
@@ -140,6 +144,10 @@ class QuickFitResult(object):
             limits: [dict] Lowest and highest value of every fitted parameter, without the noise.
             at_limit: [dict] Parameters which are at a limit of their range, with 'min' or 'max'.
             improved: [bool] The best values are better than the start values.
+            problem: [FitProblem object] The problem with the settings of the simulations. It is the given one
+                if no settings were lowered.
+            lowered: [dict] Values of h_kill (m) and v_kill (m/s) in the manual fit and in the simulations of
+                the fit, only of the ones which were lowered.
         """
 
         self.status = status
@@ -149,6 +157,8 @@ class QuickFitResult(object):
         self.limits = limits
         self.at_limit = at_limit
         self.improved = improved
+        self.problem = problem
+        self.lowered = lowered
 
         # Log-likelihood and RMS of the light curve (mag) and the lag (m), which are -np.inf and None if the
         #   simulation cannot be compared with all points
@@ -301,6 +311,39 @@ def uncoveredPoints(simulation_results, obs_data):
 
 
 
+def lastPointSpeed(simulation_results, obs_data):
+    """ Take the simulated speed at the lowest observed point.
+
+    Arguments:
+        simulation_results: [SimulationResults object] The simulation.
+        obs_data: [ObservationData object] Observations.
+
+    Return:
+        [float] Speed of the leading fragment (m/s), the last one if the simulation ends above the point.
+    """
+
+    n_descent = leadingFragmentDescent(simulation_results)
+
+    return float(np.interp(-lowestHeight(obs_data), -simulation_results.leading_frag_height_arr[:n_descent], \
+        simulation_results.leading_frag_vel_arr[:n_descent]))
+
+
+
+def lowestHeight(obs_data):
+    """ Find the height of the lowest fitted point.
+
+    Arguments:
+        obs_data: [ObservationData object] Observations.
+
+    Return:
+        [float] Height (m).
+    """
+
+    return float(min([np.min(getattr(obs_data, 'height_' + name)) for name in ('lum', 'lag') \
+        if name in obs_data.fit_data]))
+
+
+
 def compareWithObservations(problem, values):
     """ Simulate the meteor and compare it with the observations. This is run in the processes of the pool, so
         only plain values are returned.
@@ -321,6 +364,7 @@ def compareWithObservations(problem, values):
             - mass_residuals: [list of float] Residuals of the final mass, empty if it is not given.
             - uncovered: [dict] See uncoveredPoints, only for a simulation which does not cover all points.
                 None if there is no simulation.
+            - vel_last: [float] Simulated speed at the lowest point (m/s), see lastPointSpeed.
     """
 
     # Work on a copy of the observations, as the noise is set in it
@@ -332,6 +376,8 @@ def compareWithObservations(problem, values):
     simulation_results = simulateSampleDynesty(guess, obs_data, flags_dict, problem.fixed_values)
     if simulation_results is None:
         return comparison
+
+    comparison['vel_last'] = lastPointSpeed(simulation_results, obs_data)
 
     # Compare the light curve and the lag
     covered = True
@@ -396,20 +442,16 @@ class FitSample(object):
 
 
 class QuickFitRun(object):
-    def __init__(self, problem, pool=None, callback=None, stop_event=None, max_sims=MAX_SIMS, n_sims=0):
+    def __init__(self, problem, pool=None, callback=None, stop_event=None, max_sims=MAX_SIMS):
         """ Simulations of a quick fit, and the steps of the fit. All parameters are between 0 and 1, which
-            are the limits of their ranges. See quickFit for the other arguments.
-
-        Keyword arguments:
-            n_sims: [int] Number of simulations which were already made. 0 by default.
+            are the limits of their ranges. See quickFit for the arguments.
         """
 
-        self.problem = problem
+        self.problem = self.given_problem = problem
         self.pool = pool
         self.callback = callback
         self.stop_event = stop_event
         self.max_sims = max_sims
-        self.n_sims = n_sims
 
         # Take the limits on the scale of the bounds, i.e. as logarithms for some parameters
         self.names = [name for name in problem.flags_dict if name not in NOISE_PARAMETERS]
@@ -432,15 +474,16 @@ class QuickFitRun(object):
         self.start_position = np.clip((start_scaled - self.range_min)/(self.range_max - self.range_min), \
             0.0, 1.0)
 
-        # Simulated samples by their position
+        # Simulated samples by their position, and the number of all simulations
         self.samples = {}
+        self.n_sims = 0
         self.start = self.best = FitSample(self.start_position, NO_COMPARISON)
 
         # Gain of the log-likelihood which is needed to replace the best sample
         self.min_gain = 0.0
 
-        # Setting which ends the most likely simulation too early, 'h_kill' or 'v_kill'
-        self.held_back_by = None
+        # Settings which were lowered, see QuickFitResult
+        self.lowered = {}
 
         # Description of what the fit is doing now
         self.message = ""
@@ -496,7 +539,7 @@ class QuickFitRun(object):
         limits = {name: (lowest[name], highest[name]) for name in self.names}
 
         return QuickFitResult(status, message or self.message, values, self.start.comparison, \
-            best.comparison, self.n_sims, limits, at_limit, improved)
+            best.comparison, self.n_sims, limits, at_limit, improved, self.problem, self.lowered)
 
 
 
@@ -744,19 +787,6 @@ class QuickFitRun(object):
 
 
 
-    def endsAboveLightCurve(self):
-        """ Check if h_kill is above the lowest point of the light curve, which no simulation can cover then.
-
-        Return:
-            [bool] True if it is above.
-        """
-
-        obs_data = self.problem.obs
-
-        return ('lum' in obs_data.fit_data) and bool(np.min(obs_data.height_lum) < obs_data.h_kill)
-
-
-
     def coverObservations(self, sample):
         """ Search for values with which the simulation covers all points, as the likelihood does not tell in
             which direction they are.
@@ -774,9 +804,6 @@ class QuickFitRun(object):
                 return np.inf
             return uncovered['above'] + uncovered['below'] + uncovered['after']
 
-
-        if self.endsAboveLightCurve():
-            return None
 
         self.message = "Searching for a simulation which covers all points"
 
@@ -802,79 +829,57 @@ class QuickFitRun(object):
 
 
 
-    def runWithLowerKill(self):
-        """ Make a run in which the simulations do not end above the last point because of h_kill or v_kill.
-
-        Return:
-            [QuickFitRun object] The run. None if both are already low enough.
-        """
-
-        settings = lowerKillSettings(self.problem)
-        if not settings:
-            return None
-
-        # Change copies, as the problem belongs to the user
-        problem = copy.copy(self.problem)
-        problem.obs = copy.copy(problem.obs)
-        problem.fixed_values = dict(problem.fixed_values, **settings)
-        for name, value in settings.items():
-            setattr(problem.obs, name, value)
-
-        return QuickFitRun(problem, pool=self.pool, callback=self.callback, stop_event=self.stop_event, \
-            max_sims=self.max_sims, n_sims=self.n_sims)
-
-
-
-    def fitWithLowerKill(self, run):
-        """ Fit the parameters with a lower h_kill and v_kill, and check the best values with the ones of the
-            manual fit. The mass and the speed would otherwise be changed until the simulation is long enough.
+    def changeKill(self, lowered, sample):
+        """ Change h_kill and v_kill, and simulate the start values and a sample again.
 
         Arguments:
-            run: [QuickFitRun object] Run with the lower settings.
+            lowered: [dict] Settings which are lower than in the given problem, see QuickFitResult.
+            sample: [FitSample object] A simulated sample.
 
         Return:
-            [FitSample object] The best sample. None if its simulation does not cover all points.
+            [FitSample object] The sample with the new settings.
         """
 
+        previous = (self.problem, self.lowered, self.samples, self.start, self.best)
+
+        # Change copies, as the given problem belongs to the user
+        self.problem = self.given_problem
+        self.lowered = lowered
+        if lowered:
+            settings = {name: value for name, (_, value) in lowered.items()}
+            self.problem = copy.copy(self.given_problem)
+            self.problem.obs = copy.copy(self.given_problem.obs)
+            self.problem.fixed_values = dict(self.given_problem.fixed_values, **settings)
+            for name, value in settings.items():
+                setattr(self.problem.obs, name, value)
+
+        # Keep the last best values if the fit ends during these simulations
+        self.samples = {}
         try:
-            run.fit()
+            self.simulate([self.start_position])
 
-        finally:
-            self.n_sims = run.n_sims
+            return self.simulate([sample.position])[0]
 
-        sample = self.simulate([run.best.position])[0]
-
-        return sample if np.isfinite(sample.log_likelihood) else None
-
+        except Exception:
+            self.problem, self.lowered, self.samples, self.start, self.best = previous
+            raise
 
 
-    def checkHeldBack(self, sample):
-        """ Check if more likely values were not found because their simulation ends above the last point due
-            to h_kill or v_kill.
+
+    def adjustKill(self, sample):
+        """ Lower h_kill and v_kill if they end the simulation above or close to the last point, as the mass
+            and the speed would otherwise be changed until it is long enough.
 
         Arguments:
-            sample: [FitSample object] The best sample.
+            sample: [FitSample object] A simulated sample.
+
+        Return:
+            [FitSample object] The sample, which is simulated again if the settings were changed.
         """
 
-        # Only check it if the simulations close to the best values end too early
-        reasons = [killReason(self.problem, other.comparison) for other in self.samples.values() \
-            if np.max(np.abs(other.position - sample.position)) <= HELD_BACK_DISTANCE]
-        reasons = [reason for reason in reasons if reason is not None]
-        run = self.runWithLowerKill() if reasons else None
-        if run is None:
-            return
+        lowered = lowerKillSettings(self.given_problem, sample.comparison['vel_last'])
 
-        self.message = run.message = "Checking the end of the simulation"
-
-        try:
-            best = run.fitLeastSquares(run.simulate([sample.position])[0])
-
-        finally:
-            self.n_sims = run.n_sims
-
-        if best.log_likelihood > sample.log_likelihood + SCAN_GAIN:
-            if not np.isfinite(self.simulate([best.position])[0].log_likelihood):
-                self.held_back_by = reasons[0]
+        return sample if lowered == self.lowered else self.changeKill(lowered, sample)
 
 
 
@@ -886,16 +891,10 @@ class QuickFitRun(object):
         """
 
         self.message = "Simulating the manual fit"
-        sample = self.simulate([self.start_position])[0]
+        sample = self.adjustKill(self.simulate([self.start_position])[0])
 
         if not np.isfinite(sample.log_likelihood):
-
-            run = self.runWithLowerKill() if killReason(self.problem, sample.comparison) else None
-            if (run is None) or self.endsAboveLightCurve():
-                sample = self.coverObservations(sample)
-            else:
-                sample = self.fitWithLowerKill(run)
-
+            sample = self.coverObservations(sample)
             if sample is None:
                 return False
 
@@ -912,7 +911,9 @@ class QuickFitRun(object):
             self.message = "Fitting all parameters"
             sample = self.fitLeastSquares(sample_scan)
 
-        self.checkHeldBack(sample)
+        # The speed at the last point can be different than in the manual fit
+        if self.adjustKill(sample) is not sample:
+            self.fitLeastSquares(self.best)
 
         return True
 
@@ -932,76 +933,56 @@ def bestSample(samples):
 
 
 
-def lowerKillSettings(problem):
-    """ Find the settings with which no simulation ends above the last point because of h_kill or v_kill.
+def lowerKillSettings(problem, vel_last):
+    """ Find out if h_kill and v_kill have to be lowered, as they end the simulation above or close to the
+        last point.
 
     Arguments:
         problem: [FitProblem object] The problem.
+        vel_last: [float] Simulated speed at the lowest point (m/s), None if there is no simulation.
 
     Return:
-        [dict] Lower values of h_kill (m) and v_kill (m/s), only of the ones which are too high.
+        [dict] Present and lower values of h_kill (m) and v_kill (m/s), only of the ones which are too high.
     """
 
     obs_data = problem.obs
-    heights = [getattr(obs_data, 'height_' + name) for name in ('lum', 'lag') if name in obs_data.fit_data]
+    lowered = {}
 
     # Go a bit below the lowest point, as the lag is compared in time
-    lower = {'h_kill': float(max(np.min(np.concatenate(heights)) - 1000, 1.0)), 'v_kill': float(V_KILL_MAX)}
+    h_kill = max(lowestHeight(obs_data) - H_KILL_DISTANCE, 1.0)
+    if h_kill < obs_data.h_kill:
+        lowered['h_kill'] = (obs_data.h_kill, h_kill)
 
-    return {name: value for name, value in lower.items() if value < getattr(obs_data, name)}
+    if (V_KILL_MAX < obs_data.v_kill) and (vel_last is not None) \
+        and (vel_last < V_KILL_RATIO*obs_data.v_kill):
 
+        lowered['v_kill'] = (obs_data.v_kill, float(V_KILL_MAX))
 
-
-def killReason(problem, comparison):
-    """ Find out if a simulation is too short because of h_kill or v_kill.
-
-    Arguments:
-        problem: [FitProblem object] The problem.
-        comparison: [dict] Comparison of the simulation, see compareWithObservations.
-
-    Return:
-        [str] 'h_kill' or 'v_kill', None if it is long enough or ends for another reason.
-    """
-
-    uncovered = comparison['uncovered']
-    if (uncovered is None) or uncovered['rises'] or (max(uncovered['below'], uncovered['after']) == 0):
-        return None
-
-    if uncovered['ht_end'] < problem.obs.h_kill + H_KILL_DISTANCE:
-        return 'h_kill'
-
-    if uncovered['vel_end'] < V_KILL_RATIO*problem.obs.v_kill:
-        return 'v_kill'
-
-    return None
+    return lowered
 
 
 
-def killAdvice(problem, name):
-    """ Describe how to change the setting which ends the simulation too early.
+def loweredSettings(lowered):
+    """ Describe which settings were lowered.
 
     Arguments:
-        problem: [FitProblem object] The problem.
-        name: [str] 'h_kill' or 'v_kill'.
+        lowered: [dict] See QuickFitResult.
 
     Return:
-        [str] Description, empty if the setting is already low.
+        [str] Description, e.g. "v_kill from 3.0 to 1.0 km/s".
     """
 
-    settings = lowerKillSettings(problem)
-    if name not in settings:
-        return ""
+    units = {'h_kill': 'km', 'v_kill': 'km/s'}
 
-    return " Lower {:s} to {:.1f} {:s} and fit again.".format(name, settings[name]/1000, \
-        'km' if name == 'h_kill' else 'km/s')
+    return " and ".join(["{:s} from {:.1f} to {:.1f} {:s}".format(name, value/1000, value_lower/1000, \
+        units[name]) for name, (value, value_lower) in lowered.items()])
 
 
 
-def startProblem(problem, comparison):
+def startProblem(comparison):
     """ Describe why the start values cannot be compared with the observations.
 
     Arguments:
-        problem: [FitProblem object] The problem.
         comparison: [dict] Comparison of the start values, see compareWithObservations.
 
     Return:
@@ -1021,11 +1002,6 @@ def startProblem(problem, comparison):
             "point.".format(uncovered['ht_beg']/1000, uncovered['above']/1000)
 
     description = "Its simulation ends at a height of {:.2f} km".format(uncovered['ht_end']/1000)
-
-    reason = killReason(problem, comparison)
-    if reason is not None:
-        description += " because of {:s}".format(reason)
-
     if uncovered['below'] > 0:
         return description + ", which is {:.2f} km above the lowest point.".format(uncovered['below']/1000)
 
@@ -1033,25 +1009,57 @@ def startProblem(problem, comparison):
 
 
 
-def dataProblem(problem, noise):
+def unusualLightCurves(problem, luminosity_sim):
+    """ Find the stations whose magnitudes do not follow the simulation, e.g. as they were not measured.
+
+    Arguments:
+        problem: [FitProblem object] The problem.
+        luminosity_sim: [ndarray] Simulated luminosity at the points of the light curve (W).
+
+    Return:
+        [list of str] Names of the stations.
+    """
+
+    stations = []
+    for station in np.unique(problem.obs.stations_lum):
+
+        # Skip the points without any simulated light
+        chosen = (problem.obs.stations_lum == station) & (luminosity_sim > 0)
+        if np.count_nonzero(chosen) < 2:
+            continue
+
+        mag, mag_sim = [-2.5*np.log10(luminosity[chosen]) for luminosity in (problem.obs.luminosity, \
+            luminosity_sim)]
+
+        flat = (np.ptp(mag_sim) > FLAT_RANGE) and (np.ptp(mag) < FLAT_RATIO*np.ptp(mag_sim))
+        if flat or (RMSD(mag - mag_sim) > FAR_LIGHT_CURVE):
+            stations.append(str(station))
+
+    return stations
+
+
+
+def dataProblem(problem, comparison):
     """ Describe if the observations are much further from the simulation than their own scatter.
 
     Arguments:
         problem: [FitProblem object] The problem.
-        noise: [dict] Best values of the noise parameters.
+        comparison: [dict] Comparison of the best values, see compareWithObservations.
 
     Return:
         [str] Description, empty if there is no problem.
     """
 
-    limits = noiseLimits(problem)
     description = ""
 
-    if ('noise_lum' in noise) and (noise['noise_lum'] > limits['noise_lum'][1]):
-        description += " The light curve is far from the simulation. If its magnitudes are not measured, " \
-            "use another light curve or fit only the lag."
+    if comparison['luminosity_sim'] is not None:
+        stations = unusualLightCurves(problem, comparison['luminosity_sim'])
+        if stations:
+            description += " The light curves of these stations do not follow the simulation: {:s}. If " \
+                "their magnitudes were not measured, the result is wrong. Leave them out, or fit only the " \
+                "lag.".format(", ".join(stations))
 
-    if ('noise_lag' in noise) and (noise['noise_lag'] > limits['noise_lag'][1]):
+    if comparison['noise'].get('noise_lag', 0.0) > noiseLimits(problem).get('noise_lag', (0.0, np.inf))[1]:
         description += " The lag is far from the simulation, compared with the scatter of its points."
 
     return description
@@ -1099,20 +1107,16 @@ def quickFit(problem, pool=None, callback=None, stop_event=None, max_sims=MAX_SI
         status = 'pool failed'
 
     # Describe the result
-    if len(run.samples) == 0:
+    if run.n_sims == 0:
         message = "The fit ended before the manual fit was simulated."
 
     elif not np.isfinite(run.best.log_likelihood):
         message = "The manual fit cannot be compared with all points, and no values were found with which " \
-            "it can. " + startProblem(problem, run.start.comparison)
-
-        reason = killReason(problem, run.start.comparison)
-        if reason is not None:
-            message += killAdvice(problem, reason)
+            "it can. " + startProblem(run.start.comparison)
 
     elif not np.isfinite(run.start.log_likelihood):
         message = "Values were found with which the simulation covers all points, which the manual fit " \
-            "does not. " + startProblem(problem, run.start.comparison)
+            "does not. " + startProblem(run.start.comparison)
 
     elif run.best.log_likelihood <= run.start.log_likelihood + CONVERGED_GAIN:
         message = "No better values than the ones of the manual fit were found."
@@ -1126,11 +1130,13 @@ def quickFit(problem, pool=None, callback=None, stop_event=None, max_sims=MAX_SI
             message += " This is not much for {:d} fitted parameters, so the points hardly support the " \
                 "change.".format(len(run.names))
 
-    if run.held_back_by is not None:
-        message += " More likely values were not used, as their simulation ends above the last point " \
-            "because of {:s}.".format(run.held_back_by) + killAdvice(problem, run.held_back_by)
+    if run.lowered:
+        message += " The fit has lowered {:s}, as the simulation would end above the last point or close " \
+            "to it.".format(loweredSettings(run.lowered))
+        if not run.result(status).improved:
+            message += " Change this also in the manual fit."
 
-    message += dataProblem(problem, run.best.comparison['noise'])
+    message += dataProblem(problem, run.best.comparison)
 
     message += {'max_sims': " The fit has not converged after {:d} simulations.".format(run.n_sims), \
         'stopped': " The fit was stopped before it has converged.", \
@@ -1511,7 +1517,7 @@ if __name__ == "__main__":
     # Save the constants after the simulation, as the GUI does
     if result.improved:
 
-        const_fit = problem.fittedConstants(result.values, const)
+        const_fit = result.problem.fittedConstants(result.values, const)
         runSimulation(const_fit)
 
         output_dir = cml_args.output_dir or os.path.dirname(os.path.abspath(cml_args.metsim_json))
