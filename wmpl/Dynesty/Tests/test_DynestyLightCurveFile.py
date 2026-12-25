@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
+from wmpl.Dynesty.Likelihood import integrateLuminosity, logLikelihoodLum, runSimulationDynesty
 from wmpl.Dynesty.Observations import NoLightCurveError, loadLightCurveFile
 from wmpl.Dynesty.Tests.test_DynestyCameras import loadExample
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE
@@ -130,7 +131,36 @@ def testPickPositionAtGaps(tmp_path):
     lc_file = writeLightCurve(tmp_path/'lc.csv', {'A': (time_data, heights, 0*time_data - 2.0)})
 
     obs = loadExample(lc_file=lc_file, P_0m_prior=1500.0, pick_position=0.5)
-    assert np.allclose(obs.height_lum - heights, 0.5*400, atol=0.1)
+    assert np.allclose(obs.height_lum - heights, -0.5*400, atol=0.1)
+
+
+
+@pytest.mark.parametrize("pick_position", [0.0, 0.5, 1.0])
+def testPickPositionOfTheFrames(tmp_path, pick_position):
+    """ Check that a simulation fits its own light curve for every pick position in the frames. """
+
+    obs = loadExample()
+    sr = runSimulationDynesty(list(SAMPLE.values()), obs, list(SAMPLE), {})
+
+    # Average the light over frames in the bright part of the light curve
+    exposure = 0.04
+    time_end = np.arange(0.7, 1.2, exposure)
+    luminosity, _ = integrateLuminosity(sr.time_arr, time_end, sr.luminosity_arr, sr.const.dt, 1/exposure, \
+        obs.P_0m)
+
+    # Take the height which the meteor had at the picked position, 0 for the end of the frame
+    heights = np.interp(time_end - pick_position*exposure, sr.time_arr, sr.leading_frag_height_arr)
+    lc_file = writeLightCurve(tmp_path/'lc.csv', {'A': (time_end, heights, \
+        -2.5*np.log10(luminosity/obs.P_0m))})
+
+    obs_file = loadExample(lc_file=lc_file, P_0m_prior=obs.P_0m, pick_position=pick_position)
+    assert np.allclose(obs_file.luminosity, luminosity)
+    obs_file.noise_lum = 0.01*np.max(luminosity)
+
+    # Compare with the likelihood of a perfect fit
+    log_likelihood = logLikelihoodLum(sr, obs_file)
+    chi2 = -2*log_likelihood - len(luminosity)*np.log(2*np.pi*obs_file.noise_lum**2)
+    assert chi2 < 0.01
 
 
 
