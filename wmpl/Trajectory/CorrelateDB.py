@@ -668,6 +668,24 @@ class ObservationsDatabase(object):
 
 
 
+def versionCondition(traj_version):
+    """ Write the SQL condition for the version of a trajectory. An empty version means 1.
+
+    Arguments:
+        traj_version: [int] Version, or None for any version.
+
+    Return:
+        condition, values: [tuple] Text which is added to the condition for the trajectory ID, and a tuple
+            with its values.
+    """
+
+    if traj_version is None:
+        return "", ()
+
+    return " and ifnull(traj_version, 1)=?", (int(traj_version),)
+
+
+
 class TrajectoryDatabase(object):
     """ A class to handle the sqlite trajectory database transparently. """
 
@@ -701,6 +719,7 @@ class TrajectoryDatabase(object):
                     con.execute('drop table if exists trajectories')
                     con.execute('drop table if exists failed_trajectories')
                     con.execute('drop table if exists rejected_obs')
+                    con.execute('drop table if exists rejected_obs_versions')
                     con.execute('drop table if exists disk_sync')
                     con.commit()
                 con.execute("""CREATE TABLE IF NOT EXISTS trajectories(
@@ -747,6 +766,11 @@ class TrajectoryDatabase(object):
                             cand_id VARCHAR) """)
                 con.execute('CREATE TABLE IF NOT EXISTS rejected_obs(' \
                     'traj_id VARCHAR, obs_id VARCHAR, UNIQUE(traj_id, obs_id))')
+
+                # Rejected observations of the later versions of the trajectories
+                con.execute('CREATE TABLE IF NOT EXISTS rejected_obs_versions(' \
+                    'traj_id VARCHAR, traj_version INTEGER, obs_id VARCHAR, ' \
+                    'UNIQUE(traj_id, traj_version, obs_id))')
 
                 # Time when each day folder of trajectories was last matched to the database
                 con.execute('CREATE TABLE IF NOT EXISTS disk_sync(' \
@@ -985,9 +1009,17 @@ class TrajectoryDatabase(object):
             log.warning(e)
             return 0
 
+        # Do not replace a newer solution of the same trajectory
+        check_traj_id = vals['traj_id']
+        if check_traj_id != 'None':
+            row = self.dbhandle.execute('select max(ifnull(traj_version, 1)) from {} where ' \
+                'traj_id=?'.format(tblname), (check_traj_id,)).fetchone()
+            if (row[0] is not None) and (row[0] > vals['traj_version']):
+                log.info("{} is not added, as there is a newer solution of it".format(check_traj_id))
+                return 0
+
         # If force_add is False, do not replace any existing entry (in distributed mode, an on-disk
         #   duplicate may get created with the same traj_id but a different path)
-        check_traj_id = vals['traj_id']
         if (not force_add) and (check_traj_id is not None) and (check_traj_id != 'None'):
             # Active rows, and rows marked as being processed (status=2) whose claim must not be cleared
             rws = self.dbhandle.execute( \
@@ -1120,16 +1152,17 @@ class TrajectoryDatabase(object):
             'rend_lat=:rend_lat, rend_lon=:rend_lon, rend_ele=:rend_ele, ' \
             'obs_ids=:obs_ids, ign_obs_ids=:ign_obs_ids, status=:status, cand_id=:cand_id, ' \
             'claim_owner=NULL ' \
-            'where traj_id=:traj_id and status in (1, 2)'
+            'where traj_id=:traj_id and status in (1, 2) and ifnull(traj_version, 1)=:traj_version'
 
         new_obs = set(json.loads(vals['obs_ids'] or '[]') + json.loads(vals['ign_obs_ids'] or '[]'))
 
         for retry in range(10):
             try:
-                # Reject an obsolete MC result if the same traj_id was already augmented with more obs
+                # Reject the MC result of another version, or an obsolete one if the same traj_id was already
+                #   augmented with more obs
                 cur_row = self.dbhandle.execute( \
-                    'select obs_ids, ign_obs_ids from trajectories where traj_id=? and status in (1, 2)', \
-                    (vals['traj_id'],)).fetchone()
+                    'select obs_ids, ign_obs_ids from trajectories where traj_id=? and status in (1, 2) ' \
+                    'and ifnull(traj_version, 1)=?', (vals['traj_id'], vals['traj_version'])).fetchone()
                 if cur_row is None:
                     self.dbhandle.rollback()
                     return False
@@ -1171,12 +1204,15 @@ class TrajectoryDatabase(object):
 
 
 
-    def addRejectedObs(self, traj_id, obs_ids):
+    def addRejectedObs(self, traj_id, obs_ids, traj_version=1):
         """ Record observations that failed to extend a trajectory so step 1b skips them on future passes.
 
         Arguments:
             traj_id: [str] Trajectory ID.
             obs_ids: [iterable] Observation IDs to record as rejected for this trajectory.
+
+        Keyword arguments:
+            traj_version: [int] Version of the solution which they did not extend. 1 by default.
 
         Return:
             [bool] True if recorded, False otherwise.
@@ -1185,11 +1221,16 @@ class TrajectoryDatabase(object):
         if (traj_id is None) or (not obs_ids):
             return False
 
+        # The table of the first versions cannot get another column, as older code fills it by position
+        sql = 'insert or ignore into rejected_obs values (?, ?)'
         rows = [(traj_id, obs_id) for obs_id in obs_ids]
+        if traj_version > 1:
+            sql = 'insert or ignore into rejected_obs_versions values (?, ?, ?)'
+            rows = [(traj_id, traj_version, obs_id) for obs_id in obs_ids]
+
         for retry in range(10):
             try:
-                self.dbhandle.executemany( \
-                    'insert or ignore into rejected_obs values (?, ?)', rows)
+                self.dbhandle.executemany(sql, rows)
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
@@ -1204,11 +1245,14 @@ class TrajectoryDatabase(object):
 
 
 
-    def getRejectedObs(self, traj_id):
+    def getRejectedObs(self, traj_id, traj_version=1):
         """ Retrieve observations previously recorded as unable to extend the given trajectory.
 
         Arguments:
             traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            traj_version: [int] Version of the solution. 1 by default.
 
         Return:
             [set] Rejected observation IDs for this trajectory.
@@ -1218,8 +1262,12 @@ class TrajectoryDatabase(object):
             return set()
 
         try:
-            rws = self.dbhandle.execute( \
-                'select obs_id from rejected_obs where traj_id=?', (traj_id,)).fetchall()
+            if traj_version > 1:
+                rws = self.dbhandle.execute('select obs_id from rejected_obs_versions where traj_id=? and ' \
+                    'traj_version=?', (traj_id, traj_version)).fetchall()
+            else:
+                rws = self.dbhandle.execute( \
+                    'select obs_id from rejected_obs where traj_id=?', (traj_id,)).fetchall()
             return set(rw[0] for rw in rws)
         except Exception as e:
             log.warning('unable to read rejected obs for {}'.format(traj_id))
@@ -1228,7 +1276,38 @@ class TrajectoryDatabase(object):
 
 
 
-    def removeTrajectoryById(self, traj_id, failed=False, only_active=False, verbose=False):
+    def _deleteRejectedObs(self, traj_id, traj_version=None):
+        """ Delete the observations which were rejected for a trajectory, without committing it.
+
+        Arguments:
+            traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
+        """
+
+        if (traj_version is None) or (traj_version == 1):
+            self.dbhandle.execute('delete from rejected_obs where traj_id=?', (traj_id,))
+
+        condition, values = versionCondition(traj_version)
+        self.dbhandle.execute('delete from rejected_obs_versions where traj_id=?' + condition, \
+            (traj_id,) + values)
+
+
+
+    def deleteUnusedRejectedObs(self):
+        """ Delete the rejected observations of the trajectories which are no longer in the database, without
+            committing it.
+        """
+
+        for table_name in ('rejected_obs', 'rejected_obs_versions'):
+            self.dbhandle.execute('delete from {} where traj_id not in (select traj_id from ' \
+                'trajectories)'.format(table_name))
+
+
+
+    def removeTrajectoryById(self, traj_id, failed=False, only_active=False, traj_version=None, \
+        verbose=False):
         """ Mark a trajectory removed, matching on the traj_id. If an entry exists, its status is updated
             to 0.
 
@@ -1239,6 +1318,7 @@ class TrajectoryDatabase(object):
             failed: [bool] Remove the trajectory from the fails list if True. False by default.
             only_active: [bool] Remove the trajectory only if it is active (status=1), and not if it was
                 claimed for processing, returning False then. False by default.
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
             verbose: [bool] Log the removal. False by default.
 
         Return:
@@ -1253,15 +1333,16 @@ class TrajectoryDatabase(object):
             log.info('removing {}'.format(traj_id))
 
         table_name = 'failed_trajectories' if failed else 'trajectories'
+        condition, values = versionCondition(traj_version)
         for retry in range(10):
             try:
-                cur = self.dbhandle.execute("update {} set status=0 where traj_id=?{}".format(table_name, \
-                    " and status=1" if only_active else ""), (traj_id,))
-                if only_active and (cur.rowcount == 0):
+                cur = self.dbhandle.execute("update {} set status=0 where traj_id=?{}{}".format(table_name, \
+                    condition, " and status=1" if only_active else ""), (traj_id,) + values)
+                if (only_active or condition) and (cur.rowcount == 0):
                     self.dbhandle.commit()
                     return False
                 if not failed:
-                    self.dbhandle.execute('delete from rejected_obs where traj_id=?', (traj_id,))
+                    self._deleteRejectedObs(traj_id, traj_version=traj_version)
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
@@ -1278,12 +1359,15 @@ class TrajectoryDatabase(object):
 
 
 
-    def deleteTrajectoryById(self, traj_id):
+    def deleteTrajectoryById(self, traj_id, traj_version=None):
         """ Delete the row of a trajectory, so that the same solution is not taken for a removed one when it
             is published again, e.g. after its publication was rolled back.
 
         Arguments:
             traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
 
         Return:
             [bool] True if the row was deleted or did not exist, False otherwise.
@@ -1292,10 +1376,12 @@ class TrajectoryDatabase(object):
         if traj_id is None:
             return False
 
+        condition, values = versionCondition(traj_version)
         for retry in range(10):
             try:
-                self.dbhandle.execute("delete from trajectories where traj_id=?", (traj_id,))
-                self.dbhandle.execute("delete from rejected_obs where traj_id=?", (traj_id,))
+                self.dbhandle.execute("delete from trajectories where traj_id=?" + condition, \
+                    (traj_id,) + values)
+                self._deleteRejectedObs(traj_id, traj_version=traj_version)
                 self.dbhandle.commit()
                 return True
             except sqlite3.OperationalError as e:
@@ -1530,19 +1616,23 @@ class TrajectoryDatabase(object):
 
 
 
-    def getTrajStatus(self, traj_id):
+    def getTrajStatus(self, traj_id, traj_version=None):
         """ Get the status of a trajectory, 1 if active, 2 if being processed and 0 if removed.
 
         Arguments:
             traj_id: [str] Trajectory ID.
 
+        Keyword arguments:
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
+
         Return:
             [int] The status, or None if the trajectory is not in the database.
         """
 
+        condition, values = versionCondition(traj_version)
         try:
-            rws = self.dbhandle.execute('select status from trajectories WHERE traj_id=?', (traj_id, \
-                )).fetchall()
+            rws = self.dbhandle.execute('select status from trajectories WHERE traj_id=?' + condition, \
+                (traj_id,) + values).fetchall()
         except Exception as e:
             log.warning('problem reading the status of {}'.format(traj_id))
             log.warning('reason: {}'.format(e))
@@ -1553,7 +1643,7 @@ class TrajectoryDatabase(object):
 
 
 
-    def isBeingProcessed(self, traj_id, clear=False):
+    def isBeingProcessed(self, traj_id, clear=False, traj_version=None):
         """ Check if a trajectory is already being processed.
 
         Arguments:
@@ -1562,18 +1652,16 @@ class TrajectoryDatabase(object):
         Keyword arguments:
             clear: [bool] Check instead that the trajectory is not being processed if True. False by
                 default.
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
 
         Return:
             [bool] True if the trajectory is found and has the expected status, False otherwise.
         """
 
+        condition, values = versionCondition(traj_version)
         try:
-            if not clear:
-                chk = self.dbhandle.execute( \
-                    'select traj_id from trajectories WHERE traj_id=? and status=2', (traj_id,)).fetchall()
-            else:
-                chk = self.dbhandle.execute( \
-                    'select traj_id from trajectories WHERE traj_id=? and status=1', (traj_id,)).fetchall()
+            chk = self.dbhandle.execute('select traj_id from trajectories WHERE traj_id=? and ' \
+                'status=?' + condition, (traj_id, 1 if clear else 2) + values).fetchall()
             if len(chk) == 0:
                 return False
             return True
@@ -1584,7 +1672,7 @@ class TrajectoryDatabase(object):
 
 
 
-    def markBeingProcessed(self, traj_id, clear=False, owner='local', token=None):
+    def markBeingProcessed(self, traj_id, clear=False, owner='local', token=None, traj_version=None):
         """ Mark or unmark a trajectory as being processed.
 
         Arguments:
@@ -1596,12 +1684,14 @@ class TrajectoryDatabase(object):
                 default.
             token: [str] Token of the assignment of the trajectory to a remote node, which its result has
                 to carry (see getClaimToken). None by default.
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
 
         Return:
             [bool] True if the trajectory is found and was then marked being processed, False if there
                 was an error.
         """
 
+        condition, values = versionCondition(traj_version)
         for retry in range(10):
             try:
                 # Claim only an active row, and release only a claimed one, so a removed trajectory is not
@@ -1612,10 +1702,11 @@ class TrajectoryDatabase(object):
                 token_val = None if clear else token
                 cur = self.dbhandle.execute( \
                     'update trajectories set status=?, claim_owner=?, claim_token=? WHERE traj_id=? ' \
-                    'and status=?', (statuscode, claim_val, token_val, traj_id, prev_status,))
+                    'and status=?' + condition, (statuscode, claim_val, token_val, traj_id, prev_status) \
+                    + values)
                 self.dbhandle.commit()
                 if clear:
-                    return self.isBeingProcessed(traj_id, clear)
+                    return self.isBeingProcessed(traj_id, clear, traj_version=traj_version)
                 return cur.rowcount > 0
             except sqlite3.OperationalError as e:
                 log.warning('failed to update {} to {}, retry {}/10'.format(traj_id, statuscode, retry + 1))
@@ -1630,7 +1721,7 @@ class TrajectoryDatabase(object):
 
 
 
-    def getClaimToken(self, traj_id):
+    def getClaimToken(self, traj_id, traj_version=None):
         """ Get the token of the current assignment of a trajectory to a remote node. It is set when the
             trajectory is given to a node and cleared when the claim is released or the work taken back,
             except by the import of its Monte Carlo solution, as its receipt still has to be checked.
@@ -1638,15 +1729,19 @@ class TrajectoryDatabase(object):
         Arguments:
             traj_id: [str] Trajectory ID.
 
+        Keyword arguments:
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
+
         Return:
             (claim_owner, claim_token):
                 - claim_owner: [str] Owner of the claim, or None.
                 - claim_token: [str] Token of the assignment, or None.
         """
 
+        condition, values = versionCondition(traj_version)
         try:
-            row = self.dbhandle.execute('select claim_owner, claim_token from trajectories where traj_id=?', \
-                (traj_id,)).fetchone()
+            row = self.dbhandle.execute('select claim_owner, claim_token from trajectories where ' \
+                'traj_id=?' + condition, (traj_id,) + values).fetchone()
         except Exception as e:
             log.warning('unable to read the claim of {}: {}'.format(traj_id, e))
             return None, None
@@ -1675,21 +1770,24 @@ class TrajectoryDatabase(object):
 
 
 
-    def unmarkBeingProcessed(self, traj_id):
+    def unmarkBeingProcessed(self, traj_id, traj_version=None):
         """ Clear the 'being processed' marker of a trajectory.
 
         Arguments:
             traj_id: [str] Trajectory ID.
 
+        Keyword arguments:
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
+
         Return:
             [bool] True if the trajectory is found with the marker cleared, False otherwise.
         """
 
-        return self.markBeingProcessed(traj_id, clear=True)
+        return self.markBeingProcessed(traj_id, clear=True, traj_version=traj_version)
 
 
 
-    def retireImportedTrajectory(self, traj_id, obs_ids=None):
+    def retireImportedTrajectory(self, traj_id, obs_ids=None, traj_version=None):
         """ Mark a pending remotely imported trajectory row (status=2, claim_owner='importing') removed when
             its uploaded files are discarded.
 
@@ -1700,6 +1798,7 @@ class TrajectoryDatabase(object):
             obs_ids: [list] Used and ignored observation IDs of the discarded upload. If given, the row is
                 retired only if it has the same observations, so a newer solution of the same meteor waiting
                 to be imported is kept. None by default.
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
 
         Return:
             [bool] True if a pending row was retired, False otherwise.
@@ -1708,13 +1807,15 @@ class TrajectoryDatabase(object):
         if not traj_id:
             return False
 
+        condition, values = versionCondition(traj_version)
         for retry in range(10):
             try:
 
                 # Keep a pending row of a different solution than the discarded one
                 if obs_ids is not None:
                     row = self.dbhandle.execute("select obs_ids, ign_obs_ids from trajectories where " \
-                        "traj_id=? and status=2 and claim_owner='importing'", (traj_id,)).fetchone()
+                        "traj_id=? and status=2 and claim_owner='importing'" + condition, \
+                        (traj_id,) + values).fetchone()
                     if row is None:
                         return False
                     row_obs = set()
@@ -1728,8 +1829,7 @@ class TrajectoryDatabase(object):
 
                 cur = self.dbhandle.execute( \
                     "update trajectories set status=0, claim_owner=NULL, claim_token=NULL where traj_id=? " \
-                    "and status=2 " \
-                    "and claim_owner='importing'", (traj_id,))
+                    "and status=2 and claim_owner='importing'" + condition, (traj_id,) + values)
                 self.dbhandle.commit()
                 return cur.rowcount > 0
             except sqlite3.OperationalError:
@@ -1781,12 +1881,15 @@ class TrajectoryDatabase(object):
 
 
 
-    def activateImportedTrajectory(self, traj_id):
+    def activateImportedTrajectory(self, traj_id, traj_version=None):
         """ Activate a pending remotely imported trajectory row (status=2, claim_owner='importing') once its
             uploaded files have been installed on disk.
 
         Arguments:
             traj_id: [str] Trajectory ID.
+
+        Keyword arguments:
+            traj_version: [int] Only the solution with this version, or any one if None. None by default.
 
         Return:
             [bool] True if a pending row was activated, False otherwise.
@@ -1795,12 +1898,12 @@ class TrajectoryDatabase(object):
         if not traj_id:
             return False
 
+        condition, values = versionCondition(traj_version)
         for retry in range(10):
             try:
                 cur = self.dbhandle.execute( \
                     "update trajectories set status=1, claim_owner=NULL, claim_token=NULL where traj_id=? " \
-                    "and status=2 " \
-                    "and claim_owner='importing'", (traj_id,))
+                    "and status=2 and claim_owner='importing'" + condition, (traj_id,) + values)
                 self.dbhandle.commit()
                 return cur.rowcount > 0
             except sqlite3.OperationalError:
@@ -1961,8 +2064,7 @@ class TrajectoryDatabase(object):
             log.info('  purging {} records from {}'.format(res[0][0], table_name))
             self.dbhandle.execute('delete from {} where {}'.format( \
                 table_name, where_clause), (archdate_jd,))
-        self.dbhandle.execute( \
-            'delete from rejected_obs where traj_id not in (select traj_id from trajectories)')
+        self.deleteUnusedRejectedObs()
 
         # Match the purged days to the disk again if they are processed later
         self.dbhandle.execute('delete from disk_sync where day<?', \
@@ -2120,10 +2222,18 @@ class TrajectoryDatabase(object):
 
         # Check matching traj_id in the parent database
         if traj_id is not None:
+            traj_version = getattr(traj, 'traj_version', None) or 1
             rws = self.dbhandle.execute( \
-                'select status, phase_1_only, obs_ids, ign_obs_ids from trajectories where traj_id=?', \
-                (traj_id,)).fetchall()
-            for row_status, row_ph1, row_obs_json, row_ign_json in rws:
+                'select status, phase_1_only, obs_ids, ign_obs_ids, ifnull(traj_version, 1) from ' \
+                'trajectories where traj_id=?', (traj_id,)).fetchall()
+            for row_status, row_ph1, row_obs_json, row_ign_json, row_version in rws:
+
+                # A newer solution replaces the older ones, also a removed one
+                if row_version != traj_version:
+                    if row_version > traj_version:
+                        return True
+                    continue
+
                 if row_status == 0:
                     return True
                 if row_status >= 1:
@@ -2181,16 +2291,22 @@ class TrajectoryDatabase(object):
         """
 
         traj_id = getattr(traj, 'traj_id', None)
+        traj_version = getattr(traj, 'traj_version', None) or 1
         jdt_ref = getattr(traj, 'jdt_ref', None)
         child_obs = set((getattr(traj, 'obs_ids', None) or []) \
             + (getattr(traj, 'ign_obs_ids', None) or []))
 
         if orig_traj_id is not None:
             rws = self.dbhandle.execute( \
-                'select status, claim_owner, obs_ids, ign_obs_ids from trajectories where traj_id=?', \
-                (orig_traj_id,)).fetchall()
-            for row_status, row_owner, row_obs_json, row_ign_json in rws:
+                'select status, claim_owner, obs_ids, ign_obs_ids, ifnull(traj_version, 1) from ' \
+                'trajectories where traj_id=?', (orig_traj_id,)).fetchall()
+            for row_status, row_owner, row_obs_json, row_ign_json, row_version in rws:
                 if (row_status == 2) and (row_owner != 'importing'):
+
+                    # The run of the claim belongs to the older solution, also with the same observations
+                    if (traj_id == orig_traj_id) and (row_version < traj_version):
+                        return True
+
                     parent_obs = set(json.loads(row_obs_json or '[]') + json.loads(row_ign_json or '[]'))
                     if not (child_obs and (child_obs <= parent_obs)):
                         return True
@@ -3662,8 +3778,7 @@ if __name__ == '__main__':
                     trajdb.dbhandle.execute( \
                         'delete from failed_trajectories where jdt_ref >= ? and jdt_ref <= ?', \
                         (jdt_beg, jdt_end))
-                    trajdb.dbhandle.execute( \
-                        'delete from rejected_obs where traj_id not in (select traj_id from trajectories)')
+                    trajdb.deleteUnusedRejectedObs()
                     res = trajdb.dbhandle.execute('select count(*) from trajectories').fetchone()
                     final_count = res[0]
                     print('removed {} trajectories'.format(orig_count - final_count))
