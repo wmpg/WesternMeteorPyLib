@@ -49,10 +49,11 @@ import numpy as np
 import pytest
 
 from wmpl.Trajectory.CorrelateDB import TRAJ_DB_VERSION, TrajectoryDatabase, CandidateDatabase, \
-    ObservationsDatabase, DummyTrajReduced
+    ObservationsDatabase, DummyTrajReduced, readTrajObservations
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced, RMSDataHandle
 from wmpl.Utils.TrajConversions import date2JD, datetime2JD
+from wmpl.Utils.Pickling import loadPickle
 
 dbloc = os.path.split(__file__)[0]
 jdt_beg = date2JD(2026, 7, 2, 0, 0, 0)
@@ -1592,6 +1593,12 @@ def testSolutionsOfOldDatabasesHaveTheFirstVersion(tmp_path):
     assert set(traj['traj_version'] for traj in trajs) == {1}
     assert TrajectoryReduced(None, json_dict={'traj_id': 'a'}).traj_version == 1
 
+    # It is also read from the trajectory files
+    traj = loadPickle(dbloc, loaded_traj_path)
+    assert TrajectoryReduced(None, traj_obj=traj).traj_version == 1
+    traj.traj_version = 2
+    assert TrajectoryReduced(None, traj_obj=traj).traj_version == 2
+
     # The version of a new solution is saved, also of a failed one
     traj = TrajectoryReduced(None, json_dict=dict(cdb.getTrajectories("", (0, None))[0], traj_version=3))
     for failed in (False, True):
@@ -1619,19 +1626,35 @@ def testSnapshotOfAnOldChildIsMerged(tmp_path):
 def testDatabaseOfANewerVersionIsNotChanged(tmp_path):
     """ Check that a database which was written by a newer version of WMPL is neither opened nor merged. """
 
-    cdb = TrajectoryDatabase(str(tmp_path), 'newer.db')
-    cdb.dbhandle.execute('pragma user_version={:d}'.format(TRAJ_DB_VERSION + 1))
-    cdb.closeTrajDatabase()
-    newer_path = tmp_path / 'newer.db'
-    content = newer_path.read_bytes()
+    newer_path = str(tmp_path / 'newer.db')
+    makeOldTrajDatabase(newer_path)
+    con = sqlite3.connect(newer_path)
+    con.execute('pragma user_version={:d}'.format(TRAJ_DB_VERSION + 1))
+    con.close()
+
+    def _content():
+        con = sqlite3.connect(newer_path)
+        content = [con.execute(sql).fetchall() for sql in ('select * from trajectories', \
+            'select * from failed_trajectories', 'select sql from sqlite_master', 'pragma user_version')]
+        con.close()
+
+        return content
+
+
+    content = _content()
+    assert (len(content[0]) > 0) and (len(content[1]) > 0)
 
     for purge_records in (False, True):
         with pytest.raises(RuntimeError, match="newer version of WMPL"):
             TrajectoryDatabase(str(tmp_path), 'newer.db', purge_records=purge_records)
+        assert _content() == content
+
+    with pytest.raises(RuntimeError, match="newer version of WMPL"):
+        readTrajObservations(newer_path)
 
     cdb = TrajectoryDatabase(str(tmp_path))
-    assert not cdb.mergeTrajDatabase(str(newer_path))
-    assert newer_path.read_bytes() == content
+    assert not cdb.mergeTrajDatabase(newer_path)
+    assert _content() == content
 
     # The database can still be used after the refused merge
     assert cdb.mergeTrajDatabase(os.path.join(dbloc, 'test_mt.db'))

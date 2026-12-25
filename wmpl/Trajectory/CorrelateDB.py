@@ -173,6 +173,7 @@ def readTrajObservations(db_file_path):
     db_uri = "{:s}?mode=ro".format(pathlib.Path(db_file_path).resolve().as_uri())
     con = sqlite3.connect(db_uri, uri=True, timeout=30.0)
     try:
+        checkTrajDBVersion(con, db_file_path)
         return con.execute('select traj_id, status, obs_ids, ign_obs_ids from trajectories ' \
             'where traj_id is not NULL order by rowid').fetchall()
     finally:
@@ -694,7 +695,11 @@ class TrajectoryDatabase(object):
         for retry in range(10):
             try:
                 # Do not touch the database if it is newer than this code
-                checkTrajDBVersion(con, db_full_name)
+                try:
+                    checkTrajDBVersion(con, db_full_name)
+                except RuntimeError:
+                    con.close()
+                    raise
 
                 con.execute('pragma journal_mode=wal')
                 if purge_records:
