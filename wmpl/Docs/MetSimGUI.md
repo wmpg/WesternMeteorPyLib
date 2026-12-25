@@ -16,6 +16,10 @@ computes is explained in [the MetSim ablation model](MetSim.md).
   - [Light curve file](#light-curve-file)
   - [USG/CNEOS input file](#usgcneos-input-file)
 - [Making the fit](#making-the-fit)
+  - [Fragmentation file](#fragmentation-file)
+  - [Stations used in the fits](#stations-used-in-the-fits)
+  - [Going back to an earlier solution](#going-back-to-an-earlier-solution)
+  - [Loading a saved fit](#loading-a-saved-fit)
 - [Saved files](#saved-files)
 - [From the manual fit to the uncertainties](#from-the-manual-fit-to-the-uncertainties)
 
@@ -138,6 +142,12 @@ As the file is run as Python code, only open files you trust.
 4. `Auto fit refinement` improves a fit which is already close. It finds the best values, but not their
    uncertainties.
 
+### Fragmentation file
+
+The entries are edited in a text editor, and the file is read again on every run. The file shows rounded values,
+e.g. the height to 1 m. The GUI keeps the exact values of an entry, such as those of a loaded fit, as long as you
+do not change its line. If you change anything in a line, all values of that line are taken as they are written.
+
 ### Stations used in the fits
 
 `Auto fit refinement` and `Fit time offset t0` use the points which are shown in the plots:
@@ -157,6 +167,57 @@ stations are used when the GUI is opened again.
 ![Lag plot with one station left out, and the window with the checkboxes](figures/MetSimGUI_stations.png)
 
 *The length of the station 01G is not used, so its points are faint.*
+
+### Going back to an earlier solution
+
+Hold `Show previous` to see the simulation before the last one. The values you typed since then are kept. If one
+of them cannot be read, you get a message about it instead.
+
+Click `History` for a list of all solutions which were simulated since the GUI was opened:
+
+![Window with the simulated solutions](figures/MetSimGUI_history.png)
+
+*Six solutions of the example meteor. The fifth one was restored, as the last change made the fit worse.*
+
+- **RMS mag** and **RMS length** are the root mean squares of the differences between the observed points and the
+  simulation, as they are plotted, with the number of points in brackets. `25 of 36` means that the simulation
+  only gives light at the heights of 25 of the 36 points. The points of the chosen
+  [stations](#stations-used-in-the-fits) are used, so do not compare the values of solutions which were simulated
+  with different stations. Simulate a solution again to update its values.
+- **Changed** lists the parameters which differ from the solution simulated before it, with their names in the
+  saved file.
+
+Select a solution and click `Restore`, or double-click it. All parameters are set back, also those without an input
+box, and the solution is simulated again, which gives exactly the same result. **Its fragmentation entries are
+written to the fragmentation file**, so open the file again if you have it in a text editor. Values which you typed
+or wrote to the file but did not simulate are lost. The chosen stations and the settings of the auto fit stay as
+they are.
+
+The same solution is only listed once. The options of the plots and of the wake do not make a new solution. The
+list is not saved when the GUI is closed, so click `Save fit parameters` to keep a solution.
+
+### Loading a saved fit
+
+Click `Load fit parameters` and choose a JSON file. This gives the same result as starting the GUI with
+`--load`: all input boxes are set to the values in the file, also the time step, the heights at which the simulation
+begins and ends, and the power of a zero-magnitude meteor. The fragmentation entries replace those in the
+fragmentation file. The fit is then simulated and added to the history, from which you can go back to your
+earlier solution. Values which you typed but did not simulate are lost.
+
+You are asked before the fit is loaded if the fragmentation file has entries which were not simulated since the
+GUI was opened, as they would be replaced and lost. Cancel and copy the file first if you need them.
+
+You are also asked if the fit can give another simulation than when it was saved:
+
+- **It is of another event**, i.e. the time of its atmosphere differs by more than a minute from the time of this
+  event. The speed, the zenith angle and the heights are taken from the file, so change them for this event. The
+  atmosphere and the rotation of the Earth are always those of this event.
+- **It was made with another atmosphere model, or with another solar and geomagnetic activity**, e.g. because the
+  measured activity was not available yet. The model and the activity with which the GUI was started are used.
+- **It was saved by an older version**, which used a polynomial for the air density or included the rotation of the
+  Earth in the speed. The polynomial is taken from the file, unless the GUI was started with `--refitatm`, and the
+  speed is converted.
+- **The file does not say for which event it was made**, as in older versions.
 
 ## Saved files
 

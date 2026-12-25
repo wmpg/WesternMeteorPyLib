@@ -3,7 +3,10 @@
 from __future__ import print_function, division, absolute_import
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QCheckBox, QDialog, QGridLayout, QLabel, QPushButton
+from PyQt5.QtWidgets import QAbstractItemView, QCheckBox, QDialog, QGridLayout, QHeaderView, QLabel, \
+    QPushButton, QTableWidget, QTableWidgetItem
+
+from wmpl.Utils.Misc import precisionText
 
 
 
@@ -90,3 +93,110 @@ class FitStationsWindow(QDialog):
             self.stations_off.add(key)
 
         self.updateFunc()
+
+
+
+class HistoryWindow(QDialog):
+    def __init__(self, parent, history, restoreFunc):
+        """ Window with a table of the simulated solutions, from which one can be restored.
+
+        Arguments:
+            parent: [QWidget] Main window.
+            history: [list] A list of SimulatedSolution objects, to which the new ones are added.
+            restoreFunc: [function] Function called with the SimulatedSolution object to restore.
+        """
+
+        QDialog.__init__(self, parent)
+
+        self.history = history
+        self.restoreFunc = restoreFunc
+
+        self.setWindowTitle("Simulated solutions")
+        self.resize(1100, 350)
+
+        columns = ["Time", "Mass (kg)", "Speed\n(km/s)", "Density\n(kg/m^3)", "Ablation\n(kg/MJ)", \
+            "Erosion\nstart (km)", "Fragment\nentries", "RMS mag\n(points)", "RMS length\n(m, points)", \
+            "Changed"]
+
+        # Select whole rows, which cannot be edited
+        self.table = QTableWidget(0, len(columns))
+        self.table.setHorizontalHeaderLabels(columns)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.doubleClicked.connect(self.restore)
+
+        self.restore_button = QPushButton("Restore")
+        self.restore_button.setToolTip("Restore the selected solution and simulate it")
+        self.restore_button.clicked.connect(self.restore)
+
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(self.close)
+
+        layout = QGridLayout(self)
+        layout.addWidget(self.table, 0, 0, 1, 3)
+        layout.addWidget(QLabel("The shown solution is bold."), 1, 0)
+        layout.addWidget(self.restore_button, 1, 1, Qt.AlignRight)
+        layout.addWidget(close_button, 1, 2)
+        layout.setColumnStretch(0, 1)
+
+
+
+    def updateTable(self, solution_shown):
+        """ Fill the table with the solutions of the history.
+
+        Arguments:
+            solution_shown: [SimulatedSolution object] Solution shown in the plots, None if there is none.
+        """
+
+        self.table.setRowCount(len(self.history))
+
+        for row, solution in enumerate(self.history):
+
+            const = solution.state['const']
+
+            # Give the number of points, and how many of them the simulation reaches if not all
+            rms_texts = []
+            for value_format, (rms, n_compared, n_points) in [("{:.2f} ({:s})", solution.rms_mag), \
+                ("{:.1f} ({:s})", solution.rms_len)]:
+
+                n_text = str(n_points)
+                if n_compared < n_points:
+                    n_text = "{:d} of {:d}".format(n_compared, n_points)
+
+                rms_texts.append(value_format.format(rms, n_text) if n_points else "no points")
+
+            texts = [solution.time.strftime("%H:%M:%S"), "{:.2e}".format(const.m_init), \
+                "{:.3f}".format(const.v_init/1000), "{:.0f}".format(const.rho), \
+                precisionText(1e6*const.sigma, "{:.4f}"), \
+                "{:.3f}".format(const.erosion_height_start/1000) if const.erosion_on else "off", \
+                str(len(const.fragmentation_entries)) if const.fragmentation_on else "off"] + rms_texts \
+                + [solution.changed]
+
+            for column, text in enumerate(texts):
+
+                item = QTableWidgetItem(text)
+
+                font = item.font()
+                font.setBold(solution is solution_shown)
+                item.setFont(font)
+
+                self.table.setItem(row, column, item)
+
+
+            if solution is solution_shown:
+                self.table.selectRow(row)
+                self.table.scrollToItem(self.table.item(row, 0))
+
+
+        self.restore_button.setEnabled(len(self.history) > 0)
+
+
+
+    def restore(self, event):
+        """ Restore the selected solution. """
+
+        if self.table.currentRow() >= 0:
+            self.restoreFunc(self.history[self.table.currentRow()])

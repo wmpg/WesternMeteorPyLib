@@ -48,11 +48,12 @@ from zipfile import ZipFile
 import numpy as np
 import pytest
 
-from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, CandidateDatabase, ObservationsDatabase, \
-    DummyTrajReduced
+from wmpl.Trajectory.CorrelateDB import TRAJ_DB_VERSION, TrajectoryDatabase, CandidateDatabase, \
+    ObservationsDatabase, DummyTrajReduced, readTrajObservations
 from wmpl.Trajectory.CorrelateEngine import TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced, RMSDataHandle
 from wmpl.Utils.TrajConversions import date2JD, datetime2JD
+from wmpl.Utils.Pickling import loadPickle
 
 dbloc = os.path.split(__file__)[0]
 jdt_beg = date2JD(2026, 7, 2, 0, 0, 0)
@@ -1538,6 +1539,127 @@ def testMergeTrajDb():
     assert rws[0][0] == 71
     cdb.closeTrajDatabase()
     os.remove(os.path.join(dbloc, 'trajectories.db'))
+
+
+def makeOldTrajDatabase(db_path):
+    """ Extract the example database, which is from before the versions. The extracted one of the other tests
+        was already updated by them.
+
+    Arguments:
+        db_path: [str] Path to the new database file.
+
+    Return:
+        [list] Rows of its trajectories, in the order of their IDs.
+    """
+
+    with ZipFile(os.path.join(dbloc, 'test_dbs.zip'), 'r') as zip_ref:
+        with open(db_path, 'wb') as f:
+            f.write(zip_ref.read('test_traj.db'))
+
+    con = sqlite3.connect(db_path)
+    assert con.execute('pragma user_version').fetchone()[0] == 0
+    assert 'traj_version' not in [rw[1] for rw in con.execute('pragma table_info(trajectories)')]
+    rows = con.execute('select * from trajectories order by traj_id').fetchall()
+    con.close()
+
+    return rows
+
+
+
+def testSolutionsOfOldDatabasesHaveTheFirstVersion(tmp_path):
+    """ Check that the version is added to a database from before the versions, without changing its rows. """
+
+    old_path = str(tmp_path / 'trajectories.db')
+    old_rows = makeOldTrajDatabase(old_path)
+    assert len(old_rows) > 0
+
+    # Open the database twice, as it is only changed the first time
+    for _ in range(2):
+        cdb = TrajectoryDatabase(str(tmp_path))
+        assert cdb.dbhandle.execute('pragma user_version').fetchone()[0] == TRAJ_DB_VERSION
+        cols = [rw[1] for rw in cdb.dbhandle.execute('pragma table_info(trajectories)')]
+        assert cols.count('traj_version') == 1
+
+        rows = cdb.dbhandle.execute('select * from trajectories order by traj_id').fetchall()
+        assert [rw[:len(old_rows[0])] for rw in rows] == old_rows
+        assert set(rw[cols.index('traj_version')] for rw in rows) == {None}
+        cdb.closeTrajDatabase()
+
+    # An empty version is read as the first one
+    cdb = TrajectoryDatabase(str(tmp_path))
+    trajs = cdb.getTrajectories("", (0, None)) + cdb.getTrajectories("", (0, None), failed=True) \
+        + cdb.getTrajBasics("", (None, None)) + cdb.getTrajById("", old_rows[0][1])
+    assert len(trajs) > 0
+    assert set(traj['traj_version'] for traj in trajs) == {1}
+    assert TrajectoryReduced(None, json_dict={'traj_id': 'a'}).traj_version == 1
+
+    # It is also read from the trajectory files
+    traj = loadPickle(dbloc, loaded_traj_path)
+    assert TrajectoryReduced(None, traj_obj=traj).traj_version == 1
+    traj.traj_version = 2
+    assert TrajectoryReduced(None, traj_obj=traj).traj_version == 2
+
+    # The version of a new solution is saved, also of a failed one
+    traj = TrajectoryReduced(None, json_dict=dict(cdb.getTrajectories("", (0, None))[0], traj_version=3))
+    for failed in (False, True):
+        assert cdb.addTrajectory(traj, failed=failed) == 1
+        assert cdb.getTrajById("", traj.traj_id, failed=failed)[0]['traj_version'] == 3
+    cdb.closeTrajDatabase()
+
+
+
+def testSnapshotOfAnOldChildIsMerged(tmp_path):
+    """ Check that the trajectories of a child without the versions are merged as first versions. """
+
+    child_path = str(tmp_path / 'child.db')
+    child_rows = makeOldTrajDatabase(child_path)
+
+    cdb = TrajectoryDatabase(str(tmp_path))
+    assert cdb.mergeTrajDatabase(child_path)
+    trajs = cdb.getTrajectories("", (0, None), inc_deleted=True)
+    assert 0 < len(trajs) <= len(child_rows)
+    assert set(traj['traj_version'] for traj in trajs) == {1}
+    cdb.closeTrajDatabase()
+
+
+
+def testDatabaseOfANewerVersionIsNotChanged(tmp_path):
+    """ Check that a database which was written by a newer version of WMPL is neither opened nor merged. """
+
+    newer_path = str(tmp_path / 'newer.db')
+    makeOldTrajDatabase(newer_path)
+    con = sqlite3.connect(newer_path)
+    con.execute('pragma user_version={:d}'.format(TRAJ_DB_VERSION + 1))
+    con.close()
+
+    def _content():
+        con = sqlite3.connect(newer_path)
+        content = [con.execute(sql).fetchall() for sql in ('select * from trajectories', \
+            'select * from failed_trajectories', 'select sql from sqlite_master', 'pragma user_version')]
+        con.close()
+
+        return content
+
+
+    content = _content()
+    assert (len(content[0]) > 0) and (len(content[1]) > 0)
+
+    for purge_records in (False, True):
+        with pytest.raises(RuntimeError, match="newer version of WMPL"):
+            TrajectoryDatabase(str(tmp_path), 'newer.db', purge_records=purge_records)
+        assert _content() == content
+
+    with pytest.raises(RuntimeError, match="newer version of WMPL"):
+        readTrajObservations(newer_path)
+
+    cdb = TrajectoryDatabase(str(tmp_path))
+    assert not cdb.mergeTrajDatabase(newer_path)
+    assert _content() == content
+
+    # The database can still be used after the refused merge
+    assert cdb.mergeTrajDatabase(os.path.join(dbloc, 'test_mt.db'))
+    cdb.closeTrajDatabase()
+
 
 ###################################################
 # Test for locking strategies
