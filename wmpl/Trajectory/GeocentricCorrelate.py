@@ -38,6 +38,7 @@ import traceback
 
 import numpy as np
 
+from wmpl.Trajectory.CorrelateDB import getTrajVersion
 from wmpl.Utils.OSTools import LogStream, initRotatingLog, lockFileProcess, logFormatter, mkdirP, \
     renameNoReplace, replaceDir, restoreReplacedDirs, stopProcess, unlockFileProcess, writeFileAtomic
 from wmpl.Utils.Math import angleBetweenSphericalCoords
@@ -348,7 +349,8 @@ def queueName(traj):
 
 def queueTrajectory(traj, root_dir):
     """ Put a solution into the queue of the geocentric pipeline. The pickle is written to a temporary file
-        and renamed, so the queue processor never reads it half written.
+        and renamed, so the queue processor never reads it half written. A newer solution of the object in the
+        queue is kept.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory with a trajectory ID.
@@ -362,9 +364,18 @@ def queueTrajectory(traj, root_dir):
         raise ValueError("The trajectory has no ID, it cannot be queued")
 
     queue_dir = os.path.join(root_dir, QUEUE_DIR)
-    savePickle(traj, queue_dir, queueName(traj))
+    queue_path = os.path.join(queue_dir, queueName(traj))
 
-    return os.path.join(queue_dir, queueName(traj))
+    # The queued solution, if there is one which can be read
+    try:
+        queued_version = getTrajVersion(loadPickle(queue_dir, queueName(traj)))
+    except Exception:
+        queued_version = 0
+
+    if queued_version <= getTrajVersion(traj):
+        savePickle(traj, queue_dir, queueName(traj))
+
+    return queue_path
 
 
 

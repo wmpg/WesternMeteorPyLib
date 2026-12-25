@@ -1,18 +1,24 @@
-""" Tests of the correlator with several solutions of the same trajectory, which have the same ID and different
-    versions.
+""" Tests of the correlator with several solutions of the same trajectory, which have the same ID and
+    different versions.
 """
 
 from __future__ import print_function, division, absolute_import
 
 import os
+import types
 
+import numpy as np
 import pytest
 
+from wmpl.Trajectory.AggregateAndPlot import bestSolution
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, \
     TrajectoryConstraints, TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import TrajectoryReduced
-from wmpl.Trajectory.Tests.test_CorrelateDistributed import _addTrajRow, _fakeTraj, _makeParent
+from wmpl.Trajectory.GeocentricCorrelate import queueItems, queueTrajectory
+from wmpl.Trajectory.Tests.test_CorrelateDistributed import _addTrajRow, _fakeTraj, _makeNodeHome, \
+    _makeParent
 from wmpl.Utils.Pickling import loadPickle, savePickle
+from wmpl.Utils.remoteDataHandling import UPLOAD_COMPLETE_MARKER, makeDispatchedPhase1Name
 
 
 # Reference Julian date, folder and file name of the trajectory
@@ -21,11 +27,14 @@ LONG_NAME = '20261203_020000.000_CA'
 FILE_NAME = LONG_NAME[:15]
 PICKLE_NAME = FILE_NAME + '_trajectory.pickle'
 INPUT_NAME = LONG_NAME + '_trajectory.pickle'
-TRAJ_DIR = os.path.join('trajectories', LONG_NAME)
+TRAJ_DIR = os.path.join('trajectories', '2026', '202612', '20261203', LONG_NAME)
+
+# Token of the assignment to a child node
+TOKEN = 'token'
 
 
 
-def makeTraj(version, output_dir, obs_ids=('a', 'b')):
+def makeTraj(version, output_dir, phase_1_only=True):
     """ Make a light solution of the trajectory.
 
     Arguments:
@@ -33,14 +42,21 @@ def makeTraj(version, output_dir, obs_ids=('a', 'b')):
         output_dir: [str] Output directory of the correlator.
 
     Keyword arguments:
-        obs_ids: [iterable] Observation IDs. Two of them by default.
+        phase_1_only: [bool] Solution without the Monte Carlo phase. True by default.
 
     Return:
         [object] The trajectory.
     """
 
-    traj = _fakeTraj('meteor', LONG_NAME, jdt_ref=JDT_REF, obs_ids=obs_ids)
+    traj = _fakeTraj('meteor', LONG_NAME, jdt_ref=JDT_REF, phase_1_only=phase_1_only)
     traj.traj_version = version
+    traj.assignment_token = TOKEN
+
+    # Values which are written to the database
+    traj.state_vect_mini, traj.radiant_eci_mini = np.array([0.0, 0.0, 6471000.0]), np.array([0.0, 0.0, 1.0])
+    traj.v_init, traj.v_avg, traj.v0z, traj.gravity_factor = 30000.0, 29000.0, -20000.0, 1.0
+    traj.rbeg_lat, traj.rbeg_lon, traj.rbeg_jd = 0.7, -1.4, JDT_REF
+    traj.rend_lat, traj.rend_lon, traj.rend_jd = 0.7, -1.4, JDT_REF
     traj.output_dir = os.path.join(output_dir, TRAJ_DIR)
     traj.traj_file_path = os.path.join(traj.output_dir, PICKLE_NAME)
 
@@ -57,17 +73,17 @@ def makeCorrelator(tmp_path, monkeypatch):
         monkeypatch: [MonkeyPatch object] Changes attributes until the test ends.
 
     Return:
-        [function] Makes a data handle with the given mode of the correlator.
+        [function] Makes a data handle with the given mode of the correlator and child nodes.
     """
 
     handles = []
 
-    def _make(mc_mode):
+    def _make(mc_mode, nodes=()):
 
         # Let the light trajectories pass the check of the loader
         monkeypatch.setattr('wmpl.Trajectory.CorrelateRMS.Trajectory', type(_fakeTraj('a', LONG_NAME)))
 
-        dh = _makeParent(str(tmp_path), [], mcmode=mc_mode)
+        dh = _makeParent(str(tmp_path), nodes, mcmode=mc_mode)
         monkeypatch.setattr(dh, 'generateTrajOutputDirectoryPath', lambda traj, make_dirs=False: \
             os.path.join(dh.output_dir, TRAJ_DIR))
         os.makedirs(os.path.join(dh.output_dir, TRAJ_DIR))
@@ -85,7 +101,7 @@ def makeCorrelator(tmp_path, monkeypatch):
 
 
 
-def publish(dh, version, status=1, claim_owner=None, queued=True):
+def publish(dh, version, status=1, claim_owner=None, claim_token=None, queued=True):
     """ Save a solution to the disk, the database and the queue of the Monte Carlo phase.
 
     Arguments:
@@ -95,6 +111,7 @@ def publish(dh, version, status=1, claim_owner=None, queued=True):
     Keyword arguments:
         status: [int] Status in the database. Active by default.
         claim_owner: [str] Owner of the claim. None by default.
+        claim_token: [str] Token of the assignment to a child node. None by default.
         queued: [bool] Save the input of the Monte Carlo phase. True by default.
     """
 
@@ -104,7 +121,7 @@ def publish(dh, version, status=1, claim_owner=None, queued=True):
         savePickle(traj, dh.phase1_dir, INPUT_NAME)
 
     _addTrajRow(dh, 'meteor', JDT_REF, status=status, rel_path=os.path.join(TRAJ_DIR, PICKLE_NAME), \
-        claim_owner=claim_owner)
+        claim_owner=claim_owner, claim_token=claim_token)
     dh.trajectory_db.dbhandle.execute('update trajectories set traj_version=?', (version,))
     dh.trajectory_db.dbhandle.commit()
 
@@ -137,7 +154,7 @@ def getState(dh):
 
 @pytest.mark.parametrize('mc_mode', [MCMODE_CANDS | MCMODE_PHASE1, MCMODE_PHASE2])
 def testRemovalKeepsTheNewerSolution(makeCorrelator, mc_mode):
-    """ Check that the removal of a solution keeps the files and the row of a newer one in the same folder. """
+    """ Check that the removal of a solution keeps the files and the row of a newer one in its folder. """
 
     dh = makeCorrelator(mc_mode)
     publish(dh, 2)
@@ -228,3 +245,148 @@ def testRejectedObservationsAreTriedAgain(makeCorrelator):
     correlator.rejected_rebuild_obs = {}
     assert correlator._getRejectedRebuildObs(first) == set(['c'])
     assert correlator._getRejectedRebuildObs(second) == set(['d'])
+
+
+
+@pytest.mark.parametrize('version', [1, 2])
+def testUploadedMonteCarloSolution(makeCorrelator, tmp_path, version):
+    """ Check that a child node which solved an older solution neither replaces the newer one nor releases its
+        claim, also with the token of the current assignment.
+    """
+
+    home = _makeNodeHome(str(tmp_path), 'node2')
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1, nodes=[('node2', home, 200, 2)])
+    publish(dh, 2, status=2, claim_owner='node2', claim_token=TOKEN, queued=False)
+
+    # The solution and the receipt of the child
+    upload_dir = os.path.join(home, 'files', 'trajectories', LONG_NAME)
+    savePickle(makeTraj(version, dh.output_dir, phase_1_only=False), upload_dir, PICKLE_NAME)
+    open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(makeTraj(version, dh.output_dir), os.path.join(home, 'files', 'phase1', 'processed'), \
+        INPUT_NAME)
+    dh.moveUploadedData()
+
+    installed = loadPickle(os.path.join(dh.output_dir, TRAJ_DIR), PICKLE_NAME)
+    assert installed.traj_version == 2
+    assert not os.path.isdir(upload_dir)
+    if version == 1:
+        assert installed.phase_1_only
+        assert getState(dh) == (2, None, 2, 2, 'node2')
+    else:
+        assert not installed.phase_1_only
+        assert getState(dh) == (2, None, 2, 1, None)
+
+
+
+@pytest.mark.parametrize('version', [1, 2])
+def testUploadedSimpleSolution(makeCorrelator, tmp_path, version):
+    """ Check that a pending row waits for the files of its own version, and an upload of an older one is
+        discarded.
+    """
+
+    home = _makeNodeHome(str(tmp_path), 'node1')
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1, nodes=[('node1', home, 200, 1)])
+    publish(dh, 1, queued=False)
+    dh.trajectory_db.dbhandle.execute("update trajectories set traj_version=2, status=2, " \
+        "claim_owner='importing'")
+    dh.trajectory_db.dbhandle.commit()
+
+    upload_dir = os.path.join(home, 'files', 'trajectories', LONG_NAME)
+    savePickle(makeTraj(version, dh.output_dir), upload_dir, PICKLE_NAME)
+    open(os.path.join(upload_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    savePickle(makeTraj(version, dh.output_dir), os.path.join(home, 'files', 'phase1'), INPUT_NAME)
+    dh.moveUploadedData()
+
+    assert not os.path.isdir(upload_dir)
+    assert not os.path.isfile(os.path.join(home, 'files', 'phase1', INPUT_NAME))
+    assert getState(dh) == ((1, None, 2, 2, 'importing') if version == 1 else (2, 2, 2, 1, None))
+
+
+
+@pytest.mark.parametrize('version, queued_version, expected', [
+    (1, None, (2, None, 2, 2, 'node2')),
+    (2, None, (2, 2, 2, 1, None)),
+    (2, 1, (2, 2, 2, 1, None)),
+    (3, 2, (2, 3, 2, 2, 'node2')),
+    ])
+def testInputTakenBackFromAChild(makeCorrelator, tmp_path, version, queued_version, expected):
+    """ Check that an older input which a child node returns is discarded, and that a returned input replaces
+        only an older one in the queue and releases only its own claim.
+    """
+
+    home = _makeNodeHome(str(tmp_path), 'node2')
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1, nodes=[('node2', home, 200, 2)])
+    publish(dh, 2, status=2, claim_owner='node2', claim_token=TOKEN, queued=False)
+    if queued_version is not None:
+        savePickle(makeTraj(queued_version, dh.output_dir), dh.phase1_dir, INPUT_NAME)
+
+    child_dir = os.path.join(home, 'files', 'phase1')
+    child_name = makeDispatchedPhase1Name(INPUT_NAME, 'meteor', token=TOKEN)
+    savePickle(makeTraj(version, dh.output_dir), child_dir, child_name)
+    dh.returnPhase1Input(child_dir, child_name, node_name='node2')
+
+    assert not os.path.isfile(os.path.join(child_dir, child_name))
+    assert getState(dh) == expected
+
+
+
+@pytest.mark.parametrize('version', [1, 2])
+def testMissingInputIsQueuedAgain(makeCorrelator, version):
+    """ Check that only the receipt of the same version shows that a solution had its Monte Carlo run. """
+
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1)
+    publish(dh, 2, queued=False)
+    savePickle(makeTraj(version, dh.output_dir), os.path.join(dh.phase1_dir, 'processed'), INPUT_NAME)
+
+    dh.requeueMissingPhase1Inputs((JDT_REF - 0.1, JDT_REF + 0.1), min_age_s=0)
+    assert getState(dh) == (2, 2 if version == 1 else None, 2, 1, None)
+
+
+
+def testFoldersOfTwoVersions(makeCorrelator):
+    """ Check that a newer solution found on the disk replaces the row of the older one, whose folder is then
+        a leftover.
+    """
+
+    dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1)
+    publish(dh, 1, queued=False)
+    old_file = os.path.join(dh.output_dir, TRAJ_DIR, PICKLE_NAME)
+    new_file = os.path.join(dh.output_dir, os.path.dirname(TRAJ_DIR), '20261203_020000.100_CA', PICKLE_NAME)
+    savePickle(makeTraj(2, dh.output_dir), *os.path.split(new_file))
+
+    # The newer one waits until the Monte Carlo run of the older one ends
+    dh.trajectory_db.markBeingProcessed('meteor')
+    assert dh.trajectory_db.addTrajectory(TrajectoryReduced(new_file), force_add=False) == 0
+    dh.trajectory_db.unmarkBeingProcessed('meteor')
+    assert dh.trajectory_db.addTrajectory(TrajectoryReduced(new_file), force_add=False) == 1
+    assert getState(dh)[2:] == (2, 1, None)
+    assert dh.trajectory_db.addTrajectory(TrajectoryReduced(old_file), force_add=False) == -1
+
+    # The older folder is kept if it is the only one left
+    os.remove(new_file)
+    assert dh.trajectory_db.addTrajectory(TrajectoryReduced(old_file), force_add=False) == 0
+    assert getState(dh)[2:] == (2, 1, None)
+
+
+
+def testNewestSolutionIsUsed(tmp_path):
+    """ Check that the report publishes the newest solution, also if it has fewer stations, and that an older
+        solution does not replace the newer one in the queue of the geocentric pipeline.
+    """
+
+    trajs = [makeTraj(version, str(tmp_path)) for version in (1, 2, 2)]
+    trajs[0].observations = 3*trajs[0].observations
+    trajs[2].observations = 2*trajs[2].observations
+    assert bestSolution(trajs) is trajs[2]
+    assert bestSolution(trajs[:2]) is trajs[1]
+
+    # A solution without a version is the first one
+    trajs[1].observations = [types.SimpleNamespace(station_id='CA0001', ignore_station=True)]
+    del trajs[0].traj_version
+    trajs[1].traj_version = 1
+    assert bestSolution(trajs[:2]) is trajs[0]
+
+    for version, queued_version in ((2, 2), (1, 2), (3, 3)):
+        queueTrajectory(makeTraj(version, str(tmp_path)), str(tmp_path))
+        file_name, = queueItems(str(tmp_path))
+        assert loadPickle(os.path.join(str(tmp_path), 'queue'), file_name).traj_version == queued_version

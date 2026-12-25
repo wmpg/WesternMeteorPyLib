@@ -25,6 +25,7 @@ except ImportError:
 
 
 from wmpl.Analysis.FitPopulationAndMassIndex import fitSlope, logline
+from wmpl.Trajectory.CorrelateDB import getTrajVersion
 from wmpl.Trajectory.Trajectory import addTrajectoryID
 from wmpl.Utils.Math import meanAngle, sphericalPointFromHeadingAndDistance, \
     angleBetweenSphericalCoords, generateMonthyTimeBins
@@ -1737,6 +1738,22 @@ def loadStrippedTrajectory(traj_dir_path, file_name, traj_cache=None, file_stat=
 
 
 
+def bestSolution(traj_list):
+    """ Choose the solution of a trajectory to publish: the newest one, and among the same versions the one
+        with the most stations.
+
+    Arguments:
+        traj_list: [iterable] Trajectories with the same ID.
+
+    Return:
+        [Trajectory object] The solution.
+    """
+
+    return max(traj_list, key=lambda traj: (getTrajVersion(traj), \
+        len([obs for obs in traj.observations if not obs.ignore_station])))
+
+
+
 def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end=None, verbose=False, 
         filter_duplicates=True, walk_rms_traj_dirs=False, walk_dirs_all=None, traj_cache=None):
     """ Load trajectory pickle files with the given quality constraints and in the given time range. 
@@ -2044,7 +2061,7 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
         if verbose:
             print('filtering duplicates by traj_id', datetime.datetime.now().replace(tzinfo=datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
 
-        # check for duplicate trajectory IDs and keep the one with the most stations
+        # check for duplicate trajectory IDs and keep the newest one, or the one with the most stations
         # Create a dataframe of trajectory IDs and trajectories
         tr_to_check = [{'traj':tr,'traj_id':tr.traj_id, 'jdt_ref':tr.jdt_ref} for tr in traj_list]
         tr_df = pd.DataFrame(tr_to_check)
@@ -2058,14 +2075,7 @@ def loadTrajectoryPickles(dir_path, traj_quality_params, time_beg=None, time_end
 
         # iterate over the dataframe containing the duplicate rows
         for traj_id in duperows.traj_id.unique():
-            num_stats = 0
-            best_traj = None
-            # find duplicate with largest number of observations
-            for test_traj in duperows[duperows.traj_id==traj_id].traj:
-                participating_stations = sorted([obs.station_id for obs in test_traj.observations if obs.ignore_station is False])
-                if len(participating_stations) > num_stats:
-                    num_stats = len(participating_stations)
-                    best_traj = test_traj
+            best_traj = bestSolution(duperows[duperows.traj_id==traj_id].traj)
             # now remove all except the best
             for test_traj in duperows[duperows.traj_id==traj_id].traj:
                 if test_traj != best_traj:

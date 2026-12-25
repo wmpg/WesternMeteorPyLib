@@ -1014,9 +1014,9 @@ class TrajectoryDatabase(object):
             verbose: [bool] Log the added trajectory. False by default.
 
         Return:
-            [int] 1 if the trajectory was added (or its stale path corrected), 0 if it exists in the
-                database already, -1 if it is an on-disk duplicate of a copy the database points at and
-                which exists.
+            [int] 1 if the trajectory was added (or its stale path corrected), 0 if it or a newer solution of
+                it exists in the database already, -1 if it is an on-disk duplicate or an older solution of a
+                copy the database points at and which exists.
         """
 
         tblname = 'failed_trajectories' if failed else 'trajectories'
@@ -1031,10 +1031,19 @@ class TrajectoryDatabase(object):
         # Do not replace a newer solution of the same trajectory
         check_traj_id = vals['traj_id']
         if check_traj_id != 'None':
-            row = self.dbhandle.execute('select max(ifnull(traj_version, 1)) from {} where ' \
-                'traj_id=?'.format(tblname), (check_traj_id,)).fetchone()
-            if (row[0] is not None) and (row[0] > vals['traj_version']):
+            row = self.dbhandle.execute('select status, traj_file_path from {} where traj_id=? and ' \
+                'ifnull(traj_version, 1)>?'.format(tblname), \
+                (check_traj_id, vals['traj_version'])).fetchone()
+            if row is not None:
                 log.info("{} is not added, as there is a newer solution of it".format(check_traj_id))
+
+                # A folder found on the disk is only a leftover if the newer solution is in another folder
+                if (not force_add) and (row[0] == 1):
+                    root_path, new_tr_path = splitTrajFilePath(traj_reduced.traj_file_path)
+                    if (root_path is not None) and (new_tr_path != row[1]) \
+                        and os.path.isfile(localPath(root_path, row[1])):
+                        return -1
+
                 return 0
 
         # If force_add is False, do not replace any existing entry (in distributed mode, an on-disk
@@ -1042,8 +1051,8 @@ class TrajectoryDatabase(object):
         if (not force_add) and (check_traj_id is not None) and (check_traj_id != 'None'):
             # Active rows, and rows marked as being processed (status=2) whose claim must not be cleared
             rws = self.dbhandle.execute( \
-                'select traj_id, traj_file_path, status from {} where status>=1 and traj_id=?'.format( \
-                tblname), (check_traj_id,)).fetchall()
+                'select traj_id, traj_file_path, status, ifnull(traj_version, 1) from {} where ' \
+                'status>=1 and traj_id=?'.format(tblname), (check_traj_id,)).fetchall()
             if len(rws) > 0:
                 # Never overwrite or clear an active Monte Carlo claim (status=2) during a disk scan
                 for rw in rws:
@@ -1057,6 +1066,11 @@ class TrajectoryDatabase(object):
                     root_path, new_tr_path = "", storedPath(traj_reduced.traj_file_path)
 
                 for rw in rws:
+
+                    # The row of an older solution is replaced
+                    if rw[3] < vals['traj_version']:
+                        continue
+
                     db_tr_path = rw[1]
                     if new_tr_path == db_tr_path:
                         # The database already contains this trajectory, so skip it
@@ -1887,19 +1901,20 @@ class TrajectoryDatabase(object):
                 None by default.
 
         Return:
-            [list] A list of (traj_id, traj_file_path, obs_ids) tuples, where obs_ids holds both the used and
-                the ignored observation IDs.
+            [list] A list of (traj_id, traj_file_path, obs_ids, traj_version) tuples, where obs_ids holds both
+                the used and the ignored observation IDs.
         """
 
         try:
-            rws = self.dbhandle.execute("select traj_id, traj_file_path, obs_ids, ign_obs_ids from " \
-                "trajectories where status=2 and claim_owner='importing'").fetchall()
+            rws = self.dbhandle.execute("select traj_id, traj_file_path, obs_ids, ign_obs_ids, " \
+                "ifnull(traj_version, 1) from trajectories where status=2 and " \
+                "claim_owner='importing'").fetchall()
         except Exception as e:
             log.warning('failed to read the imported trajectories: {}'.format(e))
             return []
 
         imp_list = []
-        for traj_id, traj_file_path, obs_json, ign_json in rws:
+        for traj_id, traj_file_path, obs_json, ign_json, traj_version in rws:
             if (not traj_file_path) or ((folder_name is not None) \
                 and (pathlib.PurePosixPath(storedPath(traj_file_path)).parent.name != folder_name)):
                 continue
@@ -1911,7 +1926,7 @@ class TrajectoryDatabase(object):
                 except ValueError:
                     pass
 
-            imp_list.append((traj_id, traj_file_path, obs_ids))
+            imp_list.append((traj_id, traj_file_path, obs_ids, traj_version))
 
         return imp_list
 
@@ -2398,6 +2413,7 @@ class TrajectoryDatabase(object):
         self.merged_obs = []
         self.merged_traj_paths = []
         self.rejected_traj_ids = set()
+        self.rejected_versions = {}
         self.deferred_traj_ids = set()
 
         if not os.path.isfile(source_db_path):
@@ -2560,20 +2576,22 @@ class TrajectoryDatabase(object):
                 accept_cond = "(t.status = 1 or (t.status = 2 and t.claim_owner = 'importing'))" \
                     if pending_import else 't.status = 1'
                 rws = self.dbhandle.execute( \
-                    'select t.traj_id, t.traj_file_path, t.obs_ids, t.ign_obs_ids, t.jdt_ref from ' \
+                    'select t.traj_id, t.traj_file_path, t.obs_ids, t.ign_obs_ids, t.jdt_ref, ' \
+                    'ifnull(t.traj_version, 1) from ' \
                     'trajectories t join sourcedb.trajectories s on t.traj_id = s.traj_id ' \
                     'and ifnull(t.traj_version, 1) = {} where {}'.format(src_version, \
                     accept_cond)).fetchall()
                 accepted_ids = set()
-                for acc_traj_id, acc_rel_path, obs_ids, ign_obs_ids, jdt_ref in rws:
+                for acc_traj_id, acc_rel_path, obs_ids, ign_obs_ids, jdt_ref, acc_version in rws:
                     acc_obs = json.loads(obs_ids or '[]') + json.loads(ign_obs_ids or '[]')
                     if acc_traj_id is not None:
                         accepted_ids.add(acc_traj_id)
-                        self.merged_traj_paths.append((acc_traj_id, acc_rel_path, acc_obs))
+                        self.merged_traj_paths.append((acc_traj_id, acc_rel_path, acc_obs, acc_version))
                     for obs_id in acc_obs:
                         self.merged_obs.append((obs_id, jdt_ref))
-                src_ids = set(rw[0] for rw in self.dbhandle.execute( \
-                    'select traj_id from sourcedb.trajectories').fetchall() if rw[0] is not None)
+                src_versions = dict(rw for rw in self.dbhandle.execute( \
+                    'select s.traj_id, {} from sourcedb.trajectories s'.format(src_version)).fetchall() \
+                    if rw[0] is not None)
 
                 # A child trajectory held back only by a live processing claim on an older solution (same ID
                 #   or same reference time) which has an older version or lacks some of its observations (e.g.
@@ -2598,7 +2616,9 @@ class TrajectoryDatabase(object):
                     if child_obs and (not (child_obs <= parent_obs)):
                         self.deferred_traj_ids.add(traj_id)
 
-                self.rejected_traj_ids = src_ids - accepted_ids - self.deferred_traj_ids
+                self.rejected_traj_ids = set(src_versions) - accepted_ids - self.deferred_traj_ids
+                self.rejected_versions = dict((traj_id, src_versions[traj_id]) for traj_id in \
+                    self.rejected_traj_ids)
                 self.dbhandle.commit()
                 self.dbhandle.execute("detach database 'sourcedb'")
                 return True

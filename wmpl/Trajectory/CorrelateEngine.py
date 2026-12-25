@@ -1559,7 +1559,12 @@ class TrajectoryCorrelator(object):
         if not candidate_observations:
             return False
 
-        key = "{:s}+{:s}".format(str(queued_traj.traj_id), ",".join(sorted([met_obs.id \
+        # The observations are tried again with the next solution of the object
+        queued_name = str(queued_traj.traj_id)
+        if getTrajVersion(queued_traj) > 1:
+            queued_name += "v{:d}".format(getTrajVersion(queued_traj))
+
+        key = "{:s}+{:s}".format(queued_name, ",".join(sorted([met_obs.id \
             for _, met_obs in candidate_observations])))
         if key in tried:
             return False
