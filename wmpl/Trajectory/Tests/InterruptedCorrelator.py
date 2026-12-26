@@ -13,13 +13,16 @@ import sqlite3
 import types
 
 import wmpl.Trajectory.CorrelateRMS as correlate_rms
+from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, \
     TrajectoryConstraints, TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced
+from wmpl.Trajectory.Tests.test_CorrelateDistributed import FakeSFTP, _makeNodeHome
 from wmpl.Trajectory.Tests.test_CorrelateGeocentricRouting import _boundTraj
 from wmpl.Trajectory.Tests.test_CorrelateVersions import setDatabaseValues
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import datetime2JD
+from wmpl.Utils.remoteDataHandling import OfficialCommitChecker
 
 
 # Reference time of the test meteor and the time range of the correlator
@@ -493,6 +496,45 @@ class SmallCorrelator(object):
 
 
 
+    def saveCandidates(self, obs_ids):
+        """ Make a candidate from the observations which are not paired and give it to the simple stage, as a
+            parent with only the candidate stage does. New observations of a trajectory which is being
+            processed are held back.
+
+        Arguments:
+            obs_ids: [list] Observations of the meteor which have arrived so far.
+        """
+
+        trajs = self.dh.getComputedTrajectories(datetime2JD(DT_RANGE[0]), datetime2JD(DT_RANGE[1]), \
+            inc_processing=True)
+        used_ids = [obs_id for traj in trajs for obs_id in traj.obs_ids]
+        new_ids = [obs_id for obs_id in obs_ids if (obs_id not in used_ids) \
+            and (not self.dh.checkIfObsPaired(obs_id))]
+        if (not new_ids) or any(traj.being_processed for traj in trajs):
+            return
+
+        if trajs:
+            self.saveCandidate(sorted(trajs[0].obs_ids + new_ids), rebuilt=trajs[0].traj_id)
+        elif len(new_ids) > 1:
+            self.saveCandidate(sorted(new_ids))
+
+
+
+    def runParent(self, obs_ids):
+        """ Run a pass of a parent with only the candidate stage, whose child nodes solve the meteors.
+
+        Arguments:
+            obs_ids: [list] Observations of the meteor which have arrived so far.
+        """
+
+        self.start()
+        self.matchToDisk()
+        self.saveCandidates(obs_ids)
+        self.dh.moveUploadedData()
+        self.dh.checkAndRedistribCands()
+
+
+
     def matchToDisk(self):
         """ Match the database to the disk and remove the duplicates, as at the beginning of every bin. """
 
@@ -536,6 +578,96 @@ class SmallCorrelator(object):
 
         return {'folders': folders, 'hidden': hidden, 'rows': rows, 'paired': [row[0] for row in paired], \
             'queues': queues}
+
+
+
+class ChildNode(SmallCorrelator):
+    def __init__(self, base, monkeypatch, name, mc_mode, mc_shift=0):
+        """ Child node of a small correlator, whose home folder on the parent is reached without a network.
+
+        Arguments:
+            base: [str] Folder of the test.
+            monkeypatch: [MonkeyPatch object] Changes attributes until the test ends.
+            name: [str] Name of the node.
+            mc_mode: [int] Stage which the node runs.
+
+        Keyword arguments:
+            mc_shift: [int] Shift of the reference time by the Monte Carlo run (ms). 0 by default.
+        """
+
+        self.name = name
+        self.home = _makeNodeHome(os.path.join(str(base), 'homes'), name)
+        self.online = True
+        node_dir = os.path.join(str(base), name)
+        os.makedirs(os.path.join(node_dir, 'db'))
+
+        # The key is not used
+        cfg_path = os.path.join(node_dir, 'db', 'wmpl_remote.cfg')
+        with open(cfg_path, 'w') as f:
+            f.write('[mode]\nmode = child\n[sftp]\nhost = parent\nuser = {}\nkey = {}\n'.format(name, \
+                cfg_path))
+
+        real_connect = correlate_rms.RemoteDataHandler.getSFTPConnection
+
+        def connect(handler, verbose=False):
+            """ Open the home folder of the node on the parent. """
+
+            if handler.user != name:
+                return real_connect(handler, verbose=verbose)
+            if self.online and (handler.sftp_client is None):
+                handler.sftp_client = FakeSFTP(self.home)
+
+            return self.online
+
+
+        monkeypatch.setattr(correlate_rms.RemoteDataHandler, 'getSFTPConnection', connect)
+        monkeypatch.setattr(OfficialCommitChecker, 'isOfficial', lambda self, commit: True)
+        super().__init__(node_dir, monkeypatch, mc_mode, mc_shift=mc_shift)
+
+
+
+    def runPass(self):
+        """ Download, solve and upload, as the main program of a child does in one pass. """
+
+        self.start()
+        self.solve()
+        self.upload()
+
+
+
+    def upload(self):
+        """ Upload the results, and delete them from the databases of the node if it succeeded. """
+
+        handler = self.dh.remote_data_handler
+        is_simple = self.mc_mode == MCMODE_PHASE1
+        if not handler.pendingUpload(self.output_dir, db_dir=self.db_dir, check_phase1=is_simple):
+            return
+
+        if is_simple:
+            self.dh.closeTrajectoryDatabase()
+            self.dh.closeObservationsDatabase()
+
+        uploaded = handler.uploadToRemote(self.output_dir, db_dir=self.db_dir, \
+            db_names=(('trajectories',) if is_simple else ()), upload_phase1=is_simple)
+
+        if is_simple:
+            self.dh.trajectory_db = TrajectoryDatabase(self.db_dir, purge_records=bool(uploaded))
+            self.dh.observations_db = ObservationsDatabase(self.db_dir, purge_records=bool(uploaded))
+
+
+
+def connectNodes(small, nodes):
+    """ Write the configuration of a parent with child nodes.
+
+    Arguments:
+        small: [SmallCorrelator] The parent.
+        nodes: [list] ChildNode objects.
+    """
+
+    with open(os.path.join(small.db_dir, 'wmpl_remote.cfg'), 'w') as f:
+        f.write('[mode]\nmode = parent\n[children]\n')
+        for node in nodes:
+            f.write('{} = {},10,{}\n'.format(node.name, node.home, node.mc_mode))
 
 
 

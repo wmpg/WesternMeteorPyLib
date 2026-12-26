@@ -92,9 +92,6 @@ DISK_SYNC_EXACT_INTERVAL = 7*86400
 # Shortest time between two searches for solutions missing from the Monte Carlo queue by one process (s)
 REQUEUE_INTERVAL = 3*3600
 
-# File in the database folder listing the retirements of quarantined imports to try again
-DEFERRED_RETIRE_FILE = 'deferred_retirements.json'
-
 # Logs are deleted at startup when they were last written longer ago than this, and rotated logs are
 #   compressed after a day (days)
 LOG_KEEP_DAYS = 7
@@ -1480,8 +1477,11 @@ class RMSDataHandle(object):
 
             # Queue again for the Monte Carlo stage the solutions without it whose input is not queued, e.g.
             #   when a run stopped between recording a solution and queuing it, at most every
-            #   REQUEUE_INTERVAL over the whole time range
-            if self.mc_mode & MCMODE_PHASE1:
+            #   REQUEUE_INTERVAL over the whole time range. A parent records the solutions of its child nodes
+            #   also without the simple stage
+            remote_handler = getattr(self, 'remote_data_handler', None)
+            has_nodes = (remote_handler is not None) and (len(remote_handler.getAllRemoteNodes()) > 0)
+            if (self.mc_mode & MCMODE_PHASE1) or has_nodes:
                 now = time.time()
                 if now - last_requeue_times.get(self.phase1_dir, 0) >= REQUEUE_INTERVAL:
                     last_requeue_times[self.phase1_dir] = now
@@ -2303,6 +2303,32 @@ class RMSDataHandle(object):
             return True
 
         return False
+
+
+
+    def overwritesUnsentSolution(self, traj):
+        """ Check whether a child node still has to upload the solution of another input which has the same
+            folder name. A solution of the same input is from an interrupted run, and is saved again.
+
+        Arguments:
+            traj: [Trajectory object] Solution which is ready to be saved.
+
+        Return:
+            [bool] True if the solution must not be saved yet.
+        """
+
+        try:
+            unsent_traj = loadPickle(self.generateTrajOutputDirectoryPath(traj), \
+                traj.file_name + '_trajectory.pickle')
+        except Exception:
+            return False
+
+        # Inputs differ in the assignment of the Monte Carlo stage or in their observations
+        token, unsent_token = [getattr(solution, 'assignment_token', None) for solution in \
+            (traj, unsent_traj)]
+
+        return (token != unsent_token) \
+            or (set(traj.obs_ids + traj.ign_obs_ids) != set(unsent_traj.obs_ids + unsent_traj.ign_obs_ids))
 
 
 
@@ -3128,6 +3154,7 @@ class RMSDataHandle(object):
 
         candidate_trajectories = []
         self.loaded_cand_rebuilds = {}
+        self.loaded_cand_assignments = {}
         self.loaded_cand_files = {}
 
         # Get a list of candidates, sort them to ensure we process
@@ -3148,10 +3175,11 @@ class RMSDataHandle(object):
                 continue
             try:
                 loadedpickle = loadPickle(self.candidate_dir, fil)
-                rebuild_info = None
+                rebuild_info, assignment = None, None
                 if isinstance(loadedpickle, dict) and isinstance(loadedpickle.get('observations'), list):
                     obs_list = loadedpickle['observations']
                     rebuild_info = loadedpickle.get('rebuild')
+                    assignment = loadedpickle.get('assignment')
                 elif isinstance(loadedpickle, list):
                     obs_list = loadedpickle
                 else:
@@ -3204,6 +3232,8 @@ class RMSDataHandle(object):
                 self.loaded_cand_files[cand_idx] = fil
                 if rebuild_info is not None:
                     self.loaded_cand_rebuilds[cand_idx] = rebuild_info
+                if assignment is not None:
+                    self.loaded_cand_assignments[cand_idx] = assignment
 
             except Exception as e:
                 log.info('Candidate {} unable to be loaded, possibly not a candidate file'.format(fil))
@@ -3388,200 +3418,6 @@ class RMSDataHandle(object):
 
 
 
-    def _retireQuarantinedImport(self, files_dir, folder_name):
-        """ Retire the pending imported rows of a trajectory whose last uploaded payload was quarantined, and
-            free their observations.
-
-        Arguments:
-            files_dir: [str] Upload folder of the node.
-            folder_name: [str] Name of the trajectory folder.
-        """
-
-        if self.trajectory_db is None:
-            return
-
-        if not self._scanAndRetireImport(files_dir, folder_name):
-
-            # Try again on the next import pass, also after a restart
-            self._setDeferredRetirement(files_dir, folder_name, True)
-            return
-
-        self._setDeferredRetirement(files_dir, folder_name, False)
-
-
-
-    def _setDeferredRetirement(self, files_dir, folder_name, deferred):
-        """ Add or remove a trajectory folder in the list of retirements to try again, kept in a file in the
-            database folder.
-
-        Arguments:
-            files_dir: [str] Upload folder of the node.
-            folder_name: [str] Name of the trajectory folder.
-            deferred: [bool] Add the folder if True, remove it if False.
-        """
-
-        list_path = os.path.join(self.db_dir, DEFERRED_RETIRE_FILE)
-        entries = self._loadDeferredRetirements()
-        entry = [files_dir, folder_name]
-        if deferred and (entry not in entries):
-            entries.append(entry)
-        elif (not deferred) and (entry in entries):
-            entries.remove(entry)
-        else:
-            return
-
-        try:
-            writeTextAtomic(list_path, json.dumps(entries))
-        except OSError as e:
-            log.warning('unable to write {}: {}'.format(list_path, e))
-
-
-
-    def _loadDeferredRetirements(self):
-        """ Load the list of retirements of quarantined imports to try again.
-
-        Return:
-            [list] A list of [files_dir, folder_name] entries.
-        """
-
-        try:
-            with open(os.path.join(self.db_dir, DEFERRED_RETIRE_FILE)) as f:
-                return [list(entry) for entry in json.load(f)]
-        except (OSError, ValueError, TypeError):
-            return []
-
-
-
-    def _retryDeferredRetirements(self):
-        """ Try again the retirements of quarantined imports which were put off because a node folder could
-            not be read.
-        """
-
-        for files_dir, folder_name in self._loadDeferredRetirements():
-            self._retireQuarantinedImport(files_dir, folder_name)
-
-
-
-    def _scanAndRetireImport(self, files_dir, folder_name):
-        """ Retire the pending imported rows of a trajectory if no payload of it is left on any node.
-
-        Arguments:
-            files_dir: [str] Upload folder of the node.
-            folder_name: [str] Name of the trajectory folder.
-
-        Return:
-            [bool] False if a node folder could not be read and the rows were kept, True otherwise.
-        """
-
-        # Keep the rows while another payload of the same trajectory waits to be imported, from this node or
-        #   from any other one
-        pending_names = [folder_name, folder_name + '_trajectory.pickle']
-        node_dirs = [files_dir]
-        if self.remote_data_handler is not None:
-
-            # The folders of a node which was unavailable when the configuration was read are not known
-            if getattr(self.remote_data_handler, 'unavailable_nodes', None):
-                return False
-
-            node_dirs += [os.path.join(node.dirpath, 'files') for node in \
-                self.remote_data_handler.getAllRemoteNodes()]
-        pending_dirs = []
-        for node_dir in node_dirs:
-            pending_dirs += [os.path.join(node_dir, 'trajectories'), os.path.join(node_dir, 'phase1')]
-        for pending_dir in pending_dirs:
-
-            # Keep the rows if a folder which may hold a payload cannot be read now
-            try:
-                entries = os.listdir(pending_dir)
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-            except OSError:
-                return False
-
-            # A payload being installed, or still being uploaded under its temporary transfer name, is pending
-            for entry in entries:
-                if any((entry == name) or entry.startswith(name + '.importing_') \
-                    or entry.startswith(name + '.filepart') for name in pending_names):
-                    return True
-
-        # Drop the trajectory from the snapshots kept for a later merge, as nothing of it is left to install
-        self._dropFromSnapshots(files_dir, folder_name)
-
-        for traj_id, traj_file_path, obs_ids, traj_version in \
-            self.trajectory_db.getImportingTrajectories(folder_name):
-
-            # Keep a row whose solution is already installed or queued
-            if self._installedPayloadMatches(traj_id, traj_file_path, obs_ids, traj_version=traj_version):
-                continue
-
-            if self.trajectory_db.retireImportedTrajectory(traj_id, traj_version=traj_version):
-                log.info("{:s} has no usable upload left, retiring it".format(str(traj_id)))
-                self.releaseUnusedObservations(obs_ids)
-
-        return True
-
-
-
-    def _installedPayloadMatches(self, traj_id, traj_file_path, obs_ids, traj_version=1):
-        """ Check if the installed trajectory file or the queued phase1 input in the folder of a trajectory
-            is that trajectory, and not an older solution of the same meteor saved in the same folder.
-
-        Arguments:
-            traj_id: [str] Trajectory ID.
-            traj_file_path: [str] Path to the trajectory pickle relative to the output directory.
-            obs_ids: [list] IDs of the used and ignored observations of the trajectory.
-
-        Keyword arguments:
-            traj_version: [int] Version of the solution. 1 by default.
-
-        Return:
-            [bool] True if an installed file holds this version of the trajectory with the same observations.
-        """
-
-        traj_file = localPath(self.output_dir, traj_file_path)
-        phase1_name = os.path.basename(os.path.dirname(traj_file)) + '_trajectory.pickle'
-        file_list = [traj_file] + [os.path.join(self.phase1_dir, name) for name in [phase1_name, \
-            phase1_name + '_processing']]
-
-        for file_path in file_list:
-            if not os.path.isfile(file_path):
-                continue
-
-            try:
-                traj = loadPickle(*os.path.split(file_path))
-            except Exception:
-                continue
-
-            if (getattr(traj, 'traj_id', None) != traj_id) or (getTrajVersion(traj) != traj_version):
-                continue
-
-            # Compare the observations if the file lists them
-            file_obs = getattr(traj, 'obs_ids', None)
-            if (file_obs is not None) and obs_ids \
-                and (set(list(file_obs) + list(getattr(traj, 'ign_obs_ids', None) or [])) != set(obs_ids)):
-                continue
-
-            return True
-
-        return False
-
-
-
-    def _activateInstalledImports(self):
-        """ Activate the pending imported rows whose trajectory file or phase1 input is already installed,
-            e.g. by another importer which stopped before it activated them.
-        """
-
-        if self.trajectory_db is None:
-            return
-
-        for traj_id, traj_file_path, obs_ids, traj_version in self.trajectory_db.getImportingTrajectories():
-            if self._installedPayloadMatches(traj_id, traj_file_path, obs_ids, traj_version=traj_version):
-                if self.trajectory_db.activateImportedTrajectory(traj_id, traj_version=traj_version):
-                    log.info("{:s} is installed, activating it".format(str(traj_id)))
-
-
-
     def _makeImportClaimName(self, base_name):
         """ Build an atomic import-claim filename embedding the owner PID and claim timestamp.
 
@@ -3668,63 +3504,6 @@ class RMSDataHandle(object):
                 log.warning("releasing the claim of {} on {} which never received it".format(base_cand, \
                     owner))
                 self.candidate_db.unmarkBeingProcessed(base_cand)
-
-
-
-    def _dropFromSnapshots(self, files_dir, folder_name):
-        """ Remove the rows of the trajectories in the given folder from the database snapshots waiting in the
-            upload folder of a node, and remove a snapshot left without rows.
-
-        Arguments:
-            files_dir: [str] Upload folder of the node.
-            folder_name: [str] Name of the trajectory folder.
-        """
-
-        for snapshot_path in glob.glob(os.path.join(files_dir, 'trajectories*.db')):
-            if '.importing_' in os.path.basename(snapshot_path):
-                continue
-
-            try:
-                con = sqlite3.connect(snapshot_path, timeout=30.0)
-                rows = con.execute('select traj_id, traj_file_path from trajectories').fetchall()
-                drop_ids = [traj_id for traj_id, traj_file_path in rows if traj_file_path \
-                    and (pathlib.PurePosixPath(storedPath(traj_file_path)).parent.name == folder_name)]
-                if drop_ids:
-                    con.execute('delete from trajectories where traj_id in ({})'.format( \
-                        ','.join(['?']*len(drop_ids))), drop_ids)
-                    con.commit()
-                    log.info("{:s} has no usable upload left, dropping it from {:s}".format(folder_name, \
-                        os.path.basename(snapshot_path)))
-                empty = drop_ids and (len(drop_ids) == len(rows)) and (con.execute( \
-                    'select count(*) from failed_trajectories').fetchone()[0] == 0)
-                con.close()
-            except Exception as e:
-                log.warning('unable to update the snapshot {}: {}'.format(snapshot_path, e))
-                continue
-
-            if empty:
-                self._removeDbWithSidecars(snapshot_path)
-
-
-
-    def _keepSnapshotRows(self, snapshot_path, traj_ids):
-        """ Remove all rows but the given trajectories from an uploaded database snapshot.
-
-        Arguments:
-            snapshot_path: [str] Path to the snapshot.
-            traj_ids: [set] IDs of the trajectories to keep.
-        """
-
-        try:
-            con = sqlite3.connect(snapshot_path, timeout=30.0)
-            id_list = list(traj_ids)
-            con.execute('delete from trajectories where traj_id not in ({})'.format( \
-                ','.join(['?']*len(id_list))), id_list)
-            con.execute('delete from failed_trajectories')
-            con.commit()
-            con.close()
-        except Exception as e:
-            log.warning('unable to reduce the snapshot {}: {}'.format(snapshot_path, e))
 
 
 
@@ -3824,6 +3603,11 @@ class RMSDataHandle(object):
         if self.trajectory_db.getJournalEntries():
             _, lock_file = self.lockPublication()
             self.unlockPublication(lock_file)
+
+        # Delete the rows which older code added for uploads without files, as the row is now added when the
+        #   files arrive
+        if self.observations_db is not None:
+            self.releaseUnusedObservations(self.trajectory_db.deleteImportingTrajectories())
 
 
 
@@ -4192,9 +3976,9 @@ class RMSDataHandle(object):
 
             return False
 
-        if entry['obs_ids']:
-            self.observations_db.addPairedObservations(entry['obs_ids'], \
-                [entry['jdt_ref']]*len(entry['obs_ids']))
+        if entry['obs_ids'] and (not self.observations_db.addPairedObservations(entry['obs_ids'], \
+            [entry['jdt_ref']]*len(entry['obs_ids']))):
+            raise RuntimeError("the observations could not be marked as paired")
 
         # Remove the replaced solution, unless the new one took its place already
         old_traj = None
@@ -4237,7 +4021,13 @@ class RMSDataHandle(object):
         if old_traj is not None:
             self.linkReplacedID(old_traj, traj)
         if self.trajectory_db.getTrajStatus(traj.traj_id, traj_version=entry['traj_version']) == 1:
-            self.publishPhase1Input(traj, save_phase1=entry['queue_input'])
+
+            # The input of an uploaded solution is given out after all uploads were imported, as one of them
+            #   can replace the solution
+            if entry.get('uploaded', False):
+                savePickle(traj, self.phase1_dir, '{}_trajectory.pickle'.format(traj.longname))
+            else:
+                self.publishPhase1Input(traj, save_phase1=entry['queue_input'])
 
         return True
 
@@ -4496,6 +4286,21 @@ class RMSDataHandle(object):
 
 
 
+    def _warnNewerNode(self, node):
+        """ Warn once for each node that it runs a newer version of WMPL than this parent.
+
+        Arguments:
+            node: [RemoteNode] The child node.
+        """
+
+        if node.nodename not in self.outdated_nodes_warned:
+            self.outdated_nodes_warned.add(node.nodename)
+            log.warning("node {:s} runs a newer version of WMPL than this computer, so it is skipped. Its " \
+                "results stay in its folder and it gets no new work until WMPL is updated " \
+                "here".format(node.nodename))
+
+
+
     def _rejectOutdatedNode(self, node, files_dir, reason, report):
         """ Keep the results of a node whose code the parent does not accept out of the archive, see
             RemoteDataHandler.nodeRejection(). Everything it uploaded is quarantined in
@@ -4530,22 +4335,9 @@ class RMSDataHandle(object):
         if node.mode == MCMODE_PHASE1:
             upload_paths += glob.glob(os.path.join(files_dir, 'phase1', '*.pickle'))
 
-        quarantined_folders = set()
         for path in upload_paths:
             sub_dir = os.path.relpath(os.path.dirname(path), files_dir)
             self._quarantineBadUpload(path, os.path.join(version_dir, sub_dir))
-            if not os.path.exists(path):
-
-                # Use the name of the upload without the claim of an import which was interrupted
-                name = os.path.basename(path).split('.importing_')[0]
-                if sub_dir == 'trajectories':
-                    quarantined_folders.add(name)
-                elif name.endswith('_trajectory.pickle'):
-                    quarantined_folders.add(stripDispatchedPhase1Name(name)[:-len('_trajectory.pickle')])
-
-        # Retire the pending imported rows whose last payload was quarantined, freeing their observations
-        for folder_name in sorted(quarantined_folders):
-            self._retireQuarantinedImport(files_dir, folder_name)
 
         # Take back the candidates the node finished, which are its unchanged inputs, so they are solved again
         if node.mode in (MCMODE_PHASE1, 0):
@@ -4566,7 +4358,7 @@ class RMSDataHandle(object):
         """
 
         log.info('merging in any remotely processed data')
-        self._retryDeferredRetirements()
+
         for node in self.remote_data_handler.getAllRemoteNodes():
             files_dir = os.path.join(node.dirpath, 'files')
 
@@ -4577,6 +4369,11 @@ class RMSDataHandle(object):
 
             rejected_root = os.path.join(files_dir, 'rejected')
 
+            # Leave everything in the folder of a newer node until this computer is updated
+            if self.remote_data_handler.isNodeNewer(files_dir):
+                self._warnNewerNode(node)
+                continue
+
             # Use nothing from a node whose code the parent does not accept, and tell its operator why
             reason, report = self.remote_data_handler.updateNodeNotices(files_dir)
             if reason is not None:
@@ -4584,87 +4381,6 @@ class RMSDataHandle(object):
                 continue
 
             self._recoverStaleImports(files_dir)
-
-            # Merge trajectory databases first and pair only observations belonging to accepted trajectories,
-            #   removing each companion observations database once its trajectory database has merged
-            merged_rejected = {}
-            if verbose:
-                log.info("checking for uploaded traj databases in {}".format(files_dir))
-            # Merge the snapshots in the order they were uploaded, as their names are random
-            def _uploadTime(path):
-                try:
-                    return os.path.getmtime(path)
-                except OSError:
-                    return float('inf')
-
-            trajdb_paths = sorted(glob.glob(os.path.join(files_dir, 'trajectories*.db')), key=_uploadTime)
-            for trajdb_path in trajdb_paths:
-                if '.importing_' in os.path.basename(trajdb_path):
-                    continue
-                claim_db = self._makeImportClaimName(trajdb_path)
-                try:
-                    os.rename(trajdb_path, claim_db)
-                except OSError:
-                    continue
-
-                if self.trajectory_db.mergeTrajDatabase(claim_db, pending_import=True):
-                    for rej_tid, rej_version in self.trajectory_db.rejected_versions.items():
-                        merged_rejected[rej_tid] = max(rej_version, merged_rejected.get(rej_tid, 0))
-
-                    # Activate any merged rows whose files are already present on disk
-                    for acc_tid, acc_rel, acc_obs, acc_version in getattr(self.trajectory_db, \
-                        'merged_traj_paths', ()):
-                        if acc_rel and self._installedPayloadMatches(acc_tid, acc_rel, acc_obs, \
-                            traj_version=acc_version):
-                            self.trajectory_db.activateImportedTrajectory(acc_tid, traj_version=acc_version)
-
-                    # Mark only the observations of accepted child trajectories as paired, and release any
-                    #   observations dropped from parent rows overwritten during the merge
-                    merged_obs = getattr(self.trajectory_db, 'merged_obs', [])
-                    paired_ok = True
-                    if merged_obs and (self.observations_db is not None):
-                        paired_ok = self.observations_db.addPairedObservations( \
-                            [obs_id for obs_id, _ in merged_obs], [jdt_ref for _, jdt_ref in merged_obs])
-                    replaced_obs = getattr(self.trajectory_db, 'replaced_obs_ids', None)
-                    if replaced_obs:
-                        self.releaseUnusedObservations(list(replaced_obs))
-
-                    # Keep the whole snapshot if its observations could not be marked paired, so the next
-                    #   pass merges it again and marks them
-                    if not paired_ok:
-                        log.warning("unable to mark the observations of {:s} as paired, keeping it for the " \
-                            "next pass".format(os.path.basename(trajdb_path)))
-                        try:
-                            os.rename(claim_db, trajdb_path)
-                        except OSError:
-                            pass
-                        continue
-
-                    # Keep only the rows held back by a live claim in the snapshot, to merge them once the
-                    #   claim ends
-                    deferred_ids = getattr(self.trajectory_db, 'deferred_traj_ids', set())
-                    if deferred_ids:
-                        log.info("keeping {:d} trajectories of {:s} until the claims on older solutions " \
-                            "end".format(len(deferred_ids), os.path.basename(trajdb_path)))
-                        self._keepSnapshotRows(claim_db, deferred_ids)
-                        try:
-                            os.rename(claim_db, trajdb_path)
-                        except OSError:
-                            pass
-                    else:
-                        self._removeDbWithSidecars(claim_db)
-
-                    # Remove the companion observations database uploaded alongside this trajectory database
-                    traj_base = os.path.basename(trajdb_path)
-                    if traj_base.startswith('trajectories'):
-                        obs_companion = os.path.join(files_dir, \
-                            'observations' + traj_base[len('trajectories'):])
-                        self._removeDbWithSidecars(obs_companion)
-                else:
-                    try:
-                        os.rename(claim_db, trajdb_path)
-                    except OSError:
-                        pass
 
             # Import completed trajectory folders, atomically claiming each folder before reading it
             moved_trajs = 0
@@ -4716,7 +4432,6 @@ class RMSDataHandle(object):
                             'quarantining'.format(traj))
                         self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'trajectories'), \
                             name=traj)
-                        self._retireQuarantinedImport(files_dir, traj)
                         continue
 
                     try:
@@ -4727,16 +4442,19 @@ class RMSDataHandle(object):
                         log.warning('unable to load uploaded trajectory pickle in {}: {}'.format(traj, e))
                         self._quarantineBadUpload(claim_path, os.path.join(rejected_root, 'trajectories'), \
                             name=traj)
-                        self._retireQuarantinedImport(files_dir, traj)
                         continue
 
                     uploaded_version = getTrajVersion(uploaded_traj)
                     uploaded_status = self.trajectory_db.getTrajStatus(uploaded_traj.traj_id, \
                         traj_version=uploaded_version)
 
+                    # The trajectory which the node solved again, which a node with older code does not tell
+                    base_id = (getattr(uploaded_traj, 'assignment', None) or {}).get('traj_id')
+
                     # Keep an upload held back only by a live claim on an older solution of the same meteor,
                     #   to import it once the claim ends
-                    if (uploaded_status != 0) and self.trajectory_db.isBlockedByLiveClaim(uploaded_traj):
+                    if (uploaded_status != 0) and self.trajectory_db.isBlockedByLiveClaim(uploaded_traj, \
+                        orig_traj_id=base_id):
                         log.info("{:s} waits for the claim on an older solution to end".format( \
                             str(uploaded_traj.traj_id)))
                         if not bool(getattr(uploaded_traj, 'phase_1_only', False)):
@@ -4783,29 +4501,28 @@ class RMSDataHandle(object):
                             elif self.isSupersededUpload(uploaded_traj, os.path.join(pre_path, pre_file)):
                                 superseded = True
 
-                    # Discard any superseded, rejected, removed, or rowless mode-2 upload
-                    if superseded or db_rejected or (uploaded_status == 0) \
-                        or ((uploaded_status is None) \
-                        and ((not is_ph1) \
-                        or (uploaded_version <= merged_rejected.get(uploaded_traj.traj_id, 0)))):
+                    # A Monte Carlo solution needs the row of its simple solution, and a second copy of a
+                    #   simple solution brings no new observations
+                    if uploaded_status is None:
+                        is_useless = not is_ph1
+                    else:
+                        obs_ids = uploaded_traj.obs_ids + uploaded_traj.ign_obs_ids
+                        is_useless = is_ph1 and (self.trajectory_db.obsUsedByActive(obs_ids) == set(obs_ids))
+
+                    # Discard any superseded, rejected, removed or useless upload
+                    if superseded or db_rejected or (uploaded_status == 0) or is_useless:
                         log.info("{:s} was rejected or superseded, discarding the upload".format( \
                             str(uploaded_traj.traj_id)))
                         shutil.rmtree(claim_path, ignore_errors=True)
-
-                        # Retire a pending imported row of the discarded upload and free its observations
-                        upload_obs = list(getattr(uploaded_traj, 'obs_ids', None) or []) \
-                            + list(getattr(uploaded_traj, 'ign_obs_ids', None) or [])
-                        if self.trajectory_db.retireImportedTrajectory(uploaded_traj.traj_id, \
-                            obs_ids=upload_obs, traj_version=uploaded_version):
-                            self.releaseUnusedObservations(upload_obs)
                         continue
 
-                    # Keep unknown non-rejected mode-1 folders pending until their database snapshot arrives
-                    if (uploaded_status is None) and is_ph1:
-                        try:
-                            os.rename(claim_path, src_path)
-                        except OSError:
-                            pass
+                    # Publish a simple solution, or keep the upload to retry on the next pass
+                    if is_ph1:
+                        if self._publishUpload(uploaded_traj, claim_path, base_id=base_id):
+                            shutil.rmtree(claim_path, ignore_errors=True)
+                            moved_trajs += 1
+                        else:
+                            self._giveBackUpload(claim_path, src_path)
                         continue
 
                     # Remove the folder of the solution before the Monte Carlo run once it is replaced
@@ -4817,7 +4534,7 @@ class RMSDataHandle(object):
                     #   claimed folder if the process stops
                     entry_id = self.trajectory_db.addJournalEntry({'kind': 'import', \
                         'mc_mode': self.mc_mode, 'traj_id': uploaded_traj.traj_id, \
-                        'traj_version': uploaded_version, 'phase_1_only': is_ph1, \
+                        'traj_version': uploaded_version, 'phase_1_only': False, \
                         'claim_path': os.path.abspath(claim_path), 'old_dir': old_dir, \
                         'traj_file_path': self.relativeTrajPath(os.path.join(targ_path, pickle_names[0]))})
 
@@ -4826,32 +4543,19 @@ class RMSDataHandle(object):
                         log.warning("unable to copy all files of {:s}, will try later".format(traj))
                         if entry_id is not None:
                             self.trajectory_db.removeJournalEntry(entry_id)
-                        if not is_ph1:
-                            deferred_mc_tids.add(uploaded_traj.traj_id)
-                        try:
-                            os.rename(claim_path, src_path)
-                        except OSError:
-                            pass
+                        deferred_mc_tids.add(uploaded_traj.traj_id)
+                        self._giveBackUpload(claim_path, src_path)
                         continue
 
-                    # Point the database at the new folder of a Monte Carlo solution, or activate a pending
-                    #   remotely imported phase1 row now that its files are installed on disk
-                    if not is_ph1:
-                        uploaded_traj.traj_file_path = os.path.join(targ_path, pickle_names[0])
-                        mc_updated = self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
-                        if (not mc_updated) and getattr(self, 'last_mc_update_error', False):
-                            log.warning("unable to commit {:s} to the database, will retry later".format( \
-                                traj))
-                            self.trajectory_db.removeJournalEntry(entry_id)
-                            deferred_mc_tids.add(uploaded_traj.traj_id)
-                            try:
-                                os.rename(claim_path, src_path)
-                            except OSError:
-                                pass
-                            continue
-                    else:
-                        self.trajectory_db.activateImportedTrajectory(uploaded_traj.traj_id, \
-                            traj_version=uploaded_version)
+                    # Point the database at the new folder of a Monte Carlo solution
+                    uploaded_traj.traj_file_path = os.path.join(targ_path, pickle_names[0])
+                    mc_updated = self.updateTrajectoryAfterMC(uploaded_traj, verbose=verbose)
+                    if (not mc_updated) and getattr(self, 'last_mc_update_error', False):
+                        log.warning("unable to commit {:s} to the database, will retry later".format(traj))
+                        self.trajectory_db.removeJournalEntry(entry_id)
+                        deferred_mc_tids.add(uploaded_traj.traj_id)
+                        self._giveBackUpload(claim_path, src_path)
+                        continue
 
                     if (old_dir is not None) and os.path.isdir(pre_path):
                         log.info("removing {:s}".format(pre_path))
@@ -4895,8 +4599,6 @@ class RMSDataHandle(object):
                     except Exception as e:
                         log.warning('unable to load uploaded phase1 {}: {}, quarantining'.format(fil, e))
                         self._quarantineBadUpload(claim_file, os.path.join(rejected_root, 'phase1'), name=fil)
-                        if fil.endswith('_trajectory.pickle'):
-                            self._retireQuarantinedImport(files_dir, fil[:-len('_trajectory.pickle')])
                         continue
 
                     # On a drain node, leave any input currently claimed by this node for returnPhase1Input()
@@ -4928,27 +4630,22 @@ class RMSDataHandle(object):
                             pass
                         continue
 
+                    # The input of a new solution was queued when its folder was imported. The inputs which
+                    #   were given to a node have the trajectory ID in their name
+                    is_queued = (ph1_status is not None) and (extractPhase1TrajId(fil) is None)
+
                     db_rejected = self.trajectory_db.isTrajectoryRejected(ph1_traj)
-                    if db_rejected or (ph1_status == 0) \
-                        or ((ph1_status is None) \
-                        and (ph1_version <= merged_rejected.get(ph1_traj.traj_id, 0))) \
+                    if db_rejected or (ph1_status == 0) or is_queued \
                         or self.isSupersededUpload(ph1_traj, installed_file):
-                        log.info("{:s} is rejected, superseded, or removed, " \
-                            "discarding the upload".format(fil))
+                        log.info("{:s} is {:s}, discarding the upload".format(fil, "queued already" \
+                            if is_queued else "rejected, superseded, or removed"))
                         try:
                             os.remove(claim_file)
                         except OSError:
                             pass
-
-                        # Retire a pending imported row of the discarded upload and free its observations
-                        upload_obs = list(getattr(ph1_traj, 'obs_ids', None) or []) \
-                            + list(getattr(ph1_traj, 'ign_obs_ids', None) or [])
-                        if self.trajectory_db.retireImportedTrajectory(ph1_traj.traj_id, \
-                            obs_ids=upload_obs, traj_version=ph1_version):
-                            self.releaseUnusedObservations(upload_obs)
                         continue
 
-                    # Keep unknown non-rejected phase1 inputs pending until their database snapshot arrives
+                    # Keep the input until the folder of its solution was imported
                     if ph1_status is None:
                         try:
                             os.rename(claim_file, src_file)
@@ -4957,8 +4654,6 @@ class RMSDataHandle(object):
                         continue
 
                     if safeCopyOrMove(claim_fil, remote_ph1dir, self.phase1_dir, targ_name=fil, move=True):
-                        self.trajectory_db.activateImportedTrajectory(ph1_traj.traj_id, \
-                            traj_version=ph1_version)
                         moved_ph1 += 1
 
                     # Keep the upload to retry on the next pass if it could not be copied
@@ -4971,6 +4666,9 @@ class RMSDataHandle(object):
 
                 if moved_ph1 > 0:
                     log.info('moved {} new phase 1 solutions from {}'.format(moved_ph1, node.nodename))
+
+            # Use the databases after the folders, so the solutions whose files were damaged are known
+            self._importDatabases(files_dir)
 
             # If the node was in mode 1 (or unknown drain mode) move any uploaded processed candidate receipts
             remote_canddir = os.path.join(files_dir, 'candidates', 'processed')
@@ -4994,9 +4692,11 @@ class RMSDataHandle(object):
                     except OSError:
                         continue
 
-                    # Release the candidate claim only if no newer dispatch of the same candidate is active
+                    # Release the candidate claim only if it is of this node and no newer dispatch of the same
+                    #   candidate is active
                     base_cand = stripDispatchToken(fil)
-                    if self.candidate_db and (not self._isCandDispatchedAnywhere(base_cand)):
+                    if self.candidate_db and (self.candidate_db.getClaimOwner(base_cand) == node.nodename) \
+                        and (not self._isCandDispatchedAnywhere(base_cand)):
                         self.candidate_db.unmarkBeingProcessed(base_cand)
 
                     safeCopyOrMove(claim_fil, remote_canddir, targ_dir, targ_name='{}-{}'.format(fil, \
@@ -5099,6 +4799,13 @@ class RMSDataHandle(object):
                         self._quarantineBadUpload(claim_file, os.path.join(rejected_root, \
                             'phase1_processed'), name=fil)
 
+                    # Remove the copy of the input which is still in the queue if the parent stopped while it
+                    #   gave the input to the node, so it is not solved twice
+                    queued_path = os.path.join(self.phase1_dir, stripDispatchedPhase1Name(fil))
+                    if (receipt_traj is not None) and (self._loadSolution(queued_path, receipt_tid, \
+                        receipt_version) is not None):
+                        os.remove(queued_path)
+
                     if self.trajectory_db and (receipt_tid is not None) \
                         and (not self.isSupersededTrajectory(receipt_tid, obs_ids=receipt_obs, \
                         traj_version=receipt_version)):
@@ -5113,15 +4820,192 @@ class RMSDataHandle(object):
                     log.info('moved {} processed phase 1 solutions from {}'.format(moved_ph1_proc, \
                         node.nodename))
 
-        # Activate the pending imported rows whose payload was installed by an importer which then stopped
-        self._activateInstalledImports()
-
         return True
 
 
 
+    def _importDatabases(self, files_dir):
+        """ Take the failed trajectories from the databases which a child node uploaded. Its solutions are
+            imported from their files.
+
+        Arguments:
+            files_dir: [str] Upload folder of the node.
+        """
+
+        for trajdb_path in glob.glob(os.path.join(files_dir, 'trajectories*.db')):
+            if '.importing_' in os.path.basename(trajdb_path):
+                continue
+
+            claim_db = self._makeImportClaimName(trajdb_path)
+            try:
+                os.rename(trajdb_path, claim_db)
+            except OSError:
+                continue
+
+            if not self.trajectory_db.mergeFailedTrajectories(claim_db):
+                self._giveBackUpload(claim_db, trajdb_path)
+                continue
+
+            self._forgetDamagedCandidates(files_dir, claim_db)
+            self._removeDbWithSidecars(claim_db)
+
+        # Remove the observations databases which nodes with older code upload, as nothing reads them
+        for obsdb_path in glob.glob(os.path.join(files_dir, 'observations*.db')):
+            self._removeDbWithSidecars(obsdb_path)
+
+
+
+    def _forgetDamagedCandidates(self, files_dir, db_path):
+        """ Forget the candidates of the solutions whose uploaded files were damaged, so they are solved
+            again. This is done once for a folder, as its files can be damaged every time.
+
+        Arguments:
+            files_dir: [str] Upload folder of the node.
+            db_path: [str] Path to the trajectory database which the node uploaded with the solutions.
+        """
+
+        rejected_dir = os.path.join(files_dir, 'rejected', 'trajectories')
+        if (self.candidate_db is None) or (not os.path.isdir(rejected_dir)):
+            return
+
+        rejected_names = os.listdir(rejected_dir)
+        try:
+            con = sqlite3.connect(db_path, timeout=30.0)
+            rows = con.execute('select traj_id, cand_id, traj_file_path from trajectories').fetchall()
+            con.close()
+        except sqlite3.Error as e:
+            log.warning('unable to read {}: {}'.format(db_path, e))
+            return
+
+        for traj_id, cand_id, traj_file_path in rows:
+            folder_name = pathlib.PurePosixPath(storedPath(traj_file_path)).parent.name
+            n_rejected = sum(name.startswith(folder_name) for name in rejected_names)
+            if (n_rejected == 1) and (self.trajectory_db.getTrajStatus(traj_id) is None):
+                log.info("the upload of {} was damaged, solving it again".format(traj_id))
+                self.candidate_db.removeCandidate(cand_id)
+
+
+
+    def _giveBackUpload(self, claim_path, src_path):
+        """ Give a claimed upload its name back, so the next pass imports it.
+
+        Arguments:
+            claim_path: [str] Path to the claimed file or folder.
+            src_path: [str] Path under which it was uploaded.
+        """
+
+        try:
+            os.rename(claim_path, src_path)
+        except OSError:
+            pass
+
+
+
+    def _publishUpload(self, traj, claim_path, base_id=None):
+        """ Publish a simple solution of a child node in place of the solutions it replaces, which stay valid
+            until all its files were copied. The publication lock has to be held.
+
+        Arguments:
+            traj: [Trajectory object] Uploaded solution.
+            claim_path: [str] Path to the claimed folder.
+
+        Keyword arguments:
+            base_id: [str] ID of the trajectory which was solved again. None by default, if there is none or
+                it is not known.
+
+        Return:
+            [bool] True if it was published, False if it has to be tried again later.
+        """
+
+        obs_ids = traj.obs_ids + traj.ign_obs_ids
+
+        # The new solution takes the place of the one whose observations it has, the others are removed
+        orig_traj, other_trajs = None, []
+        for old_traj in self._findReplacedTrajectories(traj, base_id=base_id):
+            if (orig_traj is None) and (set(old_traj.obs_ids + old_traj.ign_obs_ids) <= set(obs_ids)):
+                orig_traj = old_traj
+            else:
+                other_trajs.append(old_traj)
+
+        if not self.beginPublication(traj, orig_traj=orig_traj):
+            return False
+        entry = self.publication[1]
+        entry['obs_ids'] = obs_ids
+        entry['uploaded'] = True
+
+        try:
+            # Remove nothing before the new solution is there
+            staged_path = os.path.join(self.getStagedDir(entry), posixpath.basename(entry['traj_file_path']))
+            if (not self._copyUploadedFiles(claim_path, os.path.dirname(staged_path))) \
+                or (not os.path.isfile(staged_path)):
+                raise RuntimeError("the files could not be copied")
+
+            for old_traj in other_trajs:
+                self.retireTrajectory(old_traj.traj_id, getTrajVersion(old_traj), \
+                    old_traj.obs_ids + old_traj.ign_obs_ids, traj_file_path=old_traj.traj_file_path)
+
+            if not self.confirmPublication():
+                raise RuntimeError("the journal could not be written")
+
+            published = self._finishEntry(entry)
+            self.endPublication()
+
+        except Exception as e:
+            log.warning("unable to import {}: {}".format(traj.traj_id, e))
+            published = self.recoverPublication()
+
+        if published:
+            for old_traj in other_trajs:
+                self.linkReplacedID(old_traj, traj)
+
+        return published
+
+
+
+    def _findReplacedTrajectories(self, traj, base_id=None):
+        """ Find the valid solutions which a simple solution of a child node replaces. These are the one which
+            was solved again, and the ones with the same reference time or folder, which can exist only once.
+
+        Arguments:
+            traj: [Trajectory object] Uploaded solution.
+
+        Keyword arguments:
+            base_id: [str] ID of the trajectory which was solved again. None by default, if there is none or
+                it is not known.
+
+        Return:
+            [list] TrajectoryReduced objects, the one which was solved again first.
+        """
+
+        rows = []
+        for traj_id in [base_id, traj.traj_id]:
+            rows += [row for row in self.trajectory_db.getTrajById(self.output_dir, traj_id) \
+                if self.trajectory_db.getTrajStatus(traj_id) == 1]
+
+        # The name of the folder has the reference time to 1 ms
+        folder_name = os.path.basename(self.generateTrajOutputDirectoryPath(traj))
+        jdt_margin = 0.001/86400
+        for row in self.trajectory_db.getTrajBasics(self.output_dir, (traj.jdt_ref - jdt_margin, \
+            traj.jdt_ref + jdt_margin)):
+
+            if (row['jdt_ref'] == traj.jdt_ref) \
+                or (os.path.basename(os.path.dirname(row['traj_file_path'])) == folder_name):
+                rows.append(row)
+
+        old_trajs = []
+        for row in rows:
+            old_traj = TrajectoryReduced(None, json_dict=row)
+            old_traj.pre_mc_longname = os.path.basename(os.path.dirname(old_traj.traj_file_path))
+            if old_traj.traj_id not in [found_traj.traj_id for found_traj in old_trajs]:
+                old_trajs.append(old_traj)
+
+        return old_trajs
+
+
+
     def _copyUploadedFiles(self, claim_path, targ_path):
-        """ Copy the files of a claimed upload into the folder of the trajectory.
+        """ Copy the files of a claimed upload into the folder of the trajectory, except the ones which were
+            not completely written or uploaded.
 
         Arguments:
             claim_path: [str] Path to the claimed folder.
@@ -5133,7 +5017,8 @@ class RMSDataHandle(object):
 
         copy_ok = True
         for src_name in os.listdir(claim_path):
-            if ('filepart' in src_name) or (src_name == UPLOAD_COMPLETE_MARKER):
+            if ('filepart' in src_name) or src_name.startswith('_tmp_') \
+                or (src_name == UPLOAD_COMPLETE_MARKER):
                 continue
 
             if not os.path.isfile(os.path.join(claim_path, src_name)):
@@ -5176,8 +5061,11 @@ class RMSDataHandle(object):
         if (traj is None) or (bool(getattr(traj, 'phase_1_only', False)) != entry['phase_1_only']):
             return False
 
+        # An import of a simple solution was begun by older code, whose row waits for the files
         if entry['phase_1_only']:
-            self.trajectory_db.activateImportedTrajectory(traj.traj_id, traj_version=entry['traj_version'])
+            self.addTrajectory(traj)
+            obs_ids = traj.obs_ids + traj.ign_obs_ids
+            self.observations_db.addPairedObservations(obs_ids, [traj.jdt_ref]*len(obs_ids))
         elif (not self.updateTrajectoryAfterMC(traj)) and self.last_mc_update_error:
             return False
 
@@ -5385,7 +5273,8 @@ class RMSDataHandle(object):
                 continue
 
             # Take back all work of a node with a stop file, or whose code the parent does not accept
-            version_ok = self.remote_data_handler.nodeAccepted(files_dir)
+            is_newer = self.remote_data_handler.isNodeNewer(files_dir)
+            version_ok = is_newer or self.remote_data_handler.nodeAccepted(files_dir)
             stop_present = os.path.isfile(os.path.join(files_dir, 'stop')) or (not version_ok)
             drain_only = (node.capacity == 0)
 
@@ -5420,6 +5309,8 @@ class RMSDataHandle(object):
                                 src_path, src_name = os.path.split(full_name)
                                 self.returnPhase1Input(src_path, src_name, only_if_claimed=(node.mode == 0), \
                                     node_name=node.nodename)
+            elif is_newer:
+                self._warnNewerNode(node)
             else:
                 # If the stop file isn't present and the node is idle (both queue and inprogress empty),
                 #   top it up from the local pool
@@ -5783,7 +5674,8 @@ class RMSDataHandle(object):
                     payload = {'observations': matched_observations, 'rebuild': { \
                         'traj_reduced': rb['traj_reduced'], \
                         'unpair_ids': list(rb['unpair_ids']), \
-                        'new_obs_ids': list(rb['new_obs_ids'])}}
+                        'new_obs_ids': list(rb['new_obs_ids'])}, \
+                        'assignment': {'traj_id': rb['traj_reduced'].traj_id}}
 
                 if self.saveCandOrTraj(payload, picklename, 'candidates', verbose=True):
                     self.candidate_db.checkAndAddCand(cand_id, ref_dt.timestamp(), obs_ids, verbose=False)
@@ -5841,8 +5733,9 @@ class RMSDataHandle(object):
                         stop_sts = os.path.isfile(os.path.join(bucket.dirpath, 'files', 'stop'))
                     except Exception:
                         continue
-                    if stop_sts or (not self.remote_data_handler.nodeAccepted(os.path.join(bucket.dirpath, \
-                        'files'))):
+                    files_dir = os.path.join(bucket.dirpath, 'files')
+                    if stop_sts or self.remote_data_handler.isNodeNewer(files_dir) \
+                        or (not self.remote_data_handler.nodeAccepted(files_dir)):
                         continue
 
                     tmp_save_dir = os.path.join(bucket.dirpath, 'files', savetype)
@@ -6575,9 +6468,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
                         purge_records = False
 
-                        # The Monte Carlo stage does not write the databases (the parent updates them when the
-                        #   solutions arrive), so a Monte Carlo child uploads none
-                        db_names = () if mcmode == MCMODE_PHASE2 else ('trajectories', 'observations')
+                        # The parent takes only the failed trajectories from the database, which the Monte
+                        #   Carlo stage does not write
+                        db_names = () if mcmode == MCMODE_PHASE2 else ('trajectories',)
                         if dh.remote_data_handler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, \
                                 db_names=db_names, verbose=verbose, upload_phase1=upload_phase1):
                             purge_records = True

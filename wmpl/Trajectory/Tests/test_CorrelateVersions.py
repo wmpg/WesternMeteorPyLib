@@ -375,17 +375,14 @@ def testClaimOfTheOlderSolutionBlocks(makeCorrelator):
 
 
 
-@pytest.mark.parametrize('version', [1, 2])
+@pytest.mark.parametrize('version', [1, 2, 3])
 def testUploadedSimpleSolution(makeCorrelator, tmp_path, version):
-    """ Check that a pending row waits for the files of its own version, and an upload of an older one is
-        discarded.
-    """
+    """ Check that an uploaded simple solution replaces only an older version of the trajectory. """
 
     home = _makeNodeHome(str(tmp_path), 'node1')
     dh = makeCorrelator(MCMODE_CANDS | MCMODE_PHASE1, nodes=[('node1', home, 200, 1)])
     publish(dh, 1, queued=False)
-    dh.trajectory_db.dbhandle.execute("update trajectories set traj_version=2, status=2, " \
-        "claim_owner='importing'")
+    dh.trajectory_db.dbhandle.execute('update trajectories set traj_version=2')
     dh.trajectory_db.dbhandle.commit()
 
     upload_dir = os.path.join(home, 'files', 'trajectories', LONG_NAME)
@@ -396,7 +393,7 @@ def testUploadedSimpleSolution(makeCorrelator, tmp_path, version):
 
     assert not os.path.isdir(upload_dir)
     assert not os.path.isfile(os.path.join(home, 'files', 'phase1', INPUT_NAME))
-    assert getState(dh) == ((1, None, 2, 2, 'importing') if version == 1 else (2, 2, 2, 1, None))
+    assert getState(dh) == ((3, 3, 3, 1, None) if version == 3 else (1, None, 2, 1, None))
 
 
 

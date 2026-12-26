@@ -41,13 +41,18 @@ import paramiko
 
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.OSTools import writeTextAtomic, wmplGitInfo, runGit, isDirChecked
-from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION, formatSolverVersion
+from wmpl.Trajectory.SolverVersion import SOLVER_VERSION, MIN_REMOTE_SOLVER_VERSION, TRAJ_DB_VERSION, \
+    formatSolverVersion
 
 
 log = logging.getLogger("wmpl_logger")
 
 # Name of the empty file uploaded last into a trajectory folder, which marks that the upload is complete
 UPLOAD_COMPLETE_MARKER = 'upload_complete'
+
+# Longest time for which a child waits for the parent to take a trajectory folder before it uploads another
+#   one with the same name (s)
+UPLOAD_WAIT_TIME = 3*86400
 
 # Name of the file in the database folder which marks that the last database upload failed
 DB_UPLOAD_PENDING_MARKER = 'db_upload_pending'
@@ -114,8 +119,8 @@ def readNodeReport(files_dir):
         files_dir: [str] The 'files' folder of the child on the parent.
 
     Return:
-        [dict] The report, with the keys 'solver_version', 'commit', 'branch', 'origin' and 'dirty', or None
-            if the child did not report.
+        [dict] The report, with the keys 'solver_version', 'traj_db_version', 'commit', 'branch', 'origin'
+            and 'dirty', or None if the child did not report.
     """
 
     report_path = os.path.join(files_dir, SOLVER_VERSION_FILE)
@@ -128,6 +133,9 @@ def readNodeReport(files_dir):
             with open(report_path) as f:
                 report = json.load(f)
             report['solver_version'] = int(report['solver_version'])
+
+            # The first version of the tables was not reported
+            report['traj_db_version'] = int(report.get('traj_db_version', 1))
             return report
 
         except FileNotFoundError:
@@ -810,6 +818,7 @@ class RemoteDataHandler(object):
 
         report = wmplGitInfo()
         report['solver_version'] = SOLVER_VERSION
+        report['traj_db_version'] = TRAJ_DB_VERSION
 
         # Write the report of this child
         tmp_path = None
@@ -935,6 +944,23 @@ class RemoteDataHandler(object):
         """
 
         return self.nodeRejection(files_dir) is None
+
+
+
+    def isNodeNewer(self, files_dir):
+        """ Check whether a child node uses newer database tables than this parent, which does not know how to
+            handle its results.
+
+        Arguments:
+            files_dir: [str] The 'files' folder of the child on the parent.
+
+        Return:
+            [bool] True if the parent has to be updated before it exchanges data with the child.
+        """
+
+        report = readNodeReport(files_dir)
+
+        return (report is not None) and (report['traj_db_version'] > TRAJ_DB_VERSION)
 
 
 
@@ -1383,6 +1409,34 @@ class RemoteDataHandler(object):
 
 
 
+    def _isUploadWaiting(self, rem_name):
+        """ Check whether a file uploaded earlier is still in the home folder of the node, so the parent has
+            not taken it yet.
+
+        Arguments:
+            rem_name: [str] Name of the file on the parent.
+
+        Return:
+            [bool] False if the file is not there or is older than UPLOAD_WAIT_TIME, True otherwise.
+        """
+
+        # Connect again and check once more if the connection dropped
+        for _ in range(2):
+            try:
+                if (self.sftp_client is None) and (not self.getSFTPConnection()):
+                    continue
+
+                return time.time() - self.sftp_client.stat(rem_name).st_mtime < UPLOAD_WAIT_TIME
+
+            except Exception as e:
+                if getattr(e, 'errno', None) == errno.ENOENT:
+                    return False
+                self.closeSFTPConnection()
+
+        return True
+
+
+
     def _receiptBlockedByFailedTraj(self, local_full_name, local_name, failed_traj_dirs):
         """ Check whether a phase1 receipt corresponds to a trajectory whose upload failed.
 
@@ -1418,8 +1472,8 @@ class RemoteDataHandler(object):
 
 
 
-    def uploadToRemote(self, source_dir, db_dir=None, db_names=('observations', 'trajectories'), \
-        verbose=False, upload_phase1=None):
+    def uploadToRemote(self, source_dir, db_dir=None, db_names=('trajectories',), verbose=False, \
+        upload_phase1=None):
         """ Upload results, databases, and then receipts to the parent node. Uploading outputs before
             receipts ensures a failed results upload never releases claims or loses solved work.
 
@@ -1429,8 +1483,8 @@ class RemoteDataHandler(object):
         Keyword arguments:
             db_dir: [str] Folder containing the databases, generally dh.db_dir. source_dir is used if None,
                 None by default.
-            db_names: [tuple] Names of the databases to upload. The observations database is not used in
-                the Monte Carlo phase. ('observations', 'trajectories') by default.
+            db_names: [tuple] Names of the databases to upload, none in the Monte Carlo phase.
+                ('trajectories',) by default.
             verbose: [bool] Log each uploaded file. False by default.
             upload_phase1: [bool] Upload source_dir/phase1 outputs (mode-1 children only). Defaults to
                 bool(db_names) when None so mode-2 children never upload their phase1 inputs back.
@@ -1516,6 +1570,16 @@ class RemoteDataHandler(object):
                     traj_success_flag = True
                     traj_basename = os.path.basename(dirpath)
                     rem_path = posixpath.join('files', 'trajectories', traj_basename)
+
+                    # A complete folder which the parent has not taken yet is not overwritten
+                    if self._isUploadWaiting(posixpath.join(rem_path, UPLOAD_COMPLETE_MARKER)):
+                        log.info('the parent has not taken {} yet, will retry on next loop'.format( \
+                            traj_basename))
+                        failed_traj_dirs.add(traj_basename)
+                        traj_ok = False
+                        success_flag = False
+                        continue
+
                     if self.sftp_client is None:
                         self.getSFTPConnection(verbose=verbose)
                     try:
@@ -1524,10 +1588,12 @@ class RemoteDataHandler(object):
                     except Exception:
                         pass
 
-                    # Remove the completion marker of an earlier upload of the same folder, so the parent does
-                    #   not take the folder while it is being overwritten
+                    # Remove the files of an earlier upload of the same folder, which can be of another
+                    #   solution, with the completion marker first so the parent does not take the folder
                     try:
-                        self.sftp_client.remove(posixpath.join(rem_path, UPLOAD_COMPLETE_MARKER))
+                        for rem_name in sorted(self.sftp_client.listdir(rem_path), \
+                            key=lambda name: name != UPLOAD_COMPLETE_MARKER):
+                            self.sftp_client.remove(posixpath.join(rem_path, rem_name))
                     except Exception:
                         pass
 

@@ -13,6 +13,10 @@ SOLVER_VERSION = 202612101600
 #   that older solutions are no longer good enough
 MIN_REMOTE_SOLVER_VERSION = 202612101600
 
+# Version of the tables of trajectories.db, which is saved in the file. Raise it if the older code must not
+#   write to the database any more
+TRAJ_DB_VERSION = 1
+
 
 
 def formatSolverVersion(version):
