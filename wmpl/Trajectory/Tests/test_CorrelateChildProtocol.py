@@ -349,22 +349,27 @@ def testUploadReplacesTheSameFolderOrID(makeParent, traj_id, traj_version, longn
 
 
 
-def testNewSolutionWaitsForTheRunOfTheOldOne(makeParent):
-    """ Check that the files of a new solution wait while the Monte Carlo stage has claimed the old one. """
+@pytest.mark.parametrize('longname, jdt_shift', [(NEW_LONG_NAME, 0), (LONG_NAME, 0.0003/86400)])
+def testNewSolutionWaitsForTheRunOfTheOldOne(makeParent, longname, jdt_shift):
+    """ Check that the files of a new solution wait while the Monte Carlo stage has claimed the old one, which
+        has the same reference time or the same folder.
+    """
 
     dh, home = makeParent(MCMODE_PHASE1)
     publishOldSolution(dh)
-    _uploadSimpleSolution(os.path.dirname(home), home, 'new', NEW_LONG_NAME, JDT_REF, ['a', 'b', 'c'])
+    _uploadSimpleSolution(os.path.dirname(home), home, 'new', longname, JDT_REF + jdt_shift, ['a', 'b', 'c'])
 
     assert dh.trajectory_db.markBeingProcessed('old')
     dh.moveUploadedData()
     assert getState(dh)[0] == [('old', 2)]
-    assert os.path.isdir(os.path.join(home, 'files', 'trajectories', NEW_LONG_NAME))
+    assert os.path.isdir(os.path.join(home, 'files', 'trajectories', longname))
     assert dh.trajectory_db.getJournalEntries() == []
 
     assert dh.trajectory_db.unmarkBeingProcessed('old')
     dh.moveUploadedData()
-    assert getState(dh) == NEW_STATE
+    rows, folders, inputs, paired = getState(dh)
+    assert [row for row in rows if row[1] == 1] == [('new', 1)]
+    assert (folders, inputs, paired) == ([longname], [longname], ['a', 'b', 'c'])
 
 
 
