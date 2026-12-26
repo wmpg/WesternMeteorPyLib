@@ -302,8 +302,8 @@ good for most fits, so only change what you know better:
 | `logarithmic` | The same for the logarithm of the value. | Values for which only the order of magnitude is known, such as the masses, the grain masses and the erosion coefficients |
 | `normal` | Values close to the centre are more likely, with the given sigma. The table shows +/-3 sigma, which are not strict limits. | Values which were measured in another way, such as the speed and the zenith angle from the trajectory |
 
-- **The value in the GUI should be well inside of the range**, as the run starts there. There is a red note if it is
-  outside of the prior or close to its end.
+- **The value in the GUI should be well inside of the range.** There is a red note if it is outside of the prior or close
+  to its end.
 - **Make the ranges wide enough.** A range which is too narrow gives uncertainties which are too small, while a wide one
   only makes the run a little longer. Think of what is physically possible and not of what you expect to find.
 - The limits can also be typed in the table, which makes a normal prior uniform. Changed priors are bold, and `Reset` or
@@ -320,8 +320,8 @@ good for most fits, so only change what you know better:
 `Improve the start (seconds)` in step 2 finds the best values of the ticked parameters **without their uncertainties**.
 It takes seconds to a few minutes. Use it
 
-- **before a run**, if the manual fit is still rough. A run which starts close to the best solution shows sooner if the
-  model can follow the observations at all.
+- **before a run**, if the manual fit is still rough. The usual priors are made around the values in the GUI, so they are
+  better after it, and you see in a minute if the model can follow the observations at all.
 - **instead of a run**, if you only want to fit by hand faster: tick one fragment, improve it, accept, and go on with the
   next one.
 
