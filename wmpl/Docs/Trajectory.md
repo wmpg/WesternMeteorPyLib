@@ -8,6 +8,7 @@ one and what is inside it.
 ## Table of Contents
 
 - [Running the solver](#running-the-solver)
+- [Files from METAL and mirfit](#files-from-metal-and-mirfit)
 - [The trajectory pickle](#the-trajectory-pickle)
 - [Time scale](#time-scale)
 - [Loading a pickle in Python](#loading-a-pickle-in-python)
@@ -53,6 +54,42 @@ python -m wmpl.Trajectory.Trajectory
 To run this over a whole archive instead of one event at a time, pairing observations across stations
 automatically, continuously, and optionally across several servers, see
 [the correlator manual](Correlator.md).
+
+## Files from METAL and mirfit
+
+`wmpl.Formats.Met` reads the `.met` files of METAL (wide-field cameras) and mirfit (narrow-field cameras
+with tracking mirrors). Give the zero points of the cameras to get the magnitudes of mirfit files, e.g.:
+
+```
+python -m wmpl.Formats.Met /path/to/state.met --photom 1=16.8,2=15.9
+```
+
+For mirfit files:
+
+- **Mirror positions:** the directions of the picks are computed from the recorded positions of the
+  mirrors. The mirrors move at a constant rate and their positions are recorded in whole encoder counts
+  (about 2 arcsec), so a line is fitted to them, as mirfit has done since 2016. Before that it used the last
+  position before each pick, so the directions written in the older files differ by 10 to 40 arcsec. If the
+  positions are not on a line within the rounding, a warning is printed and they are interpolated.
+- **Picks without a mirror position:** a pick more than 10 ms before the first or after the last recorded
+  position is skipped with a warning. If the positions are interpolated, all picks outside of them are
+  skipped.
+- **Missing magnitudes:** a pick with an `lsp` of 0, `nan` or `inf` has no photometry. Its position is used,
+  but it gets no magnitude.
+- **Rejected picks:** a pick with `reject 1` in its `mark` line is not used.
+- **Plates:** a warning is printed if the directions of a site are more than 1 arcmin from the ones which
+  mirfit wrote in the file. The plates in the file are used in any case, so check them. This happens if a
+  plate was replaced after the picks were made, or if the image size in the scale plate (`wid` and `ht`) is
+  not the size of the video, which moves the image centre. Plates from before 2015 can have no size, and get
+  the one which mirfit used.
+- **Old files:** files with `george` in the first line are from 2011 to 2014. In the first ones the picks are
+  in a different frame, and they are refused with an error.
+
+![The mirrors move on a line, which gives the directions of mirfit](figures/Met_mirror_positions.png)
+
+*Left: the recorded mirror positions of 619 real tracks differ from the fitted line only by the rounding to whole
+encoder counts. Right: how far the directions of the picks are from the ones computed by mirfit, with the fitted
+line and with interpolated positions (files since 2016).*
 
 ## The trajectory pickle
 
