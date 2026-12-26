@@ -5783,8 +5783,8 @@ class GeocentricTrajectory(object):
         lines.append(" No,     Station ID,  Ignore,  Time (s),                   JD, RA obs (deg), Dec obs " \
             "(deg), RA model (deg), Dec model (deg), Azim obs (deg), Alt obs (deg), Azim model (deg), Alt " \
             "model (deg),      X (km),      Y (km),      Z (km), Latitude (deg), Longitude (deg), Height " \
-            "(km), Range (km), Length (km), Lag (km), Speed (km/s), Res along (asec), Res across (asec), " \
-            "Res total (asec)")
+            "WGS84 (km), Range (km), Length (km), Lag (km), Speed (km/s), Res along (asec), Res across " \
+            "(asec), Res total (asec)")
         for pts in points:
             for i in range(len(pts['time'])):
                 info = ["{:3d}".format(i), "{:>14s}".format(pts['station_id']), \
@@ -5796,7 +5796,7 @@ class GeocentricTrajectory(object):
                     "{:15.5f}".format(pts['elev_model'][i])]
                 info += ["{:11.4f}".format(x) for x in pts['model_pos'][i]]
                 info += ["{:14.6f}".format(pts['lat_model'][i]), "{:+15.6f}".format(pts['lon_model'][i]), \
-                    "{:11.4f}".format(pts['ht_model'][i]), "{:10.4f}".format(pts['range'][i]), \
+                    "{:17.4f}".format(pts['ht_model'][i]), "{:10.4f}".format(pts['range'][i]), \
                     "{:11.4f}".format(pts['length_obs'][i]), "{:8.4f}".format(pts['lag'][i]), \
                     "{:12.5f}".format(pts['speed'][i]), "{:16.2f}".format(pts['res_along'][i]), \
                     "{:17.2f}".format(pts['res_across'][i]), "{:16.2f}".format(pts['res'][i])]
