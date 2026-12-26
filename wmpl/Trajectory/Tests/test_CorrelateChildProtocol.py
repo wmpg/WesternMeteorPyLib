@@ -766,7 +766,8 @@ def waitingFolder(tmp_path):
     handler, output_dir = _makeChild(str(tmp_path), 'node1', home)
     remote_dir = os.path.join(home, 'files', 'trajectories', LONG_NAME)
     savePickle('old', remote_dir, PICKLE_NAME)
-    open(os.path.join(remote_dir, UPLOAD_COMPLETE_MARKER), 'w').close()
+    for file_name in ('old_plot.png', UPLOAD_COMPLETE_MARKER):
+        open(os.path.join(remote_dir, file_name), 'w').close()
     savePickle('new', os.path.join(output_dir, DAY_DIR, LONG_NAME), PICKLE_NAME)
 
     yield handler, output_dir, remote_dir
@@ -777,7 +778,8 @@ def waitingFolder(tmp_path):
 
 def testWaitingFolderIsNotOverwrittenForAWhile(waitingFolder):
     """ Check that a node does not overwrite a complete folder which the parent has not taken yet, but that it
-        does not wait forever, as a parent with older code never takes a folder without a database row.
+        does not wait forever, as a parent with older code never takes a folder without a database row. The
+        files of the old solution are then removed.
     """
 
     handler, output_dir, remote_dir = waitingFolder
@@ -787,7 +789,8 @@ def testWaitingFolderIsNotOverwrittenForAWhile(waitingFolder):
         os.utime(marker_path, (time.time() - age,)*2)
         assert bool(handler.uploadToRemote(output_dir, db_names=())) == (content == 'new')
         assert loadPickle(remote_dir, PICKLE_NAME) == content
-        assert os.path.isfile(marker_path)
+        assert sorted(os.listdir(remote_dir)) == sorted([PICKLE_NAME, UPLOAD_COMPLETE_MARKER] \
+            + (['old_plot.png'] if content == 'old' else []))
 
 
 

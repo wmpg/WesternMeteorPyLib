@@ -1588,10 +1588,12 @@ class RemoteDataHandler(object):
                     except Exception:
                         pass
 
-                    # Remove the completion marker of an earlier upload of the same folder, so the parent does
-                    #   not take the folder while it is being overwritten
+                    # Remove the files of an earlier upload of the same folder, which can be of another
+                    #   solution, with the completion marker first so the parent does not take the folder
                     try:
-                        self.sftp_client.remove(posixpath.join(rem_path, UPLOAD_COMPLETE_MARKER))
+                        for rem_name in sorted(self.sftp_client.listdir(rem_path), \
+                            key=lambda name: name != UPLOAD_COMPLETE_MARKER):
+                            self.sftp_client.remove(posixpath.join(rem_path, rem_name))
                     except Exception:
                         pass
 

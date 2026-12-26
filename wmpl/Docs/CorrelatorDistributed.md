@@ -176,7 +176,8 @@ An upload which arrives twice, or a late result with no new observations, is del
 database row and the claim of the present solution do not change.
 
 A file which cannot be read, or a folder without a trajectory pickle, is moved to `files/rejected/`
-in the child's folder, so it does not block the rest.
+in the child's folder, so it does not block the rest. If a damaged folder arrives after the database of the
+child, e.g. as the connection broke before, its meteor is solved again only when another station is added.
 
 ### Taking work back
 
