@@ -240,7 +240,7 @@ def testLivePlots(runningRun, monkeypatch):
         LAST_RANGES, explored=True)]
     writeProgress(run_dir, records, state='running', explored=True, n_eff=5000.0, n_eff_needed=10000)
     window.updateRuns()
-    assert "become more exact" in plots.note_label.text()
+    assert "is finished" in plots.note_label.text()
     axes = plots.canvas.figure.axes
     assert (len(axes), len(axes[0].patches)) == (len(plots.run_parameters.start), 1)
     assert axes[-1].get_xlabel() == "Time (h)"
@@ -355,7 +355,7 @@ def testPlotsHaveMostOfTheSpace(runningRun, qtApp):
         assert table.visualItemRect(table.topLevelItem(table.topLevelItemCount() - 1)).bottom() \
             < table.viewport().height()
         assert table.height() < 0.5*plots.height()
-        assert plots.width() > 0.38*window.width()
+        assert plots.width() > 0.46*window.width()
 
     window.showMessage("word "*300)
     qtApp.processEvents()

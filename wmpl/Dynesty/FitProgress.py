@@ -292,7 +292,8 @@ def linearParameters(cube, bounds, flags_dict):
 
 
 def bestParameters(sampler, bounds, flags_dict):
-    """ Find the best solution so far, which is the one that a finished run also takes.
+    """ Find the best solution so far, with the highest likelihood without the normal priors as in the result
+        of a run. It can be a little better than the one of the result, which has no samples of the search.
 
     Arguments:
         sampler: [nautilus.Sampler] The sampler.
@@ -303,9 +304,20 @@ def bestParameters(sampler, bounds, flags_dict):
         [dict] Linear values by the names of the parameters.
     """
 
-    maxima = [np.max(values) if len(values) else -np.inf for values in sampler.log_l]
-    shell = int(np.argmax(maxima))
-    cube = sampler.points[shell][np.argmax(sampler.log_l[shell])]
+    # Import it here, as it imports nautilus, which the GUI does not need
+    from wmpl.Dynesty.Nautilus import logNormalPriors, priorNautilus
+
+    points, log_likelihoods = np.concatenate(sampler.points), np.concatenate(sampler.log_l)
+
+    # Take the normal priors out of the likelihood
+    normal = [i for i, flags in enumerate(flags_dict.values()) if 'norm' in flags]
+    if normal:
+        normal_bounds = [bounds[i] for i in normal]
+        normal_flags = {i: ['norm'] for i in normal}
+        params = priorNautilus(points[:, normal].T, normal_bounds, normal_flags)
+        log_likelihoods = log_likelihoods - logNormalPriors(params.T, normal_bounds, normal_flags)
+
+    cube = points[np.argmax(log_likelihoods)]
 
     return dict(zip(flags_dict, linearParameters(cube, bounds, flags_dict)))
 

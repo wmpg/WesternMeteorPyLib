@@ -2018,11 +2018,11 @@ class FitWindow(QDialog):
             if data_name not in self.start_problem.obs.fit_data:
                 continue
 
-            stations, stations_now = [sorted(set([name.strip() for name in \
-                getattr(points, 'stations_' + data_name).tolist()])) for points in (obs, obs_now)]
+            # The number which is added to a name depends on the other chosen stations
+            stations, stations_now = [shortStationNames(getattr(points, 'stations_' + data_name).tolist()) \
+                for points in (obs, obs_now)]
             if stations != stations_now:
-                changes.append("Stations of the {:s} (fitted: {:s})".format(label, \
-                    ", ".join(shortStationNames(stations))))
+                changes.append("Stations of the {:s} (fitted: {:s})".format(label, ", ".join(stations)))
 
             elif not all([_isSame(name) for name in names]):
                 changes.append("Points of the {:s}".format(label))

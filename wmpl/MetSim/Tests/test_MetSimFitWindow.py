@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import matplotlib
@@ -29,6 +30,7 @@ from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from wmpl.Dynesty.FitProblem import simulationDifferences
+from wmpl.Dynesty.Observations import ObservationData
 from wmpl.Dynesty.QuickFit import endFitPool, makeFitPool, parameterLimits
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT, FAINT_START, observeMeteor
 from wmpl.Dynesty.Tests.test_DynestyUSG import makeEvent
@@ -598,6 +600,25 @@ def testStopKeepsTheBestValues(fitWindow):
     sim_fit = window.candidate_sim
     window.accept_button.click()
     assert not simulationDifferences(gui.simulation_results, sim_fit)
+
+
+
+def testNumberOfAStationIsNotAChange(fitWindow, monkeypatch):
+    """ Check that the stations are the same if the file and the number were only added to a name, as another
+        station with this name was left out.
+    """
+
+    window, gui = fitWindow, fitWindow.gui
+    obs = ObservationData.fromPoints(*gui.fitPoints(), gui.const, gui.traj.rbeg_ele)
+    obs.fit_data = ('lum', 'lag')
+    monkeypatch.setattr(window, 'start_problem', SimpleNamespace(obs=obs))
+    assert window.pointChanges(obs) == []
+
+    obs.stations_lum = np.array(["{:s} (light curve 0)".format(name.strip()) for name in obs.stations_lum])
+    assert window.pointChanges(obs) == []
+
+    obs.stations_lum = np.array(["XX0009" for _ in obs.stations_lum])
+    assert window.pointChanges(obs) == ["Stations of the light curve (fitted: XX0009)"]
 
 
 

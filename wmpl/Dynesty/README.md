@@ -58,6 +58,7 @@ The tool searches a specified input directory for `.pickle` data files. If multi
 | `FitRun.py` | [Runs started in the MetSim GUI](#runs-started-in-the-metsim-gui): their folders, state and results |
 | `Likelihood.py` | MetSim run with the sampled parameters, comparison with the observations |
 | `Nautilus.py` | Run and results of the nautilus sampler |
+| `FitProgress.py` | Ranges of the parameters during a run with nautilus, and the time left |
 | `Results.py` | Results restored from the backup file |
 | `Plots.py` | Plots and tables of the results |
 
@@ -120,18 +121,22 @@ Which options are needed depends on the observations:
 The easiest way for a meteor which was fitted in the MetSim GUI is to start the run there, see [Runs Started in the MetSim GUI](#runs-started-in-the-metsim-gui).
 
 ### Runs Started in the MetSim GUI
-The [fit window of the MetSim GUI](../Docs/MetSimGUI.md#starting-a-run-from-the-fit-window) starts a run with the parameters which are ticked there, follows it, and shows the best values and the 95% ranges next to the parameters. No prior file is needed. The run is a separate process of this program with the option `--fit_problem`:
+The [fit window of the MetSim GUI](../Docs/MetSimGUI.md#fitting-in-the-fit-window) leads in four steps from the choice of the data and the priors to the result. It shows how the ranges of the parameters become narrower during the run, and the time which is left. No prior file is needed. The run is a separate process of this program with the option `--fit_problem`:
 
 ```
 python -m wmpl.Dynesty.DynestyMetSim event_nautilus_1/event_fit_problem.json --fit_problem --cores 8 --nlive 2000
 ```
 
-The `_fit_problem.json` file is written by the GUI. It has the observed points, the priors and all settings of the simulation, so the run is the same on every computer. Only `--output_dir`, `--cores`, `--nlive`, `-new`, `-plot` and `-NoBackup` can be used with it. The same command resumes a run, and the run stops and saves its checkpoint if there is a file `run.stop` in its folder. At the start it is checked that the log-likelihood of the manual fit is the same as in the GUI. The bands in the plots of these runs are made from 2000 samples, which are drawn in proportion to their weights, while the tables use all samples.
+The `_fit_problem.json` file is written by the GUI. It has the observed points, the priors and all settings of the simulation, so the run is the same on every computer. Only `--output_dir`, `--cores`, `--nlive`, `-new`, `-plot` and `-NoBackup` can be used with it. The same command resumes a run, and the run stops and saves its checkpoint if there is a file `run.stop` in its folder. At the start it is checked that the log-likelihood of the manual fit is the same as in the GUI.
+
+These runs write their state to `run_status.json`, and the best solution and the ranges of the parameters so far to `run_history.json`, at most every 10 seconds. This takes at most 0.3% of the time of the run, and does not change its samples. [What the ranges mean and how good the time left is](../Docs/MetSimGUI.md#step-4-the-fit) is explained in the guide of the GUI.
+
+The bands in the plots of these runs are made from 2000 samples, which are drawn in proportion to their weights, while the tables use all samples.
 
 ### Quick Fit
 The quick fit improves a manual fit saved by the MetSim GUI in seconds to a few minutes. It finds the most likely values of the parameters you choose, e.g. the mass and the speed, or one fragment while everything else stays fixed. It gives **no uncertainties**, so it does not replace the nested sampling, but it saves the work of the last small changes by hand and gives the nested sampling a good start. It needs neither nautilus nor dynesty.
 
-The easiest way to use it is the [fit window of the MetSim GUI](../Docs/MetSimGUI.md#fitting-parameters-in-the-fit-window), where you tick the parameters and see the result in the plots before you accept it. It can also be run on a saved fit:
+The easiest way to use it is the button `Improve the start` in the [fit window of the MetSim GUI](../Docs/MetSimGUI.md#improving-the-start-in-seconds), where you tick the parameters and see the result in the plots before you accept it. It can also be run on a saved fit:
 
 ```
 python -m wmpl.Dynesty.QuickFit event_trajectory.pickle --metsim_json event_sim_fit.json --lc light_curve.csv --fit_params m_init,v_init,EF0
@@ -284,7 +289,7 @@ Nautilus prints a table, the last line of which is updated during the run:
 * **`N_eff`** — Effective number of samples. The run ends when it reaches 10 000.
 * **`log Z`** — Current estimate of the log-evidence.
 
-Most meteors need 50 000 to 100 000 simulations, but some need several times more, and their time cannot be predicted from the first part of the run.
+Most meteors need 50 000 to 100 000 simulations, but some need several times more, and their time can only be predicted roughly from the first part of the run. The fit window of the MetSim GUI shows [an estimate of the time left](../Docs/MetSimGUI.md#step-4-the-fit).
 
 With `--sampler dynesty` the terminal displays this status line instead:
 

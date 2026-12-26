@@ -8,7 +8,7 @@ from matplotlib.figure import Figure
 from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtGui import QBrush, QColor
 from PyQt5.QtWidgets import QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QLabel, QLineEdit, \
-    QPushButton, QScrollArea, QSizePolicy, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QWidget
+    QPushButton, QScrollArea, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QWidget
 
 from wmpl.Utils.Misc import plainFormat, powerText, precisionText, rangeTexts, readNumber
 from wmpl.Utils.Plotting import logAxis, numberLabel
@@ -892,8 +892,6 @@ class RunTable(QTreeWidget):
         # Keep the ranges next to the medians
         self.header().setStretchLastSection(False)
 
-        # Leave the space below the rows to the messages
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         self.setMinimumHeight(5*self.fontMetrics().lineSpacing())
 
         # Width of the last column, which is hidden in a narrow table
@@ -1139,9 +1137,9 @@ class LivePlots(QWidget):
             text = "There are no ranges of this run to plot" if finished else \
                 "The ranges of the parameters are plotted here during a run"
         elif finished:
-            text = "Ranges during the search (grey) and the final sampling"
+            text = "Ranges during the search (grey) and after it"
         elif records[-1]['explored']:
-            text = "The search (grey) is finished, the ranges become more exact"
+            text = "The search (grey) is finished, final samples"
         else:
             text = "<b>Preliminary:</b> not excluded by the search yet"
 
@@ -1222,6 +1220,11 @@ class LivePlots(QWidget):
             axes.set_ylim(*limits)
             axes.set_yticks(ticks)
             axes.set_yticklabels([numberLabel(tick, power=isGrainMass(name)) for tick in ticks], fontsize=8)
+
+            # Keep the labels at the ends away from the title and the next plot
+            for tick_label, tick in zip(axes.get_yticklabels(), ticks):
+                tick_label.set_verticalalignment({limits[0]: 'bottom', limits[1]: 'top'}.get(tick, 'center'))
+
             axes.set_xlim(times[0]/time_unit, max(times[-1], times[0] + 1.0)/time_unit)
             axes.tick_params(axis='x', labelsize=8)
             axes.set_title(label, fontsize=9, pad=3, loc='right')

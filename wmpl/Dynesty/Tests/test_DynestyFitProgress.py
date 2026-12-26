@@ -42,18 +42,24 @@ RECORDED_RUNS = ((4, 500, 29900), (6, 500, 37200), (6, 150, 21900), (5, 500, 380
 
 
 
-def modelLogLikelihood(params):
+def modelLogLikelihood(params, with_prior=True):
     """ Compute the likelihood of the model together with its normal prior, as in the runs.
 
     Arguments:
         params: [ndarray] The parameters.
 
+    Keyword arguments:
+        with_prior: [bool] Include the normal prior. True by default.
+
     Return:
         [float] Logarithm of the likelihood.
     """
 
-    return -0.5*np.sum(((params - MODEL_MEANS)/MODEL_SIGMAS)**2) \
-        + float(Nautilus.logNormalPriors(params, MODEL_BOUNDS, MODEL_FLAGS))
+    log_likelihood = -0.5*np.sum(((params - MODEL_MEANS)/MODEL_SIGMAS)**2)
+    if with_prior:
+        log_likelihood += float(Nautilus.logNormalPriors(params, MODEL_BOUNDS, MODEL_FLAGS))
+
+    return log_likelihood
 
 
 
@@ -127,12 +133,15 @@ def testRangesGoFromThePriorToTheResult(followedRun):
     assert np.all(widths[1:][~explored[1:]] < 1.25*widths[:-1][~explored[1:]])
     assert np.isclose(widths[~explored][-1], widths[-1], rtol=0.15)
 
-    # The best solution so far never gets worse, and it is in the simulated samples
+    # The best solution so far never gets worse, and it is the best simulated sample without the prior
     points = {name: [record['best'][name] for record in records] for name in MODEL_FLAGS}
-    likelihoods = [modelLogLikelihood(np.array([uniform, np.log10(log), norm])) for uniform, log, norm in \
-        zip(*points.values())]
+    likelihoods = [modelLogLikelihood(np.array([uniform, np.log10(log), norm]), with_prior=False) for \
+        uniform, log, norm in zip(*points.values())]
     assert np.all(np.diff(likelihoods) >= -1e-9)
-    assert np.isclose(likelihoods[-1], np.max(np.concatenate(sampler.log_l)), rtol=0, atol=1e-9)
+    samples = [Nautilus.priorNautilus(cube, MODEL_BOUNDS, MODEL_FLAGS) for cube in \
+        np.concatenate(sampler.points)]
+    assert np.isclose(likelihoods[-1], np.max([modelLogLikelihood(params, with_prior=False) for params in \
+        samples]), rtol=0, atol=1e-9)
 
 
 
