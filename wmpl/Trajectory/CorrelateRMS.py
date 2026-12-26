@@ -1923,6 +1923,24 @@ class RMSDataHandle(object):
 
 
 
+    def pairUsedObservations(self, matched_obs, jdt_ref):
+        """ Mark the observations of a discarded solution as paired if a valid trajectory uses them.
+
+        Arguments:
+            matched_obs: [list] Tuples which hold the observations in their second element.
+            jdt_ref: [float] Reference Julian date of the discarded solution.
+        """
+
+        if (self.observations_db is None) or (self.trajectory_db is None):
+            return
+
+        used_ids = sorted(self.trajectory_db.obsUsedByActive([entry[1].id for entry in matched_obs]))
+        if used_ids:
+            log.info("    - pairing {} again, a valid trajectory uses them".format(used_ids))
+            self.observations_db.addPairedObservations(used_ids, [jdt_ref]*len(used_ids))
+
+
+
     def findTimePairs(self, met_obs, unpaired_observations, max_toffset, verbose=False):
         """ Finds pairs in time between the given meteor observations and all other observations from
             different stations.

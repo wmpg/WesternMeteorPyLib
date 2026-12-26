@@ -680,6 +680,10 @@ Do not delete the entries with the status `1` or the hidden folders by hand, the
 hidden folder which is not in the journal, e.g. if the databases were deleted after a crash, is deleted by
 the disk check of its day when it is older than a day.
 
+If the process is killed while it adds a station to an existing solution, that solution stays valid, but its
+observations may be solved once more. The result is then discarded, and the observations are marked as paired
+again (`pairing [...] again, a valid trajectory uses them`).
+
 After a power failure, the files written in the last seconds may be damaged. If the `.pickle` file of the
 open solution cannot be read, its observations are free again and the meteor is solved again. Damaged
 reports and plots are not noticed.
