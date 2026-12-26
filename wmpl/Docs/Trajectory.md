@@ -85,6 +85,12 @@ For mirfit files:
 - **Old files:** files with `george` in the first line are from 2011 to 2014. In the first ones the picks are
   in a different frame, and they are refused with an error.
 
+![The mirrors move on a line, which gives the directions of mirfit](figures/Met_mirror_positions.png)
+
+*Left: the recorded mirror positions of 619 real tracks differ from the fitted line only by the rounding to whole
+encoder counts. Right: how far the directions of the picks are from the ones computed by mirfit, with the fitted
+line and with interpolated positions (files since 2016).*
+
 ## The trajectory pickle
 
 A successful run writes `<event>_trajectory.pickle` (plus plots and a text report) into the output
