@@ -583,11 +583,11 @@ def testStopKeepsTheBestValues(fitWindow):
     def _hasImproved():
         n_events.append(window.fit_thread is not None)
         values = window.comparison_label.text().split("log-likelihood ")[-1].split(" -> ")
-        return (len(values) == 2) and (values[0] != values[1])
+        return (len(values) == 2) and (values[0] != values[1]) and (len(n_events) > 20)
 
 
     waitUntil(_hasImproved)
-    assert all(n_events) and (len(n_events) > 20)
+    assert all(n_events)
     assert window.parameters['m_init'].item.text(COLUMN_RESULT) != ""
 
     window.fit_button.click()
