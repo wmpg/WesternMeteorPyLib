@@ -18,8 +18,8 @@ from concurrent.futures.process import BrokenProcessPool
 import numpy as np
 import scipy.optimize
 
-from wmpl.Dynesty.FitPriors import V_KILL_MAX, fragmentationEntryNames, loadManualFitFile, parameterRanges, \
-    priorRange
+from wmpl.Dynesty.FitPriors import NORMAL_PRIOR_LIMIT, V_KILL_MAX, fragmentationEntryNames, \
+    loadManualFitFile, parameterRanges, priorRange
 from wmpl.Dynesty.FitProblem import REL_NOISE_MAG_RANGE, makeFitProblem
 from wmpl.Dynesty.Likelihood import finalMassDistances, lagResiduals, leadingFragmentDescent, \
     limitResidual, logLikelihoodFinalMass, logLikelihoodLag, logLikelihoodLum, logLikelihoodLumPoints, \
@@ -43,9 +43,6 @@ MAX_SIMS = 1000
 
 # Parameters of the noise, which are fitted to the residuals of every simulation
 NOISE_PARAMETERS = ('noise_lum', 'noise_lum_rel', 'noise_lag')
-
-# Limits of the parameters with a normal prior, in standard deviations from the mean
-NORMAL_PRIOR_LIMIT = 3.0
 
 # Largest distance of the heights at which every fitted entry is tried (m), shorter than a typical flare
 SCAN_STEP = 400.0
@@ -1058,13 +1055,14 @@ def loweredSettings(lowered):
         lowered: [dict] See QuickFitResult.
 
     Return:
-        [str] Description, e.g. "v_kill from 3.0 to 1.0 km/s".
+        [str] Description, e.g. "the speed at which the simulation ends (v_kill) from 3.0 to 1.0 km/s".
     """
 
-    units = {'h_kill': 'km', 'v_kill': 'km/s'}
+    labels = {'h_kill': ("height", "km"), 'v_kill': ("speed", "km/s")}
 
-    return " and ".join(["{:s} from {:.1f} to {:.1f} {:s}".format(name, value/1000, value_lower/1000, \
-        units[name]) for name, (value, value_lower) in lowered.items()])
+    return " and ".join(["the {:s} at which the simulation ends ({:s}) from {:.1f} to {:.1f} {:s}".format( \
+        labels[name][0], name, value/1000, value_lower/1000, labels[name][1]) \
+        for name, (value, value_lower) in lowered.items()])
 
 
 
@@ -1079,8 +1077,8 @@ def loweredNote(name, lowered):
         [str] The note.
     """
 
-    return "The {:s} has lowered {:s}, as the simulation would end above the last point or close to " \
-        "it.".format(name, loweredSettings(lowered))
+    return "The {:s} has lowered {:s}, as it would end above the last point or close to it.".format(name, \
+        loweredSettings(lowered))
 
 
 

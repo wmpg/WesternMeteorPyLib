@@ -2,62 +2,32 @@
 
 from __future__ import print_function, division, absolute_import
 
-import copy
 import multiprocessing
 import os
+import re
 import threading
 import time
 import traceback
+from html import escape
 
 import numpy as np
 from PyQt5.QtCore import Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QDesktopServices
-from PyQt5.QtWidgets import QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QGridLayout, \
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, \
-    QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout
+from PyQt5.QtWidgets import QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, \
+    QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, \
+    QProgressBar, QPushButton, QSpinBox, QSplitter, QStyle, QTableWidget, QTableWidgetItem, \
+    QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
-from wmpl.Utils.Misc import precisionText, rangeTexts
+from wmpl.MetSim.FitWidgets import COLUMN_MAX, COLUMN_MIN, COLUMN_NAME, COLUMN_PRIOR, COLUMN_RESULT, \
+    COLUMN_UNIT, COLUMN_VALUE, EDITABLE_COLOR, FIT_PARAMETERS, RED_COLOR, TABLE_STYLE, FitParameter, \
+    FixedCells, LivePlots, MessageArea, PriorBox, RunTable, describeConstants, numberText, \
+    parameterDescription, parameterLabel
+from wmpl.Utils.Misc import durationRangeText, plainFormat, precisionText
 
 
-# Parameters of the fit window by their group, with their description, the unit in which the GUI shows them,
-#   the size of this unit in the units of the constants, and their format. The last group is the one of the
-#   parameters of a fragmentation entry
-FIT_PARAMETERS = {
-    'Main': {
-        'm_init': ("Mass", "kg", 1.0, "{:.3e}"),
-        'v_init': ("Speed", "km/s", 1000.0, "{:.3f}"),
-        'zenith_angle': ("Zenith angle", "deg", np.radians(1.0), "{:.3f}"),
-        'rho': ("Bulk density", "kg/m^3", 1.0, "{:.0f}"),
-        'sigma': ("Ablation coefficient", "kg/MJ", 1e-6, "{:.4f}"),
-        'gamma': ("Drag coefficient", "", 1.0, "{:.3f}"),
-        'rho_grain': ("Grain density", "kg/m^3", 1.0, "{:.0f}")},
-    'Erosion': {
-        'erosion_height_start': ("Start height", "km", 1000.0, "{:.3f}"),
-        'erosion_coeff': ("Erosion coefficient", "kg/MJ", 1e-6, "{:.4f}"),
-        'erosion_mass_index': ("Mass index", "", 1.0, "{:.3f}"),
-        'erosion_mass_min': ("Smallest grain mass", "kg", 1.0, "{:.2e}"),
-        'erosion_mass_max': ("Largest grain mass", "kg", 1.0, "{:.2e}"),
-        'erosion_height_change': ("Change height", "km", 1000.0, "{:.3f}"),
-        'erosion_rho_change': ("Bulk density after the change", "kg/m^3", 1.0, "{:.0f}"),
-        'erosion_sigma_change': ("Ablation coeff. after the change", "kg/MJ", 1e-6, "{:.4f}"),
-        'erosion_coeff_change': ("Erosion coeff. after the change", "kg/MJ", 1e-6, "{:.4f}")},
-    'Disruption': {
-        'compressive_strength': ("Compressive strength", "kPa", 1000.0, "{:.2f}"),
-        'disruption_erosion_coeff': ("Erosion coefficient", "kg/MJ", 1e-6, "{:.4f}"),
-        'disruption_mass_index': ("Mass index", "", 1.0, "{:.3f}"),
-        'disruption_mass_min_ratio': ("Smallest fragment mass", "%", 0.01, "{:.3f}"),
-        'disruption_mass_max_ratio': ("Largest fragment mass", "%", 0.01, "{:.3f}"),
-        'disruption_mass_grain_ratio': ("Mass in grains", "%", 0.01, "{:.3f}")},
-    'Entry': {
-        'height': ("Height", "km", 1000.0, "{:.3f}"),
-        'mass_percent': ("Mass", "%", 1.0, "{:.3f}"),
-        'sigma': ("Ablation coefficient", "kg/MJ", 1e-6, "{:.4f}"),
-        'gamma': ("Drag coefficient", "", 1.0, "{:.3f}"),
-        'erosion_coeff': ("Erosion coefficient", "kg/MJ", 1e-6, "{:.4f}"),
-        'grain_mass_min': ("Smallest grain mass", "kg", 1.0, "{:.2e}"),
-        'grain_mass_max': ("Largest grain mass", "kg", 1.0, "{:.2e}"),
-        'mass_index': ("Mass index", "", 1.0, "{:.3f}")}
-    }
+# Steps of the fit
+STEP_NAMES = ("Data", "Parameters and priors", "Settings", "Fit")
+STEP_DATA, STEP_PARAMETERS, STEP_SETTINGS, STEP_FIT = range(4)
 
 # Parameters which are chosen when the fit window is opened, and by one of its buttons
 MASS_AND_SPEED = ('m_init', 'v_init')
@@ -65,31 +35,43 @@ MASS_AND_SPEED = ('m_init', 'v_init')
 # Largest number of fragmentation entries whose parameters are all visible when the fit window is opened
 EXPANDED_ENTRIES = 2
 
-# Size of the fit window in characters and in lines
-WINDOW_WIDTH = 135
-WINDOW_HEIGHT = 75
+# Size of the fit window in characters and in lines, which fits on the screen of a small laptop
+WINDOW_WIDTH = 160
+WINDOW_HEIGHT = 42
 
-# Columns of the parameters in the fit window
-COLUMN_NAME, COLUMN_UNIT, COLUMN_VALUE, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT, COLUMN_MEDIAN, \
-    COLUMN_RANGE = range(8)
+# Columns of the table of the stations
+STATION_NAME, STATION_FILE, STATION_LUM, STATION_LUM_RMS, STATION_LEN, STATION_LEN_RMS, \
+    STATION_FPS = range(7)
 
-# Columns which are only shown with the result of a run
-RUN_COLUMNS = (COLUMN_MEDIAN, COLUMN_RANGE)
+# A station is far from the simulation if its residuals are this many times larger than the ones of the other
+#   stations, and larger than these values for the magnitudes and the lengths (m)
+FAR_STATION_RATIO = 3.0
+FAR_STATION_MIN = {'lum': 0.5, 'len': 50.0}
 
-# Style of the tables, and colors of the cells which can be edited, of the wrong ones, of the limits which are
-#   not used, and of the errors and the results at a limit
-TABLE_STYLE = "QAbstractItemView {background-color: #ececec; color: black}"
-EDITABLE_COLOR = '#ffffff'
-WRONG_COLOR = '#ffc9c9'
-UNUSED_COLOR = '#a0a0a0'
-RED_COLOR = '#d00000'
-
-# Color of the medians and the ranges which only repeat the prior
-PRIOR_COLOR = '#707070'
-
-# Colors of the button which starts and stops the fit
+# Colors of the buttons which start and stop the fits
 START_COLOR = '#b1eea6'
 STOP_COLOR = '#ffb0a0'
+
+# Message if no run was started yet
+NO_RUNS_MESSAGE = "There are no runs of this event yet. A run finds the best values and their " \
+    "uncertainties. It goes on if this window or the GUI is closed."
+
+# Default number of live points
+LIVE_POINTS = 2000
+
+# Where the meteor was measured in the frames, which is only seen on long frames
+PICK_POSITION = 0.5
+
+# Reason why the light curves of the USG sensors are not fitted
+USG_MESSAGE = "USG light curves cannot be fitted here, as their heights are not measured. Use the nested " \
+    "sampling from the command line, which compares them in time."
+
+# Choices for the noise of the light curve
+NOISE_CHOICES = (("Automatic", None), ("The same at all magnitudes", False), \
+    ("Also relative to the brightness", True))
+
+# Largest number of differences between a run and the GUI which are listed
+MAX_CHANGES = 6
 
 # Time between the updates of the progress of a fit (s)
 PROGRESS_INTERVAL = 0.2
@@ -102,89 +84,39 @@ CLICK_DELAY = 1.0
 
 
 
-class FitStationsWindow(QDialog):
-    def __init__(self, parent, light_curves, lengths, stations_off, updateFunc):
-        """ Window with checkboxes which choose the stations used in the fits, separately for the light curve
-            and the length.
+def shortStationNames(names):
+    """ List stations without the file and the number which are added to a name that is used twice.
 
-        Arguments:
-            parent: [QWidget] Main window.
-            light_curves: [list] A list of VisiblePoints objects with magnitudes.
-            lengths: [list] A list of VisiblePoints objects with lengths.
-            stations_off: [set] Stations which are not used, as tuples of 'lum' or 'len' and the key of the
-                VisiblePoints object. It is changed when a checkbox is clicked.
-            updateFunc: [function] Function called without arguments after every change.
-        """
+    Arguments:
+        names: [list of str] Names of the stations, e.g. "XX0001" or "XX0001 (trajectory 2)".
 
-        QDialog.__init__(self, parent)
+    Return:
+        [list of str] The sorted names, each only once.
+    """
 
-        self.stations_off = stations_off
-        self.updateFunc = updateFunc
-
-        self.setWindowTitle("Stations used in the fits")
-
-        # Count the points of every station which has them
-        n_points = {}
-        for points in light_curves:
-            n_points[('lum',) + points.key()] = len(points.abs_mag_data)
-
-        for points in lengths:
-            if points.len_data is not None:
-                n_points[('len',) + points.key()] = len(points.len_data)
-
-
-        layout = QGridLayout(self)
-        for column, title in enumerate(["Station", "File", "Light curve", "Length"]):
-            layout.addWidget(QLabel("<b>{:s}</b>".format(title)), 0, column)
-
-        # Add one row per station and file, in the order of the plots
-        self.checkboxes = {}
-        station_keys = []
-        for _, source, station_id, number in n_points:
-
-            if (source, station_id, number) in station_keys:
-                continue
-
-            station_keys.append((source, station_id, number))
-            row = len(station_keys)
-
-            layout.addWidget(QLabel(station_id), row, 0)
-            layout.addWidget(QLabel(source), row, 1)
-
-            for column, kind in enumerate(['lum', 'len']):
-
-                key = (kind, source, station_id, number)
-                if key not in n_points:
-                    continue
-
-                checkbox = QCheckBox("{:d} points".format(n_points[key]))
-                checkbox.setChecked(key not in stations_off)
-                checkbox.clicked.connect(lambda checked, key=key: self.changeStation(key, checked))
-
-                layout.addWidget(checkbox, row, 2 + column)
-                self.checkboxes[key] = checkbox
-
-
-        close_button = QPushButton("Close")
-        close_button.clicked.connect(self.close)
-        layout.addWidget(close_button, len(station_keys) + 1, 3, Qt.AlignRight)
+    return sorted(set([re.sub(r" \([a-z ]+ \d+\)$", "", name).strip() for name in names]))
 
 
 
-    def changeStation(self, key, used):
-        """ Use a station in the fits or leave it out.
+def farStations(rms):
+    """ Find the stations whose points are much further from the simulation than the ones of the others.
 
-        Arguments:
-            key: [tuple] 'lum' or 'len' and the key of the VisiblePoints object.
-            used: [bool] Use the station.
-        """
+    Arguments:
+        rms: [dict] Root mean square of the residuals by the tuple of 'lum' or 'len' and the key of the
+            points, see MetSimGUI.stationRMS.
 
-        if used:
-            self.stations_off.discard(key)
-        else:
-            self.stations_off.add(key)
+    Return:
+        [list of tuple] Keys of the stations.
+    """
 
-        self.updateFunc()
+    far = []
+    for key, value in rms.items():
+        others = [other for other_key, other in rms.items() if (other_key != key) \
+            and (other_key[0] == key[0]) and np.isfinite(other)]
+        if others and (value > max(FAR_STATION_RATIO*np.median(others), FAR_STATION_MIN[key[0]])):
+            far.append(key)
+
+    return far
 
 
 
@@ -260,7 +192,8 @@ class HistoryWindow(QDialog):
 
                 rms_texts.append(value_format.format(rms, n_text) if n_points else "no points")
 
-            texts = [solution.time.strftime("%H:%M:%S"), "{:.2e}".format(const.m_init), \
+            texts = [solution.time.strftime("%H:%M:%S"), numberText(const.m_init, plainFormat( \
+                const.m_init, "{:.2e}")), \
                 "{:.3f}".format(const.v_init/1000), "{:.0f}".format(const.rho), \
                 precisionText(1e6*const.sigma, "{:.4f}"), \
                 "{:.3f}".format(const.erosion_height_start/1000) if const.erosion_on else "off", \
@@ -292,205 +225,6 @@ class HistoryWindow(QDialog):
 
         if self.table.currentRow() >= 0:
             self.restoreFunc(self.history[self.table.currentRow()])
-
-
-
-class FixedCells(QStyledItemDelegate):
-    def createEditor(self, parent, option, index):
-        """ Do not edit the cells of a column. """
-
-        return None
-
-
-
-class FitParameter(object):
-    def __init__(self, name, group, description, item, value, defaults, tied_name=None):
-        """ Parameter which can be fitted, and its row in the fit window.
-
-        Arguments:
-            name: [str] Name of the parameter in the constants, e.g. m_init or height_EF0.
-            group: [str] Name of its group, e.g. Main or EF0.
-            description: [tuple] Description, unit, size of the unit and format, see FIT_PARAMETERS.
-            item: [QTreeWidgetItem] The row.
-            value: [float] Value from which the fit starts, in the units of the constants.
-            defaults: [tuple of float] Lowest and highest value which are used if no others are typed. None if
-                they have to be typed.
-
-        Keyword arguments:
-            tied_name: [str] Name of the parameter to which this one is equal unless it is chosen. None by
-                default.
-        """
-
-        self.name = name
-        self.group = group
-        self.label, self.unit_name, self.unit, self.value_format = description
-        self.item = item
-        self.value = value
-        self.defaults = defaults
-        self.tied_name = tied_name
-
-        # Texts of the typed limits, None if the default ones are used
-        self.typed = [None, None]
-
-
-
-    def fullLabel(self):
-        """ Describe the parameter together with its group.
-
-        Return:
-            [str] E.g. "Mass" or "Height (EF0)".
-        """
-
-        return self.label if self.group == 'Main' else "{:s} ({:s})".format(self.label, self.group)
-
-
-
-    def valueText(self, value):
-        """ Write a value in the unit of the GUI.
-
-        Arguments:
-            value: [float] Value in the units of the constants, None if there is none.
-
-        Return:
-            [str] The text.
-        """
-
-        return "" if value is None else precisionText(value/self.unit, self.value_format)
-
-
-
-    def isChosen(self):
-        """ Check if the parameter is ticked.
-
-        Return:
-            [bool] True if it is fitted.
-        """
-
-        return self.item.checkState(COLUMN_NAME) == Qt.Checked
-
-
-
-    def limits(self):
-        """ Read the lowest and the highest value, and check them.
-
-        Return:
-            [tuple of float] The limits in the units of the constants. An error with a description is raised
-                if they cannot be used.
-        """
-
-        # Import it here, as it imports the GUI
-        from wmpl.Dynesty.FitPriors import isInRange
-        from wmpl.Dynesty.Likelihood import isPhysicalValue
-
-        limits = []
-        for text, default, side in zip(self.typed, self.defaults, ("lowest", "highest")):
-
-            if text is None:
-                if default is None:
-                    raise ValueError("Type the {:s} value of: {:s}.".format(side, self.fullLabel()))
-                limits.append(default)
-                continue
-
-            try:
-                limits.append(float(text)*self.unit)
-            except ValueError:
-                raise ValueError("The {:s} value of {:s} is not a number: {:s}".format(side, \
-                    self.fullLabel(), text))
-
-            if not isPhysicalValue(self.name, limits[-1]):
-                raise ValueError("The {:s} value of {:s} is not possible: {:s}".format(side, \
-                    self.fullLabel(), text))
-
-        texts = ["{:.7g}".format(value/self.unit) for value in limits + [self.value]]
-        if limits[0] >= limits[1]:
-            raise ValueError("The lowest value of {:s}, {:s}, is not below the highest one, {:s}.".format( \
-                self.fullLabel(), *texts[:2]))
-
-        if not isInRange(self.value, *limits):
-            raise ValueError("The range of {:s} from {:s} to {:s} does not include the value now, " \
-                "{:s}.".format(self.fullLabel(), *texts))
-
-        return tuple(limits)
-
-
-
-    def update(self):
-        """ Update the limits in the row. """
-
-        problem = ""
-        try:
-            self.limits()
-        except ValueError as e:
-            problem = str(e)
-
-        for i, column in enumerate((COLUMN_MIN, COLUMN_MAX)):
-
-            typed = self.typed[i] is not None
-            self.item.setText(column, self.typed[i] if typed else self.valueText(self.defaults[i]))
-
-            font = self.item.font(column)
-            font.setBold(typed)
-            self.item.setFont(column, font)
-
-            wrong = bool(problem) and (typed or self.isChosen())
-            self.item.setBackground(column, QBrush(QColor(WRONG_COLOR if wrong else EDITABLE_COLOR)))
-            self.item.setForeground(column, QBrush(QColor('black' if self.isChosen() else UNUSED_COLOR)))
-            self.item.setToolTip(column, problem or "Click twice to change it. Delete the text to get the " \
-                "default value back.")
-
-
-
-    def showResult(self, value, limit=None, posterior=None, allowed_text="", repeats_prior=False):
-        """ Show the value of the fit in the row, and its range if there is one.
-
-        Arguments:
-            value: [float] Value in the units of the constants, None if there is none.
-
-        Keyword arguments:
-            limit: [str] 'min' or 'max' if the value, or the range if there is one, is at a limit of the
-                allowed values. None by default.
-            posterior: [tuple of float] Median, and lower and upper limit of the 95% range. None by default.
-            allowed_text: [str] Description of the values which were allowed by the run. Empty string by
-                default.
-            repeats_prior: [bool] The range is about as wide as the one of the prior. False by default.
-        """
-
-        texts, marked_column = [self.valueText(value), "", ""], COLUMN_RESULT
-        limit_text = "At the {:s} value of its range, so the best value can be outside of it"
-        colors = ['black', 'black', 'black']
-
-        # Show as many digits as the width of the range needs
-        if posterior is not None:
-            best, median, lower, upper = rangeTexts([number/self.unit for number in (value, ) \
-                + tuple(posterior)], self.value_format)
-            texts, marked_column = [best, median, "{:s} to {:s}".format(lower, upper)], COLUMN_RANGE
-            limit_text = "The range reaches the {:s} value which was allowed, so the observations do not " \
-                "limit it there"
-
-            # Do not let a range which was already known look like a measurement
-            if repeats_prior:
-                texts[2] += " (prior)"
-                colors[1:] = [PRIOR_COLOR, PRIOR_COLOR]
-
-        for column, text, color in zip((COLUMN_RESULT, COLUMN_MEDIAN, COLUMN_RANGE), texts, colors):
-
-            # Mark the value or the range which is at a limit
-            marked = (limit is not None) and (column == marked_column)
-
-            tool_tips = [allowed_text] if column == COLUMN_RANGE else []
-            if marked:
-                tool_tips.insert(0, limit_text.format("lowest" if limit == 'min' else "highest"))
-            if repeats_prior and (column == COLUMN_RANGE):
-                tool_tips.insert(0, "The range is about as wide as 95% of what was allowed, so the fitted " \
-                    "data say nothing new about this parameter")
-
-            self.item.setText(column, text)
-            self.item.setForeground(column, QBrush(QColor(RED_COLOR if marked else color)))
-            self.item.setToolTip(column, "\n".join([tool_tip for tool_tip in tool_tips if tool_tip]))
-
-            font = self.item.font(column)
-            font.setBold(marked)
-            self.item.setFont(column, font)
 
 
 
@@ -601,11 +335,9 @@ class FitWindow(QDialog):
         self.start_const = None
         self.start_problem = None
 
-        # Result of the last fit or run, the constants in the table when it was started or accepted, and the
-        #   points in the GUI when it was accepted
+        # Result of the last fit or run, and the constants in the table when it was started
         self.fit_result = None
         self.fit_const = None
-        self.accepted_obs = None
 
         # Constants and simulation of a result which was not accepted yet, and the names of all parameters
         #   which were fitted since the start
@@ -618,6 +350,10 @@ class FitWindow(QDialog):
         self.parameters = {}
         self.groups = {}
 
+        # Time of a simulation (s), and the constants with which it was measured
+        self.sim_time = None
+        self.sim_time_const = None
+
         # Stations in the table, and the typed frame rates by the key of their points
         self.station_keys = []
         self.typed_frame_rates = {}
@@ -629,39 +365,81 @@ class FitWindow(QDialog):
         # State of the chosen run, None if there are no runs
         self.run_status = None
 
+        # Ranges of the parameters during the chosen run, and the folder and the time of the file with them
+        self.run_records = []
+        self.records_version = (None, None)
+
+        # Run whose best solution was shown last, its simulations until then, if it was the result, and the
+        #   message about it
+        self.shown_run = {'number': None, 'run_dir': None, 'n_sims': 0, 'final': False, 'message': ("", [])}
+
+        # Message if the chosen run has another solution than the shown one
+        self.outdated_message = ""
+
         # Timer which runs after a click on a button of the runs
         self.click_timer = QTimer(self)
         self.click_timer.setSingleShot(True)
         self.click_timer.setInterval(int(1000*CLICK_DELAY))
         self.click_timer.timeout.connect(self.updateRunButtons)
 
-        # The cells are being written by the program
-        self.writing = False
+        # Shown step
+        self.step = STEP_DATA
+
+        # The cells are being written by the program, also until all widgets are filled
+        self.writing = True
 
         self.setWindowTitle("Fit")
 
         # Take the size from the font, which depends on the resolution of the screen, and fit it to the screen
         self.char_width, self.line_height = self.fontMetrics().averageCharWidth(), \
             self.fontMetrics().lineSpacing()
-        self.resize(WINDOW_WIDTH*self.char_width, min(WINDOW_HEIGHT*self.line_height, \
-            int(0.85*QApplication.primaryScreen().availableGeometry().height())))
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(WINDOW_WIDTH*self.char_width, int(0.95*screen.width())), \
+            min(WINDOW_HEIGHT*self.line_height, int(0.85*screen.height())))
 
         self.layout_window = QVBoxLayout(self)
-        self.addParameterTable()
-        self.addDataBoxes()
-        self.addResultBox()
-        self.addRunBox()
-        self.addButtons()
+        self.addStepList()
+
+        # Show the plots of a run next to everything else in the last step
+        self.live_plots = LivePlots()
+        steps_widget = QWidget()
+        self.layout_steps = QVBoxLayout(steps_widget)
+        self.layout_steps.setContentsMargins(0, 0, 0, 0)
+        self.body = QSplitter()
+        self.body.setChildrenCollapsible(False)
+        for i, widget in enumerate((steps_widget, self.live_plots)):
+            self.body.addWidget(widget)
+            self.body.setStretchFactor(i, 1)
+        self.layout_window.addWidget(self.body, 1)
+
+        self.pages = []
+        for addFunc in (self.addDataPage, self.addParameterPage, self.addSettingsPage, self.addFitPage):
+            page = QWidget()
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(0, 0, 0, 0)
+            addFunc(layout)
+            self.pages.append(page)
+            self.layout_steps.addWidget(page, 1)
+
+        self.addResultRow()
+        self.addNavigation()
+
+        # Do not start a fit when Enter is pressed in a box
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
 
         # Start with the usual first fit
-        self.updateParameters(self.gui.const)
-        self.chooseOnly(MASS_AND_SPEED)
         for checkbox, points_list in zip((self.lum_checkbox, self.lag_checkbox), self.gui.fitPoints()):
             checkbox.setChecked(len(points_list) > 0)
+        self.writing = False
+        self.updateParameters(self.gui.const)
+        self.tree.setCurrentItem(self.parameters['m_init'].item)
+        self.chooseOnly(MASS_AND_SPEED)
 
         self.updateStations()
         self.showProgress(None)
         self.updateButtons()
+        self.goToStep(STEP_DATA)
 
         # Follow the runs while the window is open
         self.run_timer = QTimer(self)
@@ -669,68 +447,59 @@ class FitWindow(QDialog):
         self.run_timer.timeout.connect(self.updateRuns)
 
         if self.gui.usg_data is not None:
-            self.showMessage("USG light curves cannot be fitted here, as their heights are not measured. " \
-                "Use the nested sampling, which compares them in time.")
+            self.showMessage(USG_MESSAGE)
 
 
 
     ### Widgets ###
 
-    def addParameterTable(self):
-        """ Add the table of the parameters and the buttons which choose some of them. """
+    def addStepList(self):
+        """ Add the list of the steps, which can also be clicked. """
 
-        hint = QLabel("Fit the mass and the speed first, and the heights of the fragments after that. The " \
-            "fewer parameters are fitted at the same time, the faster and the more reliable is the fit.")
-        hint.setWordWrap(True)
-        self.layout_window.addWidget(hint)
-
-        self.mass_speed_button = QPushButton("Mass + speed")
-        self.mass_speed_button.setToolTip("Fit only the mass and the speed")
-        self.mass_speed_button.clicked.connect(lambda checked: self.chooseOnly(MASS_AND_SPEED))
-
-        self.fragment_button = QPushButton("This fragment only")
-        self.fragment_button.setToolTip("Fit only the fragmentation entry which is selected in the table")
-        self.fragment_button.clicked.connect(self.chooseFragment)
-
-        self.count_label = QLabel()
+        self.step_buttons = QButtonGroup(self)
 
         row = QHBoxLayout()
-        row.addWidget(self.mass_speed_button)
-        row.addWidget(self.fragment_button)
-        row.addStretch()
-        row.addWidget(self.count_label)
+        for step, name in enumerate(STEP_NAMES):
+
+            button = QPushButton("{:d}. {:s}".format(step + 1, name))
+            button.setCheckable(True)
+            button.setStyleSheet("QPushButton:checked {font-weight: bold}")
+            button.clicked.connect(lambda checked, step=step: self.goToStep(step))
+            self.step_buttons.addButton(button, step)
+            row.addWidget(button, 1)
+
         self.layout_window.addLayout(row)
 
-        self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Parameter", "Unit", "Now", "Lowest", "Highest", "Result", "Median", \
-            "95% range"])
-        for column in RUN_COLUMNS:
-            self.tree.setColumnHidden(column, True)
-        self.tree.setStyleSheet(TABLE_STYLE)
-        self.tree.setMinimumHeight(12*self.line_height)
-        self.tree.header().setStretchLastSection(False)
-        self.tree.header().setSectionResizeMode(COLUMN_NAME, QHeaderView.Stretch)
-        for column in (COLUMN_VALUE, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT) + RUN_COLUMNS:
-            self.tree.headerItem().setTextAlignment(column, Qt.AlignRight)
 
-        # Only the limits can be edited
-        self.tree.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked \
-            | QAbstractItemView.AnyKeyPressed | QAbstractItemView.EditKeyPressed)
-        self.fixed_cells = FixedCells(self.tree)
-        for column in (COLUMN_NAME, COLUMN_UNIT, COLUMN_VALUE, COLUMN_RESULT) + RUN_COLUMNS:
-            self.tree.setItemDelegateForColumn(column, self.fixed_cells)
 
-        self.tree.itemChanged.connect(self.itemChanged)
-        self.tree.currentItemChanged.connect(lambda item, previous: self.updateButtons())
-        self.layout_window.addWidget(self.tree, 1)
+    def addHint(self, layout, text):
+        """ Add a description of what is done in a step.
+
+        Arguments:
+            layout: [QVBoxLayout] Layout of the step.
+            text: [str] The description.
+        """
+
+        hint = QLabel(text)
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
 
 
 
-    def addDataBoxes(self):
-        """ Add the choice of the fitted points and the table of the stations. """
+    def addDataPage(self, layout):
+        """ Add the choice of the fitted points and the table of the stations.
+
+        Arguments:
+            layout: [QVBoxLayout] Layout of the step.
+        """
+
+        self.addHint(layout, "Choose the observations which are fitted. In the plots of the GUI, the " \
+            "points which are not used are faint, and the heights which are not used are grey.")
 
         self.lum_checkbox = QCheckBox("Light curve")
         self.lag_checkbox = QCheckBox("Lag")
+        for checkbox in (self.lum_checkbox, self.lag_checkbox):
+            checkbox.toggled.connect(lambda checked: self.updateSteps())
 
         self.height_boxes = []
         for name, tool_tip in (("Lowest height", "Fit only the points above this height"), \
@@ -739,6 +508,9 @@ class FitWindow(QDialog):
             height_box = QLineEdit()
             height_box.setPlaceholderText("all")
             height_box.setToolTip("{:s}. All points are fitted if the box is empty.".format(tool_tip))
+            height_box.setMaximumWidth(12*self.char_width)
+            height_box.textChanged.connect(lambda text: self.updateSteps())
+            height_box.editingFinished.connect(self.showHeights)
             self.height_boxes.append((name, height_box))
 
         data_layout = QGridLayout()
@@ -753,85 +525,217 @@ class FitWindow(QDialog):
         data_group = QGroupBox("Fitted data")
         data_group.setLayout(data_layout)
 
-        self.station_table = QTableWidget(0, 5)
-        self.station_table.setHorizontalHeaderLabels(["Station", "File", "Light curve", "Lag", "Frames/s"])
+        self.station_table = QTableWidget(0, 7)
+        self.station_table.setHorizontalHeaderLabels(["Station", "File", "Light curve", "RMS (mag)", \
+            "Lag", "RMS (m)", "Frames/s"])
         self.station_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.station_table.horizontalHeader().setStretchLastSection(True)
         self.station_table.setStyleSheet(TABLE_STYLE)
         self.station_table.verticalHeader().hide()
         self.station_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.station_table.setMaximumHeight(10*self.line_height)
-        self.station_table.itemChanged.connect(self.frameRateChanged)
+        self.station_table.itemChanged.connect(self.stationChanged)
 
-        self.stations_button = QPushButton("Choose the stations")
-        self.stations_button.clicked.connect(self.gui.openFitStationsWindow)
+        self.stations_label = QLabel()
+        self.stations_label.setWordWrap(True)
 
         stations_layout = QVBoxLayout()
         stations_layout.addWidget(self.station_table)
-        stations_layout.addWidget(self.stations_button, 0, Qt.AlignLeft)
+        stations_layout.addWidget(self.stations_label)
 
-        stations_group = QGroupBox("Stations")
+        stations_group = QGroupBox("Stations, remove a tick to leave out the points")
         stations_group.setLayout(stations_layout)
 
         row = QHBoxLayout()
         row.addWidget(data_group)
         row.addWidget(stations_group, 1)
-        self.layout_window.addLayout(row)
+        layout.addLayout(row, 1)
 
 
 
-    def addResultBox(self):
-        """ Add the comparison of the best values with the start values, and the messages. """
+    def addParameterPage(self, layout):
+        """ Add the table of the parameters, the buttons which choose some of them, and the box of the prior.
 
-        progress_layout = QGridLayout()
-        progress_layout.addWidget(QLabel("Before"), 0, 1)
-        progress_layout.addWidget(QLabel("Best values"), 0, 2)
+        Arguments:
+            layout: [QVBoxLayout] Layout of the step.
+        """
 
-        self.progress_labels = {}
-        for i, (name, text) in enumerate((('rms_mag', "RMS of the magnitudes"), \
-            ('rms_lag', "RMS of the lag"), ('log_likelihood', "Log-likelihood"))):
+        self.addHint(layout, "Tick the parameters which are fitted. All others stay as they are in the " \
+            "GUI. The fewer parameters are fitted at the same time, the faster and the more reliable is " \
+            "the fit, so begin with the mass and the speed, and add the fragments after that.")
 
-            self.progress_labels[name] = (QLabel(), QLabel())
-            progress_layout.addWidget(QLabel(text), 1 + i, 0)
-            progress_layout.addWidget(self.progress_labels[name][0], 1 + i, 1)
-            progress_layout.addWidget(self.progress_labels[name][1], 1 + i, 2)
+        self.mass_speed_button = QPushButton("Mass + speed")
+        self.mass_speed_button.setToolTip("Fit only the mass and the speed")
+        self.mass_speed_button.clicked.connect(lambda checked: self.chooseOnly(MASS_AND_SPEED))
 
-        self.n_sims_label = QLabel()
-        progress_layout.addWidget(self.n_sims_label, 0, 0)
+        self.usual_button = QPushButton("All usual ones")
+        self.usual_button.setToolTip("Fit all parameters which are used, without the zenith angle, the " \
+            "drag coefficient and the grain density of the main fragment, which are known well enough")
+        self.usual_button.clicked.connect(self.chooseUsual)
 
-        for column, stretch in enumerate((2, 1, 1)):
-            progress_layout.setColumnStretch(column, stretch)
+        self.heights_button = QPushButton("Heights of the fragments")
+        self.heights_button.setToolTip("Fit only the heights of all fragmentation entries")
+        self.heights_button.clicked.connect(lambda checked: self.chooseOnly([name for name in \
+            self.parameters if name.startswith('height_')]))
 
-        self.message_label = QLabel()
-        self.message_label.setWordWrap(True)
-        self.message_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.message_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.message_label.setMinimumHeight(5*self.line_height)
-        progress_layout.addWidget(self.message_label, 4, 0, 1, 3)
+        self.fragment_button = QPushButton("This fragment only")
+        self.fragment_button.setToolTip("Fit only the fragmentation entry which is selected in the table")
+        self.fragment_button.clicked.connect(self.chooseFragment)
 
-        progress_group = QGroupBox("Result")
-        progress_group.setLayout(progress_layout)
-        self.layout_window.addWidget(progress_group)
+        self.count_label = QLabel()
+
+        row = QHBoxLayout()
+        for button in (self.mass_speed_button, self.usual_button, self.heights_button, self.fragment_button):
+            row.addWidget(button)
+        row.addStretch()
+        row.addWidget(self.count_label)
+        layout.addLayout(row)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Parameter", "Unit", "Now", "Prior", "Lowest", "Highest", "Result"])
+        self.tree.setStyleSheet(TABLE_STYLE)
+        self.tree.setMinimumHeight(10*self.line_height)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(COLUMN_NAME, QHeaderView.Stretch)
+        for column in (COLUMN_VALUE, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT):
+            self.tree.headerItem().setTextAlignment(column, Qt.AlignRight)
+
+        # Only the limits can be edited
+        self.tree.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked \
+            | QAbstractItemView.AnyKeyPressed | QAbstractItemView.EditKeyPressed)
+        self.fixed_cells = FixedCells(self.tree)
+        for column in (COLUMN_NAME, COLUMN_UNIT, COLUMN_VALUE, COLUMN_PRIOR, COLUMN_RESULT):
+            self.tree.setItemDelegateForColumn(column, self.fixed_cells)
+
+        self.tree.itemChanged.connect(self.itemChanged)
+        self.tree.currentItemChanged.connect(self.rowSelected)
+
+        self.prior_box = PriorBox(self.priorChanged)
+
+        row = QHBoxLayout()
+        row.addWidget(self.tree, 5)
+        row.addWidget(self.prior_box, 2)
+        layout.addLayout(row, 1)
+
+        self.addQuickFit(layout)
 
 
 
-    def addRunBox(self):
-        """ Add the runs of the nested sampling, which find the uncertainties. """
+    def addQuickFit(self, layout):
+        """ Add the quick fit, which improves the start of the run.
 
-        self.run_button = QPushButton("Start a run")
-        self.run_button.setToolTip("Find the uncertainties of the chosen parameters with the nested " \
-            "sampling (Nautilus).\nIt starts from the values in the GUI, and all values in the ranges of " \
-            "the table are allowed equally.\nOnly the speed and the zenith angle have normal priors, of " \
-            "which the table shows +/-3 sigma,\nunless a range is typed.\nA run takes minutes to many " \
-            "hours, and goes on if this window or the GUI is closed.")
-        self.run_button.clicked.connect(self.startRun)
+        Arguments:
+            layout: [QVBoxLayout] Layout of the step.
+        """
+
+        self.fit_button = QPushButton()
+        self.fit_button.clicked.connect(self.fitOrStop)
+
+        self.again_button = QPushButton("Improve again")
+        self.again_button.setToolTip("Fit the same parameters again starting from the result, with new " \
+            "ranges around it")
+        self.again_button.clicked.connect(lambda checked: self.startFit(from_result=True))
+
+        hint = QLabel("Optional: find the best values of the ticked parameters, without their uncertainties.")
+
+        row = QHBoxLayout()
+        row.addWidget(self.fit_button)
+        row.addWidget(self.again_button)
+        row.addWidget(hint)
+        row.addStretch()
+        layout.addLayout(row)
+
+
+
+    def addSettingsPage(self, layout):
+        """ Add the settings of the run, and the summary of all choices.
+
+        Arguments:
+            layout: [QVBoxLayout] Layout of the step.
+        """
+
+        # Import it here, as it imports the GUI
+        from wmpl.Dynesty.QuickFit import MAX_CORES
+
+        self.addHint(layout, "The defaults are good for a final result. Check the summary before you go on.")
 
         self.live_points_box = QSpinBox()
         self.live_points_box.setRange(50, 20000)
         self.live_points_box.setSingleStep(100)
-        self.live_points_box.setValue(2000)
-        self.live_points_box.setToolTip("More live points find the best solutions more reliably, fewer are " \
-            "faster. Use 2000 for final results.")
+        self.live_points_box.setValue(LIVE_POINTS)
+        self.live_points_box.valueChanged.connect(lambda value: self.updateSteps())
+
+        n_cores = max(multiprocessing.cpu_count(), 1)
+        self.cores_box = QSpinBox()
+        self.cores_box.setRange(1, n_cores)
+        self.cores_box.setValue(min(n_cores, MAX_CORES))
+        self.cores_box.valueChanged.connect(lambda value: self.updateSteps())
+
+        settings_layout = QGridLayout()
+        for row, (name, box, text) in enumerate((("Live points", self.live_points_box, "More are more " \
+            "reliable, fewer are faster. Use {:d} for a final result, and 500 for a first look.".format( \
+            LIVE_POINTS)), ("Processes", self.cores_box, "Simulations which run at the same time. This " \
+            "computer has {:d}. Choose fewer to go on working, or if there is not enough memory.".format( \
+            n_cores)))):
+
+            hint = QLabel(text)
+            hint.setWordWrap(True)
+            settings_layout.addWidget(QLabel(name), row, 0)
+            settings_layout.addWidget(box, row, 1)
+            settings_layout.addWidget(hint, row, 2)
+        settings_layout.setColumnStretch(2, 1)
+        layout.addLayout(settings_layout)
+
+        self.noise_box = QComboBox()
+        for text, rel_noise in NOISE_CHOICES:
+            self.noise_box.addItem(text, rel_noise)
+        self.noise_box.currentIndexChanged.connect(lambda index: self.updateSteps())
+
+        self.pick_box = QDoubleSpinBox()
+        self.pick_box.setRange(0.0, 1.0)
+        self.pick_box.setSingleStep(0.1)
+        self.pick_box.setValue(PICK_POSITION)
+        self.pick_box.valueChanged.connect(lambda value: self.updateSteps())
+
+        # The box is empty until it is ticked
+        more_widget = QWidget()
+        more_layout = QGridLayout(more_widget)
+        for row, (name, box, text) in enumerate((("Noise of the light curve", self.noise_box, "The size of " \
+            "the noise is always fitted. A part relative to the brightness is added for fireballs which " \
+            "brighten by many magnitudes."), ("Position in the frames", self.pick_box, "Where the meteor " \
+            "was measured on long frames: 0 for its leading edge, 0.5 for its centre."))):
+
+            hint = QLabel(text)
+            hint.setWordWrap(True)
+            more_layout.addWidget(QLabel(name), row, 0)
+            more_layout.addWidget(box, row, 1)
+            more_layout.addWidget(hint, row, 2)
+        more_layout.setColumnStretch(2, 1)
+
+        self.more_checkbox = QCheckBox("More settings")
+        self.more_checkbox.toggled.connect(more_widget.setVisible)
+        more_widget.setVisible(False)
+        layout.addWidget(self.more_checkbox)
+        layout.addWidget(more_widget)
+
+        self.summary_text = QTextEdit()
+        self.summary_text.setReadOnly(True)
+        self.summary_text.setStyleSheet("background-color: {:s}; color: black".format(EDITABLE_COLOR))
+        self.summary_text.setMinimumHeight(8*self.line_height)
+        layout.addWidget(self.summary_text, 1)
+
+
+
+    def addFitPage(self, layout):
+        """ Add the runs of the nested sampling, which find the best values and their uncertainties.
+
+        Arguments:
+            layout: [QVBoxLayout] Layout of the step.
+        """
+
+        self.run_button = QPushButton("Start")
+        self.run_button.setToolTip("Start a new run with the choices of the steps 1 to 3, from the values " \
+            "in the GUI")
+        self.run_button.clicked.connect(self.startRun)
 
         self.runs_box = QComboBox()
         self.runs_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -842,9 +746,9 @@ class FitWindow(QDialog):
         self.stop_run_button = QPushButton("Stop")
         self.stop_run_button.clicked.connect(self.stopOrResumeRun)
 
-        self.show_run_button = QPushButton("Show the result")
-        self.show_run_button.setToolTip("Show the best values, the medians and the 95% ranges in the " \
-            "table, and the best solution in the plots of the GUI")
+        self.show_run_button = QPushButton("Show the best so far")
+        self.show_run_button.setToolTip("Show the best solution in the plots of the GUI, where it can be " \
+            "accepted. A run goes on")
         self.show_run_button.clicked.connect(self.showRun)
 
         self.run_folder_button = QPushButton("Open the folder")
@@ -853,49 +757,40 @@ class FitWindow(QDialog):
         self.run_folder_button.clicked.connect(lambda checked: QDesktopServices.openUrl( \
             QUrl.fromLocalFile(self.selectedRun())))
 
+        # State of the run, and what it fits
+        self.run_label, self.run_data_label = QLabel(), QLabel()
+        for label in (self.run_label, self.run_data_label):
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+
         row = QHBoxLayout()
-        row.addWidget(self.run_button)
-        row.addWidget(QLabel("Live points"))
-        row.addWidget(self.live_points_box)
-        row.addWidget(self.runs_box, 1)
-        for button in (self.stop_run_button, self.show_run_button, self.run_folder_button):
+        for button in (self.run_button, self.stop_run_button, self.show_run_button, self.run_folder_button):
             row.addWidget(button)
+        layout.addLayout(row)
+        layout.addWidget(self.runs_box)
+        layout.addWidget(self.run_label)
 
-        self.run_label = QLabel()
-        self.run_label.setWordWrap(True)
-        self.run_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.run_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.run_label.setMinimumHeight(4*self.line_height)
+        self.run_bar = QProgressBar()
+        self.run_time_label = QLabel()
+        row = QHBoxLayout()
+        row.addWidget(self.run_bar, 1)
+        row.addWidget(self.run_time_label)
+        layout.addLayout(row)
 
-        run_layout = QVBoxLayout()
-        run_layout.addLayout(row)
-        run_layout.addWidget(self.run_label)
-
-        run_group = QGroupBox("Uncertainties (Nautilus)")
-        run_group.setLayout(run_layout)
-        self.layout_window.addWidget(run_group)
+        self.run_table = RunTable()
+        layout.addWidget(self.run_data_label)
+        layout.addWidget(self.run_table, 1)
 
 
 
-    def addButtons(self):
-        """ Add the number of processes and the buttons which control the fit. """
+    def addResultRow(self):
+        """ Add the comparison of a result with the start values, and the buttons which take it into the GUI,
+            and the messages.
+        """
 
-        # Import it here, as it imports the GUI
-        from wmpl.Dynesty.QuickFit import MAX_CORES
-
-        self.cores_box = QSpinBox()
-        self.cores_box.setRange(1, max(multiprocessing.cpu_count(), 1))
-        self.cores_box.setValue(min(multiprocessing.cpu_count(), MAX_CORES))
-        self.cores_box.setToolTip("Number of simulations which run at the same time, in a fit and in a run " \
-            "which is started or resumed. Choose fewer if there is not enough memory.")
-
-        self.fit_button = QPushButton()
-        self.fit_button.clicked.connect(self.fitOrStop)
-
-        self.again_button = QPushButton("Fit again")
-        self.again_button.setToolTip("Fit the same parameters again starting from the result, with new " \
-            "ranges around it")
-        self.again_button.clicked.connect(lambda checked: self.startFit(from_result=True))
+        self.comparison_label = QLabel()
+        self.comparison_label.setWordWrap(True)
+        self.comparison_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
         self.accept_button = QPushButton("Accept")
         self.accept_button.setToolTip("Take the result into the GUI and simulate it")
@@ -905,37 +800,287 @@ class FitWindow(QDialog):
         self.revert_button.setToolTip("Go back to the solution from before the fit")
         self.revert_button.clicked.connect(self.revertFit)
 
+        self.result_row = QWidget()
+        row = QHBoxLayout(self.result_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.comparison_label, 1)
+        row.addWidget(self.accept_button)
+        row.addWidget(self.revert_button)
+        self.layout_steps.addWidget(self.result_row)
+
+        self.message, self.message_notes = "", []
+        self.message_area = MessageArea()
+        self.message_label = self.message_area.label
+        self.layout_steps.addWidget(self.message_area)
+
+
+
+    def addNavigation(self):
+        """ Add what is missing in a step, and the buttons which go to the other ones. """
+
+        self.problem_label = QLabel()
+        self.problem_label.setWordWrap(True)
+        self.problem_label.setStyleSheet("color: {:s}".format(RED_COLOR))
+
+        self.back_button = QPushButton("< Back")
+        self.back_button.clicked.connect(lambda checked: self.goToStep(self.step - 1))
+
+        self.next_button = QPushButton("Next >")
+        self.next_button.clicked.connect(lambda checked: self.goToStep(self.step + 1))
+
         self.close_button = QPushButton("Close")
         self.close_button.clicked.connect(self.close)
 
         row = QHBoxLayout()
-        row.addWidget(QLabel("Processes"))
-        row.addWidget(self.cores_box)
-        row.addStretch()
-        for button in (self.fit_button, self.again_button, self.accept_button, self.revert_button, \
-            self.close_button):
-            row.addWidget(button)
+        row.addWidget(self.back_button)
+        row.addWidget(self.next_button)
+        row.addWidget(self.problem_label, 1)
+        row.addWidget(self.close_button)
         self.layout_window.addLayout(row)
 
-        # Do not start a fit when Enter is pressed in a box
-        for button in self.findChildren(QPushButton):
-            button.setAutoDefault(False)
+
+
+    ### Steps ###
+
+    def goToStep(self, step):
+        """ Show a step.
+
+        Arguments:
+            step: [int] Number of the step from 0 to 3.
+        """
+
+        # Take the text of a cell which is still being edited
+        self.setFocus()
+
+        self.step = step
+        self.step_buttons.button(step).setChecked(True)
+        for i, page in enumerate(self.pages):
+            page.setVisible(i == step)
+
+        self.back_button.setEnabled(step > 0)
+        self.next_button.setVisible(step < len(STEP_NAMES) - 1)
+        self.result_row.setVisible(step in (STEP_PARAMETERS, STEP_FIT))
+        self.live_plots.setVisible(step == STEP_FIT)
+        self.message_area.showText("\n".join([self.message] + (self.message_notes if step == STEP_FIT else \
+            [])))
+
+        self.showHeights()
+        self.updateSteps()
+
+
+
+    def markNextButton(self):
+        """ Mark the button with which the fit goes on now, and only this one. """
+
+        state = None if self.run_status is None else self.run_status['state']
+
+        if self.fit_thread is not None:
+            next_button = None
+        elif (self.candidate_const is not None) and (not self.outdated_message) \
+            and (self.step in (STEP_PARAMETERS, STEP_FIT)):
+
+            next_button = self.accept_button
+        elif self.step != STEP_FIT:
+            next_button = self.next_button
+        elif self.candidate_const is not None:
+            next_button = self.show_run_button
+        elif self.selectedRun() is None:
+            next_button = self.run_button
+        elif state is None:
+            next_button = None
+        elif state in ('stopped', 'failed'):
+            next_button = self.stop_run_button
+        elif ('result' in self.run_status) and not (self.shown_run['final'] \
+            and (self.shown_run['run_dir'] == self.selectedRun())):
+
+            next_button = self.show_run_button
+        else:
+            next_button = None
+
+        for button in (self.next_button, self.run_button, self.stop_run_button, self.show_run_button, \
+            self.accept_button):
+
+            button.setStyleSheet("QPushButton:enabled {{background-color: {:s}; color: black}}".format( \
+                START_COLOR) if button is next_button else "")
+
+
+
+    def stepProblems(self):
+        """ Find what is missing or wrong in the steps.
+
+        Return:
+            [list of str] Description for every step, which is empty if it is complete.
+        """
+
+        # Import it here, as it imports the GUI
+        from wmpl.Dynesty.FitRun import missingPackages, packagesMessage
+
+        problems = [""]*len(STEP_NAMES)
+        for step, readFunc in ((STEP_DATA, self.readData), (STEP_PARAMETERS, self.readParameters)):
+            try:
+                readFunc()
+            except ValueError as e:
+                problems[step] = str(e)
+
+        # The packages can be installed while the window is open
+        missing = missingPackages()
+        problems[STEP_SETTINGS] = packagesMessage(missing) if missing else ""
+
+        return problems
+
+
+
+    def updateSteps(self):
+        """ Show what is missing in the steps, and the summary of the choices. """
+
+        if self.writing:
+            return None
+
+        problems = self.stepProblems()
+        for step, problem in enumerate(problems[:STEP_FIT]):
+            self.step_buttons.button(step).setIcon(self.style().standardIcon(QStyle.SP_MessageBoxWarning \
+                if problem else QStyle.SP_DialogApplyButton))
+            self.step_buttons.button(step).setToolTip(problem)
+
+        problem = problems[self.step]
+        self.next_button.setEnabled(not problem)
+
+        # Name the first step which is not complete before the start
+        if self.step == STEP_FIT:
+            wrong = [step for step in range(STEP_FIT) if problems[step]]
+            if wrong:
+                problem = "Step {:d}: {:s}".format(wrong[0] + 1, problems[wrong[0]])
+
+        # Do not write the same as the message
+        self.problem_label.setText("" if problem == self.message_label.text() else problem)
+        self.markNextButton()
+
+        if self.step == STEP_SETTINGS:
+            self.showChoices(problems)
+
+
+
+    def showChoices(self, problems):
+        """ Show the summary of the choices.
+
+        Arguments:
+            problems: [list of str] What is missing in the steps, see stepProblems.
+        """
+
+        # Keep the place to which the user has scrolled
+        position = self.summary_text.verticalScrollBar().value()
+        self.summary_text.setHtml(self.describeChoices(problems))
+        self.summary_text.verticalScrollBar().setValue(position)
+
+
+
+    def describeChoices(self, problems):
+        """ Describe the choices of all steps in words.
+
+        Arguments:
+            problems: [list of str] What is missing in the steps, see stepProblems.
+
+        Return:
+            [str] The description as HTML.
+        """
+
+        # Import it here, as it imports the GUI
+        from wmpl.Dynesty.FitRun import eventName, RUN_DIR_LABEL
+
+        texts, problem = [], None
+        if not (problems[STEP_DATA] or problems[STEP_PARAMETERS]):
+            try:
+                problem = self.makeProblem(self.const)
+
+            # Show the reason in place of the data, as this can only be found with all choices
+            except Exception as e:
+                problems = [str(e)] + problems[1:]
+
+        if problems[STEP_DATA]:
+            texts.append(("Data", problems[STEP_DATA]))
+        elif problem is not None:
+            text = self.describeData(problem.obs)
+            texts.append(("Data", "{:s}{:s}.".format(text[0].upper(), text[1:])))
+
+        if problems[STEP_PARAMETERS]:
+            texts.append(("Parameters", problems[STEP_PARAMETERS]))
+        else:
+            chosen = self.chosenParameters()
+            texts.append(("Fitted parameters ({:d})".format(len(chosen)), "\n".join( \
+                ["{:s}: {:s}".format(parameter.fullLabel(), parameter.describePrior()) for parameter in \
+                chosen]) + "\nThe noise of the points is also fitted. Everything else stays as it is in " \
+                "the GUI."))
+
+        text = "{:d} live points, and {:d} simulation{:s} at the same time.".format( \
+            self.live_points_box.value(), self.cores_box.value(), "" if self.cores_box.value() == 1 else "s")
+        if problem is not None:
+            text += "\n{:s}".format(self.describeRunTime(problem))
+        texts.append(("Run", text))
+
+        texts.append(("Files", "All files are saved next to the event in a new folder {:s}{:s}{:d}.".format( \
+            eventName(self.gui.traj_path), RUN_DIR_LABEL, max(self.runs, default=0) + 1)))
+
+        return "".join(["<p><b>{:s}</b><br>{:s}</p>".format(title, escape(text).replace("\n", "<br>")) \
+            for title, text in texts])
+
+
+
+    def describeRunTime(self, problem):
+        """ Estimate how long a run with the choices of the window takes.
+
+        Arguments:
+            problem: [FitProblem object] The problem with the choices of the window.
+
+        Return:
+            [str] The estimate, or the reason why there is none.
+        """
+
+        # Import it here, as it imports the GUI
+        from wmpl.Dynesty.FitProgress import expectedRunTime
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            # Measure the time of a simulation once for every solution of the GUI, without the first one,
+            #   which has to load the tables
+            if self.sim_time_const is not self.const:
+
+                times = []
+                for _ in range(2):
+                    time_start = time.time()
+                    problem.simulate()
+                    times.append(time.time() - time_start)
+
+                self.sim_time, self.sim_time_const = min(times), self.const
+
+        # The start says what is wrong
+        except Exception:
+            return "The time cannot be estimated, as the simulation has failed."
+
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        time_range = expectedRunTime(len(problem.flags_dict), self.live_points_box.value(), \
+            self.cores_box.value(), self.sim_time)
+
+        return "It will probably take {:s}, as one simulation takes {:s} s. The time left is shown during " \
+            "the run.".format(durationRangeText(*time_range), precisionText(self.sim_time, "{:.2f}", \
+            sig_digits=1))
 
 
 
     ### Parameters ###
 
     def updateParameters(self, const):
-        """ Show the values and the ranges of all parameters which can be fitted. The chosen parameters and
-            the typed limits are kept.
+        """ Show the values and the priors of all parameters which can be fitted. The chosen parameters and
+            the changed priors are kept.
 
         Arguments:
             const: [Constants object] Constants from which the next fit starts, relative to the ground.
         """
 
         # Import them here, as they import the GUI
-        from wmpl.Dynesty.FitPriors import fragmentationEntryNames, tiedParameters
-        from wmpl.Dynesty.Likelihood import splitFragmentationName
+        from wmpl.Dynesty.FitPriors import PRIOR_KINDS, fragmentationEntryNames, parameterRanges, \
+            tiedParameters
         from wmpl.Dynesty.QuickFit import parameterLimits
         from wmpl.MetSim.GUI import copyConstants, sortedFragmentationEntries
 
@@ -947,48 +1092,46 @@ class FitWindow(QDialog):
         #   Entries of different types can have passed each other
         same_entries = sorted(entry_names) == sorted([name for name in self.groups \
             if name not in FIT_PARAMETERS])
-        choices = {name: (parameter.isChosen(), parameter.typed) for name, parameter in \
-            self.parameters.items() if same_entries or (parameter.group in FIT_PARAMETERS)}
+        choices = {name: parameter for name, parameter in self.parameters.items() \
+            if same_entries or (parameter.group in FIT_PARAMETERS)}
+        chosen_names = [name for name, parameter in choices.items() if parameter.isChosen()]
 
         # Remember what is shown
         expanded = {name: item.isExpanded() for name, item in self.groups.items()}
         entry_selected = self.selectedEntry()
+        name_selected = None if self.prior_box.parameter is None else self.prior_box.parameter.name
         position = self.tree.verticalScrollBar().value()
 
         self.const = const
         self.parameters = {}
         self.groups = {}
+        self.group_titles = {}
 
         self.writing = True
         self.tree.clear()
 
         # Take the parameters in the order of the groups, followed by the entries
         limits = parameterLimits(const)
+        kinds = {name: PRIOR_KINDS[value_range[0]] for name, value_range in parameterRanges(const).items()}
         tied_parameters = tiedParameters(const)
         names = [name for group in FIT_PARAMETERS.values() for name in group if name in limits]
         for full_name in dict.fromkeys(names + list(limits)):
 
             value, value_min, value_max = limits[full_name]
 
-            # Find the group of the parameter
-            name, entry_suffix = splitFragmentationName(full_name)
-            group = kind = entry_suffix[1:]
-            if entry_suffix:
-                kind = 'Entry'
-            else:
-                group = kind = [key for key in FIT_PARAMETERS if name in FIT_PARAMETERS[key]][0]
-
+            group, description = parameterDescription(full_name)
             if group not in self.groups:
 
-                title = group
-                if entry_suffix:
+                title, is_entry = group, group not in FIT_PARAMETERS
+                if is_entry:
                     entry = const.fragmentation_entries[entry_names.index(group)]
                     title = "{:s}, {:.1f} km".format(group, entry.height/1000)
 
+                self.group_titles[group] = title
                 item = QTreeWidgetItem(self.tree, [title])
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
                 item.setCheckState(COLUMN_NAME, Qt.Unchecked)
-                item.setExpanded(expanded.get(group, (not entry_suffix) \
+                item.setExpanded(expanded.get(group, (not is_entry) \
                     or (len(entry_names) <= EXPANDED_ENTRIES)))
                 self.groups[group] = item
 
@@ -996,16 +1139,19 @@ class FitWindow(QDialog):
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable \
                 | Qt.ItemIsEditable)
 
-            parameter = FitParameter(full_name, group, FIT_PARAMETERS[kind][name], item, value, \
-                (value_min, value_max), tied_name=tied_parameters.get(full_name))
+            # There is no logarithm of zero
+            parameter = FitParameter(full_name, group, description, item, value, (value_min, value_max), \
+                kinds[full_name] if value > 0 else 'uniform', tied_name=tied_parameters.get(full_name))
             self.parameters[full_name] = parameter
 
-            chosen, parameter.typed = choices.get(full_name, (False, parameter.typed))
+            # Keep the prior if it was changed
+            if (full_name in choices) and (not choices[full_name].hasUsualPrior()):
+                parameter.kind, parameter.typed = choices[full_name].kind, choices[full_name].typed
 
-            item.setCheckState(COLUMN_NAME, Qt.Checked if chosen else Qt.Unchecked)
+            item.setCheckState(COLUMN_NAME, Qt.Checked if full_name in chosen_names else Qt.Unchecked)
             item.setText(COLUMN_UNIT, parameter.unit_name)
             item.setText(COLUMN_VALUE, parameter.valueText(value))
-            for column in (COLUMN_VALUE, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT) + RUN_COLUMNS:
+            for column in (COLUMN_VALUE, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT):
                 item.setTextAlignment(column, Qt.AlignRight | Qt.AlignVCenter)
 
             item.setText(COLUMN_NAME, parameter.label)
@@ -1023,12 +1169,16 @@ class FitWindow(QDialog):
         self.writing = False
 
         self.tree.resizeColumnToContents(COLUMN_UNIT)
-        for column in (COLUMN_VALUE, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT):
-            self.tree.setColumnWidth(column, 15*self.char_width)
-        for column, width in zip(RUN_COLUMNS, (13, 32)):
-            self.tree.setColumnWidth(column, width*self.char_width)
+        for column in (COLUMN_VALUE, COLUMN_PRIOR, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT):
+            self.tree.setColumnWidth(column, 10*self.char_width)
 
-        if entry_selected in self.groups:
+        # The column is shown again together with a result
+        self.tree.setColumnHidden(COLUMN_RESULT, True)
+
+        self.prior_box.parameter = self.parameters.get(name_selected)
+        if name_selected in self.parameters:
+            self.tree.setCurrentItem(self.parameters[name_selected].item)
+        elif entry_selected in self.groups:
             self.tree.setCurrentItem(self.groups[entry_selected])
         self.tree.verticalScrollBar().setValue(position)
 
@@ -1037,7 +1187,7 @@ class FitWindow(QDialog):
 
 
     def updateRows(self):
-        """ Update the limits, the checkboxes of the groups and the number of the chosen parameters. """
+        """ Update the priors, the checkboxes of the groups and the number of the chosen parameters. """
 
         self.writing = True
 
@@ -1054,10 +1204,21 @@ class FitWindow(QDialog):
             state = Qt.PartiallyChecked if any(chosen) else Qt.Unchecked
             group_item.setCheckState(COLUMN_NAME, Qt.Checked if chosen and all(chosen) else state)
 
+            # Show in a closed group that there are ticks
+            n_ticked = len([parameter for parameter in self.chosenParameters() if parameter.group == name])
+            group_item.setText(COLUMN_NAME, self.group_titles[name] + (" ({:d} ticked)".format(n_ticked) \
+                if n_ticked else ""))
+
         self.writing = False
 
-        n_chosen = len(self.chosenParameters())
-        self.count_label.setText("{:d} parameter{:s} chosen".format(n_chosen, "" if n_chosen == 1 else "s"))
+        chosen = self.chosenParameters()
+        self.count_label.setText("{:d} parameter{:s} chosen".format(len(chosen), "" if len(chosen) == 1 \
+            else "s"))
+        self.count_label.setToolTip("\n".join([parameter.fullLabel() for parameter in chosen]))
+
+        self.heights_button.setEnabled(any([name.startswith('height_') for name in self.parameters]))
+        self.prior_box.showParameter(self.prior_box.parameter)
+        self.updateSteps()
 
 
 
@@ -1106,9 +1267,28 @@ class FitWindow(QDialog):
         self.writing = True
         for name, parameter in self.parameters.items():
             parameter.item.setCheckState(COLUMN_NAME, Qt.Checked if name in names else Qt.Unchecked)
+            if name in names:
+                self.groups[parameter.group].setExpanded(True)
         self.writing = False
 
         self.updateRows()
+
+
+
+    def chooseUsual(self, event):
+        """ Fit the same parameters as a run from the command line without a choice. """
+
+        # Import it here, as it imports the GUI
+        from wmpl.Dynesty.FitPriors import SAMPLED_IF_CHOSEN
+
+        names = [name for name, parameter in self.parameters.items() if (name not in SAMPLED_IF_CHOSEN) \
+            and (parameter.tied_name not in self.parameters) and (None not in parameter.defaults)]
+
+        # A density which decreases in flight cannot be fitted together with the first one
+        if self.const.erosion_rho_change < self.const.rho:
+            names = [name for name in names if name != 'erosion_rho_change']
+
+        self.chooseOnly(names)
 
 
 
@@ -1158,27 +1338,51 @@ class FitWindow(QDialog):
 
         parameter = [parameter for parameter in self.parameters.values() if parameter.item is item][0]
         if column in (COLUMN_MIN, COLUMN_MAX):
+            parameter.typeLimit((COLUMN_MIN, COLUMN_MAX).index(column), item.text(column))
+            self.tree.setCurrentItem(item)
+            self.priorChanged()
 
-            # Take the exact default value if its text was not changed
-            i = (COLUMN_MIN, COLUMN_MAX).index(column)
-            text = item.text(column).strip()
-            parameter.typed[i] = None if text in ("", parameter.valueText(parameter.defaults[i])) else text
+        else:
+            self.updateRows()
 
-            # Say what is wrong at once
-            try:
-                parameter.limits()
-                self.showMessage("")
-            except ValueError as e:
-                self.showMessage(str(e), error=True)
+
+
+    def rowSelected(self, item, previous):
+        """ Show the prior of the selected parameter.
+
+        Arguments:
+            item: [QTreeWidgetItem] Selected row, None if there is none.
+            previous: [QTreeWidgetItem] Row which was selected before.
+        """
+
+        if self.writing:
+            return None
+
+        selected = [parameter for parameter in self.parameters.values() if parameter.item is item]
+        self.prior_box.showParameter(selected[0] if selected else None)
+        self.updateButtons()
+
+
+
+    def priorChanged(self):
+        """ Update the table after the prior of a parameter was changed, and say at once if it is wrong. """
 
         self.updateRows()
+
+        try:
+            self.prior_box.parameter.limits()
+            self.showMessage("")
+        except ValueError as e:
+            self.showMessage(str(e), error=True)
 
 
 
     ### Data ###
 
     def updateStations(self):
-        """ Show the points of all stations which are fitted, and their frame rates. """
+        """ Show the points of all stations, which of them are fitted, how far they are from the simulation,
+            and their frame rates.
+        """
 
         # Import it here, as it imports the GUI
         from wmpl.Dynesty.Observations import pointsFrameRates
@@ -1192,51 +1396,87 @@ class FitWindow(QDialog):
         frame_rates.update(pointsFrameRates(light_curves_fit + lengths_fit))
 
         # Count the points of every station
-        n_points = {'lum': {}, 'len': {}}
-        for kind, points_list in (('lum', light_curves), ('len', lengths)):
-            for points in points_list:
-                n_points[kind][points.key()] = len(points.time_data)
+        n_points = {('lum', ) + points.key(): len(points.time_data) for points in light_curves}
+        n_points.update({('len', ) + points.key(): len(points.time_data) for points in lengths})
+        self.station_keys = list(dict.fromkeys([key[1:] for key in n_points]))
 
-        self.station_keys = list(dict.fromkeys(list(n_points['lum']) + list(n_points['len'])))
+        rms = self.gui.stationRMS()
+        far = farStations(rms)
+
+        fixed = Qt.ItemIsEnabled | Qt.ItemIsSelectable
+
+
+        def _addItem(column, text, flags=fixed):
+
+            item = QTableWidgetItem(text)
+            item.setFlags(flags)
+            self.station_table.setItem(row, column, item)
+
+            return item
+
 
         self.writing = True
         self.station_table.setRowCount(len(self.station_keys))
         for row, key in enumerate(self.station_keys):
 
-            source, station_id, _ = key
-            texts = [station_id, source]
-            for kind in ('lum', 'len'):
-                n_text = "{:d} points".format(n_points[kind][key]) if key in n_points[kind] else "-"
-                texts.append("not used" if (kind, ) + key in self.gui.fit_stations_off else n_text)
+            _addItem(STATION_NAME, key[1])
+            _addItem(STATION_FILE, key[0])
+
+            for kind, column, column_rms, value_format in (('lum', STATION_LUM, STATION_LUM_RMS, "{:.2f}"), \
+                ('len', STATION_LEN, STATION_LEN_RMS, "{:.1f}")):
+
+                kind_key = (kind, ) + key
+                if kind_key not in n_points:
+                    _addItem(column, "-")
+                    _addItem(column_rms, "")
+                    continue
+
+                item = _addItem(column, "{:d} points".format(n_points[kind_key]), \
+                    flags=(fixed | Qt.ItemIsUserCheckable))
+                item.setCheckState(Qt.Unchecked if kind_key in self.gui.fit_stations_off else Qt.Checked)
+
+                value = rms.get(kind_key, np.nan)
+                item = _addItem(column_rms, value_format.format(value) if np.isfinite(value) else "")
+                if kind_key in far:
+                    item.setForeground(QBrush(QColor(RED_COLOR)))
+                    item.setToolTip("Much further from the simulation than the other stations")
 
             # The light is averaged over the frames, so the rate is not needed for the lag
-            uses_light = (key in n_points['lum']) and (('lum', ) + key not in self.gui.fit_stations_off)
-            rate_text = "{:.4g}".format(frame_rates[key]) if np.isfinite(frame_rates[key]) else ""
-            texts.append(self.typed_frame_rates.get(key, rate_text) if uses_light else "")
+            if (('lum', ) + key in n_points) and (('lum', ) + key not in self.gui.fit_stations_off):
 
-            for column, text in enumerate(texts):
+                rate_text = "{:.4g}".format(frame_rates[key]) if np.isfinite(frame_rates[key]) else ""
+                item = _addItem(STATION_FPS, self.typed_frame_rates.get(key, rate_text), \
+                    flags=(fixed | Qt.ItemIsEditable))
+                item.setBackground(QBrush(QColor(EDITABLE_COLOR)))
+                item.setToolTip("The simulated light is averaged over the frames. The rate is computed " \
+                    "from the times\nof the points, so type it if not every frame was measured. Delete it " \
+                    "to get the computed one back.")
 
-                item = QTableWidgetItem(text)
-                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                if (column == 4) and uses_light:
-                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
-                    item.setBackground(QBrush(QColor(EDITABLE_COLOR)))
-                    item.setToolTip("The simulated light is averaged over the frames. The rate is computed " \
-                        "from the times\nof the points, so type it if not every frame was measured. Delete " \
-                        "it to get the computed one back.")
+                font = item.font()
+                font.setBold(key in self.typed_frame_rates)
+                item.setFont(font)
 
-                    font = item.font()
-                    font.setBold(key in self.typed_frame_rates)
-                    item.setFont(font)
-
-                self.station_table.setItem(row, column, item)
+            else:
+                _addItem(STATION_FPS, "")
 
         self.writing = False
 
+        # Name the stations which can be wrong, but only the ones which are used
+        far = [key for key in far if key not in self.gui.fit_stations_off]
+        text = "The RMS is the one of the residuals of the simulation in the GUI."
+        if far:
+            text = "Much further from the simulation than the other stations: {:s}. Leave them out if " \
+                "their points are wrong.".format(", ".join(["{:s} of {:s}".format({'lum': "light curve", \
+                'len': "lag"}[key[0]], key[2].strip()) for key in far]))
+        self.stations_label.setText(text)
+        self.stations_label.setStyleSheet("color: {:s}".format(RED_COLOR) if far else "")
+
+        self.updateSteps()
 
 
-    def frameRateChanged(self, item):
-        """ Take a typed frame rate.
+
+    def stationChanged(self, item):
+        """ Use the points of a station or leave them out, or take a typed frame rate.
 
         Arguments:
             item: [QTableWidgetItem] Cell which was changed.
@@ -1245,16 +1485,97 @@ class FitWindow(QDialog):
         if self.writing:
             return None
 
-        self.typed_frame_rates.pop(self.station_keys[item.row()], None)
-        if item.text().strip():
-            self.typed_frame_rates[self.station_keys[item.row()]] = item.text().strip()
+        key = self.station_keys[item.row()]
+        if item.column() == STATION_FPS:
 
-        self.updateStations()
+            self.typed_frame_rates.pop(key, None)
+            if item.text().strip():
+                self.typed_frame_rates[key] = item.text().strip()
+
+            self.updateStations()
+            return None
+
+        kind_key = ({STATION_LUM: 'lum', STATION_LEN: 'len'}[item.column()], ) + key
+        if item.checkState() == Qt.Checked:
+            self.gui.fit_stations_off.discard(kind_key)
+        else:
+            self.gui.fit_stations_off.add(kind_key)
+
+        self.gui.fitStationsChanged()
+
+
+
+    def readData(self):
+        """ Read the choices of the first step, and check them.
+
+        Return:
+            [dict] Options of makeFitProblem. An error with a description is raised if they cannot be used.
+        """
+
+        if self.gui.usg_data is not None:
+            raise ValueError(USG_MESSAGE)
+
+        options = {'fit_data': tuple([name for name, checkbox in (('lum', self.lum_checkbox), \
+            ('lag', self.lag_checkbox)) if checkbox.isChecked()])}
+        if not options['fit_data']:
+            raise ValueError("Choose the light curve, the lag or both.")
+
+        # Take the heights of the points
+        height_window = [-np.inf, np.inf]
+        for i, (name, height_box) in enumerate(self.height_boxes):
+            if height_box.text().strip():
+                try:
+                    height_window[i] = 1000*float(height_box.text())
+                except ValueError:
+                    raise ValueError("The {:s} is not a number: {:s}".format(name.lower(), height_box.text()))
+
+        if not height_window[0] < height_window[1]:
+            raise ValueError("The lowest height of the fitted points is not below the highest one.")
+
+        if height_window != [-np.inf, np.inf]:
+            options['height_window'] = height_window
+
+        # Check that there are points
+        light_curves, lengths = self.gui.fitPoints()
+        for name, label, points_list in (('lum', "light curve", light_curves), ('lag', "lag", \
+            [points for points in lengths if points.len_data is not None])):
+
+            if name in options['fit_data']:
+
+                heights = np.concatenate([np.empty(0)] + [points.height_data for points in points_list])
+                if not len(heights):
+                    raise ValueError("No station with a {:s} is ticked.".format(label))
+
+                if not np.any((heights >= height_window[0]) & (heights <= height_window[1])):
+                    raise ValueError("The {:s} has no points between these heights.".format(label))
+
+        options['frame_rates'] = self.readFrameRates(light_curves) if 'lum' in options['fit_data'] else {}
+
+        return options
+
+
+
+    def readParameters(self):
+        """ Read the choices of the second step, and check them.
+
+        Return:
+            [dict] Options of makeFitProblem. An error with a description is raised if they cannot be used.
+        """
+
+        chosen = self.chosenParameters()
+        if not chosen:
+            raise ValueError("Choose at least one parameter.")
+
+        # Take only the priors which were changed
+        ranges = {parameter.name: parameter.chosenPrior() for parameter in chosen}
+
+        return {'fit_params': [parameter.name for parameter in chosen], \
+            'ranges': {name: prior for name, prior in ranges.items() if prior is not None}}
 
 
 
     def makeProblem(self, const):
-        """ Make the problem of a fit with the chosen parameters, ranges and points.
+        """ Make the problem of a fit with the chosen parameters, priors and points.
 
         Arguments:
             const: [Constants object] Constants of the start, relative to the ground.
@@ -1270,53 +1591,24 @@ class FitWindow(QDialog):
         light_curves, lengths = self.gui.fitPoints()
 
         return makeFitProblem(const, light_curves, lengths, self.gui.traj.rbeg_ele, \
-            file_name=self.gui.traj_path, **self.fitOptions(light_curves))
+            file_name=self.gui.traj_path, rel_noise=self.noise_box.currentData(), \
+            pick_position=self.pick_box.value(), **dict(self.readData(), **self.readParameters()))
 
 
 
-    def fitOptions(self, light_curves):
-        """ Read the options of the fit, and check them.
+    def showHeights(self):
+        """ Show in the plots of the GUI which heights are fitted, as long as the window is open. """
 
-        Arguments:
-            light_curves: [list] VisiblePoints objects of the fitted light curves.
+        heights = None
+        if self.isVisible():
+            try:
+                heights = self.readData().get('height_window')
+            except ValueError:
+                heights = self.gui.fit_heights
 
-        Return:
-            [dict] Options of makeFitProblem. An error with a description is raised if they cannot be used.
-        """
-
-        options = {'fit_data': tuple([name for name, checkbox in (('lum', self.lum_checkbox), \
-            ('lag', self.lag_checkbox)) if checkbox.isChecked()])}
-        if not options['fit_data']:
-            raise ValueError("Choose the light curve, the lag or both.")
-
-        # Take the chosen parameters, and only the ranges which were typed
-        chosen = self.chosenParameters()
-        if not chosen:
-            raise ValueError("Choose at least one parameter.")
-
-        options['fit_params'] = [parameter.name for parameter in chosen]
-        limits = {parameter.name: parameter.limits() for parameter in chosen}
-        options['ranges'] = {parameter.name: limits[parameter.name] for parameter in chosen \
-            if parameter.typed != [None, None]}
-
-        # Take the heights of the points
-        height_window = [-np.inf, np.inf]
-        for i, (name, height_box) in enumerate(self.height_boxes):
-            if height_box.text().strip():
-                try:
-                    height_window[i] = 1000*float(height_box.text())
-                except ValueError:
-                    raise ValueError("The {:s} is not a number: {:s}".format(name.lower(), height_box.text()))
-
-        if height_window[0] >= height_window[1]:
-            raise ValueError("The lowest height of the fitted points is not below the highest one.")
-
-        if height_window != [-np.inf, np.inf]:
-            options['height_window'] = height_window
-
-        options['frame_rates'] = self.readFrameRates(light_curves)
-
-        return options
+        if heights != self.gui.fit_heights:
+            self.gui.fit_heights = heights
+            self.gui.updateComparison()
 
 
 
@@ -1436,7 +1728,7 @@ class FitWindow(QDialog):
 
             # Use new ranges for the parameters which are at the limit of a typed one
             for name in self.fit_result.at_limit:
-                self.parameters[name].typed = [None, None]
+                self.parameters[name].resetPrior()
             self.updateRows()
 
         else:
@@ -1535,7 +1827,7 @@ class FitWindow(QDialog):
         message = thread.error or result.message
         if (not thread.error) and result.improved and result.at_limit:
             message += " The red values are at a limit of their range, so better ones can be outside of " \
-                "it. Click Fit again to go on from the result with new ranges."
+                "it. Click Improve again to go on from the result with new ranges."
 
         failed = bool(thread.error) or (result.status in ('no start', 'pool failed'))
         self.showMessage(message, error=failed)
@@ -1569,38 +1861,28 @@ class FitWindow(QDialog):
         from wmpl.Dynesty.QuickFit import valuesRelativeToGround
         from wmpl.MetSim.GUI import changedConstants
 
-        self.n_sims_label.setText("" if result is None else "{:d} simulations".format(result.n_sims))
+        # Compare it with the start
+        texts = []
+        for name, value_format in (('rms_mag', "magnitudes {:s} -> {:s} mag"), ('rms_lag', \
+            "lag {:s} -> {:s} m"), ('log_likelihood', "log-likelihood {:s} -> {:s}")):
 
-        for name, value_format in (('rms_mag', "{:.3f} mag"), ('rms_lag', "{:.1f} m"), \
-            ('log_likelihood', "{:.1f}")):
+            values = [None, None] if result is None else [getattr(result, 'start_' + name), \
+                getattr(result, name)]
+            if values != [None, None]:
+                digits = "{:.3f}" if name == 'rms_mag' else "{:.1f}"
+                texts.append(value_format.format(*["-" if (value is None) or (not np.isfinite(value)) \
+                    else digits.format(value) for value in values]))
 
-            values = (None, None)
-            if result is not None:
-                values = (getattr(result, 'start_' + name), getattr(result, name))
-
-            for label, value in zip(self.progress_labels[name], values):
-                label.setText("-" if (value is None) or (not np.isfinite(value)) \
-                    else value_format.format(value))
+        self.comparison_label.setText("" if result is None else "{:d} simulations. RMS of the {:s}".format( \
+            result.n_sims, ", ".join(texts)))
 
         # Show the values of the fitted parameters if there is a simulation which covers all points
         values, at_limit = {}, {}
         if (result is not None) and np.isfinite(result.log_likelihood):
             values = valuesRelativeToGround(result.problem, result.values, self.start_const)
-            at_limit = result.at_limit if result.improved else {}
+            at_limit = result.at_limit if result.improved and (result.posterior is None) else {}
 
-        # Only the runs have ranges
-        posterior = None if result is None else result.posterior
-        self.tree.headerItem().setText(COLUMN_RESULT, "Result" if posterior is None else "Best")
-        for column in RUN_COLUMNS:
-            self.tree.setColumnHidden(column, posterior is None)
-
-        # Describe the values which were allowed by the run, relative to the ground as in the table
-        allowed = {}
-        for name in (posterior or {}):
-            allowed[name] = [valuesRelativeToGround(result.problem, {name: limit}, self.start_const)[name] \
-                for limit in result.limits[name]]
-            allowed[name].append(" (+/-3 sigma of a normal prior)" if 'norm' in \
-                result.problem.flags_dict[name] else "")
+        self.tree.setColumnHidden(COLUMN_RESULT, not values)
 
         # The entries in the table can be others than the ones of the fit, which have the same names
         same_entries = (result is None) or any(['fragmentation_entries' not in changedConstants(self.const, \
@@ -1616,49 +1898,24 @@ class FitWindow(QDialog):
             elif (name not in values) and (parameter.tied_name in values):
                 name = parameter.tied_name
 
-            allowed_text = ""
-            if name in allowed:
-                allowed_text = "The run allowed {:s} to {:s} {:s}{:s}".format(parameter.valueText( \
-                    allowed[name][0]), parameter.valueText(allowed[name][1]), parameter.unit_name, \
-                    allowed[name][2])
-
-            parameter.showResult(values.get(name), limit=at_limit.get(name), \
-                posterior=(posterior or {}).get(name), allowed_text=allowed_text, \
-                repeats_prior=(posterior is not None) and (name in result.repeats_prior))
+            parameter.showResult(values.get(name), limit=at_limit.get(name))
 
         self.writing = False
 
 
 
     def guiSimulated(self):
-        """ Update the table after a simulation in the GUI, unless it is used by a running fit. """
-
-        # Import it here, as it imports the GUI
-        from wmpl.MetSim.GUI import changedConstants
+        """ Update the tables after a simulation in the GUI, unless they are used by a running fit. """
 
         if self.fit_thread is not None:
             return None
 
         self.updateParameters(self.gui.const)
+        self.updateStations()
 
         # Keep the result which was not accepted yet
         if self.candidate_const is not None:
             self.showProgress(self.fit_result)
-
-        # Show the ranges of an accepted run only next to its solution
-        elif (self.fit_result is not None) and (self.fit_result.posterior is not None):
-
-            hidden = self.tree.isColumnHidden(COLUMN_RANGE)
-            values_changed = changedConstants(self.gui.const, self.fit_const)
-            if not (values_changed or self.pointChanges(self.accepted_obs)):
-                self.showProgress(self.fit_result)
-                if hidden:
-                    self.showMessage("The GUI has the best solution of the run again.")
-
-            elif not hidden:
-                self.showProgress(None)
-                self.showMessage("The medians and the ranges of the run are hidden, as they do not belong " \
-                    "to the {:s} which are in the GUI now.".format("values" if values_changed else "points"))
 
 
 
@@ -1672,17 +1929,13 @@ class FitWindow(QDialog):
         # Import it here, as it imports the GUI
         from wmpl.MetSim.GUI import changedConstants
 
-        labels = {name: group[name][0] for key, group in FIT_PARAMETERS.items() if key != 'Entry' \
-            for name in group}
-        labels['fragmentation_entries'] = "Fragmentation entries"
-
         self.gui.readInputBoxes()
         if (self.candidate_const is not None) and (not self.gui.fragmentationFileChanged()) \
             and (not changedConstants(self.gui.const, self.candidate_const)):
 
             return []
 
-        changes = [labels.get(name, name) for name in changedConstants(self.gui.const, self.start_const)]
+        changes = describeConstants(changedConstants(self.gui.const, self.start_const), self.start_const)
 
         if self.gui.fragmentationFileChanged():
             changes.append("Fragmentation file")
@@ -1743,8 +1996,9 @@ class FitWindow(QDialog):
             if data_name not in self.start_problem.obs.fit_data:
                 continue
 
-            stations, stations_now = [sorted(set([name.strip() for name in \
-                getattr(points, 'stations_' + data_name).tolist()])) for points in (obs, obs_now)]
+            # The number which is added to a name depends on the other chosen stations
+            stations, stations_now = [shortStationNames(getattr(points, 'stations_' + data_name).tolist()) \
+                for points in (obs, obs_now)]
             if stations != stations_now:
                 changes.append("Stations of the {:s} (fitted: {:s})".format(label, ", ".join(stations)))
 
@@ -1829,8 +2083,6 @@ class FitWindow(QDialog):
 
         # The entries of the GUI are the ones of the result now
         self.setCandidate(None, None)
-        self.fit_const = const
-        self.accepted_obs = self.combinePoints()
         n_solutions = len(self.gui.history)
         self.gui.simulateConstants(const)
 
@@ -1913,32 +2165,92 @@ class FitWindow(QDialog):
             self.runs_box.clear()
             for run_number, run_dir in runs.items():
                 status = readStatus(run_dir)
-                self.runs_box.addItem(describeRun(run_number, status), run_number)
+                labels = [parameterLabel(name) for name in status.get('fit_params', [])]
+                self.runs_box.addItem(describeRun(run_number, dict(status, fit_params=labels)), run_number)
                 self.runs_box.setItemData(self.runs_box.count() - 1, status.get('description', ""), \
                     Qt.ToolTipRole)
             self.runs_box.setCurrentIndex(self.runs_box.findData(number))
             self.runs_box.blockSignals(False)
 
+            # The summary has the number of the next run
+            self.updateSteps()
+
         run_dir = self.selectedRun()
         self.run_status = None
-        text = "There are no runs of this event yet."
-        if run_dir is not None:
-            try:
+        text, description = NO_RUNS_MESSAGE, ""
+        try:
+            if run_dir is not None:
                 status = currentStatus(run_dir, process=self.run_processes.get(run_dir))
-                text = "\n".join([line for line in (describeStatus(status), status.get('description')) \
-                    if line])
+                text, description = describeStatus(status), status.get('description', "")
                 self.run_status = status
 
-            except (OSError, KeyError, ValueError) as e:
-                text = "The state of the run cannot be read. {:s}: {}".format(type(e).__name__, e)
+            self.showRunProgress(run_dir)
+
+        # Do not end the GUI if a file of the run is damaged
+        except Exception as e:
+            text = "The state of the run cannot be read. {:s}: {}".format(type(e).__name__, e)
+            self.run_status = None
+            self.showRunProgress(None)
 
         # Do not change the same text, as it can be selected
         if text != self.run_label.text():
             self.run_label.setText(text)
             failed = (self.run_status is not None) and (self.run_status['state'] == 'failed')
             self.run_label.setStyleSheet("color: {:s}".format(RED_COLOR) if failed else "")
+        if description != self.run_data_label.text():
+            self.run_data_label.setText(description)
 
         self.updateRunButtons()
+
+
+
+    def showRunProgress(self, run_dir):
+        """ Show how far the chosen run is, and the ranges of its parameters.
+
+        Arguments:
+            run_dir: [str] Path to the folder of the run, None if there is none.
+        """
+
+        # Import them here, as they import the GUI
+        from wmpl.Dynesty.FitProgress import HISTORY_FILE, readHistory
+        from wmpl.Dynesty.FitRun import ACTIVE_STATES, describeTime, summarizeRecord
+
+        status = self.run_status or {'state': None}
+        active = status['state'] in ACTIVE_STATES
+        progress = 1.0 if 'result' in status else status.get('progress')
+
+        # The bar moves without a value while the time is not known
+        unknown = active and (progress is None)
+        self.run_bar.setRange(0, 0 if unknown else 100)
+        self.run_bar.setValue(0 if progress is None else int(round(100*progress)))
+        self.run_bar.setTextVisible((status['state'] is not None) and (not unknown))
+
+        phase = {'starting': "Starting", 'plotting': "Making the plots", 'finished': "Finished", 'stopped': \
+            "Stopped", 'failed': "Failed"}.get(status['state'], "Final samples" if status.get('explored') \
+            else "Search")
+        self.run_bar.setFormat("{:s}{:s}".format(phase, ", %p%" if progress is not None else ""))
+        self.run_time_label.setText(describeTime(status))
+
+        # Read the history only if it has changed, and keep it if it cannot be read now
+        try:
+            version = (run_dir, os.stat(os.path.join(run_dir or "", HISTORY_FILE)).st_mtime_ns)
+        except OSError:
+            version = (run_dir, None)
+
+        if version != self.records_version:
+            records = readHistory(run_dir) if version[1] is not None else []
+            if records or (run_dir != self.records_version[0]):
+                self.run_records, self.records_version = records, version
+
+        # Take the values so far until there is a result
+        summary = status.get('result')
+        preliminary = (summary is None) and bool(self.run_records)
+        if preliminary:
+            summary = summarizeRecord(self.run_records[-1])
+
+        self.run_table.showRun(run_dir, summary, preliminary=preliminary)
+        self.live_plots.showRun(self.run_table.run_parameters, self.run_records, finished=('result' in \
+            status))
 
 
 
@@ -1953,16 +2265,58 @@ class FitWindow(QDialog):
         status = self.run_status or {'state': None}
         active = status['state'] in ACTIVE_STATES
 
+        self.run_button.setText("Start" if self.selectedRun() is None else "New run")
         self.run_button.setEnabled((self.gui.usg_data is None) and (not fitting) and (not clicked))
 
         self.stop_run_button.setText("Resume" if status['state'] in ('stopped', 'failed') else "Stop")
         self.stop_run_button.setToolTip("Stop the run, which can be resumed later" if active else \
-            "Go on with the run, with the number of processes chosen below")
+            "Go on with the run, with the number of processes of step 3")
         self.stop_run_button.setEnabled((not clicked) and ((active and (status['state'] != 'plotting') \
             and (not status['stopping'])) or (status['state'] in ('stopped', 'failed'))))
 
-        self.show_run_button.setEnabled(('result' in status) and (not fitting))
-        self.run_folder_button.setEnabled(self.run_status is not None)
+        self.show_run_button.setText("Show the result" if 'result' in status else "Show the best so far")
+        self.show_run_button.setEnabled((self.run_status is not None) and (('result' in status) \
+            or bool(self.run_records)) and (not fitting))
+        self.run_folder_button.setEnabled(self.selectedRun() is not None)
+
+        self.checkShownRun()
+        self.accept_button.setEnabled((self.candidate_const is not None) and (not self.outdated_message) \
+            and (not fitting))
+        self.markNextButton()
+
+
+
+    def checkShownRun(self):
+        """ Check if the solution in the plots is still the one of the chosen run, and say so if not, as it
+            cannot be accepted then.
+        """
+
+        # The result of the quick fit does not belong to a run
+        shown, text = self.shown_run, ""
+        has_solution = (self.candidate_const is not None) and (self.fit_result.posterior is not None)
+        if has_solution:
+
+            description = "the best solution of run {:d} after {:d} simulations".format(shown['number'], \
+                shown['n_sims'])
+
+            if self.selectedRun() not in (None, shown['run_dir']):
+                text = "The plots of the GUI show {:s}, and not the one of run {:d}. Choose run {:d} again " \
+                    "to accept it{:s}.".format(description, self.runs_box.currentData(), shown['number'], \
+                    ", or click {:s} to see the one of this run".format(self.show_run_button.text()) \
+                    if self.show_run_button.isEnabled() else "")
+
+            elif (not shown['final']) and ('result' in (self.run_status or {})):
+                text = "The run has finished, but the plots of the GUI still show {:s}. Click {:s} to see " \
+                    "the final one.".format(description, self.show_run_button.text())
+
+        if text == self.outdated_message:
+            return None
+
+        self.outdated_message = text
+        if text:
+            self.showMessage(text)
+        elif has_solution:
+            self.showMessage(shown['message'][0], notes=shown['message'][1])
 
 
 
@@ -2003,39 +2357,54 @@ class FitWindow(QDialog):
             n_live: [int] Number of live points.
 
         Return:
-            [str] The data, the stations, the heights, the live points, and the typed frame rates and
-                ranges.
+            [str] The data, the stations, the heights, the live points, and the typed frame rates and the
+                changed priors.
         """
 
         obs = problem.obs
+        text = "It fits {:s}, with {:d} live points.".format(self.describeData(obs), n_live)
 
-        fitted = []
-        for data_name, label in (('lum', "light curve"), ('lag', "lag")):
-            if data_name in obs.fit_data:
-                stations = sorted(set([name.strip() for name in \
-                    getattr(obs, 'stations_' + data_name).tolist()]))
-                fitted.append("the {:s} of {:s}".format(label, ", ".join(stations)))
+        # Name the typed frame rates and the priors, as the others are always the same for the same start
+        frame_rates = ["{:s} {:.4g}".format(key[1], fps) for key, fps in obs.frame_rates \
+            if (key in self.typed_frame_rates) and ('lum' in obs.fit_data)]
+        if frame_rates:
+            text += " Typed frames/s: {:s}.".format(", ".join(frame_rates))
+
+        priors = ["{:s} {:s}".format(parameter.fullLabel(), parameter.describePrior()) for parameter in \
+            self.chosenParameters() if not parameter.hasUsualPrior()]
+        if priors:
+            text += " Changed priors: {:s}.".format("; ".join(priors))
+
+        if self.noise_box.currentData() is not None:
+            text += " Noise of the light curve: {:s}.".format(self.noise_box.currentText().lower())
+
+        if self.pick_box.value() != PICK_POSITION:
+            text += " Position in the frames: {:g}.".format(self.pick_box.value())
+
+        return text
+
+
+
+    def describeData(self, obs):
+        """ Describe which points are fitted.
+
+        Arguments:
+            obs: [ObservationData object] The points of the problem.
+
+        Return:
+            [str] The description.
+        """
+
+        fitted = ["the {:s} of {:s}".format(label, ", ".join(shortStationNames(getattr(obs, 'stations_' \
+            + name).tolist()))) for name, label in (('lum', "light curve"), ('lag', "lag")) \
+            if name in obs.fit_data]
 
         heights = "at all heights"
         if obs.height_window is not None:
             heights = " and ".join(["{:s} {:g} km".format(side, height/1000) for side, height in \
                 zip(("above", "below"), obs.height_window) if np.isfinite(height)])
 
-        text = "It fits {:s}, {:s}, with {:d} live points.".format(" and ".join(fitted), heights, n_live)
-
-        # Name the typed frame rates and ranges, as the others are always the same for the same start
-        frame_rates = ["{:s} {:.4g}".format(key[1], fps) for key, fps in obs.frame_rates \
-            if (key in self.typed_frame_rates) and ('lum' in obs.fit_data)]
-        if frame_rates:
-            text += " Typed frames/s: {:s}.".format(", ".join(frame_rates))
-
-        ranges = ["{:s} {:s} to {:s} {:s}".format(parameter.fullLabel(), parameter.item.text(COLUMN_MIN), \
-            parameter.item.text(COLUMN_MAX), parameter.unit_name).strip() for parameter in \
-            self.chosenParameters() if parameter.typed != [None, None]]
-        if ranges:
-            text += " Typed ranges: {:s}.".format(", ".join(ranges))
-
-        return text
+        return "{:s}, {:s}".format(" and ".join(fitted), heights)
 
 
 
@@ -2124,7 +2493,8 @@ class FitWindow(QDialog):
             else:
                 stopRun(run_dir)
 
-        except OSError as e:
+        # Do not end the GUI if a file of the run is damaged
+        except Exception as e:
             self.showMessage(str(e), error=True)
 
         self.updateRuns()
@@ -2133,7 +2503,9 @@ class FitWindow(QDialog):
 
 
     def showRun(self, event):
-        """ Show the result of the chosen run as a fit which was not accepted yet. """
+        """ Show the result of the chosen run, or its best solution so far, as a fit which was not accepted
+            yet.
+        """
 
         # Import them here, as they import the GUI
         from wmpl.Dynesty.FitRun import loadRunResult
@@ -2163,6 +2535,12 @@ class FitWindow(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
 
+        # The run can have finished since the last update of the window
+        final = result.status == 'finished'
+        self.shown_run = {'number': self.runs_box.currentData(), 'run_dir': self.selectedRun(), \
+            'n_sims': result.n_sims, 'final': final}
+        self.outdated_message = ""
+
         # The run can have been started from other values than the ones in the GUI
         self.start_solution = self.gui.solution
         self.start_problem = result.problem
@@ -2176,50 +2554,59 @@ class FitWindow(QDialog):
         self.fitted_names = list(result.posterior)
         self.setCandidate(result.problem.fittedConstants(result.values, self.gui.const), sim_results)
 
-        # Choose the same parameters, so that they can be fitted again
-        self.chooseOnly(self.fitted_names)
         self.showProgress(result)
 
-        message = "The best solution of the run is shown in the plots, and the median and the 95% range of " \
-            "every parameter in the table. Click Accept to take the best solution into the GUI."
+        # Another step only shows what to do
+        text = "The best solution of run {:d}{:s} is shown in the plots of the GUI. Click Accept to take " \
+            "it, or Revert to go back.".format(self.shown_run['number'], "" if final else \
+            " after {:d} simulations".format(result.n_sims))
+
+        lines = []
+        if (not final) and (result.log_likelihood < result.start_log_likelihood):
+            lines.append("It is still worse than the start of the run.")
         if result.at_limit:
-            message += " The red ranges reach a limit of the values which were allowed, so the " \
-                "observations do not limit these parameters there."
+            lines.append("The red ranges reach a limit of the values which were allowed, so the " \
+                "observations do not limit these parameters there.")
         if result.repeats_prior:
-            message += " The ranges with (prior) are about as wide as 95% of what was allowed, so the " \
-                "fitted data say nothing new about these parameters."
+            lines.append("The ranges with (prior) are about as wide as 95% of what was allowed, so the " \
+                "fitted data say nothing new about these parameters.")
         if result.lowered:
-            message += " {:s}".format(loweredNote("run", result.lowered))
+            lines.append(loweredNote("run", result.lowered))
         if result.message:
-            message += " {:s}".format(result.message)
+            lines.append(result.message)
 
-        # Name what is different from the GUI
-        for text, changes in (("was started from other values", self.constantChanges()), \
-            ("has fitted other points", self.pointChanges(self.start_problem.obs)), \
-            ("has used other frame rates", self.frameRateChanges())):
+        changes = self.changesSinceStart()
+        if changes:
+            lines.append("Differences from the GUI:")
+            lines += ["- {:s}".format(change) for change in changes[:MAX_CHANGES]]
+            if len(changes) > MAX_CHANGES:
+                lines.append("- and {:d} more, which are listed by Accept".format(len(changes) \
+                    - MAX_CHANGES))
 
-            if changes:
-                message += " The run {:s} than the ones in the GUI: {:s}.".format(text, ", ".join(changes))
-
-        self.showMessage(message)
+        self.shown_run['message'] = (text, lines)
+        self.showMessage(text, notes=lines)
         self.updateButtons()
 
 
 
     ### Window ###
 
-    def showMessage(self, text, error=False):
-        """ Show a message below the result.
+    def showMessage(self, text, error=False, notes=()):
+        """ Show a message below the steps.
 
         Arguments:
             text: [str] The message.
 
         Keyword arguments:
             error: [bool] Show it in red. False by default.
+            notes: [list of str] Lines about a run, which are only shown until another step is opened. Empty
+                by default.
         """
 
-        self.message_label.setText(text)
+        self.message, self.message_notes = text, list(notes)
+        self.message_area.showText("\n".join([text] + self.message_notes))
         self.message_label.setStyleSheet("color: {:s}".format(RED_COLOR) if error else "")
+        self.updateSteps()
 
 
 
@@ -2257,18 +2644,18 @@ class FitWindow(QDialog):
         running = self.fit_thread is not None
         candidate = self.candidate_const is not None
 
-        self.fit_button.setText("Stop" if running else "Fit")
+        self.fit_button.setText("Stop" if running else "Improve the start (seconds)")
         self.fit_button.setToolTip("End the fit and keep the best values so far" if running else \
-            "Fit the chosen parameters, starting from the values in the GUI")
+            "Find the best values of the ticked parameters, starting from the values in the GUI.\nThe " \
+            "result can be accepted as a better start of the run.")
         stopping = running and self.fit_thread.stop_event.is_set()
         self.fit_button.setEnabled((self.gui.usg_data is None) and (not stopping))
-        self.fit_button.setStyleSheet("" if self.gui.usg_data is not None else \
-            "background-color: {:s}; color: black".format(STOP_COLOR if running else START_COLOR))
+        self.fit_button.setStyleSheet("background-color: {:s}; color: black".format(STOP_COLOR) if running \
+            else "")
 
         self.fragment_button.setEnabled(self.selectedEntry() is not None)
         self.cores_box.setEnabled(not running)
         self.again_button.setEnabled(candidate and (not running))
-        self.accept_button.setEnabled(candidate and (not running))
         self.revert_button.setEnabled((self.start_solution is not None) and (not running))
         self.updateRunButtons()
 
@@ -2317,13 +2704,20 @@ class FitWindow(QDialog):
     def showEvent(self, event):
         """ Show the result which was not accepted yet when the window is opened again. """
 
+        # Import it here, as it imports the GUI
+        from wmpl.Dynesty.FitRun import ACTIVE_STATES
+
         QDialog.showEvent(self, event)
 
         self.gui.showFitCandidate(self.candidate_sim)
 
-        # Find the runs which were started before
+        # Find the runs which were started before, and show the one which is running
         self.updateRuns()
         self.run_timer.start()
+        if (self.run_status is not None) and (self.run_status['state'] in ACTIVE_STATES):
+            self.goToStep(STEP_FIT)
+
+        self.showHeights()
 
 
 
@@ -2334,3 +2728,4 @@ class FitWindow(QDialog):
         QDialog.reject(self)
 
         self.gui.showFitCandidate(None)
+        self.showHeights()

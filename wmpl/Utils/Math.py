@@ -978,6 +978,34 @@ def weightedMedian(x, weights):
 
 
 
+def weightedQuantiles(x, weights, quantiles):
+    """ Compute quantiles of weighted values. They are interpolated linearly, so that equal weights give the
+        same values as the 'hazen' method of numpy.quantile.
+
+    Arguments:
+        x: [ndarray] Values.
+        weights: [ndarray] Non-negative weights of the values, at least one of which is above zero.
+        quantiles: [ndarray] The quantiles, from 0 to 1.
+
+    Return:
+        [ndarray] Values of the quantiles.
+    """
+
+    x = np.asarray(x, dtype=np.float64)
+    weights = np.asarray(weights, dtype=np.float64)
+
+    # Values without a weight would change the interpolation
+    x, weights = x[weights > 0], weights[weights > 0]
+
+    # Put every value in the middle of its weight
+    sort_ind = np.argsort(x)
+    weights = weights[sort_ind]
+    positions = (np.cumsum(weights) - 0.5*weights)/np.sum(weights)
+
+    return np.interp(quantiles, positions, x[sort_ind])
+
+
+
 def integratedAutocorrTime(data, max_lag=None):
     """ Compute the integrated autocorrelation time of a series, 1 plus twice the sum of its
         autocorrelations at the lags 1, 2, ... up to the first one which is not positive. It is about 1 for

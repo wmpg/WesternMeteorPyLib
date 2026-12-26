@@ -10,7 +10,9 @@ from __future__ import print_function, division, absolute_import
 import os
 import subprocess
 import sys
+import tempfile
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import matplotlib
@@ -29,13 +31,16 @@ from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from wmpl.Dynesty.FitProblem import simulationDifferences
+from wmpl.Dynesty.Observations import ObservationData
 from wmpl.Dynesty.QuickFit import endFitPool, makeFitPool, parameterLimits
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT, FAINT_START, observeMeteor
 from wmpl.Dynesty.Tests.test_DynestyUSG import makeEvent
-from wmpl.MetSim import FitWindow as FitWindowModule
-from wmpl.MetSim.FitWindow import COLUMN_MAX, COLUMN_MIN, COLUMN_RESULT, COLUMN_VALUE, RED_COLOR
+from wmpl.MetSim.FitWidgets import COLUMN_MAX, COLUMN_MIN, COLUMN_RESULT, COLUMN_VALUE, \
+    EDITABLE_COLOR, RED_COLOR, WRONG_COLOR
+from wmpl.MetSim.FitWindow import STATION_FPS, STATION_LUM
 from wmpl.MetSim.GUI import FragmentationEntry, MetSimGUI, changedConstants, copyConstants
 from wmpl.MetSim.Tests.ExampleGUI import openGUI, qtApp, saveModel
+from wmpl.Utils.Misc import readNumber
 
 
 # Entries without an effect on the light, so that the values of the meteor are still the true ones
@@ -260,7 +265,7 @@ def testChooseParameters(qtApp, tmp_path):
     window.parameters['m_init'].item.setText(COLUMN_MIN, "1e-6")
     gui.inputMassInit.setText("4e-5")
     gui.runSimulationGUI()
-    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "4.000e-05"
+    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "4.000x10^-5"
     assert window.parameters['m_init'].limits()[0] == 1e-6
     assert chosenNames(window) == set(['m_init', 'v_init', 'height_D0'])
 
@@ -283,7 +288,7 @@ def testWrongRanges(fitWindow, name, column, text, message):
     default_text = row.text(column)
     row.setText(column, text)
     assert message in fitWindow.message_label.text()
-    assert row.background(column).color() == QColor(FitWindowModule.WRONG_COLOR)
+    assert row.background(column).color() == QColor(WRONG_COLOR)
 
     fitWindow.fit_button.click()
     assert fitWindow.fit_thread is None
@@ -293,7 +298,7 @@ def testWrongRanges(fitWindow, name, column, text, message):
     row = fitWindow.parameters[name].item
     row.setText(column, "")
     assert row.text(column) == default_text
-    assert row.background(column).color() == QColor(FitWindowModule.EDITABLE_COLOR)
+    assert row.background(column).color() == QColor(EDITABLE_COLOR)
     assert fitWindow.message_label.text() == ""
 
 
@@ -309,24 +314,24 @@ def testOptions(fitWindow):
     lowest_box, highest_box = [height_box for _, height_box in window.height_boxes]
 
     # The defaults are left to the fit
-    options = window.fitOptions(light_curves)
-    assert options == {'fit_data': ('lum', 'lag'), 'fit_params': ['m_init', 'v_init'], 'ranges': {}, \
-        'frame_rates': {}}
-    assert [window.station_table.item(row, 4).text() for row in range(2)] == ["25", "25"]
+    assert window.readData() == {'fit_data': ('lum', 'lag'), 'frame_rates': {}}
+    assert window.readParameters() == {'fit_params': ['m_init', 'v_init'], 'ranges': {}}
+    assert [window.station_table.item(row, STATION_FPS).text() for row in range(2)] == ["25", "25"]
 
     # Choose something else
     window.lag_checkbox.setChecked(False)
     lowest_box.setText("85.5")
-    window.station_table.item(1, 4).setText("50")
+    window.station_table.item(1, STATION_FPS).setText("50")
     window.parameters['v_init'].item.setText(COLUMN_MAX, "31")
-    options = window.fitOptions(light_curves)
+    options = window.readData()
     assert (options['fit_data'], options['height_window']) == (('lum', ), [85500.0, np.inf])
     assert options['frame_rates'] == {keys[1]: 50.0}
-    assert options['ranges'] == {'v_init': (window.parameters['v_init'].defaults[0], 31000.0)}
+    assert window.readParameters()['ranges'] == {'v_init': (window.parameters['v_init'].defaults[0], \
+        31000.0, 'uniform')}
 
     # The computed frame rate comes back when the typed one is deleted
-    window.station_table.item(1, 4).setText("")
-    assert window.station_table.item(1, 4).text() == "25"
+    window.station_table.item(1, STATION_FPS).setText("")
+    assert window.station_table.item(1, STATION_FPS).text() == "25"
 
     def _checkRefused(message):
         window.fit_button.click()
@@ -334,9 +339,9 @@ def testOptions(fitWindow):
         assert message in window.message_label.text()
 
 
-    window.station_table.item(0, 4).setText("0")
+    window.station_table.item(0, STATION_FPS).setText("0")
     _checkRefused("The frame rate of the station XX0001 is not a number above zero: 0")
-    window.station_table.item(0, 4).setText("")
+    window.station_table.item(0, STATION_FPS).setText("")
 
     highest_box.setText("80")
     _checkRefused("The lowest height of the fitted points is not below the highest one")
@@ -354,10 +359,10 @@ def testOptions(fitWindow):
 
     # A station which is not used in the fits of the GUI is not fitted
     lowest_box.setText("")
-    gui.fit_stations_off.add(('lum', ) + keys[0])
-    gui.fitStationsChanged()
-    assert window.station_table.item(0, 2).text() == "not used"
-    assert window.station_table.item(0, 4).text() == ""
+    window.station_table.item(0, STATION_LUM).setCheckState(Qt.Unchecked)
+    assert gui.fit_stations_off == set([('lum', ) + keys[0]])
+    assert window.station_table.item(0, STATION_LUM).checkState() == Qt.Unchecked
+    assert window.station_table.item(0, STATION_FPS).text() == ""
     runFit(window)
     assert set(window.start_problem.obs.stations_lum) == set([key[1] for key in keys[1:]])
     assert window.fit_result.rms_lag is None
@@ -377,17 +382,17 @@ def testFitAcceptAndRevert(fitWindow):
     result, sim_fit = window.fit_result, window.candidate_sim
     assert (result.status, result.improved) == ('finished', True)
     assert result.message in window.message_label.text()
-    assert window.n_sims_label.text() == "{:d} simulations".format(result.n_sims)
-    assert window.progress_labels['rms_mag'][1].text() == "{:.3f} mag".format(result.rms_mag)
-    assert window.progress_labels['log_likelihood'][0].text() == \
-        "{:.1f}".format(result.start_log_likelihood)
+    assert window.comparison_label.text() == "{:d} simulations. RMS of the magnitudes {:.3f} -> {:.3f} " \
+        "mag, lag {:.1f} -> {:.1f} m, log-likelihood {:.1f} -> {:.1f}".format(result.n_sims, \
+        result.start_rms_mag, result.rms_mag, result.start_rms_lag, result.rms_lag, \
+        result.start_log_likelihood, result.log_likelihood)
 
     # The result is shown next to the solution of the GUI, which is not changed
     assert candidateLines(gui) == 3
     assert gui.simulation_results is sim_start
     assert not changedConstants(gui.const, const_start)
     assert abs(float(window.parameters['v_init'].item.text(COLUMN_RESULT)) - 30.0) < 0.05
-    assert abs(float(window.parameters['m_init'].item.text(COLUMN_RESULT)) - FAINT['m_init']) < 1e-6
+    assert abs(readNumber(window.parameters['m_init'].item.text(COLUMN_RESULT)) - FAINT['m_init']) < 1e-6
 
     # Accept it
     text = window.parameters['v_init'].item.text(COLUMN_RESULT)
@@ -412,7 +417,7 @@ def testFitAcceptAndRevert(fitWindow):
     assert not simulationDifferences(gui.simulation_results, sim_start)
     assert not changedConstants(gui.const, const_start)
     assert gui.inputMassInit.text() == "3.00e-05"
-    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "3.000e-05"
+    assert window.parameters['m_init'].item.text(COLUMN_VALUE) == "3.000x10^-5"
     assert gui.solution is gui.history[0]
     assert not window.revert_button.isEnabled()
 
@@ -442,7 +447,7 @@ def testFitAgainFromTheLimit(fitWindow):
     assert window.fit_result.at_limit == {'m_init': 'min'}
     assert item.foreground(COLUMN_RESULT).color() == QColor(RED_COLOR)
     assert window.parameters['v_init'].item.foreground(COLUMN_RESULT).color() != QColor(RED_COLOR)
-    assert "Click Fit again" in window.message_label.text()
+    assert "Click Improve again" in window.message_label.text()
 
     runFit(window, button=window.again_button)
     assert window.fit_result.at_limit == {}
@@ -493,7 +498,7 @@ def testKillSpeedIsLowered(fitWindow):
 
     gui.inputVelKill.setText("23")
     runFit(window)
-    assert "has lowered v_kill from 23.0 to 1.0 km/s" in window.message_label.text()
+    assert "(v_kill) from 23.0 to 1.0 km/s" in window.message_label.text()
     assert gui.const.v_kill == 23000
 
     # The next fit begins with the lower one
@@ -573,16 +578,16 @@ def testStopKeepsTheBestValues(fitWindow):
     assert not (window.again_button.isEnabled() or window.accept_button.isEnabled())
 
     # The result so far is shown during the fit, and the events of the windows do not wait for it
-    labels = window.progress_labels['log_likelihood']
     n_events = []
 
     def _hasImproved():
         n_events.append(window.fit_thread is not None)
-        return labels[0].text() != labels[1].text()
+        values = window.comparison_label.text().split("log-likelihood ")[-1].split(" -> ")
+        return (len(values) == 2) and (values[0] != values[1]) and (len(n_events) > 20)
 
 
     waitUntil(_hasImproved)
-    assert all(n_events) and (len(n_events) > 20)
+    assert all(n_events)
     assert window.parameters['m_init'].item.text(COLUMN_RESULT) != ""
 
     window.fit_button.click()
@@ -591,11 +596,30 @@ def testStopKeepsTheBestValues(fitWindow):
     waitUntil(lambda: window.fit_thread is None)
     assert (window.fit_result.status, window.fit_result.improved) == ('stopped', True)
     assert "stopped" in window.message_label.text()
-    assert window.fit_button.text() == "Fit"
+    assert window.fit_button.text() == "Improve the start (seconds)"
 
     sim_fit = window.candidate_sim
     window.accept_button.click()
     assert not simulationDifferences(gui.simulation_results, sim_fit)
+
+
+
+def testNumberOfAStationIsNotAChange(fitWindow, monkeypatch):
+    """ Check that the stations are the same if the file and the number were only added to a name, as another
+        station with this name was left out.
+    """
+
+    window, gui = fitWindow, fitWindow.gui
+    obs = ObservationData.fromPoints(*gui.fitPoints(), gui.const, gui.traj.rbeg_ele)
+    obs.fit_data = ('lum', 'lag')
+    monkeypatch.setattr(window, 'start_problem', SimpleNamespace(obs=obs))
+    assert window.pointChanges(obs) == []
+
+    obs.stations_lum = np.array(["{:s} (light curve 0)".format(name.strip()) for name in obs.stations_lum])
+    assert window.pointChanges(obs) == []
+
+    obs.stations_lum = np.array(["XX0009" for _ in obs.stations_lum])
+    assert window.pointChanges(obs) == ["Stations of the light curve (fitted: XX0009)"]
 
 
 
@@ -610,7 +634,7 @@ def testChangesDuringTheFit(fitWindow, monkeypatch, change):
     # Change something while the fit is running
     if change == 'values':
         gui.inputRho.setText("1500")
-        expected = "Changed: Bulk density."
+        expected = "Changed: Bulk density (start: 1000 kg/m^3)."
     elif change == 'stations':
         gui.fit_stations_off.add(('len', ) + lengths[0].key())
         gui.fitStationsChanged()
@@ -627,7 +651,7 @@ def testChangesDuringTheFit(fitWindow, monkeypatch, change):
     else:
         gui.inputVelInit.setText("30.5")
         gui.runSimulationGUI()
-        expected = "Changed: Speed."
+        expected = "Changed: Speed (start: 30.300 km/s)."
 
     waitUntil(lambda: window.fit_thread is None)
     sim_fit = window.candidate_sim
@@ -768,7 +792,7 @@ def testStatuses(qtApp, tmp_path, fitPool, monkeypatch):
     gui.inputHtInit.setText("120")
     gui.inputTimeStep.setText("2e-4")
     window.fit_button.click()
-    waitUntil(lambda: window.n_sims_label.text() != "")
+    waitUntil(lambda: window.comparison_label.text() != "")
     pids = list(window.pool._processes)
     list(window.pool._processes.values())[0].terminate()
     waitUntil(lambda: window.fit_thread is None)
@@ -879,6 +903,59 @@ if __name__ == '__main__':
     print('END', flush=True)
 """
 
+# Program which starts the GUI as from the command line, with an error in a function called by a timer
+PROGRAM_WITH_ERROR = """import runpy
+
+from PyQt5.QtCore import QTimer
+from PyQt5.QtWidgets import QApplication
+
+
+def fail():
+    raise ValueError("a wrong value")
+
+
+def runEvents(*args):
+    QTimer.singleShot(0, fail)
+    for _ in range(20):
+        QApplication.processEvents()
+    print("END")
+    return 0
+
+
+QApplication.exec_ = runEvents
+runpy.run_module('wmpl.MetSim.GUI', run_name='__main__')
+"""
+
+
+
+def runProgram(program, path):
+    """ Run a program with the GUI in another process, and check that it ends without an error.
+
+    Arguments:
+        program: [str] Code of the program.
+        path: [str] Path which is given to the program.
+
+    Return:
+        [str] The output.
+    """
+
+    root_path = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = dict(os.environ, QT_QPA_PLATFORM='offscreen', PYTHONPATH=root_path)
+
+    # The processes of the fit need a file
+    with tempfile.TemporaryDirectory() as dir_path:
+
+        program_path = os.path.join(dir_path, "program.py")
+        with open(program_path, 'w') as f:
+            f.write(program)
+
+        output = subprocess.run([sys.executable, '-W', 'ignore', program_path, path], \
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, env=env, timeout=120)
+
+    assert output.returncode == 0, output.stdout
+
+    return output.stdout
+
 
 
 def testProgramEndsWithoutTheSamplers(tmp_path):
@@ -886,17 +963,23 @@ def testProgramEndsWithoutTheSamplers(tmp_path):
         process left when the GUI is closed during a fit.
     """
 
-    program_path = str(tmp_path/"program.py")
-    with open(program_path, 'w') as f:
-        f.write(PROGRAM)
-
-    root_path = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    env = dict(os.environ, QT_QPA_PLATFORM='offscreen', PYTHONPATH=root_path)
-    output = subprocess.run([sys.executable, '-W', 'ignore', program_path, str(tmp_path)], \
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, env=env, timeout=120)
-
-    assert output.returncode == 0, output.stdout
-    assert "RESULT finished" in output.stdout
-    assert output.stdout.rstrip().endswith("END")
-    pids = [int(pid) for pid in output.stdout.split("PIDS")[1].split("\n")[0].split()]
+    output = runProgram(PROGRAM, str(tmp_path))
+    assert "RESULT finished" in output
+    assert output.rstrip().endswith("END")
+    pids = [int(pid) for pid in output.split("PIDS")[1].split("\n")[0].split()]
     assert (len(pids) == 2) and (runningProcesses(pids) == [])
+
+
+
+def testGUIGoesOnAfterAnError(qtApp, tmp_path):
+    """ Check that an error in a function which is called by a button or a timer does not end the GUI, as all
+        fits which were not saved would be lost.
+    """
+
+    gui = openFit(str(tmp_path))[0]
+    gui.close()
+
+    output = runProgram(PROGRAM_WITH_ERROR, gui.traj_path)
+    assert "ValueError: a wrong value" in output
+    assert "The GUI goes on after this error" in output
+    assert output.rstrip().endswith("END")

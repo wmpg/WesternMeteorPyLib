@@ -7,6 +7,7 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import errno
 import json
 import os
 import subprocess
@@ -299,7 +300,7 @@ def testRunOnTheCommandLine(tmp_path, monkeypatch):
     assert status['fit_params'] == ['v_init', 'm_init']
     assert status['n_sims'] == results[0].ncall
     assert FitRun.describeStatus(dict(status, sampling_time=600.0, plot_time=3000.0)) \
-        == "Finished ({:d} simulations in 0:10 h, 1:00 h with the plots).".format(results[0].ncall)
+        == "Finished ({:d} simulations in 10 min, 1 h 0 min with the plots).".format(results[0].ncall)
 
     # The prior files give the same bounds with the usual functions
     bounds, flags_dict, fixed_values = loadPriorsAndGenerateBounds(problem.obs, \
@@ -410,6 +411,19 @@ def testStatusOfEndedRuns(tmp_path):
     # The lock cannot be seen on another computer
     assert stateAfter(60, host='other', state='running') == 'running'
     assert stateAfter(2*FitRun.OTHER_COMPUTER_TIMEOUT, host='other', state='running') == 'stopped'
+
+    # The lock cannot be opened in a read-only folder, but the result can be shown
+    open(os.path.join(run_dir, FitRun.LOCK_FILE), 'w').close()
+    with patch.object(FitRun, 'lockFileProcess', side_effect=OSError(errno.EACCES, "not allowed")):
+        assert stateAfter(0, state='finished', result={}) == 'finished'
+        assert stateAfter(60, state='running') == 'running'
+        assert stateAfter(2*FitRun.OTHER_COMPUTER_TIMEOUT, state='running') == 'stopped'
+
+    # The file with the state is damaged
+    for text in ("[1, 2]", "{"):
+        with open(os.path.join(run_dir, FitRun.STATUS_FILE), 'w') as f:
+            f.write(text)
+        assert FitRun.currentStatus(run_dir)['state'] == 'unknown'
 
     # The lock is taken
     locked, lock_file = lockFileProcess(os.path.join(run_dir, FitRun.LOCK_FILE))

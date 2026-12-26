@@ -237,7 +237,7 @@ def testHistoryNamesTheChanges(qtApp, tmp_path):
     assert [solution.changed for solution in gui.history] == ["first simulation", \
         "m_init, fragmentation_entries", "h_kill, sigma"]
     assert gui.history_window.table.rowCount() == 3
-    assert gui.history_window.table.item(1, 1).text() == "5.00e-06"
+    assert gui.history_window.table.item(1, 1).text() == "5.00x10^-6"
 
     # The residuals are those of the plotted points
     residuals = [points.get_offsets()[:, 0] for points in gui.lagPlot.canvas.figure.axes[1].collections]

@@ -181,7 +181,9 @@ def testStationsOfTheFitsCanBeChosen(tmp_path):
 
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+    from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QApplication
+    from wmpl.MetSim.FitWindow import STATION_LEN
     from wmpl.MetSim.GUI import MetSimGUI, UNUSED_POINTS_ALPHA
 
     app = QApplication.instance() or QApplication([])
@@ -220,16 +222,13 @@ def testStationsOfTheFitsCanBeChosen(tmp_path):
     gui.runSimulationGUI()
 
 
-    # Uncheck the length of one station, in the second window which replaces the first one
-    gui.fitStationsButton.click()
-    first_window = gui.fit_stations_window
-    gui.fitStationsButton.click()
-    assert not first_window.isVisible()
-    assert gui.fit_stations_window.isVisible()
+    # Uncheck the length of one station in the fit window
+    gui.fitWindowButton.click()
+    window = gui.fit_window
+    row = window.station_keys.index(lengths[0].key())
 
     time_offset = gui.sim_time_offset
-    key = ('len',) + lengths[0].key()
-    gui.fit_stations_window.checkboxes[key].click()
+    window.station_table.item(row, STATION_LEN).setCheckState(Qt.Unchecked)
 
     rows_chosen = gui.fitInputData()
     assert np.sum(np.isfinite(rows_chosen[:, 1])) == np.sum(np.isfinite(rows[:, 1]))
@@ -245,7 +244,7 @@ def testStationsOfTheFitsCanBeChosen(tmp_path):
 
 
     # Check it again
-    gui.fit_stations_window.checkboxes[key].click()
+    window.station_table.item(row, STATION_LEN).setCheckState(Qt.Checked)
     assert len(gui.fitInputData()) == len(rows)
     assert gui.sim_time_offset == time_offset
 
