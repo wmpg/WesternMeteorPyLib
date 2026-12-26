@@ -441,6 +441,8 @@ the history, and `Revert` goes back. The table gives for every parameter the bes
   or accept that they cannot tell its value.
 - The best solution has the highest likelihood of the light curve and the lag together, so one of the two can fit less
   well than before.
+- The best solution can differ a little from the end of the orange line, as the result only uses the simulations after
+  the search. Both fit equally well.
 - The bands in the final plots are made from 2000 solutions which are chosen at random, so the edges of the 3 sigma band
   are only approximate. The values in the window and in the tables are computed from all solutions.
 
