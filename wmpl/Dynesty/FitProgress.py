@@ -34,7 +34,7 @@ MAX_RECORDS = 160
 
 # Smallest number of effective samples from which ranges are computed, and the relative weight from which on a
 #   sample is used for them
-MIN_EFFECTIVE = 100
+MIN_EFFECTIVE = 50
 MIN_WEIGHT = 1e-6
 
 # Part of the probability in the live points at which nautilus ends the search
@@ -75,9 +75,8 @@ SAMPLER_TIMES = (0.001, 0.005)
 SEARCH_FACTORS = (0.7, 1.2, 1.8)
 FINAL_FACTORS = (0.75, 1.0, 1.35)
 
-# The same for all simulations of the final sampling relative to the ones needed with the efficiency of the
-#   samples of the search, and for one effective sample while this efficiency is not known yet
-SAMPLING_FACTORS = (0.8, 1.25, 1.7)
+# The same number of simulations for one effective sample while the efficiency of the final sampling is not
+#   known yet
 SAMPLING_SIMS = (0.7, 1.3, 2.5)
 
 
@@ -166,32 +165,6 @@ def searchSimsLeft(sampler, f_live):
 
 
 
-def searchEfficiency(sampler):
-    """ Compute how many effective samples one simulation gives in the regions which were found by the search.
-
-    Arguments:
-        sampler: [nautilus.Sampler] The sampler after the search.
-
-    Return:
-        [float] Number of effective samples per simulation, from 0 to 1.
-    """
-
-    log_weights, efficiencies = [], []
-    for bound, log_likelihoods, n_points, n_sims in zip(sampler.bounds, sampler.log_l, \
-        sampler.shell_end_exp, sampler.shell_n_sample_exp):
-
-        log_sum = logsumexp(log_likelihoods[:n_points])
-        if np.isfinite(log_sum):
-            log_weights.append(bound.log_v + log_sum - np.log(n_sims))
-            efficiencies.append(np.exp(2*log_sum - logsumexp(2*log_likelihoods[:n_points]))/n_points)
-
-    log_weights, efficiencies = np.array(log_weights), np.array(efficiencies)
-
-    # Compute it as nautilus does after the search
-    return float(np.exp(2*logsumexp(log_weights) - 2*logsumexp(log_weights - 0.5*np.log(efficiencies))))
-
-
-
 def simsLeft(sampler, f_live, n_eff_needed):
     """ Estimate how many simulations a run still needs.
 
@@ -204,33 +177,57 @@ def simsLeft(sampler, f_live, n_eff_needed):
         [list of float] Lowest, usual and highest number of simulations. None if they cannot be estimated yet.
     """
 
-    # The efficiency of the final sampling is not known before it begins
+    # The efficiency of the final sampling is known when there are new samples in all regions, as nautilus
+    #   comes to the ones with most solutions at last
+    if sampler.explored and np.all(sampler.shell_n > 0):
+        n_sims = max(n_eff_needed - sampler.n_eff, 0.0)/sampler.eta
+        return [factor*n_sims for factor in FINAL_FACTORS]
+
+    # Count the final samples which were already taken
+    search_left, n_done = 0.0, np.sum(sampler.shell_n)
     if not sampler.explored:
-        search_left = searchSimsLeft(sampler, f_live)
+        search_left, n_done = searchSimsLeft(sampler, f_live), 0
         if search_left is None:
             return None
 
-        n_extra = max(sampler.n_dim - MANY_PARAMETERS, 0)
-        final_sims = SAMPLING_SIMS[:2] + (SAMPLING_SIMS[2] + MANY_PARAMETERS_SIMS*n_extra, )
+    n_extra = max(sampler.n_dim - MANY_PARAMETERS, 0)
+    final_sims = SAMPLING_SIMS[:2] + (SAMPLING_SIMS[2] + MANY_PARAMETERS_SIMS*n_extra, )
 
-        return [factor*search_left + n_sims*n_eff_needed for factor, n_sims in \
-            zip(SEARCH_FACTORS, final_sims)]
+    return [factor*search_left + max(n_sims*n_eff_needed - n_done, 0.0) for factor, n_sims in \
+        zip(SEARCH_FACTORS, final_sims)]
 
-    # Nautilus first takes new samples in all regions, and only the last ones are where most solutions are
-    if np.any(sampler.shell_n == 0):
-        n_sims = n_eff_needed/searchEfficiency(sampler)
-        return [max(factor*n_sims - np.sum(sampler.shell_n), 0.0) for factor in SAMPLING_FACTORS]
 
-    n_sims = max(n_eff_needed - sampler.n_eff, 0.0)/sampler.eta
 
-    return [factor*n_sims for factor in FINAL_FACTORS]
+def logNormalPriorsOfPoints(points, bounds, flags_dict):
+    """ Compute the logarithm of the normal priors, which nautilus has in the likelihood.
+
+    Arguments:
+        points: [ndarray] Samples in the unit cube, in rows.
+        bounds: [list] Bounds of the sampled parameters.
+        flags_dict: [dict] Flags of the sampled parameters.
+
+    Return:
+        [ndarray] Logarithm of the priors for every sample. They are 0 if no parameter has a normal prior.
+    """
+
+    # Import it here, as it imports nautilus, which the GUI does not need
+    from wmpl.Dynesty.Nautilus import logNormalPriors, priorNautilus
+
+    normal = [i for i, flags in enumerate(flags_dict.values()) if 'norm' in flags]
+    if not normal:
+        return np.zeros(len(points))
+
+    normal_bounds, normal_flags = [bounds[i] for i in normal], {i: ['norm'] for i in normal}
+    params = priorNautilus(points[:, normal].T, normal_bounds, normal_flags)
+
+    return logNormalPriors(params.T, normal_bounds, normal_flags)
 
 
 
 def currentRanges(sampler, bounds, flags_dict):
     """ Compute the ranges of the parameters from the samples so far. During the search, all live points count
-        the same, as better solutions can still be found anywhere between them. So the ranges begin at the
-        ones of the priors, and become the ones of the result.
+        as much as their prior, as better solutions can still be found anywhere between them. So the ranges
+        begin at the ones of the priors, and become the ones of the result.
 
     Arguments:
         sampler: [nautilus.Sampler] The sampler.
@@ -242,52 +239,73 @@ def currentRanges(sampler, bounds, flags_dict):
             samples.
     """
 
+    # Import it here, as it imports nautilus, which the GUI does not need
+    from wmpl.Dynesty.Nautilus import priorNautilus
+
     points, log_likelihoods, log_volumes = currentSamples(sampler)
     valid = np.isfinite(log_likelihoods) & np.isfinite(log_volumes)
     if not np.any(valid):
         return None
 
-    # Limit the likelihood to the lowest one of the live points
-    log_likelihoods = log_likelihoods[valid]
+    points = points[valid]
+    log_priors = logNormalPriorsOfPoints(points, bounds, flags_dict)
+
+    # Limit the likelihood to the lowest one of the live points, without the normal priors
+    log_likelihoods = log_likelihoods[valid] - log_priors
     if (not sampler.explored) and (len(log_likelihoods) >= sampler.n_live):
         log_likelihoods = np.minimum(log_likelihoods, np.partition(log_likelihoods, -sampler.n_live)[ \
             -sampler.n_live])
     elif not sampler.explored:
         log_likelihoods = np.zeros(len(log_likelihoods))
 
-    log_weights = log_likelihoods + log_volumes[valid]
+    log_weights = log_likelihoods + log_priors + log_volumes[valid]
     weights = np.exp(log_weights - np.max(log_weights))
     if np.sum(weights)**2/np.sum(weights**2) < MIN_EFFECTIVE:
         return None
 
     # Leave out the samples which do not count, and transform only the quantiles, as this keeps their order
     used = weights > MIN_WEIGHT
-    points, weights = points[valid][used], weights[used]
+    points, weights = points[used], weights[used]
     cubes = np.transpose([weightedQuantiles(points[:, i], weights, HISTORY_QUANTILES) \
         for i in range(points.shape[1])])
 
-    return dict(zip(flags_dict, np.transpose([linearParameters(cube, bounds, flags_dict) for cube in \
-        cubes]).tolist()))
+    return dict(zip(flags_dict, np.transpose([linearParameters(priorNautilus(cube, bounds, flags_dict), \
+        flags_dict) for cube in cubes]).tolist()))
 
 
 
-def linearParameters(cube, bounds, flags_dict):
+def priorRanges(bounds, flags_dict):
+    """ Compute the ranges of the parameters before the first simulation.
+
+    Arguments:
+        bounds: [list] Bounds of the sampled parameters.
+        flags_dict: [dict] Flags of the sampled parameters.
+
+    Return:
+        [dict] Linear values of HISTORY_QUANTILES by the names of the parameters.
+    """
+
+    # Import it here, as it needs packages for which the GUI does not wait
+    from wmpl.Dynesty.Priors import priorDynesty
+
+    return dict(zip(flags_dict, np.transpose([linearParameters(priorDynesty(np.full(len(bounds), quantile), \
+        bounds, flags_dict), flags_dict) for quantile in HISTORY_QUANTILES]).tolist()))
+
+
+
+def linearParameters(params, flags_dict):
     """ Compute the linear values of the parameters of a sample.
 
     Arguments:
-        cube: [ndarray] The sample in the unit cube.
-        bounds: [list] Bounds of the sampled parameters.
+        params: [ndarray] The values which are sampled.
         flags_dict: [dict] Flags of the sampled parameters.
 
     Return:
         [list of float] The values, in the order of the parameters.
     """
 
-    # Import it here, as it imports nautilus, which the GUI does not need
-    from wmpl.Dynesty.Nautilus import priorNautilus
-
     return [float(10**value if 'log' in flags else value) for value, flags in \
-        zip(priorNautilus(cube, bounds, flags_dict), flags_dict.values())]
+        zip(params, flags_dict.values())]
 
 
 
@@ -305,21 +323,13 @@ def bestParameters(sampler, bounds, flags_dict):
     """
 
     # Import it here, as it imports nautilus, which the GUI does not need
-    from wmpl.Dynesty.Nautilus import logNormalPriors, priorNautilus
+    from wmpl.Dynesty.Nautilus import priorNautilus
 
-    points, log_likelihoods = np.concatenate(sampler.points), np.concatenate(sampler.log_l)
-
-    # Take the normal priors out of the likelihood
-    normal = [i for i, flags in enumerate(flags_dict.values()) if 'norm' in flags]
-    if normal:
-        normal_bounds = [bounds[i] for i in normal]
-        normal_flags = {i: ['norm'] for i in normal}
-        params = priorNautilus(points[:, normal].T, normal_bounds, normal_flags)
-        log_likelihoods = log_likelihoods - logNormalPriors(params.T, normal_bounds, normal_flags)
-
+    points = np.concatenate(sampler.points)
+    log_likelihoods = np.concatenate(sampler.log_l) - logNormalPriorsOfPoints(points, bounds, flags_dict)
     cube = points[np.argmax(log_likelihoods)]
 
-    return dict(zip(flags_dict, linearParameters(cube, bounds, flags_dict)))
+    return dict(zip(flags_dict, linearParameters(priorNautilus(cube, bounds, flags_dict), flags_dict)))
 
 
 
@@ -442,8 +452,8 @@ class RunProgress(object):
 
 
     def updateHistory(self, sampler, sampling_time):
-        """ Add the ranges to the history and save it. The last ranges are kept if there are not enough new
-            samples yet.
+        """ Add the best solution and the ranges to the history and save it. The last ranges are kept if there
+            are not enough new samples yet, which are the ones of the priors at the beginning.
 
         Arguments:
             sampler: [nautilus.Sampler] The sampler.
@@ -452,7 +462,7 @@ class RunProgress(object):
 
         ranges = currentRanges(sampler, self.bounds, self.flags_dict)
         if ranges is None:
-            return None
+            ranges = self.records[-1]['ranges'] if self.records else priorRanges(self.bounds, self.flags_dict)
 
         # Replace the last record if it is close to the one before it, so that a long run has few records
         if (len(self.records) > 1) and (self.records[-1]['explored'] == sampler.explored) \

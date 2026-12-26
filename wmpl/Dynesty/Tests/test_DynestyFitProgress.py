@@ -7,11 +7,13 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import os
 import time
 from functools import partial
 
 import numpy as np
 import pytest
+from scipy.stats import norm
 
 from wmpl.Utils.Tests.OptionalModules import missingModuleReason
 
@@ -109,11 +111,19 @@ def testRangesGoFromThePriorToTheResult(followedRun):
     sampler, _, records = followedRun
     assert [name for name in records[0]['ranges']] == list(MODEL_FLAGS)
 
-    # All first samples count the same
+    # There are too few samples at first, so the ranges are the ones of the priors
     assert (records[0]['n_sims'], records[0]['explored']) == (100, False)
     quantiles = np.array(FitProgress.HISTORY_QUANTILES)
-    assert np.allclose(records[0]['ranges']['uniform'], 10*quantiles, rtol=0, atol=1.2)
-    assert np.allclose(np.log10(records[0]['ranges']['log']), 3*quantiles - 2, rtol=0, atol=0.4)
+    assert np.allclose(records[0]['ranges']['uniform'], 10*quantiles)
+    assert np.allclose(np.log10(records[0]['ranges']['log']), 3*quantiles - 2)
+    assert np.allclose(records[0]['ranges']['norm'], norm.ppf(quantiles, loc=5.0, scale=0.5))
+
+    # The first samples have the ranges of the priors, too, also the normal one, which is sampled uniformly
+    sampler_start = makeSampler(n_live=2000)
+    sampler_start.run(n_like_max=1500)
+    ranges = FitProgress.currentRanges(sampler_start, MODEL_BOUNDS, MODEL_FLAGS)
+    assert np.allclose(ranges['uniform'], 10*quantiles, rtol=0, atol=1.0)
+    assert np.allclose(ranges['norm'], norm.ppf(quantiles, loc=5.0, scale=0.5), rtol=0, atol=0.15)
 
     # The result is the product of the prior and the likelihood
     assert records[-1]['explored'] and (records[-1]['n_sims'] == sampler.n_like)
@@ -127,11 +137,12 @@ def testRangesGoFromThePriorToTheResult(followedRun):
         assert np.allclose(last[i], mean[i] + steps*weights[i]**-0.5, rtol=0, atol=0.12*weights[i]**-0.5)
 
     # The ranges at the end of the search are already close to the ones of the result
-    widths = np.array([record['ranges']['uniform'][-1] - record['ranges']['uniform'][0] \
-        for record in records])
     explored = np.array([record['explored'] for record in records])
-    assert np.all(widths[1:][~explored[1:]] < 1.25*widths[:-1][~explored[1:]])
-    assert np.isclose(widths[~explored][-1], widths[-1], rtol=0.15)
+    for name in ('uniform', 'norm'):
+        widths = np.array([record['ranges'][name][-1] - record['ranges'][name][0] for record in records])
+        assert np.all(widths[1:][~explored[1:]] < 1.25*widths[:-1][~explored[1:]])
+        assert np.all(widths < 1.1*widths[0])
+        assert np.isclose(widths[~explored][-1], widths[-1], rtol=0.15)
 
     # The best solution so far never gets worse, and it is the best simulated sample without the prior
     points = {name: [record['best'][name] for record in records] for name in MODEL_FLAGS}
@@ -199,7 +210,7 @@ def testFollowedRunHasTheSameSamples(tmp_path, monkeypatch):
     for explored in (False, True, None):
 
         run_status = FitRun.RunStatus(run_dir, 1, 2000)
-        run_status.followParameters(BOUNDS, FLAGS)
+        run_status.followParameters(BOUNDS, FLAGS, os.path.exists(str(tmp_path/'event2_nautilus.h5')))
 
 
         def _report(sampler):
@@ -298,6 +309,62 @@ def testHistoryThatCannotBeWritten(tmp_path, monkeypatch, capsys):
 
     (tmp_path/FitProgress.HISTORY_FILE).write_text("{\"records\": [")
     assert FitProgress.readHistory(str(tmp_path)) == []
+
+
+
+def testNewRunForgetsTheOldOne(tmp_path):
+    """ Check that a run which begins again in the same folder does not go on with the time, the progress and
+        the ranges of the earlier run, and that a resumed one does.
+    """
+
+    sampler = makeSampler()
+    sampler.run(n_like_max=100)
+    run_dir = str(tmp_path)
+    history_path = tmp_path/FitProgress.HISTORY_FILE
+
+    for resumed in (True, False):
+
+        FitProgress.RunProgress(run_dir, MODEL_BOUNDS, MODEL_FLAGS, 2000).updateHistory(sampler, 5000.0)
+        FitRun.writeStatus(run_dir, {'state': 'finished', 'sampling_time': 5000.0, 'plot_time': 100.0, \
+            'progress': 0.7, 'n_sims': 9000, 'explored': True, 'description': "a fit"})
+
+        run_status = FitRun.RunStatus(run_dir, 1, 2000)
+        run_status.followParameters(MODEL_BOUNDS, MODEL_FLAGS, resumed)
+        assert history_path.exists() == resumed
+        run_status.update('running')
+
+        status = FitRun.readStatus(run_dir)
+        assert (status['sampling_time'] > 4000.0) == resumed
+        assert ('plot_time' in status, 'n_sims' in status, status.get('progress')) == \
+            (resumed, resumed, 0.7 if resumed else None)
+        assert (run_status.run_progress.progress, len(run_status.run_progress.records)) == \
+            ((0.7, 1) if resumed else (None, 0))
+        assert status['description'] == "a fit"
+
+
+
+def testErrorInTheProgressDoesNotEndTheRun(tmp_path, monkeypatch, capsys):
+    """ Check that a run goes on after any error in the estimates, which is only printed once. """
+
+    sampler = makeSampler()
+    sampler.run(n_like_max=100)
+    run_status = FitRun.RunStatus(str(tmp_path), 1, 2000)
+    run_status.followParameters(MODEL_BOUNDS, MODEL_FLAGS, False)
+    run_status.update('running', time_left=[10.0, 20.0])
+
+
+    def _fail(*args):
+        raise ZeroDivisionError("a bad estimate")
+
+
+    monkeypatch.setattr(run_status.run_progress, 'timeLeft', _fail)
+    for _ in range(3):
+        assert run_status.reportProgress(sampler)
+
+    printed = capsys.readouterr()
+    assert (printed.out + printed.err).count("ZeroDivisionError: a bad estimate") == 1
+    status = FitRun.readStatus(str(tmp_path))
+    assert (status['state'], status['n_sims'], status['time_left']) == ('running', 100, None)
 
 
 

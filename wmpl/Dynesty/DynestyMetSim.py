@@ -1796,9 +1796,10 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
 
     # Start or resume a run with nautilus
     if isNautilusFile(dynesty_file):
-        print("Resuming previous run:" if os.path.exists(dynesty_file) else "Starting new run:")
+        resumed = os.path.exists(dynesty_file)
+        print("Resuming previous run:" if resumed else "Starting new run:")
         if run_status is not None:
-            run_status.followParameters(bounds, flags_dict)
+            run_status.followParameters(bounds, flags_dict, resumed)
         results = runNautilus(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_core=n_core, \
             pool_MPI=pool_MPI, n_live=n_live, \
             reportProgress=(None if run_status is None else run_status.reportProgress))

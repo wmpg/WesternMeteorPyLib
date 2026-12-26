@@ -6,6 +6,7 @@ through which the GUI follows, stops and finds it.
 from __future__ import print_function, division, absolute_import
 
 import copy
+import errno
 import importlib.metadata
 import importlib.util
 import json
@@ -18,13 +19,14 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 import numpy as np
 
 import wmpl
 from wmpl.Dynesty.FitPriors import FitPriorsError
 from wmpl.Dynesty.FitProblem import checkSameSimulation, fitProblemText, loadFitProblem, saveFitProblem
-from wmpl.Dynesty.FitProgress import HISTORY_QUANTILES, RunProgress, readHistory
+from wmpl.Dynesty.FitProgress import HISTORY_FILE, HISTORY_QUANTILES, RunProgress, readHistory
 from wmpl.Dynesty.QuickFit import QuickFitResult, QuickFitRun, compareWithObservations, dataProblem, \
     lowerKillSettings, loweredNote, startProblem, valuesRelativeToGround
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE
@@ -403,10 +405,12 @@ def readStatus(run_dir):
 
     try:
         with open(os.path.join(run_dir, STATUS_FILE)) as f:
-            return json.load(f)
+            values = json.load(f)
 
     except (OSError, ValueError):
         return {}
+
+    return values if isinstance(values, dict) else {}
 
 
 
@@ -441,14 +445,20 @@ def isRunLocked(run_dir):
         run_dir: [str] Path to the folder of the run.
 
     Return:
-        [bool] True if there is a process.
+        [bool] True if there is a process. None if this cannot be checked, as the folder is read-only.
     """
 
     lock_path = os.path.join(run_dir, LOCK_FILE)
     if not os.path.isfile(lock_path):
         return False
 
-    free, lock_file = lockFileProcess(lock_path)
+    try:
+        free, lock_file = lockFileProcess(lock_path)
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return None
+        raise
+
     unlockFileProcess(lock_file)
 
     return not free
@@ -492,9 +502,9 @@ def currentStatus(run_dir, process=None):
     if locked or (state not in ACTIVE_STATES):
         return status
 
-    # The lock cannot be seen if the folder is synchronized with another computer
+    # The lock cannot be seen if the folder is synchronized with another computer or read-only
     age = time.time() - status['updated']
-    if status['host'] != platform.node():
+    if (status['host'] != platform.node()) or (locked is None):
         if age < OTHER_COMPUTER_TIMEOUT:
             return status
 
@@ -702,11 +712,13 @@ class RunStatus(object):
         self.values.update({'n_processes': n_processes, 'n_eff_needed': n_eff_needed, 'pid': os.getpid()})
         self.values.setdefault('state', 'starting')
 
-        # Time until which the times of the sampling and of the plots were counted
-        self.time_counted = time.time()
+        # Time until which the times of the sampling and of the plots were counted, by a clock which does not go
+        #   on while a computer with Linux or macOS sleeps
+        self.time_counted = time.monotonic()
 
         # Estimates of the time to the end, and the ranges of the parameters so far
         self.run_progress = None
+        self.progress_failed = False
 
         # Thread which saves the state during the plots, and the event which ends it
         self.plot_thread = None
@@ -738,7 +750,7 @@ class RunStatus(object):
             self.plot_thread = None
 
         # Count the time since the last update for what the run was doing
-        time_now = time.time()
+        time_now = time.monotonic()
         time_name = 'plot_time' if self.values['state'] == 'plotting' else 'sampling_time'
         self.values[time_name] = self.values.get(time_name, 0.0) + time_now - self.time_counted
         self.time_counted = time_now
@@ -748,13 +760,23 @@ class RunStatus(object):
 
 
 
-    def followParameters(self, bounds, flags_dict):
+    def followParameters(self, bounds, flags_dict, resumed):
         """ Estimate the time to the end of the run from now on, and save the ranges of its parameters.
 
         Arguments:
             bounds: [list] Bounds of the sampled parameters.
             flags_dict: [dict] Flags of the sampled parameters.
+            resumed: [bool] The run goes on from a checkpoint.
         """
+
+        # Forget what an earlier run in the same folder has saved
+        if not resumed:
+            for name in ('progress', 'sampling_time', 'plot_time', 'n_sims', 'n_eff', 'explored', 'f_live'):
+                self.values.pop(name, None)
+
+            history_path = os.path.join(self.run_dir, HISTORY_FILE)
+            if os.path.exists(history_path):
+                os.remove(history_path)
 
         self.run_progress = RunProgress(self.run_dir, bounds, flags_dict, self.values['n_eff_needed'], \
             progress=self.values.get('progress'))
@@ -778,8 +800,18 @@ class RunStatus(object):
         # Save the last ranges when the run ends
         if self.run_progress is not None:
             finished = sampler.explored and (n_eff >= self.values['n_eff_needed'])
-            values = self.run_progress.update(sampler, self.values['sampling_time'], \
-                last=(stopped or finished))
+            try:
+                values = self.run_progress.update(sampler, self.values['sampling_time'], \
+                    last=(stopped or finished))
+
+            # An error does not end a run of many hours, and is only printed once
+            except Exception:
+                values = {'time_left': None}
+                if not self.progress_failed:
+                    self.progress_failed = True
+                    traceback.print_exc()
+                    print("The time left and the ranges of the parameters are not known because of this error")
+
             if values:
                 self.update('running', **values)
 
@@ -1012,6 +1044,9 @@ def loadRunResult(run_dir):
         record = readHistory(run_dir)[-1]
         n_sims, summary = record['n_sims'], summarizeRecord(record)
 
+    # The result is only saved when the run has all samples
+    run_state = 'finished' if 'result' in status else 'running'
+
     names = fittedNames(problem)
     values = {name: summary[name]['best'] for name in names}
     best = compareWithObservations(problem, values)
@@ -1031,6 +1066,6 @@ def loadRunResult(run_dir):
             "a bit earlier were left out. Accept it and start another run, which lowers this.".format( \
             " and ".join(too_high))
 
-    return QuickFitResult('finished', message, values_all, compareWithObservations(problem, {}), best, \
+    return QuickFitResult(run_state, message, values_all, compareWithObservations(problem, {}), best, \
         n_sims, limits, at_limit, True, problem, problem.lowered, posterior=posterior, \
         repeats_prior=repeats_prior)
