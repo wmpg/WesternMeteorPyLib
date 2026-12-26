@@ -206,9 +206,10 @@ for the heliocentric report. Then:
 - **Monte Carlo runs.** How many succeeded, the fractions unbound and surviving, and the classes of the runs.
 - **Stations** and **Points.** As in the straight-line report: the location, the number of points, the heights
   of the first and last points, the RMS residuals along and across the motion, the noise of the fit and the
-  timing offset of each station, and for every point the measured and fitted directions, the fitted position,
-  the measured length along the path and its lag, the speed and the residuals. The points of stations which
-  were not used have `1` in the `Ignore` column.
+  timing offset of each station, and for every point the measured and fitted directions, the fitted position
+  (with the height above the WGS84 ellipsoid, not above sea level as in the straight-line report), the
+  measured length along the path and its lag, the speed and the residuals. The points of stations
+  which were not used have `1` in the `Ignore` column.
 
 The capture criterion of Granvik et al. (2012), after Kary & Dones (1996), which Shober et al. (2019) also
 used for a fireball, is a negative geocentric Keplerian energy while within three Hill radii of the Earth (R_H
