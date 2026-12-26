@@ -648,7 +648,7 @@ class ChildNode(SmallCorrelator):
             self.dh.closeObservationsDatabase()
 
         uploaded = handler.uploadToRemote(self.output_dir, db_dir=self.db_dir, \
-            db_names=(('trajectories', 'observations') if is_simple else ()), upload_phase1=is_simple)
+            db_names=(('trajectories',) if is_simple else ()), upload_phase1=is_simple)
 
         if is_simple:
             self.dh.trajectory_db = TrajectoryDatabase(self.db_dir, purge_records=bool(uploaded))

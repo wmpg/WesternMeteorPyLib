@@ -4849,9 +4849,9 @@ class RMSDataHandle(object):
             self._forgetDamagedCandidates(files_dir, claim_db)
             self._removeDbWithSidecars(claim_db)
 
-            # Remove the observations database which was uploaded with it
-            self._removeDbWithSidecars(os.path.join(files_dir, \
-                'observations' + os.path.basename(trajdb_path)[len('trajectories'):]))
+        # Remove the observations databases which nodes with older code upload, as nothing reads them
+        for obsdb_path in glob.glob(os.path.join(files_dir, 'observations*.db')):
+            self._removeDbWithSidecars(obsdb_path)
 
 
 
@@ -6468,9 +6468,9 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
                         purge_records = False
 
-                        # The Monte Carlo stage does not write the databases (the parent updates them when the
-                        #   solutions arrive), so a Monte Carlo child uploads none
-                        db_names = () if mcmode == MCMODE_PHASE2 else ('trajectories', 'observations')
+                        # The parent takes only the failed trajectories from the database, which the Monte
+                        #   Carlo stage does not write
+                        db_names = () if mcmode == MCMODE_PHASE2 else ('trajectories',)
                         if dh.remote_data_handler.uploadToRemote(dh.output_dir, db_dir=dh.db_dir, \
                                 db_names=db_names, verbose=verbose, upload_phase1=upload_phase1):
                             purge_records = True

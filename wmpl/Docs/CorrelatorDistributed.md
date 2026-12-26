@@ -126,10 +126,10 @@ not all there yet:
    folder gets a marker file, `upload_complete`, once all its files are uploaded. Single files are
    uploaded under a temporary name and renamed when complete. A Monte Carlo child uploads each
    trajectory as soon as it is solved, not at the end of the batch.
-2. For a simple-solution child, copies of its databases, `trajectories-<uuid>.db` and
-   `observations-<uuid>.db`. The parent takes only the failed trajectories from them, so it does not
-   try them again. The two copies of one upload share a random `<uuid>`, so a child can leave several
-   pairs if the parent has not imported the earlier ones yet. A Monte Carlo child does not send databases.
+2. For a simple-solution child, a copy of its trajectory database, `trajectories-<uuid>.db`. The parent
+   takes only the failed trajectories from it, so it does not try them again. The name has a random
+   `<uuid>`, so a child can leave several copies if the parent has not imported the earlier ones yet. A
+   Monte Carlo child does not send a database.
 3. Last, the child moves each input it has finished into `processed/` (`files/candidates/processed/`
    or `files/phase1/processed/`). This is the receipt which tells the parent that the work is done.
 

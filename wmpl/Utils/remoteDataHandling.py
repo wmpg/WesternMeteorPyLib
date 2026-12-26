@@ -1472,8 +1472,8 @@ class RemoteDataHandler(object):
 
 
 
-    def uploadToRemote(self, source_dir, db_dir=None, db_names=('observations', 'trajectories'), \
-        verbose=False, upload_phase1=None):
+    def uploadToRemote(self, source_dir, db_dir=None, db_names=('trajectories',), verbose=False, \
+        upload_phase1=None):
         """ Upload results, databases, and then receipts to the parent node. Uploading outputs before
             receipts ensures a failed results upload never releases claims or loses solved work.
 
@@ -1483,8 +1483,8 @@ class RemoteDataHandler(object):
         Keyword arguments:
             db_dir: [str] Folder containing the databases, generally dh.db_dir. source_dir is used if None,
                 None by default.
-            db_names: [tuple] Names of the databases to upload. The observations database is not used in
-                the Monte Carlo phase. ('observations', 'trajectories') by default.
+            db_names: [tuple] Names of the databases to upload, none in the Monte Carlo phase.
+                ('trajectories',) by default.
             verbose: [bool] Log each uploaded file. False by default.
             upload_phase1: [bool] Upload source_dir/phase1 outputs (mode-1 children only). Defaults to
                 bool(db_names) when None so mode-2 children never upload their phase1 inputs back.

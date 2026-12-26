@@ -268,6 +268,26 @@ def testOldSolutionStaysUntilTheNewOneArrives(makeParent, files, same_folder):
 
 
 
+def testObservationsDatabaseIsNotUsed(makeParent, tmp_path):
+    """ Check that a node does not upload its observations database, which the parent does not read, and that
+        the parent deletes the one of a node with older code, also if it came alone.
+    """
+
+    dh, home = makeParent(MCMODE_PHASE1)
+    obs_path = os.path.join(home, 'files', 'observations-1.db')
+    open(obs_path, 'w').close()
+    dh.moveUploadedData()
+    assert not os.path.isfile(obs_path)
+
+    handler, output_dir = _makeChild(str(tmp_path), 'node1', home)
+    for db_name in ('observations', 'trajectories'):
+        open(os.path.join(output_dir, db_name + '.db'), 'w').close()
+    assert handler.uploadToRemote(output_dir)
+    db_path, = glob.glob(os.path.join(home, 'files', '*.db'))
+    assert os.path.basename(db_path).startswith('trajectories-')
+
+
+
 @pytest.mark.parametrize('files_come', [True, False])
 def testRowOfOlderCodeIsDeleted(makeParent, files_come):
     """ Check that a row which the older code added for an upload without files is deleted at the start with
