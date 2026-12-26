@@ -4919,6 +4919,12 @@ class RMSDataHandle(object):
 
         obs_ids = traj.obs_ids + traj.ign_obs_ids
 
+        # Wait for the Monte Carlo run of the solution which is in the same folder
+        traj_dir = self.relativeTrajPath(self.generateTrajOutputDirectoryPath(traj))
+        if self.trajectory_db.isFolderClaimed(traj_dir, traj.jdt_ref, traj.traj_id):
+            log.info("the folder of {} is in use, will import it later".format(traj.traj_id))
+            return False
+
         # The new solution takes the place of the one whose observations it has, the others are removed
         orig_traj, other_trajs = None, []
         for old_traj in self._findReplacedTrajectories(traj, base_id=base_id):

@@ -2421,6 +2421,28 @@ class TrajectoryDatabase(object):
 
 
 
+    def isFolderClaimed(self, traj_dir, jdt_ref, traj_id):
+        """ Check if the Monte Carlo stage has claimed another trajectory with the given folder.
+
+        Arguments:
+            traj_dir: [str] Folder of the trajectory, as it is in the database.
+            jdt_ref: [float] Reference Julian date of the trajectory, from which the folder was named.
+            traj_id: [str] ID of the trajectory, whose own claim is not checked.
+
+        Return:
+            [bool] True if another trajectory with this folder is claimed.
+        """
+
+        # The name of the folder has the reference time to 1 ms
+        jdt_margin = 0.001/86400
+        rows = self.dbhandle.execute("select traj_file_path from trajectories where jdt_ref>=? and " \
+            "jdt_ref<=? and traj_id<>? and status=2", (jdt_ref - jdt_margin, jdt_ref + jdt_margin, \
+            traj_id)).fetchall()
+
+        return any(posixpath.dirname(row[0]) == traj_dir for row in rows)
+
+
+
     def mergeFailedTrajectories(self, source_db_path):
         """ Merge in the failed trajectories from the database of a child node.
 
