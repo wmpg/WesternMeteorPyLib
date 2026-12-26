@@ -14,7 +14,7 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 import scipy.integrate
 
-from wmpl.MetSim.MetSimErosion import Constants, runSimulation, atmDensityPoly, G0
+from wmpl.MetSim.MetSimErosion import Constants, runSimulation, atmDensityPoly
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly
 from wmpl.Utils.TrajConversions import date2JD
 
@@ -68,7 +68,7 @@ def integrateMotion(const):
     """
 
     r_earth = const.r_earth
-    gm = G0*r_earth**2
+    gm = const.g0*r_earth**2
     k_shape = const.gamma*const.shape_factor*const.rho**(-2/3.0)
 
     def derivatives(t, state):
@@ -79,9 +79,10 @@ def integrateMotion(const):
         v = np.hypot(vx, vy)
         rho_atm = atmDensityPoly(r - r_earth, const.dens_co)
 
-        # Drag deceleration rate and mass loss of MetSim
-        drag_rate = k_shape*m**(-1/3.0)*rho_atm*v
-        dm_dt = -k_shape*const.sigma*m**(2/3.0)*rho_atm*v**3
+        # Drag deceleration rate and mass loss of MetSim, with the shape change coefficient
+        k_mass = k_shape*(m/const.m_init)**(const.shape_change_coeff - 2/3.0)
+        drag_rate = k_mass*m**(-1/3.0)*rho_atm*v
+        dm_dt = -k_mass*const.sigma*m**(2/3.0)*rho_atm*v**3
 
         ax = -drag_rate*vx - gm*x/r**3
         ay = -drag_rate*vy - gm*y/r**3
@@ -187,6 +188,50 @@ def testGrazingBodyFollowsTheEquationsOfMotion():
 
 
 
+def testGravityOfAnotherPlanet():
+    """ Check the grazing body with the gravity and the radius of Mars, whose drop is much smaller. """
+
+    const = bodyConstants(10.0, 15000.0, 80.0, 30000.0)
+    drop_earth = runSimulation(const)[0].h_grav_drop_total
+
+    const = bodyConstants(10.0, 15000.0, 80.0, 30000.0)
+    const.g0 = 3.73
+    const.r_earth = 3389500.0
+    dh_time, dh_length, dv_time = compareWithMotion(const)
+
+    print("Height differences at the same time (m):", dh_time)
+    print("Height differences at the same length (m):", dh_length)
+    print("Speed differences (m/s):", dv_time)
+
+    assert np.all(np.abs(dh_time) < 15.0)
+    assert np.all(np.abs(dh_length) < 15.0)
+    assert np.all(np.abs(dv_time) < 15.0)
+
+    # Check that the gravity is used, on the same path as on the Earth
+    const = bodyConstants(10.0, 15000.0, 80.0, 30000.0)
+    const.g0 = 3.73
+    drop = runSimulation(const)[0].h_grav_drop_total
+
+    print("Drops with the gravity of the Earth and of Mars (m):", drop_earth, drop)
+
+    assert 0.3 < drop/drop_earth < 0.45
+
+
+
+def testConstantsWithoutGravity():
+    """ Check that constants saved before the gravity could be changed give the same simulation. """
+
+    const = bodyConstants(1000.0, 15000.0, 45.0, 30000.0)
+    results = np.array(runSimulation(const)[1], dtype=np.float64)
+
+    const = bodyConstants(1000.0, 15000.0, 45.0, 30000.0)
+    del const.g0
+    results_old = np.array(runSimulation(const)[1], dtype=np.float64)
+
+    assert np.array_equal(results, results_old, equal_nan=True)
+
+
+
 def testGravityDropIndependentOfTimeStep():
     """ Check that halving the time step changes the drop at the same time by less than 1%. """
 
@@ -210,6 +255,8 @@ if __name__ == "__main__":
     testFireballFollowsTheEquationsOfMotion()
     testDeceleratingBodyFollowsTheEquationsOfMotion()
     testGrazingBodyFollowsTheEquationsOfMotion()
+    testGravityOfAnotherPlanet()
+    testConstantsWithoutGravity()
     testGravityDropIndependentOfTimeStep()
 
     print("All tests passed")

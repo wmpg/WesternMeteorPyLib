@@ -4,8 +4,9 @@
 This module has the Fragment class and the ablateAll() and runSimulation() functions of MetSimErosion as a
 loop over the fragments in Python. The tests in test_MetSimLoopReference.py run the same constants through
 this module and through MetSimErosion and check that every result is the same to the last bit. The functions
-outside of the loop (the grains, the atmosphere, the wake) are taken from MetSimErosion, so that only the
-loop is compared. A change of the physics of the loop in MetSimErosion has to be made here as well.
+outside of the loop (the grains, the atmosphere, the wake, the fragmentation entries) are taken from
+MetSimErosion, so that only the loop is compared. A change of the physics of the loop in MetSimErosion has to be
+made here as well.
 """
 
 from __future__ import print_function, division, absolute_import
@@ -14,8 +15,10 @@ import math
 
 import numpy as np
 
-from wmpl.MetSim.MetSimErosion import G0, Wake, heightCurvature, erodeIntoGrains, generateFragments, \
-    getErosionCoeff, erosionBinMass, killFragment, prepareAtmDensityTable, atmDensityTableCy
+from wmpl.MetSim.MetSimErosion import G0, computeWake, heightCurvature, erodeIntoGrains, generateFragments, \
+    getErosionCoeff, erosionBinMass, killFragment, leadingOfFractions, prepareAtmDensityTable, \
+    atmDensityTableCy
+from wmpl.MetSim.MetSimErosion import applyFragmentationEntries, splitTimeStep
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, atmDensityPoly, ablationStepRK4Substep
 
 
@@ -134,6 +137,10 @@ class Fragment(object):
         self.gamma = gamma
         self.zenith_angle = zenith_angle
 
+        # Mass at which the fragment had the shape of the shape factor (kg), which this loop does not use, as
+        #   it keeps the shape
+        self.m_shape = m
+
         # Compute shape-density coeff
         self.updateShapeDensityCoeff()
 
@@ -172,26 +179,78 @@ class Fragment(object):
 
 
 
-def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm_table=None):
-    """ Perform single body ablation of all fragments using the 4th order Runge-Kutta method.
+def erodeInMiddleOfStep(frag, start, eroded_mass, const, dt, time_end, fragmented_entry_ids, atm_table, \
+    dens_co, grain_light, released_grains):
+    """ Release the grains eroded in a time step in the middle of the step and ablate them until its end.
+
+    Arguments:
+        frag: [Fragment object] Eroding fragment, at the end of the step.
+        start: [list] Speed (m/s), its vertical and horizontal component (m/s), length (m), height (m), speed
+            of the gravity drop (m/s) and the gravity drop (m) of the fragment at the beginning of the step.
+        eroded_mass: [float] Mass eroded in the step (kg).
+        const: [object] Constants instance.
+        dt: [float] Time step (s).
+        time_end: [float] Time at the end of the full step (s).
+        fragmented_entry_ids: [set] IDs of the fragmentation entries whose fragments are fragmented again.
+        atm_table: [AtmDensityTableCy object] Atmosphere density table, or None to use the polynomial.
+        dens_co: [ndarray] The 7 coefficients of the density polynomial.
+        grain_light: [list] Total and eroded luminosity (W) and electron line density (1/m) of the grains
+            averaged over the step, and the sums of the total and eroded luminosity times the luminous
+            efficiency, to which those of the released grains are added.
+        released_grains: [list] All grains released in this step, to which the ones released here are added.
+
+    Return:
+        [list] Released grains which are still active at the end of the step.
+    """
+
+    names = ['v', 'vv', 'vh', 'length', 'h', 'v_grav_drop', 'h_grav_drop_total']
+    end = [getattr(frag, name) for name in names]
+
+    # Release the grains with the motion of the fragment in the middle of the step
+    for name, value_start, value_end in zip(names, start, end):
+        setattr(frag, name, 0.5*(value_start + value_end))
+
+    grain_children = erodeIntoGrains(const, frag, eroded_mass)
+    const.n_active += len(grain_children)
+    released_grains += grain_children
+
+    # Move the fragment back to the end of the step
+    for name, value_end in zip(names, end):
+        setattr(frag, name, value_end)
+
+    results = ablateStep(grain_children, const, 0.5*dt, time_end, fragmented_entry_ids, False, None, \
+        atm_table, dens_co)
+
+    # The grains shine only in the second half of the step
+    grain_light[0] += 0.5*results[2]
+    grain_light[1] += 0.5*results[4]
+    grain_light[2] += 0.5*results[5]
+    grain_light[3] += 0.5*results[2]*results[6]
+    grain_light[4] += 0.5*results[4]*results[8]
+
+    return results[0]
+
+
+
+def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wake, wake_heights_queue, \
+    atm_table, dens_co):
+    """ Perform single body ablation of all fragments over one time step or a part of it, using the 4th order
+        Runge-Kutta method.
 
     Arguments:
         fragments: [list] A list of Fragment instances.
         const: [object] Constants instance.
-
-    Keyword arguments:
-        compute_wake: [bool] If True, the wake profile will be computed. False by default.
-        wake_heights_queue: [list] A list of heights at which the wake should be computed. None by default.
-        atm_table: [AtmDensityTableCy object] Atmosphere density table from atmDensityTableCy(), to avoid
-            converting the table on every time step. None by default, in which case it is made from the
-            constants.
+        dt: [float] Length of the step or of its part (s).
+        time_end: [float] Time at the end of the full step (s).
+        fragmented_entry_ids: [set] IDs of the fragmentation entries whose fragments are fragmented again.
+        compute_wake: [bool] If True, the wake profile will be computed.
+        wake_heights_queue: [list] A list of heights at which the wake should be computed, or None.
+        atm_table: [AtmDensityTableCy object] Atmosphere density table, or None to use the polynomial.
+        dens_co: [ndarray] The 7 coefficients of the density polynomial.
 
     Return:
         ...
 
-    Note:
-        const.dt is fixed for every fragment, including grains. A small grain deep in the atmosphere whose
-        mass or speed changes within a fraction of a step is integrated in substeps (see ablationStepRK4).
     """
 
     # Keep track of the total luminosity
@@ -229,6 +288,7 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
     main_dyn_press = 0.0
 
     frag_children_all = []
+    released_grains = []
 
     # Snapshot which fragments were active at the start of this tick, before any of them can be killed
     # below - used for the leading fragment candidacy check further down, so a fragment that dies partway
@@ -244,21 +304,12 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
     #   post-loop scan of the whole fragment list
     mass_total_active = 0.0
 
-    # Take the atmosphere density table once, not for every fragment
-    if atm_table is None:
-        atm_table = atmDensityTableCy(const)
-
     # Distance of the beginning from the centre of the Earth times the cosine of the zenith angle, from which
     #   the local zenith angle of the path is computed
     r_cos_zc = (const.h_init + const.r_earth)*math.cos(const.zenith_angle)
 
-    # Take the density polynomial as a contiguous array of its 7 coefficients, used without the table
-    if atm_table is None:
-        dens_co = np.ascontiguousarray(const.dens_co, dtype=np.float64)
-        if len(dens_co) != 7:
-            raise ValueError("The density polynomial needs 7 coefficients, got {:d}".format(len(dens_co)))
-    else:
-        dens_co = np.zeros(7)
+    # Light, electrons and light times the luminous efficiency of the grains released in this step
+    grain_light = [0.0]*5
 
     # Go through all active fragments
     for frag in fragments:
@@ -283,15 +334,22 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         m_start = frag.m
         v_start = frag.v
 
+        # Keep the motion at the beginning of the step to release the eroded grains in its middle
+        start = [frag.v, frag.vv, frag.vh, frag.length, frag.h, frag.v_grav_drop, frag.h_grav_drop_total]
+
         # Integrate the mass, the speed and the length over the step together, with the air density at the
         #   height of every stage, as the density changes by about 1% in a step of a fast meteor, and add up
         #   the radiated energy and the ionization over the step, starting from the substep which resolved the
         #   motion in the previous step
-        mass_loss_total, velocity_change, length_change, energy_step, electrons_step, frag.rk4_substep \
-            = ablationStepRK4Substep(const.dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, \
+        mass_loss_total, velocity_change, length_change, energy_step, electrons_step, rk4_substep \
+            = ablationStepRK4Substep(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, \
             frag.length, const.h_init, const.zenith_angle, const.r_earth, frag.h_grav_drop_total, atm_table, \
             dens_co, frag.sigma/(frag.sigma + erosion_coeff) if (frag.sigma + erosion_coeff) > 0 else 1.0, \
             const.lum_eff_type, const.lum_eff, const.mu, const.v_kill, frag.rk4_substep)
+
+        # Remember the substep for the next time step of the fragment, if this one was not shortened
+        if dt == const.dt:
+            frag.rk4_substep = rk4_substep
 
         # Split the mass loss into erosion and ablation, which have the same form, so that a fragment which
         #   does not erode loses no mass to erosion
@@ -304,7 +362,7 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         m_new = frag.m + mass_loss_total
 
         # Take the average deceleration by the air over the step
-        deceleration_total = velocity_change/const.dt
+        deceleration_total = velocity_change/dt
 
         # Compute g at given height
         gv = G0/((1 + frag.h/const.r_earth)**2)
@@ -326,17 +384,17 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
         # Gravity across the path drops the meteoroid below it, and the drag slows the speed of the drop
         #   as it slows the meteoroid
-        frag.v_grav_drop += (gv*sin_z + deceleration_total*frag.v_grav_drop/frag.v)*const.dt
+        frag.v_grav_drop += (gv*sin_z + deceleration_total*frag.v_grav_drop/frag.v)*dt
 
         # Track the total drop of the height, the vertical part of the drop across the path
-        frag.h_grav_drop_total += frag.v_grav_drop*sin_z*const.dt
+        frag.h_grav_drop_total += frag.v_grav_drop*sin_z*dt
 
         # Add the length gained from gravity along the path in this step
-        length_change += 0.5*gv*cos_z*const.dt**2
+        length_change += 0.5*gv*cos_z*dt**2
 
         # Update the velocity
-        frag.vv -= av*const.dt
-        frag.vh -= ah*const.dt
+        frag.vv -= av*dt
+        frag.vh -= ah*dt
         frag.v = math.sqrt(frag.vh**2 + frag.vv**2)
 
         # Only allow the meteoroid to go down, and stop the ablation if it stars going up
@@ -364,10 +422,10 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
         # Compute the luminosity for one grain/fragment, from the ablated mass and the deceleration by the
         #   air, as the energy radiated over the step (from its substeps) divided by the step
-        lum = energy_step/const.dt
+        lum = energy_step/dt
 
         # Compute the electron line density
-        q = electrons_step/const.dt
+        q = electrons_step/dt
 
         # Compute the total luminosity
         frag.lum = lum*frag.n_grains
@@ -407,31 +465,6 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
             brightest_length = frag.length
             brightest_vel = frag.v
 
-        # If the fragment is done, stop ablating
-        if  (
-            (frag.m <= const.m_kill)
-            or (frag.v < const.v_kill)
-            or (frag.h < const.h_kill)
-            or (frag.lum < 0)
-            or ((const.len_kill > 0) and (frag.length > const.len_kill))
-            ):
-
-            # Grains released at the speed and the height of a fragment which is too slow, too low or too far
-            #   would be killed in their first step, which they would take outside of the range of the
-            #   luminous efficiency, so they are released only by a fragment which has run out of mass
-            release_grains = (frag.v >= const.v_kill) and (frag.h >= const.h_kill) \
-                and not ((const.len_kill > 0) and (frag.length > const.len_kill))
-
-            # Release the mass eroded in this step, as the grains are made below only for living fragments
-            if release_grains and frag.erosion_enabled and (abs(mass_loss_erosion) > 0):
-                grain_children = erodeIntoGrains(const, frag, abs(mass_loss_erosion))
-                const.n_active += len(grain_children)
-                frag_children_all += grain_children
-
-            frag_children_all += killFragment(const, frag, release_grains=release_grains)
-
-            continue
-
         # For fragments born out of complex fragmentation, keep track of their luminosity and height
         if not frag.main:
 
@@ -455,19 +488,19 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
                             # Check if the last time entry corresponds to the current time, and add to it
                             if not len(frag_entry.grains_time_data):
                                 add_new_entry = True
-                            elif const.total_time != frag_entry.grains_time_data[-1]:
+                            elif time_end != frag_entry.grains_time_data[-1]:
                                 add_new_entry = True
 
                             # Add the current integration time
                             if add_new_entry:
-                                frag_entry.grains_time_data.append(const.total_time)
-                                frag_entry.grains_luminosity.append(frag.lum)
-                                frag_entry.grains_tau_over_lum.append(tau*frag.lum)
+                                frag_entry.grains_time_data.append(time_end)
+                                frag_entry.grains_luminosity.append(frag.lum*(dt/const.dt))
+                                frag_entry.grains_tau_over_lum.append(tau*frag.lum*(dt/const.dt))
 
                             # Add to the total luminosity at the current time step that's already been added
                             else:
-                                frag_entry.grains_luminosity[-1] += frag.lum
-                                frag_entry.grains_tau_over_lum[-1] += tau*frag.lum
+                                frag_entry.grains_luminosity[-1] += frag.lum*(dt/const.dt)
+                                frag_entry.grains_tau_over_lum[-1] += tau*frag.lum*(dt/const.dt)
 
                         # Store parameters of the main fragment
                         else:
@@ -477,19 +510,32 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
                             # Check if the last time entry corresponds to the current time, and add to it
                             if not len(frag_entry.main_time_data):
                                 add_new_entry = True
-                            elif const.total_time != frag_entry.main_time_data[-1]:
+                            elif time_end != frag_entry.main_time_data[-1]:
                                 add_new_entry = True
 
                             # Add the current integration time
                             if add_new_entry:
-                                frag_entry.main_time_data.append(const.total_time)
-                                frag_entry.main_luminosity.append(frag.lum)
-                                frag_entry.main_tau_over_lum.append(tau*frag.lum)
+                                frag_entry.main_time_data.append(time_end)
+                                frag_entry.main_luminosity.append(frag.lum*(dt/const.dt))
+                                frag_entry.main_tau_over_lum.append(tau*frag.lum*(dt/const.dt))
+                                frag_entry.main_motion_time_data.append(const.total_time)
+                                frag_entry.main_length_data.append(frag.length)
+                                frag_entry.main_frag_height_data.append(frag.h)
+                                frag_entry.main_vel_data.append(frag.v)
+                                frag_entry.main_mass_data.append(frag.m)
 
                             # Add to the total luminosity at the current time step that's already been added
                             else:
-                                frag_entry.main_luminosity[-1] += frag.lum
-                                frag_entry.main_tau_over_lum[-1] += tau*frag.lum
+                                frag_entry.main_luminosity[-1] += frag.lum*(dt/const.dt)
+                                frag_entry.main_tau_over_lum[-1] += tau*frag.lum*(dt/const.dt)
+
+                                # Take the motion and the mass of the leading fragment
+                                if frag.length > frag_entry.main_length_data[-1]:
+                                    frag_entry.main_motion_time_data[-1] = const.total_time
+                                    frag_entry.main_length_data[-1] = frag.length
+                                    frag_entry.main_frag_height_data[-1] = frag.h
+                                    frag_entry.main_vel_data[-1] = frag.v
+                                    frag_entry.main_mass_data[-1] = frag.m
 
             # Keep track of luminosity of eroded and disrupted fragments ejected directly from the main
             #   fragment (always tracked, regardless of fragmentation_show_individual_lcs - see above)
@@ -497,6 +543,51 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
                 luminosity_eroded += frag.lum
                 tau_eroded += tau*frag.lum
+
+        # If the fragment is done, stop ablating
+        if  (
+            (frag.m <= const.m_kill)
+            or (frag.v < const.v_kill)
+            or (frag.h < const.h_kill)
+            or (frag.lum < 0)
+            or ((const.len_kill > 0) and (frag.length > const.len_kill))
+            ):
+
+            # Grains released at the speed and the height of a fragment which is too slow, too low or too far
+            #   would be killed in their first step, which they would take outside of the range of the
+            #   luminous efficiency, so they are released only by a fragment which has run out of mass
+            release_grains = (frag.v >= const.v_kill) and (frag.h >= const.h_kill) \
+                and not ((const.len_kill > 0) and (frag.length > const.len_kill))
+
+            # Release the mass eroded in this step, as the grains are made below only for living fragments
+            if release_grains and frag.erosion_enabled and (abs(mass_loss_erosion) > 0):
+                frag_children_all += erodeInMiddleOfStep(frag, start, abs(mass_loss_erosion), const, dt, \
+                    time_end, fragmented_entry_ids, atm_table, dens_co, grain_light, released_grains)
+
+            frag_children_all += killFragment(const, frag, release_grains=release_grains)
+
+            continue
+
+        # Create grains for erosion-enabled fragments
+        if frag.erosion_enabled:
+
+            # Generate new grains if there is some mass to distribute
+            if abs(mass_loss_erosion) > 0:
+
+                frag_children_all += erodeInMiddleOfStep(frag, start, abs(mass_loss_erosion), const, dt, \
+                    time_end, fragmented_entry_ids, atm_table, dens_co, grain_light, released_grains)
+
+                # Record physical parameters at the beginning of erosion for the main fragment
+                if frag.main:
+                    if const.erosion_beg_vel is None:
+
+                        const.erosion_beg_vel = frag.v
+                        const.erosion_beg_mass = frag.m
+                        const.erosion_beg_dyn_press = dyn_press
+
+                    # Record the mass when erosion is changed
+                    elif (const.erosion_height_change >= frag.h) and (const.mass_at_erosion_change is None):
+                        const.mass_at_erosion_change = frag.m
 
         # For non-complex fragmentation only: Check if the erosion should start, given the height,
         #   and create grains
@@ -523,29 +614,6 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
                 frag.sigma = const.erosion_sigma_change
 
                 frag.erosion_height_change_applied = True
-
-        # Create grains for erosion-enabled fragments
-        if frag.erosion_enabled:
-
-            # Generate new grains if there is some mass to distribute
-            if abs(mass_loss_erosion) > 0:
-
-                grain_children = erodeIntoGrains(const, frag, abs(mass_loss_erosion))
-
-                const.n_active += len(grain_children)
-                frag_children_all += grain_children
-
-                # Record physical parameters at the beginning of erosion for the main fragment
-                if frag.main:
-                    if const.erosion_beg_vel is None:
-
-                        const.erosion_beg_vel = frag.v
-                        const.erosion_beg_mass = frag.m
-                        const.erosion_beg_dyn_press = dyn_press
-
-                    # Record the mass when erosion is changed
-                    elif (const.erosion_height_change >= frag.h) and (const.mass_at_erosion_change is None):
-                        const.mass_at_erosion_change = frag.m
 
         # Disrupt the fragment if the dynamic pressure exceeds its strength
         if frag.disruption_enabled and const.disruption_on:
@@ -598,155 +666,13 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
                 frag.m = 0
                 frag_children_all += killFragment(const, frag)
 
-        # Handle complex fragmentation and status changes of the main fragment
-        if frag.main and const.fragmentation_on:
+        # Handle complex fragmentation and status changes of the main fragment, and of the fragments which are
+        #   fragmented again
+        if const.fragmentation_on and (frag.main or ((not frag.grain) \
+            and (frag.complex_id in fragmented_entry_ids))):
 
-            # Get a list of complex fragmentations that are still to do
-            frags_to_do = [frag_entry for frag_entry in const.fragmentation_entries if not frag_entry.done]
-
-            if len(frags_to_do):
-
-                # Go through all fragmentations that needs to be performed
-                for frag_entry in frags_to_do:
-
-                    # Check if the height of the main fragment is right to perform the operation.
-                    # Run if:
-                    # (a) If the fireball is going down and the fragmentation is for the downward direction
-                    # (b) If the fireball is going up and the fragmentation is for the upward direction
-                    #     And the fireball started going up
-                    if ( (not frag_entry.upward_only) and (frag.h < frag_entry.height) ) \
-                    or (
-                        frag_entry.upward_only
-                        and (frag.h > frag_entry.height)
-                        and (frag.h > const.main_bottom_ht)
-                        ):
-
-                        parent_initial_mass = frag.m
-
-                        # Change parameters of all fragments
-                        if frag_entry.frag_type == "A":
-
-                            for frag_tmp in (fragments + frag_children_all + [frag]):
-
-                                # Update the ablation coefficient
-                                if frag_entry.sigma is not None:
-                                    frag_tmp.sigma = frag_entry.sigma
-
-                                # Update the drag coefficient
-                                if frag_entry.gamma is not None:
-                                    frag_tmp.gamma = frag_entry.gamma
-                                    frag_tmp.updateShapeDensityCoeff()
-
-                        # Change the parameters of the main fragment
-                        if frag_entry.frag_type == "M":
-
-                            if frag_entry.sigma is not None:
-                                frag.sigma = frag_entry.sigma
-
-                            # Keep the erosion coefficient of the entry, which the height no longer changes
-                            if frag_entry.erosion_coeff is not None:
-                                frag.erosion_coeff = frag_entry.erosion_coeff
-                                frag.erosion_coeff_fixed = True
-
-                            if frag_entry.mass_index is not None:
-                                frag.erosion_mass_index = frag_entry.mass_index
-
-                            if frag_entry.grain_mass_min is not None:
-                                frag.erosion_mass_min = frag_entry.grain_mass_min
-
-                            if frag_entry.grain_mass_max is not None:
-                                frag.erosion_mass_max = frag_entry.grain_mass_max
-
-                        # Create a new single-body or eroding fragment
-                        if (frag_entry.frag_type == "F") or (frag_entry.frag_type == "EF"):
-
-                            # Go through all new fragments
-                            for frag_num in range(frag_entry.number):
-
-                                # Mass of the new fragment
-                                new_frag_mass = parent_initial_mass*(frag_entry.mass_percent/100.0) \
-                                    /frag_entry.number
-                                frag_entry.mass = new_frag_mass*frag_entry.number
-
-                                # Decrease the parent mass
-                                frag.m -= new_frag_mass
-
-                                # Create the new fragment
-                                frag_new = frag.spawn_child()
-                                frag_new.active = True
-                                frag_new.main = False
-                                frag_new.disruption_enabled = False
-
-                                # Indicate that the fragments are born out of complex fragmentation
-                                frag_new.complex = True
-
-                                # Assign the complex fragmentation ID
-                                frag_new.complex_id = frag_entry.id
-
-                                # Assign the mass to the new fragment
-                                frag_new.m = new_frag_mass
-
-                                # Assign possible new ablation coeff to this fragment
-                                if frag_entry.sigma is not None:
-                                    frag_new.sigma = frag_entry.sigma
-
-                                # If the fragment is eroding, set erosion parameters
-                                if frag_entry.frag_type == "EF":
-                                    frag_new.erosion_enabled = True
-
-                                    frag_new.erosion_coeff = frag_entry.erosion_coeff
-
-                                    frag_new.erosion_mass_index = frag_entry.mass_index
-                                    frag_new.erosion_mass_min = frag_entry.grain_mass_min
-                                    frag_new.erosion_mass_max = frag_entry.grain_mass_max
-
-                                else:
-                                    # Disable erosion for single-body fragments
-                                    frag_new.erosion_enabled = False
-
-                                # Add the new fragment to the list of children
-                                frag_children_all.append(frag_new)
-                                const.n_active += 1
-
-                        # Release dust
-                        if frag_entry.frag_type == "D":
-
-                            # Compute the mass of the dust
-                            dust_mass = frag.m*(frag_entry.mass_percent/100.0)
-                            frag_entry.mass = dust_mass
-
-                            # Subtract from the parent mass
-                            frag.m -= dust_mass
-
-                            # Create the new fragment
-                            frag_new = frag.spawn_child()
-                            frag_new.active = True
-                            frag_new.main = False
-                            frag_new.disruption_enabled = False
-
-                            # Indicate that the fragments are born out of complex fragmentation
-                            frag_new.complex = True
-
-                            # Assign the complex fragmentation ID
-                            frag_new.complex_id = frag_entry.id
-
-                            # Generate dust grains
-                            grain_children, const = generateFragments(const, frag_new, dust_mass, \
-                                frag_entry.mass_index, frag_entry.grain_mass_min, frag_entry.grain_mass_max, \
-                                keep_eroding=False, mass_model=const.erosion_grain_distribution)
-
-                            # Add fragments to the list
-                            frag_children_all += grain_children
-                            const.n_active += len(grain_children)
-
-                        # Set the fragmentation as finished
-                        frag_entry.done = True
-
-                        # Set physical conditions at the moment of fragmentation
-                        frag_entry.time = const.total_time
-                        frag_entry.dyn_pressure = dyn_press
-                        frag_entry.velocity = frag.v
-                        frag_entry.parent_mass = parent_initial_mass
+            # Apply the fragmentation entries whose height the fragment has passed
+            applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_press)
 
         # If the fragment is done, stop ablating
         if (frag.m <= const.m_kill):
@@ -763,9 +689,26 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         # Add the mass the fragment eroded into its mass bins and did not release as grains yet
         mass_total_active += erosionBinMass(frag)
 
+    # Add the light and the electrons of the grains released in this step
+    luminosity_total += grain_light[0]
+    luminosity_eroded += grain_light[1]
+    electron_density_total += grain_light[2]
+    tau_total += grain_light[3]
+    tau_eroded += grain_light[4]
+
     # Only a fragment which stands for at least one whole grain can lead, as a fraction of a grain is only the
     #   expected value of the grains left in the mass bins of an eroding fragment
     leading_frag_candidates = [frag for frag in fragments_active_at_tick_start if frag.n_grains >= 1]
+
+    # If fractions of a grain are released in every step, the leading fragment can be a fraction in front of
+    #   the whole grains, at which the grains counted from the front reach a whole one
+    if const.erosion_grain_fractions:
+        whole_length = max([frag.length for frag in leading_frag_candidates], default=-np.inf)
+        fraction_frag = leadingOfFractions([frag for frag in fragments_active_at_tick_start \
+            if frag.length > whole_length])
+
+        if fraction_frag is not None:
+            leading_frag_candidates = [fraction_frag]
 
     # If only fractions of a grain fly, the front-most of them leads, as all of the light comes from them
     if not len(leading_frag_candidates):
@@ -781,6 +724,7 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         leading_frag_vel       = leading_frag.v
         leading_frag_dyn_press = leading_frag.dyn_press
     else:
+        leading_frag           = None
         leading_frag_length    = None
         leading_frag_height    = None
         leading_frag_vel       = None
@@ -788,54 +732,8 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
     ### Compute the wake profile ###
 
-    # If the specific wake heights are given, check if the current height is below the next wake height
-    if (wake_heights_queue is not None) and (leading_frag_height is not None):
-
-        # If there are any heights left in the queue
-        if len(wake_heights_queue):
-
-            # If the current height is below the next wake height, compute the wake
-            if leading_frag_height <= wake_heights_queue[0]:
-                compute_wake = True
-
-                # Pop all heights that are above the current height (including the one we just passed)
-                while len(wake_heights_queue) and (leading_frag_height <= wake_heights_queue[0]):
-                    wake_heights_queue.pop(0)
-
-            else:
-                compute_wake = False
-
-        else:
-            compute_wake = False
-
-
-
-    if compute_wake and (leading_frag_length is not None):
-
-        # Evaluate the Gaussian from +3 sigma in front of the leading fragment to behind
-        front_len = leading_frag_length + 3*const.wake_psf[0]
-        back_len = leading_frag_length - const.wake_extension
-
-        ### Compute the wake as convoluted luminosities with the PSF ###
-
-        length_array = np.linspace(back_len, front_len, 500) - leading_frag_length
-
-        frag_list = []
-
-        for frag in fragments:
-
-            # Take only those lengths inside the wake window
-            if frag.active:
-                if (frag.length > back_len) and (frag.length < front_len):
-                    frag_list.append(frag.spawn_child())
-
-        # Store evaluated wake
-        wake = Wake(const, frag_list, leading_frag_length, length_array)
-
-        ### ###
-
-    else:
-        wake = None
+    wake = computeWake(const, fragments_active_at_tick_start, released_grains, leading_frag, \
+        compute_wake, wake_heights_queue, dt)
 
     ### ###
 
@@ -854,9 +752,6 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
     #   after the run to find the main fragment and to aggregate per-fragmentation final masses.
     fragments = [frag for frag in fragments if frag.active or (not frag.grain)]
 
-    # Increment the running time
-    const.total_time += const.dt
-
     # Weigh the tau by luminosity
     if luminosity_total > 0:
         tau_total /= luminosity_total
@@ -872,6 +767,53 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         tau_total, tau_main, tau_eroded, brightest_height, brightest_length, brightest_vel, \
         leading_frag_height, leading_frag_length, leading_frag_vel, leading_frag_dyn_press, \
         mass_total_active, main_mass, main_height, main_length, main_vel, main_dyn_press, wake
+
+
+
+def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm_table=None):
+    """ Perform single body ablation of all fragments using the 4th order Runge-Kutta method.
+
+    Arguments:
+        fragments: [list] A list of Fragment instances.
+        const: [object] Constants instance.
+
+    Keyword arguments:
+        compute_wake: [bool] If True, the wake profile will be computed. False by default.
+        wake_heights_queue: [list] A list of heights at which the wake should be computed. None by default.
+        atm_table: [AtmDensityTableCy object] Atmosphere density table from atmDensityTableCy(), to avoid
+            converting the table on every time step. None by default, in which case it is made from the
+            constants.
+
+    Return:
+        ...
+
+    Note:
+        const.dt is fixed for every fragment, including grains. If a fragment passes a height at which it
+        changes, the step is taken in parts which end at these heights (see splitTimeStep). A small grain
+        deep in the atmosphere whose mass or speed changes within a fraction of a step is integrated in
+        substeps (see ablationStepRK4).
+    """
+
+    # Take the atmosphere density table once, not for every fragment
+    if atm_table is None:
+        atm_table = atmDensityTableCy(const)
+
+    # Take the density polynomial as a contiguous array of its 7 coefficients, used without the table
+    if atm_table is None:
+        dens_co = np.ascontiguousarray(const.dens_co, dtype=np.float64)
+        if len(dens_co) != 7:
+            raise ValueError("The density polynomial needs 7 coefficients, got {:d}".format(len(dens_co)))
+    else:
+        dens_co = np.zeros(7)
+
+    def ablatePart(fragments, dt, time_end, fragmented_entry_ids):
+        """ Ablate all fragments over a part of the time step. """
+
+        return ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wake, \
+            wake_heights_queue, atm_table, dens_co)
+
+
+    return splitTimeStep(ablatePart, fragments, const, atm_table, dens_co)
 
 
 

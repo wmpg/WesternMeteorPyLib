@@ -3,41 +3,44 @@
 
 import os
 import sys
+import types
 import copy
 import argparse
 import time
 import datetime
 import json
 import glob
-import multiprocessing as mp
 import importlib.machinery
 
 import numpy as np
 import scipy.stats
 import scipy.interpolate
-import scipy.optimize
 import scipy.signal
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import matplotlib.lines as mlines
 
 import PyQt5.QtCore
+from PyQt5.QtCore import QTimer
 from PyQt5.QtGui import QFont, QFontDatabase
 from PyQt5.QtWidgets import QApplication, QMainWindow, QMessageBox, QFileDialog
 from PyQt5.uic import loadUi
 
 from wmpl.Formats.Met import loadMet
 from wmpl.Formats.ECSV import loadECSVs
-from wmpl.MetSim.GUITools import MatplotlibPopupWindow
+from wmpl.MetSim.FitWindow import FitWindow, HistoryWindow
+from wmpl.MetSim.GUITools import MatplotlibPopupWindow, printSlotError
 from wmpl.MetSim.MetSimErosion import runSimulation, Constants, zenithAngleAtSimulationBegin, \
     constantsRelativeToGround, loadedConstantsRelativeToGround, usesAtmDensityTable, atmDensityDescription
+from wmpl.MetSim.VisiblePoints import visibleLightCurves, visibleLengths, fitInputRows
 from wmpl.Trajectory.Trajectory import Trajectory, ObservedPoints, PlaneIntersection
 from wmpl.Trajectory.Orbit import calcOrbit, Orbit
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensity, atmDensPoly, getAtmDensityTable, \
     atmDensTable, atmDensityTableInfo, ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX, addAtmosphereArguments, \
     msisModelName, setAtmosphere
 from wmpl.Utils.Math import mergeClosePoints, findClosestPoints, vectMag, vectNorm, lineFunc, meanAngle, \
-    weightedMedian
+    weightedMedian, sphericalToCartesian
+from wmpl.Utils.Misc import precisionText
 from wmpl.Utils.Physics import calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.Plotting import saveImage
@@ -62,6 +65,10 @@ LEGEND_TEXT_SIZE  = 8
 # Fragmentation file
 FRAG_FILE_NAME = "metsim_fragmentation.txt"
 
+# Colors of the fragments made by the fragmentation entries, and the line styles after all colors are used
+FRAGMENT_COLORS = ['#1b9e77', '#d95f02', '#7570b3', '#e7298a', '#66a61e', '#e6ab02', '#a6761d', '#0072b2']
+FRAGMENT_LINE_STYLES = ['solid', 'dashdot', (0, (1, 1))]
+
 # Simulation output file name
 SIM_RESULTS_CSV = "metsim_results.csv"
 
@@ -74,6 +81,41 @@ LAG_TIME_OFFSET_ITERATIONS = 20
 
 # Change of the time offset at which its fit has converged (s)
 LAG_TIME_OFFSET_TOLERANCE = 1e-7
+
+# Opacity of the points of the stations which are not used in the fits
+UNUSED_POINTS_ALPHA = 0.25
+
+# Time between the updates of the state of the runs of the event (s)
+FIT_STATE_INTERVAL = 5.0
+
+# Lines of the result of a fit which was not accepted yet
+FIT_CANDIDATE_STYLE = {'color': 'magenta', 'linewidth': 1.5, 'alpha': 0.8, 'label': "Fit, not accepted"}
+
+# Input parameters of the fragmentation entries
+FRAG_ENTRY_INPUTS = ['frag_type', 'height', 'number', 'mass_percent', 'sigma', 'gamma', 'erosion_coeff', \
+    'grain_mass_min', 'grain_mass_max', 'mass_index', 'upward_only', 'name', 'parent']
+
+# Constants which can be set to another value than a reference constant, by the name of the attribute of the
+#   GUI with the state of the checkbox
+DIFFERENT_VALUES = {
+    'erosion_different_rho': ('erosion_rho_change', 'rho'),
+    'erosion_different_sigma': ('erosion_sigma_change', 'sigma'),
+    'disruption_different_erosion_coeff': ('disruption_erosion_coeff', 'erosion_coeff')
+    }
+
+# Attributes of the GUI which give the simulation, i.e. which are kept and restored with every solution
+STATE_ATTRIBUTES = ['const', 'fragmentation', 'dens_fit_ht_beg', 'dens_fit_ht_end'] + list(DIFFERENT_VALUES)
+
+# Constants which do not change the simulation: its outputs, the wake and the options of the plots
+CONST_NOT_SIMULATED = ['total_time', 'n_active', 'total_fragments', 'disruption_height', 'erosion_beg_vel', \
+    'erosion_beg_mass', 'erosion_beg_dyn_press', 'mass_at_erosion_change', 'energy_per_cs_before_erosion', \
+    'energy_per_mass_before_erosion', 'main_mass_exhaustion_ht', 'main_bottom_ht', 'lag_time_offset', \
+    'fit_lag_time_offset', 'fragmentation_show_individual_lcs', 'fragmentation_file_name', \
+    'atm_density_info', 'wake_heights', 'wake_psf', 'wake_psf_weights', 'wake_extension', \
+    'electron_density_meas_ht', 'electron_density_meas_q']
+
+# Largest difference between the times of the event and of the atmosphere of a saved fit (days)
+SAME_EVENT_TOLERANCE = 60/86400.0
 
 ### ###
 
@@ -119,7 +161,7 @@ class SimulationResults(object):
 
         # Compute the absolute magnitude of individual fragmentation entries, and join them a height of the
         #   leading fragment
-        if self.const.fragmentation_show_individual_lcs:
+        if self.const.fragmentation_on and self.const.fragmentation_show_individual_lcs:
             for frag_entry in self.const.fragmentation_entries:
 
                 # Compute values for the main fragment
@@ -135,6 +177,11 @@ class SimulationResults(object):
                     # Compute the luminosity weighted tau
                     frag_entry.main_tau = np.array(frag_entry.main_tau_over_lum)\
                                             /np.array(frag_entry.main_luminosity)
+
+                    # Convert the motion and the mass of the leading fragment to arrays
+                    for name in ('time', 'motion_time', 'length', 'frag_height', 'vel', 'mass'):
+                        setattr(frag_entry, 'main_' + name + '_data', \
+                            np.array(getattr(frag_entry, 'main_' + name + '_data')))
 
 
                 # Compute values for the grains
@@ -177,6 +224,13 @@ class SimulationResults(object):
                 setattr(self, name + '_length_arr', getattr(self, name + '_length_arr') \
                     + self.v_rotation*self.time_arr)
                 setattr(self, name + '_vel_arr', getattr(self, name + '_vel_arr') + self.v_rotation)
+
+            # Do the same for the fragments of the fragmentation entries
+            for frag_entry in self.const.fragmentation_entries:
+                if len(frag_entry.main_height_data):
+                    frag_entry.main_length_data = frag_entry.main_length_data \
+                        + self.v_rotation*frag_entry.main_motion_time_data
+                    frag_entry.main_vel_data = frag_entry.main_vel_data + self.v_rotation
 
 
     def writeCSV(self, dir_path, file_name):
@@ -233,6 +287,27 @@ class SimulationResults(object):
 
             # Write the data
             np.savetxt(f, out_arr, fmt='%.5e', delimiter=',', newline='\n', header=header, comments="# ")
+
+
+
+class SimulatedSolution(object):
+    def __init__(self, state, changed):
+        """ A solution in the history of the simulations, from which the GUI can restore it.
+
+        Arguments:
+            state: [dict] State of the GUI, see MetSimGUI.simulationState().
+            changed: [str] What was changed since the solution which was simulated before it.
+        """
+
+        self.state = state
+        self.changed = changed
+
+        # Time of the simulation
+        self.time = datetime.datetime.now()
+
+        # RMS of the magnitude and length (m) residuals, number of compared points and of all points
+        self.rms_mag = (np.nan, 0, 0)
+        self.rms_len = (np.nan, 0, 0)
 
 
 
@@ -320,11 +395,14 @@ class ECSVObservations(object):
                 # Store the state vector distance
                 self.state_vect_dist_data[site] = state_vect_dist
 
+                # Compute the time relative to the reference time of the trajectory
+                time_data = np.array(meteor.time_data) + (jdt_ref - self.traj.jdt_ref)*86400
+
                 # Compute the lag
-                self.lag_data[site] = state_vect_dist - lineFunc(meteor.time_data, *self.traj.velocity_fit)
+                self.lag_data[site] = state_vect_dist - lineFunc(time_data, *self.traj.velocity_fit)
 
                 # Store the time, heights, magnitudes
-                self.time_data[site] = np.array(meteor.time_data)
+                self.time_data[site] = time_data
                 self.height_data[site] = np.array(height_data)
                 self.abs_mag_data[site] = np.array(abs_mag_data)
 
@@ -503,7 +581,7 @@ class LightCurveContainer(object):
                     time_data = []
                     height_data = []
                     abs_mag_data = []
-                    current_station = line.strip(station_label).strip().replace(',', '')
+                    current_station = line[len(station_label):].strip().replace(',', '')
 
                     continue
 
@@ -591,11 +669,15 @@ class WakeContainter(object):
 
 class FragmentationEntry(object):
     def __init__(self, frag_type, height, number, mass_percent, sigma, gamma, erosion_coeff, grain_mass_min, \
-        grain_mass_max, mass_index, normalize_units=False, upward_only=None):
+        grain_mass_max, mass_index, normalize_units=False, upward_only=None, name=None, parent=None):
         """ A container for every fragmentation entry. 
 
         normalize_units: [bool] Convert the units of sigma and erosion coeff from s^2 km^-2 to s^2 m^-2,
             and convert the height to meters from km.
+        name: [str] Name of the fragments made by this entry, which the entries with this name as the parent
+            fragment again. None by default.
+        parent: [str] Name of the fragments this entry is applied to, instead of the main fragment. None by
+            default.
         """
 
         norm = 0.0
@@ -690,6 +772,16 @@ class FragmentationEntry(object):
             else:
                 self.mass_index = None
 
+        # Name of the fragments made by this entry
+        self.name = None
+        if (name is not None) and len(str(name).strip()):
+            self.name = str(name).strip()
+
+        # Name of the fragments this entry is applied to, None for the main fragment
+        self.parent = None
+        if (parent is not None) and len(str(parent).strip()):
+            self.parent = str(parent).strip()
+
         ### ###
 
 
@@ -742,6 +834,14 @@ class FragmentationEntry(object):
         # Absolute magnitude (will be computed after the simulation)
         self.main_abs_mag = []
 
+        # Time, length, height, speed and mass of the leading fragment of the entry, at the end of the time
+        #   step or when the fragment ended within it
+        self.main_motion_time_data = []
+        self.main_length_data = []
+        self.main_frag_height_data = []
+        self.main_vel_data = []
+        self.main_mass_data = []
+
         # Luminous efficiency of the main parent divided by luminosity
         self.main_tau_over_lum = []
 
@@ -769,8 +869,30 @@ class FragmentationEntry(object):
 
 
 
-    def toString(self):
-        """ Convert the entry to a string that can be written to a text file. """
+    def copyInputs(self):
+        """ Make a new entry with exactly the same input parameters and without the outputs.
+
+        Return:
+            [FragmentationEntry object] The new entry.
+        """
+
+        return FragmentationEntry(**{key: getattr(self, key, None) for key in FRAG_ENTRY_INPUTS})
+
+
+
+    def toString(self, write_parent=None):
+        """ Convert the entry to a string that can be written to a text file.
+
+        Keyword arguments:
+            write_parent: [bool] Write the columns with the name and the parent. None by default, in which case
+                they are only written if the entry has a name or a parent.
+
+        Return:
+            [str] The line of the fragmentation file.
+        """
+
+        if write_parent is None:
+            write_parent = (self.name is not None) or (self.parent is not None)
 
         line_entries = []
 
@@ -792,12 +914,12 @@ class FragmentationEntry(object):
             line_entries.append(6*" ")
 
         if self.mass_percent is not None:
-            line_entries.append("{:8.3f}".format(self.mass_percent))
+            line_entries.append("{:>8s}".format(precisionText(self.mass_percent, "{:.3f}")))
         else:
             line_entries.append(8*" ")
 
         if self.sigma is not None:
-            line_entries.append("{:14.4f}".format(1e6*self.sigma))
+            line_entries.append("{:>14s}".format(precisionText(1e6*self.sigma, "{:.4f}")))
         else:
             line_entries.append(14*" ")
 
@@ -807,7 +929,7 @@ class FragmentationEntry(object):
             line_entries.append(5*" ")
 
         if self.erosion_coeff is not None:
-            line_entries.append("{:13.4f}".format(1e6*self.erosion_coeff))
+            line_entries.append("{:>13s}".format(precisionText(1e6*self.erosion_coeff, "{:.4f}")))
         else:
             line_entries.append(13*" ")
 
@@ -825,6 +947,19 @@ class FragmentationEntry(object):
             line_entries.append("{:5.2f}".format(self.mass_index))
         else:
             line_entries.append(5*" ")
+
+        # Add the name and the parent
+        if write_parent:
+
+            if self.name is not None:
+                line_entries.append("{:>6s}".format(self.name))
+            else:
+                line_entries.append(6*" ")
+
+            if self.parent is not None:
+                line_entries.append("{:>6s}".format(self.parent))
+            else:
+                line_entries.append(6*" ")
 
 
         # Join the entries to one string
@@ -880,6 +1015,53 @@ class FragmentationEntry(object):
 
 
 
+def fragmentLineInputs(line):
+    """ Take the texts of the inputs of a line of the fragmentation file, without the outputs.
+
+    Arguments:
+        line: [str] Line with a fragmentation entry.
+
+    Return:
+        [list] Texts of the 12 inputs, with the optional name and parent.
+    """
+
+    return ([entry.strip() for entry in line.split("#")[0].split(",")] + ["", ""])[:12]
+
+
+
+def fragmentationFileLines(file_path):
+    """ Read the inputs of the entries in a fragmentation file.
+
+    Arguments:
+        file_path: [str] Path to the fragmentation file.
+
+    Return:
+        [list] Sorted texts of the inputs of all entries, see fragmentLineInputs. Empty if there is no file.
+    """
+
+    if not os.path.isfile(file_path):
+        return []
+
+    with open(file_path) as f:
+        return sorted([fragmentLineInputs(line) for line in f.read().splitlines() \
+            if line.split("#")[0].strip()])
+
+
+
+def fragmentationEntryLines(entries):
+    """ Take the inputs of fragmentation entries as they are written to the fragmentation file.
+
+    Arguments:
+        entries: [list] Fragmentation entries.
+
+    Return:
+        [list] Sorted texts of the inputs of all entries, as given by fragmentationFileLines.
+    """
+
+    return sorted([fragmentLineInputs(frag_entry.toString(write_parent=True)) for frag_entry in entries])
+
+
+
 class FragmentationContainer(object):
     def __init__(self, gui, fragmentation_file_path):
         """ Class which handles fragmentation file I/O. 
@@ -900,15 +1082,10 @@ class FragmentationContainer(object):
     def sortByHeight(self):
         """ Sort the fragmentation entries by height, from highest to lowest. """
 
-        # Sort fragmentations when fireball is going down by decreasing height
-        frags_down = [frag_entry for frag_entry in self.fragmentation_entries if not frag_entry.upward_only]
-        frags_down = sorted(frags_down, key=lambda x: x.height, reverse=True)
+        self.fragmentation_entries = sortedFragmentationEntries(self.fragmentation_entries)
 
-        # Sort fragmentations when fireball is going up by increasing height
-        frags_up = [frag_entry for frag_entry in self.fragmentation_entries if frag_entry.upward_only]
-        frags_up = sorted(frags_up, key=lambda x: x.height)
-
-        self.fragmentation_entries = frags_down + frags_up
+        # Simulate the entries in the same order in which they are written to the file
+        self.gui.const.fragmentation_entries = self.fragmentation_entries
 
 
     def resetAll(self):
@@ -920,7 +1097,13 @@ class FragmentationContainer(object):
 
 
     def loadFromString(self, string):
-        """ Load parameters from a string. """
+        """ Load parameters from a string. An entry whose line was not changed since it was written keeps its
+            exact values, as they are rounded in the line.
+        """
+
+        # Take the lines of the present entries
+        entries_written = [(fragmentLineInputs(frag_entry.toString(write_parent=True)), frag_entry) \
+            for frag_entry in self.fragmentation_entries]
 
         # Reset fragmentation entries and reload
         self.fragmentation_entries = []
@@ -928,7 +1111,7 @@ class FragmentationContainer(object):
         for line in string.split('\n'):
 
             # Skip comment lines
-            if line.startswith("#"):
+            if line.strip().startswith("#"):
                 continue
 
             line = line.replace('\n', '').replace('\r', '')
@@ -941,16 +1124,41 @@ class FragmentationContainer(object):
 
             entries = line.split(',')
 
-            # There need to be exactly 10 entries for every fragmentation
-            if len(entries) != 10:
+            # There need to be 10 entries for every fragmentation, which the name and the parent can follow
+            if len(entries) not in [10, 11, 12]:
                 print("ERROR! Cannot read fragmentation line:")
                 print(line)
                 continue
 
+            # Take the name and the parent if given
+            name, parent = (entries[10:] + [None, None])[:2]
+
             # Create a new fragmentation entry
-            frag_entry = FragmentationEntry(*entries, normalize_units=True)
+            frag_entry = FragmentationEntry(*entries[:10], normalize_units=True, name=name, parent=parent)
+
+            # Take the exact values if the line was not changed, once for every entry with the same line
+            for i, (inputs, entry_written) in enumerate(entries_written):
+                if inputs == fragmentLineInputs(line):
+                    frag_entry = entry_written.copyInputs()
+                    del entries_written[i]
+                    break
+
+            # An A entry changes all fragments, so it cannot be applied only to the fragments of a parent
+            if (frag_entry.frag_type == "A") and (frag_entry.parent is not None):
+                print("ERROR! An A entry changes all fragments and cannot have a parent, so it is skipped:")
+                print(line)
+                continue
 
             self.fragmentation_entries.append(frag_entry)
+
+        # An entry with a parent is applied to the fragments of the F or EF entry of that name
+        names = [frag_entry.name for frag_entry in self.fragmentation_entries \
+            if frag_entry.frag_type in ("F", "EF")]
+        for frag_entry in self.fragmentation_entries:
+            if (frag_entry.parent is not None) and (frag_entry.parent not in names):
+                print("WARNING! No F or EF entry has the name {:s}, the parent of this entry, which is not "\
+                    "applied:".format(frag_entry.parent))
+                print(frag_entry.toString())
 
 
         # Set the fragmentation entries to constants
@@ -972,6 +1180,11 @@ class FragmentationContainer(object):
     def toString(self):
         """ Convert the container to a string. """
 
+        # The columns with the name and the parent are only written if they are used, as versions of WMPL
+        #   without them cannot read such files
+        write_parent = any([(frag_entry.name is not None) or (frag_entry.parent is not None) \
+            for frag_entry in self.fragmentation_entries])
+
         # Write the header
         out_str  = ""
         out_str += """# MetSim fragmentation file.
@@ -980,24 +1193,42 @@ class FragmentationContainer(object):
 #   - *INIT - Initial parameters taken from the GUI. Ready only, cannot be set in this file.
 #   - M    - Main fragment - parameter change.
 #           - REQUIRED: Height.
-#           - Possible: Ablation coeff, Erosion coeff, Grain masses, Mass index.
+#           - Possible: Ablation coeff, Gamma, Erosion coeff, Grain masses, Mass index, Parent.
 #   - A    - All fragments - parameter change.
 #           - REQUIRED: Height.
 #           - Possible: Ablation coeff, Gamma.
 #   - F    - New single-body fragment.
 #           - REQUIRED: Height, Number, Mass (%).
-#           - Possible: Ablation coeff.
+#           - Possible: Ablation coeff, Gamma, Name, Parent.
 #   - EF   - New eroding fragment. A mass index of 2.0 will be assumed if not given.
 #           - REQUIRED: Height, Number, Mass (%), Erosion coeff, Grain masses.
-#           - Possible: Ablation coeff, Mass index.
+#           - Possible: Ablation coeff, Gamma, Mass index, Name, Parent.
 #   - D    - Dust release. Only the grain mass range needs to be specified. A mass index of 2.0 will be assumed if not given.
 #           - REQUIRED: Height, Mass (%), Grain MIN mass, Grain MAX mass.
-#           - Possible: Mass index.
+#           - Possible: Gamma, Mass index, Parent.
 # 
 # If the character "U" is added before the height (e.g. U92.500), the fragmentation will only be applied when the object is going up.
 # This feature is useful for modelling Earth grazers.
 #
-#                             INPUTS (leave unchanged fields empty)                                      #        OUTPUTS  (do not fill in!)                                  #
+# The fragments made by an F or EF entry with a Name are fragmented again by the entries with that name as the Parent.
+# Such an entry is applied to each of these fragments when it passes the height of the entry, and its Mass (%) is
+# of that fragment. The outputs of such an entry are those of one of these fragments.
+# The Name and the Parent are two optional columns after the Mass index, separated by commas. Older versions of WMPL
+# cannot read files with these columns.
+#
+"""
+
+        # Write the header of the table
+        if write_parent:
+            out_str += """#                             INPUTS (leave unchanged fields empty)                                                      #        OUTPUTS  (do not fill in!)                                  #
+# ---------------------------------------------------------------------------------------------------------------------- # ------------------------------------------------------------------ #
+# Type, Height (km), Number, Mass (%), Ablation coeff, Gamma, Erosion coeff, Grain MIN, Grain MAX, Mass , Name  , Parent #  Time (s),  Dyn press, Velocity, Parent mass, Mass (kg), Final mass #
+#     ,            ,       ,         , (s^2 km^-2)   ,      , (s^2 km^-2)  , mass (kg), mass (kg), index,       ,        #          ,  (kPa)   , (km/s)  , (kg)       ,          , (kg)       #
+#-----,------------,-------,---------,---------------,------,--------------,----------,----------,------,-------,--------#----------,----------,---------,------------,----------,----------- #
+"""
+
+        else:
+            out_str += """#                             INPUTS (leave unchanged fields empty)                                      #        OUTPUTS  (do not fill in!)                                  #
 # ------------------------------------------------------------------------------------------------------ # ------------------------------------------------------------------ #
 # Type, Height (km), Number, Mass (%), Ablation coeff, Gamma, Erosion coeff, Grain MIN, Grain MAX, Mass  #  Time (s),  Dyn press, Velocity, Parent mass, Mass (kg), Final mass #
 #     ,            ,       ,         , (s^2 km^-2)   ,      , (s^2 km^-2)  , mass (kg), mass (kg), index #          ,  (kPa)   , (km/s)  , (kg)       ,          , (kg)       #
@@ -1045,7 +1276,7 @@ class FragmentationContainer(object):
 
         # Write fragmentation entries
         for frag_entry in frag_entry_list:
-            out_str += frag_entry.toString() + "\n"
+            out_str += frag_entry.toString(write_parent=write_parent) + "\n"
 
 
         return out_str
@@ -1164,198 +1395,6 @@ class FragmentationContainer(object):
 
 
 
-class MinimizationParameterNormalization(object):
-    def __init__(self, params):
-        """ Normalize the fit parameters so that they are approx in the 0 to 1 range.
-
-            The normalization can be done by giving the fit bounds, in which case all parameters will be
-            normalized to the 0 to 1 range. Or, a fixed value can be given for every parameter which should
-            bring it approx to the 0 to 1 range.
-
-        Arguments:
-            params: [list] A list of fit parameters.
-
-
-        """
-
-        self.params = params
-
-        self.normalization_method = None
-        self.bounds = None
-        self.scaling_list = None
-
-
-
-    def normalizeBounds(self, bounds):
-        """ Normalize the parameters given the fit bounds. 
-        
-        Arguments:
-            bounds: [list] A list of bounds for every parameter.
-
-        Return:
-            params_normed: [list] A list of normalized parameters.
-            bounds_normed: [list] A list of normalized boundaries to the [0, 1] range.
-        """
-
-        self.normalization_method = 'bounds'
-        self.bounds = bounds
-
-        # Normalize every parameter
-        params_normed = []
-        bounds_normed = []
-        for p, bound in zip(self.params, self.bounds):
-
-            bound_min, bound_max = bound
-
-            # Normalize the parameter to [0, 1] range
-            p_normed = (p - bound_min)/(bound_max - bound_min)
-
-            params_normed.append(p_normed)
-
-            bounds_normed.append([0, 1])
-
-
-        return params_normed, bounds_normed
-
-
-
-    def normalizeScaling(self, scaling_list, bounds=None):
-        """ Normalize the parameters by specifying a scale for every parameter. 
-    
-        Arguments:
-            scaling_list: [list] A list of values used for scaling each parameter to approx the 0 to 1 range
-                using multiplication.
-
-        Keyword arguments:
-            bounds: [list] A list of bounds which will be scaled. None by default.
-
-
-        Return;
-            if bounds is None:
-                params_normed: [list] A list of scaled parameters.
-            else:
-                params_normed: [list] A list of scaled parameters.
-                bounds_normed: [list] A list of scaled boundaries.
-        """
-
-        self.normalization_method = 'scaling'
-        self.scaling_list = scaling_list
-        self.bounds = bounds
-
-        params_normed = []
-        bounds_normed = []
-
-        for i, (p, scale) in enumerate(zip(self.params, self.scaling_list)):
-
-            # Scale the parameter
-            p_normed = p*scale
-
-            params_normed.append(p_normed)
-
-            # Scale the bounds, if given
-            if bounds is not None:
-                bound = bounds[i]
-                bound_normed = [b*scale for b in bound]
-                bounds_normed.append(bound_normed)
-
-        
-        if bounds is None:
-            return params_normed
-
-        else:
-            return params_normed, bounds_normed
-
-
-
-    def denormalize(self, params_normed):
-        """ Denormalize the given normalized parameters. 
-        
-        Arguments:
-            params_normed: [list] A list of normalized parameters.
-
-        Return:
-            params: [list] A list of denormalized parameters.
-        """
-
-        # Denormalize using bounds
-        if self.normalization_method == 'bounds':
-
-            if self.bounds is None:
-                raise ValueError("Boundaries for parameter denormalization not specified!")
-
-
-            params = []
-
-            for p_normed, bound in zip(params_normed, self.bounds):
-
-                bound_min, bound_max = bound
-
-                # Denormalize the parameter to original bounds
-                p = p_normed*(bound_max - bound_min) + bound_min
-
-                params.append(p)
-
-
-        # Denormalize using scaling
-        elif self.normalization_method == 'scaling':
-
-            if self.scaling_list is None:
-                raise ValueError("Scaling list for parameter denormalization not specified!")
-
-            params = []
-
-            for p_normed, scale in zip(params_normed, self.scaling_list):
-
-                p = p_normed/scale
-
-                params.append(p)
-
-
-        return params
-
-
-
-
-def extractConstantParams(const_original, params, param_string, mini_norm_handle):
-    """ Assign parameters to a Constants object given an array of parameters. """
-
-    # Create a copy of fit parameters
-    const = copy.deepcopy(const_original)
-
-
-    ### Extract fit parameters ###
-
-
-    # Denormalize the fit parameters from the [0, 1] range
-    params = mini_norm_handle.denormalize(params)
-
-    # Read meteoroid properties
-    param_index = 4
-    const.m_init, const.v_init, const.rho, const.sigma = params[:param_index]
-
-    # Read erosion parameters if the erosion is on
-    if 'e' in param_string:
-        const.erosion_height_start, const.erosion_coeff, const.erosion_height_change, \
-            const.erosion_coeff_change, const.erosion_mass_index, const.erosion_mass_min, \
-            const.erosion_mass_max = params[param_index:param_index + 7]
-
-        param_index += 7
-
-
-    # Read distuption parameters if the disruption is on
-    if 'd' in param_string:
-        const.compressive_strength, const.disruption_erosion_coeff, const.disruption_mass_index, \
-            const.disruption_mass_min_ratio, const.disruption_mass_max_ratio, \
-            const.disruption_mass_grain_ratio = params[param_index:param_index + 6]
-
-        param_index += 6
-
-    ### ###
-    
-    return const
-
-
-
 def lagTimeOffsetMax(time_data_list):
     """ Largest time offset of the simulation from the first observed point, a few intervals between the
         observed points. The offset takes up the along-track error of the first point and of the time zero,
@@ -1470,6 +1509,31 @@ def fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, time_data, len_d
 
 
 
+def simulationFromHeight(sr, height):
+    """ Take the simulated motion of the leading fragment from the height at which the observed lengths are
+        zero.
+
+    Arguments:
+        sr: [SimulationResults object] Simulation results.
+        height: [float] Height at which the lengths and the times are zero (m).
+
+    Return:
+        (heights, times, lengths, velocities): [tuple of ndarrays] The simulation below the height (m, s, m,
+            m/s).
+    """
+
+    # Find the simulated length and time at the height
+    len_beg, time_beg = [scipy.interpolate.interp1d(sr.leading_frag_height_arr, values, bounds_error=False, \
+        fill_value='extrapolate')(height) for values in (sr.leading_frag_length_arr, sr.time_arr)]
+
+    lengths = sr.leading_frag_length_arr - len_beg
+    below = lengths > 0
+
+    return sr.leading_frag_height_arr[below], (sr.time_arr - time_beg)[below], lengths[below], \
+        sr.leading_frag_vel_arr[below]
+
+
+
 def nanFunction(x):
     """ Return NaN for every value, used in place of the simulated length or height when the simulation
         stops before it reaches the first observed point.
@@ -1485,192 +1549,160 @@ def nanFunction(x):
 
 
 
-def lagWeights(height_data, lag_weights, lag_weight_ht_change):
-    """ Weights of the lag residuals of the automated fit, which change at the given height.
+def fragmentPlotStyles(frag_entries):
+    """ Choose the color, the line style and the label of the fragments made by every F and EF entry, and give
+        the dust and the grains of the other entries the color of the fragments they are released from.
 
     Arguments:
-        height_data: [ndarray] Heights of the points (m).
-        lag_weights: [list] Weights of the points above and below the change height.
-        lag_weight_ht_change: [float] Height at which the weight changes (m).
+        frag_entries: [list] FragmentationEntry objects.
 
     Return:
-        [ndarray] Weights of the points.
+        [list] A tuple of the color, the line style and the label for every entry. The color of an entry of
+            the main fragment which does not make F or EF fragments is None. The label is the name of the
+            fragments, or the type and the number of the entry among the entries of its type if there is no
+            name, and None if the entry makes no fragments.
     """
 
-    return np.where(np.asarray(height_data) > lag_weight_ht_change, lag_weights[0], lag_weights[1])
+    styles = []
+    n_fragments = 0
+    n_type = {'F': 0, 'EF': 0}
+
+    # Choose the styles of the fragments
+    for frag_entry in frag_entries:
+
+        if frag_entry.frag_type not in n_type:
+            styles.append((None, None, None))
+            continue
+
+        n_type[frag_entry.frag_type] += 1
+
+        label = getattr(frag_entry, 'name', None)
+        if label is None:
+            label = "{:s}{:d}".format(frag_entry.frag_type, n_type[frag_entry.frag_type])
+
+        # Change the line style after all colors are used
+        style_index = (n_fragments//len(FRAGMENT_COLORS))%len(FRAGMENT_LINE_STYLES)
+        styles.append((FRAGMENT_COLORS[n_fragments%len(FRAGMENT_COLORS)], FRAGMENT_LINE_STYLES[style_index], \
+            label))
+
+        n_fragments += 1
+
+
+    # Take the color of the parent for the entries which are applied to fragments and do not make new ones
+    for i, frag_entry in enumerate(frag_entries):
+
+        parent = getattr(frag_entry, 'parent', None)
+
+        if (styles[i][2] is None) and (parent is not None):
+            for frag_entry_parent, style in zip(frag_entries, styles):
+                if (style[2] is not None) and (getattr(frag_entry_parent, 'name', None) == parent):
+                    styles[i] = (style[0], None, None)
+                    break
+
+
+    return styles
 
 
 
-def fitResiduals(params, fit_input_data, param_string, const_original, traj, mini_norm_handle, 
-    mag_weight=10.0, lag_weights=None, lag_weight_ht_change=0.0, verbose=True, gui_handle=None, \
-    fit_time_offset=True):
-    """ Compute the fit residual. The magnitudes are compared at the observed heights, and the lengths at
-        the observed times, with the simulation passing the height of the first observed point at the time
-        offset fitted to all lengths (see fitLagTimeOffset).
+def plotFragments(ax, frag_entries, dataFunc, label=True):
+    """ Plot a line for the fragments of every F and EF entry, and write the label of the fragments at the end
+        of the line. The limits of the plot are not changed.
 
     Arguments:
-        params: [ndarray] Normalized fit parameters.
-        fit_input_data: [ndarray] One row per point with the height (m), the absolute magnitude, the
-            relative time (s) and the length, i.e. the distance from the state vector (m). The magnitude or
-            the length is NaN if it was not measured.
-        param_string: [str] Groups of fitted parameters, see extractConstantParams.
-        const_original: [Constants object] Constants which are not fitted.
-        traj: [Trajectory object] Trajectory solution.
-        mini_norm_handle: [MinimizationParameterNormalization object] Normalization of the parameters.
+        ax: [Axis object] Plot with the limits already set.
+        frag_entries: [list] FragmentationEntry objects from the simulation results.
+        dataFunc: [function] Returns arrays of X and Y values for the given entry.
 
     Keyword arguments:
-        mag_weight: [float] Weight of the magnitude residuals. 10.0 by default.
-        lag_weights: [list] Weights of the lag residuals above and below lag_weight_ht_change. None by
-            default, in which case both are 1.
-        lag_weight_ht_change: [float] Height at which the lag weight changes (m). 0 by default.
-        verbose: [bool] Print the parameters and the residual, and show the fit in the GUI. True by default.
-        gui_handle: [MetSimGUI object] GUI in which the fit is shown. None by default.
-        fit_time_offset: [bool] Fit the time at which the simulation passes the height of the first point,
-            instead of fixing it to 0. True by default.
-
-    Return:
-        total_residual: [float] Sum of the mean weighted magnitude and lag residuals.
+        label: [bool] Write the labels. True by default.
     """
 
-    if verbose:
-        print()
-        print('Params:')
-        # print(params)
-        print(mini_norm_handle.denormalize(params))
+    x_lim, y_lim = ax.get_xlim(), ax.get_ylim()
 
+    for frag_entry, (color, line_style, frag_label) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
 
-    if lag_weights is None:
-        lag_weights = [1.0, 1.0]
+        # Skip the entries which made no fragments
+        if (frag_label is None) or (not len(frag_entry.main_height_data)):
+            continue
 
+        x, y = dataFunc(frag_entry)
+        ax.plot(x, y, color=color, linestyle=line_style, linewidth=1, alpha=0.8)
 
-    # Assign fit parameters to a constants object
-    const = extractConstantParams(const_original, params, param_string, mini_norm_handle)
+        # Write the label at the last point inside the plot
+        inside = (x > min(x_lim)) & (x < max(x_lim)) & (y > min(y_lim)) & (y < max(y_lim))
+        if label and np.any(inside):
+            index = np.where(inside)[0][-1]
+            ax.text(x[index], y[index], frag_label, color=color, size=LEGEND_TEXT_SIZE, va='top', \
+                clip_on=True)
 
-
-    # Run the simulation
-    frag_main, results_list, wake_results = runSimulation(const, compute_wake=False)
-
-    # Store simulation results
-    sr = SimulationResults(const, frag_main, results_list, wake_results)
-
-
-    ### Compute the residuals ###
-
-    # Count the length and magnitude points with a measurement
-    mag_point_count = max(np.sum(~np.isnan(fit_input_data[:, 1])), 1)
-    lag_point_count = max(np.sum(~np.isnan(fit_input_data[:, 3])), 1)
-
-    # Interpolate simulated magnitude
-    mag_sim_interpol = scipy.interpolate.interp1d(sr.brightest_height_arr, sr.abs_magnitude, \
-        bounds_error=False, fill_value=10)
-
-
-    # Find the simulated length and time of the leading fragment at the height of the first point
-    begin_length_sim = scipy.interpolate.interp1d(sr.leading_frag_height_arr, sr.leading_frag_length_arr, \
-        bounds_error=False, fill_value='extrapolate')(traj.rbeg_ele)
-    begin_time_sim = scipy.interpolate.interp1d(sr.leading_frag_height_arr, sr.time_arr, \
-        bounds_error=False, fill_value='extrapolate')(traj.rbeg_ele)
-
-    # Set the simulated length and time at the first point to zero
-    norm_sim_len = sr.leading_frag_length_arr - begin_length_sim
-    norm_sim_time = (sr.time_arr - begin_time_sim)[norm_sim_len > 0]
-    norm_sim_vel = sr.leading_frag_vel_arr[norm_sim_len > 0]
-    norm_sim_len = norm_sim_len[norm_sim_len > 0]
-
-    # Compute the weights of the lag residuals
-    lag_weight_data = lagWeights(fit_input_data[:, 0], lag_weights, lag_weight_ht_change)
-
-    # Fit the time at which the simulation passes the height of the first point
-    time_offset = 0.0
-    if fit_time_offset:
-        time_offset_max = lagTimeOffsetMax([obs.time_data[obs.ignore_list == 0] \
-            for obs in traj.observations])
-        time_offset = fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, fit_input_data[:, 2], \
-            fit_input_data[:, 3], weights=lag_weight_data, time_offset_max=time_offset_max)
-
-    # Interpolate the simulated length by the observed time, unless the simulation stops before it reaches the
-    #   first point, in which case the length residuals get the penalty below
-    if len(norm_sim_time) >= 2:
-        len_sim_interpol = scipy.interpolate.interp1d(norm_sim_time + time_offset, norm_sim_len, \
-            bounds_error=False, fill_value='extrapolate')
-
-    else:
-        len_sim_interpol = nanFunction
-
-
-    # Go through every height point and compute the residual contribution
-    total_mag_residual = 0
-    total_lag_residual = 0
-    for entry, lag_weight in zip(fit_input_data, lag_weight_data):
-
-        height, mag, time_rel, length = entry
-
-
-        # Find the corresponding magnitude from the simulation to the observation
-        mag_sim = mag_sim_interpol(height)
-
-
-        # # Compute the magnitude residual 
-        # mag_res = 0
-        # if not np.isnan(mag):
-        #     mag_res = abs((mag - mag_sim)*mag_weight)
-
-        # if np.isnan(mag_res):
-        #     mag_res = 10.0
-
-        # Compute the magnitude residual in linear luminosity units, for the points with a magnitude
-        mag_res = 0
-        if not np.isnan(mag):
-            lum_obs = const.P_0m*10**(-0.4*mag)
-            lum_sim = const.P_0m*10**(-0.4*mag_sim)
-
-            mag_res = mag_weight*(lum_obs - lum_sim)**2
-
-            if np.isnan(mag_res):
-                mag_res = 1e6**2
-
-
-        # Compute the length residual, which is equal to the lag residual as the observed and the simulated
-        #   lag are computed with the same velocity
-        lag_res = 0
-        if not np.isnan(length):
-            lag_res = lag_weight*(length - len_sim_interpol(time_rel))**2
-
-        # Penalize a length without a simulated value, unless the lengths are not fitted
-        if np.isnan(lag_res):
-            lag_res = lag_weight*10000**2
-
-
-        total_mag_residual += mag_res
-        total_lag_residual += lag_res
-
-    total_residual = total_mag_residual/mag_point_count + total_lag_residual/lag_point_count
-
-
-    # If the total residual is zero, make it very high
-    if total_residual == 0:
-        total_residual = 1e8
-
-
-    if verbose:
-        print('Total residual:', total_residual)
-
-        if gui_handle is not None:
-
-            # Plot the results of the current fit
-            gui_handle.simulation_results = sr
-            gui_handle.const = const
-            gui_handle.showCurrentResults()
-            gui_handle.repaint()
-
-
-    return total_residual
+    ax.set_xlim(x_lim)
+    ax.set_ylim(y_lim)
 
 
 
-# Modify the residuals function so that it takes a list of arguments
-def fitResidualsListArguments(params, *args, **kwargs):
-    return [fitResiduals(param_line, *args, **kwargs) for param_line in params]
+def plotFragmentGrains(ax, frag_entries, dataFunc):
+    """ Plot a dashed line for the grains of every fragmentation entry, in the color of the fragments they are
+        released from. The grains released from the main fragment are red. The limits of the plot are not
+        changed.
+
+    Arguments:
+        ax: [Axis object] Plot with the limits already set.
+        frag_entries: [list] FragmentationEntry objects from the simulation results.
+        dataFunc: [function] Returns arrays of X and Y values for the given entry.
+    """
+
+    x_lim, y_lim = ax.get_xlim(), ax.get_ylim()
+
+    for frag_entry, (color, _, _) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
+
+        if len(frag_entry.grains_height_data):
+            x, y = dataFunc(frag_entry)
+            ax.plot(x, y, color='red' if color is None else color, linestyle='dashed', linewidth=1, alpha=0.5)
+
+    ax.set_xlim(x_lim)
+    ax.set_ylim(y_lim)
+
+
+
+def plotLuminousEfficiency(ax, sr, ht_min, ht_max):
+    """ Plot the luminous efficiency of the simulation against height, of all light and separately of the main
+        fragment, the grains and the fragmentation entries.
+
+    Arguments:
+        ax: [Axis object] Plot.
+        sr: [SimulationResults object] Simulation results.
+        ht_min: [float] Lower limit of the plot (km).
+        ht_max: [float] Upper limit of the plot (km).
+    """
+
+    heights = sr.leading_frag_height_arr/1000
+
+    # Leave out the parts without light, where the efficiency is zero
+    tau_total, tau_main, tau_eroded = [np.where(tau > 0, 100*tau, np.nan) \
+        for tau in (sr.tau_total_arr, sr.tau_main_arr, sr.tau_eroded_arr)]
+
+    # Plot the efficiency of all light, weighted by the luminosity
+    ax.plot(tau_total, heights, color='k', alpha=0.5, label="Total")
+
+    # Plot the efficiency of the main fragment
+    ax.plot(tau_main, heights, color='blue', linestyle='solid', linewidth=1, alpha=0.5, label="Main")
+
+    # Plot the efficiency of the eroded and disrupted fragments, if there are any
+    if np.any(np.isfinite(tau_eroded)):
+        ax.plot(tau_eroded, heights, color='purple', linestyle='dashed', linewidth=1, alpha=0.5, \
+            label="Erosion")
+
+    ax.legend()
+
+    ax.set_ylabel("Height (km)")
+    ax.set_xlabel("Luminous efficiency (%)")
+    ax.set_ylim([ht_min, ht_max])
+
+    # Plot the luminous efficiencies of the fragments and the grains of every fragmentation entry
+    plotFragmentGrains(ax, sr.const.fragmentation_entries, \
+        lambda frag_entry: (100*frag_entry.grains_tau, frag_entry.grains_height_data/1000))
+    plotFragments(ax, sr.const.fragmentation_entries, \
+        lambda frag_entry: (100*frag_entry.main_tau, frag_entry.main_height_data/1000))
 
 
 
@@ -1780,13 +1812,209 @@ def saveConstants(const, dir_path, file_name):
         json.dump(const, f, default=lambda o: o.__dict__, indent=4)
 
 
+
+def sortedFragmentationEntries(entries):
+    """ Sort the fragmentation entries in the order in which the meteoroid passes them.
+
+    Arguments:
+        entries: [list] Fragmentation entries.
+
+    Return:
+        [list] The same entries, first the ones for the way down from the highest to the lowest, and then the
+            ones for the way up from the lowest to the highest.
+    """
+
+    # Sort fragmentations when fireball is going down by decreasing height
+    frags_down = [frag_entry for frag_entry in entries if not frag_entry.upward_only]
+    frags_down = sorted(frags_down, key=lambda x: x.height, reverse=True)
+
+    # Sort fragmentations when fireball is going up by increasing height
+    frags_up = [frag_entry for frag_entry in entries if frag_entry.upward_only]
+    frags_up = sorted(frags_up, key=lambda x: x.height)
+
+    return frags_down + frags_up
+
+
+
+def copyConstants(const):
+    """ Copy the constants without the fragments and the outputs of the fragmentation entries.
+
+    Arguments:
+        const: [Constants object] The constants to copy.
+
+    Return:
+        [Constants object] Independent copy, with which the simulation gives the same result.
+    """
+
+    const = copy.copy(const)
+    const.fragmentation_entries = [frag_entry.copyInputs() for frag_entry in const.fragmentation_entries]
+
+    return copy.deepcopy(const)
+
+
+
+def changedConstants(const, const_ref):
+    """ Find the constants which change the simulation and are different.
+
+    Arguments:
+        const: [Constants object] The constants to compare.
+        const_ref: [Constants object] The constants to compare them to.
+
+    Return:
+        [list] Names of the constants which differ.
+    """
+
+    names_skipped = list(CONST_NOT_SIMULATED)
+
+    # The polynomial is not used with the density table
+    if usesAtmDensityTable(const) and usesAtmDensityTable(const_ref):
+        names_skipped.append('dens_co')
+
+    # Skip the values which are the same as their reference value in both, as only that one was changed
+    for name, name_ref in DIFFERENT_VALUES.values():
+        if all([getattr(values, name) == getattr(values, name_ref) for values in (const, const_ref)]):
+            names_skipped.append(name)
+
+    changed = []
+    for name in vars(const):
+
+        if name in names_skipped:
+            continue
+
+        values = [getattr(const, name), getattr(const_ref, name, None)]
+
+        # Compare the inputs of the fragmentation entries
+        if name == 'fragmentation_entries':
+            values = [[[getattr(frag_entry, key) for key in FRAG_ENTRY_INPUTS] for frag_entry in entries] \
+                for entries in values]
+            different = values[0] != values[1]
+
+        else:
+            different = not np.array_equal(*values)
+
+        if different:
+            changed.append(name)
+
+
+    return changed
+
+
+
+def setEventAtmosphere(const, traj, keep_polynomial=False):
+    """ Calculate the atmosphere density of an event down to the bottom observed height, limited to 14 km, and
+        set it in the constants.
+
+    Arguments:
+        const: [Constants object] Constants, changed in place.
+        traj: [Trajectory object] Trajectory of the event.
+
+    Keyword arguments:
+        keep_polynomial: [bool] Keep the density polynomial if the constants use it. False by default.
+
+    Return:
+        (dens_fit_ht_beg, dens_fit_ht_end, atm_info):
+            - dens_fit_ht_beg: [float] Highest height of the fit of the density polynomial (m).
+            - dens_fit_ht_end: [float] Lowest height of the fit of the density polynomial (m).
+            - atm_info: [dict] Model and inputs of the density table, see atmDensityTableInfo().
+    """
+
+    # Determine the height range for fitting the density
+    dens_fit_ht_beg = const.h_init
+    dens_fit_ht_end = max(traj.rend_ele - 5000, 14000)
+
+    # Take mean meteor lat/lon as reference for the atmosphere model
+    lat_mean = np.mean([traj.rbeg_lat, traj.rend_lat])
+    lon_mean = meanAngle([traj.rbeg_lon, traj.rend_lon])
+
+    dens_co = fitAtmPoly(lat_mean, lon_mean, dens_fit_ht_end, dens_fit_ht_beg, traj.jdt_ref)
+
+    # Tabulate the density over the whole simulation, also above the beginning and below the end
+    ht_max = max(ATM_TABLE_HT_MAX, dens_fit_ht_beg)
+    const.atm_table_ht, const.atm_table_log10_rho = getAtmDensityTable(lat_mean, lon_mean, ATM_TABLE_HT_MIN, \
+        ht_max, traj.jdt_ref)
+    atm_info = atmDensityTableInfo(lat_mean, lon_mean, traj.jdt_ref, height_max=ht_max)
+    const.atm_density_info = atm_info
+
+    if keep_polynomial and (const.atm_density_model == 'polynomial'):
+
+        const.dens_co = np.array(const.dens_co)
+        const.atm_density_info = None
+        print("Using the atmosphere density polynomial saved in the constants file, give --refitatm to " \
+            "refit it from the MSIS model.")
+
+    else:
+        const.dens_co = dens_co
+
+        print("Atmospheric mass density fit for the range of heights: {:.2f} - {:.2f} km".format( \
+            dens_fit_ht_end/1000, dens_fit_ht_beg/1000))
+
+    # Print the atmosphere the simulation uses
+    print(atmDensityDescription(const))
+
+    return dens_fit_ht_beg, dens_fit_ht_end, atm_info
+
+
+
+def savedFitWarnings(const, atm_info_event):
+    """ Describe why a saved fit may not belong to the given trajectory or may give another simulation.
+
+    Arguments:
+        const: [Constants object] Constants loaded with loadConstants().
+        atm_info_event: [dict] Inputs of the atmosphere model for this event, see atmDensityTableInfo().
+
+    Return:
+        [list] Texts, empty if the fit was made for this event with the same atmosphere.
+    """
+
+    warnings = []
+
+    # Compare the event with the time of the atmosphere, as the event itself is not saved
+    atm_info = const.atm_density_info
+    if atm_info is None:
+        warnings.append("The file does not say for which event the fit was made.")
+
+    elif abs(atm_info['jd'] - atm_info_event['jd']) > SAME_EVENT_TOLERANCE:
+        warnings.append("The fit is probably of another event, as its atmosphere is of {:s} UTC and the one " \
+            "used now is of {:s} UTC. The speed, the zenith angle, the heights and all other parameters " \
+            "are taken from the file, but the atmosphere and the rotation of the Earth are of this " \
+            "event.".format(*[jd2Date(info['jd'], dt_obj=True).strftime("%Y-%m-%d %H:%M:%S") for info \
+            in (atm_info, atm_info_event)]))
+
+    # The activity can differ for the same event, as it is predicted at first and then measured
+    elif not np.allclose(*[[info.get(name, np.nan) for name in ('f107', 'f107a', 'ap')] for info in \
+        (atm_info, atm_info_event)]):
+
+        warnings.append("The fit was made with another solar and geomagnetic activity ({:s}) than the one " \
+            "used now ({:s}).".format(*["F10.7 = {:.1f}, Ap = {:.1f}, {:s}".format(info.get('f107', np.nan), \
+            info.get('ap', np.nan), str(info.get('space_weather'))) for info in (atm_info, atm_info_event)]))
+
+    # Compare the settings with which the simulation was made
+    if const.atm_density_model == 'polynomial':
+        warnings.append("The fit was made with the old polynomial of the air density. It is taken from the " \
+            "file, unless the GUI was started with --refitatm.")
+
+    elif (atm_info is not None) and (atm_info['model'] != atm_info_event['model']):
+        warnings.append("The fit was made with the {:s} atmosphere, but {:s} is used now.".format( \
+            atm_info['model'], atm_info_event['model']))
+
+    if not hasattr(const, 'v_rotation'):
+        warnings.append("The speed and the zenith angle in the file include the rotation of the Earth, and " \
+            "are converted to be relative to the ground.")
+
+
+    return warnings
+
+
+
 def loadUSGInputFile(dir_path, usg_file):
     """ Load the USG input file into a trajectory. """
 
 
-    # Load the file data
+    # Load the file data into a new module, so that nothing is left from a file loaded before
     loader = importlib.machinery.SourceFileLoader('data', os.path.join(dir_path, usg_file))
-    data = loader.load_module()
+    data = types.ModuleType('data')
+    data.__file__ = loader.path
+    loader.exec_module(data)
 
     # Convert time from string to datetime
     try:
@@ -2002,6 +2230,40 @@ def loadUSGInputFile(dir_path, usg_file):
     return data, traj
 
 
+def wakeFrameTime(obs, azim, elev):
+    """ Compute the time of a video frame from the direction of the meteor in it, as the wake files only have
+        the number of the frame.
+
+    Arguments:
+        obs: [ObservedPoints object] Observations of the meteor from the same site.
+        azim: [float] Azimuth of the leading fragment, +E of due N (radians).
+        elev: [float] Elevation of the leading fragment (radians).
+
+    Return:
+        [float] Time relative to the reference time of the trajectory (s).
+    """
+
+    time_data = np.array(obs.time_data)
+    points = np.array(sphericalToCartesian(1.0, np.pi/2 - np.array(obs.elev_data), np.array(obs.azim_data))).T
+    frame = np.array(sphericalToCartesian(1.0, np.pi/2 - elev, azim))
+
+    # Project the directions on the line from the first to the last point
+    track = points[np.argmax(time_data)] - points[np.argmin(time_data)]
+    order = np.argsort(points.dot(track))
+    position, time_sorted = points.dot(track)[order], time_data[order]
+    frame_position = frame.dot(track)
+
+    # Continue with the mean speed of the closest points if the frame is before the first or after the last one
+    for ends, outside in ((slice(None, 5), frame_position < position[0]), \
+        (slice(-5, None), frame_position > position[-1])):
+
+        if outside and (np.ptp(position[ends]) > 0):
+            return np.polyfit(position[ends] - frame_position, time_sorted[ends], 1)[1]
+
+    return np.interp(frame_position, position, time_sorted)
+
+
+
 def loadWakeFile(traj, file_path):
     """ Load a mirfit wake "wid" file. 
     
@@ -2027,6 +2289,18 @@ def loadWakeFile(traj, file_path):
     lat_dict = {obs.station_id:obs.lat for obs in traj.observations}
     lon_dict = {obs.station_id:obs.lon for obs in traj.observations}
     ele_dict = {obs.station_id:obs.ele for obs in traj.observations}
+
+    # Read the direction of the leading fragment, and compute the time of the frame from it
+    jd = traj.jdt_ref
+    with open(file_path) as f:
+        for line in f:
+            values = line.split()
+            if len(values) and (values[0] == '0'):
+                th, phi = float(values[1]), float(values[2])
+
+                if not np.any(np.isnan([th, phi])):
+                    obs = [obs for obs in traj.observations if obs.station_id == site_id][0]
+                    jd += wakeFrameTime(obs, np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th))/86400
 
     wake_container = None
     leading_state_vect_dist = 0
@@ -2056,12 +2330,11 @@ def loadWakeFile(traj, file_path):
             ### Compute the projection of the wake line of sight to the trajectory ###
 
             # Calculate RA/Dec
-            ra, dec = altAz2RADec(np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th), \
-                traj.jdt_ref, lat_dict[site_id], lon_dict[site_id])
+            ra, dec = altAz2RADec(np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th), jd, \
+                lat_dict[site_id], lon_dict[site_id])
 
             # Compute the station coordinates at the given time
-            stat = np.array(geo2Cartesian(lat_dict[site_id], lon_dict[site_id], ele_dict[site_id], \
-                traj.jdt_ref))
+            stat = np.array(geo2Cartesian(lat_dict[site_id], lon_dict[site_id], ele_dict[site_id], jd))
 
             # Compute measurement rays in cartesian coordinates
             meas = np.array(raDec2ECI(ra, dec))
@@ -2080,7 +2353,7 @@ def loadWakeFile(traj, file_path):
             state_vect_dist = state_vect_dist_sign*vectMag(traj.state_vect_mini - rad_cpa)
 
             # Compute the height (meters)
-            _, _, ht = cartesian2Geo(traj.jdt_ref, *rad_cpa)
+            _, _, ht = cartesian2Geo(jd, *rad_cpa)
 
             ### ###
 
@@ -3086,18 +3359,23 @@ class MetSimGUI(QMainWindow):
         ### ###
 
 
-        ### Autofit parameters ###
+        ### Fits ###
 
+        # Stations which are not used in the fits
+        self.fit_stations_off = set()
 
-        self.autofit_method = "Local"
-        self.autoFitMethodToggle(self.autofit_method)
+        # Lowest and highest height of the points used in the fit window (m), None if all are used
+        self.fit_heights = None
 
-        self.pso_iterations = 10
-        self.pso_particles = 100
+        # Window of the fit, and the simulation of its result until it is accepted
+        self.fit_window = None
+        self.fit_candidate = None
 
-        self.autofit_mag_weight = 0.1
-        self.autofit_lag_weight_ht_change = self.traj.rend_ele - 10000
-        self.autofit_lag_weights = [1.0, 1.0]
+        # Show the state of the runs of this event, which go on when the GUI is closed
+        self.fit_state_timer = QTimer(self)
+        self.fit_state_timer.setInterval(int(1000*FIT_STATE_INTERVAL))
+        self.fit_state_timer.timeout.connect(self.updateFitState)
+        self.fit_state_timer.start()
 
         ### ###
     
@@ -3118,11 +3396,23 @@ class MetSimGUI(QMainWindow):
 
         self.simulation_results = None
 
-        self.const_prev = None
         self.simulation_results_prev = None
+
+        # Solutions simulated in this session, the shown one and the one before it
+        self.history = []
+        self.history_window = None
+        self.solution = None
+        self.solution_prev = None
+
+        # State of the GUI while the previous results are shown, and if the input boxes are being written
+        self.state_kept = None
+        self.writing_input_boxes = False
 
         # Time at which the simulation passes the height of the first observed point (s)
         self.sim_time_offset = 0.0
+
+        # Text shown in each input box and the exact value behind it, see _writeBox()
+        self.input_box_values = {}
 
 
         ### ### ### ###
@@ -3142,51 +3432,7 @@ class MetSimGUI(QMainWindow):
         # If a JSON file with constant was given, load them instead of initing from scratch
         if const_json_file is not None:
 
-            # Load the constants from the JSON files
-            self.const, const_json = loadConstants(const_json_file)
-
-
-            # Init the fragmentation container for the GUI
-            if len(self.const.fragmentation_entries):
-            
-                self.fragmentation = FragmentationContainer(self, \
-                    os.path.join(self.dir_path, self.const.fragmentation_file_name))
-                self.fragmentation.fragmentation_entries = self.const.fragmentation_entries
-
-                # Overwrite the existing fragmentatinon file
-                self.fragmentation.writeFragmentationFile()
-
-
-
-
-            # Check if the disruption erosion coefficient is different than the main erosion coeff
-            if const_json['disruption_erosion_coeff'] != const_json['erosion_coeff']:
-                self.disruption_different_erosion_coeff = True
-
-
-            # Check if the density is changed after Hchange
-            if 'erosion_rho_change' in const_json:
-                if const_json['erosion_rho_change'] != const_json['rho']:
-                    self.erosion_different_rho = True
-
-            # Check if the ablation coeff is changed after Hchange
-            if 'erosion_sigma_change' in const_json:
-                if const_json['erosion_sigma_change'] != const_json['sigma']:
-                    self.erosion_different_sigma = True
-
-            # Convert constants saved with the inertial speed to the ground
-            loadedConstantsRelativeToGround(self.const, const_json, self.traj)
-
-            # if 'fragmentation_string' in const_json:
-            #     if const_json['fragmentation_string'] is not None:
-            #         self.fragmentation = FragmentationContainer(self, os.path.join(self.dir_path, \
-            #             FRAG_FILE_NAME))
-            #         self.fragmentation.loadFromString(const_json['fragmentation_string'])
-            #         self.fragmentation.writeFragmentationFile()
-
-
-            # # Convert the density coefficients into a numpy array
-            # self.const.dens_co = np.array(self.const.dens_co)
+            self.setLoadedConstants(*loadConstants(const_json_file))
 
 
         else:
@@ -3236,39 +3482,9 @@ class MetSimGUI(QMainWindow):
 
 
 
-        ### Calculate atmosphere density coeffs (down to the bottom observed height, limit to 15 km) ###
-
-        # Determine the height range for fitting the density
-        self.dens_fit_ht_beg = self.const.h_init
-        self.dens_fit_ht_end = self.traj.rend_ele - 5000
-        if self.dens_fit_ht_end < 14000:
-            self.dens_fit_ht_end = 14000
-
-        # Fit the polynomial of the density and tabulate the density
-        dens_co, atm_table, atm_info = self.fitAtmosphereDensity(self.dens_fit_ht_beg, self.dens_fit_ht_end)
-        self.const.atm_table_ht, self.const.atm_table_log10_rho = atm_table
-        self.const.atm_density_info = atm_info
-
         # Keep the saved polynomial of a legacy constants file unless it is refitted
-        if (const_json_file is not None) and (self.const.atm_density_model == 'polynomial') \
-            and (not refit_atm):
-
-            self.const.dens_co = np.array(self.const.dens_co)
-            self.const.atm_density_info = None
-            print("Using the atmosphere density polynomial saved in the constants file, give --refitatm to " \
-                "refit it from the MSIS model.")
-
-        else:
-            self.const.dens_co = dens_co
-
-            print("Atmospheric mass density fit for the range of heights: {:.2f} - {:.2f} km".format(\
-                self.dens_fit_ht_end/1000, self.dens_fit_ht_beg/1000))
-
-        # Print the atmosphere the simulation uses
-        print(atmDensityDescription(self.const))
-
-        ### ###
-
+        self.refit_atm = refit_atm
+        self.setAtmosphereDensity(keep_polynomial=((const_json_file is not None) and (not refit_atm)))
 
 
         # Update the values in the input boxes
@@ -3309,9 +3525,6 @@ class MetSimGUI(QMainWindow):
         #self.addToolBar(NavigationToolbar(self.magnitudePlot.canvas, self))
 
 
-        self.autoFitMethodComboBox.activated[str].connect(self.autoFitMethodToggle)
-
-
         self.checkBoxWake.stateChanged.connect(self.checkBoxWakeSignal)
         self.checkBoxWakeMassBins.stateChanged.connect(self.checkBoxWakeMassBinsSignal)
         self.checkBoxErosion.stateChanged.connect(self.checkBoxErosionSignal)
@@ -3322,7 +3535,7 @@ class MetSimGUI(QMainWindow):
 
 
         self.runSimButton.clicked.connect(self.runSimulationGUI)
-        self.autoFitButton.clicked.connect(self.autoFit)
+        self.fitWindowButton.clicked.connect(self.openFitWindow)
 
 
         self.fragmentationGroup.toggled.connect(self.toggleFragmentation)
@@ -3337,10 +3550,12 @@ class MetSimGUI(QMainWindow):
 
         
         self.showPreviousButton.pressed.connect(self.showPreviousResults)
-        self.showPreviousButton.released.connect(self.showCurrentResults)
+        self.showPreviousButton.released.connect(self.hidePreviousResults)
 
         self.saveUpdatedOrbitButton.clicked.connect(self.saveUpdatedOrbit)
         self.saveFitParametersButton.clicked.connect(self.saveFitParameters)
+        self.loadFitParametersButton.clicked.connect(self.loadFitParameters)
+        self.historyButton.clicked.connect(self.openHistoryWindow)
 
         # Electron line density
         self.checkBoxPlotElectronLineDensity.toggled.connect(self.checkBoxPlotElectronLineDensitySignal)
@@ -3381,37 +3596,62 @@ class MetSimGUI(QMainWindow):
         # Update plots
         self.showCurrentResults()
 
+        self.updateFitState()
 
 
-    def fitAtmosphereDensity(self, dens_fit_ht_beg, dens_fit_ht_end):
-        """ Fit the atmosphere density coefficients and tabulate the density for the given day and location.
-        
+
+    def setLoadedConstants(self, const, const_json):
+        """ Take the constants of a saved fit, and write its fragmentation entries to the fragmentation file.
+
         Arguments:
-            dens_fit_ht_beg: [float] Begin height (top) for which the fit is valid (meters).
-            dens_fit_ht_end: [float] End height - bottom (meters).
-
-        Return:
-            (dens_co, atm_table, atm_info):
-                - dens_co: [list] Polynomial coefficients over the fit range, see fitAtmPoly().
-                - atm_table: [tuple] Heights and log10 of the densities of the table over the whole
-                    simulation, see getAtmDensityTable().
-                - atm_info: [dict] Model and inputs of the table, see atmDensityTableInfo().
-
+            const: [Constants object] Constants loaded with loadConstants().
+            const_json: [dict] Content of the JSON file.
         """
 
-        # Take mean meteor lat/lon as reference for the atmosphere model
-        lat_mean = np.mean([self.traj.rbeg_lat, self.traj.rend_lat])
-        lon_mean = meanAngle([self.traj.rbeg_lon, self.traj.rend_lon])
+        self.const = const
 
-        dens_co = fitAtmPoly(lat_mean, lon_mean, dens_fit_ht_end, dens_fit_ht_beg, self.traj.jdt_ref)
+        # Remove the error of the magnitudes found by the nested sampling, as it is not used here
+        self.const.__dict__.pop('mag_offset', None)
 
-        # Tabulate the density over the whole simulation, also above the beginning and below the end
-        ht_max = max(ATM_TABLE_HT_MAX, dens_fit_ht_beg)
-        atm_table = getAtmDensityTable(lat_mean, lon_mean, ATM_TABLE_HT_MIN, ht_max, self.traj.jdt_ref)
-        atm_info = atmDensityTableInfo(lat_mean, lon_mean, self.traj.jdt_ref, height_max=ht_max)
+        # Init the fragmentation container for the GUI
+        self.fragmentation = None
+        if len(self.const.fragmentation_entries):
 
-        return dens_co, atm_table, atm_info
-    
+            self.fragmentation = FragmentationContainer(self, \
+                os.path.join(self.dir_path, self.const.fragmentation_file_name))
+            self.fragmentation.fragmentation_entries = self.const.fragmentation_entries
+
+            # Overwrite the existing fragmentation file
+            self.fragmentation.writeFragmentationFile()
+
+        # Turn off the fragmentation without entries, which gives the same simulation and needs no file
+        else:
+            self.const.fragmentation_on = False
+
+
+        # Check if the density, the ablation and the erosion coefficients are changed after the erosion change
+        #   and the disruption, which older files do not have
+        saved = dict(const_json.get('const', {}), **const_json)
+        for name, (key, key_ref) in DIFFERENT_VALUES.items():
+            setattr(self, name, (key in saved) and (saved[key] != saved[key_ref]))
+
+        # Convert constants saved with the inertial speed to the ground
+        loadedConstantsRelativeToGround(self.const, const_json, self.traj)
+
+
+
+    def setAtmosphereDensity(self, keep_polynomial=False):
+        """ Calculate the atmosphere density of this event.
+
+        Keyword arguments:
+            keep_polynomial: [bool] Keep the density polynomial if the constants use it. False by default.
+        """
+
+        self.dens_fit_ht_beg, self.dens_fit_ht_end, self.atm_info_event = setEventAtmosphere(self.const, \
+            self.traj, keep_polynomial=keep_polynomial)
+
+
+
     def computeSimZenithAngle(self):
         """ Compute the zenith angle at the beginning of the simulation, taking Earth's curvature into 
         account.
@@ -3556,54 +3796,53 @@ class MetSimGUI(QMainWindow):
 
         # Compute the photometric mass
         photom_mass = calcMass(np.array(time_arr), np.array(mag_arr), self.traj.orbit.v_avg_norot, \
-            tau=tau, P_0m=self.const.P_0m)
+            tau=tau, P_0m=self.const.P_0m, lum_eff=self.const.lum_eff)
 
         
         return radiated_energy, photom_mass
 
 
-    def updateInputBoxes(self, show_previous=False):
+    def updateInputBoxes(self):
         """ Update input boxes with values from the Constants object. """
 
-        # Choose to show current or previous simulation parameters
-        if show_previous and (self.const_prev is not None):
-            const = self.const_prev
-        else:
-            const = self.const
+        const = self.const
 
-        
+        # Do not read the boxes when a checkbox changes, as not all of them are written yet
+        self.writing_input_boxes = True
+
+
         ### Simulation params ###
 
-        self.inputTimeStep.setText(str(const.dt))
-        self.inputHtInit.setText("{:.3f}".format(const.h_init/1000))
-        self.inputP0M.setText("{:d}".format(int(const.P_0m)))
-        self.inputMassKill.setText("{:.1e}".format(const.m_kill))
-        self.inputVelKill.setText("{:.3f}".format(const.v_kill/1000))
-        self.inputHtKill.setText("{:.3f}".format(const.h_kill/1000))
-        self.inputLenKill.setText("{:.1f}".format(const.len_kill/1000))
+        self._writeBox(self.inputTimeStep, const.dt, "{}")
+        self._writeBox(self.inputHtInit, const.h_init, "{:.3f}", unit=1000)
+        self._writeBox(self.inputP0M, const.P_0m, "{:d}")
+        self._writeBox(self.inputMassKill, const.m_kill, "{:.1e}")
+        self._writeBox(self.inputVelKill, const.v_kill, "{:.3f}", unit=1000)
+        self._writeBox(self.inputHtKill, const.h_kill, "{:.3f}", unit=1000)
+        self._writeBox(self.inputLenKill, const.len_kill, "{:.1f}", unit=1000)
 
         ### ###
 
 
         ### Meteoroid physical properties ###
 
-        self.inputRho.setText("{:d}".format(int(const.rho)))
-        self.inputRhoGrain.setText("{:d}".format(int(const.rho_grain)))
-        self.inputMassInit.setText("{:.2e}".format(const.m_init))
-        self.inputAblationCoeff.setText("{:.4f}".format(const.sigma*1e6))
-        self.inputVelInit.setText("{:.3f}".format(const.v_init/1000))
-        self.inputShapeFact.setText("{:.2f}".format(const.shape_factor))
-        self.inputGamma.setText("{:.2f}".format(const.gamma))
-        self.inputZenithAngle.setText("{:.3f}".format(np.degrees(const.zenith_angle)))
-        self.inputLumEff.setText("{:.2f}".format(const.lum_eff))
+        self._writeBox(self.inputRho, const.rho, "{:d}")
+        self._writeBox(self.inputRhoGrain, const.rho_grain, "{:d}")
+        self._writeBox(self.inputMassInit, const.m_init, "{:.2e}")
+        self._writeBox(self.inputAblationCoeff, const.sigma, "{:.4f}", unit=1e-6)
+        self._writeBox(self.inputVelInit, const.v_init, "{:.3f}", unit=1000)
+        self._writeBox(self.inputShapeFact, const.shape_factor, "{:.2f}")
+        self._writeBox(self.inputGamma, const.gamma, "{:.2f}")
+        self._writeBox(self.inputZenithAngle, const.zenith_angle, "{:.3f}", unit=np.radians(1.0))
+        self._writeBox(self.inputLumEff, const.lum_eff, "{:.2f}")
         
         # Block the signal so that showing the previous simulation does not change the current model
         self.lumEffComboBox.blockSignals(True)
         self.lumEffComboBox.setCurrentIndex(const.lum_eff_type)
         self.lumEffComboBox.blockSignals(False)
 
-        # Enable/disable the constant tau box (index 0 = constant tau)
-        self.inputLumEff.setDisabled(self.const.lum_eff_type != 0)
+        # Allow editing the constant or the type 9 reference efficiency
+        self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         ### ###
 
@@ -3621,57 +3860,48 @@ class MetSimGUI(QMainWindow):
                 wake_psf_str += ','
 
         self.inputWakePSF.setText(wake_psf_str)
-        self.inputWakeExt.setText("{:d}".format(int(const.wake_extension)))
-        self.inputWakePlotHt.setText("{:.3f}".format(self.wake_plot_ht/1000))
+        self._writeBox(self.inputWakeExt, const.wake_extension, "{:d}")
+        self._writeBox(self.inputWakePlotHt, self.wake_plot_ht, "{:.3f}", unit=1000)
 
         ### ###
 
 
         ### Erosion parameters ###
 
-        self.checkBoxErosion.setChecked(const.erosion_on)
+        # Set the erosion checkbox last, as its signal reads the other two
         self.checkBoxErosionRhoChange.setChecked(self.erosion_different_rho)
         self.checkBoxErosionAblationCoeffChange.setChecked(self.erosion_different_sigma)
-        self.inputErosionHtStart.setText("{:.3f}".format(const.erosion_height_start/1000))
-        self.inputBinsPer10m.setText("{:d}".format(const.erosion_bins_per_10mass))
-        self.inputErosionCoeff.setText("{:.3f}".format(const.erosion_coeff*1e6))
-        self.inputErosionHtChange.setText("{:.3f}".format(const.erosion_height_change/1000))
-        self.inputErosionCoeffChange.setText("{:.3f}".format(const.erosion_coeff_change*1e6))
-        self.inputErosionMassIndex.setText("{:.2f}".format(const.erosion_mass_index))
-        self.inputErosionMassMin.setText("{:.2e}".format(const.erosion_mass_min))
-        self.inputErosionMassMax.setText("{:.2e}".format(const.erosion_mass_max))
+        self.checkBoxErosion.setChecked(const.erosion_on)
+        self._writeBox(self.inputErosionHtStart, const.erosion_height_start, "{:.3f}", unit=1000)
+        self._writeBox(self.inputBinsPer10m, const.erosion_bins_per_10mass, "{:d}")
+        self._writeBox(self.inputErosionCoeff, const.erosion_coeff, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputErosionHtChange, const.erosion_height_change, "{:.3f}", unit=1000)
+        self._writeBox(self.inputErosionCoeffChange, const.erosion_coeff_change, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputErosionMassIndex, const.erosion_mass_index, "{:.2f}")
+        self._writeBox(self.inputErosionMassMin, const.erosion_mass_min, "{:.2e}")
+        self._writeBox(self.inputErosionMassMax, const.erosion_mass_max, "{:.2e}")
         
         # Set the combo box for the grain model
         self.inputGrainModel.setCurrentIndex(0 if const.erosion_grain_distribution == 'powerlaw' else 1)
 
-        self.inputErosionRhoChange.setText("{:d}".format(int(const.erosion_rho_change)))
-        self.inputErosionAblationCoeffChange.setText("{:.4f}".format(const.erosion_sigma_change*1e6))
+        self._writeBox(self.inputErosionRhoChange, const.erosion_rho_change, "{:d}")
+        self._writeBox(self.inputErosionAblationCoeffChange, const.erosion_sigma_change, "{:.4f}", unit=1e-6)
 
         ### ###
 
 
         ### Disruption parameters ###
 
-        self.checkBoxDisruption.setChecked(const.disruption_on)
+        # Set the disruption checkbox last, as its signal reads the other one
         self.checkBoxDisruptionErosionCoeff.setChecked(self.disruption_different_erosion_coeff)
-        self.inputDisruptionErosionCoeff.setText("{:.3f}".format(const.disruption_erosion_coeff*1e6))
-        self.inputCompressiveStrength.setText("{:.1f}".format(const.compressive_strength/1000))
-        self.inputDisruptionMassGrainRatio.setText("{:.2f}".format(const.disruption_mass_grain_ratio*100))
-        self.inputDisruptionMassIndex.setText("{:.2f}".format(const.disruption_mass_index))
-        self.inputDisruptionMassMinRatio.setText("{:.2f}".format(const.disruption_mass_min_ratio*100))
-        self.inputDisruptionMassMaxRatio.setText("{:.2f}".format(const.disruption_mass_max_ratio*100))
-
-        ### ###
-
-
-        ### Autofit parameters ###
-
-        self.inputAutoFitPSOIterations.setText("{:d}".format(self.pso_iterations))
-        self.inputAutoFitPSOParticles.setText("{:d}".format(self.pso_particles))
-
-        self.inputAutoFitMagWeight.setText("{:.1f}".format(self.autofit_mag_weight))
-        self.inputAutoFitLagWeightHtChange.setText("{:.2f}".format(self.autofit_lag_weight_ht_change/1000))
-        self.inputAutoFitLagWeights.setText("{:.1f}, {:.2f}".format(*self.autofit_lag_weights))
+        self.checkBoxDisruption.setChecked(const.disruption_on)
+        self._writeBox(self.inputDisruptionErosionCoeff, const.disruption_erosion_coeff, "{:.3f}", unit=1e-6)
+        self._writeBox(self.inputCompressiveStrength, const.compressive_strength, "{:.1f}", unit=1000)
+        self._writeBox(self.inputDisruptionMassGrainRatio, const.disruption_mass_grain_ratio, "{:.2f}", \
+            unit=0.01)
+        self._writeBox(self.inputDisruptionMassIndex, const.disruption_mass_index, "{:.2f}")
+        self._writeBox(self.inputDisruptionMassMinRatio, const.disruption_mass_min_ratio, "{:.2f}", unit=0.01)
+        self._writeBox(self.inputDisruptionMassMaxRatio, const.disruption_mass_max_ratio, "{:.2f}", unit=0.01)
 
         ### ###
 
@@ -3679,7 +3909,6 @@ class MetSimGUI(QMainWindow):
         ### Fragmentation parameters ###
         self.fragmentationGroup.setChecked(const.fragmentation_on)
         self.checkBoxFragmentationShowIndividualLCs.setChecked(const.fragmentation_show_individual_lcs)
-        self.checkBoxDisruptionErosionCoeff.setChecked(const.fragmentation_show_individual_lcs)
 
         ###
 
@@ -3694,15 +3923,18 @@ class MetSimGUI(QMainWindow):
         ### Radar measurements ###
 
         # Height of electron line density measurement
-        self.inputElectronDensityHt.setText("{:.3f}".format(self.const.electron_density_meas_ht/1000))
+        self._writeBox(self.inputElectronDensityHt, self.const.electron_density_meas_ht, "{:.3f}", \
+            unit=1000)
 
         # Electron line density measurement
-        self.inputElectronDensity.setText("{:.2e}".format(self.const.electron_density_meas_q))
+        self._writeBox(self.inputElectronDensity, self.const.electron_density_meas_q, "{:.2e}")
 
         ###
 
 
         self.updateGrainDiameters()
+
+        self.writing_input_boxes = False
 
 
     def updateInitialMass(self):
@@ -3711,10 +3943,12 @@ class MetSimGUI(QMainWindow):
         # Keep the old luminous efficiency
         lum_eff_old = self.const.lum_eff
 
-        # Read the new value
-        self.const.lum_eff = self._tryReadBox(self.inputLumEff, self.const.lum_eff)
+        # Read the new value and the edits in the other input boxes, which the refresh below would discard.
+        #   A message about a value which cannot be read would call this function again
+        self.inputLumEff.blockSignals(True)
+        self.readInputBoxes()
+        self.inputLumEff.blockSignals(False)
 
-            
         # Rescale the initial mass using the new tau value
         self.const.m_init *= lum_eff_old/self.const.lum_eff
 
@@ -3742,8 +3976,8 @@ class MetSimGUI(QMainWindow):
         self.const.lum_eff_type = lum_eff_type
         _, photom_mass_new = self.calcPhotometricMass()
 
-        # Enable/disable the constant tau box (index 0 = constant tau)
-        self.inputLumEff.setDisabled(self.const.lum_eff_type != 0)
+        # Allow editing the constant or the type 9 reference efficiency
+        self.inputLumEff.setDisabled(self.const.lum_eff_type not in (0, 9))
 
         # Rescale the initial mass, which does not change without photometry
         self.const.m_init *= photom_mass_new/photom_mass_old
@@ -3980,15 +4214,76 @@ class MetSimGUI(QMainWindow):
 
 
 
-    def _tryReadBox(self, input_box, value, value_type=float):
+    def _writeBox(self, input_box, value, text_format, unit=1.0):
+        """ Show a value in an input box and remember it, so _tryReadBox() returns the exact value instead of
+            the shown digits while the text is not edited.
+
+        Arguments:
+            input_box: [QLineEdit] The input box.
+            value: [float] The value in the units of the model.
+            text_format: [str] Format of the shown value, e.g. "{:.3f}". Values which the format would round
+                away are shown with more significant digits.
+
+        Keyword arguments:
+            unit: [float] Size of the unit the box shows the value in, in the units of the model, e.g. 1000
+                for km. 1.0 by default.
+        """
+
+        # Show integers truncated
+        if text_format == "{:d}":
+            text = text_format.format(int(value/unit))
+
+        else:
+            text = precisionText(value/unit, text_format)
+
+        input_box.setText(text)
+
+        # Remember the shown text and the exact value
+        self.input_box_values[input_box] = (text, copy.copy(value))
+
+
+
+    def _tryReadBox(self, input_box, value, unit=1.0):
+        """ Read the value of an input box. While the box shows the text written by _writeBox(), the exact
+            value is returned, otherwise the text is read as typed.
+
+        Arguments:
+            input_box: [QLineEdit] The input box.
+            value: [float] The value in the units of the model, kept if the text cannot be read.
+
+        Keyword arguments:
+            unit: [float] Size of the unit the box shows the value in, in the units of the model, e.g. 1000
+                for km. 1.0 by default.
+
+        Return:
+            [float] The value in the units of the model.
+        """
+
+        text_written, value_written = self.input_box_values.get(input_box, (None, None))
+
+        # Return the exact value if the text was not edited
+        if input_box.text() == text_written:
+            return copy.copy(value_written)
+
         try:
-            value = value_type(input_box.text())
-        except:
+            value_read = float(input_box.text())
+
+            # Convert the value to the units of the model
+            if unit != 1.0:
+                value_read = unit*value_read
+
+            return value_read
+
+        except ValueError:
+
+            # Give the kept value in the units of the box
+            value_shown = value if (unit == 1.0) else value/unit
+
             msg = QMessageBox()
             msg.setIcon(QMessageBox.Critical)
             msg.setWindowTitle("Input parsing error")
             msg.setText("Error reading input box " + input_box.objectName())
-            msg.setInformativeText("Setting it back to: " + str(value))
+            msg.setInformativeText("Setting it back to: " + str(value_shown))
             msg.exec_()
 
         return value
@@ -3998,17 +4293,20 @@ class MetSimGUI(QMainWindow):
     def readInputBoxes(self):
         """ Read input boxes and set values to the Constants object. """
 
-        
+        if self.writing_input_boxes:
+            return None
+
+
         ### Simulation params ###
 
         self.const.dt = self._tryReadBox(self.inputTimeStep, self.const.dt)
         self.const.P_0m = self._tryReadBox(self.inputP0M, self.const.P_0m)
 
-        self.const.h_init   = 1000*self._tryReadBox(self.inputHtInit, self.const.h_init/1000)
+        self.const.h_init   = self._tryReadBox(self.inputHtInit, self.const.h_init, unit=1000)
         self.const.m_kill   = self._tryReadBox(self.inputMassKill, self.const.m_kill)
-        self.const.v_kill   = 1000*self._tryReadBox(self.inputVelKill, self.const.v_kill/1000)
-        self.const.h_kill   = 1000*self._tryReadBox(self.inputHtKill, self.const.h_kill/1000)
-        self.const.len_kill = 1000*self._tryReadBox(self.inputLenKill, self.const.len_kill/1000)
+        self.const.v_kill   = self._tryReadBox(self.inputVelKill, self.const.v_kill, unit=1000)
+        self.const.h_kill   = self._tryReadBox(self.inputHtKill, self.const.h_kill, unit=1000)
+        self.const.len_kill = self._tryReadBox(self.inputLenKill, self.const.len_kill, unit=1000)
 
         ### ###
 
@@ -4018,12 +4316,12 @@ class MetSimGUI(QMainWindow):
         self.const.rho = self._tryReadBox(self.inputRho, self.const.rho)
         self.const.rho_grain = self._tryReadBox(self.inputRhoGrain, self.const.rho_grain)
         self.const.m_init = self._tryReadBox(self.inputMassInit, self.const.m_init)
-        self.const.sigma = self._tryReadBox(self.inputAblationCoeff, self.const.sigma*1e6)/1e6
-        self.const.v_init = 1000*self._tryReadBox(self.inputVelInit, self.const.v_init/1000)
+        self.const.sigma = self._tryReadBox(self.inputAblationCoeff, self.const.sigma, unit=1e-6)
+        self.const.v_init = self._tryReadBox(self.inputVelInit, self.const.v_init, unit=1000)
         self.const.shape_factor = self._tryReadBox(self.inputShapeFact, self.const.shape_factor)
         self.const.gamma = self._tryReadBox(self.inputGamma, self.const.gamma)
-        self.const.zenith_angle = np.radians(self._tryReadBox(self.inputZenithAngle, \
-            np.degrees(self.const.zenith_angle)))
+        self.const.zenith_angle = self._tryReadBox(self.inputZenithAngle, self.const.zenith_angle, \
+            unit=np.radians(1.0))
 
         # If the bulk density is higher than the grain density, set the grain density to the bulk density
         if self.const.rho > self.const.rho_grain:
@@ -4081,22 +4379,23 @@ class MetSimGUI(QMainWindow):
 
         
         self.const.wake_extension = self._tryReadBox(self.inputWakeExt, self.const.wake_extension)
-        self.wake_plot_ht = 1000*self._tryReadBox(self.inputWakePlotHt, self.wake_plot_ht/1000)
+        self.wake_plot_ht = self._tryReadBox(self.inputWakePlotHt, self.wake_plot_ht, unit=1000)
 
         ### ###
 
 
         ### Erosion parameters ###
 
-        self.const.erosion_height_start = 1000*self._tryReadBox(self.inputErosionHtStart, \
-            self.const.erosion_height_start/1000)
+        self.const.erosion_height_start = self._tryReadBox(self.inputErosionHtStart, \
+            self.const.erosion_height_start, unit=1000)
         self.const.erosion_bins_per_10mass = int(self._tryReadBox(self.inputBinsPer10m, \
             self.const.erosion_bins_per_10mass))
-        self.const.erosion_coeff = self._tryReadBox(self.inputErosionCoeff, self.const.erosion_coeff*1e6)/1e6
-        self.const.erosion_height_change = 1000*self._tryReadBox(self.inputErosionHtChange, \
-            self.const.erosion_height_change/1000)
+        self.const.erosion_coeff = self._tryReadBox(self.inputErosionCoeff, self.const.erosion_coeff, \
+            unit=1e-6)
+        self.const.erosion_height_change = self._tryReadBox(self.inputErosionHtChange, \
+            self.const.erosion_height_change, unit=1000)
         self.const.erosion_coeff_change = self._tryReadBox(self.inputErosionCoeffChange, \
-            self.const.erosion_coeff_change*1e6)/1e6
+            self.const.erosion_coeff_change, unit=1e-6)
         self.const.erosion_mass_index = self._tryReadBox(self.inputErosionMassIndex, \
             self.const.erosion_mass_index)
         self.const.erosion_mass_min = self._tryReadBox(self.inputErosionMassMin, self.const.erosion_mass_min)
@@ -4126,7 +4425,7 @@ class MetSimGUI(QMainWindow):
         # If a different ablation coeff value after the change of erosion is used, read it
         if self.erosion_different_sigma:
             self.const.erosion_sigma_change = self._tryReadBox(self.inputErosionAblationCoeffChange, \
-                self.const.erosion_sigma_change*1e6)/1e6
+                self.const.erosion_sigma_change, unit=1e-6)
         else:
             # Otherwise, use the same bulk density value
             self.const.erosion_sigma_change = self.const.sigma
@@ -4137,51 +4436,35 @@ class MetSimGUI(QMainWindow):
 
         ### Disruption parameters ###
 
-        self.const.compressive_strength = 1000*self._tryReadBox(self.inputCompressiveStrength, \
-            self.const.compressive_strength/1000)
+        self.const.compressive_strength = self._tryReadBox(self.inputCompressiveStrength, \
+            self.const.compressive_strength, unit=1000)
 
         # If a different value for erosion coefficient after disruption should be used, read it
         if self.disruption_different_erosion_coeff:
             self.const.disruption_erosion_coeff = self._tryReadBox(self.inputDisruptionErosionCoeff, \
-                self.const.disruption_erosion_coeff*1e6)/1e6
+                self.const.disruption_erosion_coeff, unit=1e-6)
         else:
             # Otherwise, use the same value
             self.const.disruption_erosion_coeff = self.const.erosion_coeff
 
 
         self.const.disruption_mass_grain_ratio = self._tryReadBox(self.inputDisruptionMassGrainRatio, \
-            self.const.disruption_mass_grain_ratio*100)/100
+            self.const.disruption_mass_grain_ratio, unit=0.01)
         self.const.disruption_mass_index = self._tryReadBox(self.inputDisruptionMassIndex, \
             self.const.disruption_mass_index)
         self.const.disruption_mass_min_ratio = self._tryReadBox(self.inputDisruptionMassMinRatio, \
-            self.const.disruption_mass_min_ratio*100)/100
+            self.const.disruption_mass_min_ratio, unit=0.01)
         self.const.disruption_mass_max_ratio = self._tryReadBox(self.inputDisruptionMassMaxRatio, \
-            self.const.disruption_mass_max_ratio*100)/100
+            self.const.disruption_mass_max_ratio, unit=0.01)
 
         ### ###
-
-
-        ### Autofit parameters ###
-
-        self.pso_iterations = self._tryReadBox(self.inputAutoFitPSOIterations, self.pso_iterations, \
-            value_type=int)
-        self.pso_particles = self._tryReadBox(self.inputAutoFitPSOParticles, self.pso_particles, \
-            value_type=int)
-
-        self.autofit_mag_weight = self._tryReadBox(self.inputAutoFitMagWeight, self.autofit_mag_weight)
-        self.autofit_lag_weight_ht_change = 1000*self._tryReadBox(self.inputAutoFitLagWeightHtChange, \
-            self.autofit_lag_weight_ht_change/1000)
-        self.autofit_lag_weights = self._tryReadBox(self.inputAutoFitLagWeights, self.autofit_lag_weights, \
-            value_type=lambda x: list(map(float, x.split(","))))
-
-        ###
 
 
         ### Radar measurements ###
 
         # Height of electron line density measurement
-        self.const.electron_density_meas_ht = 1000*self._tryReadBox(self.inputElectronDensityHt, \
-            self.const.electron_density_meas_ht/1000)
+        self.const.electron_density_meas_ht = self._tryReadBox(self.inputElectronDensityHt, \
+            self.const.electron_density_meas_ht, unit=1000)
 
         # Electron line density measurement
         self.const.electron_density_meas_q = self._tryReadBox(self.inputElectronDensity, \
@@ -4208,6 +4491,10 @@ class MetSimGUI(QMainWindow):
         for obs in self.traj.observations:
 
             height_data = obs.model_ht[obs.ignore_list == 0]/1000
+
+            # Skip the stations with all points ignored
+            if len(height_data) == 0:
+                continue
 
             # Keep track of the height limits
             plot_beg_ht = max(plot_beg_ht, np.max(height_data))
@@ -4311,6 +4598,14 @@ class MetSimGUI(QMainWindow):
 
 
 
+        # Shade the heights which are not used in the fit window
+        if self.fit_heights is not None:
+            for ht_min, ht_max in ((y_min, self.fit_heights[0]/1000), (self.fit_heights[1]/1000, y_max)):
+                if ht_max > ht_min:
+                    plt_handle.axhspan(max(ht_min, y_min), min(ht_max, y_max), facecolor='k', alpha=0.1, \
+                        zorder=0)
+
+
         # Overlay drag-fit unobserved gaps, peak dynamic pressure and detected sudden K changes when present
         drag_fit = getattr(self.traj, 'drag_timing_fit', None)
         if drag_fit is not None:
@@ -4375,40 +4670,23 @@ class MetSimGUI(QMainWindow):
         mag_brightest = np.inf
         mag_faintest = -np.inf
 
-        # Plot observed magnitudes from different stations (only if additional LC data is not given)
-        if self.lc_data is None:
-            for obs in self.traj.observations:
+        # Plot the observed magnitudes of all stations
+        light_curves, _ = self.visiblePoints()
+        for points in light_curves:
 
-                # Skip instances when no magnitudes are present
-                if obs.absolute_magnitudes is None:
-                    continue
+            # Plot the dense separate light curves without lines
+            marker_size, line_style = 5, 'dashed'
+            if points.source == 'light curve':
+                marker_size, line_style = 2, 'none'
 
-                # Extract data
-                abs_mag_data = obs.absolute_magnitudes[obs.ignore_list == 0]
-                height_data = obs.model_ht[obs.ignore_list == 0]/1000
+            self.magnitudePlot.canvas.axes.plot(points.abs_mag_data, points.height_data/1000, marker='x', \
+                linestyle=line_style, label=points.station_id, markersize=marker_size, linewidth=1, \
+                alpha=self.fitPointsAlpha('lum', points))
 
-                # Don't plot magnitudes fainter than 8
-                mag_filter = abs_mag_data < 8
-                height_data = height_data[mag_filter]
-                abs_mag_data = abs_mag_data[mag_filter]
+            # Keep track of the faintest and the brightest magnitude
+            mag_brightest = min(mag_brightest, np.min(points.abs_mag_data))
+            mag_faintest = max(mag_faintest, np.max(points.abs_mag_data))
 
-                if len(height_data) == 0:
-                    continue
-
-                self.magnitudePlot.canvas.axes.plot(abs_mag_data, height_data, marker='x',
-                    linestyle='dashed', label=obs.station_id, markersize=5, linewidth=1)
-
-                # Keep track of the faintest and the brightest magnitude
-                if len(abs_mag_data):
-                    mag_brightest = min(mag_brightest, np.min(abs_mag_data[~np.isinf(abs_mag_data)]))
-                    mag_faintest = max(mag_faintest, np.max(abs_mag_data[~np.isinf(abs_mag_data)]))
-                else:
-                    mag_faintest = 6.0
-                    if sr is not None:
-                        mag_brightest = np.min(sr.abs_magnitude)
-                    else:
-                        mag_brightest = -2.0
-            
 
         # Update the radiated energy label
         obs_radiated_energy, _ = self.calcPhotometricMass()
@@ -4442,65 +4720,6 @@ class MetSimGUI(QMainWindow):
 
         self.simRadiatedEnergyLabel.setText(sim_radiated_energy_text)
 
-        # Plot additional observations from the ECSV files (if available)
-        if self.ecsv_obs is not None:
-                
-            # Plot additional magnitudes for all sites
-            for site in self.ecsv_obs.sites:
-
-                # Extract data
-                abs_mag_data = self.ecsv_obs.abs_mag_data[site]
-                height_data = self.ecsv_obs.height_data[site]/1000
-
-                self.magnitudePlot.canvas.axes.plot(abs_mag_data, height_data, marker='x', 
-                    linestyle='dashed', label=str(site), markersize=5, linewidth=1)
-
-                # Keep track of the faintest and the brightest magnitude, skipping the points without one
-                abs_mag_finite = abs_mag_data[np.isfinite(abs_mag_data)]
-                if len(abs_mag_finite):
-                    mag_brightest = min(mag_brightest, np.min(abs_mag_finite))
-                    mag_faintest = max(mag_faintest, np.max(abs_mag_finite))
-
-
-        # Plot additional observations from the .met file (if available)
-        if self.met_obs is not None:
-
-            # Plot additional magnitudes for all sites
-            for site in self.met_obs.sites:
-
-                # Extract data
-                abs_mag_data = self.met_obs.abs_mag_data[site]
-                height_data = self.met_obs.height_data[site]/1000
-
-                self.magnitudePlot.canvas.axes.plot(abs_mag_data, \
-                    height_data, marker='x', linestyle='dashed', label=str(site), markersize=5, linewidth=1)
-
-                # Keep track of the faintest and the brightest magnitude
-                mag_brightest = min(mag_brightest, np.min(abs_mag_data[~np.isinf(abs_mag_data)]))
-                mag_faintest = max(mag_faintest, np.max(abs_mag_data[~np.isinf(abs_mag_data)]))
-
-
-        # Plot additional observations from the light curve CSV file (if available)
-        if self.lc_data is not None:
-
-            # Plot additional magnitudes for all sites
-            for site in self.lc_data.sites:
-
-                # Extract data
-                abs_mag_data = self.lc_data.abs_mag_data[site]
-                height_data = self.lc_data.height_data[site]/1000
-
-                # self.magnitudePlot.canvas.axes.plot(abs_mag_data, \
-                #     height_data, marker='x', linestyle='dashed', label=str(site), markersize=1, linewidth=1)
-
-                self.magnitudePlot.canvas.axes.plot(abs_mag_data, \
-                    height_data, marker='x', linestyle='none', label=str(site), markersize=2, linewidth=1)
-
-                # Keep track of the faintest and the brightest magnitude
-                mag_brightest = min(mag_brightest, np.min(abs_mag_data[~np.isinf(abs_mag_data)]))
-                mag_faintest = max(mag_faintest, np.max(abs_mag_data[~np.isinf(abs_mag_data)]))
-
-
         # Plot simulated magnitudes
         q_sim_plot = None
         q_meas_plot = None
@@ -4515,6 +4734,11 @@ class MetSimGUI(QMainWindow):
             # Plot the simulated magnitudes
             self.magnitudePlot.canvas.axes.plot(sr.abs_magnitude, sr.leading_frag_height_arr/1000, \
                 label='Simulated', color='k', alpha=0.5)
+
+            # Plot the result of the fit
+            if (self.fit_candidate is not None) and (not show_previous):
+                self.magnitudePlot.canvas.axes.plot(self.fit_candidate.abs_magnitude, \
+                    self.fit_candidate.leading_frag_height_arr/1000, **FIT_CANDIDATE_STYLE)
 
 
             if self.electron_density_plot_show:
@@ -4544,38 +4768,6 @@ class MetSimGUI(QMainWindow):
                 self.magnitudePlot.canvas.axes.plot(sr.abs_magnitude_eroded, \
                     sr.leading_frag_height_arr/1000, color='purple', linestyle='dashed', linewidth=1, \
                     alpha=0.5)
-
-
-                # Plot magnitudes for every fragmentation entry
-                for frag_entry in sr.const.fragmentation_entries:
-
-                    # Plot magnitude of the main fragment in the fragmentation (not the grains)
-                    if len(frag_entry.main_height_data):
-
-                        # Choose the color of the main fragment depending on the fragmentation type
-                        if frag_entry.frag_type == "F":
-                            line_color = 'blue'
-                        elif frag_entry.frag_type == "EF":
-                            line_color = 'green'
-
-                        self.magnitudePlot.canvas.axes.plot(frag_entry.main_abs_mag, \
-                            frag_entry.main_height_data/1000, color=line_color, linestyle='dashed', \
-                            linewidth=1, alpha=0.5)
-
-
-                    # Plot magnitude of the grains
-                    if len(frag_entry.grains_height_data):
-
-                        # Eroding grains are purple, dust grains as red
-                        if frag_entry.frag_type == "EF":
-                            line_color = 'purple'
-                        elif frag_entry.frag_type == "D":
-                            line_color = 'red'
-
-                        self.magnitudePlot.canvas.axes.plot(frag_entry.grains_abs_mag, \
-                            frag_entry.grains_height_data/1000, color=line_color, linestyle='dashed', \
-                            linewidth=1, alpha=0.5)
-
 
 
 
@@ -4621,6 +4813,24 @@ class MetSimGUI(QMainWindow):
         self.magnitudePlot.canvas.axes.set_xlim([mag_brightest - 1, mag_faintest + 1])
         self.magnitudePlot.canvas.axes.invert_xaxis()
 
+        # Plot the light curves of the fragments and the grains of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+
+            frag_entries = sr.const.fragmentation_entries
+
+            plotFragmentGrains(self.magnitudePlot.canvas.axes, frag_entries, \
+                lambda frag_entry: (frag_entry.grains_abs_mag, frag_entry.grains_height_data/1000))
+            plotFragments(self.magnitudePlot.canvas.axes, frag_entries, \
+                lambda frag_entry: (frag_entry.main_abs_mag, frag_entry.main_height_data/1000))
+
+            # Mark on the total light curve where the fragments with a name break again
+            for frag_entry, (color, _, _) in zip(frag_entries, fragmentPlotStyles(frag_entries)):
+                if (getattr(frag_entry, 'parent', None) is not None) and frag_entry.done:
+                    self.magnitudePlot.canvas.axes.plot( \
+                        np.interp(frag_entry.time, sr.time_arr, sr.abs_magnitude), \
+                        np.interp(frag_entry.time, sr.time_arr, sr.leading_frag_height_arr)/1000, \
+                        marker='*', markersize=8, linestyle='none', color=color)
+
         # Plot common features across all plots
         self.updateCommonPlotFeatures(self.magnitudePlot.canvas.axes, sr, plot_text=True)
 
@@ -4632,6 +4842,31 @@ class MetSimGUI(QMainWindow):
         self.magnitudePlot.canvas.figure.tight_layout()
 
         self.magnitudePlot.canvas.draw()
+
+
+    def fitTimeOffset(self, norm_sim_time, norm_sim_len, norm_sim_vel):
+        """ Fit the time at which a simulation passes the height of the first point to the lengths used in the
+            fits.
+
+        Arguments:
+            norm_sim_time: [ndarray] Simulated times from the height of the first point (s).
+            norm_sim_len: [ndarray] Simulated lengths from the height of the first point (m).
+            norm_sim_vel: [ndarray] Simulated velocities (m/s).
+
+        Return:
+            [float] Time offset (s), 0 if it is not fitted.
+        """
+
+        if not self.const.fit_lag_time_offset:
+            return 0.0
+
+        fit_input_data = self.fitInputData()
+        time_offset_max = lagTimeOffsetMax([obs.time_data[obs.ignore_list == 0] \
+            for obs in self.traj.observations])
+
+        return fitLagTimeOffset(norm_sim_time, norm_sim_len, norm_sim_vel, fit_input_data[:, 2], \
+            fit_input_data[:, 3], time_offset_max=time_offset_max)
+
 
 
     def updateInterpolations(self, show_previous=False):
@@ -4671,31 +4906,12 @@ class MetSimGUI(QMainWindow):
             # Find the simulated velocity at the trajectory beginning
             self.sim_vel_beg = self.sim_vel_interp(self.traj.rbeg_ele)
 
-            # Set the simulated length at the beginning of observations to zero
-            norm_sim_len = sr.leading_frag_length_arr - self.sim_len_beg
-
-            # Compute the normalized time
-            norm_sim_time = sr.time_arr - self.sim_time_beg
-
-
-            self.norm_sim_ht = sr.leading_frag_height_arr[norm_sim_len > 0]
-            self.norm_sim_time = norm_sim_time[norm_sim_len > 0]
-            norm_sim_vel = sr.leading_frag_vel_arr[norm_sim_len > 0]
-            self.norm_sim_len = norm_sim_len[norm_sim_len > 0]
-
-            # Fit the time at which the simulation passes the height of the first point to the lengths used
-            #   by the automated fit, with the same weights
-            self.sim_time_offset = 0.0
-            if self.const.fit_lag_time_offset:
-                fit_input_data = self.fitInputData()
-                time_offset_max = lagTimeOffsetMax([obs.time_data[obs.ignore_list == 0] \
-                    for obs in self.traj.observations])
-                self.sim_time_offset = fitLagTimeOffset(self.norm_sim_time, self.norm_sim_len, norm_sim_vel, \
-                    fit_input_data[:, 2], fit_input_data[:, 3], weights=lagWeights(fit_input_data[:, 0], \
-                    self.autofit_lag_weights, self.autofit_lag_weight_ht_change), \
-                    time_offset_max=time_offset_max)
+            # Set the simulated length and time at the beginning of observations to zero
+            self.norm_sim_ht, self.norm_sim_time, self.norm_sim_len, norm_sim_vel = simulationFromHeight(sr, \
+                self.traj.rbeg_ele)
 
             # Shift the simulated time so the simulation passes the height of the first point at the offset
+            self.sim_time_offset = self.fitTimeOffset(self.norm_sim_time, self.norm_sim_len, norm_sim_vel)
             self.norm_sim_time = self.norm_sim_time + self.sim_time_offset
 
             # Keep the offset of the current simulation with the constants, so it is saved with them
@@ -4749,6 +4965,10 @@ class MetSimGUI(QMainWindow):
             # Extract data
             vel_data = obs.velocities[obs.ignore_list == 0][1:]/1000
             height_data = obs.model_ht[obs.ignore_list == 0][1:]/1000
+
+            # Skip the stations with all points ignored
+            if len(vel_data) == 0:
+                continue
 
             # If there is a simulation, correct the heights
             if (sr is not None) and (obs.state_vect_dist is not None):
@@ -4811,6 +5031,11 @@ class MetSimGUI(QMainWindow):
             self.velocityPlot.canvas.axes.plot(sr.leading_frag_vel_arr/1000, sr.leading_frag_height_arr/1000,\
                 label='Simulated - leading', color='k', alpha=0.5, linestyle="dashed")
 
+            # Plot the leading fragment of the result of the fit
+            if (self.fit_candidate is not None) and (not show_previous):
+                self.velocityPlot.canvas.axes.plot(self.fit_candidate.leading_frag_vel_arr/1000, \
+                    self.fit_candidate.leading_frag_height_arr/1000, **FIT_CANDIDATE_STYLE)
+
 
 
             ### Compute the simulated average velocity ###
@@ -4837,6 +5062,11 @@ class MetSimGUI(QMainWindow):
 
         self.velocityPlot.canvas.axes.set_ylim([self.plot_end_ht + END_HT_PAD, self.plot_beg_ht + BEG_HT_PAD])
         self.velocityPlot.canvas.axes.set_xlim([vel_min - 1, vel_max + 1])
+
+        # Plot the velocities of the fragments of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+            plotFragments(self.velocityPlot.canvas.axes, sr.const.fragmentation_entries, \
+                lambda frag_entry: (frag_entry.main_vel_data/1000, frag_entry.main_frag_height_data/1000))
 
         # Plot common features across all plots
         self.updateCommonPlotFeatures(self.velocityPlot.canvas.axes, sr)
@@ -4945,119 +5175,41 @@ class MetSimGUI(QMainWindow):
 
 
         # Plot the lag from observations
-        for obs in self.traj.observations:
+        _, lengths = self.visiblePoints()
+        for points in lengths:
 
-            if (sr is None) or (obs.state_vect_dist is None):
+            # Mark the points of the additional files with larger symbols
+            marker_size, line_width = 3, 0.5
+            if points.source != 'trajectory':
+                marker_size, line_width = 5, 1
 
-                # Get observed heights
-                height_data = obs.model_ht[obs.ignore_list == 0]
-                
-                # Plot observed lag directly from observations if no simulations are available
-                lag_handle = lag_plot.plot(obs.lag[obs.ignore_list == 0], height_data/1000, marker='x', \
-                    linestyle='dashed', label=obs.station_id, markersize=3, linewidth=0.5)
+            alpha = self.fitPointsAlpha('len', points)
+
+            # Plot observed lag directly from observations if no simulations are available
+            if (sr is None) or (points.len_data is None):
+                lag_plot.plot(points.lag_data, points.height_data/1000, marker='x', linestyle='dashed', \
+                    label=points.station_id, markersize=marker_size, linewidth=line_width, alpha=alpha)
 
 
             # Recompute the lag using simulated parameters
             else:
 
                 # Compute the observed lag
-                obs_lag = obs.state_vect_dist[obs.ignore_list == 0] \
-                    - self.sim_vel_beg*obs.time_data[obs.ignore_list == 0]
+                obs_lag = points.len_data - self.sim_vel_beg*points.time_data
 
                 # Compute the corrected heights, so the simulations and the observations match
-                obs_ht = self.sim_norm_ht_interp(obs.state_vect_dist[obs.ignore_list == 0])
-                
-                # # Take the observed heights
-                # obs_ht = obs.model_ht[obs.ignore_list == 0]
+                obs_ht = self.sim_norm_ht_interp(points.len_data)
 
                 # Plot the observed lag
-                lag_handle = lag_plot.plot(obs_lag, obs_ht/1000, marker='x', \
-                    linestyle='dashed', label=obs.station_id, markersize=3, linewidth=0.5)
-                
+                lag_handle = lag_plot.plot(obs_lag, obs_ht/1000, marker='x', linestyle='dashed', \
+                    label=points.station_id, markersize=marker_size, linewidth=line_width, alpha=alpha)
 
-                # Sample the simulated normalized length at observed times
-                sim_norm_len_sampled = self.sim_norm_len_interp(obs.time_data[obs.ignore_list == 0])
-
-                # Compute the length residuals
-                len_res = obs.state_vect_dist[obs.ignore_list == 0] - sim_norm_len_sampled
+                # Compute the length residuals at the observed times
+                len_res = points.len_data - self.sim_norm_len_interp(points.time_data)
 
                 # Plot the length residuals
-                lag_residuals_plot.scatter(len_res, obs_ht/1000, marker='+', \
-                    c=lag_handle[0].get_color(), label="Leading, {:s}".format(obs.station_id), s=6)
-                
-
-
-                # ### Compute the residuals from simulated, brightest point on the trajectory ###
-
-                # # Get simulated lags at the same height as observed
-                # brightest_interp =  scipy.interpolate.interp1d(-brightest_ht_arr, brightest_lag_sim, \
-                #     bounds_error=False, fill_value=0)
-
-                # obs_height_indices = height_data > np.min(brightest_ht_arr)
-                # obs_hts = height_data[obs_height_indices]
-                # brightest_residuals = obs.lag[obs.ignore_list == 0][obs_height_indices] \
-                #     - brightest_interp(-obs_hts)
-
-                # # Plot the lag residuals
-                # lag_residuals_plot.scatter(brightest_residuals, obs_hts/1000, marker='+', \
-                #     c=lag_handle[0].get_color(), label="Brightest, {:s}".format(obs.station_id), s=6)
-
-                # ### ###
-
-
-                # ### Compute the residuals from simulated, leading point on the trajectory ###
-
-                # # Get simulated lags at the same height as observed
-                # leading_interp =  scipy.interpolate.interp1d(-leading_ht_arr, leading_lag_sim, \
-                #     bounds_error=False, fill_value=0)
-                # obs_height_indices = height_data > np.min(leading_ht_arr)
-                # obs_hts = height_data[obs_height_indices]
-                # leading_residuals = obs.lag[obs.ignore_list == 0][obs_height_indices] \
-                #     - leading_interp(-obs_hts)
-
-                # # Plot the lag residuals
-                # lag_residuals_plot.scatter(leading_residuals, obs_hts/1000, marker='s', \
-                #     c=lag_handle[0].get_color(), label="Leading, {:s}".format(obs.station_id), s=6)
-
-                # ### ###
-
-
-
-        # Plot additional observations from the .met file (if available, only for CAMO)
-        if self.met_obs is not None:
-
-            # Plot additional lags for all sites (plot only mirfit lags)
-            for site in self.met_obs.sites:
-
-                time_data = self.met_obs.time_data[site]
-                state_vect_dist_data = self.met_obs.state_vect_dist_data[site]
-
-                # Only plot mirfit lags
-                if self.met.mirfit:
-
-                    # Compute the observed lag
-                    obs_lag = state_vect_dist_data - self.sim_vel_beg*time_data
-
-                    # Compute the corrected heights, so the simulations and the observations match
-                    obs_ht = self.sim_norm_ht_interp(state_vect_dist_data)
-
-                    # # Get observed heights
-                    # obs_ht = self.met_obs.height_data[site]
-
-                    # Plot the observed lag
-                    lag_handle = lag_plot.plot(obs_lag, obs_ht/1000, marker='x', \
-                        linestyle='dashed', label=str(site),  markersize=5, linewidth=1)
-                    
-
-                    # Sample the simulated normalized length at observed times
-                    sim_norm_len_sampled = self.sim_norm_len_interp(time_data)
-
-                    # Compute the length residuals
-                    len_res = state_vect_dist_data - sim_norm_len_sampled
-
-                    # Plot the length residuals
-                    lag_residuals_plot.scatter(len_res, obs_ht/1000, marker='+', \
-                        c=lag_handle[0].get_color(), label="Leading, {:s}".format(str(site)), s=6)
+                lag_residuals_plot.scatter(len_res, obs_ht/1000, marker='+', c=lag_handle[0].get_color(), \
+                    label="Leading, {:s}".format(points.station_id), s=6, alpha=alpha)
 
 
         # Get X plot limits before the simulated lag is plotted
@@ -5071,6 +5223,13 @@ class MetSimGUI(QMainWindow):
             # Plot the lag
             lag_plot.plot(sim_lag, sim_lag_ht/1000, 
                           label='Simulated - leading', color='k', alpha=0.5, linestyle='dashed')
+
+            # Plot the lag of the result of the fit from the same speed
+            if (self.fit_candidate is not None) and (not show_previous):
+                fit_ht, fit_time, fit_len, fit_vel = simulationFromHeight(self.fit_candidate, \
+                    self.traj.rbeg_ele)
+                fit_time = fit_time + self.fitTimeOffset(fit_time, fit_len, fit_vel)
+                lag_plot.plot(fit_len - self.sim_vel_beg*fit_time, fit_ht/1000, **FIT_CANDIDATE_STYLE)
 
 
             # # Plot lag of the brightest point on the trajectory
@@ -5088,6 +5247,19 @@ class MetSimGUI(QMainWindow):
         # Set parameters for the lag plot
         lag_plot.set_ylim([self.plot_end_ht + END_HT_PAD, self.plot_beg_ht + BEG_HT_PAD])
         lag_plot.set_xlim([x_min, x_max])
+
+        # Plot the lags of the fragments of every fragmentation entry
+        if (sr is not None) and self.const.fragmentation_show_individual_lcs:
+
+            def fragmentLag(frag_entry):
+                """ Compute the lag of the leading fragment of the entry as for the whole simulation. """
+
+                norm_time = frag_entry.main_motion_time_data - self.sim_time_beg + self.sim_time_offset
+                lag = frag_entry.main_length_data - self.sim_len_beg - self.sim_vel_beg*norm_time
+
+                return lag, frag_entry.main_frag_height_data/1000
+
+            plotFragments(lag_plot, sr.const.fragmentation_entries, fragmentLag)
 
         lag_plot.set_xlabel('Lag (m)')
         lag_plot.set_ylabel('Height (km)')
@@ -5313,6 +5485,18 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def updateWakeHeightLines(self):
+        """ Plot lines on the magnitude, velocity and lag plots at the height at which the wake is shown. """
+
+        self.magnitudePlotWakeLines, self.magnitudePlotWakeLineLabels \
+            = self.redrawWakeHeightLine(self.magnitudePlot, self.magnitudePlotWakeLines, \
+                label_handles=self.magnitudePlotWakeLineLabels, draw_label=True)
+        self.velocityPlotWakeLines, _ = self.redrawWakeHeightLine(self.velocityPlot, \
+            self.velocityPlotWakeLines)
+        self.lagPlotWakeLines, _ = self.redrawWakeHeightLine(self.lagPlot, self.lagPlotWakeLines)
+
+
+
     def updateWakePlot(self, show_previous=False):
         """ Plot the wake. """
 
@@ -5331,12 +5515,7 @@ class MetSimGUI(QMainWindow):
 
 
         # Plot lines on mag, vel, lag plots indicating where the wake is shown
-        self.magnitudePlotWakeLines, self.magnitudePlotWakeLineLabels \
-            = self.redrawWakeHeightLine(self.magnitudePlot, self.magnitudePlotWakeLines, \
-                label_handles=self.magnitudePlotWakeLineLabels, draw_label=True)
-        self.velocityPlotWakeLines, _ = self.redrawWakeHeightLine(self.velocityPlot, \
-            self.velocityPlotWakeLines)
-        self.lagPlotWakeLines, _ = self.redrawWakeHeightLine(self.lagPlot, self.lagPlotWakeLines)
+        self.updateWakeHeightLines()
 
 
 
@@ -5654,12 +5833,214 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def simulationState(self):
+        """ Take the state of the GUI which gives the simulation.
+
+        Return:
+            [dict] The attributes of the GUI named in STATE_ATTRIBUTES, which are not copied.
+        """
+
+        return {name: getattr(self, name) for name in STATE_ATTRIBUTES}
+
+
+
+    def setSimulationState(self, state):
+        """ Set the state of the GUI which gives the simulation. The input boxes have to be updated after it.
+
+        Arguments:
+            state: [dict] State taken with simulationState().
+        """
+
+        for name in state:
+            setattr(self, name, state[name])
+
+
+
+    def fitRMS(self):
+        """ Compute how well the shown simulation fits the points used in the fits, as they are plotted.
+
+        Return:
+            (rms_mag, rms_len): [tuple of tuples] For the magnitudes and the lengths (m), the root mean square
+                of the residuals, the number of the points to which the simulation can be compared, and the
+                number of all points.
+        """
+
+        return self.pointsRMS(self.fitInputData())
+
+
+
+    def stationRMS(self):
+        """ Compute how well the shown simulation fits the points of every station, also of the ones which are
+            not used in the fits.
+
+        Return:
+            [dict] Root mean square of the residuals of the magnitudes or the lengths (m), by the tuples of
+                'lum' or 'len' and the key of the points. NaN if there is nothing to compare.
+        """
+
+        light_curves, lengths = self.visiblePoints()
+
+        rms = {}
+        if self.simulation_results is not None:
+
+            for points in light_curves:
+                rms[('lum', ) + points.key()] = self.pointsRMS(fitInputRows([points], []))[0][0]
+
+            for points in lengths:
+                if points.len_data is not None:
+                    rms[('len', ) + points.key()] = self.pointsRMS(fitInputRows([], [points]))[1][0]
+
+        return rms
+
+
+
+    def pointsRMS(self, fit_input_data):
+        """ Compute how well the shown simulation fits the given points, as they are plotted.
+
+        Arguments:
+            fit_input_data: [ndarray] The points, see wmpl.MetSim.VisiblePoints.fitInputRows.
+
+        Return:
+            (rms_mag, rms_len): [tuple of tuples] See fitRMS.
+        """
+
+        height_data, mag_data, time_data, len_data = fit_input_data.T
+
+        # Interpolate the simulated magnitude at the observed heights
+        mag_sim = scipy.interpolate.interp1d(self.simulation_results.leading_frag_height_arr, \
+            self.simulation_results.abs_magnitude, bounds_error=False)(height_data)
+
+        rms_list = []
+        for obs_data, sim_data in [(mag_data, mag_sim), (len_data, self.sim_norm_len_interp(time_data))]:
+
+            residuals = (obs_data - sim_data)[np.isfinite(obs_data)]
+            compared = np.isfinite(residuals)
+
+            rms = np.sqrt(np.mean(residuals[compared]**2)) if np.any(compared) else np.nan
+            rms_list.append((rms, np.sum(compared), len(residuals)))
+
+
+        return tuple(rms_list)
+
+
+
+    def addToHistory(self):
+        """ Add the simulated solution to the history. If the same one was already simulated, only its state
+            and the residuals are updated.
+        """
+
+        state = self.simulationState()
+        state['const'] = copyConstants(self.const)
+
+        # Name the changes since the last simulation
+        changed = "first simulation"
+        if self.solution is not None:
+            changed = ", ".join(changedConstants(state['const'], self.solution.state['const']))
+
+        self.solution = SimulatedSolution(state, changed)
+
+        # Find the same solution in the history
+        for solution in self.history:
+            if not changedConstants(state['const'], solution.state['const']):
+                solution.state = state
+                self.solution = solution
+                break
+
+        else:
+            self.history.append(self.solution)
+
+        self.solution.rms_mag, self.solution.rms_len = self.fitRMS()
+
+        if self.history_window is not None:
+            self.history_window.updateTable(self.solution)
+
+        if self.fit_window is not None:
+            self.fit_window.guiSimulated()
+
+
+
+    def openHistoryWindow(self, event):
+        """ Open the window with the simulated solutions. """
+
+        if self.history_window is None:
+            self.history_window = HistoryWindow(self, self.history, self.restoreSolution)
+            self.history_window.updateTable(self.solution)
+
+        self.history_window.show()
+        self.history_window.raise_()
+
+
+
+    def restoreSolution(self, solution):
+        """ Restore a solution from the history and simulate it. Its fragmentation entries are written to the
+            fragmentation file it was made with.
+
+        Arguments:
+            solution: [SimulatedSolution object] Solution from the history.
+        """
+
+        self.setSimulationState(solution.state)
+        self.const = copyConstants(solution.state['const'])
+
+        if self.fragmentation is not None:
+            self.fragmentation.fragmentation_entries = self.const.fragmentation_entries
+            self.fragmentation.writeFragmentationFile()
+
+        self.updateInputBoxes()
+        self.runSimulationGUI()
+
+
+
+    def nameSolution(self, name, n_solutions):
+        """ Describe the shown solution in the history by where it is from, if it is a new one.
+
+        Arguments:
+            name: [str] Description.
+            n_solutions: [int] Number of solutions in the history before it was simulated.
+        """
+
+        if len(self.history) > n_solutions:
+            self.solution.changed = name
+            if self.history_window is not None:
+                self.history_window.updateTable(self.solution)
+
+
+
+    def simulateConstants(self, const):
+        """ Show the given constants in the input boxes and simulate them, e.g. the ones of a fit.
+
+        Arguments:
+            const: [Constants object] Constants relative to the ground, which are not changed.
+        """
+
+        state = dict(self.simulationState(), const=const)
+
+        # Let the values differ from their reference values if they do
+        for name, (key, key_ref) in DIFFERENT_VALUES.items():
+            state[name] = state[name] or (getattr(const, key) != getattr(const, key_ref))
+
+        self.restoreSolution(SimulatedSolution(state, ""))
+
+
+
     def showPreviousResults(self):
         """ Show previous simulation results and parameters. """
 
+        # Keep the values typed in the input boxes
+        self.readInputBoxes()
+
+        # The button is released by the message about a value which cannot be read
+        if not self.showPreviousButton.isDown():
+            return None
+
         if self.simulation_results_prev is not None:
 
-            self.updateInputBoxes(show_previous=True)
+            # Take the previous state until the current results are shown again
+            self.state_kept = self.simulationState()
+            self.setSimulationState(self.solution_prev.state)
+            self.const = copyConstants(self.const)
+
+            self.updateInputBoxes()
             self.updateInterpolations(show_previous=True)
             self.updateMagnitudePlot(show_previous=True)
             self.updateVelocityPlot(show_previous=True)
@@ -5668,10 +6049,23 @@ class MetSimGUI(QMainWindow):
 
 
 
+    def hidePreviousResults(self):
+        """ Show the current results again if the previous ones are shown. """
+
+        if self.state_kept is not None:
+            self.showCurrentResults()
+
+
+
     def showCurrentResults(self):
         """ Show current simulation results and parameters. """
 
-        self.updateInputBoxes(show_previous=False)
+        # Return to the current state if the previous one is shown
+        if self.state_kept is not None:
+            self.setSimulationState(self.state_kept)
+            self.state_kept = None
+
+        self.updateInputBoxes()
         self.updateInterpolations(show_previous=False)
         self.updateMagnitudePlot(show_previous=False)
         self.updateVelocityPlot(show_previous=False)
@@ -5916,6 +6310,14 @@ class MetSimGUI(QMainWindow):
 
             self.mpw.canvas.axes.set_xlim(xmin=1e-3)
 
+            # Plot the mass of one fragment of every fragmentation entry
+            if self.const.fragmentation_show_individual_lcs:
+                plotFragments(self.mpw.canvas.axes, sr.const.fragmentation_entries, \
+                    lambda frag_entry: (dynamicPressure(lat_mean, lon_mean, \
+                        frag_entry.main_frag_height_data, self.traj.jdt_ref, \
+                        frag_entry.main_vel_data - sr.v_rotation, gamma=self.const.gamma)/1e6, \
+                        frag_entry.main_mass_data))
+
 
             self.mpw.canvas.axes.legend()
 
@@ -5949,76 +6351,9 @@ class MetSimGUI(QMainWindow):
 
 
         
-        # Plot the magnitude of the total tau
-        self.mpw.canvas.axes.plot(100*sr.tau_total_arr, sr.leading_frag_height_arr/1000, color='k', \
-            alpha=0.5, label="Total")
-
-        # Plot the magnitude of the initial/main fragment
-        self.mpw.canvas.axes.plot(100*sr.tau_main_arr, sr.leading_frag_height_arr/1000, color='blue', 
-            linestyle='solid', linewidth=1, alpha=0.5, label="Main")
-
-        # Plot the magnitude of the eroded and disrupted fragments
-        self.mpw.canvas.axes.plot(100*sr.tau_eroded_arr, sr.leading_frag_height_arr/1000, color='purple', \
-            linestyle='dashed', linewidth=1, alpha=0.5, label="Erosion")
-
-
-        # Plot magnitudes for every fragmentation entry
-        main_f_label = False
-        main_ef_label = False
-        grains_ef_label = False
-        grains_d_label = False
-
-        for frag_entry in self.const.fragmentation_entries:
-
-            label = None
-
-            # Plot magnitude of the main fragment in the fragmentation (not the grains)
-            if len(frag_entry.main_height_data):
-
-                # Choose the color of the main fragment depending on the fragmentation type
-                if frag_entry.frag_type == "F":
-                    line_color = 'blue'
-                    if not main_f_label:
-                        label = "Main F"
-                        main_f_label = True
-                        
-                elif frag_entry.frag_type == "EF":
-                    line_color = 'green'
-                    if not main_ef_label:
-                        label = "Main EF"
-                        main_ef_label = True
-
-                self.mpw.canvas.axes.plot(100*frag_entry.main_tau, frag_entry.main_height_data/1000, \
-                    color=line_color, linestyle='dashed', linewidth=1, alpha=0.5, label=label)
-
-
-            # Plot magnitude of the grains
-            if len(frag_entry.grains_height_data):
-
-                # Eroding grains are purple, dust grains as red
-                if frag_entry.frag_type == "EF":
-                    line_color = 'purple'
-                    if not grains_ef_label:
-                        label = "Grains EF"
-                        grains_ef_label = True
-
-                elif frag_entry.frag_type == "D":
-                    line_color = 'red'
-                    if not grains_d_label:
-                        label = "Grains D"
-                        grains_d_label = True
-
-                self.mpw.canvas.axes.plot(100*frag_entry.grains_tau, frag_entry.grains_height_data/1000, \
-                    color=line_color, linestyle='dashed', linewidth=1, alpha=0.5, label=label)
-
-
-        self.mpw.canvas.axes.legend()
-
-        self.mpw.canvas.axes.set_ylabel("Height (km)")
-        self.mpw.canvas.axes.set_xlabel("Luminous efficiency (%)")
-
-        self.mpw.canvas.axes.set_ylim([self.plot_end_ht + END_HT_PAD, \
-            self.plot_beg_ht + BEG_HT_PAD])
+        # Plot the efficiency in the range of heights of the other plots
+        plotLuminousEfficiency(self.mpw.canvas.axes, sr, self.plot_end_ht + END_HT_PAD, \
+            self.plot_beg_ht + BEG_HT_PAD)
 
         self.mpw.canvas.axes.grid()
 
@@ -6058,8 +6393,8 @@ class MetSimGUI(QMainWindow):
 
 
         # Store previous run results
-        self.const_prev = copy.deepcopy(self.const)
-        self.simulation_results_prev = copy.deepcopy(self.simulation_results)
+        self.solution_prev = self.solution
+        self.simulation_results_prev = self.simulation_results
 
 
         # Read the values from the input boxes
@@ -6110,6 +6445,8 @@ class MetSimGUI(QMainWindow):
         # Update the plots
         self.showCurrentResults()
 
+        self.addToHistory()
+
         # Save the latest run parameters
         try:
             self.saveFitParameters(False, suffix="_latest")
@@ -6122,323 +6459,148 @@ class MetSimGUI(QMainWindow):
 
 
 
-    def autoFitMethodToggle(self, text):
-        """ Select method of auto fit. """
+    def visiblePoints(self):
+        """ Take the observed points which are shown in the plots.
 
-        self.autofit_method = text        
+        Return:
+            (light_curves, lengths): [tuple of lists] VisiblePoints objects of all stations with magnitudes
+                and of all stations with lengths.
+        """
 
-        # Enable/disable PSO options
-        self.inputAutoFitPSOIterations.setDisabled("PSO" not in text)
-        self.inputAutoFitPSOParticles.setDisabled("PSO" not in text)
+        return visibleLightCurves(self.traj, ecsv_obs=self.ecsv_obs, met_obs=self.met_obs, \
+            lc_data=self.lc_data), visibleLengths(self.traj, ecsv_obs=self.ecsv_obs, met_obs=self.met_obs)
 
+
+
+    def fitPointsAlpha(self, kind, points):
+        """ Choose the opacity with which the points of a station are plotted.
+
+        Arguments:
+            kind: [str] 'lum' for the light curve or 'len' for the length.
+            points: [VisiblePoints object] Points of the station.
+
+        Return:
+            [float] Opacity, which is lower for the stations not used in the fits.
+        """
+
+        return UNUSED_POINTS_ALPHA if (kind,) + points.key() in self.fit_stations_off else 1.0
+
+
+
+    def fitPoints(self):
+        """ Take the observed points which are used in the fits, i.e. the visible points of the chosen
+            stations.
+
+        Return:
+            (light_curves, lengths): [tuple of lists] VisiblePoints objects of the chosen stations with
+                magnitudes and of the chosen stations with lengths.
+        """
+
+        light_curves, lengths = self.visiblePoints()
+
+        return [points for points in light_curves if ('lum',) + points.key() not in self.fit_stations_off], \
+            [points for points in lengths if ('len',) + points.key() not in self.fit_stations_off]
 
 
 
     def fitInputData(self):
-        """ Collect the observed points used by the automated fit and by the fit of the time offset.
+        """ Collect the observed points used in the fits, which are the visible points of the chosen stations.
 
         Return:
-            fit_input_data: [ndarray] One row per point with the height (m), the absolute magnitude, the
-                relative time (s) and the length, i.e. the distance from the state vector (m), sorted by
-                height from the top. The magnitude or the length is NaN if it was not measured.
+            fit_input_data: [ndarray] One row per magnitude or length, see
+                wmpl.MetSim.VisiblePoints.fitInputRows.
         """
 
-        # Construct 2D array of height vs. absolute magnitude vs. time vs. length
-        temp_list = []
-        for obs in self.traj.observations:
+        return fitInputRows(*self.fitPoints())
 
 
-            # Extract data
-            height_data = obs.model_ht[obs.ignore_list == 0]
-            time_data = obs.time_data[obs.ignore_list == 0]
 
-            # Take the lengths, which are not measured in the light curves of the USG data
-            if obs.state_vect_dist is None:
-                len_data = np.zeros_like(height_data) + np.nan
+    def fitStationsChanged(self):
+        """ Update the plots and the fit window after the stations used in the fits were changed. """
 
-            else:
-                len_data = obs.state_vect_dist[obs.ignore_list == 0]
+        self.updateComparison()
 
+        if self.fit_window is not None:
+            self.fit_window.updateStations()
 
-            # If the magnitudes are None, only fit the lag
-            if obs.absolute_magnitudes is None:
-                abs_mag_data = np.zeros_like(height_data) + np.nan
 
-            else:
-                abs_mag_data = obs.absolute_magnitudes[obs.ignore_list == 0]    
 
+    def updateComparison(self):
+        """ Update the time offset and the plots which compare the simulation with the observations. """
 
-            temp_arr = np.c_[height_data, abs_mag_data, time_data, len_data]
+        self.updateInterpolations()
+        self.updateMagnitudePlot()
+        self.updateVelocityPlot()
+        self.updateLagPlot()
+        self.updateWakeHeightLines()
 
-            # Skip infinite magnitude
-            temp_arr = temp_arr[~np.isinf(abs_mag_data)]
 
-            temp_list.append(temp_arr)
 
+    def openFitWindow(self, event):
+        """ Open the window in which chosen parameters are fitted. """
 
-        # Add data from the ECSV files (if available)
-        if self.ecsv_obs is not None:
+        if self.fit_window is None:
+            self.fit_window = FitWindow(self)
 
-            for site in self.ecsv_obs.sites:
+        self.fit_window.show()
+        self.fit_window.raise_()
 
-                # Extract data
-                height_data = self.ecsv_obs.height_data[site]
-                abs_mag_data = self.ecsv_obs.abs_mag_data[site]
-                time_data = self.ecsv_obs.time_data[site]
-                len_data = self.ecsv_obs.state_vect_dist_data[site]
 
 
-                temp_arr = np.c_[height_data, abs_mag_data, time_data, len_data]
+    def updateFitState(self):
+        """ Show the state of the active or the last run of this event next to the button of the fit. """
 
-                # Skip infinite magnitude
-                temp_arr = temp_arr[~np.isinf(abs_mag_data)]
+        # Import it here, as it imports the GUI
+        from wmpl.Dynesty.FitRun import describeEvent
 
-                temp_list.append(temp_arr)
+        # Try again at the next update if the files of a run cannot be read now
+        try:
+            text = describeEvent(self.traj_path)
+        except Exception:
+            return None
 
+        self.fitStateLabel.setText(text or "Finds the best values of the parameters and their uncertainties.")
 
-        # Add data from the met file (if available)
-        if self.met_obs is not None:
 
-            # Plot additional magnitudes for all sites
-            for site in self.met_obs.sites:
 
-                # Extract data, without the times if the site has none
-                height_data = self.met_obs.height_data[site]
-                abs_mag_data = self.met_obs.abs_mag_data[site]
-                time_data = self.met_obs.time_data.get(site, np.zeros_like(height_data) + np.nan)
+    def showFitCandidate(self, sr):
+        """ Show the result of a fit in the plots, next to the simulated solution.
 
+        Arguments:
+            sr: [SimulationResults object] Simulation of the result, None to remove it.
+        """
 
-                # Add dummy length data
-                len_data = np.zeros_like(height_data) + np.nan
+        if self.fit_candidate is not sr:
+            self.fit_candidate = sr
+            self.updateComparison()
 
-                temp_arr = np.c_[height_data, abs_mag_data, time_data, len_data]
 
-                # Skip infinite magnitude
-                temp_arr = temp_arr[~np.isinf(abs_mag_data)]
 
-                temp_list.append(temp_arr)
+    def fragmentationFileChanged(self):
+        """ Check if the fragmentation file was edited since it was read.
 
+        Return:
+            [bool] True if its entries are not the ones of the GUI.
+        """
 
-        # Construct single data matrix and sort by reverse height
-        fit_input_data = np.vstack(temp_list)
-        fit_input_data = fit_input_data[np.argsort(fit_input_data[:, 0])[::-1]]
+        if self.fragmentation is None:
+            return False
 
+        return fragmentationFileLines(self.fragmentation.fragmentation_file_path) \
+            != fragmentationEntryLines(self.fragmentation.fragmentation_entries)
 
-        return fit_input_data
 
 
+    def closeEvent(self, event):
+        """ End a running fit and its processes when the main window is closed. """
 
-    def autoFit(self):
-        """ Run the auto fit procedure. """
+        self.fit_state_timer.stop()
 
-        # Read inputs
-        self.readInputBoxes()
+        if self.fit_window is not None:
+            self.fit_window.endFit()
 
+        QMainWindow.closeEvent(self, event)
 
-        # Disable the fit button (have to force update by calling "repaint")
-        self.autoFitButton.setStyleSheet("background-color: red")
-        self.autoFitButton.setDisabled(True)
-        self.repaint()
-
-
-        print()
-        print("===================")
-        print("AUTO FIT REFINEMENT")
-        print("===================")
-        print()
-
-
-        # Store original constants
-        const_original = copy.deepcopy(self.const)
-
-        # Save current simulation results
-        simulation_results_prefit = copy.deepcopy(self.simulation_results)
-
-        # Construct the input data matrix
-        fit_input_data = self.fitInputData()
-
-
-        ### Only fit parameters of fragmentation processes which are used ###
-
-        p0 = []
-        bounds = []
-        param_string = 'm'
-        const = copy.deepcopy(self.const)
-
-
-        # Select meteoroid parameters
-        meteoroid_params = [const.m_init, const.v_init, const.rho, const.sigma]
-        meteoroid_bounds = [[0.1*const.m_init, 2*const.m_init],
-                            [0.9*const.v_init, 1.1*const.v_init],
-                            [100, 6000],
-                            [0.25*const.sigma, 4*const.sigma]]
-
-        p0 += meteoroid_params
-        bounds += meteoroid_bounds
-
-
-        # Add erosion parameters if the erosion is on
-        if const.erosion_on:
-
-            erosion_params = [const.erosion_height_start, const.erosion_coeff, \
-                const.erosion_height_change, const.erosion_coeff_change, \
-                const.erosion_mass_index, const.erosion_mass_min, const.erosion_mass_max]
-
-            erosion_bounds = [[70000, 130000],
-                              [0.0, 5.0/1e6],
-                              [70000, 130000],
-                              [0.0, 5.0/1e6],
-                              [1.0, 3.0],
-                              [1e-12, 1e-9],
-                              [1e-11, 1e-7]]
-
-            p0 += erosion_params
-            bounds += erosion_bounds
-
-            param_string += 'e'
-
-
-        # Add distuption parameters if the disruption is on
-        if const.disruption_on:
-
-            disruption_params = [const.compressive_strength, const.disruption_erosion_coeff, \
-                const.disruption_mass_index, const.disruption_mass_min_ratio, \
-                const.disruption_mass_max_ratio, const.disruption_mass_grain_ratio]
-
-            disruption_bounds = [[0.1*const.compressive_strength, 10*const.compressive_strength],
-                                 [0.0, 1.0/1e6],
-                                 [1.0, 3.0],
-                                 [0.01, 50.0],
-                                 [0.1, 80.0],
-                                 [0.0, 100.0]]
-
-            p0 += disruption_params
-            bounds += disruption_bounds
-
-            param_string += 'd'
-
-
-        ### ###
-
-
-
-        # Normalize the fit parameters to the [0, 1] range
-        mini_norm_handle = MinimizationParameterNormalization(p0)
-        p0_normed, bounds_normed = mini_norm_handle.normalizeBounds(bounds)
-
-
-        # Print residual value
-        print("Starting residual value: {:.5f}".format(fitResiduals(p0_normed, fit_input_data, \
-            param_string, const, self.traj, mini_norm_handle, mag_weight=self.autofit_mag_weight, \
-            lag_weights=self.autofit_lag_weights, lag_weight_ht_change=self.autofit_lag_weight_ht_change, \
-            verbose=False, fit_time_offset=const.fit_lag_time_offset)))
-        print()
-
-
-
-        print("Method:", self.autofit_method)
-
-
-        if self.autofit_method == "Local":
-
-            ### scipy minimize ###
-
-            # Run the fit
-            res = scipy.optimize.minimize(fitResiduals, p0_normed, args=(fit_input_data, param_string, \
-                const, self.traj, mini_norm_handle, self.autofit_mag_weight, self.autofit_lag_weights, \
-                self.autofit_lag_weight_ht_change, True, self, const.fit_lag_time_offset), \
-                bounds=bounds_normed, tol=0.001)
-
-            print(res)
-
-            fit_params = res.x
-
-
-            ### ###
-
-
-        # PSO optimization
-        else:
-
-            print()
-            print("N particles:", self.pso_particles)
-            print("Iterations:", self.pso_iterations)
-
-            ### pyswarms ###
-
-            import pyswarms as ps
-            from pyswarms.utils.plotters import plot_cost_history
-
-
-            # Set up hyperparameters
-            #options = {'c1': 0.5, 'c2': 0.7, 'w':0.9}
-            options = {'c1': 0.6, 'c2': 0.3, 'w': 0.9, 'k': 10, 'p': 1}
-
-
-            # Set up bounds (min, max) are (0, 1)
-            pso_bounds = (np.zeros(len(p0_normed)), np.ones(len(p0_normed)))
-
-
-            init_pos = None
-
-
-            # If PSO local optimization is desired, create a tight cluster of particles around the initial
-            #   parameters
-            if self.autofit_method == "PSO local":
-
-                # Create particles in a tight Gaussian around the initial parameters
-                init_pos = np.random.normal(loc=p0_normed, scale=0.2 + np.zeros_like(p0_normed), \
-                    size=(self.pso_particles - 1, len(p0_normed)))
-                init_pos[init_pos < 0] = abs(init_pos[init_pos < 0])
-                init_pos[init_pos > 1] = 1 - init_pos[init_pos > 1] + 1
-
-                # Add manual fit to initial positions
-                init_pos = np.append(init_pos, np.array([p0_normed]), axis=0)
-
-
-            # Call instance of PSO with bounds argument
-            optimizer = ps.single.LocalBestPSO(n_particles=self.pso_particles, dimensions=len(p0_normed), \
-                options=options, bounds=pso_bounds, bh_strategy='reflective', vh_strategy='invert', \
-                init_pos=init_pos)
-
-
-            # Run PSO
-            cost, pos = optimizer.optimize(fitResidualsListArguments, iters=self.pso_iterations, \
-                n_processes=mp.cpu_count() - 1, fit_input_data=fit_input_data, param_string=param_string, \
-                const_original=const, traj=self.traj, mini_norm_handle=mini_norm_handle, \
-                mag_weight=self.autofit_mag_weight, lag_weights=self.autofit_lag_weights, \
-                lag_weight_ht_change=self.autofit_lag_weight_ht_change, verbose=False, \
-                fit_time_offset=const.fit_lag_time_offset)
-
-            print(cost, pos)
-
-            fit_params = pos
-
-
-            # Plot the cost history
-            plot_cost_history(optimizer.cost_history)
-            plt.show()
-
-            ### ###
-
-
-
-        # Enable the fit button
-        self.autoFitButton.setDisabled(False)
-        self.autoFitButton.setStyleSheet("background-color: #efebe7")
-
-
-        # Init a Constants instance with fitted parameters
-        const_fit = extractConstantParams(const_original, fit_params, param_string, mini_norm_handle)
-
-        # Assign fitted parameters and run the Simulation
-        self.const = const_fit
-        self.updateInputBoxes()
-        self.runSimulationGUI()
-
-        # Store the simulation results prior to auto fit as the previous simulation results
-        self.const_prev = const_original
-        self.simulation_results_prev = simulation_results_prefit
 
 
     def toggleFragmentation(self, event):
@@ -6484,13 +6646,22 @@ class MetSimGUI(QMainWindow):
         fragmentation_file_path = QFileDialog.getOpenFileName(self, "Choose the fragmentation file", \
             self.dir_path, "Fragmentation file (*.txt)")[0]
 
+        # If it was cancelled, end function
+        if not fragmentation_file_path:
+            return None
+
 
         print("Loading fragmentation file:", fragmentation_file_path)
 
 
-        # Load the fragmentation data
-        self.fragmentation = FragmentationContainer(self, fragmentation_file_path)
+        # Load the fragmentation data, keeping the exact values of the entries if it is the present file
+        if (self.fragmentation is None) or (os.path.abspath(self.fragmentation.fragmentation_file_path) \
+            != os.path.abspath(fragmentation_file_path)):
+
+            self.fragmentation = FragmentationContainer(self, fragmentation_file_path)
+
         self.fragmentation.loadFragmentationFile()
+        self.const.fragmentation_file_name = os.path.basename(fragmentation_file_path)
 
         print("Loaded fragments:")
         for frag_entry in self.fragmentation.fragmentation_entries:
@@ -6503,6 +6674,10 @@ class MetSimGUI(QMainWindow):
         # Open a few fragmentation file, if one doesn't exist
         if self.fragmentation is None:
             self.newFragmentationFile()
+
+        # If it was cancelled, end function
+        if self.fragmentation is None:
+            return None
 
         self.fragmentation.addFragmentation(frag_type)
 
@@ -6586,6 +6761,85 @@ class MetSimGUI(QMainWindow):
 
         print("Saved fit parameters to:", os.path.join(dir_path, file_name))
 
+
+
+
+    def lostFragmentsWarning(self, const):
+        """ Check if loading a fit would overwrite entries of the fragmentation file which are not kept
+            anywhere else, e.g. as they were not simulated in this session.
+
+        Arguments:
+            const: [Constants object] Constants of the fit to load.
+
+        Return:
+            [list] Text of the warning, empty if nothing would be lost.
+        """
+
+        file_path = os.path.join(self.dir_path, const.fragmentation_file_name)
+        lines_file = fragmentationFileLines(file_path)
+        if (not const.fragmentation_entries) or (not lines_file):
+            return []
+
+        # Compare the file with the fit and with the solutions in the history
+        for const_kept in [const] + [solution.state['const'] for solution in self.history]:
+            if lines_file == fragmentationEntryLines(const_kept.fragmentation_entries):
+                return []
+
+        return ["The fragmentation entries in {:s} ({:d}) differ from those of the fit and of all solutions " \
+            "in the history. They will be replaced and lost, so copy the file first if you need " \
+            "them.".format(os.path.basename(file_path), len(lines_file))]
+
+
+
+    def loadFitParameters(self, event):
+        """ Choose a JSON file with saved fit parameters, load it and simulate it. """
+
+        file_path = QFileDialog.getOpenFileName(self, "Choose the saved fit parameters", self.dir_path, \
+            "Fit parameters (*.json)")[0]
+
+        # If it was cancelled, end function
+        if not file_path:
+            return None
+
+        file_name = os.path.basename(file_path)
+
+        msg = QMessageBox()
+        msg.setWindowTitle("Load fit parameters")
+
+        # Read the file, and check that it has the parameters of a fit
+        try:
+            const, const_json = loadConstants(file_path)
+            if 'm_init' not in dict(const_json.get('const', {}), **const_json):
+                raise ValueError("no initial mass")
+
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            msg.setIcon(QMessageBox.Critical)
+            msg.setText("{:s} is not a file with fit parameters.".format(file_name))
+            msg.setInformativeText(str(e))
+            msg.exec_()
+            return None
+
+        # Ask if the simulation may not be the same as when the fit was saved
+        warnings = savedFitWarnings(const, self.atm_info_event) + self.lostFragmentsWarning(const)
+        if warnings:
+            msg.setIcon(QMessageBox.Warning)
+            msg.setText("Load {:s}?".format(file_name))
+            msg.setInformativeText("\n\n".join(warnings))
+            msg.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+            if msg.exec_() != QMessageBox.Ok:
+                return None
+
+        print("Loading fit parameters from:", file_path)
+
+        # Set the constants in the same way as when the GUI is started with the file
+        self.setLoadedConstants(const, const_json)
+        self.setAtmosphereDensity(keep_polynomial=(not self.refit_atm))
+        self.updateInputBoxes()
+
+        # Simulate the fit, and name the file in the history if it is a new solution
+        n_solutions = len(self.history)
+        self.runSimulationGUI()
+        self.nameSolution("loaded {:s}".format(file_name), n_solutions)
 
 
 
@@ -6775,25 +7029,13 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('-c', '--lc', metavar='LIGHT_CURVE', \
         help="""Additional light curve given in a comma-separated CSV file. The beginning of every station \
-        entry should start with 'Station: Name', followed by the height in km and the absolute magnitude. E.g.
+        entry should start with '# Station: Name', followed by the time in s, the height in km and the \
+        absolute magnitude. E.g.
         # Station: XX0001
-        # Height (km), Abs Magnitude
-          102.3996248,  -8.021
-          101.2172498,  -8.036
-          100.0348748,  -8.142
-           98.8524998,  -8.607
-           97.6701248,  -8.703
-           96.4877498,  -8.788
-           95.3053748,  -9.084
-           94.1229998,  -9.399
-           92.9406248   -9.475
-           91.7582498,  -9.671
-           90.5758747,  -9.956
-           89.3934997, -10.061
-           88.2111247, -10.227
-           87.0287497, -10.412
-           85.8463747, -10.588
-           84.6639997, -10.763
+        # Time (s), Height (km), Abs Magnitude
+        0.5672, 102.3996248, -8.021
+        0.6006, 101.2172498, -8.036
+        0.6339, 100.0348748, -8.142
         """, type=str)
 
     arg_parser.add_argument('-w', '--wid', metavar='WID_FILES', \
@@ -7054,5 +7296,8 @@ if __name__ == "__main__":
 
 
     main_window.show()
+
+    # Do not end the GUI after an error in one of its functions
+    sys.excepthook = printSlotError
 
     sys.exit(app.exec_())

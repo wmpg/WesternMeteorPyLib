@@ -42,10 +42,14 @@ the larger tools live in [wmpl/Docs](wmpl/Docs):
 
  * [Solving a trajectory](wmpl/Docs/Trajectory.md) - turning multi-station observations into a trajectory pickle, which is the input to the other tools
  * [Drag fit of the motion along a trajectory](wmpl/Docs/DragFit.md) - the drag model of the motion along a solved trajectory, sampling it by height or time for dark flight, and interpreting the ballistic coefficient
+ * [Correlating RMS data](wmpl/Docs/Correlator.md) - finding and solving the trajectories in a whole archive of RMS observations, and keeping it up to date
+ * [Distributed processing of RMS data](wmpl/Docs/CorrelatorDistributed.md) - spreading the work of the correlator over a parent and several child computers
  * [REBOUND orbital integration](wmpl/Docs/REBOUND.md) - integrating a meteoroid orbit back or forward in time, close encounters and impacts, Monte Carlo clones, radiation forces and chaos indicators
  * [DynestyMetSim](wmpl/Dynesty/README.md) - nested-sampling fits of the erosion ablation model to a meteor light curve and dynamics
+ * [MetSim GUI](wmpl/Docs/MetSimGUI.md) - fitting the light curve and dynamics of a meteor by hand with the erosion ablation model
  * [Orbit dissimilarity criteria](wmpl/Docs/OrbitSimilarity.md) - measuring how similar two orbits are, which criterion to pick, and why their thresholds are not interchangeable
  * [Classifying a single orbit](wmpl/Docs/OrbitClassification.md) - the Tisserand parameter, the cometary tests, and the Tancredi scheme for asteroids in cometary orbits
+ * [Entry speed at another planet](wmpl/Docs/PlanetEncounter.md) - how fast a meteoroid on a known orbit would enter the atmosphere of Venus, the Earth or Mars
  * [Choosing a D-criterion threshold](wmpl/Docs/DThresholds.md) - the other half of a stream search, and why the traditional threshold is too permissive to use
 
 

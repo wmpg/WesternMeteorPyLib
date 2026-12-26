@@ -33,7 +33,7 @@ from __future__ import print_function, division, absolute_import
 
 import math
 import numpy as np
-from datetime import datetime, timedelta, MINYEAR
+from datetime import datetime, timedelta, MINYEAR, MAXYEAR
 
 
 from wmpl.Config import config
@@ -66,6 +66,9 @@ J2000_OBLIQUITY = np.radians(23.4392911111)
 JULIAN_EPOCH = datetime(2000, 1, 1, 12) # J2000.0 noon
 J2000_JD = timedelta(2451545) # J2000.0 epoch in julian days
 
+# The Gregorian calendar repeats exactly after 400 years, which is this number of days
+GREGORIAN_CYCLE_DAYS = 146097
+
 class EARTH_CONSTANTS(object):
     """ Holds Earth's shape and physical parameters. """
 
@@ -80,6 +83,12 @@ class EARTH_CONSTANTS(object):
 
         # Earth mass (kg)
         self.MASS = 5.9722e24
+
+        # Gravitational parameter of the Earth, WGS84 (m^3/s^2)
+        self.GM = 3.986004418e14
+
+        # Rotation rate of the Earth, one turn per sidereal day (rad/s)
+        self.ROTATION_RATE = 2*np.pi/86164.09053
 
 # Initialize Earth shape constants object
 EARTH = EARTH_CONSTANTS()
@@ -178,7 +187,8 @@ def date2JD(year, month, day, hour, minute, second, millisecond=0, UT_corr=0.0):
     """ Convert date and time to Julian Date in J2000.0. 
     
     Arguments:
-        year: [int] year
+        year: [int] year in the Gregorian calendar, which is also used for dates before its introduction. The
+            year 0 is 1 BC, and -1 is 2 BC.
         month: [int] month
         day: [int] day of the date
         hour: [int] hours
@@ -195,6 +205,13 @@ def date2JD(year, month, day, hour, minute, second, millisecond=0, UT_corr=0.0):
 
     # Convert all input arguments to integer (except milliseconds)
     year, month, day, hour, minute, second = map(int, (year, month, day, hour, minute, second))
+
+    # Shift years outside the range of the datetime library by whole Gregorian calendar cycles
+    if not (MINYEAR <= year <= MAXYEAR):
+        cycles = (year - 2000)//400
+
+        return date2JD(year - 400*cycles, month, day, hour, minute, second, millisecond=millisecond, \
+            UT_corr=UT_corr) + GREGORIAN_CYCLE_DAYS*cycles
 
     # Create datetime object of current time
     dt = datetime(year, month, day, hour, minute, second, int(millisecond*1000))
@@ -229,11 +246,13 @@ def jd2Date(jd, UT_corr=0, dt_obj=False, tzinfo=None):
 
     Keyword arguments:
         UT_corr: [float] UT correction in hours (difference from local time to UT)
-        dt_obj: [bool] returns a datetime object if True. False by default.
+        dt_obj: [bool] returns a datetime object if True. False by default. These objects only have the years
+            1 to 9999, and all dates outside of this range become the start of the year 1.
         tzinfo: [timezone object] timezone information for the datetime object
 
     Return:
-        (year, month, day, hour, minute, second, millisecond)
+        (year, month, day, hour, minute, second, millisecond) - In the Gregorian calendar, which is also used
+            for dates before its introduction. The year 0 is 1 BC, and -1 is 2 BC.
 
     """
 
@@ -243,10 +262,19 @@ def jd2Date(jd, UT_corr=0, dt_obj=False, tzinfo=None):
         
         date = dt + JULIAN_EPOCH - J2000_JD + timedelta(hours=UT_corr) 
 
-    # If the date is out of range (i.e. before year 1) use year 1. This is the limitation in the datetime
-    # library. Time handling should be switched to astropy.time
+    # The date is out of the range of the datetime library (years 1 to 9999)
     except OverflowError:
+
+        # Shift the date into this range by whole cycles of the calendar
+        if (not dt_obj) and np.isfinite(jd):
+            cycles = int((jd - J2000_JD.days)//GREGORIAN_CYCLE_DAYS)
+            shifted = jd2Date(jd - GREGORIAN_CYCLE_DAYS*cycles, UT_corr=UT_corr)
+
+            return (shifted[0] + 400*cycles, ) + shifted[1:]
+
+        # The datetime objects cannot have such dates, so use the year 1
         date = datetime(MINYEAR, 1, 1, 0, 0, 0)
+
     # on rare occasions the date might be not-a-number, we need to trap that. 
     except ValueError:
         date = datetime(MINYEAR, 1, 1, 0, 0, 0)
@@ -339,8 +367,8 @@ def jd2DynamicalTimeJD(jd):
         [float] Dynamical time Julian date.
     """
 
-    # Leap seconds as of 2017 (default)
-    leap_secs = 37.0
+    # Leap seconds as of 2017 (default). Before the start of the table in 1961, the first value is the closest
+    leap_secs = config.leap_seconds[0][1] if config.leap_seconds else 37.0
 
 
     # Get the relevant number of leap seconds for the given JD
@@ -356,6 +384,29 @@ def jd2DynamicalTimeJD(jd):
 
     return jd_dyn
 
+
+
+
+def jd2DynamicalTimeJDArray(jd_arr):
+    """ Converts UTC Julian dates to dynamical time (Terrestrial Time, TT) Julian dates, as
+        jd2DynamicalTimeJD() for each date. The leap seconds are those of the first and the last date, or of
+        each date if they differ, so a long series is converted at once.
+
+    Arguments:
+        jd_arr: [ndarray] Julian dates.
+
+    Return:
+        [ndarray] Dynamical time Julian dates.
+    """
+
+    jd_arr = np.atleast_1d(np.asarray(jd_arr, dtype=float))
+    offset_beg = jd2DynamicalTimeJD(np.min(jd_arr)) - np.min(jd_arr)
+    offset_end = jd2DynamicalTimeJD(np.max(jd_arr)) - np.max(jd_arr)
+
+    if offset_beg == offset_end:
+        return jd_arr + offset_beg
+
+    return np.array([jd2DynamicalTimeJD(jd) for jd in jd_arr])
 
 
 
@@ -714,17 +765,19 @@ def altAz2RADec(azim, elev, jd, lat, lon):
             dec: [float] declination (radians)
     """
     
-    # Calculate hour angle
-    ha = np.arctan2(-np.sin(azim), np.tan(elev)*np.cos(lat) - np.cos(azim)*np.sin(lat))
+    # Calculate hour angle without dividing by cos(elev) so elevations past zenith keep the right quadrant
+    ha = np.arctan2(-np.sin(azim)*np.cos(elev), \
+        np.sin(elev)*np.cos(lat) - np.cos(elev)*np.cos(azim)*np.sin(lat))
 
     # Calculate Local Sidereal Time
     lst = np.radians(jd2LST(jd, np.degrees(lon))[0])
-    
+
     # Calculate right ascension
     ra = (lst - ha)%(2*np.pi)
 
     # Calculate declination
-    dec = np.arcsin(np.sin(lat)*np.sin(elev) + np.cos(lat)*np.cos(elev)*np.cos(azim))
+    sin_dec = np.clip(np.sin(lat)*np.sin(elev) + np.cos(lat)*np.cos(elev)*np.cos(azim), -1.0, 1.0)
+    dec = np.arcsin(sin_dec)
 
     return ra, dec
 
@@ -759,14 +812,12 @@ def raDec2AltAz(ra, dec, jd, lat, lon):
     # Constrain the hour angle to [-pi, pi] range
     ha = (ha + np.pi)%(2*np.pi) - np.pi
 
-    # Calculate the azimuth
-    azim = np.pi + np.arctan2(np.sin(ha), np.cos(ha)*np.sin(lat) - np.tan(dec)*np.cos(lat))
+    # Calculate azimuth without dividing by cos(dec) so declinations at or past the poles stay defined
+    azim = (np.pi + np.arctan2(np.sin(ha)*np.cos(dec), \
+        np.cos(ha)*np.cos(dec)*np.sin(lat) - np.sin(dec)*np.cos(lat)))%(2*np.pi)
 
-    # Calculate the sine of elevation
-    sin_elev = np.sin(lat)*np.sin(dec) + np.cos(lat)*np.cos(dec)*np.cos(ha)
-
-    # Wrap the sine of elevation in the [-1, +1] range
-    sin_elev = (sin_elev + 1)%2 - 1
+    # Calculate the sine of elevation and clamp to [-1, 1] against rounding at the zenith or nadir
+    sin_elev = np.clip(np.sin(lat)*np.sin(dec) + np.cos(lat)*np.cos(dec)*np.cos(ha), -1.0, 1.0)
 
     elev = np.arcsin(sin_elev)
 
@@ -980,17 +1031,18 @@ def rectangular2EclipticCoord(x, y, z):
         the ecliptic reference frame, J2000 equinox, and in kilometers.
 
     Arguments:
-        x
-        y
-        z
+        x: [float or ndarray] X coordinate (km).
+        y: [float or ndarray] Y coordinate (km).
+        z: [float or ndarray] Z coordinate (km).
 
     Return:
-        L, B, r_au
+        L, B, r_au: [tuple of floats or ndarrays] Ecliptic longitude and latitude (radians), and the distance
+            (AU).
 
     """
 
-    # Calculate the distance from the Sun to the Earth in km
-    r = vectMag(np.array([x, y, z]))
+    # Calculate the distance from the Sun to the Earth in km, separately for every position
+    r = np.linalg.norm(np.array([x, y, z]), axis=0)
 
     # Calculate the ecliptic latitude
     B = np.arcsin(z/r)
@@ -1282,9 +1334,21 @@ def eclipticRectangularPrecession(start_jd, end_jd, x, y, z):
     """ Precess ecliptic rectangular coordinates from one epoch to the other.
 
         Source: Jean Meeus, Astronomical Algorithms, p. 137
+
+    Arguments:
+        start_jd: [float] Julian date of the equinox of the given coordinates (dynamical time).
+        end_jd: [float] Julian date of the equinox of the returned coordinates (dynamical time).
+        x: [float or ndarray] X component in the ecliptic frame of start_jd.
+        y: [float or ndarray] Y component.
+        z: [float or ndarray] Z component.
+
+    Return:
+        (x, y, z): [tuple of floats or ndarrays] Components in the ecliptic frame of end_jd, in the units of
+            the input.
     """
 
-    T = (start_jd - end_jd)/36525.0
+    # Centuries from J2000 to the starting epoch, and from the starting to the final epoch
+    T = (start_jd - J2000_JD.days)/36525.0
     t = (end_jd - start_jd)/36525.0
 
     eta = np.pi/180.0/3600.0*((47.0029 - 0.06603*T + 0.000598*(T**2))*t + (-0.03302 + 0.000598*T)*(t**2) 
@@ -1317,6 +1381,152 @@ def eclipticRectangularPrecession(start_jd, end_jd, x, y, z):
 
 
 ##################
+
+
+
+def eciToEcef(julian_date, pos, vel=None):
+    """ Convert a position and optionally a velocity from the ECI frame of date of WMPL (true equator and
+        equinox of date) to the Earth-fixed frame, rotating by the apparent sidereal time.
+
+    Arguments:
+        julian_date: [float] Julian date.
+        pos: [ndarray] ECI position, any unit.
+
+    Keyword arguments:
+        vel: [ndarray] Inertial ECI velocity, in the unit of the position per second. None by default.
+
+    Return:
+        (pos_ecef, vel_ecef): [ndarray] Earth-fixed position, and the velocity relative to the rotating Earth
+            (None if no velocity is given).
+    """
+
+    _, gst = jd2LST(julian_date, 0)
+    rot = rotationMatrixZ(np.radians(gst))
+
+    pos_ecef = rot.dot(np.asarray(pos, dtype=float))
+
+    vel_ecef = None
+    if vel is not None:
+
+        # Remove the motion of the rotating frame
+        vel_ecef = rot.dot(np.asarray(vel, dtype=float)) - EARTH.ROTATION_RATE*np.array([-pos_ecef[1], \
+            pos_ecef[0], 0.0])
+
+    return pos_ecef, vel_ecef
+
+
+
+def latLon2UnitECEF(lat, lon):
+    """ Unit vector of a point on the WGS84 ellipsoid in the Earth-fixed frame.
+
+    Arguments:
+        lat: [float] Latitude (rad).
+        lon: [float] Longitude (rad).
+
+    Return:
+        [ndarray] Unit vector.
+    """
+
+    pos = np.array(latLonAlt2ECEF(lat, lon, 0.0))
+
+    return pos/np.linalg.norm(pos)
+
+
+
+def geodeticHeight(pos):
+    """ Compute the height above the WGS84 ellipsoid of positions in an Earth-centred frame with the z axis
+        along the rotation axis of the Earth. The height does not depend on the rotation about that axis, so
+        both the Earth-fixed frame and the inertial frame of date can be used.
+
+    Arguments:
+        pos: [ndarray] Positions (km), shape (3,) or (N, 3).
+
+    Return:
+        [float or ndarray] Heights above the ellipsoid (km).
+    """
+
+    pos = np.asarray(pos, dtype=float)
+
+    # WGS84 radii (km)
+    r_eq = EARTH.EQUATORIAL_RADIUS/1000.0
+    r_pol = EARTH.POLAR_RADIUS/1000.0
+    e2 = 1.0 - (r_pol/r_eq)**2
+
+    p = np.hypot(pos[..., 0], pos[..., 1])
+    z = pos[..., 2]
+
+    # Bowring's method, accurate to well below a metre for heights up to the Moon
+    ep2 = (r_eq**2 - r_pol**2)/r_pol**2
+    theta = np.arctan2(z*r_eq, p*r_pol)
+    lat = np.arctan2(z + ep2*r_pol*np.sin(theta)**3, p - e2*r_eq*np.cos(theta)**3)
+
+    sin_lat = np.sin(lat)
+    n_rad = r_eq/np.sqrt(1.0 - e2*sin_lat**2)
+
+    # Use the polar form near the poles, where cos(lat) is close to zero
+    cos_lat = np.cos(lat)
+    near_pole = np.abs(cos_lat) < 1e-6
+
+    return np.where(near_pole, np.abs(z) - r_pol, p/np.where(near_pole, 1.0, cos_lat) - n_rad)
+
+
+
+def geodeticHeightScalar(x, y, z):
+    """ Compute the height above the WGS84 ellipsoid of one position, faster than geodeticHeight() for a
+        single position.
+
+    Arguments:
+        x: [float] X coordinate (km).
+        y: [float] Y coordinate (km).
+        z: [float] Z coordinate (km).
+
+    Return:
+        [float] Height above the ellipsoid (km).
+    """
+
+    # WGS84 radii (km)
+    r_eq = EARTH.EQUATORIAL_RADIUS/1000.0
+    r_pol = EARTH.POLAR_RADIUS/1000.0
+    e2 = 1.0 - (r_pol/r_eq)**2
+
+    p = math.hypot(x, y)
+    ep2 = (r_eq**2 - r_pol**2)/r_pol**2
+    theta = math.atan2(z*r_eq, p*r_pol)
+    lat = math.atan2(z + ep2*r_pol*math.sin(theta)**3, p - e2*r_eq*math.cos(theta)**3)
+
+    cos_lat = math.cos(lat)
+    if abs(cos_lat) < 1e-6:
+        return abs(z) - r_pol
+
+    return p/cos_lat - r_eq/math.sqrt(1.0 - e2*math.sin(lat)**2)
+
+
+
+def eci2Synodic(positions, body_pos, body_vel):
+    """ Convert positions to the frame which rotates with a body orbiting the centre of the frame, as the Moon
+        around the Earth, scaled by the distance of the body, so the body is always at (1, 0).
+
+    Arguments:
+        positions: [ndarray] Positions relative to the centre (any unit), shape (N, 3).
+        body_pos: [ndarray] Positions of the body at the same times (same unit), shape (N, 3).
+        body_vel: [ndarray] Velocities of the body, or any vectors along its motion, shape (N, 3).
+
+    Return:
+        (x, y): [ndarray] Coordinates toward the body and ahead of it in its orbit (distances of the body).
+    """
+
+    positions = np.atleast_2d(np.asarray(positions, dtype=float))
+    body_pos = np.atleast_2d(np.asarray(body_pos, dtype=float))
+    body_vel = np.atleast_2d(np.asarray(body_vel, dtype=float))
+
+    dist = np.linalg.norm(body_pos, axis=1)
+    x_hat = body_pos/dist[:, None]
+    z_hat = np.cross(body_pos, body_vel)
+    z_hat /= np.linalg.norm(z_hat, axis=1)[:, None]
+    y_hat = np.cross(z_hat, x_hat)
+
+    return np.sum(positions*x_hat, axis=1)/dist, np.sum(positions*y_hat, axis=1)/dist
+
 
 
 if __name__ == "__main__":

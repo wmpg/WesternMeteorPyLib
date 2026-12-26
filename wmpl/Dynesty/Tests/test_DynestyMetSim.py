@@ -1,8 +1,9 @@
 """ Tests that logLikelihoodDynesty() rejects the simulations which do not cover the observations or fail, and
     compares the observations with the simulation only up to the first rise or the end of the leading
-    fragment, that the default kill velocity is below the slowest observed velocity, that the prior files are
-    read with spaces around their parts, and that the marginal mode of the results is computed from the finite
-    samples only.
+    fragment, that the uncertainty bands of the plots do the same, that the default kill velocity is below
+    the slowest observed velocity, that the prior files are read with spaces around their parts, that the
+    fragments take the linear values of the log priors, and that the marginal mode of the results is computed
+    from the finite samples only.
 
 The simulations are stand-ins, so the tests run without MetSim or dynesty.
 
@@ -12,6 +13,7 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import json
 import pathlib
 import tempfile
 import warnings
@@ -22,6 +24,8 @@ import numpy as np
 import pytest
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
+import wmpl.Dynesty.Likelihood as Likelihood
+import wmpl.Dynesty.Plots as Plots
 
 
 
@@ -83,7 +87,7 @@ def makeSim(height_max=100000.0, height_min=80000.0, n=5, dt=1.0):
 def testSimulationEndingAboveTheObservationsIsRejected():
     """ Check that a simulation which ends at 80 km, above observations down to 70 km, is rejected. """
 
-    with patch.object(DynestyMetSim, 'runSimulationDynesty', return_value=makeSim(height_min=80000.0)):
+    with patch.object(Likelihood, 'runSimulationDynesty', return_value=makeSim(height_min=80000.0)):
         assert DynestyMetSim.logLikelihoodDynesty([1.0], makeObs(), {'v_init': []}, {}) == -np.inf
 
 
@@ -99,7 +103,7 @@ def testIntegratedLuminosityOutsideTheSimulationIsRejected():
     obs = makeObs(height_lum=np.array([98000.0, 95000.0, 92000.0, 90000.0]), \
         time_lum=np.array([0.5, 1.5, 2.5, 100.0]), luminosity=np.array([100.0, 90.0, 80.0, 70.0]))
 
-    with patch.object(DynestyMetSim, 'runSimulationDynesty', return_value=sim), warnings.catch_warnings():
+    with patch.object(Likelihood, 'runSimulationDynesty', return_value=sim), warnings.catch_warnings():
 
         # The mean of the empty frame warns
         warnings.simplefilter('ignore', category=RuntimeWarning)
@@ -113,11 +117,11 @@ def testFailedSimulationIsRejected():
         being scored in its place.
     """
 
-    with patch.object(DynestyMetSim, 'runSimulationDynesty', side_effect=ZeroDivisionError('division')):
+    with patch.object(Likelihood, 'runSimulationDynesty', side_effect=ZeroDivisionError('division')):
         assert DynestyMetSim.logLikelihoodDynesty([1.0], makeObs(), {'v_init': []}, {}) == -np.inf
 
-    with patch.object(DynestyMetSim, 'constructConstants', return_value=SimpleNamespace()), \
-            patch.object(DynestyMetSim, 'runSimulation', side_effect=ZeroDivisionError('division')):
+    with patch.object(Likelihood, 'constructConstants', return_value=SimpleNamespace()), \
+            patch.object(Likelihood, 'runSimulation', side_effect=ZeroDivisionError('division')):
         with pytest.raises(ZeroDivisionError):
             DynestyMetSim.runSimulationDynesty([1.0], object(), ['v_init'], {})
 
@@ -161,7 +165,7 @@ def testRiseOfTheLeadingFragmentIsLeftOut():
     len_sim, _ = DynestyMetSim.simulatedLengthsDynesty(sim, obs)
     assert np.allclose(len_sim, obs.length)
 
-    with patch.object(DynestyMetSim, 'runSimulationDynesty', return_value=sim):
+    with patch.object(Likelihood, 'runSimulationDynesty', return_value=sim):
         assert np.isfinite(DynestyMetSim.logLikelihoodDynesty([1.0], obs, {'v_init': []}, {}))
 
 
@@ -175,6 +179,33 @@ def testFirstRiseOfTheLeadingFragmentIsFound():
 
     sim = makeSim()
     assert DynestyMetSim.leadingFragmentDescent(sim) == len(sim.leading_frag_height_arr)
+
+
+
+def testBandsLeaveOutTheRiseOfTheLeadingFragment():
+    """ Check that the simulations of the uncertainty bands are taken up to the first rise of the leading
+        fragment, so that the faint fragment which takes the lead higher up does not change them.
+    """
+
+    sim = makeRisingSim()
+    sim.abs_magnitude = np.zeros(35)
+    sim.const.rho = 3500.0
+    sim.frag_main = SimpleNamespace(m=0.0, v=0.0)
+
+    # Make the leading fragment equally bright and the fragment behind it dark
+    sim.luminosity_arr = np.zeros(35) + 100.0
+    sim.luminosity_arr[32:] = 0.0
+
+    # Observe between the simulated heights
+    height = np.array([98500.0, 74500.0, 73500.0, 72500.0, 70500.0])
+    obs = makeObs(height_lum=height, height_lag=height)
+
+    Plots._init_worker(obs, ['v_init'], {'v_init': []}, {}, height[0])
+    with patch.object(Plots, 'runSimulationDynesty', return_value=sim):
+        lum, _, vel, _, _ = Plots._worker_simulate_and_interp([1000.0])
+
+    assert np.allclose(lum, 100.0)
+    assert np.allclose(vel, 1000.0)
 
 
 
@@ -202,7 +233,7 @@ def testEndOfTheLeadingFragmentIsLeftOut():
     len_sim, _ = DynestyMetSim.simulatedLengthsDynesty(sim, obs)
     assert np.allclose(len_sim, obs.length)
 
-    with patch.object(DynestyMetSim, 'runSimulationDynesty', return_value=sim):
+    with patch.object(Likelihood, 'runSimulationDynesty', return_value=sim):
         assert np.isfinite(DynestyMetSim.logLikelihoodDynesty([1.0], obs, {'v_init': []}, {}))
 
 
@@ -280,6 +311,96 @@ sigma, 1e-8, fix
 
 
 
+def testShapeChangeIsReadFromThePriorFile(tmp_path):
+    """ The shape change coefficient is sampled from 0 to 2/3 or fixed to 2/3 when the prior file gives no
+        values, and is neither without a prior file.
+    """
+
+    obs = makeObs(zenith_angle=0.7, m_init=1e-5)
+    lines = ["rho,100,4000", "sigma,1e-9,5e-8", "erosion_coeff,1e-12,2e-6,log", \
+        "erosion_height_start,nan,fix"]
+    prior_path = tmp_path/'meteor.prior'
+
+    # Sampled over its default bounds
+    prior_path.write_text("\n".join(lines + ["shape_change_coeff,nan,nan"]) + "\n")
+    bounds, flags, fixed = DynestyMetSim.loadPriorsAndGenerateBounds(obs, str(prior_path))
+    assert np.allclose(bounds[list(flags).index('shape_change_coeff')], (0.0, 2/3.0))
+    assert 'shape_change_coeff' not in fixed
+
+    # Fixed to MetSim's value
+    prior_path.write_text("\n".join(lines + ["shape_change_coeff,nan,fix"]) + "\n")
+    _, flags, fixed = DynestyMetSim.loadPriorsAndGenerateBounds(obs, str(prior_path))
+    assert fixed['shape_change_coeff'] == 2/3.0
+    assert 'shape_change_coeff' not in flags
+
+    # Neither without a prior file
+    _, flags, fixed = DynestyMetSim.loadPriorsAndGenerateBounds(obs)
+    assert ('shape_change_coeff' not in flags) and ('shape_change_coeff' not in fixed)
+
+
+
+def testOldSyntheticDataHaveTheShapeKept(tmp_path):
+    """ Check that synthetic data saved without the shape change coefficient are loaded with MetSim's value, and
+        that a saved value is kept.
+    """
+
+    for saved_const, shape_change_coeff in [({'rho': 1000.0}, 2/3.0), \
+        ({'rho': 1000.0, 'shape_change_coeff': 0.0}, 0.0)]:
+
+        json_path = tmp_path/'meteor_with_noise.json'
+        json_path.write_text(json.dumps({'time_lag': [0.0, 0.1], 'const': saved_const}))
+
+        # Load only the file, without the rest of the observations
+        obs = DynestyMetSim.ObservationData.__new__(DynestyMetSim.ObservationData)
+        obs.file_name = str(json_path)
+        obs.loadJSONData(True)
+
+        assert obs.const['shape_change_coeff'] == shape_change_coeff
+        assert obs.const['rho'] == 1000.0
+
+
+
+def testExtraPriorsUseTheLinearValuesOfTheLogPriors(tmp_path):
+    """ Check that the log priors of the main prior file give positive grain masses and erosion coefficients of
+        the fragments, both if they are fixed and if they take the range of the main prior.
+    """
+
+    obs = makeObs(m_init=1e-5, zenith_angle=0.5, \
+        absolute_magnitudes=np.array([2.0, 1.0, 0.0, 1.0, 2.0]))
+
+    # Bounds of the main prior, as log10 for the log parameters
+    flags_dict = {'sigma': [], 'erosion_coeff': ['log'], 'erosion_mass_min': ['log'], \
+        'erosion_mass_max': ['log']}
+    bounds = [(1e-9, 5e-8), (-12.0, -6.0), (-11.0, -9.0), (-10.0, -7.0)]
+
+    # The dust release has no grain masses, and the eroding fragment no erosion coefficient
+    extraprior_path = tmp_path/'log.extraprior'
+    extraprior_path.write_text("""- D
+height,90000,fix
+mass_percent,10,100
+- EF
+height,85000,fix
+grain_mass_min,nan,nan,log
+grain_mass_max,nan,fix
+""")
+
+    bounds, flags_dict, fixed_values = DynestyMetSim.appendExtraPriorsToBounds(obs, bounds, flags_dict, {}, \
+        str(extraprior_path))
+
+    # The fixed values are in the middle of the log bounds
+    assert np.isclose(fixed_values['grain_mass_min_D0'], 1e-10)
+    assert np.isclose(fixed_values['grain_mass_max_D0'], 10**(-8.5))
+    assert np.isclose(fixed_values['grain_mass_max_EF0'], 10**(-8.5))
+    assert np.isclose(fixed_values['erosion_coeff_EF0'], 1e-9)
+
+    # The range of the main prior is taken as it is
+    assert np.allclose(bounds[list(flags_dict).index('grain_mass_min_EF0')], (-11.0, -9.0))
+
+    # The bounds of the main prior do not change
+    assert bounds[1] == (-12.0, -6.0)
+
+
+
 def testWeightedHistogramMode():
     """ Check that the weighted histogram of normal samples peaks at their mean. """
 
@@ -301,6 +422,8 @@ if __name__ == "__main__":
     testFirstRiseOfTheLeadingFragmentIsFound()
     testKillVelocityIsBelowTheSlowestVelocity()
     testPriorFileWithSpacesIsRead(pathlib.Path(tempfile.mkdtemp()))
+    testShapeChangeIsReadFromThePriorFile(pathlib.Path(tempfile.mkdtemp()))
+    testOldSyntheticDataHaveTheShapeKept(pathlib.Path(tempfile.mkdtemp()))
     testWeightedHistogramMode()
 
     print('All tests passed.')

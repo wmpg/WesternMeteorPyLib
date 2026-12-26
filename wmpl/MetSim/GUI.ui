@@ -1213,7 +1213,7 @@
       </rect>
      </property>
      <property name="toolTip">
-      <string>Fit the time at which the simulation passes the height of the first observed point, instead of fixing it to the time of that point</string>
+      <string>Fit the time at which the simulation passes the height of the first observed point, instead of fixing it to the time of that point. Click Fit to choose the stations which are used for it</string>
      </property>
      <property name="text">
       <string>Fit time offset t0</string>
@@ -1617,6 +1617,16 @@
        <string>Pecina &amp; Ceplecha (1983)</string>
       </property>
      </item>
+     <item>
+      <property name="text">
+       <string>R&amp;C (2001) velocity, tau at 15 km/s</string>
+      </property>
+     </item>
+     <item>
+      <property name="text">
+       <string>Borovicka et al. (2026) irons</string>
+      </property>
+     </item>
     </widget>
    </widget>
    <widget class="MagnitudeMplWidget" name="magnitudePlot" native="true">
@@ -1959,7 +1969,7 @@
      <rect>
       <x>1510</x>
       <y>930</y>
-      <width>171</width>
+      <width>101</width>
       <height>31</height>
      </rect>
     </property>
@@ -1967,11 +1977,27 @@
      <string>Show previous</string>
     </property>
    </widget>
+   <widget class="QPushButton" name="historyButton">
+    <property name="geometry">
+     <rect>
+      <x>1615</x>
+      <y>930</y>
+      <width>66</width>
+      <height>31</height>
+     </rect>
+    </property>
+    <property name="toolTip">
+     <string>Show the simulated solutions, and restore one of them</string>
+    </property>
+    <property name="text">
+     <string>History</string>
+    </property>
+   </widget>
    <widget class="QPushButton" name="saveUpdatedOrbitButton">
     <property name="geometry">
      <rect>
       <x>1720</x>
-      <y>960</y>
+      <y>947</y>
       <width>171</width>
       <height>21</height>
      </rect>
@@ -1984,13 +2010,29 @@
     <property name="geometry">
      <rect>
       <x>1720</x>
-      <y>990</y>
+      <y>970</y>
       <width>171</width>
       <height>21</height>
      </rect>
     </property>
     <property name="text">
      <string>Save fit parameters</string>
+    </property>
+   </widget>
+   <widget class="QPushButton" name="loadFitParametersButton">
+    <property name="geometry">
+     <rect>
+      <x>1720</x>
+      <y>993</y>
+      <width>171</width>
+      <height>21</height>
+     </rect>
+    </property>
+    <property name="toolTip">
+     <string>Load a saved fit and simulate it</string>
+    </property>
+    <property name="text">
+     <string>Load fit parameters</string>
     </property>
    </widget>
    <widget class="VelocityMplWidget" name="velocityPlot" native="true">
@@ -2013,206 +2055,43 @@
      </rect>
     </property>
     <property name="title">
-     <string>Auto fit refinement</string>
+     <string>Fit</string>
     </property>
     <property name="alignment">
      <set>Qt::AlignCenter</set>
     </property>
-    <widget class="QLineEdit" name="inputAutoFitMagWeight">
+    <widget class="QPushButton" name="fitWindowButton">
      <property name="geometry">
       <rect>
-       <x>280</x>
-       <y>30</y>
-       <width>71</width>
-       <height>23</height>
+       <x>10</x>
+       <y>35</y>
+       <width>171</width>
+       <height>61</height>
       </rect>
      </property>
-    </widget>
-    <widget class="QLineEdit" name="inputAutoFitLagWeights">
-     <property name="geometry">
-      <rect>
-       <x>280</x>
-       <y>90</y>
-       <width>71</width>
-       <height>23</height>
-      </rect>
+     <property name="toolTip">
+      <string>Fit chosen parameters to the light curve and the lag step by step, starting from the values in this window</string>
      </property>
      <property name="text">
-      <string/>
+      <string>Fit</string>
      </property>
     </widget>
-    <widget class="QLabel" name="label_10">
+    <widget class="QLabel" name="fitStateLabel">
      <property name="geometry">
       <rect>
-       <x>190</x>
-       <y>30</y>
-       <width>81</width>
-       <height>20</height>
+       <x>195</x>
+       <y>20</y>
+       <width>186</width>
+       <height>91</height>
       </rect>
-     </property>
-     <property name="text">
-      <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p align=&quot;right&quot;&gt;Mag weight&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
      </property>
      <property name="alignment">
-      <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+      <set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignVCenter</set>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
      </property>
     </widget>
-    <widget class="QLabel" name="label_11">
-     <property name="geometry">
-      <rect>
-       <x>180</x>
-       <y>90</y>
-       <width>91</width>
-       <height>21</height>
-      </rect>
-     </property>
-     <property name="text">
-      <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p align=&quot;right&quot;&gt;&lt;span style=&quot; font-size:6pt;&quot;&gt;Lag weights
-&lt;br&gt;
-(before, after) change
-&lt;/span&gt;&lt;/p&gt;&lt;p align=&quot;right&quot;&gt;</string>
-     </property>
-     <property name="alignment">
-      <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
-     </property>
-    </widget>
-    <widget class="QComboBox" name="autoFitMethodComboBox">
-     <property name="geometry">
-      <rect>
-       <x>70</x>
-       <y>30</y>
-       <width>101</width>
-       <height>23</height>
-      </rect>
-     </property>
-     <item>
-      <property name="text">
-       <string>Local</string>
-      </property>
-     </item>
-     <item>
-      <property name="text">
-       <string>PSO local</string>
-      </property>
-     </item>
-     <item>
-      <property name="text">
-       <string>PSO global</string>
-      </property>
-     </item>
-    </widget>
-    <widget class="QLabel" name="label_12">
-     <property name="geometry">
-      <rect>
-       <x>10</x>
-       <y>30</y>
-       <width>57</width>
-       <height>20</height>
-      </rect>
-     </property>
-     <property name="text">
-      <string>Method</string>
-     </property>
-    </widget>
-    <widget class="QLineEdit" name="inputAutoFitPSOIterations">
-     <property name="geometry">
-      <rect>
-       <x>100</x>
-       <y>60</y>
-       <width>71</width>
-       <height>23</height>
-      </rect>
-     </property>
-    </widget>
-    <widget class="QLineEdit" name="inputAutoFitPSOParticles">
-     <property name="geometry">
-      <rect>
-       <x>100</x>
-       <y>90</y>
-       <width>71</width>
-       <height>23</height>
-      </rect>
-     </property>
-    </widget>
-    <widget class="QLabel" name="label_13">
-     <property name="geometry">
-      <rect>
-       <x>10</x>
-       <y>60</y>
-       <width>91</width>
-       <height>20</height>
-      </rect>
-     </property>
-     <property name="text">
-      <string>PSO iterations</string>
-     </property>
-    </widget>
-    <widget class="QLabel" name="label_14">
-     <property name="geometry">
-      <rect>
-       <x>10</x>
-       <y>90</y>
-       <width>81</width>
-       <height>21</height>
-      </rect>
-     </property>
-     <property name="text">
-      <string>PSO particles</string>
-     </property>
-    </widget>
-    <widget class="QLineEdit" name="inputAutoFitLagWeightHtChange">
-     <property name="geometry">
-      <rect>
-       <x>280</x>
-       <y>60</y>
-       <width>71</width>
-       <height>23</height>
-      </rect>
-     </property>
-    </widget>
-    <widget class="QLabel" name="label_64">
-     <property name="geometry">
-      <rect>
-       <x>176</x>
-       <y>60</y>
-       <width>91</width>
-       <height>21</height>
-      </rect>
-     </property>
-     <property name="text">
-      <string>&lt;!DOCTYPE HTML PUBLIC &quot;-//W3C//DTD HTML 4.0//EN&quot; &quot;http://www.w3.org/TR/REC-html40/strict.dtd&quot;&gt;
-&lt;html&gt;&lt;head&gt;&lt;meta name=&quot;qrichtext&quot; content=&quot;1&quot; /&gt;&lt;style type=&quot;text/css&quot;&gt;
-p, li { white-space: pre-wrap; }
-&lt;/style&gt;&lt;/head&gt;&lt;body style=&quot; font-family:'Sans Serif'; font-size:9pt; font-weight:400; font-style:normal;&quot;&gt;
-&lt;p align=&quot;right&quot; style=&quot; margin-top:12px; margin-bottom:12px; margin-left:0px; margin-right:0px; -qt-block-indent:0; text-indent:0px;&quot;&gt;&lt;span style=&quot; font-size:6pt;&quot;&gt;Lag weight &lt;br /&gt;height change&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
-     </property>
-    </widget>
-    <widget class="QLabel" name="label_65">
-     <property name="geometry">
-      <rect>
-       <x>360</x>
-       <y>60</y>
-       <width>21</width>
-       <height>20</height>
-      </rect>
-     </property>
-     <property name="text">
-      <string>km</string>
-     </property>
-    </widget>
-   </widget>
-   <widget class="QPushButton" name="autoFitButton">
-    <property name="geometry">
-     <rect>
-      <x>1720</x>
-      <y>930</y>
-      <width>171</width>
-      <height>21</height>
-     </rect>
-    </property>
-    <property name="text">
-     <string>Auto fit refinement</string>
-    </property>
    </widget>
    <widget class="QGroupBox" name="fragmentationGroup">
     <property name="geometry">
@@ -2408,7 +2287,7 @@ p, li { white-space: pre-wrap; }
      </property>
      <property name="text">
       <string>Show individual 
-LCs</string>
+fragments</string>
      </property>
     </widget>
    </widget>

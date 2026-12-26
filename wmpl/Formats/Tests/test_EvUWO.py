@@ -71,7 +71,7 @@ def testTheStraightMeteorIsRecoveredFromEvFiles():
 
         traj = solveTrajectoryEv(paths, estimate_timing_vel=False, gravity_correction=False, \
             filter_picks=False, monte_carlo=False, calc_orbit=False, show_plots=False, save_results=False, \
-            verbose=False)
+            verbose=False, meteor_refraction=False)
 
     radiant_error = 3600*np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))
 
