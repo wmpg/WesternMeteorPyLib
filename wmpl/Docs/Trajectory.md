@@ -68,20 +68,22 @@ For mirfit files:
 
 - **Mirror positions:** the directions of the picks are computed from the recorded positions of the
   mirrors. The mirrors move at a constant rate and their positions are recorded in whole encoder counts
-  (about 2 arcsec), so a line is fitted to them, as mirfit does. If the positions are not on a line within
-  the rounding, a warning is printed and they are interpolated.
+  (about 2 arcsec), so a line is fitted to them, as mirfit has done since 2016. Before that it used the last
+  position before each pick, so the directions written in the older files differ by 10 to 40 arcsec. If the
+  positions are not on a line within the rounding, a warning is printed and they are interpolated.
 - **Picks without a mirror position:** a pick more than 10 ms before the first or after the last recorded
   position is skipped with a warning. If the positions are interpolated, all picks outside of them are
   skipped.
 - **Missing magnitudes:** a pick with an `lsp` of 0, `nan` or `inf` has no photometry. Its position is used,
   but it gets no magnitude.
 - **Rejected picks:** a pick with `reject 1` in its `mark` line is not used.
-- **Image size:** the image centre comes from the size written in the scale plate (`wid` and `ht`). A
-  warning is printed if mirfit computed the directions in the file with a different size. Check the plate
-  of that site then, as the directions can be wrong by up to half a degree. Plates from before 2015 can have
-  no size, and get the one which mirfit used.
-- **Old files:** files with `george` in the first line are read from build 20110807-2805 on. The older ones
-  have the picks in a different frame and are refused with an error.
+- **Plates:** a warning is printed if the directions of a site are more than 1 arcmin from the ones which
+  mirfit wrote in the file. The plates in the file are used in any case, so check them. This happens if a
+  plate was replaced after the picks were made, or if the image size in the scale plate (`wid` and `ht`) is
+  not the size of the video, which moves the image centre. Plates from before 2015 can have no size, and get
+  the one which mirfit used.
+- **Old files:** files with `george` in the first line are from 2011 to 2014. In the first ones the picks are
+  in a different frame, and they are refused with an error.
 
 ## The trajectory pickle
 

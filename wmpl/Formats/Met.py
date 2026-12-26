@@ -14,11 +14,17 @@ from wmpl.Formats.GenericFunctions import addSolverOptions
 from wmpl.Formats.Plates import AffPlate, AstPlate, plateExactMap, plateScaleMap
 from wmpl.Trajectory.Trajectory import Trajectory
 from wmpl.Trajectory.GuralTrajectory import GuralTrajectory
+from wmpl.Utils.Math import angleBetweenSphericalCoords
 from wmpl.Utils.TrajConversions import unixTime2JD
 
 
-# First george mirfit build which saved the picks in the same frame as the later mirfit builds (era B)
-GEORGE_ERA_B_FIRST_BUILD = 2805
+# Smallest difference between the computed directions and the ones in the file (deg) at which the picks of a
+#   george file are in the frame of the first mirfit builds (era A). It is above 1 deg in all of these files,
+#   and below 0.01 deg in the later ones
+GEORGE_ERA_A_OFFSET = 0.5
+
+# Largest difference between the computed directions and the ones in the file (deg) which is not reported
+DIRECTION_OFFSET_LIMIT = 1.0/60
 
 # Largest distance of the recorded mirror positions from a straight line if they were only rounded (encoder
 #   counts)
@@ -104,6 +110,9 @@ class MetStruct(object):
         # Mirfit flag
         self.mirfit = False
 
+        # Flag for the mirfit files from 2011 to 2014, which have the header word george
+        self.george = False
+
         # Site geo coordinates
         self.sites_location = {}
 
@@ -134,9 +143,9 @@ class MetStruct(object):
 
     def pairFrame2MirPos(self):
         """ Pairs frames to their respective mirror positions. The mirror moves at a constant rate and the
-            recorded positions are rounded to whole encoder counts, so a line is fitted to them, as in mirfit.
-            The positions are interpolated if they are not on a line. Picks which are too far from the time
-            span of the recorded positions are removed, as their mirror positions are not known.
+            recorded positions are rounded to whole encoder counts, so a line is fitted to them, as in mirfit
+            since 2016. The positions are interpolated if they are not on a line. Picks which are too far
+            from the time span of the recorded positions are removed, as their mirror positions are not known.
         """
 
         # Do this for both sites
@@ -152,7 +161,7 @@ class MetStruct(object):
             line_fit = np.polyfit(time_data, encoder_data, 1)
             line_residuals = encoder_data - (np.outer(time_data, line_fit[0]) + line_fit[1])
 
-            # Check if the positions are on the line. The line can be extended by a short time
+            # Check if the positions are on the line, which can then be extended by a short time
             is_line = np.max(np.abs(line_residuals)) <= MIRROR_ROUNDING_LIMIT
             time_limit = MIRROR_TIME_LIMIT if is_line else 0
 
@@ -259,8 +268,8 @@ def coordinatesImageToSky(mx, my, exact, scale, hx_centre, hy_centre):
 
 
 def imageSizeFromPicks(picks, exact, scale):
-    """ Compute the size of the image from the image coordinates of the picks and the sky coordinates which
-        mirfit computed from them.
+    """ Find the size of the image which mirfit used, from the image coordinates of the picks and the sky
+        coordinates which mirfit computed from them.
 
     Arguments:
         picks: [list] Dictionaries with the picks of one site and their mirror positions.
@@ -268,7 +277,8 @@ def imageSizeFromPicks(picks, exact, scale):
         scale: [AffPlate object] Scale plate.
 
     Return:
-        [tuple] Width and height of the image (px). None if there are no sky coordinates.
+        [tuple] Width and height of the image (px). None if there are no sky coordinates, or if they do not
+            agree with any of the known sizes.
     """
 
     sizes = []
@@ -285,45 +295,52 @@ def imageSizeFromPicks(picks, exact, scale):
 
         sizes.append([2*(pick['cx'] - nx), 2*(pick['cy'] + ny)])
 
-    if not sizes:
-        return None
+    if sizes:
+        for known_size in IMAGE_SIZES:
+            if np.max(np.abs(np.median(sizes, axis=0) - known_size)) < IMAGE_SIZE_TOLERANCE:
+                return known_size
 
-    return tuple(np.median(sizes, axis=0))
+    return None
 
 
 
-def checkImageSize(met, site):
-    """ Check that the image size of the scale plate is the one which mirfit used, as the image centre and so
-        the directions of all picks depend on it. A plate without a size gets the one which mirfit used.
+def checkDirections(met, site, theta, phi, image_size):
+    """ Compare the computed directions of the picks with the ones which mirfit wrote in the file, and report
+        if they differ, or raise an error if the picks are in the frame of the first mirfit builds.
 
-        A different size is only reported, as both cases exist: plates which were made with the wrong centre
-        and have to be used with it, and plates which only have the wrong size written in them.
+        The computed directions are not changed, as there are both files whose plates were replaced by better
+        ones after the picks were made, and files with a wrong plate.
 
     Arguments:
-        met: [MetStruct object] Loaded file, whose picks have mirror positions.
+        met: [MetStruct object] Loaded file.
         site: [str] Site code.
+        theta: [ndarray] Computed zenith angles of the picks (radians).
+        phi: [ndarray] Computed azimuths of the picks (radians).
+        image_size: [tuple] Image size which mirfit used (px), None if it is not known.
     """
 
-    scale = met.scale_plates[site]
-    plate_size = (scale.wid, scale.ht)
+    # Get the directions in the file, which are zero if they were not computed
+    file_theta = np.radians([pick.get('th', 0) for pick in met.picks[site]])
+    file_phi = np.radians([pick.get('phi', 0) for pick in met.picks[site]])
+    is_given = (file_theta != 0) | (file_phi != 0)
+    if not np.any(is_given):
+        return None
 
-    # Find the known image size which agrees with the picks
-    picks_size = imageSizeFromPicks(met.picks[site], met.exact_plates[site], scale)
-    image_size = None
-    if picks_size is not None:
-        for known_size in IMAGE_SIZES:
-            if np.max(np.abs(np.subtract(known_size, picks_size))) < IMAGE_SIZE_TOLERANCE:
-                image_size = known_size
+    offset = np.degrees(np.median(angleBetweenSphericalCoords(np.pi/2 - theta[is_given], phi[is_given], \
+        np.pi/2 - file_theta[is_given], file_phi[is_given])))
 
-    # Plates made before 2015 can have no size, and all videos had the first one then
-    if 0 in plate_size:
-        scale.wid, scale.ht = image_size or IMAGE_SIZES[0]
+    if met.george and (offset > GEORGE_ERA_A_OFFSET):
+        raise ValueError("The .met file is an era A (george) mirfit file, which cannot be read! Its picks " \
+            "are in a different frame, {:.1f} deg from the directions in the file.".format(offset))
 
-    elif (image_size is not None) and (image_size != plate_size):
-        print("WARNING! The scale plate of site {:s} has an image size of {:.0f}x{:.0f}, but mirfit used " \
-            "{:d}x{:d}! The size of the plate is used, but the directions of this site are wrong by up to " \
-            "half a degree if the plate was made with the other one.".format(site, plate_size[0], \
-            plate_size[1], image_size[0], image_size[1]))
+    if offset > DIRECTION_OFFSET_LIMIT:
+        print("WARNING! The directions of site {:s} are {:.2f} deg from the ones which mirfit computed, so " \
+            "check the plates of this site!".format(site, offset))
+
+        scale = met.scale_plates[site]
+        if (image_size is not None) and (image_size != (scale.wid, scale.ht)):
+            print("    The scale plate has an image size of {:.0f}x{:.0f}, and mirfit used " \
+                "{:d}x{:d}.".format(scale.wid, scale.ht, image_size[0], image_size[1]))
 
 
 
@@ -341,8 +358,11 @@ def extractPicks(met, mirfit=False, photom_dict=None):
         # Extract mirfit picks into mirfit objects
         if mirfit: 
 
-            # Make sure that the image centre is known
-            checkImageSize(met, site)
+            # Find the image size, which can be missing in plates from before 2015, when it was the first one
+            scale = met.scale_plates[site]
+            image_size = imageSizeFromPicks(met.picks[site], met.exact_plates[site], scale)
+            if 0 in (scale.wid, scale.ht):
+                scale.wid, scale.ht = image_size or IMAGE_SIZES[0]
 
             # Extract frames
             frames = np.array([pick['fr'] for pick in met.picks[site]]).astype(int)
@@ -375,6 +395,9 @@ def extractPicks(met, mirfit=False, photom_dict=None):
             for i in range(len(cx_data)):
                 theta[i], phi[i] = coordinatesImageToSky(cx_data[i], cy_data[i], met.exact_plates[site], 
                     met.scale_plates[site], hx_data[i], hy_data[i])
+
+            # Compare the directions with the ones in the file
+            checkDirections(met, site, theta, phi, image_size)
 
             # Init a list of picks for this site
             met.picks_objs[site] = []
@@ -475,23 +498,6 @@ def extractPicks(met, mirfit=False, photom_dict=None):
 
 
 
-def checkGeorgeBuild(header_line):
-    """ Raise an error if the header of a george mirfit file names a build which saved era A files. Their
-        picks are in a different frame and cannot be read like those of later mirfit files.
-
-    Arguments:
-        header_line: [str] First line of the .met file.
-    """
-
-    build_match = re.search(r" ver '20110807-(\d+)-g[0-9a-f]+'", header_line)
-
-    if build_match and (int(build_match.group(1)) < GEORGE_ERA_B_FIRST_BUILD):
-        raise ValueError("The .met file is an era A (george) mirfit file from build 20110807-{:s}, which " \
-            "cannot be read! Builds before 20110807-{:d} saved the picks in a different " \
-            "frame.".format(build_match.group(1), GEORGE_ERA_B_FIRST_BUILD))
-
-
-
 def isGeorgeEraALine(line):
     """ Check if a line of a george mirfit file is in the era A format, which has METAL-style meteor marks
         and milig lines without a space before the semicolon.
@@ -586,11 +592,10 @@ def loadMet(dir_path, file_name, photom_dict=None):
 
         # Find all participating sites that are in the .met file
         mirfit = False
-        george = False
         for i, line in enumerate(f):
 
             # Refuse the oldest george files, which have METAL-style picks
-            if george and isGeorgeEraALine(line):
+            if met.george and isGeorgeEraALine(line):
                 raise ValueError("The .met file is an era A (george) mirfit file, which cannot be read! " \
                     "Line {:d}: {:s}".format(i + 1, line.strip()))
 
@@ -602,8 +607,7 @@ def loadMet(dir_path, file_name, photom_dict=None):
 
                 # Mirfit builds from 2011 to 2014 used the header word george
                 if line.startswith('george'):
-                    checkGeorgeBuild(line)
-                    george = True
+                    met.george = True
                     mirfit = True
                     met.mirfit = True
 

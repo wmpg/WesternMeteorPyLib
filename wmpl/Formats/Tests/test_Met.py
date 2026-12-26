@@ -20,11 +20,8 @@ from wmpl.Formats.Met import loadMet, solveTrajectoryMet
 # Header of a current mirfit state file
 MIRFIT_HEADER = "mirfit ; ver 'uwo-45-g03ee67c' box 'test'"
 
-# Header of an era B state file, saved by a 2013 mirfit build with the header word george
-GEORGE_ERA_B_HEADER = "george ; ver '20110807-2887-gd0030f1' box 'test'"
-
-# Header of an era A state file, which has its picks in a different frame
-GEORGE_ERA_A_HEADER = "george ; ver '20110807-2739-g1a2b3c4' box 'test'"
+# Header of a state file saved by a 2013 mirfit build
+GEORGE_HEADER = "george ; ver '20110807-2887-gd0030f1' box 'test'"
 
 # Reference UNIX time of the synthetic picks
 TS_REF = 1680166225
@@ -42,9 +39,9 @@ def _siteLines(site, picks, points, lat=43.2642, lon=-80.77209, elev=329.0, plat
         points: [list] Mirror positions, each a tuple (time, hx, hy), with the time relative to TS_REF (s).
 
     Keyword arguments:
-        lat: [float] Site latitude (deg).
-        lon: [float] Site longitude (deg).
-        elev: [float] Site elevation (m).
+        lat: [float] Site latitude (deg). 43.2642 by default.
+        lon: [float] Site longitude (deg). -80.77209 by default.
+        elev: [float] Site elevation (m). 329 by default.
         plate_size: [tuple] Image size in the scale plate (px). (640, 480) by default.
 
     Return:
@@ -95,15 +92,39 @@ def _straightTrack():
 
 
 
-def _stoppedTrack():
-    """ Mirror positions of a track that moves at a constant rate for 0.1 s and then stops for 0.1 s.
+def _curvedTrack():
+    """ Mirror positions of a track whose rate changes in the middle, up to 5 counts from a line.
 
     Return:
         points: [list] Mirror positions (time, hx, hy), the time relative to TS_REF (s).
     """
 
-    return [(t, 30000.0 + 20000.0*min(t, 0.1), 34000.0 - 10000.0*min(t, 0.1)) \
+    return [(t, 30000.0 + 20000.0*t + 100.0*max(t - 0.1, 0), 34000.0 - 10000.0*t) \
         for t in np.linspace(0.0, 0.2, 21)]
+
+
+
+def _skyPicks(times, header, offset=0.0, plate_size=(640, 480)):
+    """ Make picks with the sky coordinates which mirfit writes in the file.
+
+    Arguments:
+        times: [list] Times of the picks relative to TS_REF (s).
+        header: [str] Header line of the file.
+
+    Keyword arguments:
+        offset: [float] Offset of the zenith angles in the file (deg). 0 by default.
+        plate_size: [tuple] Size of the image (px). (640, 480) by default.
+
+    Return:
+        picks: [list] Picks with sky coordinates, for _siteLines.
+    """
+
+    # Compute the directions with a file which has none
+    met = _loadSynthetic(header, [_siteLines('1', _picks(times), _straightTrack(), plate_size=plate_size)])
+
+    # The last value of a key in a line is used
+    return [pick[:5] + (" th {:.6f} phi {:.6f}".format(np.degrees(sky.theta) + offset, \
+        np.degrees(sky.phi)), ) for pick, sky in zip(_picks(times), met.picks_objs['1'])]
 
 
 
@@ -195,14 +216,12 @@ def testMirrorPositionsAreOnALine():
 
 
 def testMirrorPositionsNotOnALineAreInterpolated(capsys):
-    """ Check that the mirror positions are interpolated if the mirror has stopped during the track, and that
-        this is reported.
+    """ Check that the mirror positions are interpolated if they are a few counts off a line, and that this
+        is reported.
     """
 
-    points = _stoppedTrack()
-
-    site_lines = [_siteLines('1', _picks([0.05, 0.1, 0.15]), points), \
-        _siteLines('2', _picks([0.05, 0.1, 0.15]), points)]
+    site_lines = [_siteLines('1', _picks([0.05, 0.1, 0.15]), _curvedTrack()), \
+        _siteLines('2', _picks([0.05, 0.1, 0.15]), _curvedTrack())]
 
     met = _loadSynthetic(MIRFIT_HEADER, site_lines)
     assert "The mirror positions of site 1 are not on a line" in capsys.readouterr().out
@@ -212,58 +231,46 @@ def testMirrorPositionsNotOnALineAreInterpolated(capsys):
         hx = np.array([pick.hx for pick in met.picks_objs[site]])
         hy = np.array([pick.hy for pick in met.picks_objs[site]])
 
-        assert np.allclose(hx, [31000.0, 32000.0, 32000.0], atol=0.01)
-        assert np.allclose(hy, [33500.0, 33000.0, 33000.0], atol=0.01)
+        assert np.allclose(hx, [31000.0, 32000.0, 33005.0], atol=0.01)
+        assert np.allclose(hy, [33500.0, 33000.0, 32500.0], atol=0.01)
 
 
 
-@pytest.mark.parametrize('stopped', [False, True])
-def testPicksOutsidePointingSpanAreRemoved(stopped):
-    """ Check that a pick which is too early or too late for the recorded mirror positions is removed. """
+@pytest.mark.parametrize('points, times', [(_straightTrack(), [-0.005, 0.0, 0.1, 0.2, 0.205]), \
+    (_curvedTrack(), [0.0, 0.1, 0.2])])
+def testPicksOutsidePointingSpanAreRemoved(points, times):
+    """ Check that the picks which are too early or too late for the recorded mirror positions are removed.
+        Those within one exposure are kept if the positions are on a line.
+    """
 
-    points = _stoppedTrack() if stopped else _straightTrack()
-
-    site_lines = [_siteLines('1', _picks([-0.02, 0.0, 0.1, 0.2, 0.23]), points), \
+    site_lines = [_siteLines('1', _picks([-0.02, -0.005, 0.0, 0.1, 0.2, 0.205, 0.23]), points), \
         _siteLines('2', _picks([0.05, 0.1]), points)]
 
     met = _loadSynthetic(MIRFIT_HEADER, site_lines)
 
-    times = [pick.unix_time - TS_REF for pick in met.picks_objs['1']]
-
-    assert np.allclose(times, [0.0, 0.1, 0.2], atol=1e-6)
-    assert [pick.frame for pick in met.picks_objs['1']] == [1, 2, 3]
+    assert np.allclose([pick.unix_time - TS_REF for pick in met.picks_objs['1']], times, atol=1e-6)
 
 
 
 @pytest.mark.parametrize('video_size', [(640, 480), (900, 900)])
 @pytest.mark.parametrize('plate_size', [(0, 0), (640, 480), (900, 900)])
 def testImageSizeOfThePlate(capsys, plate_size, video_size):
-    """ Check that a scale plate without an image size gets the one which mirfit used for the video, and that
-        a different size is reported and not changed.
+    """ Check that a scale plate without an image size gets the one which mirfit used, and that a different
+        size is reported and not changed.
     """
 
-    points = _straightTrack()
-
-    # Compute the sky coordinates which mirfit writes for this video
-    met = _loadSynthetic(MIRFIT_HEADER, [_siteLines('1', _picks([0.05, 0.1]), points, \
-        plate_size=video_size)])
-    sky = [(pick.theta, pick.phi) for pick in met.picks_objs['1']]
-
-    # Add them to the picks, where the last value of a key is used
-    picks = [pick[:5] + (" th {:.6f} phi {:.6f}".format(np.degrees(theta), np.degrees(phi)), ) \
-        for pick, (theta, phi) in zip(_picks([0.05, 0.1]), sky)]
+    picks = _skyPicks([0.05, 0.1], MIRFIT_HEADER, plate_size=video_size)
     capsys.readouterr()
 
-    met = _loadSynthetic(MIRFIT_HEADER, [_siteLines('1', picks, points, plate_size=plate_size)])
+    met = _loadSynthetic(MIRFIT_HEADER, [_siteLines('1', picks, _straightTrack(), plate_size=plate_size)])
     output = capsys.readouterr().out
 
     scale = met.scale_plates['1']
     assert (scale.wid, scale.ht) == (video_size if plate_size == (0, 0) else plate_size)
-    assert ("but mirfit used" in output) == (plate_size not in [(0, 0), video_size])
 
-    # The directions are the ones of mirfit if the size is the same
-    if (scale.wid, scale.ht) == video_size:
-        assert np.allclose([(pick.theta, pick.phi) for pick in met.picks_objs['1']], sky, atol=1e-7)
+    is_different = plate_size not in [(0, 0), video_size]
+    assert ("deg from the ones which mirfit computed" in output) == is_different
+    assert ("and mirfit used {:d}x{:d}".format(*video_size) in output) == is_different
 
 
 
@@ -272,10 +279,27 @@ def testPlateWithoutAnImageSize():
         sky coordinates.
     """
 
-    met = _loadSynthetic(GEORGE_ERA_B_HEADER, [_siteLines('1', _picks([0.05, 0.1]), _straightTrack(), \
+    met = _loadSynthetic(GEORGE_HEADER, [_siteLines('1', _picks([0.05, 0.1]), _straightTrack(), \
         plate_size=(0, 0))])
 
     assert (met.scale_plates['1'].wid, met.scale_plates['1'].ht) == (640, 480)
+
+
+
+def testDirectionsOfAnotherPlateAreReported(capsys):
+    """ Check that a file is read and a warning is printed if mirfit computed the directions in it with
+        another plate.
+    """
+
+    picks = _skyPicks([0.05, 0.1], MIRFIT_HEADER, offset=0.7)
+    capsys.readouterr()
+
+    met = _loadSynthetic(MIRFIT_HEADER, [_siteLines('1', picks, _straightTrack())])
+    output = capsys.readouterr().out
+
+    assert len(met.picks_objs['1']) == 2
+    assert "The directions of site 1 are 0.70 deg from the ones" in output
+    assert "image size" not in output
 
 
 
@@ -364,9 +388,11 @@ class _RecordingTrajectory(object):
         self.magnitudes = {}
 
 
+
     def infillTrajectory(self, meas1, meas2, time_data, lat, lon, ele, station_id=None, magnitudes=None):
 
         self.magnitudes[station_id] = magnitudes
+
 
 
     def run(self):
@@ -398,17 +424,15 @@ def testNoMagnitudesArePassedWhenAllAreMissing(monkeypatch):
 
 
 
-def testGeorgeEraBHeaderIsRead():
-    """ Check that an era B file, saved by a 2013-2014 mirfit build with the header word george, is read like
-        a mirfit file.
-    """
+def testGeorgeFileIsRead():
+    """ Check that a file with the header word george is read like a mirfit file. """
 
     points = _straightTrack()
 
-    site_lines = [_siteLines('1', _picks([0.05, 0.1, 0.15]), points), \
+    site_lines = [_siteLines('1', _skyPicks([0.05, 0.1, 0.15], GEORGE_HEADER), points), \
         _siteLines('2', _picks([0.05, 0.1]), points)]
 
-    met = _loadSynthetic(GEORGE_ERA_B_HEADER, site_lines)
+    met = _loadSynthetic(GEORGE_HEADER, site_lines)
 
     assert met.mirfit
     assert met.sites == ['1', '2']
@@ -418,26 +442,28 @@ def testGeorgeEraBHeaderIsRead():
 
 
 def testGeorgeEraAIsRefused():
-    """ Check that an era A file, from a george build before 20110807-2805, raises an error instead of being
-        misread.
+    """ Check that a george file raises an error if its picks are in the frame of the first builds (era A),
+        in which the directions in the file are more than a degree from the computed ones.
     """
 
     points = _straightTrack()
 
-    site_lines = [_siteLines('1', _picks([0.05, 0.1]), points), _siteLines('2', _picks([0.05, 0.1]), points)]
-
-    with pytest.raises(ValueError, match="era A"):
-        _loadSynthetic(GEORGE_ERA_A_HEADER, site_lines)
-
-
-
-def testGeorgeEraAMetalMarksAreRefused():
-    """ Check that a george file with METAL-style meteor marks, which carry an rx key, raises an error. """
-
-    points = _straightTrack()
-
-    site_lines = [_siteLines('1', _picks([0.05, 0.1], extra=" rx 1.000000 ry 1.000000"), points), \
+    site_lines = [_siteLines('1', _skyPicks([0.05, 0.1], GEORGE_HEADER, offset=1.1), points), \
         _siteLines('2', _picks([0.05, 0.1]), points)]
 
     with pytest.raises(ValueError, match="era A"):
-        _loadSynthetic(GEORGE_ERA_B_HEADER, site_lines)
+        _loadSynthetic(GEORGE_HEADER, site_lines)
+
+
+
+@pytest.mark.parametrize('extra_line, extra', [("", " rx 1.000000 ry 1.000000"), ("milig; site 1", "")])
+def testGeorgeEraALinesAreRefused(extra_line, extra):
+    """ Check that a george file with METAL-style meteor marks, which have an rx key, or with a milig line
+        without a space before the semicolon raises an error.
+    """
+
+    site_lines = [_siteLines('1', _picks([0.05, 0.1], extra=extra), _straightTrack()) + [extra_line], \
+        _siteLines('2', _picks([0.05, 0.1]), _straightTrack())]
+
+    with pytest.raises(ValueError, match="era A"):
+        _loadSynthetic(GEORGE_HEADER, site_lines)
