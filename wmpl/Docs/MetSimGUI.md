@@ -420,7 +420,7 @@ not known yet. It was tested on 271 recorded runs:
 
 ![Fit window with the result of a run](figures/MetSimGUI_run.png)
 
-*The same run after 37 800 simulations in 45 minutes, with its best solution in the plots of the GUI (magenta) next to
+*The same run after 37 800 simulations in 55 minutes, with its best solution in the plots of the GUI (magenta) next to
 the manual fit (grey). The points of the lag of Cardiff are faint, as they were left out. The largest grain mass has the
 note `(prior)`, so the observations say nothing about it. **The ranges are only a demonstration**, as they are for few
 live points and with all other parameters fixed.*
