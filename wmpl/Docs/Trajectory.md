@@ -8,6 +8,7 @@ one and what is inside it.
 ## Table of Contents
 
 - [Running the solver](#running-the-solver)
+- [Files from METAL and mirfit](#files-from-metal-and-mirfit)
 - [The trajectory pickle](#the-trajectory-pickle)
 - [Time scale](#time-scale)
 - [Loading a pickle in Python](#loading-a-pickle-in-python)
@@ -53,6 +54,34 @@ python -m wmpl.Trajectory.Trajectory
 To run this over a whole archive instead of one event at a time, pairing observations across stations
 automatically, continuously, and optionally across several servers, see
 [the correlator manual](Correlator.md).
+
+## Files from METAL and mirfit
+
+`wmpl.Formats.Met` reads the `.met` files of METAL (wide-field cameras) and mirfit (narrow-field cameras
+with tracking mirrors). Give the zero points of the cameras to get the magnitudes of mirfit files, e.g.:
+
+```
+python -m wmpl.Formats.Met /path/to/state.met --photom 1=16.8,2=15.9
+```
+
+For mirfit files:
+
+- **Mirror positions:** the directions of the picks are computed from the recorded positions of the
+  mirrors. The mirrors move at a constant rate and their positions are recorded in whole encoder counts
+  (about 2 arcsec), so a line is fitted to them, as mirfit does. If the positions are not on a line within
+  the rounding, a warning is printed and they are interpolated.
+- **Picks without a mirror position:** a pick more than 10 ms before the first or after the last recorded
+  position is skipped with a warning. If the positions are interpolated, all picks outside of them are
+  skipped.
+- **Missing magnitudes:** a pick with an `lsp` of 0, `nan` or `inf` has no photometry. Its position is used,
+  but it gets no magnitude.
+- **Rejected picks:** a pick with `reject 1` in its `mark` line is not used.
+- **Image size:** the image centre comes from the size written in the scale plate (`wid` and `ht`). A
+  warning is printed if mirfit computed the directions in the file with a different size. Check the plate
+  of that site then, as the directions can be wrong by up to half a degree. Plates from before 2015 can have
+  no size, and get the one which mirfit used.
+- **Old files:** files with `george` in the first line are read from build 20110807-2805 on. The older ones
+  have the picks in a different frame and are refused with an error.
 
 ## The trajectory pickle
 

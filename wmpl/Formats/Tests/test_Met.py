@@ -31,7 +31,7 @@ TS_REF = 1680166225
 
 
 
-def _siteLines(site, picks, points, lat=43.2642, lon=-80.77209, elev=329.0):
+def _siteLines(site, picks, points, lat=43.2642, lon=-80.77209, elev=329.0, plate_size=(640, 480)):
     """ Make the lines of one site of a synthetic mirfit state file. The plates map one pixel to one encoder
         count and one encoder count to 1e-5 rad.
 
@@ -45,6 +45,7 @@ def _siteLines(site, picks, points, lat=43.2642, lon=-80.77209, elev=329.0):
         lat: [float] Site latitude (deg).
         lon: [float] Site longitude (deg).
         elev: [float] Site elevation (m).
+        plate_size: [tuple] Image size in the scale plate (px). (640, 480) by default.
 
     Return:
         lines: [list] Lines of the site, without line ends.
@@ -56,15 +57,18 @@ def _siteLines(site, picks, points, lat=43.2642, lon=-80.77209, elev=329.0):
     lines.append("video ; site {:s} text 'site{:s}' path 'ev_{:s}.vid' pos 0 num 10 band R maglim 10.000 " \
         "ts {:d} tu 0 lat {:.10f} lon {:.10f} elv {:.2f}".format(site, site, site, TS_REF, lat, lon, elev))
     lines.append("scale ; site {:s} type 'AFF' sx 1.000000 sy 1.000000 phi 0.000000 tx 0.000000 " \
-        "ty 0.000000 wid 640 ht 480 site {:s} text 'synthetic'".format(site, site))
+        "ty 0.000000 wid {:d} ht {:d} site {:s} text 'synthetic'".format(site, plate_size[0], plate_size[1], \
+        site))
 
     zeros = ":".join(["0.000000000000e+00"]*10)
     coeff_a = ":".join(["0.000000000000e+00", "1.000000000000e-05"] + ["0.000000000000e+00"]*8)
     coeff_b = ":".join(["0.000000000000e+00"]*4 + ["1.000000000000e-05"] + ["0.000000000000e+00"]*5)
+    coeff_c = ":".join(["0.000000000000e+00", "1.000000000000e+05"] + ["0.000000000000e+00"]*8)
+    coeff_d = ":".join(["0.000000000000e+00"]*4 + ["1.000000000000e+05"] + ["0.000000000000e+00"]*5)
     lines.append("exact ; site {:s} type 'AST' text 'synthetic' starcat 'unknown' sitename 'site{:s}' " \
         "lat {:.10f} lon {:.10f} elv {:.6f} ts 0 tu 0 th0 0.700000 phi0 2.100000 wid 65536 ht 65536  " \
         "a {:s} da {:s} b {:s} db {:s} c {:s} dc {:s} d {:s} dd {:s}".format(site, site, np.radians(lat), \
-        np.radians(lon), elev, coeff_a, zeros, coeff_b, zeros, zeros, zeros, zeros, zeros))
+        np.radians(lon), elev, coeff_a, zeros, coeff_b, zeros, coeff_c, zeros, coeff_d, zeros))
 
     # Mirror positions
     for t, hx, hy in points:
@@ -80,27 +84,26 @@ def _siteLines(site, picks, points, lat=43.2642, lon=-80.77209, elev=329.0):
 
 
 
-def _straightTrack(n_points=11):
-    """ Mirror positions of a track that moves at a constant rate for 0.1 s and then stops for 0.1 s.
-
-    Keyword arguments:
-        n_points: [int] Number of mirror positions in each half. 11 by default.
+def _straightTrack():
+    """ Mirror positions of a track that moves at a constant rate for 0.2 s.
 
     Return:
         points: [list] Mirror positions (time, hx, hy), the time relative to TS_REF (s).
     """
 
-    points = []
+    return [(t, 30000.0 + 20000.0*t, 34000.0 - 10000.0*t) for t in np.linspace(0.0, 0.2, 21)]
 
-    # Moving part
-    for t in np.linspace(0.0, 0.1, n_points):
-        points.append((t, 30000.0 + 20000.0*t, 34000.0 - 10000.0*t))
 
-    # Stopped part
-    for t in np.linspace(0.11, 0.2, n_points - 1):
-        points.append((t, 32000.0, 33000.0))
 
-    return points
+def _stoppedTrack():
+    """ Mirror positions of a track that moves at a constant rate for 0.1 s and then stops for 0.1 s.
+
+    Return:
+        points: [list] Mirror positions (time, hx, hy), the time relative to TS_REF (s).
+    """
+
+    return [(t, 30000.0 + 20000.0*min(t, 0.1), 34000.0 - 10000.0*min(t, 0.1)) \
+        for t in np.linspace(0.0, 0.2, 21)]
 
 
 
@@ -168,17 +171,41 @@ def _picks(times, lsp="1.000", extra=""):
 
 
 
-def testPointingIsInterpolatedBetweenMirrorPositions():
-    """ Check that the mirror position of a pick is interpolated between the recorded positions. A straight
-        line fitted to all positions misplaced the picks of a track which moves and then stops.
+def testMirrorPositionsAreOnALine():
+    """ Check that the mirror positions of the picks are not rounded if the recorded ones are, as they are in
+        all mirfit files, and that a pick shortly outside of their time span is kept.
     """
 
-    points = _straightTrack()
+    # Make a track at a constant rate, recorded in whole encoder counts as mirfit does
+    points = [(t, np.round(30000.0 + 21234.5*t), np.round(34000.0 - 8765.4*t)) \
+        for t in np.arange(0.0, 0.2, 0.0006)]
+    times = np.array([-0.005, 0.0251, 0.0502, 0.0753, 0.1004, 0.1255, 0.1506, 0.204])
+
+    met = _loadSynthetic(MIRFIT_HEADER, [_siteLines('1', _picks(times), points), \
+        _siteLines('2', _picks(times), points)])
+
+    for site in ['1', '2']:
+
+        hx = np.array([pick.hx for pick in met.picks_objs[site]])
+        hy = np.array([pick.hy for pick in met.picks_objs[site]])
+
+        assert np.allclose(hx, 30000.0 + 21234.5*times, atol=0.1)
+        assert np.allclose(hy, 34000.0 - 8765.4*times, atol=0.1)
+
+
+
+def testMirrorPositionsNotOnALineAreInterpolated(capsys):
+    """ Check that the mirror positions are interpolated if the mirror has stopped during the track, and that
+        this is reported.
+    """
+
+    points = _stoppedTrack()
 
     site_lines = [_siteLines('1', _picks([0.05, 0.1, 0.15]), points), \
         _siteLines('2', _picks([0.05, 0.1, 0.15]), points)]
 
     met = _loadSynthetic(MIRFIT_HEADER, site_lines)
+    assert "The mirror positions of site 1 are not on a line" in capsys.readouterr().out
 
     for site in ['1', '2']:
 
@@ -190,12 +217,11 @@ def testPointingIsInterpolatedBetweenMirrorPositions():
 
 
 
-def testPicksOutsidePointingSpanAreRemoved():
-    """ Check that a pick earlier or later than the recorded mirror positions is removed instead of being
-        given an extrapolated mirror position.
-    """
+@pytest.mark.parametrize('stopped', [False, True])
+def testPicksOutsidePointingSpanAreRemoved(stopped):
+    """ Check that a pick which is too early or too late for the recorded mirror positions is removed. """
 
-    points = _straightTrack()
+    points = _stoppedTrack() if stopped else _straightTrack()
 
     site_lines = [_siteLines('1', _picks([-0.02, 0.0, 0.1, 0.2, 0.23]), points), \
         _siteLines('2', _picks([0.05, 0.1]), points)]
@@ -209,10 +235,53 @@ def testPicksOutsidePointingSpanAreRemoved():
 
 
 
+@pytest.mark.parametrize('video_size', [(640, 480), (900, 900)])
+@pytest.mark.parametrize('plate_size', [(0, 0), (640, 480), (900, 900)])
+def testImageSizeOfThePlate(capsys, plate_size, video_size):
+    """ Check that a scale plate without an image size gets the one which mirfit used for the video, and that
+        a different size is reported and not changed.
+    """
+
+    points = _straightTrack()
+
+    # Compute the sky coordinates which mirfit writes for this video
+    met = _loadSynthetic(MIRFIT_HEADER, [_siteLines('1', _picks([0.05, 0.1]), points, \
+        plate_size=video_size)])
+    sky = [(pick.theta, pick.phi) for pick in met.picks_objs['1']]
+
+    # Add them to the picks, where the last value of a key is used
+    picks = [pick[:5] + (" th {:.6f} phi {:.6f}".format(np.degrees(theta), np.degrees(phi)), ) \
+        for pick, (theta, phi) in zip(_picks([0.05, 0.1]), sky)]
+    capsys.readouterr()
+
+    met = _loadSynthetic(MIRFIT_HEADER, [_siteLines('1', picks, points, plate_size=plate_size)])
+    output = capsys.readouterr().out
+
+    scale = met.scale_plates['1']
+    assert (scale.wid, scale.ht) == (video_size if plate_size == (0, 0) else plate_size)
+    assert ("but mirfit used" in output) == (plate_size not in [(0, 0), video_size])
+
+    # The directions are the ones of mirfit if the size is the same
+    if (scale.wid, scale.ht) == video_size:
+        assert np.allclose([(pick.theta, pick.phi) for pick in met.picks_objs['1']], sky, atol=1e-7)
+
+
+
+def testPlateWithoutAnImageSize():
+    """ Check that a scale plate without an image size gets the one of the first cameras if the picks have no
+        sky coordinates.
+    """
+
+    met = _loadSynthetic(GEORGE_ERA_B_HEADER, [_siteLines('1', _picks([0.05, 0.1]), _straightTrack(), \
+        plate_size=(0, 0))])
+
+    assert (met.scale_plates['1'].wid, met.scale_plates['1'].ht) == (640, 480)
+
+
+
 def testSiteWithAllPicksOutsideSpanIsRemoved():
     """ Check that a site is removed when all its picks are outside the recorded mirror positions, and that
-        the site after it keeps its picks. Removing a site from the list being iterated used to skip the next
-        site, which then lost all its picks.
+        the site after it keeps its picks.
     """
 
     points = _straightTrack()
@@ -331,7 +400,7 @@ def testNoMagnitudesArePassedWhenAllAreMissing(monkeypatch):
 
 def testGeorgeEraBHeaderIsRead():
     """ Check that an era B file, saved by a 2013-2014 mirfit build with the header word george, is read like
-        a mirfit file. These files used to load with no sites.
+        a mirfit file.
     """
 
     points = _straightTrack()

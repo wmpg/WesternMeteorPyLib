@@ -20,6 +20,19 @@ from wmpl.Utils.TrajConversions import unixTime2JD
 # First george mirfit build which saved the picks in the same frame as the later mirfit builds (era B)
 GEORGE_ERA_B_FIRST_BUILD = 2805
 
+# Largest distance of the recorded mirror positions from a straight line if they were only rounded (encoder
+#   counts)
+MIRROR_ROUNDING_LIMIT = 1.0
+
+# Longest time from the recorded mirror positions to a pick (s), about one exposure
+MIRROR_TIME_LIMIT = 0.01
+
+# Image sizes of the narrow-field cameras (px)
+IMAGE_SIZES = [(640, 480), (900, 900), (1024, 1024)]
+
+# Largest difference between an image size and the one computed from the picks (px)
+IMAGE_SIZE_TOLERANCE = 12
+
 
 class Star(object):
     """ Container for info about stars in the vid. """
@@ -120,9 +133,10 @@ class MetStruct(object):
 
 
     def pairFrame2MirPos(self):
-        """ Pairs frames to their respective mirror positions. The mirror position of each pick is
-            interpolated between the recorded positions. Picks outside the time span of the recorded positions
-            are removed, as their mirror positions are not known.
+        """ Pairs frames to their respective mirror positions. The mirror moves at a constant rate and the
+            recorded positions are rounded to whole encoder counts, so a line is fitted to them, as in mirfit.
+            The positions are interpolated if they are not on a line. Picks which are too far from the time
+            span of the recorded positions are removed, as their mirror positions are not known.
         """
 
         # Do this for both sites
@@ -131,27 +145,40 @@ class MetStruct(object):
             # Extract time data and encoder positions, sorted by time
             mirror_pos = np.array(self.mirror_pos[site])
             mirror_pos = mirror_pos[np.argsort(mirror_pos[:, 0], kind='stable')]
-            time_data = mirror_pos[:, 0]
-            hx_data = mirror_pos[:, 1]
-            hy_data = mirror_pos[:, 2]
+            time_data = mirror_pos[:, 0] - mirror_pos[0, 0]
+            encoder_data = mirror_pos[:, 1:3]
+
+            # Fit a line to the positions on both axes
+            line_fit = np.polyfit(time_data, encoder_data, 1)
+            line_residuals = encoder_data - (np.outer(time_data, line_fit[0]) + line_fit[1])
+
+            # Check if the positions are on the line. The line can be extended by a short time
+            is_line = np.max(np.abs(line_residuals)) <= MIRROR_ROUNDING_LIMIT
+            time_limit = MIRROR_TIME_LIMIT if is_line else 0
+
+            if not is_line:
+                print("WARNING! The mirror positions of site {:s} are not on a line, so they are " \
+                    "interpolated!".format(site))
 
             # Go through all picks
             picks_inside = []
             for pick in self.picks[site]:
 
-                # Get pick frame time
-                ts, tu = pick['ts'], pick['tu']
-                frame_time = ts + tu/(10**6)
+                # Get the time of the frame from the first mirror position
+                frame_time = pick['ts'] - mirror_pos[0, 0] + pick['tu']/(10**6)
 
-                # Skip the pick if it is outside the recorded mirror positions
-                if (frame_time < time_data[0]) or (frame_time > time_data[-1]):
-                    print("WARNING! Site {:s}, frame {:d} is outside the time span of the mirror positions, " \
-                        "skipping it!".format(site, int(pick['fr'])))
+                # Skip the pick if it is too far from the recorded mirror positions
+                if (frame_time < -time_limit) or (frame_time > time_data[-1] + time_limit):
+                    print("WARNING! Site {:s}, frame {:d} is outside the time span of the mirror " \
+                        "positions, skipping it!".format(site, int(pick['fr'])))
                     continue
 
-                # Interpolate mirror positions
-                pick['hx'] = np.interp(frame_time, time_data, hx_data)
-                pick['hy'] = np.interp(frame_time, time_data, hy_data)
+                # Calculate mirror positions
+                if is_line:
+                    pick['hx'], pick['hy'] = line_fit[0]*frame_time + line_fit[1]
+                else:
+                    pick['hx'] = np.interp(frame_time, time_data, encoder_data[:, 0])
+                    pick['hy'] = np.interp(frame_time, time_data, encoder_data[:, 1])
 
                 picks_inside.append(pick)
 
@@ -231,6 +258,75 @@ def coordinatesImageToSky(mx, my, exact, scale, hx_centre, hy_centre):
 
 
 
+def imageSizeFromPicks(picks, exact, scale):
+    """ Compute the size of the image from the image coordinates of the picks and the sky coordinates which
+        mirfit computed from them.
+
+    Arguments:
+        picks: [list] Dictionaries with the picks of one site and their mirror positions.
+        exact: [AstPlate object] Exact plate.
+        scale: [AffPlate object] Scale plate.
+
+    Return:
+        [tuple] Width and height of the image (px). None if there are no sky coordinates.
+    """
+
+    sizes = []
+    for pick in picks:
+
+        # Skip picks without sky coordinates
+        theta, phi = np.radians(pick.get('th', 0)), np.radians(pick.get('phi', 0))
+        if (theta == 0) and (phi == 0):
+            continue
+
+        # Compute the position of the pick relative to the image centre
+        hx, hy = plateExactMap(exact, theta, phi, reverse_map=True)
+        nx, ny = plateScaleMap(scale, hx - pick['hx'], hy - pick['hy'], reverse_map=True)
+
+        sizes.append([2*(pick['cx'] - nx), 2*(pick['cy'] + ny)])
+
+    if not sizes:
+        return None
+
+    return tuple(np.median(sizes, axis=0))
+
+
+
+def checkImageSize(met, site):
+    """ Check that the image size of the scale plate is the one which mirfit used, as the image centre and so
+        the directions of all picks depend on it. A plate without a size gets the one which mirfit used.
+
+        A different size is only reported, as both cases exist: plates which were made with the wrong centre
+        and have to be used with it, and plates which only have the wrong size written in them.
+
+    Arguments:
+        met: [MetStruct object] Loaded file, whose picks have mirror positions.
+        site: [str] Site code.
+    """
+
+    scale = met.scale_plates[site]
+    plate_size = (scale.wid, scale.ht)
+
+    # Find the known image size which agrees with the picks
+    picks_size = imageSizeFromPicks(met.picks[site], met.exact_plates[site], scale)
+    image_size = None
+    if picks_size is not None:
+        for known_size in IMAGE_SIZES:
+            if np.max(np.abs(np.subtract(known_size, picks_size))) < IMAGE_SIZE_TOLERANCE:
+                image_size = known_size
+
+    # Plates made before 2015 can have no size, and all videos had the first one then
+    if 0 in plate_size:
+        scale.wid, scale.ht = image_size or IMAGE_SIZES[0]
+
+    elif (image_size is not None) and (image_size != plate_size):
+        print("WARNING! The scale plate of site {:s} has an image size of {:.0f}x{:.0f}, but mirfit used " \
+            "{:d}x{:d}! The size of the plate is used, but the directions of this site are wrong by up to " \
+            "half a degree if the plate was made with the other one.".format(site, plate_size[0], \
+            plate_size[1], image_size[0], image_size[1]))
+
+
+
 def extractPicks(met, mirfit=False, photom_dict=None):
     """ Extracts picks from the list and convert them to pick objects. """
 
@@ -244,6 +340,9 @@ def extractPicks(met, mirfit=False, photom_dict=None):
 
         # Extract mirfit picks into mirfit objects
         if mirfit: 
+
+            # Make sure that the image centre is known
+            checkImageSize(met, site)
 
             # Extract frames
             frames = np.array([pick['fr'] for pick in met.picks[site]]).astype(int)
