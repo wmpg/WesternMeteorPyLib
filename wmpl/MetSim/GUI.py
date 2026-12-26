@@ -29,7 +29,7 @@ from PyQt5.uic import loadUi
 from wmpl.Formats.Met import loadMet
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.MetSim.FitWindow import FitWindow, HistoryWindow
-from wmpl.MetSim.GUITools import MatplotlibPopupWindow
+from wmpl.MetSim.GUITools import MatplotlibPopupWindow, printSlotError
 from wmpl.MetSim.MetSimErosion import runSimulation, Constants, zenithAngleAtSimulationBegin, \
     constantsRelativeToGround, loadedConstantsRelativeToGround, usesAtmDensityTable, atmDensityDescription
 from wmpl.MetSim.VisiblePoints import visibleLightCurves, visibleLengths, fitInputRows
@@ -6553,10 +6553,10 @@ class MetSimGUI(QMainWindow):
         # Import it here, as it imports the GUI
         from wmpl.Dynesty.FitRun import describeEvent
 
-        # Try again at the next update if the folder cannot be read now
+        # Try again at the next update if the files of a run cannot be read now
         try:
             text = describeEvent(self.traj_path)
-        except (OSError, KeyError, ValueError):
+        except Exception:
             return None
 
         self.fitStateLabel.setText(text or "Finds the best values of the parameters and their uncertainties.")
@@ -7296,5 +7296,8 @@ if __name__ == "__main__":
 
 
     main_window.show()
+
+    # Do not end the GUI after an error in one of its functions
+    sys.excepthook = printSlotError
 
     sys.exit(app.exec_())

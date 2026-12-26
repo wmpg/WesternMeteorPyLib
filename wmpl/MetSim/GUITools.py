@@ -1,6 +1,8 @@
 
 """ Matplotlib widget for PyQt5. """
 
+import sys
+
 from PyQt5.QtWidgets import*
 from PyQt5 import QtWidgets
 
@@ -94,6 +96,22 @@ class WakeMplWidget(QWidget):
         
         
         self.setLayout(vertical_layout)
+
+
+
+def printSlotError(error_type, error, error_traceback):
+    """ Print an error which was not caught in a slot of the GUI. PyQt5 ends the program after such an error,
+        and all fits which were not saved are lost, unless sys.excepthook is replaced with a function like
+        this one.
+
+    Arguments:
+        error_type: [type] Class of the error.
+        error: [Exception] The error.
+        error_traceback: [traceback] Where it was raised.
+    """
+
+    sys.__excepthook__(error_type, error, error_traceback)
+    print("The GUI goes on after this error. Save the fit parameters to keep them")
 
 
 

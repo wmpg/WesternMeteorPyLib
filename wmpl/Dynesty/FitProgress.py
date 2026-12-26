@@ -70,8 +70,7 @@ SIM_TIME_FACTORS = (1.0, 2.0)
 SAMPLER_TIMES = (0.001, 0.005)
 
 # Lowest, usual and highest ratio of the simulations which are left to their estimate, during the search and
-#   in the final sampling, measured on the same runs. The lowest ones of the final sampling are smaller, as it
-#   can be faster than the search
+#   in the final sampling, measured on the same runs
 SEARCH_FACTORS = (0.7, 1.2, 1.8)
 FINAL_FACTORS = (0.75, 1.0, 1.35)
 
@@ -377,8 +376,8 @@ class RunProgress(object):
         # Time from which on the next update is made
         self.time_next = -np.inf
 
-        # Simulations per second, and the phase, the time and the number of simulations from which on they are
-        #   counted. They are different in the search, when the sampler also has to be trained
+        # Simulations per second, which are different in the search and in the final sampling, and the phase,
+        #   the time and the number of simulations from which on they are counted
         self.sims_rate = None
         self.phase_start = None
 

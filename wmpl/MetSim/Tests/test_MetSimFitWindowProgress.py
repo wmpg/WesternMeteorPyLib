@@ -28,14 +28,15 @@ from PyQt5.QtWidgets import QMessageBox, QPushButton
 from wmpl.Dynesty import FitRun
 from wmpl.Dynesty.FitProgress import HISTORY_FILE, expectedRunTime
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT, FAINT_START
-from wmpl.MetSim.FitWidgets import COLUMN_VALUE, PRIOR_COLOR, RUN_BEST, RUN_MEDIAN, RUN_NAME, RUN_RANGE, \
-    RUN_START, describeConstants
-from wmpl.MetSim.FitWindow import MAX_CHANGES, MESSAGE_LINES, START_COLOR, STEP_FIT, STEP_PARAMETERS, \
+from wmpl.MetSim.FitWidgets import COLUMN_VALUE, MESSAGE_LINES, PRIOR_COLOR, RUN_BEST, RUN_MEDIAN, \
+    RUN_NAME, RUN_RANGE, RUN_START, describeConstants
+from wmpl.MetSim.FitWindow import MAX_CHANGES, START_COLOR, STEP_FIT, STEP_PARAMETERS, \
     STEP_SETTINGS
 from wmpl.MetSim.Tests.ExampleGUI import qtApp
-from wmpl.MetSim.Tests.test_MetSimFitWindow import ENTRIES, candidateLines, fitPool, fitWindow, openFit, tick
-from wmpl.MetSim.Tests.test_MetSimFitWindowRuns import answerQuestions, clickRunButton, failToRead, \
-    finishRun, runRow, startedRuns
+from wmpl.MetSim.Tests.test_MetSimFitWindow import ENTRIES, candidateLines, fitPool, fitWindow, openFit, \
+    runFit, tick
+from wmpl.MetSim.Tests.test_MetSimFitWindowRuns import RUN_RESULT, answerQuestions, clickRunButton, \
+    failToRead, finishRun, runRow, startedRuns
 from wmpl.MetSim.Tests.test_MetSimFitWindowSteps import LARGEST_SIZE
 
 
@@ -86,6 +87,21 @@ def writeProgress(run_dir, records, state='stopped', **values):
 
     FitRun.writeStatus(run_dir, dict(FitRun.readStatus(run_dir), state=state, \
         sampling_time=records[-1]['time'], n_sims=records[-1]['n_sims'], n_processes=2, **values))
+
+
+
+def markedButtons(window):
+    """ Find the buttons which look like the next thing to do.
+
+    Arguments:
+        window: [FitWindow object] The window.
+
+    Return:
+        [list of str] Their texts.
+    """
+
+    return [button.text() for button in window.findChildren(QPushButton) if START_COLOR in \
+        button.styleSheet()]
 
 
 
@@ -212,7 +228,7 @@ def testLivePlots(runningRun, monkeypatch):
         RUN_NAME) for i in range(len(plots.run_parameters.start))]
     assert not plots.legend_label.isHidden()
 
-    # The range of the prior is on the axis, whose ends are the next powers of ten
+    # The range of the prior is on the axis
     index = list(plots.run_parameters.start).index('m_init')
     assert np.allclose(plots.run_parameters.limits['m_init'], (6e-6, 1.5e-4))
     assert np.allclose(axes[index].get_ylim(), (6e-6, 1.5e-4))
@@ -224,10 +240,10 @@ def testLivePlots(runningRun, monkeypatch):
     assert start.get_ydata()[0] == FAINT_START['m_init']
     assert np.allclose(median.get_xdata(), [100/60, 5.0, 10.0])
 
-    # Show only the ranges of now, on a linear axis if they are narrow
+    # Show only the ranges of now, whose ends are the ticks
     plots.zoom_checkbox.setChecked(True)
     assert np.allclose(plots.canvas.figure.axes[index].get_ylim(), [1.6e-5, 2.4e-5])
-    assert plots.canvas.figure.axes[index].get_yscale() == 'linear'
+    assert np.allclose(plots.canvas.figure.axes[index].get_yticks(), [1.6e-5, 2.4e-5])
     plots.zoom_checkbox.setChecked(False)
 
     # The plots are not made again if nothing has changed
@@ -302,7 +318,8 @@ def testBestSolutionSoFar(runningRun, monkeypatch):
 
     assert window.show_run_button.text() == "Show the best so far"
     window.show_run_button.click()
-    assert window.message_label.text().startswith("The best solution so far is shown")
+    assert window.message_label.text().startswith("The best solution of run 1 after 6000 simulations is " \
+        "shown")
     assert candidateLines(gui) == 3
     assert window.fit_result.values['m_init'] == 2.04e-5
 
@@ -322,6 +339,122 @@ def testBestSolutionSoFar(runningRun, monkeypatch):
 
 
 
+def testFinishedRunHasAnotherSolution(runningRun):
+    """ Check that a solution which was shown during a run cannot be accepted by mistake after the run has
+        finished, as the table has the final result then.
+    """
+
+    window, run_dir = runningRun
+    window.goToStep(STEP_FIT)
+    window.show_run_button.click()
+    assert markedButtons(window) == ["Accept"]
+
+    # It can be accepted as long as there is no result
+    window.updateRuns()
+    assert window.accept_button.isEnabled()
+
+    finishRun(run_dir)
+    window.updateRuns()
+    assert not window.accept_button.isEnabled()
+    assert markedButtons(window) == ["Show the result"]
+    assert window.message_label.text() == "The run has finished, but the plots of the GUI still show the " \
+        "best solution of run 1 after 6000 simulations. Click Show the result to see the final one."
+
+    # It also cannot be accepted in the second step, and the message is only written once
+    window.goToStep(STEP_PARAMETERS)
+    assert markedButtons(window) == ["Next >"]
+    window.showMessage("other")
+    window.updateRuns()
+    assert (window.message_label.text(), window.accept_button.isEnabled()) == ("other", False)
+
+    window.goToStep(STEP_FIT)
+    window.show_run_button.click()
+    assert window.message_label.text().startswith("The best solution of run 1 is shown")
+    assert markedButtons(window) == ["Accept"]
+    window.accept_button.click()
+    assert window.gui.const.m_init == RUN_RESULT['m_init'][0]
+
+
+
+def testRunFinishesWhenItIsShown(runningRun):
+    """ Check that the final result is not taken for an earlier solution if the run has finished after the
+        last update of the window.
+    """
+
+    window, run_dir = runningRun
+    window.goToStep(STEP_FIT)
+    finishRun(run_dir)
+    window.show_run_button.click()
+    window.updateRuns()
+    assert window.message_label.text().startswith("The best solution of run 1 is shown")
+    assert markedButtons(window) == ["Accept"]
+    assert window.fit_result.values['m_init'] == RUN_RESULT['m_init'][0]
+
+
+
+def testOtherRunIsChosen(runningRun, monkeypatch):
+    """ Check that the solution of a run cannot be accepted while another run is chosen, whose values are in
+        the table.
+    """
+
+    window, run_dir = runningRun
+    answerQuestions(monkeypatch, QMessageBox.Ok)
+    finishRun(run_dir)
+    clickRunButton(window.run_button)
+    finishRun(window.selectedRun(), result=dict(RUN_RESULT, m_init=(2.5e-5, 2.4e-5, 2.3e-5, 2.6e-5)))
+    window.updateRuns()
+    window.goToStep(STEP_FIT)
+
+    window.runs_box.setCurrentIndex(0)
+    window.show_run_button.click()
+    shown_message = window.message_label.text()
+    window.runs_box.setCurrentIndex(1)
+    assert not window.accept_button.isEnabled()
+    assert markedButtons(window) == ["Show the result"]
+    assert "show the best solution of run 1 after 1234 simulations, and not the one of run 2" in \
+        window.message_label.text()
+
+    # It can be accepted when its run is chosen again
+    window.runs_box.setCurrentIndex(0)
+    assert (window.message_label.text(), window.accept_button.isEnabled()) == (shown_message, True)
+
+    window.runs_box.setCurrentIndex(1)
+    window.show_run_button.click()
+    window.accept_button.click()
+    assert window.gui.const.m_init == 2.5e-5
+
+    # The result of the quick fit does not belong to a run
+    runFit(window)
+    window.runs_box.setCurrentIndex(0)
+    assert window.accept_button.isEnabled()
+    window.revert_button.click()
+
+
+
+def testUpdateDoesNotMakeTheSummaryAgain(runningRun, monkeypatch):
+    """ Check that the regular update of the runs does not make the problem again, and that the summary of the
+        choices keeps its place if one of them is changed.
+    """
+
+    window, _ = runningRun
+    window.show()
+    window.goToStep(STEP_SETTINGS)
+    window.summary_text.setFixedHeight(3*window.line_height)
+    window.summary_text.verticalScrollBar().setValue(20)
+    assert window.summary_text.verticalScrollBar().value() == 20
+
+    makeProblem, problems = window.makeProblem, []
+    monkeypatch.setattr(window, 'makeProblem', lambda const: problems.append(makeProblem(const)) \
+        or problems[-1])
+    window.updateRuns()
+    assert (len(problems), window.summary_text.verticalScrollBar().value()) == (0, 20)
+
+    window.live_points_box.setValue(500)
+    assert "500 live points" in window.summary_text.toPlainText()
+    assert (len(problems), window.summary_text.verticalScrollBar().value()) == (1, 20)
+
+
+
 def testWindowWithARunFitsOnASmallScreen(runningRun):
     """ Check that the last step fits on the screen of a small laptop with the plots of a run. """
 
@@ -336,36 +469,45 @@ def testWindowWithARunFitsOnASmallScreen(runningRun):
 
 
 def testPlotsHaveMostOfTheSpace(runningRun, qtApp):
-    """ Check that the table is only as high and as wide as its values, that the start is only shown if there
-        is space for it, and that a long message is scrolled and does not cover anything.
+    """ Check that the plots have nearly half of the window and its whole height, that all columns of the
+        table can be reached, and that a long message is scrolled and does not cover anything.
     """
 
-    window, _ = runningRun
-    window.show()
-    window.goToStep(STEP_FIT)
-    table, plots = window.run_table, window.live_plots
 
-    for width, with_start in ((LARGEST_SIZE[0], True), (110*window.char_width, False)):
-
+    def _resize(width):
         window.resize(width, LARGEST_SIZE[1])
         for _ in range(3):
             qtApp.processEvents()
 
-        assert table.isColumnHidden(RUN_START) != with_start
-        assert table.visualItemRect(table.topLevelItem(table.topLevelItemCount() - 1)).bottom() \
-            < table.viewport().height()
-        assert table.height() < 0.5*plots.height()
-        assert plots.width() > 0.46*window.width()
 
-    window.showMessage("word "*300)
-    qtApp.processEvents()
-    assert window.message_area.verticalScrollBar().maximum() > 0
-    window.goToStep(STEP_PARAMETERS)
-    qtApp.processEvents()
-    assert window.message_area.height() == MESSAGE_LINES*window.line_height
-    window.showMessage("word")
-    qtApp.processEvents()
-    assert window.message_area.height() == 2*window.line_height
+    window, _ = runningRun
+    window.show()
+    table, plots = window.run_table, window.live_plots
+
+    for width in (LARGEST_SIZE[0], 110*window.char_width):
+
+        # The plots are only shown in the last step, and have the same size when it is shown again
+        for step in (STEP_FIT, STEP_PARAMETERS, STEP_FIT):
+            window.goToStep(step)
+            _resize(width)
+            assert plots.isVisible() == (step == STEP_FIT)
+
+        assert plots.width() > 0.44*window.width()
+        assert plots.height() > 0.8*window.height()
+        assert table.viewport().width() + table.horizontalScrollBar().maximum() >= sum([ \
+            table.columnWidth(column) for column in range(table.columnCount())])
+
+    _resize(LARGEST_SIZE[0])
+    for text, n_lines in (("word "*300, MESSAGE_LINES), ("word", 1)):
+
+        window.showMessage(text)
+        _resize(LARGEST_SIZE[0])
+        assert (window.message_area.verticalScrollBar().maximum() > 0) == (n_lines > 1)
+        assert min(n_lines, 2)*window.line_height <= window.message_area.height() + 2
+        assert window.message_area.height() <= n_lines*window.line_height + 2
+        assert window.message_area.geometry().bottom() < window.back_button.mapTo(window, \
+            window.back_button.rect().topLeft()).y()
+
     window.showMessage("")
     assert window.message_area.isHidden()
 
@@ -380,10 +522,8 @@ def testNextButtonIsMarked(runningRun, monkeypatch):
 
 
     def _markedButtons():
-
         window.updateRuns()
-        return [button.text() for button in window.findChildren(QPushButton) if START_COLOR in \
-            button.styleSheet()]
+        return markedButtons(window)
 
 
     assert _markedButtons() == ["Next >"]
@@ -432,8 +572,15 @@ def testTimeBeforeTheStart(fitWindow, monkeypatch):
     assert "It will probably take {:s}, ".format(FitRun.durationRangeText(low, high)) in text
 
     # The start says what has failed
+    problem = window.makeProblem(window.const)
+    window.sim_time_const = None
+    monkeypatch.setattr(problem, 'simulate', failToRead)
+    assert "cannot be estimated" in window.describeRunTime(problem)
+
+    # The problem can only be made with all choices
     monkeypatch.setattr(window, 'makeProblem', failToRead)
-    assert "cannot be estimated" in window.describeRunTime()
+    window.updateSteps()
+    assert "Data\nno access" in window.summary_text.toPlainText()
 
 
 

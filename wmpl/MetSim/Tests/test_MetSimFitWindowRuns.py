@@ -7,9 +7,11 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import json
 import os
 import subprocess
 import sys
+import time
 
 import numpy as np
 import matplotlib
@@ -258,10 +260,10 @@ def testShowAcceptAndRevertARun(fitWindow, startedRuns):
         assert rows[name].toolTip(RUN_RANGE).endswith("The run allowed {:s} to {:s} {:s}{:s}".format( \
             parameter.item.text(COLUMN_MIN), parameter.item.text(COLUMN_MAX), parameter.unit_name, note))
 
-    # The run can be shown while other parameters are chosen
+    # The chosen parameters stay when a run of other ones is shown
     tick(window, 'rho')
     window.show_run_button.click()
-    assert chosenNames(window) == set(['v_init', 'm_init'])
+    assert chosenNames(window) == set(['v_init', 'm_init', 'rho'])
     assert "reach a limit" in window.message_label.text()
     assert "Differences" not in window.message_label.text()
 
@@ -654,11 +656,48 @@ def testTwoRunsOfOneEvent(fitWindow, startedRuns, monkeypatch):
     monkeypatch.setattr(FitRun, 'currentStatus', failToRead)
     window.updateRuns()
     assert "cannot be read. PermissionError" in window.run_label.text()
-    assert not window.stop_run_button.isEnabled()
+    assert not (window.stop_run_button.isEnabled() or window.show_run_button.isEnabled())
+    assert window.run_button.text() == "New run"
+
+    # The result can still be loaded if only the state could not be read
+    window.showRun(None)
+    assert window.message_label.text().startswith("The best solution of run 1 is shown")
+    window.revert_button.click()
+
     monkeypatch.undo()
     window.updateRuns()
     assert window.selectedRun() == run_dir
     assert "Finished" in window.run_label.text()
+
+
+
+@pytest.mark.parametrize('name, values', [('state', 5), ('result', [1, 2]), ('result', {'m_init': {}}), \
+    ('n_sims', "many"), ('updated', None), ('time_left', "soon")])
+def testDamagedStateOfARun(fitWindow, startedRuns, name, values):
+    """ Check that the window and the GUI go on if the state of a run is damaged. """
+
+    window = fitWindow
+    window.run_button.click()
+    run_dir = window.selectedRun()
+    finishRun(run_dir)
+    status = FitRun.readStatus(run_dir)
+    if name == 'time_left':
+        status.pop('result')
+        status['state'] = 'stopped'
+
+    with open(os.path.join(run_dir, FitRun.STATUS_FILE), 'w') as f:
+        json.dump(dict(status, **{name: values}), f)
+
+    window.updateRuns()
+    window.gui.updateFitState()
+    for button in (window.show_run_button, window.stop_run_button):
+        if button.isEnabled():
+            button.click()
+
+    finishRun(run_dir)
+    FitRun.writeStatus(run_dir, dict(status, state='stopped', updated=time.time()))
+    window.updateRuns()
+    assert "cannot be read" not in window.run_label.text()
 
 
 

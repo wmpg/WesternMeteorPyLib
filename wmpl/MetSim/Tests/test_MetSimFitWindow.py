@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 
@@ -902,6 +903,59 @@ if __name__ == '__main__':
     print('END', flush=True)
 """
 
+# Program which starts the GUI as from the command line, with an error in a function called by a timer
+PROGRAM_WITH_ERROR = """import runpy
+
+from PyQt5.QtCore import QTimer
+from PyQt5.QtWidgets import QApplication
+
+
+def fail():
+    raise ValueError("a wrong value")
+
+
+def runEvents(*args):
+    QTimer.singleShot(0, fail)
+    for _ in range(20):
+        QApplication.processEvents()
+    print("END")
+    return 0
+
+
+QApplication.exec_ = runEvents
+runpy.run_module('wmpl.MetSim.GUI', run_name='__main__')
+"""
+
+
+
+def runProgram(program, path):
+    """ Run a program with the GUI in another process, and check that it ends without an error.
+
+    Arguments:
+        program: [str] Code of the program.
+        path: [str] Path which is given to the program.
+
+    Return:
+        [str] The output.
+    """
+
+    root_path = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = dict(os.environ, QT_QPA_PLATFORM='offscreen', PYTHONPATH=root_path)
+
+    # The processes of the fit need a file
+    with tempfile.TemporaryDirectory() as dir_path:
+
+        program_path = os.path.join(dir_path, "program.py")
+        with open(program_path, 'w') as f:
+            f.write(program)
+
+        output = subprocess.run([sys.executable, '-W', 'ignore', program_path, path], \
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, env=env, timeout=120)
+
+    assert output.returncode == 0, output.stdout
+
+    return output.stdout
+
 
 
 def testProgramEndsWithoutTheSamplers(tmp_path):
@@ -909,17 +963,23 @@ def testProgramEndsWithoutTheSamplers(tmp_path):
         process left when the GUI is closed during a fit.
     """
 
-    program_path = str(tmp_path/"program.py")
-    with open(program_path, 'w') as f:
-        f.write(PROGRAM)
-
-    root_path = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    env = dict(os.environ, QT_QPA_PLATFORM='offscreen', PYTHONPATH=root_path)
-    output = subprocess.run([sys.executable, '-W', 'ignore', program_path, str(tmp_path)], \
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, env=env, timeout=120)
-
-    assert output.returncode == 0, output.stdout
-    assert "RESULT finished" in output.stdout
-    assert output.stdout.rstrip().endswith("END")
-    pids = [int(pid) for pid in output.stdout.split("PIDS")[1].split("\n")[0].split()]
+    output = runProgram(PROGRAM, str(tmp_path))
+    assert "RESULT finished" in output
+    assert output.rstrip().endswith("END")
+    pids = [int(pid) for pid in output.split("PIDS")[1].split("\n")[0].split()]
     assert (len(pids) == 2) and (runningProcesses(pids) == [])
+
+
+
+def testGUIGoesOnAfterAnError(qtApp, tmp_path):
+    """ Check that an error in a function which is called by a button or a timer does not end the GUI, as all
+        fits which were not saved would be lost.
+    """
+
+    gui = openFit(str(tmp_path))[0]
+    gui.close()
+
+    output = runProgram(PROGRAM_WITH_ERROR, gui.traj_path)
+    assert "ValueError: a wrong value" in output
+    assert "The GUI goes on after this error" in output
+    assert output.rstrip().endswith("END")

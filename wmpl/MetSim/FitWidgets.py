@@ -5,18 +5,18 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt5.QtCore import QSize, Qt
+from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QBrush, QColor
-from PyQt5.QtWidgets import QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QLabel, QLineEdit, \
-    QPushButton, QScrollArea, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QWidget
+from PyQt5.QtWidgets import QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QHeaderView, QLabel, \
+    QLineEdit, QPushButton, QScrollArea, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem, QWidget
 
 from wmpl.Utils.Misc import plainFormat, powerText, precisionText, rangeTexts, readNumber
 from wmpl.Utils.Plotting import logAxis, numberLabel
 
 
 # Parameters of the fit window by their group, with their description, the unit in which the GUI shows them,
-#   the size of this unit in the units of the constants, and their format. The last group is the one of the
-#   parameters of a fragmentation entry
+#   the size of this unit in the units of the constants, and their format, with the ones of a fragmentation
+#   entry at the end
 FIT_PARAMETERS = {
     'Main': {
         'm_init': ("Mass", "kg", 1.0, "{:.3e}"),
@@ -54,8 +54,8 @@ FIT_PARAMETERS = {
         'mass_index': ("Mass index", "", 1.0, "{:.3f}")}
     }
 
-# Constants which are not fitted but change the simulation, in the same form. Only the ones with a number have
-#   a unit and a format
+# Constants which are not fitted but change the simulation, in the same form, with a unit and a format only
+#   for the ones with a number
 OTHER_CONSTANTS = {
     'dt': ("Time step dt", "s", 1.0, "{:.4f}"),
     'h_init': ("Height h_init at which the simulation begins", "km", 1000.0, "{:.1f}"),
@@ -81,7 +81,7 @@ OTHER_CONSTANTS = {
     'dens_co': ("Atmosphere density", )
     }
 
-# Columns of the table of the parameters. The last one is only shown with a result
+# Columns of the table of the parameters, of which the last one is only shown with a result
 COLUMN_NAME, COLUMN_UNIT, COLUMN_VALUE, COLUMN_PRIOR, COLUMN_MIN, COLUMN_MAX, COLUMN_RESULT = range(7)
 
 # Columns of the table with the result of a run
@@ -113,6 +113,9 @@ LIVE_PLOT_LINES = 5
 
 # Largest number of plots which are all below each other
 MAX_SINGLE_COLUMN = 3
+
+# Largest height of a message (lines)
+MESSAGE_LINES = 8
 
 # Descriptions of the kinds of the priors
 PRIOR_LABELS = {'uniform': "uniform", 'log': "logarithmic", 'norm': "normal"}
@@ -214,6 +217,27 @@ def lowestOnLogAxis(lower, value):
     """
 
     return lower if lower > 0 else 0.01*value
+
+
+
+def parameterLogAxis(name, lower, upper):
+    """ Choose the limits and the ticks of the logarithmic axis of a parameter. A range without two powers of
+        ten has its ends as ticks, and only the axis of the grains is extended to the next powers of ten.
+
+    Arguments:
+        name: [str] Name of the parameter in the constants.
+        lower: [float] The lowest value, which has to be above zero.
+        upper: [float] The highest value.
+
+    Return:
+        (limits, ticks): [tuple] The limits, and the values of the ticks.
+    """
+
+    limits, ticks = logAxis(lower, upper)
+    if (not isGrainMass(name)) and ((limits[0] < lower) or (limits[1] > upper)):
+        limits = ticks = [lower, upper]
+
+    return limits, ticks
 
 
 
@@ -326,8 +350,8 @@ class FitParameter(object):
 
         self.kind = self.default_kind
 
-        # Texts of the typed limits, or of the centre and the sigma of a normal prior. None if the default
-        #   ones are used
+        # Texts of the typed limits, or of the centre and the sigma of a normal prior, None for the default
+        #   ones
         self.typed = [None, None]
 
 
@@ -813,7 +837,7 @@ class PriorBox(QGroupBox):
 
         # Plot a logarithmic prior on a logarithmic axis, where it is uniform
         if (parameter.kind == 'log') or isGrainMass(parameter.name):
-            limits, ticks = logAxis(lowestOnLogAxis(lower, value), upper)
+            limits, ticks = parameterLogAxis(parameter.name, lowestOnLogAxis(lower, value), upper)
             margin = (limits[1]/limits[0])**0.08
             values = np.geomspace(limits[0]/margin, limits[1]*margin, 200)
             axes.set_xscale('log')
@@ -891,11 +915,9 @@ class RunTable(QTreeWidget):
 
         # Keep the ranges next to the medians
         self.header().setStretchLastSection(False)
+        self.header().setSectionResizeMode(QHeaderView.ResizeToContents)
 
         self.setMinimumHeight(5*self.fontMetrics().lineSpacing())
-
-        # Width of the last column, which is hidden in a narrow table
-        self.start_width = self.columnWidth(RUN_START)
 
         # Folder, parameters and shown result of the run, and if it still changes
         self.run_dir = None
@@ -954,9 +976,6 @@ class RunTable(QTreeWidget):
             for column in range(RUN_BEST, RUN_START + 1):
                 item.setTextAlignment(column, Qt.AlignRight | Qt.AlignVCenter)
 
-        self.fitColumns()
-        self.updateGeometry()
-
 
 
     def updateRows(self):
@@ -1007,63 +1026,58 @@ class RunTable(QTreeWidget):
             font.setBold(at_limit is not None)
             item.setFont(RUN_RANGE, font)
 
-        self.fitColumns()
 
 
-
-    def fitColumns(self):
-        """ Make the columns as wide as their texts. """
-
-        # A hidden column has no width
-        self.setColumnHidden(RUN_START, False)
-        for column in range(RUN_START + 1):
-            self.resizeColumnToContents(column)
-
-        self.start_width = self.columnWidth(RUN_START)
-        self.setColumnHidden(RUN_START, self.width() < self.neededWidth())
-
-
-
-    def sizeHint(self):
-        """ Compute the size with which all rows and columns can be seen.
-
-        Return:
-            [QSize] The size.
+class MessageArea(QScrollArea):
+    def __init__(self):
+        """ Message which is as high as its text. It can be scrolled if it is longer than MESSAGE_LINES, so
+            that it does not cover anything.
         """
 
-        n_rows = self.topLevelItemCount()
-        height = self.header().sizeHint().height() + 2*self.frameWidth()
-        if n_rows > 0:
-            height += n_rows*self.sizeHintForRow(0) + self.fontMetrics().lineSpacing()//2
+        QScrollArea.__init__(self)
 
-        return QSize(self.neededWidth(), height)
+        self.label = QLabel()
+        self.label.setWordWrap(True)
+        self.label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setWidgetResizable(True)
+        self.setWidget(self.label)
 
 
 
-    def neededWidth(self, with_start=True):
-        """ Compute the width with which all columns can be seen.
+    def showText(self, text):
+        """ Show a text, or hide the area if there is none.
 
-        Keyword arguments:
-            with_start: [bool] Include the values of the start, which are in the last column. True by default.
-
-        Return:
-            [int] The width (pixels).
+        Arguments:
+            text: [str] The text.
         """
 
-        width = sum([self.columnWidth(column) for column in range(RUN_START)])
-        if with_start:
-            width += self.start_width
+        self.label.setText(text)
+        self.setVisible(bool(text))
+        self.fitHeight()
 
-        # The bar appears if there are more rows than fit into the table
-        return width + self.verticalScrollBar().sizeHint().width() + 2*self.frameWidth()
+
+
+    def fitHeight(self):
+        """ Make the area as high as the text, up to MESSAGE_LINES. It is only lower in a small window. """
+
+        line_height = self.fontMetrics().lineSpacing()
+
+        # An empty label has no height
+        height = min(max(self.label.heightForWidth(self.viewport().width()), 0), MESSAGE_LINES*line_height)
+        self.setMinimumHeight(min(height, 2*line_height))
+        self.setMaximumHeight(height)
 
 
 
     def resizeEvent(self, event):
-        """ Hide the values of the start if there is not enough space for them. """
+        """ Fit the height to the new width. """
 
-        QTreeWidget.resizeEvent(self, event)
-        self.setColumnHidden(RUN_START, self.width() < self.neededWidth())
+        QScrollArea.resizeEvent(self, event)
+        self.fitHeight()
 
 
 
@@ -1204,17 +1218,14 @@ class LivePlots(QWidget):
                 margin = 0.5*(upper[-1] - lower[-1])
                 limits = [max(limits[0], lower[-1] - margin), min(limits[1], upper[-1] + margin)]
 
-                # A narrow range is hard to see on a logarithmic axis, which is at least a power of ten long
-                logarithmic = isGrainMass(name) or (logarithmic and (limits[1] > 10*limits[0]))
-
             # Mark the ends of the prior if the axis is longer
             ticks = limits
             if logarithmic:
                 for limit in prior_limits:
                     axes.axhline(limit, color=UNUSED_COLOR, linewidth=0.8)
                 axes.set_yscale('log')
-                limits, ticks = logAxis(lowestOnLogAxis(limits[0], self.run_parameters.start[name]/unit), \
-                    limits[1])
+                limits, ticks = parameterLogAxis(name, lowestOnLogAxis(limits[0], \
+                    self.run_parameters.start[name]/unit), limits[1])
 
             axes.minorticks_off()
             axes.set_ylim(*limits)

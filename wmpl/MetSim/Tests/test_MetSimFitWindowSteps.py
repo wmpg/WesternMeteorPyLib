@@ -27,7 +27,8 @@ from wmpl.Dynesty.FitPriors import priorsFromConstants
 from wmpl.Dynesty.FitProblem import loadFitProblem
 from wmpl.Dynesty.QuickFit import valuesRelativeToGround
 from wmpl.Dynesty.Tests.SimulatedMeteors import FAINT_START
-from wmpl.MetSim.FitWidgets import COLUMN_MAX, COLUMN_MIN, COLUMN_PRIOR, COLUMN_VALUE, RED_COLOR
+from wmpl.MetSim.FitWidgets import COLUMN_MAX, COLUMN_MIN, COLUMN_PRIOR, COLUMN_VALUE, RED_COLOR, \
+    parameterLogAxis
 from wmpl.MetSim.FitWindow import STATION_LEN, STATION_LEN_RMS, STATION_LUM, STATION_LUM_RMS, STEP_DATA, \
     STEP_FIT, STEP_PARAMETERS, STEP_SETTINGS, farStations
 from wmpl.MetSim.Tests.ExampleGUI import qtApp
@@ -104,7 +105,7 @@ def testDefaultsAreGoodForAFit(fitWindow, startedRuns):
     for step in (STEP_PARAMETERS, STEP_SETTINGS, STEP_FIT):
         assert window.next_button.isEnabled() and (window.problem_label.text() == "")
         window.next_button.click()
-        assert (window.step, window.pages.currentIndex()) == (step, step)
+        assert (window.step, [not page.isHidden() for page in window.pages].index(True)) == (step, step)
         assert window.step_buttons.checkedId() == step
 
     assert not window.next_button.isVisible()
@@ -545,6 +546,50 @@ def testSettings(fitWindow, startedRuns):
     assert window.run_data_label.text().endswith("with 400 live points.")
     problem = loadFitProblem(FitRun.problemPath(window.selectedRun()))
     assert 'noise_lum_rel' not in problem.flags_dict
+
+
+
+def testStationsWithoutPointsAreNotNamed(fitWindow):
+    """ Check that the summary only names the stations which have points at the chosen heights. """
+
+    window = fitWindow
+    light_curves, _ = window.gui.fitPoints()
+    heights = {points.station_id.strip(): np.sort(points.height_data) for points in light_curves}
+
+    # Leave the highest point of only one station
+    station = max(heights, key=lambda name: heights[name][-1])
+    others = [name for name in heights if name != station]
+    window.height_boxes[0][1].setText(repr(float(max([heights[name][-1] for name in others]))/1000 \
+        + 0.001))
+    window.lag_checkbox.setChecked(False)
+    window.goToStep(STEP_SETTINGS)
+    text = window.summary_text.toPlainText()
+    assert "The light curve of {:s}, above ".format(station) in text
+    assert not any([name in text for name in others])
+
+
+
+def testAxisOfAShortPrior(fitWindow):
+    """ Check that a logarithmic prior shorter than a power of ten has its ends as ticks, and that only the
+        axis of the grains is extended to the next powers of ten.
+    """
+
+    window = fitWindow
+    selectParameter(window, 'gamma')
+    axes = window.prior_box.axes
+    parameter = window.parameters['gamma']
+    lower, upper = parameter.limits()
+    assert (parameter.kind, axes.get_xscale()) == ('log', 'log')
+    assert upper < 10*lower
+    assert np.allclose(axes.get_xticks(), [lower, upper])
+    assert (lower/1.5 < axes.get_xlim()[0] < lower) and (upper < axes.get_xlim()[1] < 1.5*upper)
+
+    for name, limits, ticks in (('gamma', [0.1, 0.9], [0.1, 0.9]), ('gamma', [0.1, 10.0], [0.1, 1.0, 10.0]), \
+        ('grain_mass_max_EF0', [1e-4, 5e-4], [1e-4, 1e-3])):
+
+        axis_limits, axis_ticks = parameterLogAxis(name, *limits)
+        assert np.allclose(axis_ticks, ticks)
+        assert np.allclose(axis_limits, [ticks[0], ticks[-1]])
 
 
 
