@@ -317,32 +317,27 @@ good for most fits, so only change what you know better:
 
 ### Improving the start in seconds
 
-`Improve the start (seconds)` in step 2 finds the best values of the ticked parameters **without their uncertainties**.
-It takes seconds to a few minutes. Use it
+`Improve the start (seconds)` in step 2 finds the best values of the ticked parameters **without their uncertainties**, in
+seconds to a few minutes. It is useful
 
-- **before a run**, if the manual fit is still rough. The usual priors are made around the values in the GUI, so they are
-  better after it, and you see in a minute if the model can follow the observations at all.
-- **instead of a run**, if you only want to fit by hand faster: tick one fragment, improve it, accept, and go on with the
-  next one.
+- **before a run**, if the manual fit is still rough, as the usual priors are made around the values in the GUI,
+- **while you fit by hand**: tick one fragment, improve it, accept, and go on with the next one.
 
-It does not replace the run. It gives no ranges, it only finds the best solution close to the start, and the values
-which it finds can be one of many combinations which fit equally well. How it works is explained in
-[Quick Fit](../Dynesty/README.md#quick-fit).
+It does not replace the run, as it only finds the best solution close to the start, which can be one of many which fit
+equally well. How it works is explained in [Quick Fit](../Dynesty/README.md#quick-fit).
 
-1. Click the button. The number of simulations and the best values so far are updated during the fit, and `Stop` ends it
-   and keeps the best values so far. It uses the data of step 1, and the ranges of the table as limits.
-2. Look at the result in the plots of the GUI. It is the magenta line called `Fit, not accepted`. The solution in the GUI
-   is not changed yet.
+1. Click the button. The ranges of the table are the limits, and `Stop` keeps the best values so far.
+2. Compare the result, the magenta line in the plots of the GUI, with the observations.
 3. Click `Accept` to take it into the GUI and the [history](#going-back-to-an-earlier-solution), or `Revert` to go back
    to the solution from before the fit, which also works after `Accept`.
 
-A result at a limit is **red**. Better values can be outside of the range, so click `Improve again`, which makes new
-ranges around the result. If a value moves to the limit again and again, the observations probably do not tell its value,
-or another parameter is wrong.
+A result at a limit is **red**, as better values can be outside of the range. `Improve again` makes new ranges around the
+result. If a value moves to the limit again and again, the observations probably do not tell its value, or another
+parameter is wrong.
 
 ### Step 3: the settings
 
-- **Live points:** 2000 for a final result, and 300 to 500 for a first look. The mass and the speed of a simulated meteor
+- **Live points:** 2000 for a final result, and 500 for a first look. The mass and the speed of a simulated meteor
   needed 23 000 simulations with 300 live points and 79 000 with 2000, and the ranges were the same. With more parameters
   there can be other groups of good solutions, which a run with few live points can miss.
 - **Processes:** the number of simulations which run at the same time. Choose fewer to go on working on the computer.
@@ -362,7 +357,7 @@ and up to a few seconds for a fireball with many fragments. A larger time step (
 the search. The speed, the mass and the bulk density are already narrow, while the largest grain mass of the fragment
 still has the whole range of its prior.*
 
-`Start` starts the run and saves its files in a new folder. The line at the top gives its state, and the bar how far it
+`Start` starts the run and saves its files in a new folder. The line above the bar gives its state, and the bar how far it
 is. The state is also shown next to the `Fit` button in the main window. A run has two phases:
 
 1. **Search:** the simulations move from the whole prior to the best solutions.
@@ -374,9 +369,9 @@ After that the plots and the tables are made, which takes some more minutes, but
 **The live plots** show how the run learns the parameters. The vertical axis is the range of the prior and the horizontal
 one the time:
 
-- The dark line is the median, the darker band has 68% and the lighter band 95% of the values. They begin with the whole
-  prior and become narrower. A band which stays as wide as the prior means that the observations say little about this
-  parameter.
+- The dark line is the median, the darker band has 68% and the lighter band 95% of the values. They begin with the ones
+  of the prior and become narrower. The axis of a normal prior is +/-3 sigma, so its 95% band begins at +/-2 sigma. A
+  band which stays as wide as at the beginning means that the observations say little about this parameter.
 - The orange line is the best solution so far. It jumps between equally good solutions, mostly for parameters which are
   not well known. The dotted line is the value from which the run was started.
 - `Zoom in` shows the last ranges instead of the whole prior.
@@ -395,7 +390,7 @@ not known yet. It was tested on 271 recorded runs:
 | Part of the run which is done | Real time left was in the range | Up to 8 parameters | More than 8 parameters |
 |---|---|---|---|
 | 10% | 88% of the runs | 91% | 68% |
-| 25% | 93% | 94% | 88% |
+| 25% | 93% | 94% | 91% |
 | 50% | 97% | 98% | 88% |
 | 90% | 98% | 98% | 94% |
 
@@ -403,7 +398,8 @@ not known yet. It was tested on 271 recorded runs:
 - **With more than 8 parameters it is less reliable**, and the range is wider, as some of these runs need many times more
   final samples than others. When the time was not in the range, the run mostly took longer.
 - The highest value is usually about 3 times the lowest one, and more with few live points.
-- It was tested in numbers of simulations. The real time also depends on what else the computer does.
+- It was tested in numbers of simulations. The real time also depends on what else the computer does. On Windows, the
+  time for which a computer sleeps counts as time of the run, so the time left is too long after it.
 
 ### Stopping and resuming a run
 
@@ -429,32 +425,32 @@ the manual fit (grey). The points of the lag of Cardiff are faint, as they were 
 note `(prior)`, so the observations say nothing about it. **The ranges are only a demonstration**, as they are for few
 live points and with all other parameters fixed.*
 
-`Show the result` shows the best solution as a magenta line in the plots of the GUI. The table gives for every parameter
-the best value, the median, and the range with 95% of the solutions. Hold the mouse over a range to see what the prior
-allowed. `Accept` takes the best solution into the GUI and the history, and `Revert` goes back.
+`Show the result` shows the best solution as a magenta line in the plots of the GUI. `Accept` takes it into the GUI and
+the history, and `Revert` goes back. The table gives for every parameter the best value, the median, and the range with
+95% of the solutions.
 
 **How to read the ranges:**
 
-- **Look at the plots first.** If the best solution does not follow the points, the ranges mean nothing. An entry is
-  missing then, or a fixed parameter is wrong.
-- **The ranges do not include the errors of the fixed parameters**, such as the luminous efficiency or the heights of the
-  other fragments, or the error of the model itself.
-- **A range with `(prior)` is not a measurement.** It is about as wide as 95% of the values which were allowed before the
-  fit, so the observations say little or nothing about this parameter. This happens e.g. for the speed and the zenith
-  angle if only the light curve is fitted.
-- **A red range reaches a limit of its prior.** The observations do not limit the parameter there. Use a wider range, or
-  accept that they cannot tell its value.
-- The best solution is the one with the highest likelihood of the light curve and the lag together, so one of the two can
-  fit less well than before. It is taken from the final samples, so it can differ a little from the last best one so far.
-- The bands in the final plots are made from 2000 solutions of the run, which are chosen at random in proportion to their
-  probability. The edges of the 3 sigma band are therefore only approximate. The values in the window and in the tables
-  are computed from all solutions.
+- **Look at the plots first.** If the best solution does not follow the points, the ranges mean nothing, as an entry is
+  missing or a fixed parameter is wrong.
+- **The ranges do not include the errors of the fixed parameters**, such as the luminous efficiency, or of the model.
+- **A range with `(prior)` is not a measurement.** It is about as wide as 95% of the values which were allowed, so the
+  observations say little or nothing about this parameter. This happens e.g. for the speed if only the light curve is
+  fitted.
+- **A red range reaches a limit of its prior**, so the observations do not limit the parameter there. Use a wider range,
+  or accept that they cannot tell its value.
+- The best solution has the highest likelihood of the light curve and the lag together, so one of the two can fit less
+  well than before.
+- The bands in the final plots are made from 2000 solutions which are chosen at random, so the edges of the 3 sigma band
+  are only approximate. The values in the window and in the tables are computed from all solutions.
 
 **Messages which you can get:**
 
 - **The run is not started** if it would not simulate exactly the solution in the GUI, or if this solution does not cover
   all points. The message says why. You are asked first if a run with the same parameters, priors and points is still
   running.
+- **The plots of the GUI still show an earlier solution, or the one of another run.** The table has the values of the run
+  which is chosen in the list, so `Accept` is off until you show its solution or choose the shown run again.
 - **The height or the speed at which the simulation ends (`h_kill`, `v_kill`) was lowered.** This is done if they would
   end the simulation above the last point or close to it. `Accept` takes the lower values into the GUI, too.
 - **Differences from the GUI:** the parameters, points and stations in the GUI are not the ones of the run any more.
