@@ -156,7 +156,8 @@ is published in the same way as one which the parent solved itself (see [Publish
 solutions](Correlator.md#publishing-the-solutions)): its files are copied into a hidden folder, and only then
 the old solution of the meteor is replaced, the database row is added, the observations are marked as
 paired, and the solution is queued for the Monte Carlo stage. If the parent is stopped at any point, the import
-is finished or undone at the next start.
+is finished or undone at the next start. At the start, and then every three hours, the parent also queues the
+solutions again which still need the Monte Carlo stage, but are neither in its queue nor on a node.
 
 A solution of the parent therefore stays valid until all files of the one which replaces it are there:
 

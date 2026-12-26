@@ -1477,8 +1477,11 @@ class RMSDataHandle(object):
 
             # Queue again for the Monte Carlo stage the solutions without it whose input is not queued, e.g.
             #   when a run stopped between recording a solution and queuing it, at most every
-            #   REQUEUE_INTERVAL over the whole time range
-            if self.mc_mode & MCMODE_PHASE1:
+            #   REQUEUE_INTERVAL over the whole time range. A parent records the solutions of its child nodes
+            #   also without the simple stage
+            remote_handler = getattr(self, 'remote_data_handler', None)
+            has_nodes = (remote_handler is not None) and (len(remote_handler.getAllRemoteNodes()) > 0)
+            if (self.mc_mode & MCMODE_PHASE1) or has_nodes:
                 now = time.time()
                 if now - last_requeue_times.get(self.phase1_dir, 0) >= REQUEUE_INTERVAL:
                     last_requeue_times[self.phase1_dir] = now

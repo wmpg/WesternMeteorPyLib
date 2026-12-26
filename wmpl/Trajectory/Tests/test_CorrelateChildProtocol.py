@@ -18,13 +18,12 @@ import wmpl.Utils.remoteDataHandling as rdh_mod
 from wmpl.Trajectory.CorrelateDB import TrajectoryIDDatabase
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
 from wmpl.Trajectory.SolverVersion import TRAJ_DB_VERSION
-from wmpl.Trajectory.Tests.InterruptedCorrelator import DT_RANGE, OBS_A, OBS_B, OBS_C, OBS_D, ChildNode, \
+from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, OBS_D, ChildNode, \
     SmallCorrelator, StepCounter, connectNodes, findProblems, makeMatched, makeSolution
 from wmpl.Trajectory.Tests.test_CorrelateDistributed import FakeSFTP, _addTrajRow, _fakeTraj, _makeChild, \
     _makeNodeHome, _makeParent, _uploadSimpleSolution, officialChildCode
 from wmpl.Trajectory.Tests.test_CorrelateVersions import setDatabaseValues
 from wmpl.Utils.Pickling import loadPickle, savePickle
-from wmpl.Utils.TrajConversions import datetime2JD
 from wmpl.Utils.remoteDataHandling import SOLVER_VERSION_FILE, UPLOAD_COMPLETE_MARKER, UPLOAD_WAIT_TIME, \
     makeDispatchedPhase1Name
 
@@ -587,6 +586,22 @@ def testChildKeepsAnUnsentSolution(tmp_path, monkeypatch, first, second, one_pas
 
 
 
+def passHours(base):
+    """ Make the files look as if hours passed since the last pass, so the parent looks for the solutions
+        which are missing from the Monte Carlo queue and for interrupted imports.
+
+    Arguments:
+        base: [Path] Folder of the test.
+    """
+
+    correlate_rms.last_requeue_times.clear()
+    for path in glob.glob(str(base/'parent'/'out'/'trajectories'/'**'/'*.pickle'), recursive=True):
+        os.utime(path, (time.time() - 4*3600,)*2)
+    for path in glob.glob(str(base/'homes'/'**'/'*.importing_*'), recursive=True):
+        os.rename(path, path.split('.importing_')[0])
+
+
+
 def runNetwork(parent, simple_node, mc_node, obs_ids, n_pass=6):
     """ Run several passes of a parent and its nodes, and check that nothing waits for something which never
         comes.
@@ -952,6 +967,76 @@ def testInputIsNotSolvedTwice(tmp_path, monkeypatch):
 
 
 
+@pytest.fixture
+def importedSolution(tmp_path, monkeypatch):
+    """ Make a parent and its nodes, with a simple solution which was imported and waits in the queue.
+
+    Arguments:
+        tmp_path: [Path] Temporary folder of the test.
+        monkeypatch: [MonkeyPatch object] Changes attributes until the test ends.
+
+    Return:
+        [tuple] The parent, the node with the simple stage, the node with the Monte Carlo stage, and the path
+            to the input of the Monte Carlo stage.
+    """
+
+    parent, simple_node, mc_node = makeNetwork(tmp_path, monkeypatch)
+    parent.runParent([OBS_A, OBS_B])
+    simple_node.runPass()
+    parent.start()
+    parent.dh.moveUploadedData()
+    input_path, = glob.glob(os.path.join(parent.dh.phase1_dir, '*.pickle'))
+
+    yield parent, simple_node, mc_node, input_path
+
+    for small in (parent, simple_node, mc_node):
+        small.stop()
+
+
+
+@pytest.mark.parametrize('old_import', [True, False])
+def testMissingInputIsQueuedAgain(tmp_path, importedSolution, old_import):
+    """ Check that a parent without the simple stage gives a solution to the Monte Carlo stage if it was
+        stopped while it imported the solution with older code, which leaves the input on the node, or while
+        it gave the input to a node, which leaves the solution claimed.
+    """
+
+    parent, simple_node, mc_node, input_path = importedSolution
+    if old_import:
+        shutil.move(input_path, os.path.join(simple_node.home, 'files', 'phase1'))
+    else:
+        assert parent.dh.trajectory_db.markBeingProcessed('ID_AB', owner='mc', token='token')
+
+    passHours(tmp_path)
+    assert runNetwork(parent, simple_node, mc_node, [OBS_A, OBS_B]) == ['ID_AB']
+
+
+
+@pytest.mark.parametrize('place', ['phase1', 'phase1/inprogress', 'phase1/processed', 'local'])
+def testRunningInputIsNotQueuedAgain(tmp_path, importedSolution, place):
+    """ Check that a parent without the simple stage does not take back the input which a node or another
+        process on the parent works on.
+    """
+
+    parent, simple_node, mc_node, input_path = importedSolution
+    if place == 'local':
+        parent.dh.trajectory_db.markBeingProcessed('ID_AB', owner='local')
+        os.remove(input_path)
+    else:
+        parent.dh.checkAndRedistribCands()
+        sent_path, = glob.glob(os.path.join(mc_node.home, 'files', 'phase1', '*.pickle'))
+        shutil.move(sent_path, os.path.join(mc_node.home, 'files', place, os.path.basename(sent_path)))
+        assert not os.path.isfile(input_path)
+
+    for _ in range(2):
+        passHours(tmp_path)
+        parent.matchToDisk()
+        state = parent.getState()
+        assert [(row[1], row[5]) for row in state['rows']] == [(2, 'local' if place == 'local' else 'mc')]
+        assert state['queues']['phase1'] == []
+
+
+
 @pytest.mark.parametrize('new_obs', [OBS_C, OBS_D])
 @pytest.mark.parametrize('n_pass', [0, 1, 2, 3])
 def testMeteorSurvivesAStop(tmp_path, monkeypatch, n_pass, new_obs):
@@ -1004,11 +1089,8 @@ def testMeteorSurvivesAStop(tmp_path, monkeypatch, n_pass, new_obs):
                     'folder', 'row', 'report', 'plot', 'hidden', 'temporary'))]
                 assert len([row for row in state['rows'] if row[1] != 0]) > 0
 
-                # Look for lost claims and interrupted imports, as the parent does after hours
-                for path in glob.glob(str(base/'homes'/'**'/'*.importing_*'), recursive=True):
-                    os.rename(path, path.split('.importing_')[0])
+                passHours(base)
                 parent.runParent(obs_ids)
-                parent.dh.requeueMissingPhase1Inputs([datetime2JD(dt) for dt in DT_RANGE], min_age_s=0)
                 simple_node.runPass()
                 mc_node.runPass()
 
