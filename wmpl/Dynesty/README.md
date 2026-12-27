@@ -567,11 +567,11 @@ The noise of the lag and the light curve is always fitted. The priors are saved 
 
 At the start the manual fit is compared with the observations. If a light curve was loaded into the GUI from a separate file, the same file has to be given with `--lc`. There is a warning if the light curves are different. An event is skipped if there is no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
 
-A simulated fireball shows how well the parameters can be recovered. It was made with 13 fragmentation entries, and has the same points as the observations of the Winchcombe fireball, with a noise of about 0.12 mag and 95 m. Nine parameters were fitted with nautilus, and the others were fixed to their true values:
+A simulated fireball shows how well the parameters can be recovered. It was made with 13 fragmentation entries, and has the same points as the observations of the Winchcombe fireball, with a noise of 12% in the brightness and 90 m in the length. Nine parameters were fitted with nautilus, and the others were fixed to their true values:
 
 ![Fit of a simulated fireball](../Docs/figures/Dynesty_simulated_fireball.png)
 
-*All nine true values are inside the 95% ranges. The initial mass is known to 3%, but the ablation coefficient above 66 km only to a factor of about 10, as little mass is lost there.*
+*All nine true values are inside the 95% ranges. The initial mass is known to 3%, but the ablation coefficient above 66 km is hardly limited by the data, as little mass is lost there.*
 
 ### The Wake
 The CAMO narrow-field cameras resolve the wake, the light of the grains which fall behind the leading fragment. Its shape shows how fast the meteoroid erodes and how fast the grains ablate, which the light curve and the lag alone often do not tell apart.
