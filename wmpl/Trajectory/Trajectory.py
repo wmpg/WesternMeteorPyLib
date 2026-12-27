@@ -1230,6 +1230,11 @@ def lineFuncLS(params, x, y, weights):
 
 
 
+# Smallest slow-down of a meteor which is described with the Jacchia model (m/s)
+JACCHIA_DECEL_MIN = 1.0
+
+
+
 def jacchiaLagFunc(t, a1, a2):
     """ Jacchia (1955) model for modeling lengths along the trail of meteors, modified to fit the lag (length 
         along the trail minus the linear part, estimated by fitting a line to the first part of observations, 
@@ -1284,6 +1289,71 @@ def jacchiaVelocityFunc(t, a1, a2, v_init):
     """
 
     return v_init - np.abs(a1*a2)*np.exp(np.abs(a2)*t)
+
+
+
+def fitJacchiaLagPoints(time_data, lag_data):
+    """ Fit the Jacchia (1955) model to measured points of the lag.
+
+    Arguments:
+        time_data: [ndarray] Times of the points (s).
+        lag_data: [ndarray] Lag of the points (m).
+
+    Return:
+        [ndarray] Parameters a1 (m) and a2 (1/s) of jacchiaLagFunc(), 0 if there is no deceleration.
+    """
+
+    # Start with no deceleration, and if the fit stays there, with a deceleration which grows 50 times over
+    #   the track
+    a2_start = 4.0/max(np.ptp(time_data), 1e-3)
+    a1_start = max(-lag_data[np.argmax(time_data)], 1.0)*np.exp(-a2_start*np.max(time_data))
+
+    for p0 in ([0.0, 0.0], [a1_start, a2_start]):
+
+        try:
+            jacchia_fit, _ = scipy.optimize.curve_fit(jacchiaLagFunc, time_data, lag_data, p0=p0)
+
+        # If the maximum number of iterations has been reached, leave out the deceleration
+        except RuntimeError:
+            jacchia_fit = np.zeros(2)
+
+        if np.all(jacchia_fit != 0):
+            break
+
+    return np.abs(jacchia_fit)
+
+
+
+def fitJacchiaVelocity(time_data, vel_data, v_init):
+    """ Describe a velocity profile with the Jacchia (1955) model, so that it can be computed from the initial
+        velocity and two parameters with jacchiaVelocityFunc(). The velocity at the end is exact, and between
+        the beginning and the end it is the closest one which the exponential function allows.
+
+    Arguments:
+        time_data: [ndarray] Times of the profile (s), ascending.
+        vel_data: [ndarray] Velocities at these times (m/s).
+        v_init: [float] Initial velocity (m/s).
+
+    Return:
+        [ndarray] Parameters a1 (m) and a2 (1/s), 0 if there is no deceleration.
+    """
+
+    decel_data = v_init - vel_data
+    decel_end = decel_data[-1]
+    time_end = time_data[-1]
+    duration = time_end - time_data[0]
+
+    if (duration <= 0) or (decel_end < JACCHIA_DECEL_MIN):
+        return np.zeros(2)
+
+    def _decelResidual(log_a2):
+        return np.sum((decel_end*np.exp(np.exp(log_a2)*(time_data - time_end)) - decel_data)**2)
+
+    # Fit how fast the deceleration grows towards the end
+    a2 = np.exp(scipy.optimize.minimize_scalar(_decelResidual, method='bounded', \
+        bounds=(np.log(0.01/duration), np.log(50.0/duration)), options={'xatol': 1e-6}).x)
+
+    return np.array([decel_end*np.exp(-a2*time_end)/a2, a2])
 
 
 
@@ -7602,29 +7672,25 @@ class Trajectory(object):
 
 
     def fitJacchiaLag(self, observations):
-        """ Fit an exponential model proposed by Jacchia (1955) to the lag. """
+        """ Fit an exponential model proposed by Jacchia (1955) to the lag of every station, and to the velocity
+            of the drag fit, or to the lag of all stations if there is no drag fit.
+
+        Arguments:
+            observations: [list] ObservedPoints objects, whose jacchia_fit is set.
+
+        Return:
+            [ndarray] Parameters a1 (m) and a2 (1/s) of all stations together.
+        """
 
         # Go through observations from all stations and do a per station fit
         for obs in observations:
-
-            # Initial parameters
-            p0 = np.zeros(2)
 
             # Take the used points, or all points if fewer than 4 are used
             used = obs.ignore_list == 0
             if np.count_nonzero(used) < 4:
                 used = np.ones(len(obs.time_data), dtype=bool)
 
-            try:
-                obs.jacchia_fit, _ = scipy.optimize.curve_fit(jacchiaLagFunc, obs.time_data[used], \
-                    obs.lag[used], p0=p0)
-
-            # If the maximum number of iterations have been reached, skip Jacchia fitting
-            except RuntimeError:
-                obs.jacchia_fit = p0
-
-            # Force the parameters to be positive
-            obs.jacchia_fit = np.abs(obs.jacchia_fit)
+            obs.jacchia_fit = fitJacchiaLagPoints(obs.time_data[used], obs.lag[used])
 
             if self.verbose:
                 self.log.info('Jacchia fit params for station: {}: {}'.format(obs.station_id, \
@@ -7636,26 +7702,20 @@ class Trajectory(object):
             if not obs.ignore_station])
         lag_all = np.hstack([obs.lag[obs.ignore_list == 0] for obs in observations \
             if not obs.ignore_station])
-        time_lag = np.c_[time_all, lag_all]
 
-        # Sort by time
-        time_lag = time_lag[time_lag[:, 0].argsort()]
+        # Describe the velocity of the drag fit during the observations, which does not follow the noise of the
+        #   last points
+        drag_fit = getattr(self, 'drag_timing_fit', None)
+        if drag_fit is not None:
+            time_drag = np.linspace(np.min(time_all), np.max(time_all), 100)
+            vel_drag = np.interp(time_drag, drag_fit.time_grid, drag_fit.vel_grid)
 
-        # Unpack all data points sorted by time
-        time_all, lag_all = time_lag.T
+            return fitJacchiaVelocity(time_drag, vel_drag, self.v_init)
 
-        # Do a Jacchia function fit on the collective lag
-        p0 = np.zeros(2)
+        # Otherwise, do a Jacchia function fit on the collective lag, sorted by time
+        order = np.argsort(time_all)
 
-        try:
-            jacchia_fit, _ = scipy.optimize.curve_fit(jacchiaLagFunc, time_all, lag_all, p0=p0)
-
-        # If the maximum number of iterations have been reached, skip Jacchia fitting
-        except RuntimeError:
-            jacchia_fit = p0
-
-
-        return jacchia_fit
+        return fitJacchiaLagPoints(time_all[order], lag_all[order])
 
 
 
@@ -9520,7 +9580,7 @@ class Trajectory(object):
         out_str += "- X, Y, Z are ECI (Earth-Centered Inertial) positions of projected lines of sight on the radiant line.\n"
         out_str += "- Zc is the observed zenith distance of the entry angle, while the Zg is the entry zenith distance corrected for Earth's gravity.\n"
         out_str += "- Latitude (deg) and Longitude (deg) are in WGS84 coordinates, while Height (m) is in the EGM96 datum. There values are coordinates of each point on the radiant line.\n"
-        out_str += "- Jacchia (1955) deceleration equation fit was done on the lag.\n"
+        out_str += "- The Jacchia (1955) deceleration equation gives the velocity at the time t (s) as Vinit - a1*a2*exp(a2*t), and at the end if t is the largest time. It is fitted to the velocity of the drag fit if there is one, otherwise to the lag. For the stations, it is fitted to their lag.\n"
         out_str += "- Right ascension and declination in the table are given in the epoch of date for the corresponding JD, per every point.\n"
         out_str += "- 'RA and Dec obs' are the right ascension and declination calculated from the observed values, while the 'RA and Dec line' are coordinates of the lines of sight projected on the fitted radiant line. The coordinates are in the epoch of date, and NOT J2000!. 'Azim and alt line' are thus corresponding azimuthal coordinates.\n"
         out_str += "- 'Vel prev avg' is the average velocity including all previous points up to the given point. For the first 4 points this velocity is computed as the average velocity of those 4 points. \n"
@@ -10032,7 +10092,10 @@ class Trajectory(object):
             
             time_all = np.sort(np.hstack([obs.time_data for obs in self.observations]))
             time_jacchia = np.linspace(np.min(time_all), np.max(time_all), 1000)
-            plt.plot(jacchiaLagFunc(time_jacchia, *self.jacchia_fit), time_jacchia, label='Jacchia fit', 
+
+            # Take the lag from the beginning, where it is zero
+            lag_jacchia = jacchiaLagFunc(time_jacchia, *self.jacchia_fit)
+            plt.plot(lag_jacchia - lag_jacchia[0], time_jacchia, label='Jacchia fit', \
                 zorder=3, color='k', alpha=0.5, linestyle="dashed")
 
 
