@@ -113,7 +113,7 @@ if os.path.isfile(iau_shower_table_npy):
     print('Deleting IAU shower table npy file...')
     os.remove(iau_shower_table_npy)
 
-gmn_shower_table_npy = os.path.join('wmpl', 'share', 'gmn_shower_table_20230518.npy')
+gmn_shower_table_npy = os.path.join('wmpl', 'share', 'gmn_shower_table_20261223.npy')
 if os.path.isfile(gmn_shower_table_npy):
     print('Deleting GMN shower table npy file...')
     os.remove(gmn_shower_table_npy)

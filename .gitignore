@@ -27,7 +27,7 @@ wmpl/share/streamfulldata.npy
 wmpl/share/Amors.txt
 wmpl/share/Apollos.txt
 wmpl/share/Atens.txt
-wmpl/share/gmn_shower_table_20230518.npy
+wmpl/share/gmn_shower_table_*.npy
 wmpl/share/ELEMENTS.COMET
 wmpl/MetSim/MetSimErosionCyTools.c
 wmpl/Trajectory/Tests/correlator/phase1/
