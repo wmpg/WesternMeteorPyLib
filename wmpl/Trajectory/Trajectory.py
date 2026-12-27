@@ -5180,10 +5180,13 @@ class DragTimingFit(object):
 
 
 
-    def _scanConstant(self):
+    def _scanConstant(self, limit_offsets=True):
         """ Global vectorized scan over constant K using Schur-complement elimination of free station time
             offsets. For fixed K (without gravity), t_model(L) = t_first + F(L)/v_first, so every free
             station's optimal offset is closed-form given (t_first, 1/v_first).
+
+        Keyword arguments:
+            limit_offsets: [bool] Keep the offsets within max_toffset. True by default.
 
         Return:
             (t_first, v_first, log_k, dt_free, res):
@@ -5280,7 +5283,7 @@ class DragTimingFit(object):
                 dtype=np.float64)
 
             # Clip free offsets to max_toffset while preserving Schur-eliminated (v_first, t_first)
-            if (self.n_free > 0) and np.any(np.abs(dt_free) > self.max_toffset):
+            if limit_offsets and (self.n_free > 0) and np.any(np.abs(dt_free) > self.max_toffset):
                 dt_free = np.clip(dt_free, -self.max_toffset, self.max_toffset)
 
             # Score the candidate seed by weighted length-equivalent residuals
@@ -5300,6 +5303,28 @@ class DragTimingFit(object):
             raise ValueError("The drag-timing model could not be fitted, lengths do not grow with time")
 
         return best[1:]
+
+
+
+    def largestOffsetWithoutLimit(self):
+        """ Compute the largest time offset which the free stations need if max_toffset is not applied. It is
+            closed-form, so unlike the offsets of the fit it cannot get stuck on the way to the limit.
+
+        Return:
+            [float] Absolute value of the largest time offset (s), 0 if no station is free or if the lengths
+                do not grow with time.
+        """
+
+        if self.n_free == 0:
+            return 0.0
+
+        try:
+            dt_free = self._scanConstant(limit_offsets=False)[3]
+
+        except ValueError:
+            return 0.0
+
+        return float(np.max(np.abs(dt_free)))
 
 
 
@@ -11719,13 +11744,18 @@ class Trajectory(object):
             at_limit = np.any(np.isclose(np.abs(drag_fit.time_offsets[free_mask]), self.max_toffset, \
                 atol=1e-4))
 
-            if at_limit:
+            # The fit can stop before it reaches the limit, so check the offsets without the limit too
+            needed_toffset = drag_fit.largestOffsetWithoutLimit()
 
-                # Refit with twice max_toffset to confirm an offset genuinely exceeds 1.1*max_toffset
+            if at_limit or (needed_toffset > self.max_toffset):
+
+                # Refit with at least twice max_toffset to confirm an offset genuinely exceeds
+                #   1.1*max_toffset
                 try:
                     wide_fit = DragTimingFit(st_times, st_lens, weights, free_mask, self.state_vect_mini, \
                         self.radiant_eci_mini, self.jdt_ref, gravity_factor=self.gravity_factor, \
-                        max_toffset=2.0*self.max_toffset, n_knots=n_knots, penalty=penalty, \
+                        max_toffset=2.0*max(self.max_toffset, needed_toffset), n_knots=n_knots, \
+                        penalty=penalty, \
                         gap_penalty_factor=gap_penalty_factor, drop_grid_func=drop_grid_func, \
                         air_rotation=getattr(self, 'air_rotation', True), max_k0=max_k0, \
                         zero_drag_frac=zero_drag_frac)
