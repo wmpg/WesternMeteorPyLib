@@ -223,6 +223,9 @@ You are also asked if the fit can give another simulation than when it was saved
   Earth in the speed. The polynomial is taken from the file, unless the GUI was started with `--refitatm`, and the
   speed is converted.
 - **The file does not say for which event it was made**, as in older versions.
+- **The file is a simulation on another planet**, made by
+  [PlanetMeteor](MetSim.md#simulating-a-meteor-on-another-planet), and not a fit of this event. The GUI keeps the
+  atmosphere, the gravity and the radius of the planet.
 
 ## Saved files
 

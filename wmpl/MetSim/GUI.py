@@ -1902,7 +1902,7 @@ def changedConstants(const, const_ref):
 
 def setEventAtmosphere(const, traj, keep_polynomial=False):
     """ Calculate the atmosphere density of an event down to the bottom observed height, limited to 14 km, and
-        set it in the constants.
+        set it in the constants. The atmosphere of a simulation on another planet is kept.
 
     Arguments:
         const: [Constants object] Constants, changed in place.
@@ -1930,9 +1930,15 @@ def setEventAtmosphere(const, traj, keep_polynomial=False):
 
     # Tabulate the density over the whole simulation, also above the beginning and below the end
     ht_max = max(ATM_TABLE_HT_MAX, dens_fit_ht_beg)
+    atm_info = atmDensityTableInfo(lat_mean, lon_mean, traj.jdt_ref, height_max=ht_max)
+
+    # Keep the atmosphere of a simulation on another planet
+    if getattr(const, 'planet', None) is not None:
+        print("Using the atmosphere of {:s} saved in the constants file.".format(const.planet.capitalize()))
+        return dens_fit_ht_beg, dens_fit_ht_end, atm_info
+
     const.atm_table_ht, const.atm_table_log10_rho = getAtmDensityTable(lat_mean, lon_mean, ATM_TABLE_HT_MIN, \
         ht_max, traj.jdt_ref)
-    atm_info = atmDensityTableInfo(lat_mean, lon_mean, traj.jdt_ref, height_max=ht_max)
     const.atm_density_info = atm_info
 
     if keep_polynomial and (const.atm_density_model == 'polynomial'):
@@ -1965,6 +1971,10 @@ def savedFitWarnings(const, atm_info_event):
     Return:
         [list] Texts, empty if the fit was made for this event with the same atmosphere.
     """
+
+    if getattr(const, 'planet', None) is not None:
+        return ["The file has a simulation of the meteor on {:s}, not a fit of the observed meteor.".format( \
+            const.planet.capitalize())]
 
     warnings = []
 

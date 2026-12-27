@@ -88,21 +88,136 @@ Without drag, the drop is the free fall `g*t^2/2`. With drag it is smaller: a fi
 
 ### Simulating a meteor on another planet
 
-The gravity at the surface is `g0` in the constants (9.81 m/s^2 by default), and it decreases with the height.
-Together with the radius and the atmosphere it can be changed to simulate a meteor on another planet, e.g. for
-Mars:
+`wmpl.MetSim.PlanetMeteor` shows how a meteor fitted on the Earth would look on another planet, e.g. on Mars:
 
-```python
-const.g0 = 3.73
-const.r_earth = 3389500.0
-const.atm_table_ht = heights
-const.atm_table_log10_rho = np.log10(densities)
+```
+python -m wmpl.MetSim.PlanetMeteor fit.json --trajectory trajectory.pickle --atmosphere mars.csv --planet mars
 ```
 
-`heights` (m, from the bottom up) and `densities` (kg/m^3) are the density profile of the atmosphere, which has
-to be taken from a model of the planet. All constants are saved in the JSON file of the fit. The luminous
-efficiencies were measured or computed for the air of the Earth, so the brightness is less certain in another
-atmosphere.
+`fit.json` is the fit saved by the MetSim GUI or by the Dynesty fit, and `mars.csv` is the density profile of
+the atmosphere (see below). To try it on the example in the repository, use the two files in
+`wmpl/MetSim/examples/20100228_222447_Kosice/`. The script prints what it does and saves two files next to the
+fit, or in `--output_dir`:
+
+- `fit_mars.json`, the simulation on the planet. It opens in the GUI like any other fit, and the GUI keeps the
+  atmosphere, the gravity and the radius of the planet. Copy it to another folder with the trajectory first, as
+  the GUI saves its latest fit next to the trajectory and would write over the one for the Earth.
+- `fit_mars.png`, the two light curves against the height.
+
+**The encounter is hypothetical.** A meteoroid which hit the Earth has a node of its orbit at the Earth. To
+hit Mars, its orbit first has to precess until a node is at the orbit of Mars.
+
+![Winchcombe on the Earth and on Mars](figures/MetSim_planet_winchcombe.png)
+
+*The simulated light curve of the Winchcombe fireball on the Earth and as it would look on Mars. The density of
+the atmosphere of Mars is from the Mars Climate Database. The last three fragmentations do not happen on Mars,
+because the dynamic pressure does not get high enough.*
+
+What changes on the planet:
+
+- **Speed.** The [entry speed](PlanetEncounter.md) is computed from `a`, `e` and `i` of the trajectory. The
+  mean speed is used, and the range along the orbit is printed. Give another orbit with `--orbit A E INCL`, or
+  the speed at the height of 180 km with `--speed` (km/s).
+- **Zenith angle.** It is the same as on the Earth at the height of 100 km. Give another one with `--zenith`
+  (deg).
+- **Atmosphere, gravity and radius.** They are those of the planet, and the rotation of the Earth is removed.
+- **Beginning and end.** The simulation begins at 180 km. It ends at the bottom of the density profile, as the
+  thin air lets large fragments get much lower than on the Earth.
+- **Heights of the erosion and of the fragmentations.** They are moved, as described next.
+
+The meteoroid itself stays the same: its mass, density, ablation and erosion coefficients, grains and
+compressive strength. The zero-magnitude power `P_0m` also stays, and `--p0m` (W) changes it.
+
+#### How the heights are moved
+
+A fit says that the erosion starts at e.g. 95 km. That height means nothing on Mars, where the air at the ground
+is almost 100 times thinner. So the script finds out what the meteoroid felt at that height on the Earth, and
+looks for the height on the planet where it feels the same. `--condition` chooses what is compared:
+
+| `--condition` | What is the same on both planets |
+|---|---|
+| `dynamic_pressure` (default) | `density*speed^2`, the pressure which breaks the meteoroid |
+| `density` | The density of the air |
+| `energy` | The energy received from the air per unit cross-section since the beginning |
+
+This is done for the start and the change of the erosion (`erosion_height_start` and `erosion_height_change`)
+and for every entry of the fragmentation file (`A`, `M`, `F`, `EF` and `D`). For the Winchcombe fireball:
+
+```
+Heights moved to where the dynamic pressure is the same:
+                      Earth (km)         kPa    Mars (km)
+A                         66.000       22.44       51.713
+EF 0.2 %                  65.300       24.77       50.756
+EF 1 %                    62.000       38.92       46.173
+EF 1.5 %                  59.000       57.69       42.066
+EF 36 %                   56.250       81.57       38.475
+EF 46 %                   56.200       82.08       38.413
+EF 20 %                   48.000       210.7       29.019
+EF 30 %                   46.000       260.2       26.870
+EF 30 %                   44.500       302.2       25.261
+EF 37 %                   40.800       419.9       20.840
+D 28 %                    35.100       567.4            -  not reached, at most 514.8
+A                         35.100       567.4            -  not reached, at most 514.8
+F 25 %                    34.900       573.1            -  not reached, at most 514.8
+
+Earth: 13.64 km/s, peak magnitude -10.37 at 54.18 km (zero-magnitude power 1500 W)
+Mars: 15.50 km/s, peak magnitude -10.91 at 36.34 km (zero-magnitude power 1500 W)
+```
+
+- The heights are moved one after the other from the top down. Each one depends on how much mass was lost and
+  how much the meteoroid slowed down before it.
+- The pressure is that of the fragment which breaks. An entry with a parent uses the path of that parent.
+- If the condition is never reached on the planet, the event does not happen at all. The fragments it would
+  have made do not exist, so their own entries do not happen either.
+- A height which was not active on the Earth stays inactive. An example is an erosion change at 1 m, which the
+  Dynesty fits use for no change.
+- The dynamic pressure rises, reaches a peak, and falls as the meteoroid slows down, so most values are reached
+  twice. The first height on the way down is taken. Only if the event was below the peak on the Earth it is
+  also put below the peak on the planet. It is then marked with `on the falling side`.
+- The disruption by the `compressive_strength` needs no moving, as MetSim compares it with the pressure itself.
+- Entries for the way up of an Earth-grazer are not moved and are left out.
+
+Moving a meteor from the Earth to the Earth gives back the same heights and the same light curve. The tests in
+`wmpl/MetSim/Tests/test_PlanetMeteor.py` check this, and compare the heights in exponential atmospheres with
+the exact ones.
+
+#### The density profile
+
+The file is a table with the height (km) in the first column and the density (kg/m^3) in the second one. The
+columns are separated by commas, semicolons or spaces. Further columns and the header are skipped, and the
+heights can be in any order. The profile has to reach 180 km.
+
+WMPL does not include a profile for Mars, because the Mars Climate Database may not be passed on. Get one from
+its [web interface](https://www-mars.lmd.jussieu.fr/mcd_python/):
+
+1. Choose the density as the variable, and one place, season and time of the day.
+2. Give a range of altitudes, e.g. `0 60000` (m above the surface).
+3. Save the ASCII file linked under the plot. Its heights are in meters, which the script recognizes.
+4. The interface gives a limited number of levels at a time. Repeat this for the next altitudes, e.g.
+   `62000 120000` and `122000 200000`, and put the files together into one. No height may be there twice.
+
+If you publish the results, cite Forget et al. (1999), *Improved general circulation models of the Martian
+atmosphere from the surface to above 80 km*, JGR 104, 24155, and Millour et al. (2018), *The Mars Climate
+Database (version 5.3)*, From Mars Express to ExoMars Scientific Workshop.
+
+#### Limits
+
+- The luminous efficiencies were measured or computed for the air of the Earth. How bright a meteor is in the
+  CO2 atmosphere of Mars is not known well, so the magnitudes are less certain than the heights.
+- The density of the atmosphere of Mars changes with the season, the time of the day, the place and the dust.
+  Run the script with several profiles to see how much this matters.
+- The same event at the same pressure is an assumption. Compare the three conditions to see how much depends
+  on it. The peak of the Winchcombe fireball on Mars is at -10.9 mag and 36.3 km with the dynamic pressure, at
+  -11.1 mag and 34.4 km with the density, and at -10.7 mag and 38.6 km with the energy.
+- The planet is a sphere without rotation or wind.
+- Whether a camera would see the meteor is not computed.
+
+The method follows Vovk et al. (2026), *From Earth Meteors to Mars: Predicting Where to See the First Martian
+Meteors*, [arXiv:2608.16558](https://arxiv.org/abs/2608.16558).
+
+In Python, `simulateOnPlanet()` of the same module gives the two simulations and the moved heights. To change
+the planet by hand, set `g0` (m/s^2), `r_earth` (m) and the density table (`atm_table_ht`, m, from the bottom
+up, and `atm_table_log10_rho`) in the constants.
 
 ## Stepping through time
 
