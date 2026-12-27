@@ -6,7 +6,6 @@ from __future__ import print_function, division, absolute_import
 
 import os
 import sys
-import copy
 
 # Preserve Python 2 compatibility for the encoding option in the "open" function
 from io import open
@@ -17,6 +16,11 @@ import numpy as np
 from wmpl.Config import config
 from wmpl.Utils.Math import angleBetweenSphericalCoords
 from wmpl.Utils.Pickling import loadPickle
+
+
+# Number of radiants which are compared to the shower table at once
+MATCH_CHUNK_SIZE = 500
+
 
 
 class MeteorShower(object):
@@ -228,6 +232,87 @@ else:
 
 
 
+def matchShowers(la_sun, L_g, B_g, v_g, sol_window=1.0, max_radius=None, max_veldif_percent=10.0, \
+    disp_factor=1.0):
+    """ Find the best matching line of the GMN shower list for every given radiant.
+
+    Arguments:
+        la_sun: [float or ndarray] Solar longitudes (radians).
+        L_g: [float or ndarray] Geocentric ecliptic longitudes (NOT Sun-centered) (radians).
+        B_g: [float or ndarray] Geocentric ecliptic latitudes (radians).
+        v_g: [float or ndarray] Geocentric velocities (m/s).
+
+    Keyword arguments:
+        sol_window: [float] Solar longitude window of association (deg).
+        max_radius: [float] Maximum angular separation from reference radiant (deg). None by default,
+            which will use the measured dispersion of the shower from the table.
+        max_veldif_percent: [float] Maximum velocity difference in percent.
+        disp_factor: [float] Factor by which to multiply the dispersion of the shower. 1.0 by default.
+            If max_radius is given, this factor will be ignored.
+
+    Return:
+        [ndarray] Index of the line in gmn_shower_list for every radiant, -1 for sporadics.
+    """
+
+    la_sun, L_g, B_g, v_g = [np.atleast_1d(np.asarray(values, dtype=np.float64)) \
+        for values in (la_sun, L_g, B_g, v_g)]
+
+    best_lines = np.full(len(la_sun), -1)
+
+    # Get the maximum radius for each line of the table
+    if max_radius is None:
+        radii = np.array(gmn_shower_list[:, 4])
+        if disp_factor is not None:
+            radii *= disp_factor
+    else:
+        radii = np.full(len(gmn_shower_list), np.radians(max_radius))
+
+    # Go through the radiants in bins of solar longitude, so only the lines around the bin are compared
+    finite = np.isfinite(la_sun) & np.isfinite(L_g) & np.isfinite(B_g) & np.isfinite(v_g)
+    sol_bins = np.full(len(la_sun), -1)
+    sol_bins[finite] = np.floor(np.degrees(la_sun[finite])%360)
+    bin_order = np.argsort(sol_bins, kind='stable')
+
+    for sol_bin in np.unique(sol_bins[finite]):
+
+        # Find all lines in the solar longitude window of the bin
+        bin_diffs = np.abs((np.degrees(gmn_shower_list[:, 0]) - (sol_bin + 0.5) + 180)%360 - 180)
+        line_indices = np.where(bin_diffs <= sol_window + 0.51)[0]
+        if not len(line_indices):
+            continue
+
+        lines = gmn_shower_list[line_indices]
+        line_radii = radii[line_indices]
+
+        beg, end = np.searchsorted(sol_bins, [sol_bin, sol_bin + 1], sorter=bin_order)
+        for chunk_beg in range(beg, end, MATCH_CHUNK_SIZE):
+
+            # Take the radiants as columns, so they are compared to all lines
+            chunk = bin_order[chunk_beg:min(chunk_beg + MATCH_CHUNK_SIZE, end)]
+            sol, lon, lat, vel = [values[chunk][:, np.newaxis] for values in (la_sun, L_g, B_g, v_g)]
+
+            sol_diffs = np.abs((lines[:, 0] - sol + np.pi)%(2*np.pi) - np.pi)
+            radiant_distances = angleBetweenSphericalCoords(lines[:, 2], lines[:, 1], lat, \
+                (lon - sol)%(2*np.pi))
+            velocity_diff_percents = np.abs(100*(lines[:, 3] - vel)/lines[:, 3])
+
+            matches = (sol_diffs <= np.radians(sol_window)) & (radiant_distances <= line_radii) \
+                & (velocity_diff_percents <= max_veldif_percent)
+
+            # Compute the closeness as a sum of normalized closeness by every individual parameter
+            closeness = sol_diffs/np.radians(sol_window) + radiant_distances/line_radii \
+                + velocity_diff_percents/max_veldif_percent
+            closeness[~matches] = np.inf
+
+            # Choose the best matching line
+            chunk_best = line_indices[np.argmin(closeness, axis=1)]
+            best_lines[chunk] = np.where(np.any(matches, axis=1), chunk_best, -1)
+
+
+    return best_lines
+
+
+
 def associateShower(la_sun, L_g, B_g, v_g, sol_window=1.0, max_radius=None, \
     max_veldif_percent=10.0, disp_factor=1.0):
     """ Given a shower radiant in Sun-centered ecliptic coordinates, associate it to a meteor shower
@@ -251,113 +336,23 @@ def associateShower(la_sun, L_g, B_g, v_g, sol_window=1.0, max_radius=None, \
         [MeteorShower instance] MeteorShower instance for the closest match, or None for sporadics.
     """
 
-    # Create a working copy of the shower table
-    temp_shower_list = copy.deepcopy(gmn_shower_list)
-
-    # Make a copy of the iau_codes for the working copy of the shower table
-    if gmn_iau_codes is not None:
-        iau_codes = copy.deepcopy(gmn_iau_codes)
-    else:
-        iau_codes = None
-        iau_code = None
-
-
-    # Find all showers in the solar longitude window
-    la_sun_diffs = np.abs((temp_shower_list[:, 0] - la_sun + np.pi)%(2*np.pi) - np.pi)
-    la_sun_mask = la_sun_diffs <= np.radians(sol_window)
-    temp_shower_list = temp_shower_list[la_sun_mask]
-    
-    if iau_codes is not None:
-        iau_codes = iau_codes[la_sun_mask]
-
+    # Find the best matching line of the table
+    best_line = matchShowers(la_sun, L_g, B_g, v_g, sol_window=sol_window, max_radius=max_radius, \
+        max_veldif_percent=max_veldif_percent, disp_factor=disp_factor)[0]
 
     # Check if any associations were found
-    if not len(temp_shower_list):
+    if best_line < 0:
         return None
-
-    
-    # Compute the angular distance between the shower radiants and the reference radiant
-    radiant_distances = angleBetweenSphericalCoords(temp_shower_list[:, 2], temp_shower_list[:, 1], B_g, \
-        (L_g - la_sun)%(2*np.pi))
-    
-    # Use the measured dispersion if no maximum radius is given
-    if max_radius is None:
-        
-        # Get the maximum radius for each shower
-        max_radius = np.degrees(temp_shower_list[:, 4])
-
-        # Apply the dispersion factor
-        if disp_factor is not None:
-            max_radius *= disp_factor
-    
-        # Filter the showers
-        filter_mask = radiant_distances <= np.radians(max_radius)
-        temp_shower_list = temp_shower_list[filter_mask]
-        max_radius = max_radius[filter_mask]
-
-        if iau_codes is not None:
-            iau_codes = iau_codes[filter_mask]
-
-    else:
-
-        # Filter the showers using a fixed radius
-        radius_mask = radiant_distances <= np.radians(max_radius)
-        temp_shower_list = temp_shower_list[radius_mask]
-
-        if iau_codes is not None:
-            iau_codes = iau_codes[radius_mask]
-
-
-    # Check if any associations were found
-    if not len(temp_shower_list):
-        return None
-
-
-    # Find all showers within the maximum velocity difference limit
-    velocity_diff_percents = np.abs(100*(temp_shower_list[:, 3] - v_g)/temp_shower_list[:, 3])
-    velocity_filter = velocity_diff_percents <= max_veldif_percent
-    temp_shower_list = temp_shower_list[velocity_filter]
-
-    if iau_codes is not None:
-        iau_codes = iau_codes[velocity_filter]
-
-    
-    # Check if any associations were found
-    if not len(temp_shower_list):
-        return None
-    
-    # Filter the max radius if it's a numpy array
-    if isinstance(max_radius, np.ndarray):
-        max_radius = max_radius[velocity_filter]
-
-
-    ### Choose the best matching shower by the solar longitude, radiant, and velocity closeness ###
-
-    # Compute the closeness parameters as a sum of normalized closeness by every individual parameter
-    sol_dist_norm = np.abs(((temp_shower_list[:, 0] - la_sun + np.pi)%(2*np.pi) \
-        - np.pi))/np.radians(sol_window)
-    rad_dist_norm = angleBetweenSphericalCoords(temp_shower_list[:, 2], temp_shower_list[:, 1], B_g, (L_g \
-        - la_sun)%(2*np.pi))/np.radians(max_radius)
-    vg_dist_norm = np.abs(100*(temp_shower_list[:, 3] - v_g)/temp_shower_list[:, 3])/max_veldif_percent
-    closeness_param = sol_dist_norm + rad_dist_norm + vg_dist_norm
-
-    # Choose the best matching shower
-    best_shower = temp_shower_list[np.argmin(closeness_param)]
-
-    # Select the IAU code of the best matching shower
-    if iau_codes is not None:
-        iau_code = iau_codes[np.argmin(closeness_param)]
-
-    ### ###
 
     # Init a shower object
-    l0, L_l0, B_g, v_g, dispersion, IAU_no = best_shower
+    l0, L_l0, B_g, v_g, dispersion, IAU_no = gmn_shower_list[best_line]
 
     # If the IAU number is >9000, it means that the shower is a recent addition and it's not in the IAU table
     # In this case, pass the IAU code directly to the MeteorShower object
-    if int(IAU_no) < 9000:
-        iau_code = None
-        
+    iau_code = None
+    if (gmn_iau_codes is not None) and (int(IAU_no) >= 9000):
+        iau_code = gmn_iau_codes[best_line]
+
 
     shower_obj = MeteorShower(
         l0, (L_l0 + l0)%(2*np.pi), B_g, v_g, int(round(IAU_no)), 
