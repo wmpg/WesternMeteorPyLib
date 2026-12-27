@@ -7672,8 +7672,8 @@ class Trajectory(object):
 
 
     def fitJacchiaLag(self, observations):
-        """ Fit an exponential model proposed by Jacchia (1955) to the lag of every station, and to the velocity
-            of the drag fit, or to the lag of all stations if there is no drag fit.
+        """ Fit an exponential model proposed by Jacchia (1955) to the lag of every station, and to the
+            velocity of the drag fit, or to the lag of all stations if there is no drag fit.
 
         Arguments:
             observations: [list] ObservedPoints objects, whose jacchia_fit is set.
@@ -7703,8 +7703,8 @@ class Trajectory(object):
         lag_all = np.hstack([obs.lag[obs.ignore_list == 0] for obs in observations \
             if not obs.ignore_station])
 
-        # Describe the velocity of the drag fit during the observations, which does not follow the noise of the
-        #   last points
+        # Describe the velocity of the drag fit during the observations, which does not follow the noise of
+        #   the last points
         drag_fit = getattr(self, 'drag_timing_fit', None)
         if drag_fit is not None:
             time_drag = np.linspace(np.min(time_all), np.max(time_all), 100)
