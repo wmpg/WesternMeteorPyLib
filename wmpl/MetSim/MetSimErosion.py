@@ -28,7 +28,7 @@ from wmpl.Utils.CythonBuild import installPyximport
 installPyximport()
 from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, \
     ionizationEfficiency, atmDensityPoly, atmDensityTable, AtmDensityTableCy, ablationStepRK4, Fragment, \
-    ablateAllCy, timeStepToNextHeight
+    ablateAllCy, timeStepToNextHeight, CHECK_ENTRIES
 
 
 ### DEFINE CONSTANTS
@@ -1163,8 +1163,11 @@ def fragmentedEntryIds(const):
         const: [Constants object] Simulation constants.
 
     Return:
-        [set] IDs of the entries whose name is the parent of another entry.
+        [set] IDs of the entries whose name is the parent of another entry, empty if the fragmentation is off.
     """
+
+    if not const.fragmentation_on:
+        return set()
 
     # Names of the fragments which the entries are applied to
     parent_names = set([getattr(frag_entry, 'parent', None) for frag_entry in const.fragmentation_entries])
@@ -1389,6 +1392,16 @@ def applyFragmentationEntries(const, frag, fragments, frag_children_all, dyn_pre
                     entries_done += (frag_entry.id,)
                     frag.entries_done = entries_done
 
+    # Keep the height of the next entry, so that the entries are not checked again before the fragment passes
+    #   it, unless it can be applied on the way up
+    entries_left = [frag_entry for frag_entry in frags_to_do if not (frag_entry.done if frag.main \
+        else (frag_entry.id in entries_done))]
+
+    if any([frag_entry.upward_only for frag_entry in entries_left]):
+        frag.next_entry_ht = CHECK_ENTRIES
+    else:
+        frag.next_entry_ht = max([frag_entry.height for frag_entry in entries_left], default=-CHECK_ENTRIES)
+
 
 
 def computeWake(const, fragments, released_grains, leading_frag, compute_wake, wake_heights_queue, dt):
@@ -1478,7 +1491,7 @@ def joinTimeSteps(parts, const):
 
 
 
-def splitTimeStep(ablate_step, fragments, const, atm_table, dens_co):
+def splitTimeStep(ablate_step, fragments, const, atm_table, dens_co, fragmented_entry_ids=None):
     """ Take all fragments through one time step, in parts which end where a fragment passes a height at which
         it changes: the start and the change of the erosion, and the fragmentation entries. Without this, the
         change would happen at the end of the step, so the results would change in jumps with the height.
@@ -1492,12 +1505,17 @@ def splitTimeStep(ablate_step, fragments, const, atm_table, dens_co):
         atm_table: [AtmDensityTableCy object] Atmosphere density table, or None to use the polynomial.
         dens_co: [ndarray] The 7 coefficients of the density polynomial, used without the table.
 
+    Keyword arguments:
+        fragmented_entry_ids: [set] IDs from fragmentedEntryIds(), to avoid finding them on every time step.
+            None by default, in which case they are found from the constants.
+
     Return:
         [tuple] Results of the whole step, as from ablateAll.
     """
 
     # Find the entries whose fragments are fragmented again, to apply the entries also to these fragments
-    fragmented_entry_ids = fragmentedEntryIds(const) if const.fragmentation_on else set()
+    if fragmented_entry_ids is None:
+        fragmented_entry_ids = fragmentedEntryIds(const)
 
     time_end = const.total_time + const.dt
 
@@ -1533,7 +1551,8 @@ def splitTimeStep(ablate_step, fragments, const, atm_table, dens_co):
 
 
 
-def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm_table=None):
+def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm_table=None, \
+    fragmented_entry_ids=None):
     """ Perform single body ablation of all fragments using the 4th order Runge-Kutta method. 
 
     Arguments:
@@ -1546,6 +1565,8 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
         atm_table: [AtmDensityTableCy object] Atmosphere density table from atmDensityTableCy(), to avoid
             converting the table on every time step. None by default, in which case it is made from the
             constants.
+        fragmented_entry_ids: [set] IDs from fragmentedEntryIds(), to avoid finding them on every time step.
+            None by default, in which case they are found from the constants.
 
     Return:
         (fragments, const, luminosity_total, luminosity_main, luminosity_eroded, electron_density_total,
@@ -1584,9 +1605,10 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
     Note:
         const.dt is fixed for every fragment, including grains. If a fragment passes a height at which it
-        changes, the step is taken in parts which end at these heights (see splitTimeStep). A small grain
+        changes, the step is taken in parts which end at these heights (see splitTimeStep). A small fragment
         deep in the atmosphere whose mass or speed changes within a fraction of a step is integrated in
-        substeps (see ablationStepRK4).
+        substeps (see ablationStepRK4). The grains take the same steps, but from the solution of their motion
+        (see grainStepC in MetSimErosionCyTools.pyx).
 
         The loop over the fragments is ablateAllCy() in MetSimErosionCyTools.pyx. It calls the functions of
         this module for the rare events: the erosion into grains, the disruption, the fragmentation entries,
@@ -1615,7 +1637,8 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
             wake_heights_queue, atm_table, dens_co, sys.modules[__name__])
 
 
-    return splitTimeStep(ablateStep, fragments, const, atm_table, dens_co)
+    return splitTimeStep(ablateStep, fragments, const, atm_table, dens_co, \
+        fragmented_entry_ids=fragmented_entry_ids)
 
 
 
@@ -1686,6 +1709,9 @@ def runSimulation(const, compute_wake=False):
     if (const.wake_heights is not None) and compute_wake:
         wake_heights_queue = sorted(const.wake_heights, reverse=True)
 
+    # Find the entries whose fragments are fragmented again once, not on every time step
+    fragmented_entry_ids = fragmentedEntryIds(const)
+
 
     # Run the simulation until all fragments stop ablating
     results_list = []
@@ -1698,7 +1724,8 @@ def runSimulation(const, compute_wake=False):
             leading_frag_height, leading_frag_length, leading_frag_vel, leading_frag_dyn_press, \
             mass_total_active, main_mass, main_height, main_length, main_vel, main_dyn_press, \
             wake = ablateAll(fragments, const, compute_wake=compute_wake, \
-            wake_heights_queue=wake_heights_queue, atm_table=atm_table)
+            wake_heights_queue=wake_heights_queue, atm_table=atm_table, \
+            fragmented_entry_ids=fragmented_entry_ids)
         
         # Track the bottom height of the main fragment
         if main_height > 0:

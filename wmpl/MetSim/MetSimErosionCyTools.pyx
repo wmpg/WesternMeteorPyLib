@@ -8,7 +8,7 @@ cimport cython
 
 import numpy as np
 cimport numpy as np
-from libc.math cimport sqrt, M_PI, M_PI_2, atan2, tanh, log, exp, log10, cos, sin, pow
+from libc.math cimport sqrt, M_PI, M_PI_2, atan2, tanh, log, exp, log10, cos, sin, pow, cbrt
 
 
 # Define cython types for numpy arrays
@@ -29,32 +29,8 @@ cdef extern from *:
 
 
 
-# Call pow() through a volatile exponent, which a C compiler cannot replace by x*x for the exponent 2, so that
-#   the powers are the same doubles as x**y in Python, which calls pow() of the C library
-cdef extern from *:
-    """
-    #include <math.h>
-    static double wmplPyPow(double x, double y) {
-        volatile double y_volatile = y;
-        return pow(x, y_volatile);
-    }
-    """
-    double wmplPyPow(double x, double y) nogil
-
-
-
-def pythonPow(double x, double y):
-    """ Compute x**y as the fragment loop does, the same as x**y of Python floats.
-
-    Arguments:
-        x: [float] Base.
-        y: [float] Exponent.
-
-    Return:
-        [float] x**y.
-    """
-
-    return wmplPyPow(x, y)
+# Height of the next fragmentation entry of a fragment whose entries have to be checked in every step (m)
+CHECK_ENTRIES = 1e12
 
 
 
@@ -168,6 +144,10 @@ cdef class FragmentCy:
     cdef object n_grains_obj
     cdef double n_grains_double
 
+    # Height below which the next fragmentation entry is applied to the fragment (m), above which the entries
+    #   are not checked. It is not copied or saved, as the entries are checked again without it.
+    cdef public double next_entry_ht
+
     # Other attributes, among them 'const', which is a keyword of Cython
     cdef dict __dict__
 
@@ -214,6 +194,9 @@ cdef class FragmentCy:
 
         # Start the Runge-Kutta integration from the full time step
         self.rk4_substep = 0
+
+        # Check the fragmentation entries in the first step
+        self.next_entry_ht = CHECK_ENTRIES
 
         # Indicators of how the erosion coefficient is set
         self.disruption_child = False
@@ -439,6 +422,9 @@ cdef class FragmentCy:
 
         # Share the reference to the constants, and copy the attributes added by callers
         (<object>child).__dict__.update((<object>self).__dict__)
+
+        # The child has fragmentation entries of its own
+        child.next_entry_ht = CHECK_ENTRIES
 
         # The child starts without grains of its own to release, and does not share the list of the parent
         child.erosion_bin_counts = None
@@ -888,7 +874,18 @@ cdef double tableDensity(double ht, const double[::1] table_ht, const double[::1
     if ht >= table_ht[n - 1]:
         lo = n - 2
 
-    else:
+    elif ht > table_ht[0]:
+
+        # Try the point at which it is if the heights are equally spaced
+        mid = min(<Py_ssize_t>((ht - table_ht[0])/(table_ht[n - 1] - table_ht[0])*(n - 1)), n - 2)
+        if table_ht[mid] <= ht:
+            lo = mid
+            if table_ht[mid + 1] > ht:
+                hi = mid + 1
+
+        else:
+            hi = mid
+
         while hi - lo > 1:
             mid = (lo + hi)//2
             if table_ht[mid] <= ht:
@@ -1405,6 +1402,310 @@ cpdef tuple ablationStepRK4Substep(double dt, double K, double sigma, double m, 
 
 
 
+# Difference of the speeds of the tabulated efficiencies (m/s) and the number of the speeds
+cdef double SPEED_STEP = 20.0
+cdef enum:
+    N_SPEEDS = 5001
+
+# Smallest logarithm of the mass (kg) of the tabulated efficiencies, the difference of the logarithms, and the
+#   number of the masses
+cdef double LOG_MASS_MIN = -48.0
+cdef double LOG_MASS_STEP = 0.05
+cdef enum:
+    N_MASSES = 1201
+
+
+
+cdef inline double tableValue(const double *table, double x) nogil:
+    """ Interpolate linearly in a table of equally spaced values, at the position x in units of the spacing.
+    """
+
+    cdef int i = <int>x
+
+    return table[i] + (x - i)*(table[i + 1] - table[i])
+
+
+
+@cython.final
+cdef class EfficiencyTable:
+    """ Table of the luminous and the ionization efficiency for the grains, as computing them would take more
+        time than the rest of the step of a grain. Every type of the luminous efficiency is a function of the
+        speed multiplied by a function of the mass, so they are tabulated separately.
+    """
+
+    # Type of the luminous efficiency and its value (see luminousEfficiency)
+    cdef int lum_eff_type
+    cdef double lum_eff
+
+    # Luminous efficiency by the speed at the reference mass, and its ratio to that mass by the mass
+    cdef double lum_speed[N_SPEEDS]
+    cdef double lum_mass[N_MASSES]
+
+    # Ionization efficiency by the speed
+    cdef double ion_speed[N_SPEEDS]
+
+
+
+    def __init__(self, lum_eff_type, lum_eff):
+        """ Tabulate the efficiencies.
+
+        Arguments:
+            lum_eff_type: [int] Type of the luminous efficiency (see luminousEfficiency).
+            lum_eff: [float] Constant efficiency or type 9 efficiency at 15 km/s (%).
+        """
+
+        # Reference speed (m/s) and mass (kg)
+        cdef double v_ref = 20000.0
+        cdef double m_ref = 1e-9
+
+        cdef double lum_ref = luminousEfficiency(lum_eff_type, lum_eff, v_ref, m_ref)
+        cdef int i
+
+        self.lum_eff_type = lum_eff_type
+        self.lum_eff = lum_eff
+
+        for i in range(1, N_SPEEDS):
+            self.lum_speed[i] = luminousEfficiency(lum_eff_type, lum_eff, i*SPEED_STEP, m_ref)
+            self.ion_speed[i] = ionizationEfficiency(i*SPEED_STEP)
+
+        # Take the same value for all masses if there is no light
+        for i in range(N_MASSES):
+            self.lum_mass[i] = 1.0
+            if lum_ref > 0:
+                self.lum_mass[i] = luminousEfficiency(lum_eff_type, lum_eff, v_ref, \
+                    exp(LOG_MASS_MIN + i*LOG_MASS_STEP))/lum_ref
+
+
+
+    @cython.cdivision(True)
+    cdef double luminous(self, double v, double m):
+        """ Compute the luminous efficiency (ratio) at the given speed (m/s) and mass (kg). """
+
+        cdef double x_speed = v/SPEED_STEP
+        cdef double x_mass = (log(m) - LOG_MASS_MIN)/LOG_MASS_STEP
+
+        # Compute the efficiency outside of the table
+        if (x_speed < 1) or (x_speed >= N_SPEEDS - 1) or (x_mass < 0) or (x_mass >= N_MASSES - 1):
+            return luminousEfficiency(self.lum_eff_type, self.lum_eff, v, m)
+
+        return tableValue(self.lum_speed, x_speed)*tableValue(self.lum_mass, x_mass)
+
+
+
+    @cython.cdivision(True)
+    cdef double ionization(self, double v):
+        """ Compute the ionization efficiency (ratio) at the given speed (m/s). """
+
+        cdef double x_speed = v/SPEED_STEP
+
+        # Compute the efficiency outside of the table, and close to 1 km/s, where its formula is singular
+        if (v < 1100.0) or (x_speed >= N_SPEEDS - 1):
+            return ionizationEfficiency(v)
+
+        return tableValue(self.ion_speed, x_speed)
+
+
+
+# Table of the efficiencies which was used last
+cdef EfficiencyTable last_efficiency_table = None
+
+
+
+cdef EfficiencyTable efficiencyTable(int lum_eff_type, double lum_eff):
+    """ Return the table of the efficiencies, which is only made again if the type or the value of the
+        luminous efficiency changed.
+    """
+
+    global last_efficiency_table
+
+    cdef EfficiencyTable table = last_efficiency_table
+
+    if (table is None) or (table.lum_eff_type != lum_eff_type) or (table.lum_eff != lum_eff):
+        table = EfficiencyTable(lum_eff_type, lum_eff)
+        last_efficiency_table = table
+
+    return table
+
+
+
+# Largest relative change of the speed and of the size (the cube root of the mass) of a grain over which its
+#   motion is taken from the series
+cdef double GRAIN_MAX_SPEED_CHANGE = 0.1
+cdef double GRAIN_MAX_SIZE_CHANGE = 0.2
+
+# Part of the largest change above which the efficiencies are averaged over the change of the speed
+cdef double GRAIN_AVERAGE_CHANGE = 0.2
+
+
+
+@cython.cdivision(True)
+cdef void grainStepC(double dt, double K, double sigma, double m, double v, double length, double h_init, \
+    double cos_zc, double r_earth, double h_drop, AtmDensityTableCy atm_table, const double[::1] dens_co, \
+    EfficiencyTable efficiency, double mu, double m_kill, double v_kill, double *out):
+    """ Take a grain through one time step. A grain does not erode or change its shape, so its mass is known
+        from its speed, m = m0*exp(sigma*(v^2 - v0^2)/2), and its speed is a power series of e, the part of
+        the speed it would lose in the step at its initial deceleration. This needs the air density only
+        once, in the middle of the step. A step in which the grain changes a lot is taken in parts, until the
+        grain ends.
+
+    Arguments:
+        dt: [double] Time step (s).
+        K: [double] Shape-density coefficient (m^2/kg^(2/3)).
+        sigma: [double] Ablation coefficient (s^2/m^2).
+        m: [double] Mass (kg).
+        v: [double] Speed (m/s).
+        length: [double] Length along the path from the beginning of the simulation (m).
+        h_init: [double] Height of the beginning of the simulation (m).
+        cos_zc: [double] Cosine of the zenith angle of the path at the beginning.
+        r_earth: [double] Radius of the Earth (m).
+        h_drop: [double] Drop of the height due to gravity, kept over the step (m).
+        atm_table: [AtmDensityTableCy] Density table, or None to use the polynomial.
+        dens_co: [ndarray] Coefficients of the density polynomial, used without the table.
+        efficiency: [EfficiencyTable] Luminous and ionization efficiencies.
+        mu: [double] Mean mass of an atom of the meteoroid (kg).
+        m_kill: [double] Mass at which the grain ends (kg).
+        v_kill: [double] Speed at which the grain ends (m/s).
+        out: [double *] Array of 7 doubles, set to the change of the mass (kg), the change of the speed
+            (m/s), the change of the length (m), the radiated energy (J), the electron line density
+            multiplied by the time step (s/m), the luminous efficiency and the air density in the middle of
+            the last part (kg/m^3).
+
+    Return:
+        None
+    """
+
+    # Time, mass, speed and length, and the lost kinetic energy, the light and the electrons until then
+    cdef double t = 0.0
+    cdef double m_now = m
+    cdef double v_now = v
+    cdef double l_now = 0.0
+    cdef double energy_lost = 0.0
+    cdef double energy = 0.0
+    cdef double electrons = 0.0
+
+    # Values of a part of the step
+    cdef double rho_atm = 0.0
+    cdef double h, e, s, c2, c3, c4, change, v_end, m_end, v_last, m_last, v_mid, m_mid
+    cdef double energy_part, lum_eff, ion_eff, w_beg, w_mid, w_end
+
+    while (t < dt) and (m_now > m_kill) and (v_now >= v_kill):
+
+        # Take the rest of the step
+        h = dt - t
+        rho_atm = pathDensity(length + l_now + 0.5*v_now*h, h_init, cos_zc, r_earth, h_drop, atm_table, \
+            dens_co)
+        e = K*rho_atm*v_now*h/cbrt(m_now)
+
+        # Shorten it to a part in which the speed and the size, which decreases by the part 2*s*e, change
+        #   little enough
+        s = sigma*v_now*v_now/6
+        change = e*max(1/GRAIN_MAX_SPEED_CHANGE, 2*s/GRAIN_MAX_SIZE_CHANGE)
+        if change > 1:
+            h /= change
+            rho_atm = pathDensity(length + l_now + 0.5*v_now*h, h_init, cos_zc, r_earth, h_drop, atm_table, \
+                dens_co)
+            e = K*rho_atm*v_now*h/cbrt(m_now)
+
+        # Compute the speed from the series, and the mass from the speed
+        c2 = 1 - s
+        c3 = -1 + s*(3 - 4/3.0*s)
+        c4 = 1 + s*(-6 + s*(43/6.0 - 2*s))
+        v_end = v_now*(1 + e*(-1 + e*(c2 + e*(c3 + e*c4))))
+        m_end = m_now*exp(0.5*sigma*(v_end*v_end - v_now*v_now))
+
+        # Take the light and the ionization only until the speed at which the grain ends
+        v_last = v_end
+        m_last = m_end
+        if (v_end < v_kill) or (m_end < m_kill):
+            v_last = sqrt(max(v_kill*v_kill, v_now*v_now + 2/sigma*log(m_kill/m_now)))
+            m_last = m_now*exp(0.5*sigma*(v_last*v_last - v_now*v_now))
+
+        # Take the efficiencies at the mean square of the speed, where the mass is the geometric mean
+        v_mid = sqrt(0.5*(v_now*v_now + v_last*v_last))
+        m_mid = sqrt(m_now*m_last)
+        lum_eff = efficiency.luminous(v_mid, m_mid)
+        ion_eff = efficiency.ionization(v_mid)/v_mid
+
+        # Average them with the Simpson's rule if the grain changes a lot, weighted by the change of the
+        #   kinetic energy and of the mass with the square of the speed
+        if change > GRAIN_AVERAGE_CHANGE:
+
+            w_beg = m_now*(2 + sigma*v_now*v_now)
+            w_mid = 4*m_mid*(2 + sigma*v_mid*v_mid)
+            w_end = m_last*(2 + sigma*v_last*v_last)
+            lum_eff = (w_beg*efficiency.luminous(v_now, m_now) + w_mid*lum_eff \
+                + w_end*efficiency.luminous(v_last, m_last))/(w_beg + w_mid + w_end)
+
+            ion_eff = (m_now*efficiency.ionization(v_now)/v_now + 4*m_mid*ion_eff \
+                + m_last*efficiency.ionization(v_last)/v_last)/(m_now + 4*m_mid + m_last)
+
+        # Add the light, which is a part of the lost kinetic energy, and the ionization
+        energy_part = 0.5*(m_now*v_now*v_now - m_last*v_last*v_last)
+        energy_lost += energy_part
+        energy += lum_eff*energy_part
+        electrons += ion_eff*(m_now - m_last)/mu
+
+        # Move the grain to the end of the part, with the series of the speed integrated over time
+        l_now += v_now*h*(1 + e*(-1/2.0 + e*(c2/3 + e*(c3/4 + e*c4/5))))
+        m_now = m_end
+        v_now = v_end
+        t += h
+
+    # Give the changes over the time step, and the ratio of the light and the lost kinetic energy
+    out[0] = m_now - m
+    out[1] = v_now - v
+    out[2] = l_now
+    out[3] = energy
+    out[4] = electrons
+    out[5] = energy/energy_lost if (energy_lost > 0) else 0.0
+    out[6] = rho_atm
+
+
+
+cpdef tuple grainStep(double dt, double K, double sigma, double m, double v, double length, double h_init, \
+    double zenith_angle, double r_earth, double h_drop, AtmDensityTableCy atm_table, \
+    const double[::1] dens_co, int lum_eff_type, double lum_eff, double mu, double m_kill, double v_kill):
+    """ Take a grain through one time step as the fragment loop does (see grainStepC).
+
+    Arguments:
+        dt: [double] Time step (s).
+        K: [double] Shape-density coefficient (m^2/kg^(2/3)).
+        sigma: [double] Ablation coefficient (s^2/m^2).
+        m: [double] Mass (kg).
+        v: [double] Speed (m/s).
+        length: [double] Length along the path from the beginning of the simulation (m).
+        h_init: [double] Height of the beginning of the simulation (m).
+        zenith_angle: [double] Zenith angle of the path at the beginning (rad).
+        r_earth: [double] Radius of the Earth (m).
+        h_drop: [double] Drop of the height due to gravity, kept over the step (m).
+        atm_table: [AtmDensityTableCy] Density table, or None to use the polynomial.
+        dens_co: [ndarray] Coefficients of the density polynomial, used without the table.
+        lum_eff_type: [int] Type of the luminous efficiency (see luminousEfficiency).
+        lum_eff: [double] Constant efficiency or type 9 efficiency at 15 km/s (%).
+        mu: [double] Mean mass of an atom of the meteoroid (kg).
+        m_kill: [double] Mass at which the grain ends (kg).
+        v_kill: [double] Speed at which the grain ends (m/s).
+
+    Return:
+        (dm, dv, dl, energy, electrons, tau, rho_atm):
+            - dm: [double] Change of the mass over the step (kg).
+            - dv: [double] Change of the speed by the air over the step (m/s).
+            - dl: [double] Change of the length over the step (m).
+            - energy: [double] Energy radiated over the step (J).
+            - electrons: [double] Electron line density multiplied by the time step (s/m).
+            - tau: [double] Luminous efficiency, the ratio of the radiated and the lost kinetic energy.
+            - rho_atm: [double] Air density in the middle of the step, or of its last part (kg/m^3).
+    """
+
+    # Results of the step, written by the C function
+    cdef double out[7]
+
+    grainStepC(dt, K, sigma, m, v, length, h_init, cos(zenith_angle), r_earth, h_drop, atm_table, dens_co, \
+        efficiencyTable(lum_eff_type, lum_eff), mu, m_kill, v_kill, out)
+
+    return out[0], out[1], out[2], out[3], out[4], out[5], out[6]
+
+
 
 # Distance below a height at which a time step shortened to that height ends (m), so that the fragment has
 #   passed it at the end of the step
@@ -1512,7 +1813,7 @@ def timeStepToNextHeight(list fragments, const_obj, double dt, set fragmented_en
     cdef bint fragmentation_on = const_obj.fragmentation_on
     cdef bint fragmented_again = fragmentation_on and (len(fragmented_entry_ids) > 0)
     cdef bint is_main, active, upward
-    cdef double h, v, m, K, length, ht, ht_next, h_limit
+    cdef double h, v, m, K, length, ht, ht_next, h_limit, next_entry_ht
     cdef FragmentCy frag_cy
 
     for frag in fragments:
@@ -1527,6 +1828,7 @@ def timeStepToNextHeight(list fragments, const_obj, double dt, set fragmented_en
 
             is_main, active = frag_cy.main, frag_cy.active
             h, v, m, length = frag_cy.h, frag_cy.v, frag_cy.m, frag_cy.length
+            next_entry_ht = frag_cy.next_entry_ht
 
         else:
 
@@ -1535,6 +1837,7 @@ def timeStepToNextHeight(list fragments, const_obj, double dt, set fragmented_en
 
             is_main, active = frag.main, frag.active
             h, v, m, length = frag.h, frag.v, frag.m, frag.length
+            next_entry_ht = CHECK_ENTRIES
 
         # Only the main fragment and the fragments which are fragmented again change with height
         if not (is_main or (fragmented_again and (frag.complex_id in fragmented_entry_ids))):
@@ -1563,8 +1866,8 @@ def timeStepToNextHeight(list fragments, const_obj, double dt, set fragmented_en
                     ht_next = ht
 
             # Take the fragmentation entries which are applied to the fragment, those without a parent to the
-            #   main fragment
-            if fragmentation_on:
+            #   main fragment, if the next one can be passed
+            if fragmentation_on and (next_entry_ht > ht_next):
 
                 frag_name = None
                 if not is_main:
@@ -1663,6 +1966,10 @@ cdef list erodeInMiddleOfStep(FragmentCy frag, const double *start, double erode
     # Move the fragment back to the end of the step
     frag.v, frag.vv, frag.vh, frag.length = end[0], end[1], end[2], end[3]
     frag.h, frag.v_grav_drop, frag.h_grav_drop_total = end[4], end[5], end[6]
+
+    # Stop if the eroded mass is kept for the next steps
+    if not grain_children:
+        return grain_children
 
     grain_results = ablateAllCy(grain_children, const_obj, 0.5*dt, time_end, fragmented_entry_ids, False, \
         None, atm_table, dens_co, hooks)
@@ -1792,8 +2099,8 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
     cdef bint grain_fractions = const_obj.erosion_grain_fractions
     cdef Py_ssize_t i, n_data
 
-    # Results of the Runge-Kutta integration of a fragment, written by ablationStepRK4C
-    cdef double rk4_out[5]
+    # Results of the integration of a fragment, written by ablationStepRK4C or grainStepC
+    cdef double step_out[7]
 
     # Substep of the Runge-Kutta integration which a fragment starts the step with
     cdef double h_substep
@@ -1833,6 +2140,7 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
     cdef bint show_individual_lcs = const_obj.fragmentation_show_individual_lcs
     cdef double G0 = getattr(const_obj, 'g0', hooks.G0)
     cdef object dens_co_poly = const_obj.dens_co
+    cdef EfficiencyTable efficiency = efficiencyTable(lum_eff_type, lum_eff)
 
     # Distance of the beginning from the centre of the Earth times the cosine of the zenith angle, from which
     #   the local zenith angle of the path is computed
@@ -1862,11 +2170,12 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
         if not frag.active:
             continue
 
-        # Get atmosphere density for the given height
-        if atm_table is None:
-            rho_atm = atmDensityPoly(frag.h, dens_co_poly)
-        else:
-            rho_atm = atm_table.density(frag.h)
+        # Get atmosphere density for the given height, which the step of a grain gives itself
+        if not frag.grain:
+            if atm_table is None:
+                rho_atm = atmDensityPoly(frag.h, dens_co_poly)
+            else:
+                rho_atm = atm_table.density(frag.h)
 
         # Take the erosion coefficient of the fragment if it erodes
         if frag.erosion_enabled and (frag.erosion_coeff > 0):
@@ -1888,30 +2197,39 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
         else:
             ablation_fraction = 1.0
 
-        # Integrate the mass, the speed and the length over the step together, with the air density at the
-        #   height of every stage, as the density changes by about 1% in a step of a fast meteor, and add up
-        #   the radiated energy and the ionization over the step, starting from the substep which resolved the
-        #   motion in the previous step, with the shape change coefficient for all but the grains
-        h_substep = frag.rk4_substep
-        if frag.grain or (shape_exp == 0):
-            ablationStepRK4C(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, frag.length, h_init, \
-                cos_zc, r_earth, frag.h_grav_drop_total, atm_table, dens_co, ablation_fraction, \
-                lum_eff_type, lum_eff, mu, v_kill, rk4_out, &h_substep, 1.0, 0)
-        else:
-            ablationStepRK4C(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, frag.length, h_init, \
-                cos_zc, r_earth, frag.h_grav_drop_total, atm_table, dens_co, ablation_fraction, \
-                lum_eff_type, lum_eff, mu, v_kill, rk4_out, &h_substep, frag.m_shape, shape_exp)
+        # Take a grain through the step with the solution of its motion
+        if frag.grain:
+            grainStepC(dt, frag.K, frag.sigma, frag.m, frag.v, frag.length, h_init, cos_zc, r_earth, \
+                frag.h_grav_drop_total, atm_table, dens_co, efficiency, mu, m_kill, v_kill, step_out)
+            tau = step_out[5]
+            rho_atm = step_out[6]
 
-        # Remember the substep for the next time step of the fragment, if this one was not shortened
-        if dt == const_obj.dt:
-            frag.rk4_substep = h_substep
+        # Integrate the mass, the speed and the length of other fragments over the step together, with the air
+        #   density at the height of every stage, as the density changes by about 1% in a step of a fast
+        #   meteor, and add up the radiated energy and the ionization over the step, starting from the substep
+        #   which resolved the motion in the previous step, with the shape change coefficient
+        else:
+
+            h_substep = frag.rk4_substep
+            if shape_exp == 0:
+                ablationStepRK4C(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, frag.length, \
+                    h_init, cos_zc, r_earth, frag.h_grav_drop_total, atm_table, dens_co, ablation_fraction, \
+                    lum_eff_type, lum_eff, mu, v_kill, step_out, &h_substep, 1.0, 0)
+            else:
+                ablationStepRK4C(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, frag.length, \
+                    h_init, cos_zc, r_earth, frag.h_grav_drop_total, atm_table, dens_co, ablation_fraction, \
+                    lum_eff_type, lum_eff, mu, v_kill, step_out, &h_substep, frag.m_shape, shape_exp)
+
+            # Remember the substep for the next time step of the fragment, if this one was not shortened
+            if dt == const_obj.dt:
+                frag.rk4_substep = h_substep
 
         # Take the results of the integration from the output array
-        mass_loss_total = rk4_out[0]
-        velocity_change = rk4_out[1]
-        length_change = rk4_out[2]
-        energy_step = rk4_out[3]
-        electrons_step = rk4_out[4]
+        mass_loss_total = step_out[0]
+        velocity_change = step_out[1]
+        length_change = step_out[2]
+        energy_step = step_out[3]
+        electrons_step = step_out[4]
 
         # Split the mass loss into erosion and ablation, which have the same form, so that a fragment which
         #   does not erode loses no mass to erosion
@@ -1928,8 +2246,8 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
         # Take the average deceleration by the air over the step
         deceleration_total = velocity_change/dt
 
-        # Compute g at given height (the powers are taken as in Python, see wmplPyPow)
-        gv = G0/wmplPyPow(1 + frag.h/r_earth, 2.0)
+        # Compute g at given height
+        gv = G0/((1 + frag.h/r_earth)*(1 + frag.h/r_earth))
 
         # Compute the local zenith angle of the straight path, at the distance of the point on the path from
         #   the centre of the Earth without the drop
@@ -1952,12 +2270,12 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
         frag.h_grav_drop_total += frag.v_grav_drop*sin_z*dt
 
         # Add the length gained from gravity along the path in this step
-        length_change += 0.5*gv*cos_z*wmplPyPow(dt, 2.0)
+        length_change += 0.5*gv*cos_z*dt*dt
 
         # Update the velocity
         frag.vv -= av*dt
         frag.vh -= ah*dt
-        frag.v = sqrt(wmplPyPow(frag.vh, 2.0) + wmplPyPow(frag.vv, 2.0))
+        frag.v = sqrt(frag.vh*frag.vh + frag.vv*frag.vv)
 
         # Only allow the meteoroid to go down, and stop the ablation if it stars going up
         if frag.vv > 0:
@@ -1975,13 +2293,14 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
 
         # Compute the height taking the curvature of the Earth and the gravity drop into account (the same
         #   arithmetic as heightCurvature)
-        frag.h = sqrt(wmplPyPow(h_init + r_earth, 2.0) - 2*frag.length*cos(zenith_angle)*(h_init + r_earth) \
-            + wmplPyPow(frag.length, 2.0)) - r_earth
+        frag.h = sqrt((h_init + r_earth)*(h_init + r_earth) - 2*frag.length*cos_zc*(h_init + r_earth) \
+            + frag.length*frag.length) - r_earth
         frag.h -= frag.h_grav_drop_total
 
         # Take the luminous efficiency in the middle of the step, used to weight the efficiencies of the
         #   fragments in the output
-        tau = luminousEfficiency(lum_eff_type, lum_eff, (v_start + frag.v)/2, (m_start + frag.m)/2)
+        if not frag.grain:
+            tau = luminousEfficiency(lum_eff_type, lum_eff, (v_start + frag.v)/2, (m_start + frag.m)/2)
 
         # Compute the luminosity for one grain/fragment, from the ablated mass and the deceleration by the
         #   air, as the energy radiated over the step (from its substeps) divided by the step
@@ -2006,7 +2325,7 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
         tau_total += tau*frag.lum
 
         # Compute aerodynamic loading on the grain (always assume Gamma = 1.0)
-        dyn_press = 1.0*rho_atm*wmplPyPow(frag.v, 2.0)
+        dyn_press = 1.0*rho_atm*frag.v*frag.v
         frag.dyn_press = dyn_press
 
         # Keep track of the parameters of the main fragment
@@ -2172,7 +2491,8 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
 
         # Handle complex fragmentation and status changes of the main fragment, and of the fragments which are
         #   fragmented again
-        if fragmentation_on and (frag.main or ((not frag.grain) and len(fragmented_entry_ids) \
+        if fragmentation_on and (frag.h < frag.next_entry_ht) \
+            and (frag.main or ((not frag.grain) and len(fragmented_entry_ids) \
             and (frag.complex_id in fragmented_entry_ids))):
 
             # Apply the fragmentation entries whose height the fragment has passed

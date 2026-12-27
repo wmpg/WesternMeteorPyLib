@@ -15,11 +15,12 @@ import math
 
 import numpy as np
 
-from wmpl.MetSim.MetSimErosion import G0, computeWake, heightCurvature, erodeIntoGrains, generateFragments, \
+from wmpl.MetSim.MetSimErosion import G0, computeWake, erodeIntoGrains, generateFragments, \
     getErosionCoeff, erosionBinMass, killFragment, leadingOfFractions, prepareAtmDensityTable, \
     atmDensityTableCy
 from wmpl.MetSim.MetSimErosion import applyFragmentationEntries, splitTimeStep
-from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, atmDensityPoly, ablationStepRK4Substep
+from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, atmDensityPoly, ablationStepRK4Substep, \
+    grainStep
 
 
 
@@ -337,19 +338,28 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
         # Keep the motion at the beginning of the step to release the eroded grains in its middle
         start = [frag.v, frag.vv, frag.vh, frag.length, frag.h, frag.v_grav_drop, frag.h_grav_drop_total]
 
-        # Integrate the mass, the speed and the length over the step together, with the air density at the
-        #   height of every stage, as the density changes by about 1% in a step of a fast meteor, and add up
-        #   the radiated energy and the ionization over the step, starting from the substep which resolved the
-        #   motion in the previous step
-        mass_loss_total, velocity_change, length_change, energy_step, electrons_step, rk4_substep \
-            = ablationStepRK4Substep(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, \
-            frag.length, const.h_init, const.zenith_angle, const.r_earth, frag.h_grav_drop_total, atm_table, \
-            dens_co, frag.sigma/(frag.sigma + erosion_coeff) if (frag.sigma + erosion_coeff) > 0 else 1.0, \
-            const.lum_eff_type, const.lum_eff, const.mu, const.v_kill, frag.rk4_substep)
+        # Take a grain through the step with the solution of its motion
+        if frag.grain:
+            mass_loss_total, velocity_change, length_change, energy_step, electrons_step, tau, rho_atm \
+                = grainStep(dt, frag.K, frag.sigma, frag.m, frag.v, frag.length, const.h_init, \
+                const.zenith_angle, const.r_earth, frag.h_grav_drop_total, atm_table, dens_co, \
+                const.lum_eff_type, const.lum_eff, const.mu, const.m_kill, const.v_kill)
 
-        # Remember the substep for the next time step of the fragment, if this one was not shortened
-        if dt == const.dt:
-            frag.rk4_substep = rk4_substep
+        # Integrate the mass, the speed and the length of other fragments over the step together, with the air
+        #   density at the height of every stage, as the density changes by about 1% in a step of a fast
+        #   meteor, and add up the radiated energy and the ionization over the step, starting from the substep
+        #   which resolved the motion in the previous step
+        else:
+            mass_loss_total, velocity_change, length_change, energy_step, electrons_step, rk4_substep \
+                = ablationStepRK4Substep(dt, frag.K, frag.sigma + erosion_coeff, frag.m, frag.v, \
+                frag.length, const.h_init, const.zenith_angle, const.r_earth, frag.h_grav_drop_total, \
+                atm_table, dens_co, \
+                frag.sigma/(frag.sigma + erosion_coeff) if (frag.sigma + erosion_coeff) > 0 else 1.0, \
+                const.lum_eff_type, const.lum_eff, const.mu, const.v_kill, frag.rk4_substep)
+
+            # Remember the substep for the next time step of the fragment, if this one was not shortened
+            if dt == const.dt:
+                frag.rk4_substep = rk4_substep
 
         # Split the mass loss into erosion and ablation, which have the same form, so that a fragment which
         #   does not erode loses no mass to erosion
@@ -365,7 +375,7 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
         deceleration_total = velocity_change/dt
 
         # Compute g at given height
-        gv = G0/((1 + frag.h/const.r_earth)**2)
+        gv = G0/((1 + frag.h/const.r_earth)*(1 + frag.h/const.r_earth))
 
         # Compute the local zenith angle of the straight path, at the distance of the point on the path
         #   from the centre of the Earth without the drop
@@ -390,12 +400,12 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
         frag.h_grav_drop_total += frag.v_grav_drop*sin_z*dt
 
         # Add the length gained from gravity along the path in this step
-        length_change += 0.5*gv*cos_z*dt**2
+        length_change += 0.5*gv*cos_z*dt*dt
 
         # Update the velocity
         frag.vv -= av*dt
         frag.vh -= ah*dt
-        frag.v = math.sqrt(frag.vh**2 + frag.vv**2)
+        frag.v = math.sqrt(frag.vh*frag.vh + frag.vv*frag.vv)
 
         # Only allow the meteoroid to go down, and stop the ablation if it stars going up
         if frag.vv > 0:
@@ -412,13 +422,16 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
         frag.m = m_new
 
         # Compute the height taking the curvature of the Earth and the gravity drop into account
-        frag.h = heightCurvature(const.h_init, const.zenith_angle, frag.length, const.r_earth)
+        frag.h = math.sqrt((const.h_init + const.r_earth)*(const.h_init + const.r_earth) \
+            - 2*frag.length*math.cos(const.zenith_angle)*(const.h_init + const.r_earth) \
+            + frag.length*frag.length) - const.r_earth
         frag.h -= frag.h_grav_drop_total
 
         # Take the luminous efficiency in the middle of the step, used to weight the efficiencies of the
         #   fragments in the output
-        tau = luminousEfficiency(const.lum_eff_type, const.lum_eff, (v_start + frag.v)/2, \
-            (m_start + frag.m)/2)
+        if not frag.grain:
+            tau = luminousEfficiency(const.lum_eff_type, const.lum_eff, (v_start + frag.v)/2, \
+                (m_start + frag.m)/2)
 
         # Compute the luminosity for one grain/fragment, from the ablated mass and the deceleration by the
         #   air, as the energy radiated over the step (from its substeps) divided by the step
@@ -443,7 +456,7 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
         tau_total += tau*frag.lum
 
         # Compute aerodynamic loading on the grain (always assume Gamma = 1.0)
-        dyn_press = 1.0*rho_atm*frag.v**2
+        dyn_press = 1.0*rho_atm*frag.v*frag.v
         frag.dyn_press = dyn_press
 
         # Keep track of the parameters of the main fragment
@@ -789,9 +802,10 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
     Note:
         const.dt is fixed for every fragment, including grains. If a fragment passes a height at which it
-        changes, the step is taken in parts which end at these heights (see splitTimeStep). A small grain
+        changes, the step is taken in parts which end at these heights (see splitTimeStep). A small fragment
         deep in the atmosphere whose mass or speed changes within a fraction of a step is integrated in
-        substeps (see ablationStepRK4).
+        substeps (see ablationStepRK4). The grains take the same steps, but from the solution of their motion
+        (see grainStep).
     """
 
     # Take the atmosphere density table once, not for every fragment

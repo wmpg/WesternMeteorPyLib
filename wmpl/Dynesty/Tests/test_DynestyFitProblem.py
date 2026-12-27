@@ -159,7 +159,7 @@ def testDifferentConstantsAreNamed(qtApp, tmp_path):
     gui = runManualFit(str(tmp_path), FRAGMENTED)
     problem = problemOfTheGUI(gui)
 
-    for name, value in (('dt', 0.005), ('v_kill', 12345.0), ('P_0m', 1000.0), ('shape_change_coeff', 0.5)):
+    for name, value in (('dt', 0.005), ('v_kill', 56789.0), ('P_0m', 1000.0), ('shape_change_coeff', 0.5)):
 
         const = copyConstants(gui.const)
         setattr(const, name, value)

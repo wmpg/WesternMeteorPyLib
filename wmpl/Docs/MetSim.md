@@ -16,6 +16,7 @@ time step, or before you change the simulation.
 - [The equations](#the-equations)
 - [Gravity](#gravity)
 - [Stepping through time](#stepping-through-time)
+- [The motion of the grains](#the-motion-of-the-grains)
 - [Erosion into grains](#erosion-into-grains)
 - [Fragmentation entries](#fragmentation-entries)
 - [Checks against an exact solution](#checks-against-an-exact-solution)
@@ -221,9 +222,11 @@ up, and `atm_table_log10_rho`) in the constants.
 
 ## Stepping through time
 
-The equations cannot be solved on paper, so the simulation takes them in steps of `dt`. In each step, the
-mass, the speed and the length of a fragment are advanced **together** with the 4th order Runge-Kutta
-method (`ablationStepRK4()` in `MetSimErosionCyTools.pyx`):
+The equations of a fragment which erodes or changes its shape cannot be solved on paper, so the simulation
+takes them in steps of `dt`. In each step, the mass, the speed and the length of the main fragment and of the
+fragments are advanced **together** with the 4th order Runge-Kutta method (`ablationStepRK4()` in
+`MetSimErosionCyTools.pyx`). The grains take the same steps, but from the solution of their motion (see
+[The motion of the grains](#the-motion-of-the-grains)):
 
 1. Take the rates of change at the start of the step.
 2. Use them to estimate the state half a step later, and take the rates there. Do it twice.
@@ -237,7 +240,7 @@ At each of the four stages, the air density is taken at the height where the fra
 stage. This matters: a fast meteor descends by 50-150 m in one step, and the air density changes by 1-2 %
 over that distance, so the density at the start of the step is not good enough.
 
-A small grain deep in the atmosphere can lose most of its mass or speed within a fraction of a step. A step
+A small fragment deep in the atmosphere can lose most of its mass or speed within a fraction of a step. A step
 which would change the mass or the speed by more than 30 % is split into two halves, and again if needed,
 until every piece resolves the motion, and the pieces get longer again once it does. Larger fragments are
 never split, as they change by much less than that in a step.
@@ -259,25 +262,81 @@ The loop which takes every fragment through a step is written in Cython (`ablate
 `MetSimErosionCyTools.pyx`, called by `ablateAll()` in `MetSimErosion.py`), and the fragments are a Cython
 class with typed fields, so that a step of a fragment runs without Python objects. The rare events, the
 erosion into grains, the disruption, the fragmentation entries, the end of a fragment and the wake, are the
-Python functions of `MetSimErosion.py`. The loop computes in the same order and with the same functions of
-the C library as the Python loop it replaced, so it gives the same results to the last bit. It runs 1.6-5.6
-times faster on 24 saved fits (3.7 times in total), most on meteors which erode into many grains. On the
-fast meteors of the Dynesty example it is 1.6 times faster (median of 41 runs), as the Runge-Kutta steps,
-which were already in Cython, take most of the time there.
+Python functions of `MetSimErosion.py`. The tests run the same loop in Python
+(`wmpl/MetSim/Tests/MetSimErosionReference.py`) and check that it gives the same results to the last bit. The
+loop in Cython runs 1.6-5.6 times faster on 24 saved fits (3.7 times in total).
 
 ![Speed of the loop in Cython](figures/MetSim_cython_speedup.png)
 
 The substeps are also chosen so that few are wasted. Each fragment remembers the last substep which resolved
 its motion and starts the next step from it, instead of from the full step. After a resolved substep, the
 next one is twice as long only if the last one changed the mass and the speed by at most half of the 30 %
-limit, as a substep which changed them by more would fail when doubled. Before, 43 % of the Runge-Kutta
-steps of the Dynesty runs were such failed tries. The powers in the Runge-Kutta steps are also computed with
-the real `pow()` of C, which Cython compiled to the slower complex `pow()` before. Together, this makes the
-Dynesty runs 1.9 times faster (median of 41 runs) and the 24 saved fits 1.3 times faster in total, and
-changes their light curves by at most 0.01 mag and their lengths by at most 0.3 m. The figure shows the
-largest change of every case against the loop before, where a change of 1e-14 mag or 1e-7 m is none.
+limit, as a substep which changed them by more would fail when doubled. This made the Dynesty runs 1.9 times
+faster (median of 41 runs) and the 24 saved fits 1.3 times faster in total, and changed their light curves by
+at most 0.01 mag and their lengths by at most 0.3 m. The figure shows the largest change of every case against
+the loop before, where a change of 1e-14 mag or 1e-7 m is none.
 
 ![Speed and change of the results of the substeps](figures/MetSim_rk4_substeps.png)
+
+## The motion of the grains
+
+A simulation has one main fragment, a few fragments and thousands of grains, so 97-99 % of all steps are steps
+of grains. A grain is much simpler than the other fragments: it does not erode, does not break up and keeps its
+shape. The equations of such a body have a solution. Dividing the mass loss by the drag gives the mass from the
+speed alone,
+
+```
+m = m0*exp(sigma/2*(v^2 - v0^2))
+```
+
+which means that only the speed has to be followed. The light does not have to be integrated either, as it is the
+part `tau` of the kinetic energy which the grain lost. The speed follows from the mass of the air the grain swept
+up. Its full formula has exponential integrals, which are slow to compute and overflow for fast grains which
+ablate easily, so MetSim takes its series in one step (`grainStepC()` in `MetSimErosionCyTools.pyx`):
+
+```
+e = K*m^(-1/3)*rho_atm*v*dt                 (part of the speed lost at the initial deceleration)
+s = sigma*v^2/6
+v_new = v*(1 - e + (1 - s)*e^2 + (-1 + 3*s - 4/3*s^2)*e^3 + (1 - 6*s + 43/6*s^2 - 2*s^3)*e^4)
+```
+
+The length is the integral of the same series over the step. The air density is taken once, at the height in the
+middle of the step, instead of four times. The series is used while a grain loses at most 10 % of its speed and
+20 % of its size (the cube root of the mass). A step in which it would lose more is taken in parts, until the mass
+is below `m_kill` or the speed below `v_kill`, and the light is taken only until then. `tau` and `beta` are
+taken at the mean square of the speed, or averaged over the step if the grain changes a lot in it. They are
+interpolated from a table, which is made from the same functions which the other fragments use.
+
+Everything else is as before. The grains are still fragments in the same loop, with the same releases, gravity,
+wake, ionization and light curves of the fragmentation entries, and nothing has to be chosen or set. The main
+fragment and the other fragments are still integrated, as they erode, change their shape and break up, and there
+are few of them. The idea to use the closed form of the ablation of a single body comes from Eloy Pena-Asensio's
+pull request #259, a simulation built on the alpha-beta solution.
+
+![Light curve of Winchcombe, its change, and the speed](figures/MetSim_grain_solution.png)
+
+The figure shows the simulated light curve of the Winchcombe fireball, and how much it changes with the solution
+instead of the integration (blue). This is at most 0.00004 mag, and much less than the error of the 5 ms step
+itself, which is the change to a step of 0.2 ms (grey). Changes below 1e-7 mag are not shown. The table compares
+saved fits at a step of 5 ms with the integration at 0.2 ms, in frames of 1/30 s within 3 mag of the peak. The
+light error is the median and the largest one, and the time is the one of a simulation on one core.
+
+| Fit | Light error, integrated (mag) | Light error, solution (mag) | Time, integrated (ms) | Time, solution (ms) | Faster |
+|---|---|---|---|---|---|
+| Winchcombe | 0.0003 / 0.013 | 0.0003 / 0.013 | 437 | 83 | 5.3x |
+| Golden | 0.0001 / 0.002 | 0.0001 / 0.003 | 292 | 53 | 5.5x |
+| Kosice (example) | 0.0002 / 0.003 | 0.0002 / 0.003 | 887 | 216 | 4.1x |
+| CAMO meteor | 0.0003 / 0.004 | 0.0003 / 0.004 | 237 | 43 | 5.5x |
+| 2022 WJ1 | 0.0001 / 0.011 | 0.0001 / 0.010 | 222 | 64 | 3.5x |
+| Alberta | 0.0008 / 0.007 | 0.0008 / 0.007 | 57 | 15 | 3.8x |
+
+The length of the leading fragment changes by less than 0.02 m in these fits. In 120 simulations with random
+parameters, from faint meteors to fireballs of 10 tonnes, the light changes by 0.00003 mag at the median. It
+changes by up to 0.012 mag for fine dust deep in the atmosphere, where the integration was less accurate than
+the solution. One call of the likelihood of the nested sampling of a faint meteor is 4.7 times faster, and the
+logarithm of the likelihood changes by less than 0.1 close to the best fit. The gain depends on how many grains
+there are: it was 1.1-7.3 times in 14 more saved fits (3 times at the median), with the same accuracy. A
+simulation without grains is as fast as before.
 
 ## Erosion into grains
 
@@ -442,9 +501,9 @@ lag stops (at 75 % of the path the two steps agree to 0.3 m).
 
 The substeps also matter for short flares from fragmentation entries. Dust released deep in the atmosphere
 burns up within a fraction of a step, and a step which does not resolve it loses 13-15 % of the light of the
-flares of the 2022 WJ1 and the Ontario 2022 fireballs at their time step. With the substeps, the light in the
-flares is the same as with a 10 times smaller step, and their peaks are 0.3-0.4 mag brighter than with the
-steps taken separately. The peak magnitude of a flare shorter than a step still depends on the
+flares of the 2022 WJ1 and the Ontario 2022 fireballs at their time step. With the step taken in parts, the
+light in the flares is the same as with a 10 times smaller step, and their peaks are 0.3-0.4 mag brighter than
+with the steps taken separately. The peak magnitude of a flare shorter than a step still depends on the
 step, as the light of a step is its average over the step, but the light in the flare does not.
 
 ![Two old fits, before and after, each at its own time step and a 10 times smaller one](figures/MetSim_fit_examples.png)
