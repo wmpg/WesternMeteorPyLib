@@ -61,8 +61,8 @@ from wmpl.Utils.PlotOrbits import plotOrbits
 from wmpl.Utils.PlotCelestial import CelestialPlot
 from wmpl.Utils.PlotMap import GroundMap
 from wmpl.Utils.TrajConversions import EARTH, G, ecef2ENU, enu2ECEF, ecef2LatLonAlt, geo2Cartesian, \
-    geo2Cartesian_vect, cartesian2Geo, altAz2RADec_vect, raDec2AltAz, raDec2AltAz_vect, raDec2ECI, \
-    eci2RaDec, jd2Date, datetime2JD, derotatedRadiantAltAz
+    geo2Cartesian_vect, cartesian2Geo, altAz2RADec_vect, altAz2ENU, raDec2AltAz, raDec2AltAz_vect, \
+    raDec2ECI, eci2RaDec, jd2Date, datetime2JD, derotatedRadiantAltAz
 from wmpl.Utils.PyDomainParallelizer import parallelComputeGenerator
 
 
@@ -209,6 +209,11 @@ class ObservedPoints(object):
 
         # True if the measurements were already raised to the refraction of the meteor at its distance
         self.meteor_refraction_applied = False
+
+        # Error of the astrometric calibration at the meteor, (offset, tilt) in radians, or None if not known.
+        #   The offset is common to all points, the tilt is the change from the middle of the track to its
+        #   ends, both 1 sigma along one direction on the sky
+        self.calib_error = None
 
         ######################################################################################################
 
@@ -537,6 +542,67 @@ class ObservedPoints(object):
 
 
 
+    def calibrationShift(self, errors):
+        """ Compute how an error of the astrometric calibration moves the lines of sight, all together by an
+            offset and by a change along the track.
+
+        Arguments:
+            errors: [ndarray] 2x2 array of the errors (radians). The first row is the offset at the middle of
+                the track, the second one the change from the middle to the end of the track, both across and
+                along the track.
+
+        Return:
+            [ndarray] Shifts of the unit vectors of the lines of sight in the horizontal frame of the station
+                (east, north, up), one row per point.
+        """
+
+        directions = np.column_stack(altAz2ENU(self.azim_data, self.elev_data))
+
+        # Take the direction of the track at its middle, or any direction if all points are at the same place
+        middle = vectNorm(np.mean(directions, axis=0))
+        along = directions[-1] - directions[0]
+        if vectMag(along) < 1e-9:
+            along = np.cross(middle, np.eye(3)[np.argmin(np.abs(middle))])
+        along = vectNorm(along - np.dot(along, middle)*middle)
+        normal = np.cross(middle, along)
+
+        # Compute the position along the track, from -1 at one end to 1 at the other
+        angles = np.arctan2(np.dot(directions, along), np.dot(directions, middle))
+        half_length = max(np.ptp(angles)/2, 1e-9)
+        position = (angles - (np.max(angles) + np.min(angles))/2)/half_length
+
+        # Move the points across the track by the normal, and along the track by turning them around it
+        across_shift, along_shift = (errors[0] + np.outer(position, errors[1])).T
+
+        return across_shift[:, None]*normal + along_shift[:, None]*np.cross(normal, directions)
+
+
+
+    def shiftDirections(self, shifts):
+        """ Move the lines of sight and compute their coordinates again. The measurements become azimuths and
+            elevations (meastype 2).
+
+        Arguments:
+            shifts: [ndarray] Shifts of the unit vectors of the lines of sight in the horizontal frame of the
+                station (east, north, up), one row per point.
+        """
+
+        # Move the directions
+        east, north, up = (np.column_stack(altAz2ENU(self.azim_data, self.elev_data)) + shifts).T
+        self.azim_data = np.arctan2(east, north)%(2*np.pi)
+        self.elev_data = np.arctan2(up, np.hypot(east, north))
+
+        self.meas1 = np.copy(self.azim_data)
+        self.meas2 = np.copy(self.elev_data)
+        self.radec_jd = None
+
+        # Compute the coordinates which depend on the directions
+        self.calcEquatorial()
+        self.calcECI()
+        self.plane_N = self.planeFit()
+
+
+
     def planeFit(self):
         """ Fits a plane through station position and observed points, by SVD of the lines of sight. """
 
@@ -556,6 +622,35 @@ class ObservedPoints(object):
         N = vectNorm(N)
 
         return N
+
+
+
+def calibrationErrorFromArcsec(offset, tilt=None):
+    """ Convert the error of the astrometric calibration given by the astrometry software to the one of
+        ObservedPoints.calib_error.
+
+    Arguments:
+        offset: [float] Error common to all points of the meteor at the middle of the track (arcsec), 1 sigma
+            along one direction on the sky. It may be a string.
+
+    Keyword arguments:
+        tilt: [float] Change of the error from the middle to the ends of the track (arcsec). None by default,
+            which is no change.
+
+    Return:
+        [tuple] The offset and the tilt (radians). None if they are not both finite numbers of at least 0, or
+            if they are both 0.
+    """
+
+    try:
+        errors = [float(offset), 0.0 if (tilt is None) else float(tilt)]
+    except (TypeError, ValueError):
+        return None
+
+    if (not np.all(np.isfinite(errors))) or (min(errors) < 0.0) or (max(errors) == 0.0):
+        return None
+
+    return tuple([float(np.radians(error/3600)) for error in errors])
 
 
 
@@ -2891,8 +2986,9 @@ def calcCovMatrices(mc_traj_list, nominal_bound=False):
     def _timingWeights(traj_list):
         """ Weights of the runs by their timing residuals, relative to the lowest one. """
 
-        # Extract timing residuals
-        timing_res_list = np.array([traj.timing_res for traj in traj_list])
+        # Extract timing residuals, without the errors of the calibration if the run has them
+        timing_res_list = np.array([traj.timing_res if (getattr(traj, 'mc_timing_res', None) is None) \
+            else traj.mc_timing_res for traj in traj_list])
 
         # Make sure the timing residual is not 0
         timing_res_list[timing_res_list == 0] = 1e-10
@@ -3060,13 +3156,22 @@ def sampledVelocityBound(traj, rng):
 
 
 
-def trajNoiseGenerator(traj, noise_sigma):
+def trajNoiseGenerator(traj, noise_sigma, geometric_uncert=False):
     """ Given a base trajectory object and the observation uncertainty, this generator will generate
         new trajectory objects with noise-added observations.
+
+        If the error of the astrometric calibration of any station is known (ObservedPoints.calib_error), it
+        is drawn for every trajectory as well, with an offset and a tilt in two directions per station. The
+        draws are given in traj_mc.mc_calib_errors, and _MCTrajSolve() applies them.
     
     Arguments:
         traj: [Trajectory] Trajectory instance.
         noise_sigma: [float] Standard deviations of noise to add to the data.
+
+    Keyword arguments:
+        geometric_uncert: [bool] If True, the runs are kept whatever their timing residuals, see
+            checkMCTrajectories(). Otherwise the errors of the calibration are only applied to the runs which
+            that function keeps. False by default.
 
     Yields:
         [counter, traj_mc, traj.observations]:
@@ -3077,6 +3182,14 @@ def trajNoiseGenerator(traj, noise_sigma):
 
 
     counter = 0
+
+    # Draw the errors of the calibration with a random number generator of their own, seeded by the state of
+    #   the global one, so the noise of the points is the same as without them
+    calib_errors = [getattr(obs, 'calib_error', None) for obs in traj.observations]
+    calib_rng = None
+    if any([calib_error is not None for calib_error in calib_errors]):
+        rng_state = np.random.get_state()
+        calib_rng = np.random.default_rng(np.append(rng_state[1], rng_state[2]))
 
     # Do mc_runs Monte Carlo runs
     while True:
@@ -3156,6 +3269,9 @@ def trajNoiseGenerator(traj, noise_sigma):
             traj_mc.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', \
                 False)
 
+            # Keep the error of the calibration
+            traj_mc.observations[-1].calib_error = getattr(obs, 'calib_error', None)
+
             
         # Do not show plots or perform additional optimizations
         traj_mc.verbose = False
@@ -3165,6 +3281,15 @@ def trajNoiseGenerator(traj, noise_sigma):
 
         # Estimate the timing only if it was estimated in the original solution
         traj_mc.estimate_timing_vel = traj.estimate_timing_vel
+
+        # Draw the errors of the calibration, which move all points of a station together
+        if calib_rng is not None:
+            traj_mc.mc_calib_errors = [None if (calib_error is None) \
+                else np.reshape(calib_error, (2, 1))*calib_rng.standard_normal((2, 2)) \
+                for calib_error in calib_errors]
+
+            # Take the timing residuals above which the run is rejected anyway, if there is such a limit
+            traj_mc.mc_timing_limit = None if geometric_uncert else traj.timing_res
 
         # Return the modified trajectory object
         yield [counter, traj_mc, traj.observations]
@@ -3213,9 +3338,11 @@ def checkMCTrajectories(mc_results, timing_res=np.inf, geometric_uncert=False, n
     # Reject those solutions for which LoS angle minimization failed
     mc_results = [mc_traj for mc_traj in mc_results if mc_traj.los_mini_status == True]
 
-    # Count the runs below the escape velocity among the ones with an orbit
+    # Count the runs below the escape velocity among the ones with an orbit, with the errors of the
+    #   calibration if the runs have them
     if counts is not None:
-        orbit_runs = [mc_traj for mc_traj in mc_results if getattr(mc_traj, 'orbit', None) is not None]
+        count_runs = [getattr(mc_traj, 'calib_run', None) or mc_traj for mc_traj in mc_results]
+        orbit_runs = [mc_traj for mc_traj in count_runs if getattr(mc_traj, 'orbit', None) is not None]
         counts['runs'] += len(orbit_runs)
 
         if sample_rng is None:
@@ -3246,6 +3373,11 @@ def _MCTrajSolve(params):
     """ Internal function. Does a Monte Carlo run of the given trajectory object. Used as a function for
         parallelization. 
 
+        If the errors of the calibration were drawn (traj.mc_calib_errors), a run which is kept is also solved
+        with them on top of the same noise, and this second solution is stored in traj.calib_run. The first
+        one decides if the run is kept and which run is the best, so a run is not rejected for a larger
+        common error of its stations. The second one gives the uncertainties.
+
     Arguments:
         params: [list]
             - i: [int] Number of MC run to be printed out.
@@ -3268,9 +3400,74 @@ def _MCTrajSolve(params):
     traj.timing_res = None
     traj.timing_minimization_successful = False
 
+    # Copy the run before it is solved, if the errors of the calibration were drawn
+    traj_calib = None
+    if getattr(traj, 'mc_calib_errors', None) is not None:
+        traj_calib, observations_calib = copy.deepcopy(traj), copy.deepcopy(observations)
+        del traj.mc_calib_errors, traj.mc_timing_limit
+
     traj.run(_mc_run=True, _orig_obs=observations)
 
+    # Solve the run with the errors of the calibration, unless it will be rejected
+    if (traj_calib is not None) and traj.los_mini_status and ((traj_calib.mc_timing_limit is None) \
+        or ((traj.timing_res is not None) and (traj.timing_res <= traj_calib.mc_timing_limit))):
+
+        for obs, obs_noise, errors in zip(observations_calib, traj_calib.observations, \
+            traj_calib.mc_calib_errors):
+
+            # Take the times of this run, as other runs may have changed the ones of the shared observations
+            obs.time_data = np.copy(obs_noise.time_data)
+            obs.updateJulianDates(traj_calib.jdt_ref)
+
+            # The lengths are computed on the observations with no noise, so they are moved as well
+            if errors is not None:
+                shifts = obs.calibrationShift(errors)
+                obs.shiftDirections(shifts)
+                obs_noise.shiftDirections(shifts)
+
+        traj_calib.run(_mc_run=True, _orig_obs=observations_calib)
+        traj_calib.mc_timing_res = traj.timing_res
+        traj.calib_run = traj_calib
+
     return traj
+
+
+
+def calibrationErrorRuns(mc_results, traj, nominal_bound=False):
+    """ Take the Monte Carlo runs with the errors of the astrometric calibration of the stations, which give
+        the uncertainties if the error of any station is known.
+
+    Arguments:
+        mc_results: [list] Trajectory objects of the Monte Carlo runs with the noise of the points only, which
+            may include the original one.
+        traj: [Trajectory object] Original solution.
+
+    Keyword arguments:
+        nominal_bound: [bool] The nominal solution is bound to the Earth, so the runs below the escape
+            velocity are kept. False by default.
+
+    Return:
+        [list] Trajectory objects of the runs with the errors of the calibration, and the original one if it
+            was given. The given list if there are no such runs.
+    """
+
+    calib_runs = [mc_traj.calib_run for mc_traj in mc_results \
+        if getattr(mc_traj, 'calib_run', None) is not None]
+    if not calib_runs:
+        return mc_results
+
+    # Detach the runs, so they are not saved with the best run
+    for mc_traj in mc_results:
+        if hasattr(mc_traj, 'calib_run'):
+            del mc_traj.calib_run
+
+    # Keep the runs with a solution, whatever their timing residuals
+    calib_runs = checkMCTrajectories(calib_runs, geometric_uncert=True, nominal_bound=nominal_bound)
+    if len(calib_runs) < 2:
+        log.warning('Not enough good Monte Carlo runs with the errors of the calibration, they are not used!')
+        return mc_results
+
+    return calib_runs + [mc_traj for mc_traj in mc_results if mc_traj is traj]
 
 
 
@@ -3375,6 +3572,10 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         The uncertainty is taken as the standard deviation of angular measurements. Each point is sampled
         mc_pick_multiplier times using a symmetric 2D Gaussian kernel.
 
+        If the error of the astrometric calibration of any station is known (ObservedPoints.calib_error), the
+        uncertainties also have the common error of all points of a station. The solution is the same as
+        without it.
+
     Arguments:
         traj: [Trajectory object] initial trajectory on which Monte Carlo runs will be performed
 
@@ -3414,7 +3615,7 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
 
 
     # Init the trajectory noise generator
-    traj_generator = trajNoiseGenerator(traj, noise_sigma)
+    traj_generator = trajNoiseGenerator(traj, noise_sigma, geometric_uncert=geometric_uncert)
 
     # Keep the runs below the escape velocity if the nominal solution is bound to the Earth
     nominal_bound = (traj.orbit is not None) and traj.orbit.isBound()
@@ -3443,6 +3644,7 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         # Run the MC solutions
         geometric_uncert = True
         results_check_kwagrs["geometric_uncert"] = geometric_uncert
+        traj_generator = trajNoiseGenerator(traj, noise_sigma, geometric_uncert=geometric_uncert)
         mc_counts.update(runs=0, bound=0, bound_no_pre_atm=0)
         mc_results = parallelComputeGenerator(traj_generator, _MCTrajSolve, checkMCTrajectories, mc_runs, \
             results_check_kwagrs=results_check_kwagrs, n_proc=mc_cores, max_runs=max_runs, \
@@ -3481,6 +3683,9 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     # Keep the formal LoS covariance from the measured lines of sight rather than a noisy MC draw
     traj_best.los_covariance = getattr(traj, 'los_covariance', None)
     traj_best.los_frame = getattr(traj, 'los_frame', None)
+
+    # Take the uncertainties from the runs with the errors of the calibration, if they are known
+    mc_results = calibrationErrorRuns(mc_results, traj, nominal_bound=nominal_bound)
 
     # Attach Monte Carlo drag uncertainties and re-evaluate the pre-atmospheric velocity gate
     pre_atm_revoked = False
@@ -7287,6 +7492,9 @@ class Trajectory(object):
         self.observations[-1].refraction_scale = getattr(obs, 'refraction_scale', None)
         self.observations[-1].meteor_refraction_applied = getattr(obs, 'meteor_refraction_applied', False)
 
+        # Keep the error of the astrometric calibration
+        self.observations[-1].calib_error = getattr(obs, 'calib_error', None)
+
 
 
     def calcAllResiduals(self, state_vect, radiant_eci, observations):
@@ -9064,6 +9272,20 @@ class Trajectory(object):
                 out_str += "{:>14s}: {:.6f} s\n".format(str(stat_id), t_diff)
 
         out_str += "\n"
+
+        # Write out the errors of the astrometric calibration which are in the uncertainties
+        calib_errors = [getattr(obs, 'calib_error', None) for obs in self.observations]
+        if (uncertainties is not None) and any([error is not None for error in calib_errors]):
+
+            out_str += "Astrometric calibration errors in the uncertainties (1 sigma along one direction):\n"
+            for obs, calib_error in zip(self.observations, calib_errors):
+                if calib_error is None:
+                    out_str += "{:>14s}: not known\n".format(str(obs.station_id))
+                else:
+                    out_str += "{:>14s}: offset {:.1f} arcsec, change to the ends of the track {:.1f} " \
+                        "arcsec\n".format(str(obs.station_id), *(3600*np.degrees(calib_error)))
+
+            out_str += "\n"
 
         if self.orbit is not None:
             out_str += "Reference point on the trajectory (epoch of the state vector, radiant and orbit):\n"

@@ -786,6 +786,21 @@ altAz2RADec_vect = np.vectorize(altAz2RADec, excluded=['lat', 'lon'])
 
 
 
+def altAz2ENU(azim, elev):
+    """ Convert azimuth and altitude to a unit vector in the ENU coordinates (East, North, Up).
+
+    Arguments:
+        azim: [float or ndarray] Azimuth (+east of due north) in radians.
+        elev: [float or ndarray] Elevation above horizon in radians.
+
+    Return:
+        (x, y, z): [tuple of floats or ndarrays] East, north and up component of the unit vector.
+    """
+
+    return np.cos(elev)*np.sin(azim), np.cos(elev)*np.cos(azim), np.sin(elev)
+
+
+
 def raDec2AltAz(ra, dec, jd, lat, lon):
     """ Convert right ascension and declination to azimuth (+east of sue north) and altitude. 
 
