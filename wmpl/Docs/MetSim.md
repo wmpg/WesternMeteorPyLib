@@ -219,8 +219,9 @@ The length of the leading fragment changes by less than 0.02 m in these fits. In
 parameters, from faint meteors to fireballs of 10 tonnes, the light changes by 0.00003 mag at the median. It
 changes by up to 0.012 mag for fine dust deep in the atmosphere, where the integration was less accurate than
 the solution. One call of the likelihood of the nested sampling of a faint meteor is 4.7 times faster, and the
-logarithm of the likelihood changes by less than 0.1 close to the best fit. A simulation without grains is as
-fast as before.
+logarithm of the likelihood changes by less than 0.1 close to the best fit. The gain depends on how many grains
+there are: it was 1.1-7.3 times in 14 more saved fits (3 times at the median), with the same accuracy. A
+simulation without grains is as fast as before.
 
 ## Erosion into grains
 
