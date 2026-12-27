@@ -13,6 +13,7 @@ one and what is inside it.
 - [Loading a pickle in Python](#loading-a-pickle-in-python)
 - [How the line is fitted to the lines of sight](#how-the-line-is-fitted-to-the-lines-of-sight)
 - [Drag-coupled timing and initial velocity estimation](#drag-coupled-timing-and-initial-velocity-estimation)
+- [The deceleration as two parameters](#the-deceleration-as-two-parameters)
 - [How the solver takes gravity into account](#how-the-solver-takes-gravity-into-account)
 
 ---
@@ -241,6 +242,45 @@ python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --dragfit auto
   `full_drag_fit`), and tighter shower `V_g` dispersion on 8 of 11 showers (`mean MAD ratio = 0.944`).
 
 
+
+## The deceleration as two parameters
+
+The report of every trajectory has the parameters `a1` (m) and `a2` (1/s) of the Jacchia (1955) equation, and the
+pickle has them in `traj.jacchia_fit`. With them and the initial velocity you can compute the velocity at any
+time during the meteor:
+
+```
+v(t) = v_init - a1*a2*exp(a2*t)
+```
+
+`t` is the time in the table of the points in the report. For the velocity at the end, use the largest one. In
+Python:
+
+```python
+from wmpl.Trajectory.Trajectory import jacchiaVelocityFunc
+
+t_end = max([np.max(obs.time_data[obs.ignore_list == 0]) for obs in traj.observations if not obs.ignore_station])
+v_end = jacchiaVelocityFunc(t_end, traj.jacchia_fit[0], traj.jacchia_fit[1], traj.v_init)
+```
+
+If the meteor does not slow down, both parameters are zero.
+
+The parameters describe the velocity of the [drag fit](#drag-coupled-timing-and-initial-velocity-estimation).
+The velocity at the end is the same as in the drag fit, and before it is as close as the equation allows. For
+3509 GMN meteors, the largest difference along the track is under 0.4 km/s for 68 % of them and under 1.0 km/s
+for 95 %. For a fireball which slows down very strongly it can be a few km/s in the middle of the track, as an
+exponential function cannot follow a deceleration which gets weaker again. Use the drag fit in
+`traj.drag_timing_fit` (`time_grid` and `vel_grid`) if you need the exact velocity there.
+
+![Velocity from a1 and a2](figures/Trajectory_jacchia_velocity.png)
+
+*Left: the velocity of the asteroid 2022 WJ1 from the drag fit, and from `a1` and `a2`. Right: the velocity at
+the end of 3509 GMN meteors from `a1` and `a2` against the one of the drag fit. Before, `a1` and `a2` were fitted
+to the measured lag, where the noise of the last points often made the deceleration much too strong (16 values
+under -20 km/s are not shown).*
+
+Without the drag fit (the legacy solver), the parameters are fitted to the lag of all stations. The parameters of
+the single stations are always fitted to the lag of the station.
 
 ## How the solver takes gravity into account
 

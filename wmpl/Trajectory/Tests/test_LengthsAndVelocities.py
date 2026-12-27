@@ -9,13 +9,12 @@ from __future__ import print_function, division, absolute_import
 import tempfile
 
 import numpy as np
-import scipy.optimize
 
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-from wmpl.Trajectory.Trajectory import jacchiaLagFunc
+from wmpl.Trajectory.Trajectory import fitJacchiaLagPoints
 from wmpl.Utils.DragFit import DragFit, plotDragFit
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_DURATION, STRAIGHT_N_POINTS, \
     STRAIGHT_V_INIT, observeStraightMeteor
@@ -117,10 +116,9 @@ def testIgnoredPicksAreNotFittedForTheStation():
 
         obs = traj.observations[0]
         used = obs.ignore_list == 0
-        jacchia_fit, _ = scipy.optimize.curve_fit(jacchiaLagFunc, obs.time_data[used], obs.lag[used], \
-            p0=np.zeros(2))
+        jacchia_fit = fitJacchiaLagPoints(obs.time_data[used], obs.lag[used])
 
-        assert np.allclose(obs.jacchia_fit, np.abs(jacchia_fit), rtol=1e-9, atol=1e-12)
+        assert np.allclose(obs.jacchia_fit, jacchia_fit, rtol=1e-9, atol=1e-12)
 
 
 
