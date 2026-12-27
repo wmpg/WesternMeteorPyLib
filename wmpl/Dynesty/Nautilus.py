@@ -48,6 +48,15 @@ SIMULATION_TIMEOUT = 20
 # Number of live points
 N_LIVE = 2000
 
+# Smallest improvement of the neural networks for which their training goes on. The default of nautilus is 0,
+#   which takes several times longer and gives only slightly smaller regions
+NETWORK_TOLERANCE = 1e-4
+
+# Number of simulations which every process runs before nautilus takes the results, and the smallest number of
+#   all processes together, which is the default of nautilus
+SIMULATIONS_PER_PROCESS = 25
+MIN_BATCH_SIZE = 100
+
 # Time between the reports of the progress of a run (s)
 PROGRESS_INTERVAL = 5.0
 
@@ -331,6 +340,30 @@ def protectCheckpoint(sampler, nautilus_file):
 
 
 
+def simulationBatchSize(pool, n_live):
+    """ Compute how many simulations are run before nautilus takes the results. All processes wait while the
+        results are saved and new samples are drawn, so every process needs several simulations.
+
+    Arguments:
+        pool: [int or object] Number of processes, or an MPI pool. None for one process.
+        n_live: [int] Number of live points.
+
+    Return:
+        [int] Number of simulations, a multiple of the number of processes. It is not larger than the number
+            of live points if there are fewer processes than that, as the regions are updated after so many
+            simulations.
+    """
+
+    n_processes = pool if isinstance(pool, int) else getattr(pool, 'size', 1)
+    n_processes = max(n_processes, 1)
+
+    # Round the smallest number up, so that no process is without work at the end of a batch
+    per_process = max(SIMULATIONS_PER_PROCESS, int(np.ceil(MIN_BATCH_SIZE/n_processes)))
+
+    return n_processes*max(min(per_process, n_live//n_processes), 1)
+
+
+
 def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_values, pool=None, n_live=None, \
     seed=None):
     """ Make the nautilus sampler, which continues the run if the checkpoint exists.
@@ -404,7 +437,8 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
 
     sampler = nautilus.Sampler(prior, log_likelihood, n_dim=len(flags_dict), \
         prior_kwargs={'bounds': bounds, 'flags_dict': flags_dict}, likelihood_kwargs=likelihood_kwargs, \
-        pool=pool, seed=seed, filepath=nautilus_file, resume=True, n_live=n_live)
+        pool=pool, seed=seed, filepath=nautilus_file, resume=True, n_live=n_live, \
+        n_batch=simulationBatchSize(pool, n_live), neural_network_kwargs={'tol': NETWORK_TOLERANCE})
 
     return sampler, uniform_normal_priors
 

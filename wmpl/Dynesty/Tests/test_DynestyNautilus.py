@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -677,6 +678,68 @@ def testLivePointsOfTheRun(tmp_path, capsys):
     assert capsys.readouterr().out == ""
     assert Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=500)[0].n_live == 300
     assert "300 live points, not 500" in capsys.readouterr().out
+
+
+
+def testSimulationBatchSize():
+    """ Check that every process gets enough simulations, but that there are not more than the live points. """
+
+    # Nautilus itself uses 100 simulations
+    for pool in (None, 1, 4):
+        assert Nautilus.simulationBatchSize(pool, 2000) == 100
+
+    # The number is a multiple of the number of processes
+    assert Nautilus.simulationBatchSize(3, 2000) == 102
+    assert Nautilus.simulationBatchSize(12, 2000) == 300
+    assert Nautilus.simulationBatchSize(96, 2000) == 1920
+    assert Nautilus.simulationBatchSize(48, 400) == 384
+
+    # Every process gets a simulation even if there are fewer live points than processes
+    assert Nautilus.simulationBatchSize(500, 400) == 500
+
+    # The size of an MPI pool is one of its attributes
+    assert Nautilus.simulationBatchSize(SimpleNamespace(size=12), 2000) == 300
+
+
+
+def testRunContinuesWithOtherSettings(tmp_path):
+    """ Check that a run made with the settings of nautilus itself can be finished with the ones of WMPL, and
+        that its results are right.
+    """
+
+    nautilus = pytest.importorskip('nautilus')
+
+    nautilus_file = str(tmp_path/'event_nautilus.h5')
+    makeSampler = nautilus.Sampler
+
+    def defaultSampler(*args, **kwargs):
+        """ Make a sampler with the settings of nautilus. """
+
+        del kwargs['n_batch'], kwargs['neural_network_kwargs']
+
+        return makeSampler(*args, **kwargs)
+
+
+    with patch.object(Nautilus, 'logLikelihoodDynesty', gaussianLogLikelihood):
+
+        # Stop the run while it still searches for the regions of high likelihood
+        with patch.object(nautilus, 'Sampler', defaultSampler):
+            sampler, _ = Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {}, n_live=500, \
+                seed=1)
+            sampler.run(n_like_max=1500)
+
+        assert not sampler.explored
+        assert sampler.neural_network_kwargs == {}
+
+        sampler, _ = Nautilus.makeNautilusSampler(nautilus_file, None, BOUNDS, FLAGS, {})
+        assert sampler.n_like == 1500
+        assert sampler.neural_network_kwargs == {'tol': Nautilus.NETWORK_TOLERANCE}
+
+        results = Nautilus.runNautilus(nautilus_file, None, BOUNDS, FLAGS, {}, verbose=False)
+
+    weights = results.importance_weights()
+    assert np.allclose(weights.dot(results.samples), [1800, -5.2], rtol=0, atol=[3.0, 0.003])
+    assert np.isclose(results.logz[-1], np.log(2*np.pi*50*0.05/(2000*2)), rtol=0, atol=0.05)
 
 
 
