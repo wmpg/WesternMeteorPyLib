@@ -22,7 +22,7 @@ and what the options are for.
   close encounters and impacts, Monte Carlo clones, radiation forces, and chaos indicators.
 - [The MetSim ablation model](MetSim.md) — what the erosion simulation computes, gravity, stepping through
   time, erosion into grains, the fragmentation entries, checks against an exact solution, old fits run again,
-  and how to choose the time step.
+  how to choose the time step, and simulating a fitted meteor on Mars or another planet.
 - [Fitting a meteor by hand with the MetSim GUI](MetSimGUI.md) — the options, the formats of the light curve
   and USG/CNEOS input files, the saved files, and how to go on from a manual fit to the uncertainties.
 - [DynestyMetSim](../Dynesty/README.md) — nested-sampling fits of the erosion ablation model to a
@@ -33,7 +33,8 @@ and what the options are for.
   meteoroid orbital classes of Borovička et al. (2005), the Atira/Aten/Apollo/Amor/Arjuna classes,
   and the Tancredi scheme for asteroids in cometary orbits.
 - [Entry speed at another planet](PlanetEncounter.md) — how fast a meteoroid on a known orbit would enter the
-  atmosphere of Venus, the Earth or Mars.
+  atmosphere of Venus, the Earth or Mars. The meteor there is simulated with
+  [PlanetMeteor](MetSim.md#simulating-a-meteor-on-another-planet).
 - [Choosing a D-criterion threshold](DThresholds.md) — the other half of a stream search, and why
   the traditional threshold is too permissive to use.
 

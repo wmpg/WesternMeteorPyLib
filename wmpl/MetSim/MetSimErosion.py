@@ -92,6 +92,9 @@ class Constants(object):
         # Gravity at the surface (m/s^2), to be changed with the radius and the atmosphere for another planet
         self.g0 = G0
 
+        # Name of the planet if the meteor is simulated on another one (see PlanetMeteor), None for the Earth
+        self.planet = None
+
         self.total_fragments = 0
 
         ### ###
@@ -480,6 +483,10 @@ def loadedConstantsRelativeToGround(const, const_json, traj):
     Return:
         const: [Constants object] Constants relative to the ground.
     """
+
+    # Keep the constants of a simulation on another planet, to which the rotation of the Earth is not added
+    if getattr(const, 'planet', None) is not None:
+        return const
 
     v_rotation = earthRotationSpeed(traj)
 
