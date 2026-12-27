@@ -72,7 +72,7 @@ All functions can also be imported from `DynestyMetSim.py`.
     * *Note:* Running on Windows is possible but discouraged, as the process may hang or freeze during long simulations.
 * **Hardware:** These simulations are computationally intensive.
     * With nautilus, synthetic faint meteors with one erosion fragment took a bit more than an hour on one core if they were easy to fit, and 7 hours or more if not. More cores make it faster.
-    * Simulations of fireballs with many fragments are slower. Fit only some of the parameters first (`--fit_params`).
+    * Simulations of fireballs with many fragments are slower. Fit only some of the parameters first (`--fit_params`). With 9 parameters and 13 fragmentation entries, a fit with nautilus took 3 hours on 7 cores.
     * With dynesty: typically **1 to 2 days** on 96 cores per meteor, and up to **6 days** for bright fireballs or bad data.
 
 ## installation--setup
@@ -352,6 +352,17 @@ The range of nautilus for the erosion model is from 12 meteors, half of which ne
 
 Both samplers give the same parameters and evidence within the scatter between runs. Compared with an independent calculation, the uncertainties of the parameters were within 8% for nautilus and within 20% for dynesty.
 
+* Two settings of nautilus are changed, because it often takes more time to find the next region than to run the simulations. The search uses four small neural networks, so at most four cores work during that time:
+  * The training of the networks ends when it improves them by less than 0.0001, and not only when there is no improvement at all. A region is then found 2 to 4 times faster. The regions are slightly larger, so 3 to 12% more simulations are needed.
+  * Every core runs 25 simulations before nautilus takes the results, as all cores wait while it saves them and draws new samples. There are at least 100 simulations in a batch, and not more than live points.
+
+  An Orionid with 11 parameters took 45 minutes instead of 68 on 12 cores. The fit of the Winchcombe fireball did not become faster (3 hours for 9 parameters on 7 cores), because one simulation with its 13 fragmentation entries takes about 0.2 s and almost all of the time is spent on them. The results are the same with both settings:
+
+  ![Winchcombe with both settings](../Docs/figures/Dynesty_nautilus_settings.png)
+
+  *The lag of Cardiff is not used. The points at which the light curve and the lag deviate from the model are the same with both settings.*
+
+  A run which was started by an older version can be resumed, and goes on with these settings.
 * The checkpoint is the file ending with `_nautilus.h5`, and the priors of the run are saved next to it in a `.priors.json` file, and which data is fitted in a `.ground_frame` file. Keep the three files together.
 * The run can only be resumed or plotted with the same priors. If the `.prior` file was changed the event is skipped, and the changed parameters are named. This is also checked for new dynesty runs, but not for the ones made before their priors were saved.
 * The parameters with a normal prior (`norm`) are sampled uniformly within 8 sigma of their means, and the prior is put into the weights of the samples. The meaning of the prior is the same. This matters if the data only limit such a parameter in combination with others, e.g. the speed and the heights of the fragments of a fireball which only has a light curve.
@@ -555,6 +566,12 @@ A fireball with many fragmentation entries has too many parameters to fit all of
 The noise of the lag and the light curve is always fitted. The priors are saved in the output folder as a `.prior` and an `.extraprior` file with the name of the JSON file. To change the ranges, edit copies of them and use them with `--prior` and `--extraprior`.
 
 At the start the manual fit is compared with the observations. If a light curve was loaded into the GUI from a separate file, the same file has to be given with `--lc`. There is a warning if the light curves are different. An event is skipped if there is no light curve brighter than magnitude +8 at all, also if only the lag is fitted. Meteors which go up again after their lowest point cannot be fitted.
+
+A simulated fireball shows how well the parameters can be recovered. It was made with 13 fragmentation entries, and has the same points as the observations of the Winchcombe fireball, with a noise of about 0.12 mag and 95 m. Nine parameters were fitted with nautilus, and the others were fixed to their true values:
+
+![Fit of a simulated fireball](../Docs/figures/Dynesty_simulated_fireball.png)
+
+*All nine true values are inside the 95% ranges. The initial mass is known to 3%, but the ablation coefficient above 66 km only to a factor of about 10, as little mass is lost there.*
 
 ### The Wake
 The CAMO narrow-field cameras resolve the wake, the light of the grains which fall behind the leading fragment. Its shape shows how fast the meteoroid erodes and how fast the grains ablate, which the light curve and the lag alone often do not tell apart.
