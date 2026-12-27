@@ -22,9 +22,7 @@ import pytest
 import matplotlib
 matplotlib.use('Agg')
 
-from wmpl.Trajectory.CorrelateIngest import plateparScalars
-from wmpl.Trajectory.Tests.SyntheticTrajectory import DragMeteor, STATIONS, correlatorObservation, \
-    observeMeteor
+from wmpl.Trajectory.Tests.SyntheticTrajectory import DragMeteor, STATIONS, observeMeteor
 from wmpl.Trajectory.Trajectory import Trajectory, _MCTrajSolve, calcCovMatrices, \
     calibrationErrorFromArcsec, calibrationErrorRuns, checkMCTrajectories, trajNoiseGenerator
 from wmpl.Utils.Math import angleBetweenVectors, vectNorm
@@ -340,21 +338,6 @@ def testCovarianceWeightsAreWithoutTheCalibrationError():
         run.mc_timing_res = 1.0
     _, cov_noise = calcCovMatrices(runs, nominal_bound=True)
     assert np.allclose(cov_noise, cov_equal)
-
-
-
-def testTheCorrelatorTakesTheErrorOfThePlatepar():
-    """ Check that the correlator takes the error which RMS writes into the recalibrated platepar of the FF
-        file, also through the entries of the platepar kept in the database of the observations.
-    """
-
-    platepar = {'calib_error_offset_arcsec': 28.5, 'calib_error_tilt_arcsec': 4.6, \
-        'calib_star_rms_arcsec': 60.0, 'star_list': [[1, 2]]}
-    obs, _, _ = correlatorObservation(**plateparScalars(platepar))
-    assert np.allclose(obs.calib_error, (28.5*ARCSEC, 4.6*ARCSEC))
-
-    obs, _, _ = correlatorObservation()
-    assert obs.calib_error is None
 
 
 

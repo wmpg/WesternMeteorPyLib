@@ -4,8 +4,6 @@
 
 from __future__ import print_function, division, absolute_import
 
-from types import SimpleNamespace
-
 import numpy as np
 import scipy.integrate
 
@@ -13,8 +11,8 @@ from wmpl.Trajectory.Trajectory import Trajectory
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
 from wmpl.Utils.Math import vectMag
 from wmpl.Utils.Physics import earthRotationVelocity
-from wmpl.Utils.TrajConversions import EARTH, G, altAz2RADec, altAz2RADec_vect, cartesian2Geo, \
-    datetime2JD, eci2RaDec, geo2Cartesian, jd2Date, raDec2AltAz_vect, raDec2ECI
+from wmpl.Utils.TrajConversions import EARTH, G, altAz2RADec, cartesian2Geo, eci2RaDec, geo2Cartesian, \
+    raDec2AltAz_vect, raDec2ECI
 
 
 # Reference Julian date of the meteor
@@ -484,45 +482,6 @@ def observeStraightMeteor(noise=1e-4, seed=1, duration=STRAIGHT_DURATION, v_init
             np.radians(s_lon), ele, station_id=station_id)
 
     return traj, begin, radiant_eci
-
-
-
-def correlatorObservation(radec_per_point=True, **platepar_entries):
-    """ Make the observation of the noise-free straight meteor from station A as the trajectory correlator
-        does, from R.A./Dec. computed at the time of each point, as RMS does.
-
-    Keyword arguments:
-        radec_per_point: [bool] Passed to TrajectoryCorrelator. True by default.
-        **platepar_entries: [dict] Additional entries of the recalibrated platepar.
-
-    Return:
-        (obs, azim, elev):
-            - obs: [ObservedPoints] Observation made by the correlator.
-            - azim: [ndarray] True azimuths of the points, +E of due N (rad).
-            - elev: [ndarray] True elevations of the points (rad).
-    """
-
-    from wmpl.Trajectory.CorrelateEngine import TrajectoryConstraints, TrajectoryCorrelator
-
-    times, points, _, _ = straightMeteorPoints()
-    station_id, s_lat, s_lon, ele = STRAIGHT_STATIONS[0]
-
-    # Compute the R.A./Dec. at the time of each point, from the reference time as the correlator reads it
-    reference_dt = jd2Date(STRAIGHT_JDT_REF, dt_obj=True)
-    jds = datetime2JD(reference_dt) + times/86400.0
-    azim, elev = stationAzimAlt(points, jds, s_lat, s_lon, ele)
-    ra, dec = altAz2RADec_vect(azim, elev, jds, np.radians(s_lat), np.radians(s_lon))
-
-    # Make the meteor and the platepar the correlator takes
-    data = [SimpleNamespace(ra=np.degrees(r), dec=np.degrees(d), time_rel=t, mag=0.0) \
-        for r, d, t in zip(ra, dec, times)]
-    met = SimpleNamespace(reference_dt=reference_dt, data=data, fov_beg=None, fov_end=None, ff_name=None)
-    pp = SimpleNamespace(lat=s_lat, lon=s_lon, elev=ele, station_code=station_id, **platepar_entries)
-
-    correlator = TrajectoryCorrelator(None, TrajectoryConstraints(), 0.4, data_in_j2000=False, \
-        radec_per_point=radec_per_point)
-
-    return correlator.initObservationsObject(met, pp), azim, elev
 
 
 

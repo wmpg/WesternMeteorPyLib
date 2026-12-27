@@ -17,8 +17,7 @@ import numpy as np
 from wmpl.Trajectory.CorrelateDB import getTrajVersion
 from wmpl.Trajectory.GeocentricCorrelate import LONG_PASS_MARGIN, LONG_PASS_MAX_GAP, boundToEarth, \
     isLongPass, loadTriedCandidates, observationSpan, queuedObjects, saveTriedCandidates, spansClose
-from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajectory, \
-    calibrationErrorFromArcsec, moveStateVector
+from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajectory, moveStateVector
 from wmpl.Utils.Earth import greatCircleDistance
 from wmpl.Utils.Math import vectNorm, vectMag, angleBetweenVectors, vectorFromPointDirectionAndAngle, \
     findClosestPoints, generateDatetimeBins, meanAngle, angleBetweenSphericalCoords
@@ -907,11 +906,6 @@ class TrajectoryCorrelator(object):
             np.radians(pp.lon), pp.elev, meastype=1, station_id=pp.station_code, magnitudes=mag_data, \
             ignore_list=ignore_list, fov_beg=met.fov_beg, fov_end=met.fov_end, comment=comment, \
             radec_jd=radec_jd)
-
-        # Take the error of the astrometric calibration at the meteor from the recalibrated platepar, if it is
-        #   given
-        obs.calib_error = calibrationErrorFromArcsec(getattr(pp, 'calib_error_offset_arcsec', None), \
-            getattr(pp, 'calib_error_tilt_arcsec', None))
 
         # We seem to have two variables for observation id - need to tidy up this!
         obs.id = met.id if hasattr(met, 'id') else None

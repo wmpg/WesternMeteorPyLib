@@ -178,9 +178,8 @@ with two numbers, both in arcsec and 1 sigma along one direction on the sky:
   `calib_error_tilt_arcsec` in the header. RMS computes them from the residuals of the calibration stars near
   the meteor and from the uncertainty of the fitted plate. The offset is usually 20 to 90 arcsec for a 4 mm
   lens on a 720p camera and 5 to 20 arcsec for a 6 or 8 mm lens. The files of older versions of RMS do not
-  have them: apply the astrometry again with the new version.
-- **The correlator.** RMS writes the same numbers in the recalibrated plate of the FF file with the meteor in
-  `platepars_all_recalibrated.json`, and the correlator takes them from there.
+  have them: apply the astrometry again with the new version. A plate which was fitted before June 2024 has to
+  be fitted again on its stars first, as the new version reads its pointing wrong by a few tenths of a degree.
 - **The command line.** `--caliberr OFFSET TILT` of `wmpl.Formats.ECSV` gives the error for the stations whose
   file does not have it. The tilt can be left out.
 - **Python.** Set `obs.calib_error = calibrationErrorFromArcsec(30.0, 6.0)` (from
@@ -201,7 +200,7 @@ track, drawn from the given error. The first solution decides if the run is kept
 the trajectory and the orbit are the same with and without the error, and a run is not thrown away because its
 stations agree less with each other. The second solution gives the uncertainties, the confidence intervals,
 the covariance matrices and the fraction of the runs below the escape velocity. The Monte Carlo runs take
-about twice as long with `--uncertgeom` and in the correlator, and about 1.4 times as long otherwise.
+about twice as long with `--uncertgeom`, and about 1.4 times as long otherwise.
 
 The report has the errors which were used:
 
@@ -251,7 +250,9 @@ it is the other way around. The uncertainties become larger by these factors:
   calibration counts there too. In rare cases this changes the orbit.
 - The weights of the stations do not depend on the error, so a station with a bad calibration has the same
   weight as the others.
-- The solver of [objects bound to the Earth](GeocentricTrajectory.md) and the Gural solver do not use it.
+- The correlator does not use it, as its Monte Carlo stage would take twice as long and the uncertainties of
+  most of its meteors would hardly change (first row of the table). The solver of
+  [objects bound to the Earth](GeocentricTrajectory.md) and the Gural solver do not use it either.
 
 
 
