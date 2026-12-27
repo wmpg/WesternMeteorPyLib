@@ -265,6 +265,10 @@ coefficient `K(L)` jointly with free station clock offsets. Unlike the legacy pa
 (`drag_fit_timing=False`), this handles non-overlapping stations and unobserved gaps smoothly and runs more
 than 2x faster in bulk correlation.
 
+With 3 or more used stations, the solver also computes the clock offsets which the stations would need without
+the limit of `--maxtoffset`. If one of them is beyond the limit and a fit with a wider limit confirms it by more
+than 10%, the station without which the times of the others agree best is ignored.
+
 ### Choosing `drag_initial_velocity_method`
 
 On short, faint meteors observed at high altitudes where air density is tiny, fitting a completely free initial
