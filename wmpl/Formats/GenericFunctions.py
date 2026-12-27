@@ -295,6 +295,9 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
             # Take the refraction scale the file gives, if any (see Trajectory.meteor_refraction)
             traj.observations[-1].refraction_scale = getattr(meteor, 'refraction_scale', None)
 
+            # Take the error of the astrometric calibration the file gives, if any
+            traj.observations[-1].calib_error = getattr(meteor, 'calib_error', None)
+
         elif solver.lower().startswith('gural'):
 
             ra_data = meteor.ra_data

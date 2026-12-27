@@ -12,6 +12,7 @@ one and what is inside it.
 - [Time scale](#time-scale)
 - [Loading a pickle in Python](#loading-a-pickle-in-python)
 - [How the line is fitted to the lines of sight](#how-the-line-is-fitted-to-the-lines-of-sight)
+- [Error of the astrometric calibration in the uncertainties](#error-of-the-astrometric-calibration-in-the-uncertainties)
 - [Drag-coupled timing and initial velocity estimation](#drag-coupled-timing-and-initial-velocity-estimation)
 - [How the solver takes gravity into account](#how-the-solver-takes-gravity-into-account)
 
@@ -41,6 +42,7 @@ Run any of them with `--help` for the full list of options. The ones that matter
 | `-v`, `--vinitht` | Estimate the initial velocity as the average above this height, in km. |
 | `--disableairrot` | Keep the air at rest when computing the drop across the path (see [The drop](#the-drop)). |
 | `--losfit` | Line-of-sight cost function: `huber` (default, signed angles with soft-L1 seed + Huber loss), `least_squares`, or `angles` (legacy Nelder-Mead sum of absolute angles). |
+| `--caliberr` | Error of the astrometric calibration (arcsec) for the stations whose file does not give it, e.g. `--caliberr 30 6`. Only in `ECSV`, see [below](#error-of-the-astrometric-calibration-in-the-uncertainties). |
 | `-l`, `--plotallspatial` | Save the full set of diagnostic plots. |
 | `-w`, `--walk` | Find the input files of the event in the given folder and all its subfolders, and solve them together as one event. Each event still needs its own run. Available in `ECSV`, `RMSJSON` and `Fripon`, not in `CAMS` or `Met`. `ECSV` skips folders whose name contains `REJECT`. |
 
@@ -115,7 +117,8 @@ inflating the residual scale, Stage 1 runs with a smooth-L1 (`soft_l1`, 1 arcsec
 refits with a Huber loss scaled to `1.345 * MAD` (Huber 1964). A per-station Huber M-estimator sandwich
 covariance gives the formal 1-sigma radiant and cross-track position uncertainties from the scatter of the
 lines of sight (`traj.losFormalUncertainty()`, printed in the text report; note that systematic station
-calibration offsets are not captured by formal scatter alone).
+calibration offsets are not captured by formal scatter alone, see
+[Error of the astrometric calibration in the uncertainties](#error-of-the-astrometric-calibration-in-the-uncertainties)).
 
 Benchmarking across 345 real fireballs (1,377 held-out station evaluations across 264 multi-station events)
 shows zero new failures, a 3.9x speedup without Monte Carlo, and better out-of-sample prediction of held-out
@@ -151,6 +154,104 @@ correction is applied once to each station: each observation remembers it (`mete
 the rebuilt observations, the Monte Carlo runs and a saved trajectory solved again are not corrected twice,
 while a station added later and the observations of a pickle from an older version of WMPL are corrected.
 `meteor_refraction=False` turns it off. The `angles` fit and the Gural solver do not apply it.
+
+
+
+## Error of the astrometric calibration in the uncertainties
+
+The Monte Carlo runs add random noise to every point, with the scatter of the residuals of its station. This
+is right for the errors which are different in every point, such as the noise of the centroids. But an error
+of the astrometric calibration (the plate) moves all points of a station together. For example, if the plate
+is off by 30 arcsec in the part of the image where the meteor is, all points are off by 30 arcsec, which is
+15 m at 100 km. The residuals do not show it, as the line moves with the points, and more points do not make it
+smaller. So without it the uncertainties are too small, mostly the ones of the position.
+
+If the error of the calibration of a station is known, the solver adds it to the uncertainties. It is given
+with two numbers, both in arcsec and 1 sigma along one direction on the sky:
+
+- **offset** - the error common to all points, at the middle of the track;
+- **tilt** - the change of the error from the middle to either end of the track.
+
+### Where it comes from
+
+- **ECSV files.** SkyFit2 and `ApplyAstrometryECSV` in RMS write `calib_error_offset_arcsec` and
+  `calib_error_tilt_arcsec` in the header. RMS computes them from the residuals of the calibration stars near
+  the meteor and from the uncertainty of the fitted plate. The offset is usually 20 to 90 arcsec for a 4 mm
+  lens on a 720p camera and 5 to 20 arcsec for a 6 or 8 mm lens. The files of older versions of RMS do not
+  have them: apply the astrometry again with the new version.
+- **The correlator.** RMS writes the same numbers in the recalibrated plate of the FF file with the meteor in
+  `platepars_all_recalibrated.json`, and the correlator takes them from there.
+- **The command line.** `--caliberr OFFSET TILT` of `wmpl.Formats.ECSV` gives the error for the stations whose
+  file does not have it. The tilt can be left out.
+- **Python.** Set `obs.calib_error = calibrationErrorFromArcsec(30.0, 6.0)` (from
+  `wmpl.Trajectory.Trajectory`) for every `obs` in `traj.observations` before `traj.run()`.
+
+```
+python -m wmpl.Formats.ECSV /path/to/event/*.ecsv --caliberr 30 6
+```
+
+A station without the error is solved as before, with the noise of the points only. If no station has it,
+nothing changes and the results are the same to the last digit.
+
+### What it does
+
+Every Monte Carlo run is solved twice. The first time it only has the noise of the points, as before. The
+second time all points of every station are also moved by a random offset and tilt, across and along the
+track, drawn from the given error. The first solution decides if the run is kept and which run is the best, so
+the trajectory and the orbit are the same with and without the error, and a run is not thrown away because its
+stations agree less with each other. The second solution gives the uncertainties, the confidence intervals,
+the covariance matrices and the fraction of the runs below the escape velocity. The Monte Carlo runs take
+about twice as long with `--uncertgeom` and in the correlator, and about 1.4 times as long otherwise.
+
+The report has the errors which were used:
+
+```
+Astrometric calibration errors in the uncertainties (1 sigma along one direction):
+        US0001: offset 28.5 arcsec, change to the ends of the track 4.6 arcsec
+        US0002: not known
+```
+
+### How much it changes
+
+The figure shows how often the true value is inside the 68% and the 95% interval, for 106 to 107 random
+synthetic meteors for each number of stations. Their stations have 30 arcsec of noise per point, and random
+calibration errors with a sigma of 30 arcsec (offset) and 10 arcsec (tilt). The intervals should have the
+truth in 68% and 95% of the cases (dashed lines). The position is the one of the line across itself, at the
+beginning of the meteor.
+
+![How often the truth is inside the intervals, without and with the calibration error](figures/Trajectory_calibration_error.png)
+
+| 95% interval, truth inside | Radiant | Position | Speed |
+| :--- | :--- | :--- | :--- |
+| 2 stations, noise only -> with the calibration error | 92% -> 98% | 50% -> 94% | 90% -> 94% |
+| 3 stations | 93% -> 98% | 60% -> 94% | 90% -> 95% |
+| 5 stations | 90% -> 99% | 69% -> 96% | 91% -> 95% |
+
+More stations help little, as every station has its own error and there are only a few of them. If the error
+is given but the stations have none, the intervals are too wide (the 68% interval of the position then has the
+truth in 99-100% of the cases), so do not give an error which is larger than the real one.
+
+How much the uncertainties grow depends on the number of points and on their noise. In short and faint meteors
+the noise of the points is larger than the error of the calibration, and in long meteors with many good points
+it is the other way around. The uncertainties become larger by these factors:
+
+| Meteors | Radiant | Position | Speed |
+| :--- | :--- | :--- | :--- |
+| 20 real meteors of 4 GMN cameras (4 mm lens, about 9 points per station, median over the meteors) | 1.04 | 1.2 | 1.01 |
+| Synthetic meteors of the figure, 2 stations (median) | 1.3 | 2.6 | 1.3 |
+| Synthetic fireball, 4.5 s and 110 points per station, 2 stations, 30 arcsec of noise | 2.5 | 5.5 | 1.7 |
+| The same with 15 arcsec of noise | 4.7 | 11 | 2.9 |
+
+### Limits
+
+- The error is only as good as what RMS knows from the stars. It does not have a move of the camera between
+  the image with the stars and the meteor, a wrong clock, and an error in the coordinates of the station.
+- The formal sigma of the line-of-sight fit in the report has only the scatter of the points.
+- The pre-atmospheric velocity correction is not applied if the drag is too uncertain, and the error of the
+  calibration counts there too. In rare cases this changes the orbit.
+- The weights of the stations do not depend on the error, so a station with a bad calibration has the same
+  weight as the others.
+- The solver of [objects bound to the Earth](GeocentricTrajectory.md) and the Gural solver do not use it.
 
 
 

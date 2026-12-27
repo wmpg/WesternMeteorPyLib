@@ -222,6 +222,12 @@ solutions. The folders are listed again in every pass, so new stations and night
 the correlator is running. The night is taken from the folder name, which is how the folders in the
 lookback window are found without opening them.
 
+If the plate of the FF file with the meteor has the error of its calibration (`calib_error_offset_arcsec` and
+`calib_error_tilt_arcsec`, written by the recalibration in RMS), the uncertainties of the Monte Carlo stage
+have it too, and this stage then takes about twice as long. Plates from older versions of RMS do not have it,
+and their trajectories are solved as before. See
+[Error of the astrometric calibration in the uncertainties](Trajectory.md#error-of-the-astrometric-calibration-in-the-uncertainties).
+
 ## Output
 
 Everything is written to `--outdir`, which is the data directory by default:

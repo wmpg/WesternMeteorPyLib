@@ -7,7 +7,7 @@ import datetime
 
 # Version of the solutions, set to the UTC time (YYYYMMDDHHMM) of every commit which changes the results of
 #   the trajectory solver or the correlator
-SOLVER_VERSION = 202612101600
+SOLVER_VERSION = 202612270408
 
 # Oldest version whose solutions a parent accepts from its children, raised only by a deliberate decision
 #   that older solutions are no longer good enough
