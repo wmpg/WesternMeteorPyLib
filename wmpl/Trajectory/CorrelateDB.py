@@ -25,6 +25,8 @@
 from __future__ import print_function, division, absolute_import
 
 import argparse
+import base64
+import collections
 import copy
 import datetime
 import hashlib
@@ -129,6 +131,30 @@ def splitObservationID(obs_id):
         return None, None
 
     return station_id, obs_jd
+
+
+
+def makePermanentID(obs_id, n_taken=0):
+    """ Make the permanent ID of a meteor from its first observation. It has the same form as the ID which
+        generateTrajectoryID() makes from a solution.
+
+    Arguments:
+        obs_id: [str] Observation ID, of the form which splitObservationID() can read.
+
+    Keyword arguments:
+        n_taken: [int] Number of IDs made from this observation which other meteors have. 0 by default.
+
+    Return:
+        [str] Trajectory ID in the YYYYMMDDHHMMSS_#hash format, with the mean time of the observation.
+    """
+
+    timestamp = obs_id.split('_')[1].split('.')[0].replace('-', "")
+
+    # Make an MD5 hash and only take the first 5 characters
+    hashable_string = "{:s}:{:d}".format(obs_id, n_taken) if n_taken else obs_id
+    hash_str = base64.urlsafe_b64encode(hashlib.md5(hashable_string.encode()).digest()).decode()[:5]
+
+    return timestamp + "_" + hash_str.replace("_", '2').replace("-", '3')
 
 
 
@@ -3481,6 +3507,335 @@ class TrajectoryIDDatabase(object):
         return counts
 
 
+
+    def assignPermanentID(self, solution, is_valid, replaced=None, removed=None):
+        """ Decide which permanent ID a solution gets, and record it in the tables of the trial. The tables
+            with the history of the present IDs do not change.
+
+            The solution keeps the ID of the one which it replaces. It also takes the ID of another solution
+            with its observations if that one is not valid any more, and if it uses the first observation of
+            the ID or has more than half of them. The ID with the earliest first observation stays, or the
+            older one if two IDs have the same, and the others are merged into it. If there is none, the ID is
+            made from the earliest observation. The result is the same if this is called again for the same
+            solution.
+
+        Arguments:
+            solution: [tuple] Trajectory ID, used observations and rejected observations of the solution.
+            is_valid: [function] Takes a trajectory ID and returns True if the solution is published now.
+
+        Keyword arguments:
+            replaced: [tuple] The same of the solution which it replaces. None by default.
+            removed: [tuple] The same of a duplicate which is removed, in which case the solution itself was
+                published before. None by default.
+
+        Return:
+            (perm_id, merged_ids):
+                - perm_id: [str] Permanent ID.
+                - merged_ids: [list] All permanent IDs which were merged into it so far.
+        """
+
+        with self.dbhandle:
+
+            # Let only one process at a time read and change the tables
+            self.dbhandle.execute('begin immediate')
+            self._createTrialTables()
+
+            # A solution which was published before the trial began keeps the ID it has
+            for old_solution in [replaced, removed, solution if removed else None]:
+                if (old_solution is not None) and (self._getTrialID(old_solution[0]) is None):
+                    self._assignTrialID(old_solution, is_valid, adopted=True)
+
+            perm_id = self._assignTrialID(solution, is_valid, replaced=replaced, removed=removed)
+            merged_ids = [rw[0] for rw in self.dbhandle.execute("select old_id from trial_links " \
+                "where new_id=? and kind='merged' order by old_id", (perm_id,))]
+
+        return perm_id, merged_ids
+
+
+
+    def _createTrialTables(self):
+        """ Create the tables of the trial of the permanent IDs, without committing them. """
+
+        # The permanent IDs, and the present ID of every solution with its permanent one, 1 in the adopted
+        #   column if it is from before the trial, and why it has to be looked at in the note
+        self.dbhandle.execute('CREATE TABLE IF NOT EXISTS trial_ids(' \
+            'perm_id VARCHAR PRIMARY KEY, first_obs_id VARCHAR) WITHOUT ROWID')
+        self.dbhandle.execute('CREATE TABLE IF NOT EXISTS trial_solutions(' \
+            'traj_id VARCHAR PRIMARY KEY, perm_id VARCHAR, adopted INTEGER, note VARCHAR, date VARCHAR)')
+        self.dbhandle.execute('CREATE INDEX IF NOT EXISTS trial_solutions_perm_id ON ' \
+            'trial_solutions(perm_id)')
+
+        # The last permanent ID of every observation, and the merged and split permanent IDs
+        self.dbhandle.execute('CREATE TABLE IF NOT EXISTS trial_observations(' \
+            'obs_id VARCHAR PRIMARY KEY, perm_id VARCHAR) WITHOUT ROWID')
+        self.dbhandle.execute('CREATE INDEX IF NOT EXISTS trial_observations_perm_id ON ' \
+            'trial_observations(perm_id)')
+        self.dbhandle.execute('CREATE TABLE IF NOT EXISTS trial_links(' \
+            'old_id VARCHAR, new_id VARCHAR, kind VARCHAR, date VARCHAR, ' \
+            'PRIMARY KEY(old_id, new_id)) WITHOUT ROWID')
+
+
+
+    def _getTrialID(self, traj_id):
+        """ Get the permanent ID of a solution.
+
+        Arguments:
+            traj_id: [str] Trajectory ID of the solution.
+
+        Return:
+            [str] Permanent ID, or None if it has none.
+        """
+
+        row = self.dbhandle.execute('select perm_id from trial_solutions where traj_id=?', \
+            (traj_id,)).fetchone()
+
+        return None if row is None else row[0]
+
+
+
+    def _assignTrialID(self, solution, is_valid, replaced=None, removed=None, adopted=False):
+        """ Assign and record the permanent ID of a solution without committing it.
+
+        Arguments:
+            solution: [tuple] Trajectory ID, used observations and rejected observations.
+            is_valid: [function] Takes a trajectory ID and returns True if the solution is published now.
+
+        Keyword arguments:
+            replaced: [tuple] Solution which it replaces, see assignPermanentID(). None by default.
+            removed: [tuple] Duplicate which is removed. None by default.
+            adopted: [bool] Make the trajectory ID a permanent one, for a solution which was published before
+                the trial began. False by default.
+
+        Return:
+            perm_id: [str] Permanent ID.
+        """
+
+        traj_id, obs_ids = solution[0], self._sortObservations(solution)
+        kept_perm_id, replaced_perm_id, removed_perm_id = [None if one_solution is None \
+            else self._getTrialID(one_solution[0]) for one_solution in (solution, replaced, removed)]
+        given_ids = [one_solution[0] for one_solution in (solution, replaced, removed) \
+            if one_solution is not None]
+
+        # Find the permanent IDs of the solutions and of the observations
+        own_perm_id = self._addTrialID(obs_ids, traj_id) if adopted else kept_perm_id
+        found_ids = set([own_perm_id, replaced_perm_id, removed_perm_id])
+        for obs_id in obs_ids:
+            found_ids.update(self.dbhandle.execute('select perm_id from trial_observations where obs_id=?', \
+                (obs_id,)).fetchone() or ())
+
+        # Find which of them the solution takes
+        taken_ids, other_ids, notes = [], [], []
+        replaced_obs_ids = self._sortObservations((None, replaced[1], None)) if replaced else []
+        if replaced_obs_ids and (not set(replaced_obs_ids).intersection(solution[1] or [])):
+            notes.append("uses no observation which {:s} used".format(replaced[0]))
+        for found_id in sorted(found_ids - set([None])):
+
+            first_obs_id = self.dbhandle.execute('select first_obs_id from trial_ids where perm_id=?', \
+                (found_id,)).fetchone()[0]
+            first_time = first_obs_id.split('_')[1].replace('-', "") if first_obs_id else found_id
+
+            # Of two IDs with the same first observation, the one from before the trial or the older one stays
+            has_adopted, first_row = self.dbhandle.execute('select ifnull(max(adopted), ?), ' \
+                'ifnull(min(rowid), 0) from trial_solutions where perm_id=?', \
+                (int(adopted), found_id)).fetchone()
+            order = (first_time, 1 - has_adopted, first_row, found_id)
+
+            # The observations of a duplicate can be recorded for the solution which is kept already
+            known_obs_ids = set(rw[0] for rw in self.dbhandle.execute( \
+                'select obs_id from trial_observations where perm_id=?', (found_id,)))
+            if found_id == removed_perm_id:
+                known_obs_ids.update(self._sortObservations(removed))
+
+            n_shared = len(known_obs_ids.intersection(obs_ids))
+            note = "has {:d} of the {:d} observations of {:s}".format(n_shared, len(known_obs_ids), found_id)
+            valid_ids = [rw[0] for rw in self.dbhandle.execute('select traj_id from trial_solutions ' \
+                'where perm_id=?', (found_id,)).fetchall() if (rw[0] not in given_ids) and is_valid(rw[0])]
+
+            if valid_ids:
+                other_ids.append(found_id)
+                notes.append("{:s}, which is still valid as {:s}".format(note, valid_ids[0]))
+            elif (found_id in (own_perm_id, replaced_perm_id)) or (first_obs_id in (solution[1] or [])):
+                taken_ids.append(order)
+            elif 2*n_shared > len(known_obs_ids):
+                taken_ids.append(order)
+                notes.append("{:s}, but does not use the first one".format(note))
+            else:
+                other_ids.append(found_id)
+
+        # Keep the earliest ID and merge the others into it, or make a new ID
+        date = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        changes = []
+        if taken_ids:
+            taken_ids = [order[-1] for order in sorted(taken_ids)]
+            perm_id = taken_ids[0]
+            for merged_id in taken_ids[1:]:
+                self._mergeTrialID(merged_id, perm_id, date)
+                changes.append("merged with {:s}".format(merged_id))
+        else:
+            perm_id = self._addTrialID(obs_ids, None if obs_ids else traj_id)
+            for other_id in other_ids:
+                self.dbhandle.execute('insert into trial_links values (?, ?, ?, ?)', \
+                    (other_id, perm_id, 'split', date))
+                changes.append("split from {:s}".format(other_id))
+
+        # A solution which is recorded already keeps its note
+        if kept_perm_id is None:
+            self.dbhandle.execute('insert into trial_solutions values (?, ?, ?, ?, ?)', \
+                (traj_id, perm_id, int(adopted), "; ".join(notes) or None, date))
+            changes += notes
+        else:
+            self.dbhandle.execute('update trial_solutions set perm_id=? where traj_id=?', (perm_id, traj_id))
+
+        self.dbhandle.executemany('insert or replace into trial_observations values (?, ?)', \
+            [(obs_id, perm_id) for obs_id in obs_ids])
+
+        if changes:
+            log.info("trial of the permanent IDs: {:s} gets {:s}; {:s}".format(traj_id, perm_id, \
+                "; ".join(changes)))
+
+        return perm_id
+
+
+
+    def _sortObservations(self, solution):
+        """ Get all observations of a solution in the order of their mean time.
+
+        Arguments:
+            solution: [tuple] Trajectory ID, used observations and rejected observations.
+
+        Return:
+            [list] Observation IDs, without the numbers which some old solutions have instead of them.
+        """
+
+        obs_ids = [obs_id for obs_id in set((solution[1] or []) + (solution[2] or [])) \
+            if isinstance(obs_id, str) and (splitObservationID(obs_id)[0] is not None)]
+
+        return sorted(obs_ids, key=lambda obs_id: (obs_id.split('_')[1], obs_id))
+
+
+
+    def _addTrialID(self, obs_ids, perm_id=None):
+        """ Add a new permanent ID which no other meteor has, without committing it.
+
+        Arguments:
+            obs_ids: [list] Observations of the meteor in the order of their time.
+
+        Keyword arguments:
+            perm_id: [str] ID to take if it is free. None by default, in which case it is made from the first
+                observation.
+
+        Return:
+            perm_id: [str] Permanent ID.
+        """
+
+        n_taken = 0
+        while (perm_id is None) or (self.dbhandle.execute('select 1 from trial_ids where perm_id=?', \
+            (perm_id,)).fetchone() is not None):
+            perm_id = makePermanentID(obs_ids[0], n_taken=n_taken)
+            n_taken += 1
+
+        self.dbhandle.execute('insert into trial_ids values (?, ?)', (perm_id, obs_ids[0] if obs_ids else ""))
+
+        return perm_id
+
+
+
+    def _mergeTrialID(self, merged_id, perm_id, date):
+        """ Merge a permanent ID into another one, with everything which leads to it, without committing it.
+
+        Arguments:
+            merged_id: [str] Permanent ID which is not used any more.
+            perm_id: [str] Permanent ID which stays.
+            date: [str] Date to record.
+        """
+
+        for table_name, column in [('trial_solutions', 'perm_id'), ('trial_observations', 'perm_id'), \
+            ('trial_links', 'old_id'), ('trial_links', 'new_id')]:
+            self.dbhandle.execute('update or replace {0} set {1}=? where {1}=?'.format(table_name, column), \
+                (perm_id, merged_id))
+
+        # Parts of one meteor which are joined again are not split any more
+        self.dbhandle.execute('delete from trial_links where old_id=new_id')
+        self.dbhandle.execute('insert into trial_links values (?, ?, ?, ?)', (merged_id, perm_id, 'merged', \
+            date))
+
+
+
+    def getTrialReport(self, traj_db_path):
+        """ Summarize the trial of the permanent IDs.
+
+        Arguments:
+            traj_db_path: [str] Path to the trajectory database, which is only read.
+
+        Return:
+            (counts, cases):
+                - counts: [list] A (name, count) tuple of every quantity. None if there was no trial.
+                - cases: [list] A (date, text) tuple of every merge, split and solution to look at.
+        """
+
+        if self.dbhandle.execute("select name from sqlite_master where name='trial_ids'").fetchone() is None:
+            return None, []
+
+        # Take the valid and the removed solutions in the order in which they were saved
+        rws = readTrajObservations(traj_db_path)
+        valid_ids = [rw[0] for rw in rws if rw[1]]
+        removed_ids = [rw[0] for rw in rws if not rw[1]]
+        solutions = dict((rw[0], rw[1:]) for rw in self.dbhandle.execute( \
+            'select traj_id, perm_id, adopted, note, date from trial_solutions'))
+
+        # The solutions which were saved after the first one of the trial, which can be removed, need an ID
+        trial_beg = next((i for i, rw in enumerate(rws) if (rw[0] in solutions) \
+            and (not solutions[rw[0]][1])), len(rws))
+        missing_ids = [rw[0] for rw in rws[trial_beg:] if rw[1] and (rw[0] not in solutions)]
+        cases = [("", "{:s} has no permanent ID".format(traj_id)) for traj_id in missing_ids]
+
+        # Find the permanent IDs with several valid solutions
+        perm_solutions = {}
+        for traj_id in valid_ids:
+            if traj_id in solutions:
+                perm_solutions.setdefault(solutions[traj_id][0], []).append(traj_id)
+        shared = [(perm_id, traj_ids) for perm_id, traj_ids in perm_solutions.items() if len(traj_ids) > 1]
+        cases += [("", "{:s} is shared by {:s}".format(perm_id, ", ".join(traj_ids))) \
+            for perm_id, traj_ids in shared]
+
+        # Find the permanent IDs which were not merged and have no valid solution any more
+        unused = dict((solutions[traj_id][0], traj_id) for traj_id in removed_ids \
+            if (traj_id in solutions) and (solutions[traj_id][0] not in perm_solutions))
+        cases += [("", "{:s} has no valid solution, the last one was {:s}".format(perm_id, traj_id)) \
+            for perm_id, traj_id in unused.items()]
+
+        # Find the permanent IDs which ended without a merge, as the new solution has too few observations
+        lost = [rw for rw in self.dbhandle.execute( \
+            'select l.date, l.old_id, o.perm_id, l.new_id, n.perm_id from links l ' \
+            'join trial_solutions o on o.traj_id=l.old_id ' \
+            'join trial_solutions n on n.traj_id=l.new_id where o.perm_id<>n.perm_id') \
+            if rw[2] not in perm_solutions]
+        cases += [(rw[0], "{:s} with {:s} was replaced by {:s} with {:s}".format(*rw[1:])) for rw in lost]
+
+        noted = [(rw[3], "{:s} gets {:s}; {:s}".format(traj_id, rw[0], rw[2])) \
+            for traj_id, rw in solutions.items() if rw[2]]
+        links = self.dbhandle.execute('select kind, date, old_id, new_id from trial_links').fetchall()
+        cases += sorted(noted + [(date, "{:s} -> {:s}  {:s}".format(old_id, new_id, kind)) \
+            for kind, date, old_id, new_id in links])
+
+        n_solutions = collections.Counter(rw[0] for rw in solutions.values())
+        counts = [("solutions with a permanent ID", len(solutions)), \
+            ("permanent IDs", len(n_solutions)), \
+            ("permanent IDs whose meteor had several IDs until now", \
+                sum(n > 1 for n in n_solutions.values())), \
+            ("merged permanent IDs", sum(link[0] == 'merged' for link in links)), \
+            ("split permanent IDs", len(set(link[3] for link in links if link[0] == 'split'))), \
+            ("solutions to look at", len(noted)), \
+            ("permanent IDs without a valid solution", len(unused)), \
+            ("permanent IDs lost when their solution was replaced", len(set(rw[2] for rw in lost))), \
+            ("permanent IDs shared by several valid solutions, should be 0", len(shared)), \
+            ("valid solutions since the trial began without a permanent ID, should be 0", len(missing_ids)), \
+            ("valid solutions from before the trial without a permanent ID", \
+                sum(bool(rw[1]) and (rw[0] not in solutions) for rw in rws[:trial_beg]))]
+
+        return counts, cases
+
+
 ##################################################################################
 # Dummy classes for use in the above, which cannot be imported from CorrelateRMS as this would create a
 #   circular reference
@@ -3563,7 +3918,7 @@ if __name__ == '__main__':
 
     arg_parser.add_argument('--database', type=str, default=None, help='Database to process: observations, trajectories, candidates or trajectory_ids.')
 
-    arg_parser.add_argument('--action', type=str, default=None, help='Action to take on the database: status, describe, purge, execute or copy. For trajectory_ids: status, fill or lookup.')
+    arg_parser.add_argument('--action', type=str, default=None, help='Action to take on the database: status, describe, purge, execute or copy. For trajectory_ids: status, fill, lookup or report.')
 
     arg_parser.add_argument('--stmt', type=str, default=None, help='SQL statement for the execute action, e.g. "select * from paired_obs".')
 
@@ -3766,10 +4121,13 @@ if __name__ == '__main__':
 
             # Do not create an empty database in a wrong folder
             traj_db_path = os.path.join(cml_args.dir_path, 'trajectories.db')
-            needed_path = traj_db_path if action == 'fill' else os.path.join(cml_args.dir_path, dbname)
-            if not os.path.isfile(needed_path):
-                log.error('{} does not exist'.format(needed_path))
-                sys.exit(1)
+            needed_paths = [traj_db_path] if action in ['fill', 'report'] else []
+            if action != 'fill':
+                needed_paths.append(os.path.join(cml_args.dir_path, dbname))
+            for needed_path in needed_paths:
+                if not os.path.isfile(needed_path):
+                    log.error('{} does not exist'.format(needed_path))
+                    sys.exit(1)
 
             iddb = TrajectoryIDDatabase(cml_args.dir_path, dbname)
             if action == 'fill':
@@ -3786,6 +4144,14 @@ if __name__ == '__main__':
                         else "none, the solution was removed and not replaced"))
                     for old_id, new_id, kind, date in links:
                         print("{} -> {}  {:8s}  {}".format(old_id, new_id, kind, date))
+            if action == 'report':
+                counts, cases = iddb.getTrialReport(traj_db_path)
+                if counts is None:
+                    print("There was no trial of the permanent IDs, see --trialids of CorrelateRMS")
+                for name, count in counts or []:
+                    print("{:>10d} {}".format(count, name))
+                for date, text in cases:
+                    print("{:19s}  {}".format(date, text))
             iddb.closeIDDatabase()
 
         else:
