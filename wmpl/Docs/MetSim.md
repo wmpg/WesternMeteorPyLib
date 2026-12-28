@@ -96,9 +96,17 @@ python -m wmpl.MetSim.PlanetMeteor fit.json --trajectory trajectory.pickle --atm
 ```
 
 `fit.json` is the fit saved by the MetSim GUI or by the Dynesty fit, and `mars.csv` is the density profile of
-the atmosphere (see below). To try it on the example in the repository, use the two files in
-`wmpl/MetSim/examples/20100228_222447_Kosice/`. The script prints what it does and saves two files next to the
-fit, or in `--output_dir`:
+the atmosphere ([see below](#the-density-profile)). To try it on the example files, run this in the folder of the
+repository:
+
+```
+python -m wmpl.MetSim.PlanetMeteor \
+    wmpl/MetSim/examples/20100228_222447_Kosice/20100228_222447_sim_fit.json \
+    --trajectory wmpl/MetSim/examples/20100228_222447_Kosice/20100228_222447_trajectory.pickle \
+    --atmosphere wmpl/MetSim/examples/mars_atmosphere_example.csv --planet mars --output_dir .
+```
+
+The script prints what it does and saves two files next to the fit, or in `--output_dir`:
 
 - `fit_mars.json`, the simulation on the planet. It opens in the GUI like any other fit, and the GUI keeps the
   atmosphere, the gravity and the radius of the planet. Copy it to another folder with the trajectory first, as
@@ -184,18 +192,45 @@ the exact ones.
 
 #### The density profile
 
-The file is a table with the height (km) in the first column and the density (kg/m^3) in the second one. The
-columns are separated by commas, semicolons or spaces. Further columns and the header are skipped, and the
-heights can be in any order. The profile has to reach 180 km.
+The file is a text table with two columns. `wmpl/MetSim/examples/mars_atmosphere_example.csv` shows the format:
 
-WMPL does not include a profile for Mars, because the Mars Climate Database may not be passed on. Get one from
-its [web interface](https://www-mars.lmd.jussieu.fr/mcd_python/):
+```
+height (km),density (kg/m^3)
+0,2.000e-02
+10,8.058e-03
+20,3.246e-03
+...
+200,2.540e-10
+```
 
-1. Choose the density as the variable, and one place, season and time of the day.
-2. Give a range of altitudes, e.g. `0 60000` (m above the surface).
-3. Save the ASCII file linked under the plot. Its heights are in meters, which the script recognizes.
-4. The interface gives a limited number of levels at a time. Repeat this for the next altitudes, e.g.
+- The first column is the height above the ground in km. If the highest one is 1000 or more, the heights are taken
+  to be in m.
+- The second column is the density of the atmosphere in kg/m^3. It has to be above zero.
+- The columns are separated by commas, semicolons or spaces. Further columns, the header and comments after `#` are
+  skipped.
+- The heights can be in any order and with any step, but no height may be there twice. Between them, the density is
+  interpolated as in an exponential atmosphere.
+- The simulation begins at 180 km, so the profile has to reach this height. The simulation ends at the lowest
+  height of the profile, so start the profile at the ground.
+
+**The example only shows the format, so do not use it for science.** It is not a real atmosphere, but the formula
+`density = 0.02*exp(-height/11)`. The density at the ground (0.02 kg/m^3) and the scale height (11 km) are round
+values for Mars. The [NASA Mars fact sheet](https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html) gives
+0.016 +/- 0.006 kg/m^3 and 11.0 km. The real atmosphere gets colder with height, so at the heights of meteors it is
+much thinner than in the example.
+
+For a real fit, make your own table. WMPL does not include one, because the data of the Mars Climate Database may
+not be passed on. Get them from its [web interface](https://www-mars.lmd.jussieu.fr/mcd_python/):
+
+1. Choose `Density (kg/m3)` as `Variable 1`.
+2. Give the season (`Solar longitude (Ls)`), the `Local Time`, the `Latitude` and the `Longitude`, one value each.
+3. Give a range as the `Altitude`, e.g. `0 60000`, and keep `m above surface` next to it.
+4. Press `SUBMIT` and save the ASCII file linked under the plot. Its heights are in meters, which the script
+   recognizes.
+5. The interface gives a limited number of levels at a time. Repeat this for the next altitudes, e.g.
    `62000 120000` and `122000 200000`, and put the files together into one. No height may be there twice.
+
+Give this file to `--atmosphere` as it is. The lines with `#` at the top of each part are skipped.
 
 If you publish the results, cite Forget et al. (1999), *Improved general circulation models of the Martian
 atmosphere from the surface to above 80 km*, JGR 104, 24155, and Millour et al. (2018), *The Mars Climate
