@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import contextlib
 import functools
 import io
+import logging
 
 import numpy as np
 
@@ -49,15 +50,23 @@ def solveJumpMeteor(flare_knots=True, clock_offsets=(('B', 0.4),)):
     Return:
         (traj, output):
             - traj: [Trajectory object] Solved trajectory.
-            - output: [str] What the solver printed.
+            - output: [str] What the solver printed and logged.
     """
 
     traj = observeMeteor(jumpMeteor(), noise=10.0, clock_offsets=dict(clock_offsets), \
         flare_time=JUMP_TIME - VIS_BEG, max_toffset=5.0, flare_knots=flare_knots, verbose=True)
 
+    # Collect the messages of the logger with the printed ones
     output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        traj = traj.run()
+    logger, handler = logging.getLogger('wmpl_logger'), logging.StreamHandler(output)
+    logger.addHandler(handler)
+
+    try:
+        with contextlib.redirect_stdout(output):
+            traj = traj.run()
+
+    finally:
+        logger.removeHandler(handler)
 
     return traj, output.getvalue()
 
