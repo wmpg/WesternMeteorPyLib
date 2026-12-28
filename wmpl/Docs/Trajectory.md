@@ -12,6 +12,9 @@ one and what is inside it.
 - [Time scale](#time-scale)
 - [Loading a pickle in Python](#loading-a-pickle-in-python)
 - [How the line is fitted to the lines of sight](#how-the-line-is-fitted-to-the-lines-of-sight)
+- [Error of the astrometric calibration in the uncertainties](#error-of-the-astrometric-calibration-in-the-uncertainties)
+- [Drag-coupled timing and initial velocity estimation](#drag-coupled-timing-and-initial-velocity-estimation)
+- [The deceleration as two parameters](#the-deceleration-as-two-parameters)
 - [How the solver takes gravity into account](#how-the-solver-takes-gravity-into-account)
 
 ---
@@ -40,13 +43,19 @@ Run any of them with `--help` for the full list of options. The ones that matter
 | `-v`, `--vinitht` | Estimate the initial velocity as the average above this height, in km. |
 | `--disableairrot` | Keep the air at rest when computing the drop across the path (see [The drop](#the-drop)). |
 | `--losfit` | Line-of-sight cost function: `huber` (default, signed angles with soft-L1 seed + Huber loss), `least_squares`, or `angles` (legacy Nelder-Mead sum of absolute angles). |
+| `--caliberr` | Error of the astrometric calibration (arcsec) for the stations whose file does not give it, e.g. `--caliberr 30 6`. Only in `ECSV`, see [below](#error-of-the-astrometric-calibration-in-the-uncertainties). |
 | `-l`, `--plotallspatial` | Save the full set of diagnostic plots. |
+| `-w`, `--walk` | Find the input files of the event in the given folder and all its subfolders, and solve them together as one event. Each event still needs its own run. Available in `ECSV`, `RMSJSON` and `Fripon`, not in `CAMS` or `Met`. `ECSV` skips folders whose name contains `REJECT`. |
 
 To see the solver working on a synthetic example without any data of your own:
 
 ```
 python -m wmpl.Trajectory.Trajectory
 ```
+
+To run this over a whole archive instead of one event at a time, pairing observations across stations
+automatically, continuously, and optionally across several servers, see
+[the correlator manual](Correlator.md).
 
 ### Additional fragments in ECSV files
 
@@ -168,6 +177,7 @@ python -m wmpl.Formats.ECSV /path/to/event/*.ecsv --fragments
 | `--fragtimefit` | Estimate the station time offsets for every fragment, instead of reusing those of the main trajectory, which its larger number of points constrains better. Without the timing estimation (`-e`), the fragments take the same fixed offsets as the main fragment. |
 | `--noflareknots` | Do not let K of the drag fit jump at the flares (see above). |
 | `--fragnosys` | Leave out of the Monte Carlo uncertainties of the fragments the systematic errors of the stations, which are otherwise included when the main trajectory has 3 stations or more (see below). |
+| `--fragerr POINT STATION` | Errors along the path (m) of every point of the fragments and shared by all points of a station, used to fit their flights from their separation (see below) instead of the estimated ones. |
 
 Two solutions differ slightly even for identical data, as each goes through its own iterations of the
 timing and velocity estimation: in tests, by about 0.001 deg and tens of metres with well spread stations,
@@ -248,6 +258,42 @@ to 7 fragments, noise and saturation, 100 events per case), 96 to 99 % of the tr
 were more than 1.5 km apart. As the matching does not use the numbers, crossed numbers are noted without
 ambiguity about two times out of three, and as ambiguous in most of the rest.
 
+Finally, every fragment is flown from the main one, to get where it separated and its mass from how far it
+lags behind (`wmpl.Utils.FragmentFlight`). Only its lines of sight are used, not its own trajectory, so it
+also works with stations which hardly converge for the fragment. The fragment leaves the main one at a height
+with its position and velocity there, from the drag fit of the main trajectory, and flies in 3D with the drag
+against the air rotating with the Earth, gravity and ablation (0.005 s^2/km^2), in the MSIS atmosphere and
+without wind. The heights of separation and the ballistic coefficients are weighted by how well the fragment
+arrives to where every line of sight passes closest to it, along its motion. Every point has its own error,
+from the scatter of the points and the residuals of the station, and all points of a station share another one,
+from its time offset, its mismatch with the main trajectory and the distance of the fragment off its path over
+the ground. The report gives the medians and the 95 % intervals of the height of separation, the ballistic
+coefficient, the masses at the separation and at the last point, for a density of 3500 kg/m^3 and a Gamma*A of
+0.78, and the speed at the last point.
+
+On 60 fragments of a simulated fireball, each seen by one station with a noise of 30 to 120 arcsec and an
+error of its clock of 7 ms (1 sigma), the true height of separation was within the 95 % interval in 95 % of
+the cases, and the true ballistic coefficient in 97 % (95 % with the height known within 100 m). The intervals
+do not include the errors of the air density, to which the ballistic coefficient is inversely proportional,
+nor picks which drift along the wake of the fragment. If those matter, give larger errors with `--fragerr`.
+
+A heavier fragment which separated higher arrives at the same place as a lighter one which separated lower, so
+the height and the mass are correlated, and both are poorly known for a short track. If the height is known,
+`FragmentFit.summary(ht_min, ht_max)` gives the values for a separation in that range, and
+`FragmentFit.deltaChi2(ht)` how much worse a height fits than the best one. The saved solution keeps the fits
+in `traj.fragment_flights`:
+
+```python
+fit = traj.fragment_flights[1]
+summary = fit.summary(ht_min=44800.0, ht_max=45200.0)
+
+# Median and 95 % interval of the mass at the separation (kg)
+print(summary['mass_sep'][2], summary['mass_sep'][0], summary['mass_sep'][-1])
+```
+
+The mass at the separation depends on the ablation coefficient, and all masses scale with
+(Gamma*A)^3/density^2.
+
 ## The trajectory pickle
 
 A successful run writes `<event>_trajectory.pickle` (plus plots and a text report) into the output
@@ -309,7 +355,8 @@ inflating the residual scale, Stage 1 runs with a smooth-L1 (`soft_l1`, 1 arcsec
 refits with a Huber loss scaled to `1.345 * MAD` (Huber 1964). A per-station Huber M-estimator sandwich
 covariance gives the formal 1-sigma radiant and cross-track position uncertainties from the scatter of the
 lines of sight (`traj.losFormalUncertainty()`, printed in the text report; note that systematic station
-calibration offsets are not captured by formal scatter alone).
+calibration offsets are not captured by formal scatter alone, see
+[Error of the astrometric calibration in the uncertainties](#error-of-the-astrometric-calibration-in-the-uncertainties)).
 
 Benchmarking across 345 real fireballs (1,377 held-out station evaluations across 264 multi-station events)
 shows zero new failures, a 3.9x speedup without Monte Carlo, and better out-of-sample prediction of held-out
@@ -323,7 +370,260 @@ Nelder-Mead (`angleSumMeasurements2Line()`, `nelderMeadLine()`), preceded by smo
 
 ![How far the radiants of 344 fireballs were from the best line, before and after the smoothing](figures/Trajectory_los_smoothing.png)
 
+### Refraction of the meteor
 
+The astrometry of a star-calibrated camera removes the refraction of a star from every pick: RMS by Bennett's
+formula scaled for the station height, or, for a plate fitted to the stars without a refraction model, because
+the plate absorbs it in its distortion. The light of a meteor crosses only the air below it and is bent less,
+so its lines of sight come out too low. For a meteor at 100 km the error at the meteor is about 30 m at 15 deg
+elevation, 70 m at 10 deg and 220 m at 5 deg, and much larger for a fireball low in the atmosphere. No input
+can have corrected for this already, as the distance to the meteor is not known at the calibration.
+
+The solver therefore corrects every station by default (`meteor_refraction=True`). The least squares
+line-of-sight fit takes the distance along each line of sight to its first line (the soft-L1 seed), raises the
+elevation by the part of the star's refraction that the meteor does not get (`meteorRefraction()`), and fits
+the corrected lines of sight. The fraction is integrated to first order along the line of sight over a
+spherical Earth in the ISA atmosphere. Against an exact ray trace it is within 0.5 m at the meteor above 10
+deg elevation and 4 m at 5 deg. It costs about 16 ms per 1000 points.
+
+The refraction of a star is Bennett's formula times the scale which an ECSV file written by RMS gives
+(`refraction_scale`, CroatianMeteorNetwork/RMS#1239), otherwise times the ISA scale of the station height. The
+correction is applied once to each station: each observation remembers it (`meteor_refraction_applied`), so
+the rebuilt observations, the Monte Carlo runs and a saved trajectory solved again are not corrected twice,
+while a station added later and the observations of a pickle from an older version of WMPL are corrected.
+`meteor_refraction=False` turns it off. The `angles` fit and the Gural solver do not apply it.
+
+
+
+## Error of the astrometric calibration in the uncertainties
+
+The Monte Carlo runs add random noise to every point, with the scatter of the residuals of its station. This
+is right for the errors which are different in every point, such as the noise of the centroids. But an error
+of the astrometric calibration (the plate) moves all points of a station together. For example, if the plate
+is off by 30 arcsec in the part of the image where the meteor is, all points are off by 30 arcsec, which is
+15 m at 100 km. The residuals do not show it, as the line moves with the points, and more points do not make it
+smaller. So without it the uncertainties are too small, mostly the ones of the position.
+
+If the error of the calibration of a station is known, the solver adds it to the uncertainties. It is given
+with two numbers, both in arcsec and 1 sigma along one direction on the sky:
+
+- **offset** - the error common to all points, at the middle of the track;
+- **tilt** - the change of the error from the middle to either end of the track.
+
+### Where it comes from
+
+- **ECSV files.** SkyFit2 and `ApplyAstrometryECSV` in RMS write `calib_error_offset_arcsec` and
+  `calib_error_tilt_arcsec` in the header. RMS computes them from the residuals of the calibration stars near
+  the meteor and from the uncertainty of the fitted plate. The offset is usually 20 to 90 arcsec for a 4 mm
+  lens on a 720p camera and 5 to 20 arcsec for a 6 or 8 mm lens. The files of older versions of RMS do not
+  have them: apply the astrometry again with the new version. A plate which was fitted before June 2024 has to
+  be fitted again on its stars first, as the new version reads its pointing wrong by a few tenths of a degree.
+- **The command line.** `--caliberr OFFSET TILT` of `wmpl.Formats.ECSV` gives the error for the stations whose
+  file does not have it. The tilt can be left out.
+- **Python.** Set `obs.calib_error = calibrationErrorFromArcsec(30.0, 6.0)` (from
+  `wmpl.Trajectory.Trajectory`) for every `obs` in `traj.observations` before `traj.run()`.
+
+```
+python -m wmpl.Formats.ECSV /path/to/event/*.ecsv --caliberr 30 6
+```
+
+A station without the error is solved as before, with the noise of the points only. If no station has it,
+nothing changes and the results are the same to the last digit.
+
+### What it does
+
+Every Monte Carlo run is solved twice. The first time it only has the noise of the points, as before. The
+second time all points of every station are also moved by a random offset and tilt, across and along the
+track, drawn from the given error. The first solution decides if the run is kept and which run is the best, so
+the trajectory and the orbit are the same with and without the error, and a run is not thrown away because its
+stations agree less with each other. The second solution gives the uncertainties, the confidence intervals,
+the covariance matrices and the fraction of the runs below the escape velocity. The Monte Carlo runs take
+about twice as long with `--uncertgeom`, and about 1.4 times as long otherwise.
+
+The report has the errors which were used:
+
+```
+Astrometric calibration errors in the uncertainties (1 sigma along one direction):
+        US0001: offset 28.5 arcsec, change to the ends of the track 4.6 arcsec
+        US0002: not known
+```
+
+### How much it changes
+
+The figure shows how often the true value is inside the 68% and the 95% interval, for 106 to 107 random
+synthetic meteors for each number of stations. Their stations have 30 arcsec of noise per point, and random
+calibration errors with a sigma of 30 arcsec (offset) and 10 arcsec (tilt). The intervals should have the
+truth in 68% and 95% of the cases (dashed lines). The position is the one of the line across itself, at the
+beginning of the meteor.
+
+![How often the truth is inside the intervals, without and with the calibration error](figures/Trajectory_calibration_error.png)
+
+| 95% interval, truth inside | Radiant | Position | Speed |
+| :--- | :--- | :--- | :--- |
+| 2 stations, noise only -> with the calibration error | 92% -> 98% | 50% -> 94% | 90% -> 94% |
+| 3 stations | 93% -> 98% | 60% -> 94% | 90% -> 95% |
+| 5 stations | 90% -> 99% | 69% -> 96% | 91% -> 95% |
+
+More stations help little, as every station has its own error and there are only a few of them. If the error
+is given but the stations have none, the intervals are too wide (the 68% interval of the position then has the
+truth in 99-100% of the cases), so do not give an error which is larger than the real one.
+
+How much the uncertainties grow depends on the number of points and on their noise. In short and faint meteors
+the noise of the points is larger than the error of the calibration, and in long meteors with many good points
+it is the other way around. The uncertainties become larger by these factors:
+
+| Meteors | Radiant | Position | Speed |
+| :--- | :--- | :--- | :--- |
+| 20 real meteors of 4 GMN cameras (4 mm lens, about 9 points per station, median over the meteors) | 1.04 | 1.2 | 1.01 |
+| Synthetic meteors of the figure, 2 stations (median) | 1.3 | 2.6 | 1.3 |
+| Synthetic fireball, 4.5 s and 110 points per station, 2 stations, 30 arcsec of noise | 2.5 | 5.5 | 1.7 |
+| The same with 15 arcsec of noise | 4.7 | 11 | 2.9 |
+
+### Limits
+
+- The error is only as good as what RMS knows from the stars. It does not have a move of the camera between
+  the image with the stars and the meteor, a wrong clock, and an error in the coordinates of the station.
+- The formal sigma of the line-of-sight fit in the report has only the scatter of the points.
+- The pre-atmospheric velocity correction is not applied if the drag is too uncertain, and the error of the
+  calibration counts there too. In rare cases this changes the orbit.
+- The weights of the stations do not depend on the error, so a station with a bad calibration has the same
+  weight as the others.
+- The correlator does not use it, as its Monte Carlo stage would take twice as long and the uncertainties of
+  most of its meteors would hardly change (first row of the table). The solver of
+  [objects bound to the Earth](GeocentricTrajectory.md) and the Gural solver do not use it either.
+
+
+
+## Drag-coupled timing and initial velocity estimation
+
+By default (`drag_fit_timing=True`), the solver couples the 3D line-of-sight fit with a physical drag-timing
+model (`DragTimingFit`) that solves `dv/dt = -K(L)*rho(h)*v_air^2 + g_along` with a non-decreasing ballistic
+coefficient `K(L)` jointly with free station clock offsets. Unlike the legacy pairwise-overlap timing solver
+(`drag_fit_timing=False`), this handles non-overlapping stations and unobserved gaps smoothly and runs more
+than 2x faster in bulk correlation.
+
+With 3 or more used stations, the solver also computes the clock offsets which the stations would need without
+the limit of `--maxtoffset`. If one of them is beyond the limit and a fit with a wider limit confirms it by more
+than 10%, the station without which the times of the others agree best is ignored.
+
+### Choosing `drag_initial_velocity_method`
+
+On short, faint meteors observed at high altitudes where air density is tiny, fitting a completely free initial
+ballistic coefficient `K_0` from the very first frame makes `v_init` and `K_0` strongly collinear: astrometric
+and timing noise can inflate `K_0`, biasing `v_init` high and creating spurious hyperbolic orbits. Conversely,
+forcing zero drag over the first 40 % removes the noise blow-up but underestimates `v_init` by the true early
+deceleration (~70-100 m/s).
+
+The `drag_initial_velocity_method` parameter on `Trajectory` (and `--drag-initial-velocity-method` on
+`wmpl.Trajectory.CorrelateRMS`) lets you choose how the drag-coupled solver handles deceleration in the first
+40 % of the trajectory:
+
+| Method | What it does | When to use |
+| :--- | :--- | :--- |
+| `early_decel_from_late_drag` *(default)* | Fits with zero drag (`K = 0`) over the first 40 % of track length for stability, then analytically reconstructs `v_beg` over that prefix using `K_early = clip(0.55 * K(0.80), 0, 1.3) m^2/kg` measured from the meteor's own second half. **Does not use photometry.** | **Default for faint meteors when photometry is uncalibrated, saturated, or unavailable (e.g. GMN).** |
+| `early_decel_from_photometric_mass` | Same stable zero-early-drag fit over the first 40 %, then reconstructs `v_beg` using the single-body ballistic coefficient `K_body = clip(0.022 / m_phot^(1/3), 0.03, 2.0) m^2/kg` from the meteor's absolute magnitudes. Automatically falls back to `early_decel_from_late_drag` if magnitudes are missing. | **Opt-in for faint meteors from instruments with reliable, well-calibrated photometry (e.g. EMCCD, CAMO).** |
+| `constant_early_velocity` | Fits with zero drag (`K = 0`) over the first 40 % and free monotonic drag afterward, with **no** early-deceleration back-correction. | When you want the simplest assumption-free initial speed (the drag-coupled equivalent of the legacy 40 % linear fit). |
+| `full_drag_fit` | Fits full monotonic atmospheric drag `K(L)` starting from the very first observed point. | Fireballs, deeply penetrating meteors, shallow/low-entry-angle meteors (<= 10 deg), and trajectories with unobserved gaps. |
+
+### Automatic upgrade to `full_drag_fit`
+
+Whenever a meteor has significant observable deceleration right from the start or needs full drag propagation
+across a gap, `dragFitNeeded()` automatically upgrades the fit to `full_drag_fit` (even when one of the
+faint-meteor methods is configured):
+
+- stations lack enough pairwise length overlap to form a single connected graph;
+- an unobserved gap spans more than 10 % of the observed track length with at least 3 points on each side;
+- the entry angle is shallow (`< 10 deg`); or
+- the meteor is both long (`> 2 s`) and penetrates deeply (`< 50 km` end height).
+
+The method actually used for a solved trajectory is stored on `traj.drag_initial_velocity_method_used` (along
+with `traj.drag_k_early` and `traj.drag_dv_early`) and printed as `Early v_init` in the Drag fit section of
+the text report. Monte Carlo runs preserve the nominal method choice and propagate the early-deceleration
+reconstruction on every MC trial.
+
+### Usage examples
+
+```python
+# Faint meteor without trusted photometry (default, e.g. GMN)
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='early_decel_from_late_drag')
+
+# Faint meteor with well-calibrated photometry (e.g. EMCCD / CAMO)
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='early_decel_from_photometric_mass')
+
+# Force full unconstrained drag from the first observed point
+traj = Trajectory(jdt_ref, drag_fit_timing=True,
+    drag_initial_velocity_method='full_drag_fit')
+```
+
+In bulk RMS correlation (`wmpl.Trajectory.CorrelateRMS`):
+
+```bash
+# Default GMN mode: fast drag-coupled solver on all meteors, photometry-free early decel on faint meteors,
+#   and automatic full_drag_fit on gaps, shallow (<= 10 deg), and long deep meteors
+python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data
+
+# Calibrated-photometry archive (e.g. EMCCD)
+python -m wmpl.Trajectory.CorrelateRMS /path/to/data --drag-initial-velocity-method early_decel_from_photometric_mass
+
+# Legacy pairwise timing on faint meteors, drag fit only on gated events (PR #269 behavior)
+python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --dragfit auto
+```
+
+### Validation summary
+
+- **Synthetic MetSim erosion faint meteors (`N = 333`, 15-72 km/s, coupled LoS + 20 MC runs):**
+  `early_decel_from_late_drag` achieves `-33 +/- 199 m/s` vs true `v_beg` (2.4 % `> 1 km/s` outliers,
+  2.4x faster than legacy's `-54 +/- 304 m/s` and 8.4 % `> 1 km/s` outliers) with calibrated MC uncertainties
+  (`MAD(z) = 1.02` vs `5.24` for legacy). `early_decel_from_photometric_mass` further tightens this to
+  `-27 +/- 191 m/s` (`MAD(z) = 1.01`).
+- **Dedicated low-entry-angle faint MetSim test (`N = 80`, 5-20 deg, 15-60 km/s):** confirms the 10 deg
+  upgrade gate to `full_drag_fit`, with 0 % `> 500 m/s` errors across all 80 cases.
+- **Real GMN data (2026-11-28, `N = 2,777` quality-filtered meteors, coupled LoS + MC):** 100 % solved,
+  >2.5x faster than legacy, hyperbolic fraction `6.23 %` (vs `6.09 %` gated legacy and `9.69 %` unmodified
+  `full_drag_fit`), and tighter shower `V_g` dispersion on 8 of 11 showers (`mean MAD ratio = 0.944`).
+
+
+
+## The deceleration as two parameters
+
+The report of every trajectory has the parameters `a1` (m) and `a2` (1/s) of the Jacchia (1955) equation, and the
+pickle has them in `traj.jacchia_fit`. With them and the initial velocity you can compute the velocity at any
+time during the meteor:
+
+```
+v(t) = v_init - a1*a2*exp(a2*t)
+```
+
+`t` is the time in the table of the points in the report. For the velocity at the end, use the largest one. In
+Python:
+
+```python
+from wmpl.Trajectory.Trajectory import jacchiaVelocityFunc
+
+t_end = max([np.max(obs.time_data[obs.ignore_list == 0]) for obs in traj.observations if not obs.ignore_station])
+v_end = jacchiaVelocityFunc(t_end, traj.jacchia_fit[0], traj.jacchia_fit[1], traj.v_init)
+```
+
+If the meteor does not slow down, both parameters are zero.
+
+The parameters describe the velocity of the [drag fit](#drag-coupled-timing-and-initial-velocity-estimation).
+The velocity at the end is the same as in the drag fit, and before it is as close as the equation allows. For
+3509 GMN meteors, the largest difference along the track is under 0.4 km/s for 68 % of them and under 1.0 km/s
+for 95 %. For a fireball which slows down very strongly it can be a few km/s in the middle of the track, as an
+exponential function cannot follow a deceleration which gets weaker again. Use the drag fit in
+`traj.drag_timing_fit` (`time_grid` and `vel_grid`) if you need the exact velocity there.
+
+![Velocity from a1 and a2](figures/Trajectory_jacchia_velocity.png)
+
+*Left: the velocity of the asteroid 2022 WJ1 from the drag fit, and from `a1` and `a2`. Right: the velocity at
+the end of 3509 GMN meteors from `a1` and `a2` against the one of the drag fit. Before, `a1` and `a2` were fitted
+to the measured lag, where the noise of the last points often made the deceleration much too strong (16 values
+under -20 km/s are not shown).*
+
+Without the drag fit (the legacy solver), the parameters are fitted to the lag of all stations. The parameters of
+the single stations are always fitted to the lag of the station.
 
 ## How the solver takes gravity into account
 

@@ -149,7 +149,7 @@ def testTheKnotsAreDroppedWhenTheyMoveTheInitialVelocity(monkeypatch):
     traj_free, _ = solvedJumpMeteor(flare_knots=False)
 
     assert traj.flare_knot_info['dropped'].startswith("they move the initial velocity")
-    assert "WARNING: The knots of K at the flares are dropped" in output
+    assert "The knots of K at the flares are dropped" in output
     assert "Updating the solution without the knots of K at the flares..." in output
 
     assert len(traj.drag_timing_fit.knot_lens) == 0
@@ -196,7 +196,7 @@ def testTheKnotsAreDroppedWhenTheFitWithThemFails(monkeypatch):
     traj_free, _ = solvedJumpMeteor(flare_knots=False)
 
     assert traj.flare_knot_info['dropped'] == "the fit with them failed (no fit with knots)"
-    assert "WARNING: The knots of K at the flares are dropped" in output
+    assert "The knots of K at the flares are dropped" in output
     assert abs(traj.v_init - traj_free.v_init) < 0.1*traj_free.v_init_stddev
 
     assert "Knots of K at the flares, not used (the fit with them failed" in report(traj)

@@ -317,6 +317,12 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
                 magnitudes=meteor.mag_data, comment=comment, radec_jd=radec_jd, \
                 flare_times=getattr(meteor, 'flare_times', None))
 
+            # Take the refraction scale the file gives, if any (see Trajectory.meteor_refraction)
+            traj.observations[-1].refraction_scale = getattr(meteor, 'refraction_scale', None)
+
+            # Take the error of the astrometric calibration the file gives, if any
+            traj.observations[-1].calib_error = getattr(meteor, 'calib_error', None)
+
         elif solver.lower().startswith('gural'):
 
             ra_data = meteor.ra_data
@@ -449,7 +455,7 @@ def addSolverOptions(arg_parser, skip_velpart=False):
 
     if not skip_velpart:
         arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', \
-            help='Fixed part from the beginning of the meteor on which the initial velocity estimation using the sliding fit will start. Default is 0.25 (25 percent), but for noisier data this might be bumped up to 0.5.', \
+            help='Fraction of the points (0-0.8, not a percentage) from the beginning of the meteor at which the sliding fit for the initial velocity starts, the fit is then scanned up to 0.8 of the points. Only used with --disabledragfit. Default is 0.25, but for noisier data this might be bumped up to 0.5.', \
             type=float, default=0.25)
 
     arg_parser.add_argument('-d', '--disablemc', \
@@ -514,7 +520,9 @@ def addSolverOptions(arg_parser, skip_velpart=False):
         help='Show the Jacchia exponential deceleration fit on plots with the dynamics.', \
         action="store_true")
 
-    arg_parser.add_argument('-i', '--imgformat', metavar='IMG_FORMAT', nargs=1, \
+    # A single value, not nargs=1: a one-element list would reach the plot file names as a list, which
+    #   stopped the Monte Carlo solver before it saved the report
+    arg_parser.add_argument('-i', '--imgformat', metavar='IMG_FORMAT', \
         help="Plot image format. 'png' by default, can be 'pdf', 'eps',... ", type=str, default='png')
 
     arg_parser.add_argument('-x', '--hideplots', \

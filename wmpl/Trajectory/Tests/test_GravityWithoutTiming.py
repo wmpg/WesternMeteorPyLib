@@ -130,7 +130,7 @@ def testRADecAreKeptInTheGravityPassWhenTheTimesDoNotStartAtZero():
 
     traj = Trajectory(straight.jdt_ref, meastype=1, max_toffset=1.0, estimate_timing_vel=False, \
         gravity_correction=True, monte_carlo=False, calc_orbit=False, show_plots=False, save_results=False, \
-        verbose=False)
+        verbose=False, meteor_refraction=False)
 
     # Give RA and Dec at the reference JD, with the times starting at 10 s
     for obs in straight.observations:

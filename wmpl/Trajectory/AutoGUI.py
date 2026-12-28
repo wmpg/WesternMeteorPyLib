@@ -774,8 +774,8 @@ class FileMonitorApp(QMainWindow):
                 self.plotted_points['vel'][str(obs.station_id)] = [obs.velocities[1:]/1000, obs.time_data[1:]]
 
                 # Determine the max/min velocity and height, as this is needed for plotting both height/time axes
-                vel_max = max(np.max(obs.velocities[1:]/1000), vel_max)
-                vel_min = min(np.min(obs.velocities[1:]/1000), vel_min)
+                vel_max = max(np.nanmax(obs.velocities[1:]/1000), vel_max)
+                vel_min = min(np.nanmin(obs.velocities[1:]/1000), vel_min)
 
 
             self.ax_vel.set_xlabel('Velocity (km/s)')

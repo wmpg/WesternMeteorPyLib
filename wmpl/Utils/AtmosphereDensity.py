@@ -611,6 +611,79 @@ def loadAtmosphereProfile(file_path):
 
 
 
+def loadPlanetAtmosphere(file_path, ht_top=180000.0):
+    """ Load the density profile of the atmosphere of a planet from a text file. The first two columns are the
+        height and the density (kg/m^3), separated by commas, semicolons or spaces, in any order of heights.
+        Further columns, a header and comments after # are skipped. The heights are in km, or in m if they go
+        above 1000, as in the files of the web interface of the Mars Climate Database.
+
+    Arguments:
+        file_path: [str] Path to the text file.
+
+    Keyword arguments:
+        ht_top: [float] Height which the profile has to reach, from which a meteor is simulated (m). 180 km by
+            default.
+
+    Return:
+        (table_ht, table_log10_rho): Density table in the form of getAtmDensityTable().
+            - table_ht: [list] Heights (m), ascending.
+            - table_log10_rho: [list] log10 of the density (kg/m^3) at the table heights.
+    """
+
+    levels = []
+    with open(file_path) as f:
+        for i, line in enumerate(f):
+
+            line = line.split('#')[0].strip()
+            if not line:
+                continue
+
+            # Split the columns
+            separators = [separator for separator in (',', ';') if separator in line]
+            columns = line.split(separators[0] if separators else None)
+
+            try:
+                levels.append([float(value) for value in columns[:2]])
+                if len(levels[-1]) < 2:
+                    raise ValueError
+
+            except ValueError:
+
+                # Only a header can be without numbers
+                if levels:
+                    raise ValueError("Line {:d} of {:s} does not start with a height and a density: " \
+                        "{:s}".format(i + 1, file_path, line[:80]))
+
+    if len(levels) < 2:
+        raise ValueError("The atmosphere profile {:s} has less than 2 lines with a height and a " \
+            "density".format(file_path))
+
+    ht_arr, dens_arr = np.array(sorted(levels)).T
+
+    if not (np.all(np.isfinite(ht_arr)) and np.all(np.isfinite(dens_arr)) and np.all(dens_arr > 0)):
+        raise ValueError("The atmosphere profile {:s} has a density which is not a positive number".format( \
+            file_path))
+
+    if np.any(np.diff(ht_arr) == 0):
+        raise ValueError("The atmosphere profile {:s} has the height {:g} more than once".format( \
+            file_path, ht_arr[:-1][np.diff(ht_arr) == 0][0]))
+
+    # Convert the heights from km
+    if ht_arr[-1] < 1000:
+        ht_arr = 1000*ht_arr
+
+    if ht_arr[-1] < ht_top:
+        raise ValueError("The atmosphere profile {:s} ends at {:g} km, but it has to reach {:g} km".format( \
+            file_path, ht_arr[-1]/1000, ht_top/1000))
+
+    if dens_arr[-1] >= dens_arr[0]:
+        raise ValueError("The density in the atmosphere profile {:s} does not decrease with height".format( \
+            file_path))
+
+    return [float(ht) for ht in ht_arr], [float(lr) for lr in np.log10(dens_arr)]
+
+
+
 def atmProfileJoinFactor(lat, lon, jd, table_ht, table_log10_rho):
     """ Compute the factor by which the MSIS density is scaled above the top of an atmosphere profile, the
         ratio of the density of the profile to that of MSIS at the top (see atmDensProfileMSIS()).

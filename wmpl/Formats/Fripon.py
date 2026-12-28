@@ -185,11 +185,7 @@ if __name__ == "__main__":
         help="Path to 2 of more FRIPON .met files. Wildcards are supported, so e.g. /path/to/*.met also works.")
 
         # Add other solver options
-    arg_parser = addSolverOptions(arg_parser, skip_velpart=True)
-
-    arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', \
-        help="Fixed part from the beginning of the meteor on which the initial velocity estimation using the sliding fit will start. Default is 0.4 (40 percent), but for noisier data this might be bumped up to 0.5.", \
-        type=float, default=0.4)
+    arg_parser = addSolverOptions(arg_parser)
 
     arg_parser.add_argument('-w', '--walk', \
         help="Recursively find FRIPON .met files in the given folder and use them for trajectory estimation.", \
@@ -260,7 +256,7 @@ if __name__ == "__main__":
         max_toffset = cml_args.maxtoffset[0]
 
     velpart = None
-    if cml_args.velpart:
+    if cml_args.velpart is not None:
         velpart = cml_args.velpart
 
     vinitht = None

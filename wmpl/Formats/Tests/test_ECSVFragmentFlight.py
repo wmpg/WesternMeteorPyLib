@@ -1,0 +1,92 @@
+""" Tests of the flights of the additional fragments of ECSV files from their separation from the main one, on
+    a synthetic fireball whose fragment is integrated independently.
+
+Run with pytest:
+    python -m pytest wmpl/Formats/Tests/test_ECSVFragmentFlight.py -v
+"""
+
+from __future__ import print_function, division, absolute_import
+
+import copy
+import functools
+
+import numpy as np
+
+from wmpl.Formats.ECSV import fragmentFlights, fragmentFlightReport
+from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, T_SEP, observeFragment, separatedFragment, solvedMeteor
+
+
+# Stations which see the fragment, close to each other so they hardly converge
+CLOSE_STATIONS = [('A', 45.6, 14.6, 200.0, 0.35, 1.0), ('D', 45.61, 14.62, 300.0, 0.4, 0.95)]
+
+
+
+@functools.lru_cache(maxsize=None)
+def _flights():
+    """ Fit the flight of the fragment seen by two close stations (computed once).
+
+    Return:
+        (meteor, flight, fits): [tuple] The main body, the flights from its trajectory, and the fits.
+    """
+
+    meteor, flight = solvedMeteor()
+    fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
+
+    return meteor, flight, fragmentFlights(flight.traj, [(1, fragment_obs)])
+
+
+
+def testTheFragmentOfTwoCloseStationsIsRecovered():
+    """ Check that the height of separation and the ballistic coefficient are within the 95 % intervals. """
+
+    meteor, flight, fits = _flights()
+    summary = fits[1].summary()
+
+    ht_sep = flight.heightAt(meteor.eciAtTime(T_SEP))[0]
+    assert summary['ht_sep'][0] <= ht_sep <= summary['ht_sep'][-1]
+    assert summary['k_sep'][0] <= K_SEP <= summary['k_sep'][-1]
+
+
+
+def testTheReport():
+    """ Check that the report gives the values of every fragment, without notes for one which fits. """
+
+    _, _, fits = _flights()
+    report = fragmentFlightReport(fits)
+
+    assert "Fragment 1" in report
+    assert "{:#.4g} (".format(fits[1].summary()['ht_sep'][2]/1000) in report
+    assert "NOTE" not in report
+    assert max([len(line) for line in report.split("\n")]) <= 110
+
+
+
+def testAFragmentWhichDoesNotFitIsNoted():
+    """ Check that a fragment whose points are far off any flight from the main one is noted. """
+
+    _, _, fits = _flights()
+    fit = copy.copy(fits[1])
+    fit.chi2 = fit.chi2 + 100.0*fit.n_points
+
+    assert "does not move as one body" in fragmentFlightReport({1: fit})
+
+
+
+def testAFragmentSeenAsEarlyAsTheMainOneIsReported():
+    """ Check the report of a fragment without a flight, and that no report is given without fragments. """
+
+    assert "Seen as early as the main fragment" in fragmentFlightReport({2: None})
+    assert fragmentFlightReport({}) == ""
+    assert fragmentFlights(None, []) == {}
+
+
+
+def testAMainFragmentWithFixedStationsGivesNoFlights(capsys):
+    """ Check that a solution which cannot be flown from is reported instead of raising an error. """
+
+    _, flight, _ = _flights()
+    traj = copy.copy(flight.traj)
+    traj.orbit_los_success = False
+
+    assert fragmentFlights(traj, [(1, None)]) == {}
+    assert "could not be fitted" in capsys.readouterr().out

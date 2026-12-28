@@ -5,19 +5,23 @@
 # Types of entries:
 #   - M    - Main fragment - parameter change.
 #           - REQUIRED: height. 
-#           - Possible: sigma, erosion_coeff, grain_mass_min, grain_mass_max, mass_index.
+#           - Possible: sigma, gamma, erosion_coeff, grain_mass_min, grain_mass_max, mass_index, parent.
 #   - A    - All fragments - parameter change.
 #           - REQUIRED: height.
 #           - Possible: sigma, gamma.
 #   - F    - New single-body fragment - parameter change.
 #           - REQUIRED: height, number, mass_percent. 
-#           - Possible: sigma.
+#           - Possible: sigma, gamma, name, parent.
 #   - EF   - New eroding fragment. A mass index of 2.0 will be assumed if not given.
 #           - REQUIRED: height, number, mass_percent, erosion_coeff, grain_mass_min, grain_mass_max.
-#           - Possible: sigma, mass_index.
+#           - Possible: sigma, gamma, mass_index, name, parent.
 #   - D    - Dust release. Only the grain mass range needs to be specified. A mass index of 2.0 will be assumed if not given.
 #           - REQUIRED: height, mass_percent, grain_mass_min, grain_mass_max.
-#           - Possible: mass_index.
+#           - Possible: gamma, mass_index, parent.
+# The fragments made by an F or EF entry with a name (e.g. name,G,fix) are fragmented again by the entries
+#   with that name as the parent (parent,G,fix), applied to each of these fragments, with the mass percent of
+#   that fragment. The entries are applied in the order of this file. The gamma of an M, F, EF or D entry is
+#   the drag coefficient of the fragments it makes or changes.
 # (if nan the value will be : height= try to find possible flare onset range if fix first frame, 
 #   number=from a single fragment to 3 if fix 1, mass_percent=percent mass loss 10% to 100% or if fix 10%, 
 #	gamma=from 0.4 to 2.4 or if fix 1.2, mass_index,sigma,erosion_coeff,grain_mass_min,grain_mass_max= take the rage 

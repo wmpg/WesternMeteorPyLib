@@ -17,6 +17,7 @@ from unittest.mock import patch
 import numpy as np
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
+import wmpl.Dynesty.Likelihood as Likelihood
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import _observations
 from wmpl.MetSim.Tests.DisplacedFirstPoint import V_INIT, FIRST_POINT_ERROR, simulate, observe
 
@@ -76,7 +77,7 @@ def logLikelihood(sr, obs):
         [float] Log-likelihood.
     """
 
-    with patch.object(DynestyMetSim, 'runSimulationDynesty', return_value=sr):
+    with patch.object(Likelihood, 'runSimulationDynesty', return_value=sr):
         return DynestyMetSim.logLikelihoodDynesty([V_INIT], obs, {'v_init': []}, {})
 
 

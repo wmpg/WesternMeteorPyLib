@@ -2,8 +2,8 @@
 
 **`wmpl.MetSim.MetSimErosion`** simulates a meteoroid entering the atmosphere: it slows down, loses mass,
 erodes into small grains, can break into fragments, and gives off light. It follows the erosion model of
-Borovička et al. (2007) as used in Vida et al. (2023). The MetSim GUI (`wmpl.MetSim.GUI`) and the
-nested-sampling fits (`wmpl.Dynesty`) both run it.
+Borovička et al. (2007) as used in Vida et al. (2023). The [MetSim GUI](MetSimGUI.md) (`wmpl.MetSim.GUI`) and
+the [nested-sampling fits](../Dynesty/README.md) (`wmpl.Dynesty`) both run it.
 
 This page explains, in plain terms, what the simulation computes at every step, how the grains and the
 fragmentation entries work, and how the simulation was checked against an exact solution of the equations
@@ -16,6 +16,7 @@ time step, or before you change the simulation.
 - [The equations](#the-equations)
 - [Gravity](#gravity)
 - [Stepping through time](#stepping-through-time)
+- [The motion of the grains](#the-motion-of-the-grains)
 - [Erosion into grains](#erosion-into-grains)
 - [Fragmentation entries](#fragmentation-entries)
 - [Checks against an exact solution](#checks-against-an-exact-solution)
@@ -49,6 +50,12 @@ dl/dt = v
   factor `A` and the bulk density `rho_m`. A larger `K` means more drag and more mass loss for a given mass.
 - `sigma` is the ablation coefficient, plus the erosion coefficient `eta` while the fragment erodes.
 - `rho_atm` is the air density at the height of the fragment.
+- The cross-section goes as `m^(2/3)`, so the fragments keep their shape. The shape change coefficient `mu`
+  (`shape_change_coeff` in the saved constants, 2/3 by default) changes this for the main fragment and the
+  fragments, down to 0, when the cross-section stays the same while the mass ablates. `K` is then multiplied by
+  `(m/m_s)^(mu - 2/3)`, where `m_s` is the mass of the fragment at its birth. A fragmentation entry which takes
+  mass from a fragment keeps the shape it has then, so `m_s` decreases in proportion to the mass. The grains keep
+  2/3. This `mu` is not the `mu` in the ionization below, which is the mean mass of an atom.
 - `z` is the local zenith angle of the path, and `g` the gravity at the height of the fragment.
 
 The light `I` and the ionization `q` come from the mass loss and from the slowing down by the air:
@@ -80,11 +87,146 @@ Gravity does two things to a fragment:
 Without drag, the drop is the free fall `g*t^2/2`. With drag it is smaller: a fireball that slows from
 13 to 2.5 km/s drops by 86 m in 9 s, not 390 m.
 
+### Simulating a meteor on another planet
+
+`wmpl.MetSim.PlanetMeteor` shows how a meteor fitted on the Earth would look on another planet, e.g. on Mars:
+
+```
+python -m wmpl.MetSim.PlanetMeteor fit.json --trajectory trajectory.pickle --atmosphere mars.csv --planet mars
+```
+
+`fit.json` is the fit saved by the MetSim GUI or by the Dynesty fit, and `mars.csv` is the density profile of
+the atmosphere (see below). To try it on the example in the repository, use the two files in
+`wmpl/MetSim/examples/20100228_222447_Kosice/`. The script prints what it does and saves two files next to the
+fit, or in `--output_dir`:
+
+- `fit_mars.json`, the simulation on the planet. It opens in the GUI like any other fit, and the GUI keeps the
+  atmosphere, the gravity and the radius of the planet. Copy it to another folder with the trajectory first, as
+  the GUI saves its latest fit next to the trajectory and would write over the one for the Earth.
+- `fit_mars.png`, the two light curves against the height.
+
+**The encounter is hypothetical.** A meteoroid which hit the Earth has a node of its orbit at the Earth. To
+hit Mars, its orbit first has to precess until a node is at the orbit of Mars.
+
+![Winchcombe on the Earth and on Mars](figures/MetSim_planet_winchcombe.png)
+
+*The simulated light curve of the Winchcombe fireball on the Earth and as it would look on Mars. The density of
+the atmosphere of Mars is from the Mars Climate Database. The last three fragmentations do not happen on Mars,
+because the dynamic pressure does not get high enough.*
+
+What changes on the planet:
+
+- **Speed.** The [entry speed](PlanetEncounter.md) is computed from `a`, `e` and `i` of the trajectory. The
+  mean speed is used, and the range along the orbit is printed. Give another orbit with `--orbit A E INCL`, or
+  the speed at the height of 180 km with `--speed` (km/s).
+- **Zenith angle.** It is the same as on the Earth at the height of 100 km. Give another one with `--zenith`
+  (deg).
+- **Atmosphere, gravity and radius.** They are those of the planet, and the rotation of the Earth is removed.
+- **Beginning and end.** The simulation begins at 180 km. It ends at the bottom of the density profile, as the
+  thin air lets large fragments get much lower than on the Earth.
+- **Heights of the erosion and of the fragmentations.** They are moved, as described next.
+
+The meteoroid itself stays the same: its mass, density, ablation and erosion coefficients, grains and
+compressive strength. The zero-magnitude power `P_0m` also stays, and `--p0m` (W) changes it.
+
+#### How the heights are moved
+
+A fit says that the erosion starts at e.g. 95 km. That height means nothing on Mars, where the air at the ground
+is almost 100 times thinner. So the script finds out what the meteoroid felt at that height on the Earth, and
+looks for the height on the planet where it feels the same. `--condition` chooses what is compared:
+
+| `--condition` | What is the same on both planets |
+|---|---|
+| `dynamic_pressure` (default) | `density*speed^2`, the pressure which breaks the meteoroid |
+| `density` | The density of the air |
+| `energy` | The energy received from the air per unit cross-section since the beginning |
+
+This is done for the start and the change of the erosion (`erosion_height_start` and `erosion_height_change`)
+and for every entry of the fragmentation file (`A`, `M`, `F`, `EF` and `D`). For the Winchcombe fireball:
+
+```
+Heights moved to where the dynamic pressure is the same:
+                      Earth (km)         kPa    Mars (km)
+A                         66.000       22.44       51.713
+EF 0.2 %                  65.300       24.77       50.756
+EF 1 %                    62.000       38.92       46.173
+EF 1.5 %                  59.000       57.69       42.066
+EF 36 %                   56.250       81.57       38.475
+EF 46 %                   56.200       82.08       38.413
+EF 20 %                   48.000       210.7       29.019
+EF 30 %                   46.000       260.2       26.870
+EF 30 %                   44.500       302.2       25.261
+EF 37 %                   40.800       419.9       20.840
+D 28 %                    35.100       567.4            -  not reached, at most 514.8
+A                         35.100       567.4            -  not reached, at most 514.8
+F 25 %                    34.900       573.1            -  not reached, at most 514.8
+
+Earth: 13.64 km/s, peak magnitude -10.37 at 54.18 km (zero-magnitude power 1500 W)
+Mars: 15.50 km/s, peak magnitude -10.91 at 36.34 km (zero-magnitude power 1500 W)
+```
+
+- The heights are moved one after the other from the top down. Each one depends on how much mass was lost and
+  how much the meteoroid slowed down before it.
+- The pressure is that of the fragment which breaks. An entry with a parent uses the path of that parent.
+- If the condition is never reached on the planet, the event does not happen at all. The fragments it would
+  have made do not exist, so their own entries do not happen either.
+- A height which was not active on the Earth stays inactive. An example is an erosion change at 1 m, which the
+  Dynesty fits use for no change.
+- The dynamic pressure rises, reaches a peak, and falls as the meteoroid slows down, so most values are reached
+  twice. The first height on the way down is taken. Only if the event was below the peak on the Earth it is
+  also put below the peak on the planet. It is then marked with `on the falling side`.
+- The disruption by the `compressive_strength` needs no moving, as MetSim compares it with the pressure itself.
+- Entries for the way up of an Earth-grazer are not moved and are left out.
+
+Moving a meteor from the Earth to the Earth gives back the same heights and the same light curve. The tests in
+`wmpl/MetSim/Tests/test_PlanetMeteor.py` check this, and compare the heights in exponential atmospheres with
+the exact ones.
+
+#### The density profile
+
+The file is a table with the height (km) in the first column and the density (kg/m^3) in the second one. The
+columns are separated by commas, semicolons or spaces. Further columns and the header are skipped, and the
+heights can be in any order. The profile has to reach 180 km.
+
+WMPL does not include a profile for Mars, because the Mars Climate Database may not be passed on. Get one from
+its [web interface](https://www-mars.lmd.jussieu.fr/mcd_python/):
+
+1. Choose the density as the variable, and one place, season and time of the day.
+2. Give a range of altitudes, e.g. `0 60000` (m above the surface).
+3. Save the ASCII file linked under the plot. Its heights are in meters, which the script recognizes.
+4. The interface gives a limited number of levels at a time. Repeat this for the next altitudes, e.g.
+   `62000 120000` and `122000 200000`, and put the files together into one. No height may be there twice.
+
+If you publish the results, cite Forget et al. (1999), *Improved general circulation models of the Martian
+atmosphere from the surface to above 80 km*, JGR 104, 24155, and Millour et al. (2018), *The Mars Climate
+Database (version 5.3)*, From Mars Express to ExoMars Scientific Workshop.
+
+#### Limits
+
+- The luminous efficiencies were measured or computed for the air of the Earth. How bright a meteor is in the
+  CO2 atmosphere of Mars is not known well, so the magnitudes are less certain than the heights.
+- The density of the atmosphere of Mars changes with the season, the time of the day, the place and the dust.
+  Run the script with several profiles to see how much this matters.
+- The same event at the same pressure is an assumption. Compare the three conditions to see how much depends
+  on it. The peak of the Winchcombe fireball on Mars is at -10.9 mag and 36.3 km with the dynamic pressure, at
+  -11.1 mag and 34.4 km with the density, and at -10.7 mag and 38.6 km with the energy.
+- The planet is a sphere without rotation or wind.
+- Whether a camera would see the meteor is not computed.
+
+The method follows Vovk et al. (2026), *From Earth Meteors to Mars: Predicting Where to See the First Martian
+Meteors*, [arXiv:2608.16558](https://arxiv.org/abs/2608.16558).
+
+In Python, `simulateOnPlanet()` of the same module gives the two simulations and the moved heights. To change
+the planet by hand, set `g0` (m/s^2), `r_earth` (m) and the density table (`atm_table_ht`, m, from the bottom
+up, and `atm_table_log10_rho`) in the constants.
+
 ## Stepping through time
 
-The equations cannot be solved on paper, so the simulation takes them in steps of `dt`. In each step, the
-mass, the speed and the length of a fragment are advanced **together** with the 4th order Runge-Kutta
-method (`ablationStepRK4()` in `MetSimErosionCyTools.pyx`):
+The equations of a fragment which erodes or changes its shape cannot be solved on paper, so the simulation
+takes them in steps of `dt`. In each step, the mass, the speed and the length of the main fragment and of the
+fragments are advanced **together** with the 4th order Runge-Kutta method (`ablationStepRK4()` in
+`MetSimErosionCyTools.pyx`). The grains take the same steps, but from the solution of their motion (see
+[The motion of the grains](#the-motion-of-the-grains)):
 
 1. Take the rates of change at the start of the step.
 2. Use them to estimate the state half a step later, and take the rates there. Do it twice.
@@ -98,34 +240,103 @@ At each of the four stages, the air density is taken at the height where the fra
 stage. This matters: a fast meteor descends by 50-150 m in one step, and the air density changes by 1-2 %
 over that distance, so the density at the start of the step is not good enough.
 
-A small grain deep in the atmosphere can lose most of its mass or speed within a fraction of a step. A step
+A small fragment deep in the atmosphere can lose most of its mass or speed within a fraction of a step. A step
 which would change the mass or the speed by more than 30 % is split into two halves, and again if needed,
 until every piece resolves the motion, and the pieces get longer again once it does. Larger fragments are
 never split, as they change by much less than that in a step.
+
+The erosion starts and changes at given heights, and the fragmentation entries are applied at given heights.
+The step in which a fragment passes such a height is taken in parts: the first part ends a millimetre below
+the height, the change is made there, and the next part takes all fragments to the end of the step
+(`splitTimeStep()` in `MetSimErosion.py`). Without it, the change would be made at the end of the step, up to
+`v*dt` further along the path (75 m at 15 km/s and 5 ms). Moving the height by less than that could then change
+nothing, and moving it a little more would change the light curve in a jump, which a fit cannot follow.
+
+The results are still given once per step, at its end, so their times are equally spaced by `dt`. The light of
+a step taken in parts is the average of the parts. A fragment which ends in one of the parts, e.g. one that
+turns completely into dust, keeps the height and the length at which it ended. The time saved for a
+fragmentation entry is the exact time at which it was applied. If an entry is at the same height as the entry
+of its parent fragments, it is applied up to one step after it.
 
 The loop which takes every fragment through a step is written in Cython (`ablateAllCy()` in
 `MetSimErosionCyTools.pyx`, called by `ablateAll()` in `MetSimErosion.py`), and the fragments are a Cython
 class with typed fields, so that a step of a fragment runs without Python objects. The rare events, the
 erosion into grains, the disruption, the fragmentation entries, the end of a fragment and the wake, are the
-Python functions of `MetSimErosion.py`. The loop computes in the same order and with the same functions of
-the C library as the Python loop it replaced, so it gives the same results to the last bit. It runs 1.6-5.6
-times faster on 24 saved fits (3.7 times in total), most on meteors which erode into many grains. On the
-fast meteors of the Dynesty example it is 1.6 times faster (median of 41 runs), as the Runge-Kutta steps,
-which were already in Cython, take most of the time there.
+Python functions of `MetSimErosion.py`. The tests run the same loop in Python
+(`wmpl/MetSim/Tests/MetSimErosionReference.py`) and check that it gives the same results to the last bit. The
+loop in Cython runs 1.6-5.6 times faster on 24 saved fits (3.7 times in total).
 
 ![Speed of the loop in Cython](figures/MetSim_cython_speedup.png)
 
 The substeps are also chosen so that few are wasted. Each fragment remembers the last substep which resolved
 its motion and starts the next step from it, instead of from the full step. After a resolved substep, the
 next one is twice as long only if the last one changed the mass and the speed by at most half of the 30 %
-limit, as a substep which changed them by more would fail when doubled. Before, 43 % of the Runge-Kutta
-steps of the Dynesty runs were such failed tries. The powers in the Runge-Kutta steps are also computed with
-the real `pow()` of C, which Cython compiled to the slower complex `pow()` before. Together, this makes the
-Dynesty runs 1.9 times faster (median of 41 runs) and the 24 saved fits 1.3 times faster in total, and
-changes their light curves by at most 0.01 mag and their lengths by at most 0.3 m. The figure shows the
-largest change of every case against the loop before, where a change of 1e-14 mag or 1e-7 m is none.
+limit, as a substep which changed them by more would fail when doubled. This made the Dynesty runs 1.9 times
+faster (median of 41 runs) and the 24 saved fits 1.3 times faster in total, and changed their light curves by
+at most 0.01 mag and their lengths by at most 0.3 m. The figure shows the largest change of every case against
+the loop before, where a change of 1e-14 mag or 1e-7 m is none.
 
 ![Speed and change of the results of the substeps](figures/MetSim_rk4_substeps.png)
+
+## The motion of the grains
+
+A simulation has one main fragment, a few fragments and thousands of grains, so 97-99 % of all steps are steps
+of grains. A grain is much simpler than the other fragments: it does not erode, does not break up and keeps its
+shape. The equations of such a body have a solution. Dividing the mass loss by the drag gives the mass from the
+speed alone,
+
+```
+m = m0*exp(sigma/2*(v^2 - v0^2))
+```
+
+which means that only the speed has to be followed. The light does not have to be integrated either, as it is the
+part `tau` of the kinetic energy which the grain lost. The speed follows from the mass of the air the grain swept
+up. Its full formula has exponential integrals, which are slow to compute and overflow for fast grains which
+ablate easily, so MetSim takes its series in one step (`grainStepC()` in `MetSimErosionCyTools.pyx`):
+
+```
+e = K*m^(-1/3)*rho_atm*v*dt                 (part of the speed lost at the initial deceleration)
+s = sigma*v^2/6
+v_new = v*(1 - e + (1 - s)*e^2 + (-1 + 3*s - 4/3*s^2)*e^3 + (1 - 6*s + 43/6*s^2 - 2*s^3)*e^4)
+```
+
+The length is the integral of the same series over the step. The air density is taken once, at the height in the
+middle of the step, instead of four times. The series is used while a grain loses at most 10 % of its speed and
+20 % of its size (the cube root of the mass). A step in which it would lose more is taken in parts, until the mass
+is below `m_kill` or the speed below `v_kill`, and the light is taken only until then. `tau` and `beta` are
+taken at the mean square of the speed, or averaged over the step if the grain changes a lot in it. They are
+interpolated from a table, which is made from the same functions which the other fragments use.
+
+Everything else is as before. The grains are still fragments in the same loop, with the same releases, gravity,
+wake, ionization and light curves of the fragmentation entries, and nothing has to be chosen or set. The main
+fragment and the other fragments are still integrated, as they erode, change their shape and break up, and there
+are few of them. The idea to use the closed form of the ablation of a single body comes from Eloy Pena-Asensio's
+pull request #259, a simulation built on the alpha-beta solution.
+
+![Light curve of Winchcombe, its change, and the speed](figures/MetSim_grain_solution.png)
+
+The figure shows the simulated light curve of the Winchcombe fireball, and how much it changes with the solution
+instead of the integration (blue). This is at most 0.00004 mag, and much less than the error of the 5 ms step
+itself, which is the change to a step of 0.2 ms (grey). Changes below 1e-7 mag are not shown. The table compares
+saved fits at a step of 5 ms with the integration at 0.2 ms, in frames of 1/30 s within 3 mag of the peak. The
+light error is the median and the largest one, and the time is the one of a simulation on one core.
+
+| Fit | Light error, integrated (mag) | Light error, solution (mag) | Time, integrated (ms) | Time, solution (ms) | Faster |
+|---|---|---|---|---|---|
+| Winchcombe | 0.0003 / 0.013 | 0.0003 / 0.013 | 437 | 83 | 5.3x |
+| Golden | 0.0001 / 0.002 | 0.0001 / 0.003 | 292 | 53 | 5.5x |
+| Kosice (example) | 0.0002 / 0.003 | 0.0002 / 0.003 | 887 | 216 | 4.1x |
+| CAMO meteor | 0.0003 / 0.004 | 0.0003 / 0.004 | 237 | 43 | 5.5x |
+| 2022 WJ1 | 0.0001 / 0.011 | 0.0001 / 0.010 | 222 | 64 | 3.5x |
+| Alberta | 0.0008 / 0.007 | 0.0008 / 0.007 | 57 | 15 | 3.8x |
+
+The length of the leading fragment changes by less than 0.02 m in these fits. In 120 simulations with random
+parameters, from faint meteors to fireballs of 10 tonnes, the light changes by 0.00003 mag at the median. It
+changes by up to 0.012 mag for fine dust deep in the atmosphere, where the integration was less accurate than
+the solution. One call of the likelihood of the nested sampling of a faint meteor is 4.7 times faster, and the
+logarithm of the likelihood changes by less than 0.1 close to the best fit. The gain depends on how many grains
+there are: it was 1.1-7.3 times in 14 more saved fits (3 times at the median), with the same accuracy. A
+simulation without grains is as fast as before.
 
 ## Erosion into grains
 
@@ -142,8 +353,51 @@ the bins are released as fragments that stand for a fraction of a grain. This wa
 - all of the eroded mass ends up in grains, and
 - the grains have the same masses whatever the time step.
 
+### Fractions of grains
+
+A meteoroid which erodes into a few large grains releases them one by one, so its light curve, lag and wake jump
+if a small change of a parameter releases a grain one step earlier or later. This is right for one meteoroid, but
+it makes automatic fits difficult. With `erosion_grain_fractions` set to `true` in the JSON file with the
+constants (`false` by default), every bin releases its fraction of a grain in every step instead. The simulation
+is then the average of many meteoroids with the same parameters and changes smoothly with them:
+
+- The leading fragment is where the grains, counted from the front, add up to one. There can be some light in
+  front of it, from the grains which only some of the meteoroids have there.
+- The light curve, the lag and the wake are the same as with whole grains if there are many grains, and differ if
+  there are only a few large ones. In five meteors measured with CAMO, the light changed by up to 12 % and the
+  leading fragment by up to 110 m, but by less than 5 m in three of them. So compare a fit only with simulations
+  which use the same option.
+- A disruption still makes whole fragments.
+- The simulation takes 2 to 4 times longer.
+
+`wmpl.Dynesty` turns the option on if it fits the wake.
+
+### Time at which the grains are released
+
+The grains eroded in a step leave the fragment all through it. They are released together in the middle of the
+step, with the motion which the fragment has there, and they ablate for the other half of the step. If they
+were released at the end of the step, all of their light would come late, by about a third of the step
+(`0.34*dt`, or 1.7 ms at 5 ms).
+
+| Eroding meteoroid | Error of the light curve at 5 ms, released at the end | Released in the middle |
+|---|---|---|
+| 2e-5 kg at 40 km/s | 0.07 mag | 0.001 mag |
+| 2e-5 kg at 65 km/s | 0.10 mag | 0.001 mag |
+| 100 kg at 15 km/s | 0.02 mag | below 0.001 mag |
+
+The errors are the 95th percentiles of the difference from a simulation with a step of 0.2 ms (0.5 ms for the
+100 kg meteoroid), averaged over frames of 20 ms, for the part of the light curve within 4 mag of the peak. A
+disruption by the dynamic pressure (`disruption_on`) still happens at the end of a step, one to two steps after
+the pressure exceeds the strength.
+
 A fragment which ends because it is too slow (`v_kill`), too low (`h_kill`) or too far (`len_kill`) does not
-release them, as grains with its speed and height would end in their first step.
+release the grains of its last step, as grains with its speed and height would end soon after.
+
+The wake (`compute_wake`) has the light of all fragments which shine in the step, also of the grains which are
+released or end in it, so the light of the wake adds up to the light curve. As the luminosity is the average
+over the step, the fragments are placed where they were in the middle of it. This works for meteors, but very
+fine grains (below about 1e-9 kg) of a fireball below 45 km slow down and end within one step. Their wake needs
+a smaller step.
 
 The figure shows it for a 1e-7 kg meteoroid. On the left, the share of the eroded mass that goes into
 grains of each mass, at a 5 ms and a 0.5 ms step. If every step rounds the number of grains in a bin down
@@ -155,15 +409,15 @@ distribution is the same at any step, and so is the light curve (middle and righ
 
 ## Fragmentation entries
 
-The fragmentation file of the GUI lists events at given heights:
+The [fragmentation file of the GUI](MetSimGUI.md#fragmentation-file) lists events at given heights:
 
 | Type | What it does |
 |---|---|
-| `M` | Changes the main fragment: ablation coefficient, erosion coefficient, grain masses, mass index. The erosion coefficient of the entry is kept from its height down; the height-dependent erosion coefficient (`erosion_height_change`) no longer applies to the main fragment after that. |
+| `M` | Changes the main fragment: ablation coefficient, Gamma, erosion coefficient, grain masses, mass index. The erosion coefficient of the entry is kept from its height down; the height-dependent erosion coefficient (`erosion_height_change`) no longer applies to the main fragment after that. |
 | `A` | Changes the ablation coefficient and Gamma of all fragments. |
-| `F` | Splits off single-body fragments with a percentage of the mass of the main fragment, at most 100 %. |
-| `EF` | Splits off eroding fragments. The mass index is 2.0 if none is given. |
-| `D` | Releases dust grains with a percentage of the mass. The mass index is 2.0 if none is given. |
+| `F` | Splits off single-body fragments with a percentage of the mass of the main fragment, at most 100 %. A Gamma given in the entry is the drag coefficient of the new fragments. |
+| `EF` | Splits off eroding fragments. The mass index is 2.0 if none is given. A Gamma given in the entry is the drag coefficient of the new fragments and of their grains. |
+| `D` | Releases dust grains with a percentage of the mass. The mass index is 2.0 if none is given. A Gamma given in the entry is the drag coefficient of the grains. |
 
 The figure shows an `M` entry at 95 km that sets the erosion coefficient to 0.6 s^2/km^2. The new
 coefficient must stay below 95 km (left, blue), and it changes the light curve (middle). On the right, the
@@ -171,6 +425,41 @@ count of active fragments, which ends the simulation when it reaches zero, must 
 are really active, also after a disruption.
 
 ![Fragmentation entries and the count of active fragments](figures/MetSim_fragmentation.png)
+
+The fragments made by an `F` or `EF` entry with a name can break again. An `M`, `F`, `EF` or `D` entry with
+that name as its parent is applied to each of these fragments, instead of the main fragment, when the fragment
+passes the height of the entry, and its mass percentage is of that fragment. An `M` entry with an erosion
+coefficient also starts the erosion of the fragments of an `F` entry. An `A` entry changes all fragments, so it
+cannot have a parent. This writes a fragmentation cascade like that of the semi-empirical model of Borovička
+et al. (2013, 2020), in which groups of fragments made high up break into dust further down. Their model of
+the Košice fall (Borovička et al. 2013, MAPS 48, 1757, Table 5) needs this: 1300 of its 3500 kg go into groups
+of 5 and 10 kg fragments at 55 km, which break at 34-37 km. Without them breaking, the 190 fragments would
+reach the ground as 3 and 6 kg meteorites.
+
+This model of the Košice fall is in `wmpl/MetSim/examples/20100228_222447_Kosice`, with the entries in
+`metsim_fragmentation.txt`. Copy the folder and open it with the GUI, which writes its files into the folder of
+the trajectory:
+
+```
+python -m wmpl.MetSim.GUI 20100228_222447_trajectory.pickle --lc 20100228_222447_lc.csv --load .
+```
+
+The largest fragments end with 6.46, 1.94 and 0.34 kg, against 6.5, 2.0 and 0.34 kg in Table 5. The `README.md`
+of the folder gives the source of each file and parameter. The trajectory is not a solution of the original
+measurements, which are not published, but was made from the published lengths.
+
+The names and the parents are two optional columns of the fragmentation file, `Name` and `Parent`, after the
+mass index. The GUI only writes them if an entry uses them, because older versions of WMPL cannot read a file
+with these columns, and would write it back without its entries.
+
+With "Show individual fragments" checked in the GUI, a run also keeps the light, the motion and the mass of
+the fragments of every entry. Each `F` and `EF` entry has its own color in the magnitude, velocity and lag
+plots, and in the plots of the mass loss and of the luminous efficiency. The label at the end of a line is the
+name of the fragments, or the type and the number of the entry (e.g. `EF2` for the second `EF` entry) if it has
+no name. The grains and the dust are dashed, in the color of the fragments they come from, and red if they come
+from the main fragment. A star on the light curve marks where fragments with a name break again. If an entry
+makes several fragments, the light is that of all of them, and the velocity, the lag and the mass are those of
+the leading one.
 
 ## Checks against an exact solution
 
@@ -203,17 +492,18 @@ eroding CAMO meteors changed a lot with the time step: the end height by up to 2
 light-curve residuals of two Orionids went from 0.15 and 0.26 mag to 1.9 and 1.5 mag. The lag at the end of
 a US fireball of 2025 moved by 1.2 km. These fits had been tuned, without anyone knowing, to the numerical
 error of the time step. With the coupled steps and the grain bins (blue), the largest changes are 0.14 km
-in the end height and 0.13 mag in the RMS of the residuals, 15 times smaller. What is left comes from things
+in the end height and 0.13 mag in the RMS of the residuals, 15 times smaller. What was left came from things
 which happen at the end of a step: the start of the erosion, a fragmentation entry, or the end of a
-fragment. The largest change left in the lag, 0.3 km for the CAMO Lyrid, is of that kind: once the main
+fragment. The first two now happen at their heights (see [Stepping through time](#stepping-through-time)).
+The largest change left in the lag, 0.3 km for the CAMO Lyrid, is of that kind: once the main
 fragment is gone, the leading fragment is the leading grain, and the step in which it ends sets where the
 lag stops (at 75 % of the path the two steps agree to 0.3 m).
 
 The substeps also matter for short flares from fragmentation entries. Dust released deep in the atmosphere
 burns up within a fraction of a step, and a step which does not resolve it loses 13-15 % of the light of the
-flares of the 2022 WJ1 and the Ontario 2022 fireballs at their time step. With the substeps, the light in the
-flares is the same as with a 10 times smaller step, and their peaks are 0.3-0.4 mag brighter than with the
-steps taken separately. The peak magnitude of a flare shorter than a step still depends on the
+flares of the 2022 WJ1 and the Ontario 2022 fireballs at their time step. With the step taken in parts, the
+light in the flares is the same as with a 10 times smaller step, and their peaks are 0.3-0.4 mag brighter than
+with the steps taken separately. The peak magnitude of a flare shorter than a step still depends on the
 step, as the light of a step is its average over the step, but the light in the flare does not.
 
 ![Two old fits, before and after, each at its own time step and a 10 times smaller one](figures/MetSim_fit_examples.png)
@@ -230,8 +520,19 @@ for meteors and fireballs, and the grains do not depend on it, so a smaller step
 Use a larger step only for long, slow events such as earthgrazers, and check the result once with a step
 10 times smaller.
 
-The erosion starts at the end of the step in which the fragment passes `erosion_height_start`, so the start
-can be late by up to `v*dt`, which is under a kilometre.
+The start and the change of the erosion and the fragmentation entries do not depend on the step, as they are
+made at their heights. The end of a fragment is still at the end of a step, up to `v*dt` further along the
+path, and the disruption at a dynamic pressure (`compressive_strength`) one to two steps after the pressure
+exceeds the strength.
+
+The light of a step is its average over the step, but it is given at the height at the end of the step, so a
+light curve against height is `v*cos(z)*dt/2` too low, e.g. 110 m at 60 km/s, 45 degrees and 5 ms. The
+nested-sampling fits do not have this offset where the exposure of the camera is longer than the step, as the
+light is averaged over the time of every frame.
+
+A flare which is shorter than a few steps, e.g. of fine dust, needs a smaller step. Its light is averaged over
+every step, so its peak changes with the time at which the flare starts within a step, by up to 0.2 mag for a
+flare as short as one step. The total light of the flare does not change.
 
 ## Limits of the model
 

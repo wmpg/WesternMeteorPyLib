@@ -847,6 +847,28 @@ def estimateHullOverlapRatio(hull1, hull2, niter=200, volume=False):
 ##############################################################################################################
 
 
+def circularInterval(angles, ci):
+    """ The confidence interval of angles on one continuous arc: the angles are unwrapped to within pi of
+        their circular mean, which puts the cut of the circle opposite the mean, before the percentiles are
+        taken, so the lower end is below the upper one.
+
+    Arguments:
+        angles: [array-like] Angles (radians).
+        ci: [float] Confidence interval, e.g. 95 (%).
+
+    Return:
+        (lower, upper): [float] The ends of the interval (radians), within pi of the circular mean.
+    """
+
+    angles = np.asarray(angles, dtype=float)
+    mean = scipy.stats.circmean(angles)
+    unwrapped = mean + (angles - mean + np.pi)%(2*np.pi) - np.pi
+    lower, upper = np.percentile(unwrapped, [50 - ci/2.0, 50 + ci/2.0])
+
+    return float(lower), float(upper)
+
+
+
 def confidenceInterval(data, ci, angle=False):
     """Compute confidence intervals for the given data.
 
@@ -956,6 +978,34 @@ def weightedMedian(x, weights):
 
 
 
+def weightedQuantiles(x, weights, quantiles):
+    """ Compute quantiles of weighted values. They are interpolated linearly, so that equal weights give the
+        same values as the 'hazen' method of numpy.quantile.
+
+    Arguments:
+        x: [ndarray] Values.
+        weights: [ndarray] Non-negative weights of the values, at least one of which is above zero.
+        quantiles: [ndarray] The quantiles, from 0 to 1.
+
+    Return:
+        [ndarray] Values of the quantiles.
+    """
+
+    x = np.asarray(x, dtype=np.float64)
+    weights = np.asarray(weights, dtype=np.float64)
+
+    # Values without a weight would change the interpolation
+    x, weights = x[weights > 0], weights[weights > 0]
+
+    # Put every value in the middle of its weight
+    sort_ind = np.argsort(x)
+    weights = weights[sort_ind]
+    positions = (np.cumsum(weights) - 0.5*weights)/np.sum(weights)
+
+    return np.interp(quantiles, positions, x[sort_ind])
+
+
+
 def integratedAutocorrTime(data, max_lag=None):
     """ Compute the integrated autocorrelation time of a series, 1 plus twice the sum of its
         autocorrelations at the lags 1, 2, ... up to the first one which is not positive. It is about 1 for
@@ -993,6 +1043,36 @@ def integratedAutocorrTime(data, max_lag=None):
         tau += 2*rho
 
     return tau
+
+
+
+def jackknifeInterval(estimate, estimates_without, ci=95.0):
+    """ Jackknife interval of an estimate from its values with every sample left out in turn, the estimate
+        +/- t*sigma, with sigma = sqrt((n - 1)/n*sum((x_i - x_mean)**2)) the jackknife standard error of the n
+        values x_i and t the quantile of Student's t distribution with n - 1 degrees of freedom. For the mean
+        of a sample it is the Student's t interval of the mean.
+
+    Arguments:
+        estimate: [float] Estimate from all samples.
+        estimates_without: [ndarray] Estimate without every sample in turn.
+
+    Keyword arguments:
+        ci: [float] Confidence level of the interval (percent). 95 by default.
+
+    Return:
+        (lower, upper): [tuple of floats] Limits of the interval, NaN with fewer than two values.
+    """
+
+    estimates_without = np.asarray(estimates_without, dtype=np.float64)
+    n = len(estimates_without)
+
+    if n < 2:
+        return np.nan, np.nan
+
+    sigma = np.sqrt((n - 1)/n*np.sum((estimates_without - np.mean(estimates_without))**2))
+    half_width = scipy.stats.t.ppf(0.5 + ci/200.0, n - 1)*sigma
+
+    return estimate - half_width, estimate + half_width
 
 
 
@@ -1306,9 +1386,14 @@ def fitConfidenceInterval(x_data, y_data, conf=0.95, x_array=None, func=None):
 
 
 def generateDatetimeBins(dt_beg, dt_end, bin_days=7, utc_hour_break=12, tzinfo=None, reverse=False):
-    """Given a beginning and end datetime, bin this time range into bins bin_days long. The bin edges will
-        be at utc_hour_break UTC. 12:00 UTC is chosen because at that time it is midnight at the International
-        Date Line, and it is very unlikely that there are any meteor cameras there.
+    """ Given a beginning and end datetime, bin this time range into bins bin_days long. For bins a day or
+        longer, the bin edges will be at utc_hour_break UTC. 12:00 UTC is chosen because at that time it is
+        midnight at the International Date Line, which keeps most nights inside one bin. It does not keep
+        all of them there: 12:00 UTC is local midnight in New Zealand and falls in the evening in Australia,
+        so nights there can straddle an edge. Callers that select data by night folder must therefore also
+        look at the folder from the previous day (CorrelateRMS does). Bins shorter than a day are not
+        snapped, since snapping would collapse them all onto the same hour; their edges fall every bin_days
+        after dt_beg, and they do split nights.
 
     Arguments:
         dt_beg: [datetime] Begin datetime.
@@ -1317,7 +1402,7 @@ def generateDatetimeBins(dt_beg, dt_end, bin_days=7, utc_hour_break=12, tzinfo=N
     Keyword arguments:
         bin_days: [float] Length of bin in days.
         utc_hour_break: [float] UTC hour when the break in time will occur, i.e. this will be the edges of the
-            time bins.
+            time bins. Only applied when bin_days is a day or longer.
         tzinfo: [tz] pytz timezone object used for times. None by default.
 
     Return:
@@ -1342,11 +1427,13 @@ def generateDatetimeBins(dt_beg, dt_end, bin_days=7, utc_hour_break=12, tzinfo=N
 
         else:
             bin_beg = dt_beg + datetime.timedelta(days=i * bin_days)
-            bin_beg = bin_beg.replace(hour=int(utc_hour_break), minute=0, second=0, microsecond=0)
+            if bin_days > 0.999:
+                bin_beg = bin_beg.replace(hour=int(utc_hour_break), minute=0, second=0, microsecond=0)
 
         # Generate the bin ending edge
         bin_end = bin_beg + datetime.timedelta(days=bin_days)
-        bin_end = bin_end.replace(hour=int(utc_hour_break), minute=0, second=0, microsecond=0)
+        if bin_days > 0.999:
+            bin_end = bin_end.replace(hour=int(utc_hour_break), minute=0, second=0, microsecond=0)
 
         # Check that the ending bin is not beyond the end dt
         end_reached = False
@@ -1422,6 +1509,162 @@ def expSegmentIntegral(rho_0, scale, dh):
 
     return rho_0*dh*np.where(x == 0, 1.0, np.expm1(x_safe)/x_safe)
 
+
+
+def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
+    """ Interpolate states between stored ones with cubic Hermite polynomials, which use the positions and the
+        velocities at both ends of an interval.
+
+    Arguments:
+        grid_t: [ndarray] Times of the stored states, at least two.
+        grid_pos: [ndarray] Positions of the stored states, shape (M, 3).
+        grid_vel: [ndarray] Velocities of the stored states, the derivatives of the positions with time, shape
+            (M, 3).
+        times: [ndarray] Times to interpolate at, within the stored ones.
+
+    Return:
+        (positions, velocities): [ndarray] Interpolated positions and velocities, shape (N, 3).
+    """
+
+    # Sort the grid by time, as a backward propagation stores it in reverse
+    order = np.argsort(grid_t)
+    grid_t, grid_pos, grid_vel = grid_t[order], grid_pos[order], grid_vel[order]
+
+    i = np.clip(np.searchsorted(grid_t, times, side='right') - 1, 0, len(grid_t) - 2)
+    h = (grid_t[i + 1] - grid_t[i])[:, None]
+    s = ((times - grid_t[i])[:, None])/h
+
+    p0, p1 = grid_pos[i], grid_pos[i + 1]
+    m0, m1 = grid_vel[i]*h, grid_vel[i + 1]*h
+
+    h00 = 2*s**3 - 3*s**2 + 1
+    h10 = s**3 - 2*s**2 + s
+    h01 = -2*s**3 + 3*s**2
+    h11 = s**3 - s**2
+
+    positions = h00*p0 + h10*m0 + h01*p1 + h11*m1
+
+    # Derivatives of the basis functions give the velocities
+    d00 = 6*s**2 - 6*s
+    d10 = 3*s**2 - 4*s + 1
+    d01 = -6*s**2 + 6*s
+    d11 = 3*s**2 - 2*s
+
+    velocities = (d00*p0 + d10*m0 + d01*p1 + d11*m1)/h
+
+    return positions, velocities
+
+
+
+def scaleByNoise(values, noise, noise_rel):
+    """ Convert the values to a scale on which their noise is 1 everywhere, if it has a constant part and a
+        part which is relative to the value.
+
+    The scale is linear for the values below the constant noise, and logarithmic for the high ones. There, a
+    model which is too high by some factor is as many sigmas away as one which is too low by the same factor.
+
+    Arguments:
+        values: [float or ndarray] Values.
+        noise: [float] Constant noise, in the units of the values.
+        noise_rel: [float] Noise relative to the value, 0 if there is only the constant noise.
+
+    Return:
+        [float or ndarray] Scaled values.
+    """
+
+    if noise_rel == 0:
+        return values/noise
+
+    return np.arcsinh(noise_rel*values/noise)/noise_rel
+
+
+
+def boundedLeastSquaresStep(jacobian, residuals, step_min, step_max, damping=1e-3):
+    """ Compute the step of the parameters which minimizes the sum of the squared residuals inside of a box,
+        if the residuals change linearly with the parameters (Gauss-Newton step).
+
+    Arguments:
+        jacobian: [ndarray] Derivatives of the residuals (rows) by the parameters (columns).
+        residuals: [ndarray] Residuals at the present parameters.
+        step_min: [ndarray] Lowest step of every parameter.
+        step_max: [ndarray] Highest step of every parameter. A parameter with the same lowest and highest step
+            is not changed.
+
+    Keyword arguments:
+        damping: [float] Damping of the step (Levenberg-Marquardt), relative to the largest norm of the
+            columns of the Jacobian. 1e-3 by default. It keeps the parameters which do not change the
+            residuals at their values.
+
+    Return:
+        [ndarray] Step of every parameter.
+    """
+
+    step = np.array(step_min, dtype=float)
+    norms = np.linalg.norm(jacobian, axis=0)
+
+    # Skip the parameters which cannot be changed
+    free = step_max > step_min
+    if (not np.any(free)) or (np.max(norms) == 0):
+        return np.clip(np.zeros(len(step)), step_min, step_max)
+
+    # Move the steps which are fixed at a value which is not zero to the residuals
+    residuals = residuals + np.dot(jacobian[:, ~free], step[~free])
+
+    # Add one residual per parameter for the damping
+    n_free = np.count_nonzero(free)
+    matrix = np.vstack([jacobian[:, free], damping*np.max(norms)*np.eye(n_free)])
+    solution = scipy.optimize.lsq_linear(matrix, -np.append(residuals, np.zeros(n_free)), \
+        bounds=(step_min[free], step_max[free]), method='bvls')
+
+    step[free] = np.clip(solution.x, step_min[free], step_max[free])
+
+    return step
+
+
+
+def percentileSigma(percentiles):
+    """ The standard deviation of a Gaussian from its 16th and 84th percentiles, half the distance between
+        them.
+
+    Arguments:
+        percentiles: [list] The 16th, 50th and 84th percentiles, or None.
+
+    Return:
+        [float] The standard deviation, or None without the percentiles.
+    """
+
+    if percentiles is None:
+        return None
+
+    return 0.5*(percentiles[2] - percentiles[0])
+
+
+
+def boundaryDistance(nominal, values, boundary):
+    """ How far a nominal value is from a boundary of the decision, in units of its Monte Carlo spread, and
+        which runs are on the other side.
+
+    Arguments:
+        nominal: [float] The nominal value.
+        values: [list] The values of the runs, None for a run without one.
+        boundary: [float] The boundary.
+
+    Return:
+        (z, sigma, sides): The distance in sigma [float] (None without a spread), the spread [float], and
+            for each run whether it is on the other side of the boundary from the nominal value [list of bool,
+            None for a run without a value].
+    """
+
+    known = np.array([x for x in values if x is not None], dtype=float)
+    if (nominal is None) or (len(known) < 2):
+        return None, None, None
+
+    sigma = float(np.std(known))
+    sides = [None if x is None else bool(np.sign(x - boundary) != np.sign(nominal - boundary)) \
+        for x in values]
+    z = abs(nominal - boundary)/sigma if sigma > 0 else np.inf
+
+    return float(z), sigma, sides
 
 
 

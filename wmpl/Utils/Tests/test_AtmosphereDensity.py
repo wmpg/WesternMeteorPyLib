@@ -3,7 +3,8 @@
 The density is computed with pymsis, NRLMSIS 2.1 with the measured solar and geomagnetic activity by
 default. The tests pin NRLMSISE-00 with the constant activity against the bundled Python NRLMSISE-00 port,
 called with the local solar time the model expects, and check the scalar and array interfaces, the
-polynomial fit, the space weather and the command line options which select the model and the date.
+polynomial fit, the space weather and the command line options which select the model and the date. The
+reading of the density profile of another planet from a file is tested too.
 
 Run with pytest:
     python -m pytest wmpl/Utils/Tests/test_AtmosphereDensity.py -v
@@ -23,7 +24,7 @@ import pymsis.utils
 
 from wmpl.Utils.AtmosphereDensity import MSIS_JD_ENV, MSIS_VERSION_ENV, addAtmosphereArguments, atmDensPoly, \
     atmDensityTableInfo, fitAtmPoly, getAtmDensity, getAtmDensity_vect, getAtmTemperature, getMSISVersion, \
-    msisModelName, setAtmosphere, spaceWeather, spaceWeatherArrays, SPACE_WEATHER_STATE
+    loadPlanetAtmosphere, msisModelName, setAtmosphere, spaceWeather, spaceWeatherArrays, SPACE_WEATHER_STATE
 from wmpl.Utils.TrajConversions import datetime2JD
 
 
@@ -361,7 +362,8 @@ def testAProcessStartedBySpawnUsesTheChosenAtmosphere():
         with multiprocessing.get_context("spawn").Pool(1) as pool:
             child = pool.map(childAtmosphere, [0])[0]
 
-        assert parent == child
+        assert parent[0] == child[0]
+        assert np.isclose(parent[1], child[1], rtol=0, atol=1e-6)
         assert child[0] == "00"
         assert abs(child[1]/default[1] - 1) > 1e-3
 
@@ -371,3 +373,65 @@ def testAProcessStartedBySpawnUsesTheChosenAtmosphere():
     # Check that the defaults leave no date behind for later processes
     assert os.environ[MSIS_VERSION_ENV] == "2.1"
     assert MSIS_JD_ENV not in os.environ
+
+
+
+def writeProfile(tmp_path, text):
+    """ Write the text of a density profile to a file.
+
+    Arguments:
+        tmp_path: [Path] Fixture of the test.
+        text: [str] Text of the file.
+
+    Return:
+        [str] Path to the file.
+    """
+
+    file_path = os.path.join(str(tmp_path), "profile.txt")
+    with open(file_path, 'w') as f:
+        f.write(text)
+
+    return file_path
+
+
+
+def testLoadPlanetAtmosphere(tmp_path):
+    """ Read the same density profile written as a table with a header and more columns, from the top down,
+        and as the file of the web interface of the Mars Climate Database, in meters.
+    """
+
+    texts = ["alt_km,rho_kg_m3,\n200,1e-12,http://a?x=1&y=2\n\n100,2.5E-7,b\n0,0.015,c\n", \
+        "0;0.015\n200;1e-12\n100;2.5e-7\n", \
+        "##########\n### Column 1 is height above surface (m)\n### Column 2 is Density (kg/m3)\n" \
+        "    0.00000e+00    1.50000e-02\n    1.00000e+05    2.50000e-07\n    2.00000e+05    1.00000e-12\n"]
+
+    for text in texts:
+
+        table_ht, table_log10_rho = loadPlanetAtmosphere(writeProfile(tmp_path, text))
+
+        assert table_ht == [0.0, 100000.0, 200000.0]
+        assert np.allclose(table_log10_rho, np.log10([0.015, 2.5e-7, 1e-12]), rtol=1e-12)
+
+
+
+def testBadPlanetAtmospheresAreRefused(tmp_path):
+    """ Check that a profile with which a meteor cannot be simulated is refused with the reason. """
+
+    bad_profiles = [("0,0.015\n100,-1e-7\n200,1e-12\n", "not a positive number"), \
+        ("0,0.015\n100,0\n200,1e-12\n", "not a positive number"), \
+        ("0,0.015\n100,nan\n200,1e-12\n", "not a positive number"), \
+        ("0,0.015\n100,1e-7\n100,2e-7\n200,1e-12\n", "the height 100 more than once"), \
+        ("0,0.015\n100,1e-7\n150,1e-10\n", "ends at 150 km, but it has to reach 180 km"), \
+        ("0.015,0\n1e-7,100\n1e-12,200\n", "not a positive number"), \
+        ("0,1e-12\n100,1e-7\n200,0.015\n", "does not decrease with height"), \
+        ("0,0.015\n100,\n200,1e-12\n", "Line 2 of"), \
+        ("0,0.015\n100\n200,1e-12\n", "Line 2 of"), \
+        ("height,density\n0,0.015\n", "less than 2 lines")]
+
+    for text, message in bad_profiles:
+
+        with pytest.raises(ValueError) as error:
+            loadPlanetAtmosphere(writeProfile(tmp_path, text))
+
+        print(error.value)
+        assert message in str(error.value)

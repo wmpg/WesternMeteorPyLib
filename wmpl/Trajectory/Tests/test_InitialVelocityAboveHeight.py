@@ -14,7 +14,7 @@ import io
 import numpy as np
 import scipy.optimize
 
-from wmpl.Trajectory.Tests.SyntheticTrajectory import DragMeteor, observeMeteor
+from wmpl.Trajectory.Tests.SyntheticTrajectory import DragMeteor, observeMeteor, observeStraightMeteor
 from wmpl.Utils.Math import lineFunc
 
 
@@ -51,3 +51,35 @@ def testTheVelocityAboveAHeightComesWithItsStddev():
     # The solver and the orbit take the standard deviation of the velocity they give
     assert traj.v_init_stddev > 10.0
     assert traj.orbit.v_init_stddev == traj.v_init_stddev
+
+
+
+def testTheVelocityAboveAHeightWeightsThePointsByTheStationWeight():
+    """ Check that the average velocity above a height weights the squared residual of every point by the
+        weight of its station, as the other fits do. Before the fix, the points were weighted by the square
+        of the weight.
+    """
+
+    for drag_fit_timing in [True, False]:
+
+        traj, _, _ = observeStraightMeteor(noise=np.radians(20.0/3600), v_init_ht=70.0, \
+            drag_fit_timing=drag_fit_timing)
+        with contextlib.redirect_stdout(io.StringIO()):
+            traj = traj.run()
+
+        # Take the used points above the height, with the weights of their stations
+        times, dists, weights = [], [], []
+        for obs in traj.observations:
+            used = (obs.ignore_list == 0) & (obs.model_ht >= 70000.0)
+            times.append(obs.time_data[used])
+            dists.append(obs.state_vect_dist[used])
+            weights.append(np.zeros(np.count_nonzero(used)) + obs.weight)
+
+        times, dists, weights = np.concatenate(times), np.concatenate(dists), np.concatenate(weights)
+
+        # The stations have different weights, so the weighting matters
+        assert np.ptp(weights) > 0.5
+
+        # Compare with the line fitted by numpy, which weights the residuals before squaring them
+        slope = np.polyfit(times, dists, 1, w=np.sqrt(weights))[0]
+        assert abs(traj.v_init - slope) < 1e-6*slope

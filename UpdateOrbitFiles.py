@@ -425,8 +425,8 @@ def updateMeteoriteOrbits(url="https://www.meteoriteorbits.info/", min_meteorite
     """ Updates wmpl/share/Meteorites_with_Orbits.csv from the list of meteorites with photographic orbits
         kept at meteoriteorbits.info. All the meteorites that the file does not have are added. The ones it
         already has are only changed if you say so: for each one that differs from the list, the differences
-        are shown and you are asked whether to update it. The existing file is not touched if the new table
-        cannot be read completely.
+        are shown and you are asked whether to update it. The comments of the file are kept. The existing file
+        is not touched if the new table cannot be read completely.
 
     Keyword arguments:
         url: [str] Address of the list.
@@ -537,10 +537,16 @@ def updateMeteoriteOrbits(url="https://www.meteoriteorbits.info/", min_meteorite
 
 
     # Add the new meteorites to the existing file, and update the existing ones only if asked to
+    comments = []
     if (not overwrite) and os.path.isfile(file_path):
 
         with open(file_path, 'r', encoding='utf-8', newline='') as f:
-            file_lines = [line.rstrip('\r\n') for line in f if line.strip() and not line.startswith('#')]
+            file_lines = [line.rstrip('\r\n') for line in f if line.strip()]
+
+        # Keep the comments, except for the date and the column names
+        comments = [line for line in file_lines if line.startswith('#') \
+            and not line.startswith(('# Updated on', '# Ab.'))]
+        file_lines = [line for line in file_lines if not line.startswith('#')]
 
         if ask is None:
             ask = sys.stdin.isatty()
@@ -577,6 +583,8 @@ def updateMeteoriteOrbits(url="https://www.meteoriteorbits.info/", min_meteorite
     # Write the table to a temporary file first, so a failed write does not destroy the existing one
     with open(temp_path, 'w', encoding='utf-8', newline='') as f:
         f.write("# Updated on: {:s}".format(list_date.strftime('%Y/%m/%d')) + ';'*18 + '\n')
+        for comment in comments:
+            f.write(comment + '\n')
         f.write(METEORITES_HEADER + '\n')
         for line in lines:
             f.write(line + '\n')

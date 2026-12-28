@@ -19,6 +19,7 @@ pytest.importorskip("PyQt5")
 
 from wmpl.MetSim.GUI import MetSimGUI
 from wmpl.MetSim.MetSimErosion import Constants
+from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency
 from wmpl.Utils.Math import mergeClosePoints
 from wmpl.Utils.Physics import calcMass
 
@@ -54,7 +55,7 @@ def _standIn(lum_eff_type=0, lum_eff=0.7, with_photometry=True):
 
     Keyword arguments:
         lum_eff_type: [int] Code of the luminous efficiency model. 0 (constant) by default.
-        lum_eff: [float] Constant luminous efficiency (%). 0.7 by default.
+        lum_eff: [float] Constant or type 9 reference efficiency (%). 0.7 by default.
         with_photometry: [bool] Give the observation absolute magnitudes. True by default.
 
     Return:
@@ -90,13 +91,38 @@ def testThePhotometricMassUsesTheChosenModel():
     assert np.isclose(mass_constant, _expectedMass(0.007), rtol=1e-12)
 
     # Check every model
-    for lum_eff_type in range(1, 9):
+    for lum_eff_type in range(1, 11):
         _, mass_model = MetSimGUI.calcPhotometricMass(_standIn(lum_eff_type=lum_eff_type))
         assert np.isclose(mass_model, _expectedMass(lum_eff_type), rtol=1e-12), lum_eff_type
 
     # Check that the models change the mass, RC2001 Type III against Type I
     assert MetSimGUI.calcPhotometricMass(_standIn(lum_eff_type=3))[1] \
         > 5*MetSimGUI.calcPhotometricMass(_standIn(lum_eff_type=1))[1]
+
+
+
+def testVelocityModelRescalesTheInitialMass():
+    """ Check the mass and input box when switching from constant efficiency to type 9 and then iron. """
+
+    gui = _standIn(lum_eff_type=0, lum_eff=4.0)
+    gui.const.m_init = 2*_expectedMass(0.04)
+    disabled = []
+    gui.inputLumEff.setDisabled = disabled.append
+
+    # Evaluate the type 9 efficiency at the average speed
+    gui.lumEffComboBox = SimpleNamespace(currentIndex=lambda: 9)
+    MetSimGUI.updateLumEffType(gui)
+    expected = _expectedMass(luminousEfficiency(9, 4.0, V_AVG, 1.0))
+
+    assert np.isclose(gui.calcPhotometricMass()[1], expected, rtol=1e-12, atol=0)
+    assert np.isclose(gui.const.m_init, 2*expected, rtol=1e-12, atol=0)
+    assert not disabled[-1]
+
+    # The iron model gives 18 percent at 18 km/s
+    gui.lumEffComboBox = SimpleNamespace(currentIndex=lambda: 10)
+    MetSimGUI.updateLumEffType(gui)
+    assert np.isclose(gui.const.m_init, 2*_expectedMass(0.18), rtol=1e-12, atol=0)
+    assert disabled[-1]
 
 
 
