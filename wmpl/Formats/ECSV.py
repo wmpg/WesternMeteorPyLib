@@ -1234,7 +1234,7 @@ FRAGMENT_FLIGHT_CHI2_LIMIT = 4.0
 
 
 
-def fragmentFlights(traj, fragment_trajs, **kwargs):
+def fragmentFlights(traj, fragment_trajs, projections=None, **kwargs):
     """ Fit the flights of additional fragments from their separation from the main one to where every station
         saw them. Only their lines of sight are used, not their trajectories, which are poor if the stations
         hardly converge (see wmpl.Utils.FragmentFlight).
@@ -1245,6 +1245,8 @@ def fragmentFlights(traj, fragment_trajs, **kwargs):
         fragment_trajs: [list] (fragment, trajectory) pairs, from solveFragmentTrajectories().
 
     Keyword arguments:
+        projections: [list] Fragments projected on the main trajectory, from unsolvedFragments(). Those
+            without a trajectory are flown to their lines of sight too. None by default.
         **kwargs: Keyword arguments of FragmentFlight, e.g. the errors of the points.
 
     Return:
@@ -1252,7 +1254,26 @@ def fragmentFlights(traj, fragment_trajs, **kwargs):
             the motion of the main fragment could not be modelled.
     """
 
-    if not fragment_trajs:
+    # Collect the station, the Julian dates, the station positions and the lines of sight of every fragment
+    sights = {}
+    for fragment, frag_traj in fragment_trajs:
+        for obs in frag_traj.observations:
+
+            if obs.ignore_station:
+                continue
+
+            used = np.array(obs.ignore_list) == 0
+            sights.setdefault(fragment, []).append((str(obs.station_id), obs.JD_data[used], \
+                obs.stat_eci_los[used], obs.meas_eci_los[used]))
+
+    # Add the fragments without a trajectory
+    solved = [fragment for fragment, _ in fragment_trajs]
+    for projection in (projections or []):
+        if projection['fragment'] not in solved:
+            sights.setdefault(projection['fragment'], []).append((projection['station_id'], \
+                projection['jd'], projection['stat'], projection['los']))
+
+    if not sights:
         return {}
 
     try:
@@ -1263,33 +1284,54 @@ def fragmentFlights(traj, fragment_trajs, **kwargs):
         return {}
 
     fits = {}
-    for fragment, frag_traj in fragment_trajs:
+    for fragment, stations in sights.items():
 
-        # Collect the lines of sight, at their times from the reference time of the main trajectory
-        station_ids, times, stat, los = [], [], [], []
-        for obs in frag_traj.observations:
+        # Take the times from the reference time of the main trajectory
+        station_ids = [station_id for station_id, jd, _, _ in stations for _ in jd]
+        times = (np.concatenate([jd for _, jd, _, _ in stations]) - traj.jdt_ref)*86400
 
-            if obs.ignore_station:
-                continue
-
-            used = np.array(obs.ignore_list) == 0
-            station_ids += [str(obs.station_id)]*np.count_nonzero(used)
-            times.append((obs.JD_data[used] - traj.jdt_ref)*86400)
-            stat.append(obs.stat_eci_los[used])
-            los.append(obs.meas_eci_los[used])
-
-        fits[fragment] = flight.fit(station_ids, np.concatenate(times), np.vstack(stat), np.vstack(los))
+        fits[fragment] = flight.fit(station_ids, times, np.vstack([stat for _, _, stat, _ in stations]), \
+            np.vstack([los for _, _, _, los in stations]))
 
 
     return fits
 
 
 
-def fragmentFlightReport(fits):
+def flareSpans(flares):
+    """ Join the flare points of all stations which are less than 1.5 frames apart in time.
+
+    Arguments:
+        flares: [list] Flare points from flareHeights().
+
+    Return:
+        [list] (highest, lowest) heights above sea level (m) of every group of points, sorted by time.
+    """
+
+    groups = []
+    for flare in sorted(flares, key=lambda flare: flare['jd']):
+
+        # Take the longest frame of the two cameras
+        if groups and ((flare['jd'] - groups[-1][-1]['jd'])*86400 \
+            <= 1.5*max(flare['frame_dt'], groups[-1][-1]['frame_dt'])):
+            groups[-1].append(flare)
+        else:
+            groups.append([flare])
+
+    return [(max([flare['ht'] for flare in group]), min([flare['ht'] for flare in group])) \
+        for group in groups]
+
+
+
+def fragmentFlightReport(fits, flares=None):
     """ Summarize the flights of additional fragments from their separation from the main one.
 
     Arguments:
         fits: [dict] {fragment: FragmentFit object}, from fragmentFlights().
+
+    Keyword arguments:
+        flares: [list] Flare points from flareHeights(), to give also the values of every fragment if it
+            separated at each flare. None by default.
 
     Return:
         [str] The summary, empty without fragments.
@@ -1333,6 +1375,31 @@ def fragmentFlightReport(fits):
         out_str += "  Last point            : {:.2f} km high, at {:s} km/s from the ground\n".format( \
             summary['ht_last'][2]/1000, intervalStr(summary['vel_last'], 1000))
         out_str += "  Points off the flight : {:.0f} m along the path (rms)\n".format(summary['rms'])
+
+        # Give the values for a separation at every flare, before the fragment was first seen
+        spans = flareSpans(flares or [])
+        if spans:
+            out_str += "  If it separated at a flare (dchi2 is how much worse it fits than at any height):\n"
+
+        for ht_high, ht_low in spans:
+
+            span_str = "{:.2f}".format(ht_high/1000)
+            if ht_high - ht_low >= 10.0:
+                span_str += " - {:.2f}".format(ht_low/1000)
+
+            if (ht_high < fit.ht_range[0]) or (ht_low > fit.ht_range[1]):
+                out_str += "    {:s} km: outside the heights at which it could separate\n".format(span_str)
+                continue
+
+            at_flare = fit.summary(ht_min=ht_low, ht_max=ht_high)
+            if at_flare is None:
+                out_str += "    {:s} km: does not fit (dchi2 > 16)\n".format(span_str)
+                continue
+
+            out_str += "    {:s} km: dchi2 {:.1f}, K {:s} m^2/kg,\n".format(span_str, \
+                at_flare['chi2'] - summary['chi2'], intervalStr(at_flare['k_sep']))
+            out_str += "      mass {:s} kg at the separation, {:s} kg at its last point\n".format( \
+                intervalStr(at_flare['mass_sep']), intervalStr(at_flare['mass_last']))
 
         # Warn about a fragment which does not move as one released from the main one
         if summary['chi2'] > FRAGMENT_FLIGHT_CHI2_LIMIT*fit.n_points:
@@ -2232,12 +2299,13 @@ def oneStationSolution(traj, meteor, input_meteors, time_diffs=None, **noise_kwa
 
     Return:
         [dict] None if the station is not in the trajectory. Otherwise the station_id, and for every point
-            sorted by time, in arrays: jd, eci (point on the path), ht (m), off (signed distance between its
-            line of sight and the path, m), ahead (distance along the path from the main fragment at the
-            same time, m), ht_per_m and ahead_per_m (errors of ht and ahead per metre off the path in the
-            plane of the path and the line of sight). Also off_first, off_last, off_rate (m/s), ahead_first
-            and ahead_last from fits over the noise of the points, off_noise (scatter about the fit, m),
-            los_noise (the same as an angle, rad) and outside (time seen outside the main fragment, s).
+            sorted by time, in arrays: jd, eci (point on the path), stat and los (ECI position of the station
+            and line of sight), ht (m), off (signed distance between its line of sight and the path, m),
+            ahead (distance along the path from the main fragment at the same time, m), ht_per_m and
+            ahead_per_m (errors of ht and ahead per metre off the path in the plane of the path and the line
+            of sight). Also off_first, off_last, off_rate (m/s), ahead_first and ahead_last from fits over
+            the noise of the points, off_noise (scatter about the fit, m), los_noise (the same as an angle,
+            rad) and outside (time seen outside the main fragment, s).
     """
 
     projected = projectFlares(traj, [meteor], input_meteors, time_diffs=time_diffs, **noise_kwargs)
@@ -2277,7 +2345,7 @@ def oneStationSolution(traj, meteor, input_meteors, time_diffs=None, **noise_kwa
     los_path_angle = np.arccos(np.clip(np.abs(np.dot(los, direction)), 0, 1))
     sin_altitude = np.abs(np.sum(los*eci, axis=1))/np.linalg.norm(eci, axis=1)
 
-    return {'station_id': points[0]['station_id'], 'jd': jd, 'eci': eci, \
+    return {'station_id': points[0]['station_id'], 'jd': jd, 'eci': eci, 'stat': stat, 'los': los, \
         'ht': np.array([point['ht'] for point in points]), 'off': off, 'ahead': ahead, \
         'ht_per_m': sin_altitude/np.sin(los_path_angle), 'ahead_per_m': 1/np.tan(los_path_angle), \
         'off_first': np.polyval(off_poly, t[0]), 'off_last': np.polyval(off_poly, t[-1]), \
@@ -3113,16 +3181,11 @@ if __name__ == "__main__":
                 reuse_timing=(not cml_args.fragtimefit), systematics=(not cml_args.fragnosys), \
                 calib_error=calib_error, radec_per_point=(not cml_args.radec_at_ref), **solver_kwargs)
 
-            # Fly the fragments from their separation from the main one
-            fragment_flights = fragmentFlights(originalPicksTrajectory(traj), fragment_trajs, \
-                errors=cml_args.fragerr)
-
             # Keep the solved fragments in the saved solution
-            saveWithOriginalPicks(traj, fragment_trajs=fragment_trajs, fragment_flights=fragment_flights)
+            saveWithOriginalPicks(traj, fragment_trajs=fragment_trajs)
 
             print(fragmentComparison(originalPicksTrajectory(traj), fragment_trajs, \
                 reuse_timing=(not cml_args.fragtimefit)))
-            print(fragmentFlightReport(fragment_flights))
 
             # Project the fragments without a useful trajectory, also in the saved report
             traj_orig = originalPicksTrajectory(traj)
@@ -3147,6 +3210,23 @@ if __name__ == "__main__":
 
                 # Keep the unsolved fragments in the saved solution
                 saveWithOriginalPicks(traj, unsolved_fragments=projections)
+
+            # Fly the fragments from their separation from the main one, also in the saved report
+            fragment_flights = fragmentFlights(traj_orig, fragment_trajs, projections=projections, \
+                errors=cml_args.fragerr)
+            flight_report = fragmentFlightReport(fragment_flights, flares=flares)
+            if flight_report:
+
+                print(flight_report)
+
+                # Append the report to the saved one
+                report_path = os.path.join(traj.output_dir, traj.file_name + '_report.txt')
+                if os.path.isfile(report_path):
+                    with open(report_path, 'a') as f:
+                        f.write(flight_report)
+
+                # Keep the flights in the saved solution
+                saveWithOriginalPicks(traj, fragment_flights=fragment_flights)
 
             # Match the fragments of every two stations, also in the saved report
             match_report = fragmentMatchReport(fragmentMatches(traj_orig, ecsv_paths, \

@@ -281,7 +281,15 @@ A heavier fragment which separated higher arrives at the same place as a lighter
 the height and the mass are correlated, and both are poorly known for a short track. If the height is known,
 `FragmentFit.summary(ht_min, ht_max)` gives the values for a separation in that range, and
 `FragmentFit.deltaChi2(ht)` how much worse a height fits than the best one. The saved solution keeps the fits
-in `traj.fragment_flights`:
+in `traj.fragment_flights`.
+
+The fragments without a trajectory of their own, seen from one station or not solved, are flown to their
+lines of sight in the same way. If the files flag flares, the report also gives the ballistic coefficient and
+the masses of every fragment for a separation at each flare, between the heights of its first and last points
+at any station, and how much worse it fits there than at the best height (dchi2). A flare below the first
+point of the fragment cannot be where it separated. The flights are also added to the end of the saved report.
+
+The values for any other range of heights can be computed from the saved solution:
 
 ```python
 fit = traj.fragment_flights[1]

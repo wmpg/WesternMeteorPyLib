@@ -12,7 +12,7 @@ import functools
 
 import numpy as np
 
-from wmpl.Formats.ECSV import fragmentFlights, fragmentFlightReport
+from wmpl.Formats.ECSV import flareSpans, fragmentFlights, fragmentFlightReport
 from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, T_SEP, observeFragment, separatedFragment, solvedMeteor
 
 
@@ -33,6 +33,24 @@ def _flights():
     fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
 
     return meteor, flight, fragmentFlights(flight.traj, [(1, fragment_obs)])
+
+
+
+def _flare(ht, time, frame_dt=0.04):
+    """ Make a flare point with the values the flights use.
+
+    Arguments:
+        ht: [float] Height (m).
+        time: [float] Time (s).
+
+    Keyword arguments:
+        frame_dt: [float] Duration of a frame (s). 0.04 by default.
+
+    Return:
+        [dict] The flare point.
+    """
+
+    return {'jd': 2460600.0 + time/86400.0, 'ht': ht, 'frame_dt': frame_dt}
 
 
 
@@ -88,5 +106,54 @@ def testAMainFragmentWithFixedStationsGivesNoFlights(capsys):
     traj = copy.copy(flight.traj)
     traj.orbit_los_success = False
 
-    assert fragmentFlights(traj, [(1, None)]) == {}
+    fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
+    assert fragmentFlights(traj, [(1, fragment_obs)]) == {}
     assert "could not be fitted" in capsys.readouterr().out
+
+
+
+def testAFragmentWithoutATrajectoryIsFlownToItsProjections():
+    """ Check that the lines of sight of a fragment without a trajectory give the same flight as those of a
+        solved one, and that a solved one is not taken twice.
+    """
+
+    _, flight, fits = _flights()
+    fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
+    projections = [{'fragment': 1, 'station_id': str(obs.station_id), 'jd': obs.JD_data, \
+        'stat': obs.stat_eci_los, 'los': obs.meas_eci_los} for obs in fragment_obs.observations]
+
+    unsolved = fragmentFlights(flight.traj, [], projections=projections)
+    solved = fragmentFlights(flight.traj, [(1, fragment_obs)], projections=projections)
+
+    assert np.allclose(unsolved[1].summary()['k_sep'], fits[1].summary()['k_sep'])
+    assert solved[1].n_points == fits[1].n_points
+
+
+
+def testFlaresOfAllStationsAreJoinedInTime():
+    """ Check that the points of a flare seen by two stations are joined, without those of another one. """
+
+    flares = [_flare(50000.0, 1.0), _flare(49500.0, 1.04), _flare(49800.0, 1.02), _flare(45000.0, 1.5)]
+
+    assert flareSpans(flares) == [(50000.0, 49500.0), (45000.0, 45000.0)]
+
+    # A slower camera leaves more time between its points
+    assert len(flareSpans([_flare(50000.0, 1.0, frame_dt=0.1), _flare(48500.0, 1.12)])) == 1
+
+
+
+def testTheReportGivesTheValuesAtTheFlares():
+    """ Check the flare at which the fragment separated fits, and the ones much higher and lower do not. """
+
+    meteor, flight, fits = _flights()
+
+    ht_sep = flight.heightAt(meteor.eciAtTime(T_SEP))[0]
+    flares = [_flare(ht_sep + 20000.0, 0.5), _flare(ht_sep, 2.0), _flare(30000.0, 4.0)]
+    lines = fragmentFlightReport(fits, flares=flares).split("\n")
+
+    at_flares = [line for line in lines if " km: " in line]
+    assert len(at_flares) == 3
+    assert "does not fit" in at_flares[0]
+    assert "{:.2f} km: dchi2".format(ht_sep/1000) in at_flares[1]
+    assert float(at_flares[1].split("dchi2 ")[1].split(",")[0]) < 4.0
+    assert "outside the heights" in at_flares[2]
