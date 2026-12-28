@@ -15,11 +15,11 @@ import numpy as np
 import scipy.optimize
 
 from wmpl.Formats.ECSV import ecsvFragments, loadECSVs
-from wmpl.Trajectory.FlareHeights import projectPoints, runTimeOffsets, timeReferenceStations, \
-    timeReferenceStr
+from wmpl.Trajectory.FlareHeights import projectPoints, timeReferenceStations, timeReferenceStr
 from wmpl.Trajectory.FragmentTrajectories import FRAGMENT_END_WINDOW, FRAGMENT_MIN_CONVERGENCE, \
     FRAGMENT_OFF_PATH_LIMIT, addToReport, convergenceAngle, fragmentFlightReport, fragmentFlights, \
     mainDragFit, offMainPath, originalPicksTrajectory, projectionMismatch, saveWithOriginalPicks
+from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR, pickNoise, stationErrors
 from wmpl.Utils.Math import valuesAtEnds, vectNorm
 from wmpl.Utils.TrajConversions import jd2Date
 
@@ -35,7 +35,7 @@ FRAGMENT_MATCH_OVERLAP = 0.08
 
 
 
-def oneStationSolution(traj, meteor, input_meteors, drag_fit, time_diffs=None, **noise_kwargs):
+def oneStationSolution(traj, meteor, input_meteors, drag_fit, **noise_kwargs):
     """ Measure the points of a fragment seen from one station against a solution of the main trajectory, on
         which they are projected as the flares are (see projectPoints()).
 
@@ -47,9 +47,7 @@ def oneStationSolution(traj, meteor, input_meteors, drag_fit, time_diffs=None, *
             not be modelled (see projectPoints()).
 
     Keyword arguments:
-        time_diffs: [dict] Time offsets of station IDs to add to the applied ones (s), see projectPoints().
-            None by default.
-        noise_kwargs: [dict] noise_sigma and ang_res_std of projectPoints().
+        noise_kwargs: [dict] noise_sigma, ang_res_std and pick_noise of projectPoints().
 
     Return:
         [dict] None if the station is not in the trajectory. Otherwise the station_id, and for every point
@@ -63,8 +61,7 @@ def oneStationSolution(traj, meteor, input_meteors, drag_fit, time_diffs=None, *
             s).
     """
 
-    projected = projectPoints(traj, [meteor], input_meteors, drag_fit=drag_fit, time_diffs=time_diffs, \
-        **noise_kwargs)
+    projected = projectPoints(traj, [meteor], input_meteors, drag_fit=drag_fit, **noise_kwargs)
     if not projected:
         return None
 
@@ -90,8 +87,8 @@ def oneStationSolution(traj, meteor, input_meteors, drag_fit, time_diffs=None, *
     ahead_first, ahead_last = valuesAtEnds(t, ahead, FRAGMENT_END_WINDOW)
 
     # Take how long it was seen outside the main fragment
-    used_jd = np.concatenate([obs.JD_data[obs.ignore_list == 0] + (time_diffs or {}).get( \
-        str(obs.station_id), 0.0)/86400 for obs in traj.observations if not obs.ignore_station])
+    used_jd = np.concatenate([obs.JD_data[obs.ignore_list == 0] for obs in traj.observations \
+        if not obs.ignore_station])
     outside = max(jd[-1] - np.max(used_jd), np.min(used_jd) - jd[0])*86400
 
     # Errors of the height and of the distance ahead per metre off the path along the line of sight
@@ -155,8 +152,8 @@ def unsolvedFragments(traj, ecsv_paths, fragments, drag_fit, mc_trajs=None, why=
 
     Keyword arguments:
         mc_trajs: [list] Its Monte Carlo runs, on which the points are projected with the scatter of the
-            points of the fragment as their noise, and the time offsets each run estimated (see
-            runTimeOffsets()). None by default.
+            points of the fragment as their noise, and that of the picks of the main one along the path, with
+            their drift (see pickNoise()). None by default.
         why: [dict] Why a fragment is projected, {fragment: why}, e.g. from poorFragmentTrajectories(). None
             by default, for seen from one station or not solved.
 
@@ -165,10 +162,14 @@ def unsolvedFragments(traj, ecsv_paths, fragments, drag_fit, mc_trajs=None, why=
             fragment, n_stations (distinct stations of the fragment), why, n_points, t_rel (s from the
             reference time of the trajectory), and std, the standard deviations in the Monte Carlo runs of
             the time of every point (t, s), of its height (ht), and of off_first, off_last, off_rate,
-            ahead_first and ahead_last. std is None without runs.
+            ahead_first and ahead_last. Those of the last two include the errors which all points of the
+            station share (see stationErrors()). std is None without runs.
     """
 
     _, input_meteors = loadECSVs(ecsv_paths, no_prepare=True)
+
+    # Measure the noise of the picks along the path on the main fragment
+    pick_noise = pickNoise(drag_fit) if (drag_fit is not None) else None
 
     solutions = []
     for fragment in fragments:
@@ -195,8 +196,7 @@ def unsolvedFragments(traj, ecsv_paths, fragments, drag_fit, mc_trajs=None, why=
 
                 mc_solution = oneStationSolution(mc_traj, meteor, input_meteors, drag_fit, \
                     noise_sigma=traj.mc_noise_std, \
-                    ang_res_std={solution['station_id']: solution['los_noise']}, \
-                    time_diffs=runTimeOffsets(mc_traj, traj))
+                    ang_res_std={solution['station_id']: solution['los_noise']}, pick_noise=pick_noise)
 
                 if mc_solution is not None:
                     mc_solutions.append(mc_solution)
@@ -210,6 +210,13 @@ def unsolvedFragments(traj, ecsv_paths, fragments, drag_fit, mc_trajs=None, why=
                     values = np.array([mc[name] for mc in mc_solutions])
                     solution['std'][name] = np.std(values[np.isfinite(values)]) \
                         if np.any(np.isfinite(values)) else np.nan
+
+                # Add the errors which all points of the station share along the path
+                if drag_fit is not None:
+                    shared = np.hypot(*stationErrors(traj, drag_fit, solution['station_id'], \
+                        solution['t_rel'], drag_fit.velocityAtTime(solution['t_rel'])))
+                    for name, i in (('ahead_first', 0), ('ahead_last', -1)):
+                        solution['std'][name] = np.hypot(solution['std'][name], shared[i])
 
             solutions.append(solution)
 
@@ -268,8 +275,12 @@ def unsolvedFragmentReport(solutions, traj, ref_stations=None):
     out_str += timeReferenceStr(ref_stations)
     if any(frag['std'] is not None for frag in solutions):
         out_str += "Uncertainties (1 sigma) from projecting them on the Monte Carlo runs, with the\n"
-        out_str += "scatter of the points of each fragment as their noise. They do not include a\n"
-        out_str += "separation from the main path.\n"
+        out_str += "scatter of the points of each fragment as their noise, and the drift along the path of\n"
+        out_str += "the picks of the main one, if it could be measured. The distances ahead also have the\n"
+        out_str += "errors which all points of a station share: how far its points of the main one are from\n"
+        out_str += "its motion, and {:.0f} ms in its time offset. They do not include a separation from\n" \
+            .format(1000*FRAGMENT_TIME_ERROR)
+        out_str += "the main path.\n"
     else:
         out_str += "Without the Monte Carlo runs the values have no uncertainties.\n"
 

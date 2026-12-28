@@ -15,12 +15,12 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from wmpl.Trajectory.FlareHeights import runTimeOffsets
 from wmpl.Trajectory.FragmentProjections import poorFragmentTrajectories, processProjections, \
     unsolvedFragmentReport, unsolvedFragments
 from wmpl.Trajectory.FragmentTrajectories import mainDragFit
-from wmpl.Trajectory.Tests.SyntheticEvent import DIRECTION, FPS, FRAGMENT_START, N_FRAMES, mainPoint, \
-    monteCarloRuns, onPath, solveMain, station, writeEvent
+from wmpl.Trajectory.Tests.SyntheticEvent import DIRECTION, FPS, FRAGMENT_START, N_FRAMES, SPEED, \
+    mainPoint, monteCarloRuns, onPath, solveMain, station, writeEvent
+from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import ecef2LatLonAlt
 
@@ -209,21 +209,21 @@ def testAFragmentSeenAfterTheMainOneIsComparedWithItsDragFit(tmp_path):
 def testTheTimeOffsetOfTheStationIsTheOneOfTheMainTrajectory(tmp_path):
     """ Check that a clock 40 ms late at the station of the fragment, which is not the reference station, does
         not make it appear behind the main one, which at this speed would be 800 m, also in the Monte Carlo
-        runs with the solution with the original picks among them, whose offsets are already applied.
+        runs of the solver, so that only the error of the time offset is left in the uncertainty.
     """
 
     paths = writeEvent(tmp_path, {'XX0002': {1: onPath}}, clocks={'XX0002': 0.040})
-    traj = solveMain(paths, tmp_path, estimate_timing_vel=True)
+    traj = solveMain(paths, tmp_path, estimate_timing_vel=True, monte_carlo=True, mc_runs=3, mc_cores=1, \
+        calc_orbit=True)
 
     assert np.max(np.abs(traj.time_diffs_final)) > 0.03
-    assert all(t_diff == 0 for t_diff in runTimeOffsets(traj, traj).values())
 
-    frag = unsolvedFragments(traj, paths, [1], mainDragFit(traj), mc_trajs=monteCarloRuns(traj) + [traj])[0]
+    frag = unsolvedFragments(traj, paths, [1], mainDragFit(traj), mc_trajs=traj.mc_traj_list)[0]
 
     assert frag['station_id'] == 'XX0002'
     assert np.max(np.abs(frag['ahead'])) < 30.0
     assert np.max(frag['std']['t']) < 1e-3
-    assert frag['std']['ahead_first'] < 50.0
+    assert abs(frag['std']['ahead_first'] - FRAGMENT_TIME_ERROR*SPEED) < 20.0
 
 
 
@@ -306,8 +306,39 @@ def testTheReportWithAndWithoutTheMonteCarloRuns(tmp_path):
 
     assert "Fragment 1, from XX0001 (its stations converge by only 2.0 deg)" in report
     assert "Without the Monte Carlo runs" not in report
-    assert "They do not include a\nseparation from the main path" in report
+    assert "They do not include a separation from\nthe main path" in report
     assert "+/-" in report
+
+
+
+def testTheNoiseOfThePicksIsInTheUncertaintiesAlongThePath(tmp_path, monkeypatch):
+    """ Check that the noise of the picks of the main fragment along the path, and their drift, widen the
+        uncertainties of the heights and of how far ahead of it a fragment is, which the scatter of its points
+        does not show, and not those of its distance off the path.
+    """
+
+    paths = writeEvent(tmp_path)
+    traj = solveMain(paths, tmp_path)
+    drag_fit = mainDragFit(traj)
+
+    # Take the solution itself as all of the runs, so that only the noise of the picks is left
+    stds = []
+    for noise in ((1e-6, 0.0), (1e-4, 2e-4)):
+        monkeypatch.setattr('wmpl.Trajectory.FragmentProjections.pickNoise', \
+            lambda drag_fit, noise=noise: ({'XX0001': noise}, 0.4))
+        np.random.seed(1)
+        frag = unsolvedFragments(traj, paths, [1], drag_fit, mc_trajs=[traj]*60)[0]
+        stds.append(frag['std'])
+
+    # Length along the path of the drift at the last point, a part of which the fit at the end averages out
+    dist = np.linalg.norm(frag['eci'][-1] - frag['stat'][-1])
+    drift_len = 2e-4*dist*np.hypot(1.0, frag['ahead_per_m'][-1])
+    drift_std = np.sqrt(stds[1]['ahead_last']**2 - stds[0]['ahead_last']**2)
+
+    assert abs(stds[0]['ahead_last'] - FRAGMENT_TIME_ERROR*SPEED) < 0.05*FRAGMENT_TIME_ERROR*SPEED
+    assert 0.6*drift_len < drift_std < 1.2*drift_len
+    assert stds[1]['ht'][-1] > 10*stds[0]['ht'][-1]
+    assert stds[1]['off_last'] < 0.05*drift_len
 
 
 

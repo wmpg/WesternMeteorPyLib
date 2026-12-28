@@ -8,22 +8,29 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import copy
 import os
 import sys
 
 import numpy as np
 
+from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Trajectory.FlareHeights import flareHeights, flareReport, loadFlares, processFlares, projectPoints
 from wmpl.Trajectory.Tests.SyntheticEvent import DIRECTION, FPS, FRAGMENT_START, SPEED, flaggedEvent, \
     flagFrames, mainPoint, monteCarloRuns, solveMain, writeEvent
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
 from wmpl.Utils.DragFit import DragFit
+from wmpl.Utils.Math import vectNorm
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import latLonAlt2ECEF
 
 
 # Frame of the flare
 FLARE = FRAGMENT_START + 5
+
+# Noise of the picks, the one of every point and their drift along the path (rad), and correlation time of the
+#   drift (s)
+PICK_NOISE = ({'XX0001': (5e-5, 1e-4), 'XX0002': (1e-4, 2e-4)}, 0.4)
 
 
 
@@ -114,11 +121,10 @@ def testAFlareNotUsedInTheTrajectoryTakesThePointOfTheTrajectoryAtItsTime(tmp_pa
 
     # In the runs it follows the trajectory at the time offset each run gives its station
     runs = monteCarloRuns(traj)
-    index = [obs.station_id for obs in traj.observations].index('XX0002')
     offsets = 0.01*np.arange(len(runs))
     for run, offset in zip(runs, offsets):
-        run.time_diffs_final = np.zeros(len(traj.observations))
-        run.time_diffs_final[index] = offset
+        run.observations = copy.deepcopy(traj.observations)
+        stationObservations(run, 'XX0002').JD_data += offset/86400
 
     unused = flareHeights(traj, paths, mc_trajs=runs)[0]
 
@@ -126,22 +132,83 @@ def testAFlareNotUsedInTheTrajectoryTakesThePointOfTheTrajectoryAtItsTime(tmp_pa
 
 
 
-def testTheTimeOffsetsOfTheSolutionAreNotAddedTwice(tmp_path):
-    """ Check that the solution with the original picks, which the solver adds to its Monte Carlo runs with
-        the time offsets it estimated already applied to its times, does not have them added again: with a
-        clock 40 ms late, that run would move the flare by 40 ms.
+def testTheNoiseOfThePicksMovesThePointsAlongThePath(tmp_path):
+    """ Check that points projected with the noise of the picks of their station scatter along the path as
+        much as they should, and that their drift moves those which are close in time together.
+    """
+
+    paths = writeEvent(tmp_path)
+    traj = solveMain(paths, tmp_path)
+    motion = -vectNorm(traj.radiant_eci_mini)
+
+    _, input_meteors = loadECSVs(paths, no_prepare=True)
+    _, meteors = loadECSVs(paths, no_prepare=True, fragment=1)
+
+    # Project the fragment seen from XX0001 many times
+    np.random.seed(1)
+    runs = [projectPoints(traj, meteors, input_meteors, noise_sigma=2.0, ang_res_std={'XX0001': 1e-6}, \
+        pick_noise=PICK_NOISE) for _ in range(150)]
+    lengths = np.array([[np.dot(point['eci'], motion) for _, point in sorted(run.items())] for run in runs])
+
+    # Compute the noise along the path at the distance of every point
+    exact = [point for _, point in sorted(projectPoints(traj, meteors, input_meteors).items())]
+    dist = np.array([np.linalg.norm(point['eci'] - point['stat']) for point in exact])
+    sin_angle = np.array([np.linalg.norm(np.cross(point['los'], motion)) for point in exact])
+    own_noise, drift = PICK_NOISE[0]['XX0001']
+    expected = 2.0*np.hypot(own_noise, drift)*dist/sin_angle
+
+    assert np.isclose(np.mean(np.std(lengths, axis=0)/expected), 1.0, atol=0.15)
+
+    # Points one frame and 1 s apart
+    corr = np.corrcoef(lengths.T)
+    for step in (1, int(FPS)):
+        expected_corr = drift**2/(own_noise**2 + drift**2)*np.exp(-step/FPS/PICK_NOISE[1])
+        assert np.isclose(np.mean(np.diag(corr, step)), expected_corr, atol=0.15)
+
+
+
+def testTheHeightOfAFlareHasTheNoiseOfThePicks(tmp_path, monkeypatch):
+    """ Check that the uncertainty of the height of a flare used in the trajectory is that of the picks of
+        its station along the path, and that a flare which is only a time does not have it.
+    """
+
+    paths = writeEvent(tmp_path)
+    flagFrames(paths, 'XX0002', flares=[FRAGMENT_START, FLARE], unused=[FRAGMENT_START])
+    traj = solveMain(paths, tmp_path)
+
+    # Take the solution itself as all of the runs, so that only the noise of the picks is left
+    monkeypatch.setattr('wmpl.Trajectory.FlareHeights.pickNoise', lambda drag_fit: PICK_NOISE)
+    np.random.seed(1)
+    unused, used = flareHeights(traj, paths, mc_trajs=[traj]*150)
+
+    sin_angle = np.linalg.norm(np.cross(used['los'], vectNorm(traj.radiant_eci_mini)))
+    len_std = np.hypot(*PICK_NOISE[0]['XX0002'])*np.linalg.norm(used['eci'] - used['stat'])/sin_angle
+
+    assert np.isclose(used['ht_std_mc'], len_std*abs(used['ht_rate'])/SPEED, rtol=0.2)
+    assert unused['ht_std_mc'] < 0.01*used['ht_std_mc']
+
+
+
+def testTheTimeOffsetsOfTheRunsAreNotAddedTwice(tmp_path):
+    """ Check that a flare is at the same time in all Monte Carlo runs of an event with a clock 40 ms late, as
+        both methods of the solver apply the time offsets of a run to its times.
     """
 
     paths = writeEvent(tmp_path, clocks={'XX0002': 0.040})
     flagFrames(paths, 'XX0002', flares=[FLARE])
-    traj = solveMain(paths, tmp_path, estimate_timing_vel=True)
 
-    assert np.max(np.abs(traj.time_diffs_final)) > 0.03
+    for drag_fit_timing in (False, True):
 
-    flares = flareHeights(traj, paths, mc_trajs=monteCarloRuns(traj) + [traj])
+        traj = solveMain(paths, tmp_path, estimate_timing_vel=True, drag_fit_timing=drag_fit_timing, \
+            monte_carlo=True, mc_runs=3, mc_cores=1, calc_orbit=True)
 
-    assert len(flares) == 1
-    assert flares[0]['t_std_mc'] < 1e-3
+        assert (traj.drag_timing_fit is not None) == drag_fit_timing
+        assert any(np.max(np.abs(run.time_diffs_final)) > 0.03 for run in traj.mc_traj_list)
+
+        flares = flareHeights(traj, paths, mc_trajs=traj.mc_traj_list)
+
+        assert len(flares) == 1
+        assert flares[0]['t_std_mc'] < 1e-3
 
 
 

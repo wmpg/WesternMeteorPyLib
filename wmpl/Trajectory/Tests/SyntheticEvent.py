@@ -295,7 +295,6 @@ def monteCarloRuns(traj, n=6):
 
         run = copy.copy(traj)
         run.state_vect_mini = traj.state_vect_mini + rng.normal(0, 20.0, 3)
-        run.time_diffs_final = np.zeros(len(traj.observations))
         runs.append(run)
 
     return runs

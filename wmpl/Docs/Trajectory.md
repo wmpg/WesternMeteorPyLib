@@ -153,8 +153,13 @@ This assumes that the fragment is on the main path, which one station cannot tes
 separation across the line of sight is seen, so the distances off the path and the speeds are lower limits.
 The rest moves the point along the line of sight, which the report gives as the error of the height, and of
 how far ahead it is, per 100 m off the path. The uncertainties come from the Monte Carlo runs of the main
-trajectory, with the scatter of the points of the fragment as their noise, and do not include a separation
-from the main path. A station which is not in the main trajectory is skipped, as its time offset is unknown.
+trajectory, with the scatter of the points of the fragment as their noise, and the slow drift of the picks of
+the main one along the path (see below). On 160 fragments of 40 simulated fireballs whose picks drifted by 60
+arcsec (1 sigma) over 0.25 s, 94 % of the true heights were in the 95 % intervals, against 61 % if the drift
+is left out. How far ahead the fragment is also has the two errors which all points of a station share in the
+flights below: how far its points of the main fragment are from the motion of that one, and 7 ms in its time
+offset. None of them includes a separation from the main path. A station which is not in the main trajectory
+is skipped, as its time offset is unknown.
 
 When several fragments are close together, two stations can measure them under crossed numbers, which their
 trajectory hardly shows (see above). So the fragments of every two stations are also matched by where they
@@ -242,11 +247,12 @@ The flares of a station are its flare points in consecutive rows of its file, am
 fragment: to separate two flares, leave a point between them that is not flagged. This works in the same way
 for any frame rate, and when only every second frame or fewer were picked.
 
-The uncertainties come from the Monte Carlo runs and from the duration of the frame the flare was seen in, as
-it happened at any time within it. The duration comes from the frame numbers of the file, if it gives them,
-so it is that of one frame also when not every frame was picked. The times are relative to the clock of the
-reference station, whose time offset is not estimated, so the runs give it no uncertainty in time, but the
-frame does.
+The uncertainties come from the Monte Carlo runs, with the noise and the slow drift of the picks along the
+path (see above), and from the duration of the frame the flare was seen in, as it happened at any time within
+it. The frame gives most of the uncertainty of the height, e.g. 160 m at 25 fps against 23 m from the runs in
+the simulated fireballs. Its duration comes from the frame numbers of the file, if it gives them, so it is
+that of one frame also when not every frame was picked. The times are relative to the clock of the reference
+station, whose time offset is not estimated, so the runs give it no uncertainty in time, but the frame does.
 
 The speed is relative to the ground, from the drag fit, and the dynamic pressure is p = rho*v^2 with the
 NRLMSISE air density at the height of the flare, whose own error is not included. On fireballs simulated with
