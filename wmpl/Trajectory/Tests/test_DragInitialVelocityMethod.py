@@ -1,6 +1,6 @@
 """ Tests of drag_initial_velocity_method for faint-meteor early-deceleration reconstruction, automatic
-    upgrade to full_drag_fit on gated events, photometric-mass fallback, Monte Carlo propagation, and
-    correlator wiring.
+    upgrade to full_drag_fit on gated events and on meteors which decelerate from their first point,
+    photometric-mass fallback, Monte Carlo propagation, and correlator wiring.
 
 Run with pytest:
     python -m pytest wmpl/Trajectory/Tests/test_DragInitialVelocityMethod.py -v
@@ -202,6 +202,52 @@ def testGatedEventsAutomaticallyUpgradeToFullDragFit():
         traj_deep = traj_deep.run()
     assert traj_deep.drag_initial_velocity_method_used == 'full_drag_fit'
     assert traj_deep.drag_timing_fit.zero_drag_frac == 0.0
+
+
+
+def testDecelerationFromFirstPointUsesFullDragFit():
+    """ A short meteor which is first seen at 68 km, when it already decelerates strongly, is solved with
+        full_drag_fit, and keeps it in the Monte Carlo runs.
+    """
+
+    meteor = DragMeteor(17000.0, 105.0, 45.0, 0.1, 0.1, 4.4, 5.4, ground_drag=True)
+    v_true = meteor.velocityAtTime(0.0)
+
+    traj = observeMeteor(meteor, noise=30.0, stations=STATIONS, monte_carlo=True, mc_runs=5, mc_cores=1, \
+        drag_initial_velocity_method='early_decel_from_late_drag')
+    assert not traj.dragFitNeeded()
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj = traj.run()
+
+    assert traj.drag_initial_velocity_method_used == 'full_drag_fit'
+    assert traj.drag_timing_fit.zero_drag_frac == 0.0
+    assert abs(traj.v_init - v_true) < 200.0
+
+    for mc_traj in traj.uncertainties.mc_traj_list:
+        assert mc_traj.drag_initial_velocity_method_used == 'full_drag_fit'
+        assert mc_traj.drag_timing_fit.zero_drag_frac == 0.0
+
+
+
+def testUnrealisticEarlyDragKeepsFaintMeteorMethod():
+    """ A high meteor with an error at its first points, which would need an unrealistic drag there, keeps the
+        faint-meteor method.
+    """
+
+    # Pick the first points of all stations behind the meteor
+    delays = {station[0]: (lambda time_arr: 0.02*np.exp(-np.asarray(time_arr)/0.08)) for station in STATIONS}
+    traj = observeMeteor(_makeFaintMeteor(k0=0.1, k1=0.1), noise=10.0, stations=STATIONS, delays=delays, \
+        drag_initial_velocity_method='early_decel_from_late_drag')
+    traj_full = observeMeteor(_makeFaintMeteor(k0=0.1, k1=0.1), noise=10.0, stations=STATIONS, \
+        delays=delays, drag_initial_velocity_method='full_drag_fit')
+    with contextlib.redirect_stdout(io.StringIO()):
+        traj = traj.run()
+        traj_full = traj_full.run()
+
+    print("K at the first point:", traj_full.drag_timing_fit.ballisticCoeffAtFrac(0.0))
+    print("Initial speeds:", traj.v_init, traj_full.v_init)
+    assert traj_full.drag_timing_fit.ballisticCoeffAtFrac(0.0) > DRAG_LATE_K_MAX
+    assert traj.drag_initial_velocity_method_used == 'early_decel_from_late_drag'
 
 
 
