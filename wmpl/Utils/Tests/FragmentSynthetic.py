@@ -15,6 +15,7 @@ import scipy.integrate
 from wmpl.Trajectory.Tests.SyntheticTrajectory import JDT_REF, GravityDragMeteor, observeMeteor
 from wmpl.Utils.AtmosphereDensity import getAtmDensity
 from wmpl.Utils.FragmentFlight import FragmentFlight
+from wmpl.Utils.Math import vectNorm
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE
 from wmpl.Utils.TrajConversions import EARTH, G, cartesian2Geo
 
@@ -30,7 +31,7 @@ FRAGMENT_STATIONS = [('A', 45.6, 14.6, 200.0, 0.35, 1.0)]
 
 
 class SeparatedFragment(object):
-    def __init__(self, meteor, t_sep, k_sep, sigma=ABLATION_COEFF_CHONDRITE, t_end=T_END):
+    def __init__(self, meteor, t_sep, k_sep, sigma=ABLATION_COEFF_CHONDRITE, t_end=T_END, v_side=(0.0, 0.0)):
         """ Integrate the motion of a fragment released from a synthetic meteor, in ECI coordinates.
 
         Arguments:
@@ -41,6 +42,8 @@ class SeparatedFragment(object):
         Keyword arguments:
             sigma: [float] Ablation coefficient (s^2/m^2). ABLATION_COEFF_CHONDRITE by default.
             t_end: [float] End of the integration (s). T_END by default.
+            v_side: [tuple] Velocities the fragment gets across the motion at the separation, one horizontal
+                and the other perpendicular to it (m/s). (0.0, 0.0) by default.
         """
 
         # The visible part begins at the separation
@@ -64,7 +67,12 @@ class SeparatedFragment(object):
 
             return np.r_[vel, acc, sigma*k**2*rho*speed**3/3.0]
 
-        state = np.r_[meteor.eciAtTime(t_sep)[0], meteor.velocityAtTime(t_sep)[0], k_sep]
+        # Add the velocity across the motion to that of the meteor
+        pos, vel = meteor.eciAtTime(t_sep)[0], meteor.velocityAtTime(t_sep)[0]
+        horizontal = vectNorm(np.cross(vel, pos))
+        vel = vel + v_side[0]*horizontal + v_side[1]*vectNorm(np.cross(horizontal, vel))
+
+        state = np.r_[pos, vel, k_sep]
         self.solution = scipy.integrate.solve_ivp(derivatives, (t_sep, t_end), state, rtol=1e-9, atol=1e-6, \
             dense_output=True)
 

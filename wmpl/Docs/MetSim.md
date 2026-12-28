@@ -96,14 +96,24 @@ python -m wmpl.MetSim.PlanetMeteor fit.json --trajectory trajectory.pickle --atm
 ```
 
 `fit.json` is the fit saved by the MetSim GUI or by the Dynesty fit, and `mars.csv` is the density profile of
-the atmosphere (see below). To try it on the example in the repository, use the two files in
-`wmpl/MetSim/examples/20100228_222447_Kosice/`. The script prints what it does and saves two files next to the
-fit, or in `--output_dir`:
+the atmosphere ([see below](#the-density-profile)). To try it on the example files, run this in the folder of the
+repository:
+
+```
+python -m wmpl.MetSim.PlanetMeteor \
+    wmpl/MetSim/examples/20100228_222447_Kosice/20100228_222447_sim_fit.json \
+    --trajectory wmpl/MetSim/examples/20100228_222447_Kosice/20100228_222447_trajectory.pickle \
+    --atmosphere wmpl/MetSim/examples/mars_atmosphere_example.csv --planet mars --output_dir .
+```
+
+The script prints what it does and saves two files next to the fit, or in `--output_dir`:
 
 - `fit_mars.json`, the simulation on the planet. It opens in the GUI like any other fit, and the GUI keeps the
   atmosphere, the gravity and the radius of the planet. Copy it to another folder with the trajectory first, as
   the GUI saves its latest fit next to the trajectory and would write over the one for the Earth.
 - `fit_mars.png`, the two light curves against the height.
+
+It can also compute if [a camera would detect the meteor](#would-a-camera-detect-it) on the planet.
 
 **The encounter is hypothetical.** A meteoroid which hit the Earth has a node of its orbit at the Earth. To
 hit Mars, its orbit first has to precess until a node is at the orbit of Mars.
@@ -184,22 +194,111 @@ the exact ones.
 
 #### The density profile
 
-The file is a table with the height (km) in the first column and the density (kg/m^3) in the second one. The
-columns are separated by commas, semicolons or spaces. Further columns and the header are skipped, and the
-heights can be in any order. The profile has to reach 180 km.
+The file is a text table with two columns. `wmpl/MetSim/examples/mars_atmosphere_example.csv` shows the format:
 
-WMPL does not include a profile for Mars, because the Mars Climate Database may not be passed on. Get one from
-its [web interface](https://www-mars.lmd.jussieu.fr/mcd_python/):
+```
+height (km),density (kg/m^3)
+0,2.000e-02
+10,8.058e-03
+20,3.246e-03
+...
+200,2.540e-10
+```
 
-1. Choose the density as the variable, and one place, season and time of the day.
-2. Give a range of altitudes, e.g. `0 60000` (m above the surface).
-3. Save the ASCII file linked under the plot. Its heights are in meters, which the script recognizes.
-4. The interface gives a limited number of levels at a time. Repeat this for the next altitudes, e.g.
+- The first column is the height above the ground in km. If the highest one is 1000 or more, the heights are taken
+  to be in m.
+- The second column is the density of the atmosphere in kg/m^3. It has to be above zero.
+- The columns are separated by commas, semicolons or spaces. Further columns, the header and comments after `#` are
+  skipped.
+- The heights can be in any order and with any step, but no height may be there twice. Between them, the density is
+  interpolated as in an exponential atmosphere.
+- The simulation begins at 180 km, so the profile has to reach this height. The simulation ends at the lowest
+  height of the profile, so start the profile at the ground.
+
+**The example only shows the format, so do not use it for science.** It is not a real atmosphere, but the formula
+`density = 0.02*exp(-height/11)`. The density at the ground (0.02 kg/m^3) and the scale height (11 km) are round
+values for Mars. The [NASA Mars fact sheet](https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html) gives
+0.016 +/- 0.006 kg/m^3 and 11.0 km. The real atmosphere gets colder with height, so at the heights of meteors it is
+much thinner than in the example.
+
+For a real fit, make your own table. WMPL does not include one, because the data of the Mars Climate Database may
+not be passed on. Get them from its [web interface](https://www-mars.lmd.jussieu.fr/mcd_python/):
+
+1. Choose `Density (kg/m3)` as `Variable 1`.
+2. Give the season (`Solar longitude (Ls)`), the `Local Time`, the `Latitude` and the `Longitude`, one value each.
+3. Give a range as the `Altitude`, e.g. `0 60000`, and keep `m above surface` next to it.
+4. Press `SUBMIT` and save the ASCII file linked under the plot. Its heights are in meters, which the script
+   recognizes.
+5. The interface gives a limited number of levels at a time. Repeat this for the next altitudes, e.g.
    `62000 120000` and `122000 200000`, and put the files together into one. No height may be there twice.
+
+Give this file to `--atmosphere` as it is. The lines with `#` at the top of each part are skipped.
 
 If you publish the results, cite Forget et al. (1999), *Improved general circulation models of the Martian
 atmosphere from the surface to above 80 km*, JGR 104, 24155, and Millour et al. (2018), *The Mars Climate
 Database (version 5.3)*, From Mars Express to ExoMars Scientific Workshop.
+
+#### Would a camera detect it?
+
+Give the limiting magnitude of a camera with `--limiting_mag`, and the script also computes if the camera would
+detect the meteor on the planet. The other options describe the camera. By default, it is METEORCAM on the
+LightShip-1 orbiter of ESA, right above the meteor. For the example files:
+
+```
+python -m wmpl.MetSim.PlanetMeteor \
+    wmpl/MetSim/examples/20100228_222447_Kosice/20100228_222447_sim_fit.json \
+    --trajectory wmpl/MetSim/examples/20100228_222447_Kosice/20100228_222447_trajectory.pickle \
+    --atmosphere wmpl/MetSim/examples/mars_atmosphere_example.csv --planet mars --limiting_mag 4 --output_dir .
+```
+
+This prints:
+
+```
+Camera 5720 km above Mars, 0 km to the side, 15 fps
+Peak apparent magnitude: -8.90 at a range of 5706.9 km
+Brightest frame: -8.82 to -8.64 mag, depending on when the frames start
+Consecutive frames brighter than the limiting magnitude 4.00: 143 to 144
+Detected in at least 4 frames: yes
+Limiting magnitude needed to always detect it: -8.36, which is 12.36 mag brighter than the limit
+```
+
+It also saves `fit_mars_detection.png`:
+
+![Kosice on Mars seen from an orbiter](figures/MetSim_planet_detection.png)
+
+*The Kosice fireball in the example atmosphere of Mars, seen from a height of 5720 km. The line is the
+simulation, and the points are the frames of the camera.*
+
+| Option | Meaning |
+|---|---|
+| `--limiting_mag` | Apparent limiting magnitude of the camera for **moving** objects. It turns this calculation on. |
+| `--camera_ht` | Height of the camera above the surface (km), 0 for a camera on the ground. 5720 by default. |
+| `--camera_dist` | Distance along the ground between the camera and the brightest point of the meteor (km), to the side of its path. 0 by default, with the camera right above or below this point. |
+| `--fps` | Frames per second. 15 by default, the rate assumed for METEORCAM. |
+| `--min_frames` | Number of consecutive frames in which the meteor has to be brighter than the limit. 4 by default. |
+| `--extinction` | Extinction in the atmosphere (magnitudes per air mass) for a camera on the ground. 0 by default. |
+
+How it is computed:
+
+- **Magnitude.** The apparent magnitude is `m = M + 5*log10(range/100 km)`. The range is taken at every time step
+  from the camera to the fragment which is the brightest at that time.
+- **Horizon.** The planet hides the part of the path which is below the horizon of the camera. The peak is then
+  the brightest point which the camera sees.
+- **Extinction.** It is multiplied by the air mass, which is about `1/sin(elevation)` and at most 40 at the
+  horizon. This formula was made for the Earth, so it is not accurate within a few degrees of the horizon.
+- **Frames.** The magnitude of a frame is from the mean light during its exposure, which is `1/fps`. A flash which
+  is shorter than a frame is therefore fainter in the frame than in the simulation.
+- **Start of the frames.** The camera does not know when the meteor comes, so the script tries 100 evenly spaced
+  starts of the first frame. If only some of them give enough frames, it prints e.g.
+  `Detected in at least 4 frames: in 54 % of the cases`. The figure shows the frames for one start.
+- **Needed limiting magnitude.** With this limit, the camera would just detect the meteor for every start of the
+  frames. It shows how far the camera is from the detection, or how much it has to spare.
+
+The light of a moving meteor is spread over many pixels, and the script does not compute this loss. The limiting
+magnitude for stars is therefore too optimistic, so give the one for meteors.
+
+The script does not check if the meteor is in the field of view. The magnitudes are in the band of the
+zero-magnitude power, so choose `--p0m` for the band of the camera.
 
 #### Limits
 
@@ -211,12 +310,12 @@ Database (version 5.3)*, From Mars Express to ExoMars Scientific Workshop.
   on it. The peak of the Winchcombe fireball on Mars is at -10.9 mag and 36.3 km with the dynamic pressure, at
   -11.1 mag and 34.4 km with the density, and at -10.7 mag and 38.6 km with the energy.
 - The planet is a sphere without rotation or wind.
-- Whether a camera would see the meteor is not computed.
 
 The method follows Vovk et al. (2026), *From Earth Meteors to Mars: Predicting Where to See the First Martian
 Meteors*, [arXiv:2608.16558](https://arxiv.org/abs/2608.16558).
 
-In Python, `simulateOnPlanet()` of the same module gives the two simulations and the moved heights. To change
+In Python, `simulateOnPlanet()` of the same module gives the two simulations and the moved heights, and
+`apparentMagnitudes()`, `frameMagnitudes()` and `detectInFrames()` compute what the camera sees. To change
 the planet by hand, set `g0` (m/s^2), `r_earth` (m) and the density table (`atm_table_ht`, m, from the bottom
 up, and `atm_table_log10_rho`) in the constants.
 

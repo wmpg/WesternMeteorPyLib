@@ -14,8 +14,7 @@ from __future__ import print_function, division, absolute_import
 
 import numpy as np
 
-from wmpl.Trajectory.Trajectory import applyGravityDrop
-from wmpl.Utils.Math import findClosestPoints, vectMag, vectNorm
+from wmpl.Utils.Math import findClosestPoints_vect, vectNorm
 from wmpl.Utils.TrajConversions import geo2Cartesian, raDec2ECI
 
 
@@ -24,47 +23,31 @@ MIN_POINTS = 6
 
 
 
-def crossTrackResiduals(state_vect, radiant_eci, stat_eci, meas_eci, drop=None):
-    """ Compute the signed residuals of lines of sight against a line, as the angle from each line of sight to
-        the closest point on the line, in the direction of the normal to both.
+def crossTrackResiduals(traj, obs):
+    """ Compute the signed residuals of the lines of sight of a station across the path of a solved
+        trajectory, as the angle from each line of sight to the point the solver kept for it on the path,
+        which is bent by gravity and moved by the rotating air as in the solution.
 
     Arguments:
-        state_vect: [ndarray] A point on the line (m).
-        radiant_eci: [ndarray] Unit vector towards the radiant.
-        stat_eci: [ndarray] Positions of the station, one row per line of sight (m).
-        meas_eci: [ndarray] Unit vectors of the lines of sight.
-
-    Keyword arguments:
-        drop: [function] Takes a point on the line and the index of the line of sight, and returns the point
-            dropped by gravity, and moved by drag against the rotating air, as in the trajectory solver. None
-            by default, for a straight line.
+        traj: [Trajectory object] Solved trajectory.
+        obs: [ObservedPoints object] Observations of the station in the trajectory.
 
     Return:
         (residuals, along):
-            - residuals: [ndarray] Angles across the line (rad).
-            - along: [ndarray] Positions of the closest points along the direction of motion (m).
+            - residuals: [ndarray] Angles in the direction of the normal to the line of sight and the motion
+                (rad).
+            - along: [ndarray] Positions of the points along the direction of motion (m).
     """
 
-    direction = -vectNorm(np.array(radiant_eci))
-    residuals = np.zeros(len(meas_eci))
-    along = np.zeros(len(meas_eci))
+    direction = -vectNorm(traj.radiant_eci_mini)
+    from_station = obs.model_eci - obs.stat_eci_los
 
-    for i, (stat, meas) in enumerate(zip(stat_eci, meas_eci)):
+    normals = np.cross(obs.meas_eci_los, direction)
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
 
-        stat = np.ascontiguousarray(stat)
-        meas = np.ascontiguousarray(meas)
-
-        obs_cpa, rad_cpa, _ = findClosestPoints(stat, meas, np.ascontiguousarray(state_vect), \
-            np.ascontiguousarray(radiant_eci))
-        along[i] = np.dot(rad_cpa - state_vect, direction)
-
-        # Find the closest point again on the line dropped by gravity
-        if drop is not None:
-            obs_cpa, rad_cpa, _ = findClosestPoints(stat, meas, np.ascontiguousarray(drop(rad_cpa, i)), \
-                np.ascontiguousarray(radiant_eci))
-
-        normal = vectNorm(np.cross(meas, direction))
-        residuals[i] = np.arctan2(np.dot(rad_cpa - obs_cpa, normal), vectMag(obs_cpa - stat))
+    residuals = np.arctan2(np.sum(from_station*normals, axis=1), \
+        np.sum(from_station*obs.meas_eci_los, axis=1))
+    along = np.dot(obs.model_eci - traj.state_vect_mini, direction)
 
     return residuals, along
 
@@ -88,58 +71,14 @@ def stationSystematicErrors(traj):
     if len(set((obs.lat, obs.lon, obs.ele) for obs in used)) < 3:
         return {}
 
-    # Times from the first point of the used stations, as in the line-of-sight fit (dropTimeOrigin, #202),
-    #   or of all observations, also of the ignored stations, with a solver which takes them from all
-    try:
-        from wmpl.Trajectory.Trajectory import dropTimeOrigin
-        t0 = dropTimeOrigin(traj.observations)
-
-    except ImportError:
-        t0 = min(obs.time_data[0] for obs in traj.observations)
     errors = {}
-
-    # The free fall of the meteor from the line in solutions which have it (Trajectory.gravityFreeFall)
-    free_fall = traj.gravityFreeFall() if hasattr(traj, 'gravityFreeFall') else None
-
     for obs in used:
-
-        # Drop the line by gravity as the solver did, from each point's distance to the centre of the Earth
-        drop = None
-        if getattr(traj, 'los_gravity', getattr(traj, 'gravity_correction', False)):
-
-            def drop(point, i, obs=obs):
-
-                r0 = getattr(traj, 'gravity_r0', None)
-
-                # The free fall from the line, as the solver drops the points
-                if free_fall is not None:
-                    dropped = traj.gravityDropPoint(point, obs.time_data[i] - t0, traj.radiant_eci_mini, r0, \
-                        traj.v0z, free_fall)
-
-                # Or the drop along the vertical, scaled for a decelerating meteor in solutions which have the
-                #   scale
-                else:
-                    drop_factor = getattr(traj, 'gravityDropFactor', lambda t_rel: traj.gravity_factor)
-
-                    dropped = applyGravityDrop(point, obs.time_data[i] - t0, \
-                        vectMag(point) if (r0 is None) else r0, drop_factor(obs.time_data[i] - t0), traj.v0z)
-
-                # The points of a decelerating meteor are also moved by drag against the rotating air in
-                #   solutions which have the displacement
-                shift_at = getattr(traj, 'airRotationShiftAt', None)
-                if shift_at is not None:
-                    dropped = dropped + shift_at(obs.time_data[i] - t0, traj.radiant_eci_mini)
-
-                return dropped
-
-        residuals, along = crossTrackResiduals(traj.state_vect_mini, traj.radiant_eci_mini, \
-            obs.stat_eci_los, obs.meas_eci_los, drop=drop)
 
         keep = np.array(obs.ignore_list) == 0
         if np.sum(keep) < MIN_POINTS:
             continue
 
-        residuals, along = residuals[keep], along[keep]
+        residuals, along = [values[keep] for values in crossTrackResiduals(traj, obs)]
 
         # Start from the median of the slopes between all pairs of points (Theil-Sen), as a saturated stretch
         #   of the meteor can pull a least squares fit
@@ -186,14 +125,16 @@ def systematicErrorSize(traj, errors, meteors):
     if not errors:
         return None
 
-    # Position of the fragment along the trajectory
+    # Find the positions of the fragment along the line of the trajectory
+    direction = -vectNorm(traj.radiant_eci_mini)
     along_list = []
     for meteor in meteors:
 
         meas = np.array(raDec2ECI(meteor.ra_data, meteor.dec_data)).T
         jds = meteor.jdt_ref + np.array(meteor.time_data)/86400.0
         stat = np.array([geo2Cartesian(meteor.latitude, meteor.longitude, meteor.height, jd) for jd in jds])
-        along_list.append(crossTrackResiduals(traj.state_vect_mini, traj.radiant_eci_mini, stat, meas)[1])
+        line_points = findClosestPoints_vect(stat, meas, traj.state_vect_mini, traj.radiant_eci_mini)[1]
+        along_list.append(np.dot(line_points - traj.state_vect_mini, direction))
 
     along_mid = np.median(np.concatenate(along_list))
 

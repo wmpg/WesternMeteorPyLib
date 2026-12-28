@@ -16,9 +16,9 @@ MAX_FRAMES_WEB = 1000
 # Number of dashes in each residual line
 N_DASHES = 6
 
-# RGB colours of the fragments in SkyFit2 (RMS)
-FRAGMENT_COLORS = [(255, 0, 0), (0, 255, 255), (0, 255, 0), (255, 0, 255), (60, 100, 255), (255, 128, 0), \
-    (170, 90, 255), (255, 255, 255), (255, 160, 200)]
+# RGB colours of the fragments in SkyFit2 (RMS), the first one only for the main fragment
+FRAGMENT_COLORS = [(255, 0, 0), (0, 255, 255), (150, 205, 0), (170, 60, 255), (100, 160, 210), \
+    (255, 160, 150), (225, 130, 255), (0, 150, 90), (255, 200, 90)]
 
 
 
@@ -441,6 +441,24 @@ def kmlColor(rgb, alpha=255):
 
 
 
+def fragmentColor(fragment):
+    """ Get the colour of a fragment in SkyFit2. The colours of the additional fragments start again after the
+        last one, without that of the main fragment.
+
+    Arguments:
+        fragment: [int] Number of the fragment, 0 for the main one.
+
+    Return:
+        [tuple] RGB colour (0 - 255).
+    """
+
+    if fragment == 0:
+        return FRAGMENT_COLORS[0]
+
+    return FRAGMENT_COLORS[1 + (fragment - 1)%(len(FRAGMENT_COLORS) - 1)]
+
+
+
 def trajectoryToKML(traj, output_kml_path, measured=False, n_samples=500, fragments=None, flares=None):
     """ Save a 3D KML with the trajectory of the drag fit, the vertical plane and the stations, and optionally
         the measured points.
@@ -461,9 +479,9 @@ def trajectoryToKML(traj, output_kml_path, measured=False, n_samples=500, fragme
             False by default.
         n_samples: [int] Number of samples of the drag fit, at least 2. 500 by default.
         fragments: [list] (fragment, trajectory) of the additional fragments, from
-            Formats.ECSV.solveFragmentTrajectories(), drawn from their first to their last point in their
-            colours in SkyFit2. None by default.
-        flares: [list] Flare points of the main fragment, from Formats.ECSV.flareHeights(), each marked with
+            FragmentTrajectories.solveFragmentTrajectories(), drawn from their first to their last point in
+            their colours in SkyFit2. None by default.
+        flares: [list] Flare points of the main fragment, from FlareHeights.flareHeights(), each marked with
             a star in the colour of its station. None by default.
 
     Return:
@@ -549,7 +567,7 @@ def trajectoryToKML(traj, output_kml_path, measured=False, n_samples=500, fragme
             coords=[(np.degrees(frag_traj.rbeg_lon), np.degrees(frag_traj.rbeg_lat), frag_traj.rbeg_ele), \
             (np.degrees(frag_traj.rend_lon), np.degrees(frag_traj.rend_lat), frag_traj.rend_ele)])
         line.altitudemode = simplekml.AltitudeMode.absolute
-        line.style.linestyle.color = kmlColor(np.array(FRAGMENT_COLORS[fragment%len(FRAGMENT_COLORS)])/255)
+        line.style.linestyle.color = kmlColor(np.array(fragmentColor(fragment))/255)
         line.style.linestyle.width = 3
         line.description = "Begin {:.3f} km, end {:.3f} km".format(frag_traj.rbeg_ele/1000, \
             frag_traj.rend_ele/1000)

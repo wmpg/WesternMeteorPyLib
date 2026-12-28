@@ -1,9 +1,9 @@
-""" Tests for the solver options of the additional fragments of ECSV files: they are given to
-    solveFragmentTrajectories() by the caller, and nothing about them is kept in the trajectory, so its
-    pickles are the same as before.
+""" Tests of solving the additional fragments of ECSV files in wmpl.Trajectory.FragmentTrajectories: the
+    station IDs and the time offsets they take from the main trajectory, and the solver options, which are
+    given by the caller, so nothing about them is kept in the trajectory.
 
 Run with pytest:
-    python -m pytest wmpl/Formats/Tests/test_ECSVFragmentOptions.py -v
+    python -m pytest wmpl/Trajectory/Tests/test_FragmentTrajectories.py -v
 """
 
 from __future__ import print_function, division, absolute_import
@@ -13,14 +13,18 @@ from types import SimpleNamespace
 
 import numpy as np
 
-import wmpl.Formats.ECSV
 import wmpl.Formats.GenericFunctions
+import wmpl.Trajectory.FragmentTrajectories
+from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.Tests.SyntheticECSV import writeFragmentECSV
+from wmpl.Trajectory.FragmentTrajectories import appliedTimeOffsets, fragmentStationOffsets, \
+    originalPicksTrajectory, processFragments, solveFragmentTrajectories, solverStationIDs
+from wmpl.Utils.Pickling import savePickle
 
 
 # The modules themselves, to replace their functions in the tests (importing wmpl sets attributes of the
 #   same names on the packages)
-ECSV = sys.modules['wmpl.Formats.ECSV']
+FRAGMENTS = sys.modules['wmpl.Trajectory.FragmentTrajectories']
 GENERIC = sys.modules['wmpl.Formats.GenericFunctions']
 
 
@@ -36,9 +40,10 @@ def _solvedMain(ecsv_paths, offset):
         [SimpleNamespace] The trajectory, with its observations.
     """
 
-    _, meteors = ECSV.loadECSVs(ecsv_paths, no_prepare=True)
+    _, meteors = loadECSVs(ecsv_paths, no_prepare=True)
     observations = [SimpleNamespace(station_id=meteor.station_id, \
-        JD_data=meteor.jdt_ref + (np.array(meteor.time_data) + offset)/86400) for meteor in meteors]
+        JD_data=meteor.jdt_ref + (np.array(meteor.time_data) + offset)/86400, \
+        ignore_station=bool(np.all(meteor.ignore_list))) for meteor in meteors]
 
     return SimpleNamespace(observations=observations, uncertainties=None, output_dir='main_dir')
 
@@ -54,9 +59,9 @@ def _fakeSolver(calls):
         [function] The stand-in.
     """
 
-    def solve(jdt_ref, meteor_list, dir_path, solver='original', **kwargs):
+    def solve(jdt_ref, meteor_list, dir_path, **kwargs):
 
-        calls.append(dict(kwargs, solver=solver, dir_path=dir_path))
+        calls.append(dict(kwargs, dir_path=dir_path))
 
         return SimpleNamespace(uncertainties=None)
 
@@ -84,16 +89,15 @@ def testFragmentsGetTheOptionsGiven(tmp_path, monkeypatch):
     """
 
     calls = []
-    monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', _fakeSolver(calls))
+    monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', _fakeSolver(calls))
 
     paths = _twoStations(tmp_path)
-    solved = ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.25), paths, solver='original', mc_runs=7, \
-        monte_carlo=False, estimate_timing_vel=True)
+    solved = solveFragmentTrajectories(_solvedMain(paths, 0.25), paths, mc_runs=7, monte_carlo=False, \
+        estimate_timing_vel=True)
 
     assert [fragment for fragment, _ in solved] == [1]
     assert len(calls) == 1
 
-    assert calls[0]['solver'] == 'original'
     assert calls[0]['mc_runs'] == 7
     assert calls[0]['monte_carlo'] is False
     assert calls[0]['dir_path'].endswith('fragment_1')
@@ -118,9 +122,9 @@ def testFragmentsKeepTheTimingOfTheMainOneWithoutTheTimingEstimation(tmp_path, m
     for estimate_timing_vel in [False, "XX0001:0.25,XX0002:0.25"]:
 
         calls = []
-        monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', _fakeSolver(calls))
+        monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', _fakeSolver(calls))
 
-        ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.25), paths, \
+        solveFragmentTrajectories(_solvedMain(paths, 0.25), paths, \
             estimate_timing_vel=estimate_timing_vel, fixed_times=None)
 
         if estimate_timing_vel is False:
@@ -145,9 +149,9 @@ def testOffsetsGivenForTheMainFragmentAreRenamedForTheFragment(tmp_path, monkeyp
         writeFragmentECSV(tmp_path/"a2.ecsv", "XX0001"), writeFragmentECSV(tmp_path/"b.ecsv", "XX0002")]
 
     calls = []
-    monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', _fakeSolver(calls))
+    monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', _fakeSolver(calls))
 
-    ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, \
+    solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, \
         estimate_timing_vel="XX0001:0.1,XX0001_2:0.7,XX0002:0", fixed_times=None)
 
     given = dict(entry.split(':') for entry in calls[0]['estimate_timing_vel'].split(','))
@@ -170,9 +174,9 @@ def testOffsetsFixedForAStationOnlyInTheFragmentAreKept(tmp_path, monkeypatch):
         f.write(text.replace(',True,', ',False,'))
 
     calls = []
-    monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', _fakeSolver(calls))
+    monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', _fakeSolver(calls))
 
-    ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.25), paths, estimate_timing_vel=True, \
+    solveFragmentTrajectories(_solvedMain(paths, 0.25), paths, estimate_timing_vel=True, \
         fixed_times="XX0003:0.75")
 
     fixed = dict(entry.split(':') for entry in calls[0]['fixed_times'].split(','))
@@ -187,9 +191,9 @@ def testAFragmentSeenByOneStationInTwoFilesIsSkipped(tmp_path, monkeypatch):
     paths = [writeFragmentECSV(tmp_path/"a1.ecsv", "XX0001"), writeFragmentECSV(tmp_path/"a2.ecsv", "XX0001")]
 
     calls = []
-    monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', _fakeSolver(calls))
+    monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', _fakeSolver(calls))
 
-    assert ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.0), paths) == []
+    assert solveFragmentTrajectories(_solvedMain(paths, 0.0), paths) == []
     assert calls == []
 
 
@@ -198,10 +202,10 @@ def testFragmentsCanEstimateTheirOwnOffsets(tmp_path, monkeypatch):
     """ Check that with reuse_timing off, the options are passed on as they were given. """
 
     calls = []
-    monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', _fakeSolver(calls))
+    monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', _fakeSolver(calls))
 
     paths = _twoStations(tmp_path)
-    ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.25), paths, reuse_timing=False, \
+    solveFragmentTrajectories(_solvedMain(paths, 0.25), paths, reuse_timing=False, \
         estimate_timing_vel=True, fixed_times=None)
 
     assert calls[0]['estimate_timing_vel'] is True
@@ -209,17 +213,22 @@ def testFragmentsCanEstimateTheirOwnOffsets(tmp_path, monkeypatch):
 
 
 
-def testOtherSolversAreNotSupported(tmp_path, monkeypatch):
-    """ Check that only the original solver is supported for the fragments: nothing is solved with the
-        others.
+def testOtherSolversAreNotSupported(tmp_path, monkeypatch, capsys):
+    """ Check that nothing is solved for the fragments if the main one was solved with another solver, or if
+        the files have none, and that it is said.
     """
 
     calls = []
-    monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', _fakeSolver(calls))
+    monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', _fakeSolver(calls))
 
     paths = _twoStations(tmp_path)
+    assert processFragments(None, paths, solver='gural1') == []
+    assert "only be solved with the original solver" in capsys.readouterr().out
 
-    assert ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, solver='gural1') == []
+    path = writeFragmentECSV(tmp_path/"d.ecsv", "XX0004", fragments=False)
+    assert processFragments(None, [path]) == []
+    assert "no additional fragments" in capsys.readouterr().out
+
     assert calls == []
 
 
@@ -272,7 +281,7 @@ def testAnOffsetGivenForAnotherFileIsNotTaken():
     main_ids = {'a1.ecsv': 'A', 'a2.ecsv': 'A_2', 'b.ecsv': 'B'}
     meteors = [SimpleNamespace(ecsv_file=name) for name in ('a1.ecsv', 'a3.ecsv', 'b.ecsv')]
 
-    offsets = ECSV.fragmentStationOffsets({'A_2': 0.75, 'B': 0.0}, main_ids, ['A', 'A_2', 'B'], meteors)
+    offsets = fragmentStationOffsets({'A_2': 0.75, 'B': 0.0}, main_ids, ['A', 'A_2', 'B'], meteors)
 
     assert offsets == {'B': 0.0}
 
@@ -285,8 +294,8 @@ def testFragmentsGetTheSystematicErrorsOfTheMainOne(tmp_path, monkeypatch):
     """
 
     size = {'sigma_c': 1e-4, 'sigma_g': 1e-8}
-    monkeypatch.setattr(ECSV, 'stationSystematicErrors', lambda traj: {'XX0001': (0.0, 1e-4)})
-    monkeypatch.setattr(ECSV, 'systematicErrorSize', lambda traj, errors, meteors: size)
+    monkeypatch.setattr(FRAGMENTS, 'stationSystematicErrors', lambda traj: {'XX0001': (0.0, 1e-4)})
+    monkeypatch.setattr(FRAGMENTS, 'systematicErrorSize', lambda traj, errors, meteors: size)
 
     three = _twoStations(tmp_path) + [writeFragmentECSV(tmp_path/"c.ecsv", "XX0003")]
     cases = [
@@ -299,8 +308,8 @@ def testFragmentsGetTheSystematicErrorsOfTheMainOne(tmp_path, monkeypatch):
     for paths, options, expected in cases:
 
         calls = []
-        monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', _fakeSolver(calls))
-        ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, **options)
+        monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', _fakeSolver(calls))
+        solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, **options)
 
         assert (calls[0].get('mc_systematics') is size) == expected
 
@@ -319,7 +328,7 @@ def testFragmentsGetTheCalibrationErrorAndTheEpochOfTheMainOne(tmp_path, monkeyp
 
         return SimpleNamespace(uncertainties=None)
 
-    monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', solve)
+    monkeypatch.setattr(FRAGMENTS, 'solveTrajectoryGeneric', solve)
 
     # Give the calibration error in the file of the second station
     paths = _twoStations(tmp_path)
@@ -328,8 +337,78 @@ def testFragmentsGetTheCalibrationErrorAndTheEpochOfTheMainOne(tmp_path, monkeyp
     with open(paths[1], 'w') as f:
         f.write(text.replace("# - {image_file", "# - {calib_error_offset_arcsec: 20.0}\n# - {image_file"))
 
-    ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, calib_error=(1e-4, 0.0), \
+    solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, calib_error=(1e-4, 0.0), \
         radec_per_point=False)
 
     assert given[0] == ((1e-4, 0.0), False)
     assert np.allclose(given[1][0], (np.radians(20.0/3600), 0.0)) and (given[1][1] is False)
+
+
+
+def testSolverStationIDs():
+    """ Check that a station added again gets the suffix _2, _3, ..., as in Trajectory.infillTrajectory(). """
+
+    meteors = [SimpleNamespace(station_id=station_id) for station_id in ('A', 'B', 'A', 'A', 'B')]
+
+    assert solverStationIDs(meteors) == ['A', 'B', 'A_2', 'A_3', 'B_2']
+
+    # A station whose ID already ends in a suffix takes the next one, as in the solver
+    meteors = [SimpleNamespace(station_id=station_id) for station_id in ('A', 'A_2', 'A')]
+
+    assert solverStationIDs(meteors) == ['A', 'A_2', 'A_3']
+
+
+
+def testAppliedTimeOffsetsOfAStationWithTwoFiles(tmp_path):
+    """ Check that the offset applied to every observation is matched to its own input file, also when a
+        station has two (e.g. one per video file), which the solver names XX0001 and XX0001_2.
+    """
+
+    path_a = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001", fragments=False)
+    path_b = writeFragmentECSV(tmp_path/"b.ecsv", "XX0001", fragments=False)
+
+    # The second file has a point less, at other times
+    with open(path_b) as f:
+        lines = f.read().splitlines()
+    with open(path_b, 'w') as f:
+        f.write("\n".join(line.replace('2026-01-30T10:25:36.', '2026-01-30T10:25:37.') \
+            for line in lines[:-1]) + "\n")
+
+    _, meteors = loadECSVs([path_a, path_b], no_prepare=True)
+
+    # Solved observations, with the times of the two files shifted by 0.25 s and -0.1 s
+    observations = [SimpleNamespace(station_id=station_id, \
+        JD_data=meteor.jdt_ref + (np.array(meteor.time_data) + shift)/86400) \
+        for station_id, meteor, shift in zip(['XX0001', 'XX0001_2'], meteors, [0.25, -0.1])]
+
+    offsets = appliedTimeOffsets(SimpleNamespace(observations=observations), meteors)
+
+    assert sorted(offsets) == sorted([path_a, path_b])
+    assert np.isclose(offsets[path_a], 0.25, atol=1e-4)
+    assert np.isclose(offsets[path_b], -0.1, atol=1e-4)
+
+    # A station the solver ignored has no offset to take
+    observations[1].ignore_station = True
+
+    assert sorted(appliedTimeOffsets(SimpleNamespace(observations=observations), meteors)) == [path_a]
+
+
+
+def testOriginalPicksTrajectory(tmp_path):
+    """ Check that with the Monte Carlo runs, for which the solver returns the best run, the solution with
+        the original picks is the one saved with the results.
+    """
+
+    best = SimpleNamespace(uncertainties=SimpleNamespace(), save_results=True, output_dir=str(tmp_path), \
+        file_name="20260130_102535", name="best run")
+    savePickle(SimpleNamespace(name="original picks"), str(tmp_path), "20260130_102535_trajectory.pickle")
+
+    assert originalPicksTrajectory(best).name == "original picks"
+
+    # Without the Monte Carlo runs the solver returns the solution with the original picks itself
+    no_mc = SimpleNamespace(**dict(best.__dict__, uncertainties=None))
+    assert originalPicksTrajectory(no_mc) is no_mc
+
+    # Without the saved results, there is no other solution than the given one
+    not_saved = SimpleNamespace(**dict(best.__dict__, save_results=False))
+    assert originalPicksTrajectory(not_saved) is not_saved

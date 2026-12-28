@@ -2,7 +2,7 @@
     a synthetic fireball whose fragment is integrated independently.
 
 Run with pytest:
-    python -m pytest wmpl/Formats/Tests/test_ECSVFragmentFlight.py -v
+    python -m pytest wmpl/Trajectory/Tests/test_FragmentFlightReport.py -v
 """
 
 from __future__ import print_function, division, absolute_import
@@ -12,7 +12,7 @@ import functools
 
 import numpy as np
 
-from wmpl.Formats.ECSV import flareSpans, fragmentFlights, fragmentFlightReport
+from wmpl.Trajectory.FragmentTrajectories import flareSpans, fragmentFlights, fragmentFlightReport
 from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, T_SEP, observeFragment, separatedFragment, solvedMeteor
 
 
@@ -32,7 +32,7 @@ def _flights():
     meteor, flight = solvedMeteor()
     fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
 
-    return meteor, flight, fragmentFlights(flight.traj, [(1, fragment_obs)])
+    return meteor, flight, fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit)
 
 
 
@@ -79,6 +79,25 @@ def testTheReport():
 
 
 
+def testTheReportSaysTheAblationCoefficient():
+    """ Check that the report gives the ablation coefficient the flights assume, the default one and another
+        one, with which the fragment loses more mass before its last point.
+    """
+
+    _, flight, fits = _flights()
+    assert "an ablation coefficient of 0.005 s^2/km^2" in fragmentFlightReport(fits)
+
+    fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
+    fits_ablated = fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit, sigma=0.02e-6)
+    assert "an ablation coefficient of 0.02 s^2/km^2" in fragmentFlightReport(fits_ablated)
+
+    # Take the fraction of the mass left at the last point
+    left, left_ablated = [fit.summary()['mass_last'][2]/fit.summary()['mass_sep'][2] \
+        for fit in (fits[1], fits_ablated[1])]
+    assert left_ablated < left
+
+
+
 def testAFragmentWhichDoesNotFitIsNoted():
     """ Check that a fragment whose points are far off any flight from the main one is noted. """
 
@@ -94,8 +113,9 @@ def testAFragmentSeenAsEarlyAsTheMainOneIsReported():
     """ Check the report of a fragment without a flight, and that no report is given without fragments. """
 
     assert "Seen as early as the main fragment" in fragmentFlightReport({2: None})
+    assert "Assumed" not in fragmentFlightReport({2: None})
     assert fragmentFlightReport({}) == ""
-    assert fragmentFlights(None, []) == {}
+    assert fragmentFlights(None, [], None) == {}
 
 
 
@@ -106,9 +126,11 @@ def testAMainFragmentWithFixedStationsGivesNoFlights(capsys):
     traj = copy.copy(flight.traj)
     traj.orbit_los_success = False
 
-    fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
-    assert fragmentFlights(traj, [(1, fragment_obs)]) == {}
+    assert fragmentFlights(traj, [(1, None)], flight.drag_fit) == {}
     assert "could not be fitted" in capsys.readouterr().out
+
+    # Without the drag fit of the main fragment there is nothing to fly from
+    assert fragmentFlights(flight.traj, [(1, None)], None) == {}
 
 
 
@@ -122,8 +144,8 @@ def testAFragmentWithoutATrajectoryIsFlownToItsProjections():
     projections = [{'fragment': 1, 'station_id': str(obs.station_id), 'jd': obs.JD_data, \
         'stat': obs.stat_eci_los, 'los': obs.meas_eci_los} for obs in fragment_obs.observations]
 
-    unsolved = fragmentFlights(flight.traj, [], projections=projections)
-    solved = fragmentFlights(flight.traj, [(1, fragment_obs)], projections=projections)
+    unsolved = fragmentFlights(flight.traj, [], flight.drag_fit, projections=projections)
+    solved = fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit, projections=projections)
 
     assert np.allclose(unsolved[1].summary()['k_sep'], fits[1].summary()['k_sep'])
     assert solved[1].n_points == fits[1].n_points

@@ -1,92 +1,39 @@
-""" Tests for the matching of the additional fragments of ECSV files between stations, by where their
-    projections on the main trajectory are along its path at the same times, whatever their numbers. Noiseless
-    events with a known truth, solved with the real solver.
+""" Tests of the matching of the additional fragments between stations, by where their projections on the main
+    trajectory are along its path at the same times, whatever their numbers
+    (FragmentProjections.fragmentMatches()). The events have no noise and a known truth, and are solved with
+    the real solver.
 
 Run with pytest:
-    python -m pytest wmpl/Formats/Tests/test_ECSVFragmentMatching.py -v
+    python -m pytest wmpl/Trajectory/Tests/test_FragmentMatching.py -v
 """
 
 from __future__ import print_function, division, absolute_import
 
-import datetime
-import os
 import re
 import shutil
 
 import numpy as np
 
-from wmpl.Formats.ECSV import fragmentMatches, fragmentMatchReport
-from wmpl.Formats.Tests.SyntheticECSV import MAIN, FRAGMENT
-from wmpl.Formats.Tests.test_ECSVUnsolvedFragments import META, STATIONS, T0, FPS, N_FRAMES, FRAGMENT_START, \
-    DIRECTION, azAlt, mainPoint, solveMain
+from wmpl.Trajectory.FragmentProjections import fragmentMatches, fragmentMatchReport
+from wmpl.Trajectory.Tests.SyntheticEvent import DIRECTION, FRAGMENT_START, N_FRAMES, solveMain, writeEvent
 
 
 
-def writeEvent(dir_path, numbers, main_stations=('XX0001', 'XX0002', 'XX0003'), frames=None):
-    """ Write the ECSV files of an event without noise: the main fragment, and from the frame FRAGMENT_START
-        on, fragments on its path behind it, which every station numbers in its own way.
+def behind(distance, first=0, last=N_FRAMES):
+    """ Give the displacement of a fragment behind the main one on its path, see writeEvent().
 
     Arguments:
-        dir_path: [str] Directory of the files.
-        numbers: [dict] Fragments of every station, {station code: {number: distance behind the main
-            fragment (m)}}.
+        distance: [float] Distance behind the main fragment (m).
 
     Keyword arguments:
-        main_stations: [tuple] Stations which see the main fragment. XX0001 to XX0003 by default.
-        frames: [dict] First and last frames on which some fragments are seen, {station code: {number:
-            (first, last)}}. None by default, for all from FRAGMENT_START to the last frame.
+        first: [int] First frame on which it is seen. 0 by default, for the first one of the fragments.
+        last: [int] Last frame on which it is seen. N_FRAMES by default, for the last one of the event.
 
     Return:
-        [list] Paths of the files.
+        [function] The displacement on every frame (m), None on those on which it is not seen.
     """
 
-    paths = []
-    for name in sorted(set(main_stations) | set(numbers)):
-
-        lat, lon, ele = STATIONS[name]
-        fragments = numbers.get(name, {})
-        seen = (frames or {}).get(name, {})
-
-        rows = []
-        for i in range(N_FRAMES):
-
-            # Point of the main fragment, if the station sees it
-            when = (T0 + datetime.timedelta(seconds=i/FPS)).strftime("%Y-%m-%dT%H:%M:%S.%f")
-            row = ['']*len(MAIN)
-            if name in main_stations:
-                azim, alt = azAlt(mainPoint(i), name)
-                row = [when, '10.0', '-30.0', '{:.8f}'.format(azim), '{:.8f}'.format(alt), '100', '200', \
-                    '2.0']
-
-            # Frame number and flags
-            row += [str(i), 'False', 'True']
-
-            # Points of the fragments on their frames
-            for number in sorted(fragments):
-
-                fragment = ['']*len(FRAGMENT)
-                first, last = seen.get(number, (FRAGMENT_START, N_FRAMES - 1))
-                if first <= i <= last:
-                    azim, alt = azAlt(mainPoint(i) - fragments[number]*DIRECTION, name)
-                    fragment = [when, '10.0', '-30.0', '{:.8f}'.format(azim), '{:.8f}'.format(alt), '100', \
-                        '210']
-
-                row += fragment
-
-            rows.append(",".join(row))
-
-        # Write the file
-        header = MAIN + ['frame_number', 'flare', 'trajectory_use'] \
-            + [column + str(number) for number in sorted(fragments) for column in FRAGMENT]
-
-        path = os.path.join(str(dir_path), name + '.ecsv')
-        with open(path, 'w') as f:
-            f.write(META.format(lat=lat, lon=lon, ele=ele, name=name) + ",".join(header) + "\n" \
-                + "\n".join(rows) + "\n")
-
-        paths.append(path)
-
-    return paths
+    return lambda i: -distance*DIRECTION if (first <= i <= last) else None
 
 
 
@@ -109,11 +56,10 @@ def testCrossedNumbersAreMatched(tmp_path):
         are, and that the report notes it, while a station not in the main trajectory is left out.
     """
 
-    numbers = {'XX0001': {1: 800.0, 2: 2500.0}, 'XX0002': {1: 2500.0, 2: 800.0}, 'XX0004': {1: 800.0}}
-    paths = writeEvent(tmp_path, numbers)
-    traj = solveMain(paths, tmp_path)
+    paths = writeEvent(tmp_path, {'XX0001': {1: behind(800.0), 2: behind(2500.0)}, \
+        'XX0002': {1: behind(2500.0), 2: behind(800.0)}, 'XX0004': {1: behind(800.0)}})
 
-    matches = fragmentMatches(traj, paths, [1, 2])
+    matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
 
     assert [match['stations'] for match in matches] == [('XX0001', 'XX0002')]
 
@@ -137,8 +83,8 @@ def testRightNumbersCloseToEachOtherAreAmbiguous(tmp_path):
         than the margin are ambiguous, while two files of one camera are one station.
     """
 
-    numbers = {'XX0001': {1: 800.0, 2: 1100.0}, 'XX0002': {1: 800.0, 2: 1100.0}}
-    paths = writeEvent(tmp_path, numbers)
+    fragments = {1: behind(800.0), 2: behind(1100.0)}
+    paths = writeEvent(tmp_path, {'XX0001': fragments, 'XX0002': fragments})
 
     # A second file of the camera of the first station
     second = str(tmp_path/"XX0001_second.ecsv")
@@ -164,8 +110,8 @@ def testAFragmentFarFromItsNumberIsNotMatched(tmp_path):
         matched, and that the report notes it.
     """
 
-    numbers = {'XX0001': {1: 800.0}, 'XX0002': {1: 3000.0, 2: 5000.0}}
-    paths = writeEvent(tmp_path, numbers)
+    paths = writeEvent(tmp_path, {'XX0001': {1: behind(800.0)}, \
+        'XX0002': {1: behind(3000.0), 2: behind(5000.0)}})
 
     matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
 
@@ -183,8 +129,8 @@ def testAFragmentWhoseNumberIsMatchedWithAnotherOneSaysWhich(tmp_path):
         is reported as such and not noted as far.
     """
 
-    numbers = {'XX0001': {1: 800.0, 2: 1000.0}, 'XX0002': {1: 1000.0}}
-    paths = writeEvent(tmp_path, numbers)
+    paths = writeEvent(tmp_path, {'XX0001': {1: behind(800.0), 2: behind(1000.0)}, \
+        'XX0002': {1: behind(1000.0)}})
 
     matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
 
@@ -202,9 +148,9 @@ def testFragmentsNotSeenAtTheSameTimesAreNotCompared(tmp_path):
         not compared, and that the report says it.
     """
 
-    numbers = {'XX0001': {1: 800.0, 2: 2500.0}, 'XX0002': {1: 800.0, 2: 2500.0}}
-    paths = writeEvent(tmp_path, numbers, frames={'XX0001': {1: (FRAGMENT_START, FRAGMENT_START + 10)}, \
-        'XX0002': {1: (FRAGMENT_START + 11, N_FRAMES - 1)}})
+    paths = writeEvent(tmp_path, { \
+        'XX0001': {1: behind(800.0, last=FRAGMENT_START + 10), 2: behind(2500.0)}, \
+        'XX0002': {1: behind(800.0, first=FRAGMENT_START + 11), 2: behind(2500.0)}})
 
     matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
 

@@ -3,14 +3,14 @@
     solution again.
 
 Run with pytest:
-    python -m pytest wmpl/Formats/Tests/test_ECSVSavedSolution.py -v
+    python -m pytest wmpl/Trajectory/Tests/test_FragmentSavedSolution.py -v
 """
 
 from __future__ import print_function, division, absolute_import
 
 import os
 
-from wmpl.Formats.ECSV import saveWithOriginalPicks
+from wmpl.Trajectory.FragmentTrajectories import saveWithOriginalPicks
 from wmpl.Utils.Pickling import loadPickle, savePickle
 
 

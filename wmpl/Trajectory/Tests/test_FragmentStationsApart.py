@@ -3,7 +3,7 @@
     different fragments.
 
 Run with pytest:
-    python -m pytest wmpl/Formats/Tests/test_ECSVFragmentTiming.py -v
+    python -m pytest wmpl/Trajectory/Tests/test_FragmentStationsApart.py -v
 """
 
 from __future__ import print_function, division, absolute_import
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from wmpl.Formats.ECSV import fragmentComparison, projectionMismatch, stationsApart
+from wmpl.Trajectory.FragmentTrajectories import fragmentComparison, projectionMismatch, stationsApart
 
 
 # Julian date of the reference time, frame rate (frames per second) and speed (m/s)
@@ -107,7 +107,7 @@ def testStationsSeeingTheSameFragmentAreTogether():
 
     assert stationsApart(fragment)[('XX0001', 'XX0002')] < 1.0
 
-    report = fragmentComparison(main, [(1, fragment)])
+    report = fragmentComparison(main, [(1, fragment)], None)
     assert "Stations apart        : XX0001-XX0002 0 m" in report
     assert "km apart" not in report
 
@@ -124,11 +124,11 @@ def testStationsSeeingDifferentFragmentsAreNoted():
 
     assert abs(stationsApart(fragment)[('XX0001', 'XX0002')] - 1500.0) < 1.0
 
-    report = fragmentComparison(main, [(1, fragment)])
+    report = fragmentComparison(main, [(1, fragment)], None)
     assert "Stations apart        : XX0001-XX0002 1500 m" in report
     assert "NOTE: more than 1.0 km apart" in report
 
-    report = fragmentComparison(main, [(1, fragment)], reuse_timing=False)
+    report = fragmentComparison(main, [(1, fragment)], None, reuse_timing=False)
     assert "Stations apart" not in report
     assert "km apart" not in report
 
@@ -148,7 +148,7 @@ def testEveryTwoOfThreeStationsAreGiven():
     assert apart[('XX0001', 'XX0002')] < 1.0
     assert abs(apart[('XX0002', 'XX0003')] - 2000.0) < 1.0
 
-    report = fragmentComparison(main, [(1, fragment)])
+    report = fragmentComparison(main, [(1, fragment)], None)
     assert "XX0001-XX0002 0 m, XX0001-XX0003 2000 m, XX0002-XX0003 2000 m" in report
     assert "NOTE: more than 1.0 km apart" in report
 

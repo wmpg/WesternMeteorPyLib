@@ -1,6 +1,7 @@
 """ Tests of the simulation of a meteor fitted on the Earth on another planet.
 
 All atmospheres are synthetic and exponential. The tests check that:
+    - the example density profile of the guide is read and follows its formula,
     - the same planet gives back the same heights and the same light curve, for all conditions,
     - the heights agree with the ones computed from the exponential atmosphere and the energy conservation,
     - the pressure at every fragmentation, as MetSim computes it, is the same on both planets,
@@ -8,6 +9,8 @@ All atmospheres are synthetic and exponential. The tests check that:
     - entries at the same height stay together,
     - the first of the two heights with the same pressure is taken,
     - the saved simulation gives the same light curve in the GUI,
+    - the range, the horizon and the extinction for a camera agree with the ones computed with vectors,
+    - the frames of the camera average the light, and the needed limiting magnitude agrees with the count,
     - the command line script writes its files.
 
 Run with pytest:
@@ -25,16 +28,24 @@ import pytest
 import scipy.integrate
 import scipy.optimize
 
-from wmpl.MetSim.GUI import FragmentationEntry, loadConstants, saveConstants, savedFitWarnings
+from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, loadConstants, saveConstants, \
+    savedFitWarnings
 from wmpl.MetSim.MetSimErosion import Constants, atmDensity, energyReceivedBeforeErosion, runSimulation
-from wmpl.MetSim.PlanetMeteor import CONDITIONS, H_INIT, peakOfLightCurve, planetConstants, simulateOnPlanet
+from wmpl.MetSim.PlanetMeteor import CAMERA_FPS, CAMERA_HT, CONDITIONS, H_INIT, apparentMagnitudes, \
+    detectInFrames, detectionLines, frameMagnitudes, peakOfLightCurve, planetConstants, simulateOnPlanet
 from wmpl.MetSim.Tests.ExampleGUI import openGUI, qtApp
+from wmpl.Utils.AtmosphereDensity import atmDensTable, loadPlanetAtmosphere
 from wmpl.Utils.PlanetEncounter import PLANETS
 
 
 # Density at the ground (kg/m^3) and scale height (m) of the synthetic atmospheres
 EARTH_ATMOSPHERE = (1.3, 7000.0)
 MARS_ATMOSPHERE = (0.015, 10500.0)
+
+# Example density profile, and the density at the ground (kg/m^3) and the scale height (m) of its formula
+EXAMPLE_PROFILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'examples', \
+    'mars_atmosphere_example.csv')
+EXAMPLE_ATMOSPHERE = (0.02, 11000.0)
 
 
 
@@ -476,6 +487,229 @@ def testTheGUIKeepsThePlanet(qtApp, tmp_path):
     warnings = savedFitWarnings(loadConstants(json_path)[0], gui.atm_info_event)
     assert len(warnings) == 1
     assert "Mars" in warnings[0]
+
+
+
+def testExampleDensityProfile():
+    """ Compare the example density profile with its formula, and simulate a meteor with both of them. """
+
+    atm_table = loadPlanetAtmosphere(EXAMPLE_PROFILE, ht_top=H_INIT)
+
+    # Check the density at the heights of the table and between them
+    ht_arr = np.array([0.0, 34000.0, 100000.0, 125000.0, H_INIT, 200000.0])
+    dens_arr = EXAMPLE_ATMOSPHERE[0]*np.exp(-ht_arr/EXAMPLE_ATMOSPHERE[1])
+    assert np.allclose(atmDensTable(ht_arr, *atm_table), dens_arr, rtol=1e-3, atol=0)
+
+    # Simulate the meteor on Mars
+    peaks = []
+    for table in (atm_table, exponentialTable(*EXAMPLE_ATMOSPHERE)):
+        _, sr_planet, events = simulateOnPlanet(fittedConstants(), 'mars', table, 15000.0)
+        peaks.append(peakOfLightCurve(sr_planet))
+        assert all([event.height_planet is not None for event in events])
+
+    print("Peak with the file and with the formula:", peaks)
+    assert np.allclose(peaks[0], peaks[1], rtol=1e-3)
+
+
+
+def constantLight(mag, duration, zenith_angle=0.0, vel=0.0):
+    """ Make the results of a meteor on Mars which is at a height of 80 km after 1 s, and shines from then on
+        with a constant luminosity.
+
+    Arguments:
+        mag: [float] Absolute magnitude.
+        duration: [float] Duration of the light (s).
+
+    Keyword arguments:
+        zenith_angle: [float] Zenith angle at the beginning, at the same height (radians). 0 by default.
+        vel: [float] Speed after 1 s (m/s). 0 by default.
+
+    Return:
+        [SimulationResults object] Results of the simulation.
+    """
+
+    const = Constants()
+    const.r_earth = 1000*PLANETS['mars'][3]
+    const.h_init = 80000.0
+    const.zenith_angle = zenith_angle
+    const.dt = 0.001
+
+    # Set the time, the luminosity and the height and length of the brightest fragment
+    results = np.zeros((3000, 21))
+    results[:, 0] = const.dt*np.arange(1, 3001)
+    lit = np.abs(results[:, 0] - 1.0 - duration/2 - const.dt/2) < duration/2
+    results[lit, 1] = const.P_0m*10**(-0.4*mag)
+    results[:, 9] = vel*np.maximum(results[:, 0] - 1.0, 0)
+    results[:, 8] = np.sqrt((const.r_earth + const.h_init)**2 + results[:, 9]**2 \
+        - 2*results[:, 9]*(const.r_earth + const.h_init)*np.cos(zenith_angle)) - const.r_earth
+
+    with np.errstate(divide='ignore'):
+        return SimulationResults(const, None, results, None)
+
+
+
+@pytest.mark.parametrize('camera_ht, camera_dist', [(CAMERA_HT, 0.0), (CAMERA_HT, 2000e3), (0.0, 150e3)])
+def testApparentMagnitudeAgreesWithVectors(camera_ht, camera_dist):
+    """ Compare the range, the magnitude and the extinction with the ones from the positions of the meteor and
+        the camera in space.
+    """
+
+    sr = constantLight(-5.0, 1.5, zenith_angle=np.radians(50.0), vel=20000.0)
+    lit = sr.luminosity_arr > 0
+    radius = sr.const.r_earth
+
+    # Move the meteor along a line, and put the camera to the side of its first point with light
+    direction = np.array([np.sin(sr.const.zenith_angle), 0.0, -np.cos(sr.const.zenith_angle)])
+    meteor = np.array([0.0, 0.0, radius + 80000.0]) + sr.brightest_length_arr[lit, np.newaxis]*direction
+    vertical = np.cos(camera_dist/radius)*meteor[0]/np.linalg.norm(meteor[0]) \
+        + np.sin(camera_dist/radius)*np.array([0.0, 1.0, 0.0])
+    sight = meteor - (radius + camera_ht)*vertical
+    cam_range = np.linalg.norm(sight, axis=1)
+    mag = -5.0 + 5*np.log10(cam_range/100000.0)
+
+    mag_arr, range_arr = apparentMagnitudes(sr, camera_ht, camera_dist=camera_dist)
+    print("Range {:.3f} km, expected {:.3f} km, magnitude {:.3f}".format(range_arr[lit][0]/1000, \
+        cam_range[0]/1000, mag_arr[lit][0]))
+
+    assert np.allclose(range_arr[lit], cam_range, rtol=1e-6)
+    assert np.allclose(mag_arr[lit], mag, atol=1e-5)
+    assert np.all(np.isinf(mag_arr[~lit]))
+
+    # Take the air mass of a flat atmosphere, which is good enough this far from the horizon
+    if camera_ht == 0:
+        sin_elevation = np.dot(sight, vertical)/cam_range
+        mag_arr = apparentMagnitudes(sr, camera_ht, camera_dist=camera_dist, extinction=0.3)[0]
+        print("Extinction: {:.3f} to {:.3f} mag".format(*(mag_arr[lit] - mag)[[0, -1]]))
+        assert np.allclose(mag_arr[lit] - mag, 0.3/sin_elevation, rtol=0.01)
+
+    else:
+        with pytest.raises(ValueError):
+            apparentMagnitudes(sr, camera_ht, camera_dist=camera_dist, extinction=0.3)
+
+
+
+@pytest.mark.parametrize('camera_ht', [0.0, CAMERA_HT])
+def testHorizon(camera_ht):
+    """ Check that the planet hides the meteor beyond the horizon, whose distance is computed from the
+        tangents from the meteor and from the camera to the planet.
+    """
+
+    sr = constantLight(-5.0, 1.0)
+    radius = sr.const.r_earth
+    horizon_dist = radius*sum([np.arctan(np.sqrt(ht*(2*radius + ht))/radius) for ht in (80000.0, camera_ht)])
+
+    for camera_dist, seen in ((horizon_dist - 1000.0, True), (horizon_dist + 1000.0, False)):
+
+        mag, cam_range = apparentMagnitudes(sr, camera_ht, camera_dist=camera_dist)
+        frame_mag = frameMagnitudes(sr.time_arr, mag, sr.const.dt, CAMERA_FPS)[1]
+        lines = detectionLines(mag, cam_range, frame_mag, 10.0, 4)
+        print("{:.1f} km: {:s}".format(camera_dist/1000, lines))
+
+        assert np.any(np.isfinite(mag)) == seen
+        assert ("below the horizon" in lines) != seen
+        assert ("Detected in at least 4 frames: yes" in lines) == seen
+
+
+
+def testFramesOfConstantLight():
+    """ Compare the number of frames, the limiting magnitude which is needed and the chance of a detection
+        with the ones of a constant light which lasts for 10.5 frames.
+    """
+
+    sr = constantLight(-5.0, 1.05)
+    mag, cam_range = apparentMagnitudes(sr, 0.0)
+    frame_mag = frameMagnitudes(sr.time_arr, mag, sr.const.dt, 10.0)[1]
+
+    # Move the magnitude from the range of 100 km to 80 km
+    mag_expected = -5.0 + 5*np.log10(0.8)
+    assert np.allclose(np.min(frame_mag, axis=1), mag_expected, atol=1e-6)
+
+    # Count the frames with light all the time, which are 10 for half of the starts, and otherwise 9
+    n_seen, mag_needed = detectInFrames(frame_mag, mag_expected + 0.001, 10)
+    print("Frames: {:d} to {:d}, 10 frames in {:.0f} %".format(np.min(n_seen), np.max(n_seen), \
+        100*np.mean(n_seen == 10)))
+    assert sorted(set(n_seen)) == [9, 10]
+    assert abs(np.mean(n_seen == 10) - 0.5) < 0.03
+    assert np.isclose(np.min(mag_needed), mag_expected, atol=1e-6)
+
+    lines = detectionLines(mag, cam_range, frame_mag, mag_expected + 0.001, 10)
+    print(lines)
+    assert "Detected in at least 10 frames: in 5" in lines
+
+    # Add the frames with light for a part of the time, and ask for more frames than there are
+    assert sorted(set(detectInFrames(frame_mag, 10.0, 4)[0])) == [11, 12]
+    assert np.all(np.isinf(detectInFrames(frame_mag, 10.0, 13)[1]))
+
+
+
+def testFlashIsDiluted():
+    """ Check that a flash of 10 ms is 10 times fainter in a frame of 100 ms, and not in one of 5 ms. """
+
+    sr = constantLight(-5.0, 0.01)
+    mag = apparentMagnitudes(sr, 180000.0)[0]
+
+    for fps, dilution in ((10.0, 2.5), (200.0, 0.0)):
+        frame_mag = frameMagnitudes(sr.time_arr, mag, sr.const.dt, fps)[1]
+        print("{:.0f} fps: {:.3f} mag".format(fps, np.min(frame_mag)))
+        assert np.isclose(np.min(frame_mag), -5.0 + dilution, atol=1e-6)
+
+    # Check that all light is in the frames for every start
+    assert np.allclose(np.sum(10**(-0.4*frame_mag), axis=1)/200.0, 0.01*10**(0.4*5.0))
+
+    # Check a flash in the first 10 ms of the simulation
+    time_arr = 0.001*np.arange(1, 201)
+    mag = np.where(time_arr < 0.0105, -5.0, np.inf)
+    frame_mag = frameMagnitudes(time_arr, mag, 0.001, 10.0)[1]
+    assert np.isclose(np.min(frame_mag), -2.5, atol=1e-6)
+
+
+
+def testNeededLimitingMagnitude():
+    """ Count the frames of a simulated meteor at limits slightly brighter and fainter than the one at which
+        it is just detected.
+    """
+
+    sr = simulateOnPlanet(fittedConstants(), 'mars', exponentialTable(*MARS_ATMOSPHERE), 20000.0)[1]
+    mag = apparentMagnitudes(sr, CAMERA_HT)[0]
+    frame_mag = frameMagnitudes(sr.time_arr, mag, sr.const.dt, CAMERA_FPS)[1]
+
+    for min_frames in (1, 4, 8):
+
+        mag_needed = detectInFrames(frame_mag, 4.0, min_frames)[1]
+        limits = np.max(mag_needed), np.min(mag_needed)
+        print("{:d} frames: {:.3f} mag for all starts, {:.3f} mag for one".format(min_frames, *limits))
+
+        assert np.all(detectInFrames(frame_mag, limits[0] + 0.001, min_frames)[0] >= min_frames)
+        assert np.any(detectInFrames(frame_mag, limits[0] - 0.001, min_frames)[0] < min_frames)
+        assert np.any(detectInFrames(frame_mag, limits[1] + 0.001, min_frames)[0] >= min_frames)
+        assert np.all(detectInFrames(frame_mag, limits[1] - 0.001, min_frames)[0] < min_frames)
+
+
+
+def testCommandLineDetection(tmp_path):
+    """ Run the script for a camera on the ground and for one in orbit, and check its output and figure. """
+
+    dir_path = str(tmp_path)
+    saveConstants(fittedConstants(), dir_path, "event_sim_fit.json")
+
+    command = [sys.executable, '-m', 'wmpl.MetSim.PlanetMeteor', \
+        os.path.join(dir_path, "event_sim_fit.json"), '--atmosphere', EXAMPLE_PROFILE, '--speed', '20', \
+        '--limiting_mag', '4', '--extinction', '0.2']
+
+    output = subprocess.run(command + ['--camera_ht', '0', '--camera_dist', '50', '--fps', '25'], \
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    print(output.stdout)
+
+    assert output.returncode == 0
+    assert "Camera 0 km above Mars, 50 km to the side, 25 fps" in output.stdout
+    assert "Detected in at least 4 frames: yes" in output.stdout
+    assert os.path.isfile(os.path.join(dir_path, "event_sim_fit_mars_detection.png"))
+
+    # Check that the extinction is refused for the default camera in orbit
+    output = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, \
+        universal_newlines=True)
+    assert output.returncode != 0
+    assert "for a camera below the meteor" in output.stdout
 
 
 

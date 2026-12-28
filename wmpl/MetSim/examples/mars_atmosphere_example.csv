@@ -1,0 +1,25 @@
+# EXAMPLE OF THE FORMAT ONLY, not a real atmosphere, not for science
+# Computed as density = 0.02*exp(-height/11), with round values for Mars
+# A real table is needed for real fits, see "The density profile" in wmpl/Docs/MetSim.md
+height (km),density (kg/m^3)
+0,2.000e-02
+10,8.058e-03
+20,3.246e-03
+30,1.308e-03
+40,5.270e-04
+50,2.123e-04
+60,8.554e-05
+70,3.446e-05
+80,1.388e-05
+90,5.594e-06
+100,2.254e-06
+110,9.080e-07
+120,3.658e-07
+130,1.474e-07
+140,5.938e-08
+150,2.392e-08
+160,9.639e-09
+170,3.883e-09
+180,1.565e-09
+190,6.303e-10
+200,2.540e-10

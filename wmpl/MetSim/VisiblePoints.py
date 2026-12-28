@@ -117,7 +117,8 @@ def visibleLightCurves(traj, ecsv_obs=None, met_obs=None, lc_data=None):
 
 def visibleLengths(traj, ecsv_obs=None, met_obs=None):
     """ Take the points with lengths which the GUI shows in the lag plot. The lengths of a .met file are only
-        shown if they were measured with mirfit.
+        shown if they were measured with mirfit, and those of an ECSV file if they are to be used in the
+        trajectory.
 
     Arguments:
         traj: [Trajectory object] Trajectory solution.
@@ -155,9 +156,15 @@ def visibleLengths(traj, ecsv_obs=None, met_obs=None):
             continue
 
         for site in container.sites:
-            lengths.append(VisiblePoints(site, source, container.time_data[site], \
-                container.height_data[site], len_data=container.state_vect_dist_data[site], \
-                lag_data=container.lag_data[site]))
+
+            # Leave out the points which only give their magnitudes
+            shown = np.ones(len(container.time_data[site]), dtype=bool)
+            if source == 'ECSV':
+                shown = container.used_data[site]
+
+            lengths.append(VisiblePoints(site, source, container.time_data[site][shown], \
+                container.height_data[site][shown], len_data=container.state_vect_dist_data[site][shown], \
+                lag_data=container.lag_data[site][shown]))
 
 
     return [points for points in lengths if len(points.time_data)]

@@ -544,6 +544,22 @@ faint-meteor methods is configured):
 - the entry angle is shallow (`< 10 deg`); or
 - the meteor is both long (`> 2 s`) and penetrates deeply (`< 50 km` end height).
 
+The solver also checks this in the data. A meteor can already decelerate strongly at its first measured point,
+e.g. a fragment of a fireball, or a meteor which enters the field of view late. Assuming no drag over the first
+40 % then gives an initial speed which is too low by 0.5 km/s or more. For the faint-meteor methods, the first pass
+therefore fits the drag both ways, and `full_drag_fit` is used from then on if:
+
+- the full drag fit follows the measured lengths significantly better (the chi-square is smaller by more than 4,
+  which is 2 sigma, `DRAG_EARLY_MIN_DCHI2`); and
+- its ballistic coefficient at the first point is at most 1.3 m^2/kg (`DRAG_LATE_K_MAX`). Small errors of the first
+  points of a faint meteor also look like a deceleration, but only an unrealistically large drag explains them at
+  90-100 km.
+
+![Initial speed of meteors which decelerate from their first point](figures/Trajectory_early_deceleration.png)
+
+*(a) A simulated meteor which is first seen at 68 km. (b) Errors of the initial speed of 318 simulated meteors which
+are first seen after they lost 5, 10 or 20 % of their speed.*
+
 The method actually used for a solved trajectory is stored on `traj.drag_initial_velocity_method_used` (along
 with `traj.drag_k_early` and `traj.drag_dv_early`) and printed as `Early v_init` in the Drag fit section of
 the text report. Monte Carlo runs preserve the nominal method choice and propagate the early-deceleration
@@ -591,6 +607,10 @@ python -m wmpl.Trajectory.CorrelateRMS /path/to/rms_data --dragfit auto
 - **Real GMN data (2026-11-28, `N = 2,777` quality-filtered meteors, coupled LoS + MC):** 100 % solved,
   >2.5x faster than legacy, hyperbolic fraction `6.23 %` (vs `6.09 %` gated legacy and `9.69 %` unmodified
   `full_drag_fit`), and tighter shower `V_g` dispersion on 8 of 11 showers (`mean MAD ratio = 0.944`).
+- **Meteors which decelerate from their first point (`N = 318`, simulated, first seen after they lost 5, 10 or 20 %
+  of their speed):** the initial speed is off by more than 500 m/s in 13 % of the cases, against 26 % without the
+  check. The check changes 3 % of 666 simulated faint meteors, with the same errors as before, and 1 of 1,309 real
+  Geminids of 2026.
 
 
 

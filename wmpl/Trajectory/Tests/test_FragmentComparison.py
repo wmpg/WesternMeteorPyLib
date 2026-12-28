@@ -1,47 +1,66 @@
 """ Tests for how far ahead of the main fragment the comparison of the fragments of ECSV files puts each
-    one, with a main fragment that slows down, and for how far off the main path.
+    one, on a synthetic fireball which slows down, and for how far off the main path.
 
 Run with pytest:
-    python -m pytest wmpl/Formats/Tests/test_ECSVFragmentAhead.py -v
+    python -m pytest wmpl/Trajectory/Tests/test_FragmentComparison.py -v
 """
 
 from __future__ import print_function, division, absolute_import
 
+import functools
 import re
+import sys
 from types import SimpleNamespace
 
 import numpy as np
 
-from wmpl.Formats.ECSV import fragmentComparison, localMotionFit, monteCarloRuns, offMainPath, \
-    offMainPathSigma
+from wmpl.Trajectory.FragmentTrajectories import distanceAhead, fragmentComparison, mainDragFit, \
+    monteCarloRuns, offMainPath, offMainPathSigma
+from wmpl.Trajectory.Tests.SyntheticTrajectory import JDT_REF, GravityDragMeteor, observeMeteor
 from wmpl.Utils.Pickling import savePickle
+from wmpl.Utils.Tests.FragmentSynthetic import T_END, T_SEP, separatedFragment, solvedMeteor
 
 
-# Julian date of the first point, frame rate (frames per second) and initial speed (m/s)
-JD0 = 2461000.5
+# Frame rate (frames per second) and speed of the straight solutions (m/s)
 FPS = 25.0
 SPEED = 20000.0
 
+# Time of the last point of the synthetic main fragment (s)
+T_MAIN_END = 3.4
 
 
-def _solution(times, along):
-    """ Make a solution along a straight vertical path, with the given distance along it at the given times.
+
+def _solution(times, model_eci):
+    """ Make a solution with the given points.
 
     Arguments:
-        times: [ndarray] Times of the points (s).
-        along: [ndarray] Distance along the path of every point (m).
+        times: [ndarray] Times of the points from JDT_REF (s).
+        model_eci: [ndarray] ECI positions of the points (m), one row each.
 
     Return:
-        [SimpleNamespace] The solution, with the attributes fragmentComparison() uses.
+        [SimpleNamespace] The solution, with the attributes fragmentComparison() uses, along the X axis.
     """
 
-    model_eci = np.array([[6.5e6 - distance, 0.0, 0.0] for distance in along])
-    obs = SimpleNamespace(JD_data=JD0 + times/86400, model_eci=model_eci, time_data=times, \
+    obs = SimpleNamespace(JD_data=JDT_REF + times/86400, model_eci=np.array(model_eci), time_data=times, \
         ignore_list=np.zeros(len(times), dtype=int), ignore_station=False)
 
     return SimpleNamespace(observations=[obs], radiant_eci_mini=np.array([1.0, 0.0, 0.0]), \
         state_vect_mini=np.array([6.5e6, 0.0, 0.0]), orbit=None, uncertainties=None, v_init=SPEED, \
         rbeg_ele=1e5, rend_ele=5e4, rbeg_jd=obs.JD_data[0])
+
+
+
+def _straightSolution(times):
+    """ Make a solution which moves down the X axis at a constant speed.
+
+    Arguments:
+        times: [ndarray] Times of the points (s).
+
+    Return:
+        [SimpleNamespace] The solution.
+    """
+
+    return _solution(times, [[6.5e6 - SPEED*t, 0.0, 0.0] for t in times])
 
 
 
@@ -100,139 +119,144 @@ def _offsetSolution(solution, axis, offset):
 
 
 
-def _mainAlong(t, lag):
-    """ Compute the distance along the path of a fragment slowing down exponentially.
-
-    Arguments:
-        t: [ndarray] Times (s).
-        lag: [float] Lag behind the constant speed at the first point (m).
+@functools.lru_cache(maxsize=None)
+def _mainFragment():
+    """ Simulate a fireball which slows down strongly, and solve it with only its points until T_MAIN_END
+        (computed once).
 
     Return:
-        [ndarray] Distance along the path (m).
+        (meteor, traj, drag_fit): [tuple] The truth, the solution and its drag fit.
     """
 
-    return SPEED*t - lag*np.exp(2.0*t)
+    meteor = GravityDragMeteor(20000.0, 120.0, 45.0, 300.0, 5.0, ht_beg=80000.0, air_rotation=True)
+    meteor.t_vis_end = T_MAIN_END
+    traj = observeMeteor(meteor, gravity_correction=True).run()
+
+    return meteor, traj, mainDragFit(traj)
 
 
 
-def _aheadOf(main, fragment):
-    """ Read how far ahead of the main fragment the comparison puts the fragment.
+def _slowerFragment(times, deceleration):
+    """ Make a fragment which follows the main one behind it.
 
     Arguments:
-        main: [SimpleNamespace] Solution of the main fragment.
-        fragment: [SimpleNamespace] Solution of the fragment.
+        times: [ndarray] Times of the points (s).
+        deceleration: [float] Deceleration relative to the main fragment since the first point (m/s^2).
 
     Return:
-        (first, last): [tuple] Distance ahead (m) at the first and the last point of the fragment.
+        [SimpleNamespace] The solution.
     """
 
-    report = fragmentComparison(main, [(1, fragment)])
-    match = re.search(r"Ahead of the main one : ([+-]\d+) m at the fragment's first point, ([+-]\d+) m", \
-        report)
+    meteor, _, _ = _mainFragment()
+    behind = 100.0 + deceleration*(times - times[0])**2/2
 
-    return float(match.group(1)), float(match.group(2))
-
-
-
-def testAFragmentMovingWithAMainFragmentSlowingDownStaysWithIt():
-    """ Check that a fragment moving with the main one, which slows down, is not ahead of it. """
-
-    t = np.arange(0, 3.0, 1/FPS)
-    main = _solution(t, _mainAlong(t, lag=5.0))
-
-    late = t[t >= 1.4]
-    first, last = _aheadOf(main, _solution(late, _mainAlong(late, lag=5.0)))
-
-    assert abs(first) < 5.0
-    assert abs(last) < 5.0
+    return _solution(times, meteor.eciAtTime(times) + behind[:, None]*meteor.radiant_eci)
 
 
 
 def testAFragmentFallingBehindIsReportedBehind():
-    """ Check that a fragment falling behind the main one at 200 m/s is reported behind it. """
+    """ Check that a fragment 100 m behind the main one which falls further behind is put behind it. """
 
-    t = np.arange(0, 3.0, 1/FPS)
-    main = _solution(t, _mainAlong(t, lag=5.0))
+    _, traj, drag_fit = _mainFragment()
+    times = np.arange(2.0, 3.0, 1/FPS)
+    first, last = distanceAhead(traj, _slowerFragment(times, 1000.0), drag_fit)
 
-    late = t[t >= 1.4]
-    first, last = _aheadOf(main, _solution(late, _mainAlong(late, lag=5.0) - 200.0*(late - late[0])))
+    # The solution of the main fragment is within some metres of the truth
+    assert abs(first + 100.0) < 20.0
+    assert abs(last + 100.0 + 500.0*(times[-1] - times[0])**2) < 20.0
 
-    assert abs(first) < 5.0
-    assert abs(last - (-200.0*(late[-1] - late[0]))) < 5.0
+
+
+def testAFragmentStoppedByTheAirIsReportedWhereItIs():
+    """ Check the distances of a fragment integrated on its own, which ends almost 5 km behind the main one,
+        as its lag grows much faster at the end.
+    """
+
+    meteor, flight = solvedMeteor()
+    fragment = separatedFragment()
+    times = np.arange(T_SEP + 0.1, T_END, 1/FPS)
+    eci = fragment.eciAtTime(times - T_SEP)
+    ahead = distanceAhead(flight.traj, _solution(times, eci), flight.drag_fit)
+
+    truth = np.dot(eci - meteor.eciAtTime(times), -flight.traj.radiant_eci_mini)
+    assert truth[-1] < -4500.0
+    assert np.allclose(ahead, truth[[0, -1]], rtol=0, atol=100.0)
 
 
 
 def testAFragmentWithFewPoints():
-    """ Check that a fragment with 4 points, 100 m ahead of the main one, is reported 100 m ahead. """
+    """ Check that a fragment with 4 points of two stations on two frames is put where it is. """
 
-    t = np.arange(0, 1.0, 0.1)
-    main = _solution(t, _mainAlong(t, lag=0.0))
+    _, traj, drag_fit = _mainFragment()
+    first, last = distanceAhead(traj, _slowerFragment(np.array([2.5, 2.5, 2.6, 2.6]), 0.0), drag_fit)
 
-    late = t[-4:]
-    first, last = _aheadOf(main, _solution(late, _mainAlong(late, lag=0.0) + 100.0))
-
-    assert abs(first - 100.0) < 1.0
-    assert abs(last - 100.0) < 1.0
+    assert abs(first + 100.0) < 20.0
+    assert abs(last + 100.0) < 20.0
 
 
 
-def testAFragmentSeenAfterTheMainOneSaysItIsExtrapolated():
-    """ Check that the comparison says when the main fragment is extrapolated to the times of the fragment.
+def testPastTheEndOfTheMainFragmentItsDragIsFollowed():
+    """ Check that a fragment seen after the main one, which slows down by 5 km/s in the meanwhile, is put
+        where it is from the drag of the main one, and that the report says it is extrapolated.
     """
 
-    t = np.arange(0, 2.0, 1/FPS)
-    main = _solution(t, _mainAlong(t, lag=0.0))
+    meteor, traj, drag_fit = _mainFragment()
+    times = np.arange(T_MAIN_END - 0.5, T_MAIN_END + 0.5, 1/FPS)
+    fragment = _slowerFragment(times, 0.0)
+    first, last = distanceAhead(traj, fragment, drag_fit)
 
-    inside = t[t >= 1.0]
-    report = fragmentComparison(main, [(1, _solution(inside, _mainAlong(inside, lag=0.0)))])
-    assert "extrapolated" not in report
+    speeds = np.linalg.norm(meteor.velocityAtTime(times[[0, -1]]), axis=1)
+    assert speeds[0] - speeds[1] > 5000.0
 
-    after = np.arange(1.5, 2.5, 1/FPS)
-    report = fragmentComparison(main, [(1, _solution(after, _mainAlong(after, lag=0.0)))])
-    assert "seen 0.50 s outside the main one" in report
+    assert abs(first + 100.0) < 20.0
+    assert abs(last + 100.0) < 100.0
+
+    report = fragmentComparison(traj, [(1, fragment)], drag_fit)
+    match = re.search(r"Ahead of the main one : ([+-]\d+) m at the fragment's first point, ([+-]\d+) m at", \
+        report)
+    assert np.allclose([float(value) for value in match.groups()], [first, last], atol=0.51)
+    assert re.search(r"seen 0\.\d\d s outside the main one, whose motion there is extrapolated", report)
 
 
 
-def testTheLocalFitFollowsThePointsAndTakesFewOfThem():
-    """ Check that the local fit follows a fragment slowing down, extrapolates past its last point, and
-        works with only 2 points.
+def testTheReportOnlyNotesAnExtrapolatedMotion():
+    """ Check that nothing is noted for a fragment seen at the same time as the main one. """
+
+    _, traj, drag_fit = _mainFragment()
+    fragment = _slowerFragment(np.arange(2.0, 3.0, 1/FPS), 0.0)
+
+    assert "extrapolated" not in fragmentComparison(traj, [(1, fragment)], drag_fit)
+
+
+
+def testWithoutTheMotionOfTheMainFragmentTheDistanceIsNotKnown():
+    """ Check that the comparison does not make up a distance ahead of the main fragment without its drag fit,
+        or at times which the fit does not reach.
     """
 
-    t = np.arange(0, 3.0, 1/FPS)
-    along = _mainAlong(t, lag=5.0)
+    _, traj, drag_fit = _mainFragment()
+    fragment = _slowerFragment(np.arange(2.0, 3.0, 1/FPS), 0.0)
 
-    assert abs(localMotionFit(t, along)(2.9) - _mainAlong(2.9, lag=5.0)) < 5.0
+    report = fragmentComparison(traj, [(1, fragment)], None)
+    assert "Ahead of the main one : not known at the fragment's first point, not known at its last" in report
 
-    # Past the last point it extrapolates from the last part of the path
-    assert abs(localMotionFit(t, along)(3.1) - _mainAlong(3.1, lag=5.0)) < 100.0
-
-    assert np.isclose(localMotionFit(t[:2], along[:2])(0.02), np.interp(0.02, t[:2], along[:2]))
-
-
-
-def testTheLocalFitPastTheEndOfSeveralStations():
-    """ Check that past the end of a path seen by several stations, the local fit extrapolates from its last
-        part, also when the stations share the times of their points.
-    """
-
-    # Twelve synchronised stations, with the same frame times
-    t = np.tile(np.arange(0, 2.0, 1/FPS), 12)
-    assert abs(localMotionFit(t, SPEED*t)(2.5) - SPEED*2.5) < 1.0
-
-    # Five stations with frames at other times, and 10 m of noise
-    rng = np.random.default_rng(1)
-    t = np.concatenate([np.arange(rng.uniform(0, 1/FPS), 2.0, 1/FPS) for _ in range(5)])
-    along = _mainAlong(t, lag=5.0) + rng.normal(0, 10.0, len(t))
-    assert abs(localMotionFit(t, along)(t.max() + 0.5) - _mainAlong(t.max() + 0.5, lag=5.0)) < 400.0
+    # Move the last points to when the main fragment had already reached the ground
+    fragment.observations[0].JD_data[-5:] += 1000.0/86400
+    first, last = distanceAhead(traj, fragment, drag_fit)
+    assert np.isfinite(first) and np.isnan(last)
 
 
 
-def testTheLocalFitTakesDistinctTimes():
-    """ Check that the degree of the local fit is limited by the number of distinct times, not of points. """
+def testAMotionWhichCannotBeModelledIsReported(monkeypatch, capsys):
+    """ Check that a drag fit which fails gives none and says why. """
 
-    # Six stations sharing the times of two frames
-    t = np.repeat([0.0, 1/FPS], 6)
-    assert np.isclose(localMotionFit(t, SPEED*t)(0.5/FPS), SPEED*0.5/FPS)
+    def failedFit(traj):
+        raise ValueError("The drag model could not be fitted")
+
+    monkeypatch.setattr(sys.modules['wmpl.Trajectory.FragmentTrajectories'], 'DragFit', failedFit)
+
+    assert mainDragFit(None) is None
+    assert "The drag model could not be fitted" in capsys.readouterr().out
 
 
 
@@ -242,16 +266,16 @@ def testAFragmentFarOffTheMainPathIsNoted():
     """
 
     t = np.arange(0, 2.0, 1/FPS)
-    main = _solution(t, _mainAlong(t, lag=0.0))
+    main = _straightSolution(t)
 
     reports = []
     for offset in (1000.0, 2000.0):
 
         later = t[t >= 1.0]
-        fragment = _solution(later, _mainAlong(later, lag=0.0))
+        fragment = _straightSolution(later)
         fragment.observations[0].model_eci[:, 1] += offset
 
-        reports.append(fragmentComparison(main, [(1, fragment)]))
+        reports.append(fragmentComparison(main, [(1, fragment)], None))
 
     assert "off the main path, where no fragment" not in reports[0]
     assert "more than 1.5 km off the main path" in reports[1]
@@ -265,18 +289,18 @@ def testAFragmentOfStationsHardlyConvergingIsNoted():
     """
 
     t = np.arange(0, 2.0, 1/FPS)
-    main = _solution(t, _mainAlong(t, lag=0.0))
+    main = _straightSolution(t)
     main.best_conv_inter = SimpleNamespace(conv_angle=np.radians(40.0))
 
     reports = []
     for conv_angle in (2.0, 10.0):
 
         later = t[t >= 1.0]
-        fragment = _solution(later, _mainAlong(later, lag=0.0))
+        fragment = _straightSolution(later)
         fragment.observations[0].model_eci[:, 1] += 300.0
         fragment.best_conv_inter = SimpleNamespace(conv_angle=np.radians(conv_angle))
 
-        reports.append(fragmentComparison(main, [(1, fragment)]))
+        reports.append(fragmentComparison(main, [(1, fragment)], None))
 
     assert "Convergence angle     : 2.0 deg (main fragment: 40.0 deg)" in reports[0]
     assert "the least the trajectory correlator of WMPL takes" in reports[0]
@@ -294,7 +318,7 @@ def testTheDistanceOffTheMainPathIsGivenInSigma():
     """
 
     t = np.arange(0, 2.0, 1/FPS)
-    main = _solution(t, _mainAlong(t, lag=0.0))
+    main = _straightSolution(t)
     main_runs = _runs(main, 10.0, 100.0)
 
     # The same distance across the narrow side of the uncertainties and across the wide one
@@ -302,7 +326,7 @@ def testTheDistanceOffTheMainPathIsGivenInSigma():
     for axis in (1, 2):
 
         later = t[t >= 1.0]
-        fragment = _solution(later, _mainAlong(later, lag=0.0))
+        fragment = _straightSolution(later)
         _offsetSolution(fragment, axis, 300.0)
 
         sigmas.append(offMainPathSigma(main, fragment, main_runs, _runs(fragment, 20.0, 200.0)))
@@ -329,10 +353,10 @@ def testTheComparisonGivesTheDistanceOffTheMainPathInSigma(tmp_path):
     """
 
     t = np.arange(0, 2.0, 1/FPS)
-    main = _solution(t, _mainAlong(t, lag=0.0))
+    main = _straightSolution(t)
 
     later = t[t >= 1.0]
-    fragment = _solution(later, _mainAlong(later, lag=0.0))
+    fragment = _straightSolution(later)
     _offsetSolution(fragment, 1, 300.0)
 
     _saveRuns(tmp_path, 'main', main, _runs(main, 10.0, 100.0))
@@ -340,13 +364,13 @@ def testTheComparisonGivesTheDistanceOffTheMainPathInSigma(tmp_path):
 
     assert len(monteCarloRuns(main)) == 12
     assert "Off the main path     : 300 m at the fragment's first point (13.4 sigma), 300 m at its last " \
-        "(13.4 sigma)" in fragmentComparison(main, [(1, fragment)])
+        "(13.4 sigma)" in fragmentComparison(main, [(1, fragment)], None)
 
     # The runs are not loaded if the results were not saved, or are not there
     main.save_results = False
     assert monteCarloRuns(main) == []
     assert "Off the main path     : 300 m at the fragment's first point, 300 m at its last\n" \
-        in fragmentComparison(main, [(1, fragment)])
+        in fragmentComparison(main, [(1, fragment)], None)
 
     main.save_results, main.file_name = True, 'other'
     assert monteCarloRuns(main) == []
@@ -362,18 +386,18 @@ def testAFragmentFarOffTheMainPathWithinItsUncertaintyIsPoorlyConstrained(tmp_pa
     """
 
     t = np.arange(0, 2.0, 1/FPS)
-    main = _solution(t, _mainAlong(t, lag=0.0))
+    main = _straightSolution(t)
     _saveRuns(tmp_path, 'main', main, _runs(main, 10.0, 10.0))
 
     reports = []
     for sigma_y in (1000.0, 100.0):
 
         later = t[t >= 1.0]
-        fragment = _solution(later, _mainAlong(later, lag=0.0))
+        fragment = _straightSolution(later)
         _offsetSolution(fragment, 1, 2000.0)
         _saveRuns(tmp_path, 'fragment', fragment, _runs(fragment, sigma_y, 10.0))
 
-        reports.append(fragmentComparison(main, [(1, fragment)]))
+        reports.append(fragmentComparison(main, [(1, fragment)], None))
 
     assert "but within 3 sigma: its trajectory is poorly constrained" in reports[0]
     assert "where no fragment of the main one" not in reports[0]

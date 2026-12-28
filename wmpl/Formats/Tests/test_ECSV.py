@@ -1,8 +1,9 @@
 """ Tests of reading ECSV files with loadECSVs(). The GFE standard (Appendix 4) keeps one row per frame, with
     additional fragments in columns with a numeric suffix (e.g. azimuth1), so the main fragment columns are
     empty on the frames on which only an additional fragment was measured, and main fragment points flagged
-    with trajectory_use = False are left out of its trajectory. The azimuth and altitude of each row are
-    converted to R.A./Dec. at the time of the row, which the solver has to convert back at that time.
+    with trajectory_use = False are ignored in its trajectory, but keep their magnitudes. The azimuth and
+    altitude of each row are converted to R.A./Dec. at the time of the row, which the solver has to convert
+    back at that time.
 
 Run with pytest:
     python -m pytest wmpl/Formats/Tests/test_ECSV.py -v
@@ -13,21 +14,17 @@ from __future__ import print_function, division, absolute_import
 import os
 import tempfile
 
-from collections import OrderedDict
-from types import SimpleNamespace
-
 import numpy as np
+import pytest
 
 import matplotlib
 matplotlib.use('Agg')
 
-from wmpl.Formats.ECSV import ecsvFragments, loadECSVs, appliedTimeOffsets, solverStationIDs, flareReport, \
-    originalPicksTrajectory, timeReferenceStations
-from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
+from wmpl.Formats.ECSV import ecsvFragments, loadECSVs
+from wmpl.Formats.GenericFunctions import flareTimes, solveTrajectoryGeneric
 from wmpl.Formats.Tests.StraightMeteorECSV import writeStraightMeteorECSVs
-from wmpl.Formats.Tests.SyntheticECSV import FRAGMENT, writeFragmentECSV
+from wmpl.Formats.Tests.SyntheticECSV import FRAGMENT, editECSV, writeFragmentECSV
 from wmpl.Utils.Math import angleBetweenVectors
-from wmpl.Utils.Pickling import savePickle
 
 
 
@@ -41,20 +38,24 @@ def testFragmentsAreFound(tmp_path):
 
 
 
-def testMainFragmentSkipsEmptyAndUnusedPoints(tmp_path):
-    """ Check that of the 7 rows, the frame with only fragment 1 is skipped, and so is the main fragment
-        point flagged as not to be used in the trajectory, leaving 5 points.
+def testMainFragmentSkipsEmptyAndIgnoresUnusedPoints(tmp_path):
+    """ Check that of the 7 rows, the frame with only fragment 1 is skipped, and the main fragment point
+        flagged as not to be used in the trajectory is kept with its magnitude, to be ignored.
     """
 
     _, meteors = loadECSVs([writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")], no_prepare=True)
 
     assert len(meteors) == 1
-    assert np.allclose(np.degrees(meteors[0].azim_data), [120.0, 120.5, 121.5, 122.0, 122.5])
+    assert np.allclose(np.degrees(meteors[0].azim_data), [120.0, 120.5, 121.0, 121.5, 122.0, 122.5])
+    assert list(meteors[0].ignore_list) == [0, 0, 1, 0, 0, 0]
+    assert list(meteors[0].mag_data) == [2.0, 1.9, 1.8, 1.7, 1.6, 1.5]
 
 
 
 def testAdditionalFragmentColumns(tmp_path):
-    """ Check that fragment 1 is read from its own columns, without the photometry of the main fragment. """
+    """ Check that fragment 1 is read from its own columns, without the photometry nor the flags of the main
+        fragment.
+    """
 
     _, meteors = loadECSVs([writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")], no_prepare=True, fragment=1)
 
@@ -62,6 +63,94 @@ def testAdditionalFragmentColumns(tmp_path):
     assert len(meteors[0].time_data) == 5
     assert np.isclose(np.degrees(min(meteors[0].elev_data)), 29.0 - 0.3*6)
     assert np.all(np.isnan(meteors[0].mag_data))
+    assert not np.any(meteors[0].ignore_list)
+
+
+
+def testMagnitudesOfAnAdditionalFragment(tmp_path):
+    """ Check that the magnitudes of fragment 1 are read from its own columns, without those of the points
+        picked without photometry.
+    """
+
+    def addPhotometry(table):
+        table['integrated_pixel_value1'] = ['', '', '5000', '1', '4000', '', '3000']
+        table['mag_data1'] = ['', '', '-1.0', '9.5', '-0.8', '', '-0.6']
+
+    path = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
+    editECSV(path, addPhotometry)
+
+    _, meteors = loadECSVs([path], no_prepare=True, fragment=1)
+
+    assert np.allclose(meteors[0].mag_data, [-1.0, np.nan, -0.8, np.nan, -0.6], equal_nan=True)
+
+
+
+@pytest.mark.parametrize('empty', ['nan', 'NaN', 'null', '""', ' '])
+def testValuesWhichAreNotGivenAreNotPoints(tmp_path, empty):
+    """ Check that the frames without a fragment are skipped in all of the ways of writing a value which is
+        not given.
+    """
+
+    def fillEmpty(table):
+        for name, values in table.items():
+            table[name] = [value if value else empty for value in values]
+
+    path = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
+    editECSV(path, fillEmpty)
+
+    for fragment, n_points in [(0, 6), (1, 5)]:
+        _, meteors = loadECSVs([path], no_prepare=True, fragment=fragment)
+        assert len(meteors[0].time_data) == n_points
+        assert np.all(np.isfinite(meteors[0].azim_data))
+
+
+
+@pytest.mark.parametrize('fragment', [0, 1])
+def testOnlyTheDirectionsAndTheTimeOfTheRowAreNeeded(tmp_path, fragment):
+    """ Check that a fragment is read as from a complete file if the file only has the columns the GFE
+        standard asks for, with the suffix 0 for the main one, and one time for the whole row.
+    """
+
+    def keepDirections(table):
+
+        # The row with only fragment 1 has its time in the column of the row
+        table['datetime'][-1] = table['datetime1'][-1]
+
+        columns = {name + str(k): table[name + (str(k) if k else '')] for k in (0, 1) \
+            for name in ('ra', 'dec', 'azimuth', 'altitude')}
+        times = table['datetime']
+        table.clear()
+        table['datetime'] = times
+        table.update(columns)
+
+    complete = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
+    path = writeFragmentECSV(tmp_path/"b.ecsv", "XX0001")
+    editECSV(path, keepDirections)
+
+    _, (expected,) = loadECSVs([complete], no_prepare=True, fragment=fragment)
+    _, (meteor,) = loadECSVs([path], no_prepare=True, fragment=fragment)
+
+    assert meteor.jdt_ref == expected.jdt_ref
+    for name in ('time_data', 'azim_data', 'elev_data', 'ra_data', 'dec_data'):
+        assert np.array_equal(getattr(meteor, name), getattr(expected, name))
+
+    assert np.all(np.isnan(meteor.x_data)) and np.all(np.isnan(meteor.mag_data))
+
+
+
+def testTheTimeOfTheRowIsTakenWhereAFragmentHasNone(tmp_path):
+    """ Check that a fragment with its own times takes that of the row only where its own is not given. """
+
+    def removeTime(table):
+        table['datetime1'][2] = ''
+        table['datetime1'][3] = '2026-01-30T10:25:36.125000'
+
+    path = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
+    editECSV(path, removeTime)
+
+    _, meteors = loadECSVs([path], no_prepare=True, fragment=1)
+
+    assert np.allclose(meteors[0].time_data, [0.0, 0.045, 0.08, 0.12, 0.16], rtol=0, atol=1e-6)
 
 
 
@@ -111,191 +200,79 @@ def testMainFragmentWithTheZeroSuffix(tmp_path):
 
 
 
-def testStationWithoutPointsIsSkipped(tmp_path):
-    """ Check that a station whose main fragment points are all flagged as not to be used (in any letter
-        case) is skipped, and so is a set of files without any points.
+@pytest.mark.parametrize('n_used', [0, 3])
+def testStationWithTooFewPointsToUseKeepsItsLightCurve(tmp_path, n_used):
+    """ Check that all the points of a station are ignored, and keep their magnitudes, if fewer than 4 are to
+        be used in the trajectory. The flags may be in any letter case.
+    """
+
+    def flagPoints(table):
+        table['trajectory_use'] = ['true']*n_used + ['false']*(6 - n_used) + ['']
+
+    path = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
+    editECSV(path, flagPoints)
+
+    _, meteors = loadECSVs([path], no_prepare=True)
+    assert list(meteors[0].ignore_list) == [1]*6
+    assert list(meteors[0].mag_data) == [2.0, 1.9, 1.8, 1.7, 1.6, 1.5]
+
+    # The flags are those of the main fragment
+    _, meteors = loadECSVs([path], no_prepare=True, fragment=1)
+    assert not np.any(meteors[0].ignore_list)
+
+
+
+def testFlaresOfTheMainFragment(tmp_path):
+    """ Check that the points of the main fragment flagged as flares are marked in flare_data, also the ones
+        not used in the trajectory, in the order of time whatever that of the rows, and that the flares are
+        not taken for an additional fragment.
     """
 
     path = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
-    with open(path) as f:
-        text = f.read()
-    with open(path, 'w') as f:
-        f.write(text.replace(',True,', ',false,'))
+
+
+    def flagFlares(table):
+        """ Flag frames 2 (not used in the trajectory) and 4 as flares, and reverse the rows. """
+
+        table['flare'][2] = table['flare'][4] = 'True'
+        for values in table.values():
+            values.reverse()
+
+
+    editECSV(path, flagFlares)
+
+    _, meteors = loadECSVs([path], no_prepare=True)
+    assert list(meteors[0].flare_data) == [False, False, True, False, True, False]
+    assert list(meteors[0].ignore_list) == [0, 0, 1, 0, 0, 0]
+    assert list(meteors[0].frame_numbers) == [0, 1, 2, 3, 4, 5]
+    assert np.all(np.diff(meteors[0].time_data) > 0)
+
+    # Each one gives the time of its first point
+    assert np.allclose(flareTimes(meteors[0]), meteors[0].time_data[[2, 4]])
+
+    _, meteors = loadECSVs([path], no_prepare=True, fragment=1)
+    assert not np.any(meteors[0].flare_data)
+    assert flareTimes(meteors[0]) is None
+
+
+
+def testStationWithoutPointsIsSkipped(tmp_path):
+    """ Check that a station without any point of the main fragment is skipped, and that a set of files
+        without any gives nothing.
+    """
+
+    def removeMain(table):
+        for name in ('azimuth', 'altitude'):
+            table[name] = ['']*len(table[name])
+
+    path = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
+    editECSV(path, removeMain)
 
     jdt_ref, meteors = loadECSVs([path], no_prepare=True)
     assert (jdt_ref is None) and (meteors == [])
 
-    # Fragment 1 is not flagged, so it still loads
     _, meteors = loadECSVs([path], no_prepare=True, fragment=1)
     assert len(meteors) == 1
-
-
-
-def testSolverStationIDs():
-    """ Check that a station added again gets the suffix _2, _3, ..., as in Trajectory.infillTrajectory(). """
-
-    meteors = [SimpleNamespace(station_id=station_id) for station_id in ('A', 'B', 'A', 'A', 'B')]
-
-    assert solverStationIDs(meteors) == ['A', 'B', 'A_2', 'A_3', 'B_2']
-
-    # A station whose ID already ends in a suffix takes the next one, as in the solver
-    meteors = [SimpleNamespace(station_id=station_id) for station_id in ('A', 'A_2', 'A')]
-
-    assert solverStationIDs(meteors) == ['A', 'A_2', 'A_3']
-
-
-
-def testAppliedTimeOffsetsOfAStationWithTwoFiles(tmp_path):
-    """ Check that the offset applied to every observation is matched to its own input file, also when a
-        station has two (e.g. one per video file), which the solver names XX0001 and XX0001_2.
-    """
-
-    path_a = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001", fragments=False)
-    path_b = writeFragmentECSV(tmp_path/"b.ecsv", "XX0001", fragments=False)
-
-    # The second file has a point less, at other times
-    with open(path_b) as f:
-        lines = f.read().splitlines()
-    with open(path_b, 'w') as f:
-        f.write("\n".join(line.replace('2026-01-30T10:25:36.', '2026-01-30T10:25:37.') \
-            for line in lines[:-1]) + "\n")
-
-    _, meteors = loadECSVs([path_a, path_b], no_prepare=True)
-
-    # Solved observations, with the times of the two files shifted by 0.25 s and -0.1 s
-    observations = [SimpleNamespace(station_id=station_id, \
-        JD_data=meteor.jdt_ref + (np.array(meteor.time_data) + shift)/86400) \
-        for station_id, meteor, shift in zip(['XX0001', 'XX0001_2'], meteors, [0.25, -0.1])]
-
-    offsets = appliedTimeOffsets(SimpleNamespace(observations=observations), meteors)
-
-    assert sorted(offsets) == sorted([path_a, path_b])
-    assert np.isclose(offsets[path_a], 0.25, atol=1e-4)
-    assert np.isclose(offsets[path_b], -0.1, atol=1e-4)
-
-    # A station the solver ignored has no offset to take
-    observations[1].ignore_station = True
-
-    assert sorted(appliedTimeOffsets(SimpleNamespace(observations=observations), meteors)) == [path_a]
-
-
-
-def testFlarePoints(tmp_path):
-    """ Check that with flares=True only the main fragment points flagged as flares are loaded, also the ones
-        not used in the trajectory, with their flags.
-    """
-
-    path = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
-    with open(path) as f:
-        lines = f.read().splitlines()
-
-    # Flag frames 2 (not used in the trajectory) and 4 as flares
-    lines = [line.replace(",2,False,False,", ",2,True,False,").replace(",4,False,True,", ",4,True,True,") \
-        for line in lines]
-    with open(path, 'w') as f:
-        f.write("\n".join(lines) + "\n")
-
-    # Load only the flares
-    _, meteors = loadECSVs([path], no_prepare=True, flares=True)
-
-    assert len(meteors) == 1
-    assert np.allclose(np.degrees(meteors[0].azim_data), [121.0, 122.0])
-    assert list(meteors[0].trajectory_use) == [False, True]
-
-    # The trajectory still uses the flare of frame 4, and not the one of frame 2
-    _, meteors = loadECSVs([path], no_prepare=True)
-    assert np.allclose(np.degrees(meteors[0].azim_data), [120.0, 120.5, 121.5, 122.0, 122.5])
-
-
-
-def testFlareReportComparesStations():
-    """ Check that the flares of each station are its consecutive flare points, that flares of two stations
-        whose times overlap and heights agree are consistent, and that a flare seen at another time is not.
-    """
-
-    jd0 = 2461070.9
-
-    def point(station_id, t, ht, std=True):
-        """ Make a flare point, with uncertainties as from flareHeights() if std is True. """
-
-        flare = {'station_id': station_id, 'jd': jd0 + t/86400, 't_rel': t, 'ht': ht, 'used': True, \
-            'frame_dt': 0.04, 'ht_rate': -10000.0, 't_std': None, 'ht_std': None, 't_std_mc': None, \
-            'ht_std_mc': None}
-
-        # Uncertainties from the Monte Carlo runs and from the duration of the frame
-        if std:
-            frame_std = 0.04/np.sqrt(12)
-            flare.update(t_std_mc=0.005, ht_std_mc=50.0, t_std=np.hypot(0.005, frame_std), \
-                ht_std=np.hypot(50.0, 10000.0*frame_std))
-
-        return flare
-
-
-    # Station A sees one flare, station B the same one and a second one 0.6 s later
-    flares = [point('A', 0.50, 90000), point('A', 0.54, 89600), point('B', 0.52, 89800), \
-        point('B', 0.56, 89400), point('B', 1.20, 83000), point('B', 1.24, 82600)]
-
-    report = flareReport(flares, ref_stations=['A'])
-
-    assert "clock of the reference station A" in report
-    assert report.count("point(s)") == 3
-    assert " 1 A -  2 B: times overlap, heights +0.000 km apart" in report
-    assert "consistent" in report
-    assert " 3 B -  1 A: 0.660 s apart" in report and "NOT consistent" in report
-
-    # Without the Monte Carlo runs there are no uncertainties, and no verdicts
-    report = flareReport([point(*args, std=False) for args in [('A', 0.50, 90000), ('B', 0.52, 89800)]])
-
-    comparison = report.split("compared")[-1]
-    assert "times overlap" in comparison
-    assert ("sigma" not in comparison) and ("consistent" not in comparison)
-
-
-
-def testOriginalPicksTrajectory(tmp_path):
-    """ Check that with the Monte Carlo runs, for which the solver returns the best run, the solution with
-        the original picks is the one saved with the results.
-    """
-
-    best = SimpleNamespace(uncertainties=SimpleNamespace(), save_results=True, output_dir=str(tmp_path), \
-        file_name="20260130_102535", name="best run")
-    savePickle(SimpleNamespace(name="original picks"), str(tmp_path), "20260130_102535_trajectory.pickle")
-
-    assert originalPicksTrajectory(best).name == "original picks"
-
-    # Without the Monte Carlo runs the solver returns the solution with the original picks itself
-    no_mc = SimpleNamespace(**dict(best.__dict__, uncertainties=None))
-    assert originalPicksTrajectory(no_mc) is no_mc
-
-    # Without the saved results, there is no other solution than the given one
-    not_saved = SimpleNamespace(**dict(best.__dict__, save_results=False))
-    assert originalPicksTrajectory(not_saved) is not_saved
-
-
-
-def testTimeReferenceStations():
-    """ Check that the times refer to the clocks of the stations whose time offsets are not estimated, the
-        reference station or the ones with fixed offsets, and that the Monte Carlo runs always estimate them.
-    """
-
-    def solution(estimate_timing_vel, stations_time_dict):
-        """ Make a stand-in for a solution with the given timing. """
-
-        return SimpleNamespace(estimate_timing_vel=estimate_timing_vel, \
-            stations_time_dict=OrderedDict(stations_time_dict))
-
-
-    # The reference station and the stations with fixed offsets
-    assert timeReferenceStations(solution(True, [('A', True), ('B', 0), ('C', True)])) == ['B']
-    assert timeReferenceStations(solution(True, [('A', 0.1), ('B', 0.0), ('C', True)])) == ['A', 'B']
-
-    # Without the timing estimation, the times are those of the clock of every station
-    no_timing = solution(False, [])
-    assert timeReferenceStations(no_timing) == []
-    assert "times from the clock of each station" in flareReport([], ref_stations=[])
-
-    # The Monte Carlo runs estimate them anyway, with their own reference station
-    assert timeReferenceStations(no_timing, mc_trajs=[solution(True, [('A', 0), ('B', True)])]) == ['A']
 
 
 
@@ -391,26 +368,31 @@ def testFilesWithoutEmptyRowsAreUnchanged():
 
 
 
-def _solveStraightMeteor(radec_per_point):
+def _solveStraightMeteor(radec_per_point=True, edit=None):
     """ Solve the straight meteor from its ECSV files without noise.
 
-    Arguments:
-        radec_per_point: [bool] Passed to loadECSVs.
+    Keyword arguments:
+        radec_per_point: [bool] Passed to loadECSVs. True by default.
+        edit: [function] Change to the table of the first station (see editECSV()). None by default.
 
     Return:
-        [float] Angle between the solved and the true radiant (arcsec).
+        (traj, radiant_diff): [tuple] The solution, and the angle between its radiant and the true one
+            (arcsec).
     """
 
     with tempfile.TemporaryDirectory() as tmp_dir:
 
         paths, _, radiant_eci = writeStraightMeteorECSVs(tmp_dir)
+        if edit is not None:
+            editECSV(paths[0], edit)
+
         jdt_ref, meteor_list = loadECSVs(paths, radec_per_point=radec_per_point)
 
         traj = solveTrajectoryGeneric(jdt_ref, meteor_list, tmp_dir, estimate_timing_vel=False, \
             gravity_correction=False, filter_picks=False, monte_carlo=False, calc_orbit=False, \
             show_plots=False, save_results=False, verbose=False, meteor_refraction=False)
 
-    return 3600*np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))
+    return traj, 3600*np.degrees(angleBetweenVectors(traj.radiant_eci_mini, radiant_eci))
 
 
 
@@ -419,7 +401,7 @@ def testTheRaDecOfEachRowAreConvertedAtItsTime():
         azimuth and altitude at the reference time, the radiant was 52 arcsec off.
     """
 
-    assert _solveStraightMeteor(True) < 0.05
+    assert _solveStraightMeteor()[1] < 0.05
 
 
 
@@ -428,7 +410,33 @@ def testTheLegacyConversionAtTheReferenceTimeIsKept():
         solutions, still rotates the lines of sight.
     """
 
-    assert _solveStraightMeteor(False) > 30.0
+    assert _solveStraightMeteor(radec_per_point=False)[1] > 30.0
+
+
+
+def testUnusedPointsOnlyGiveTheirMagnitudes():
+    """ Check that the points flagged as not to be used, picked 0.5 deg off the meteor during a flare, do not
+        change the trajectory, and that the light curve of the solution has their magnitudes.
+    """
+
+    flare = slice(10, 14)
+
+    def addFlare(table):
+        table['trajectory_use'] = ['True']*len(table['datetime'])
+        table['trajectory_use'][flare] = ['False']*4
+        table['azimuth'][flare] = [str(float(azim) + 0.5) for azim in table['azimuth'][flare]]
+        table['mag_data'][flare] = ['-7.0']*4
+
+    traj, radiant_diff = _solveStraightMeteor(edit=addFlare)
+    obs = traj.observations[0]
+
+    assert radiant_diff < 0.05
+    assert list(np.flatnonzero(obs.ignore_list)) == [10, 11, 12, 13]
+
+    # The meteor is brighter during the flare by the 7 magnitudes, less the change of the distance
+    assert np.all(np.isfinite(obs.absolute_magnitudes))
+    assert np.max(obs.absolute_magnitudes[flare]) < np.min(np.delete(obs.absolute_magnitudes, \
+        range(10, 14))) - 6.0
 
 
 
@@ -436,9 +444,9 @@ def testTheLegacyConversionAtTheReferenceTimeIsKept():
 if __name__ == "__main__":
 
     # Run all tests
-    test_list = [testSolverStationIDs, testRowsWithoutTheMainFragmentAreSkipped, \
-        testFilesWithoutEmptyRowsAreUnchanged, testTheRaDecOfEachRowAreConvertedAtItsTime, \
-        testTheLegacyConversionAtTheReferenceTimeIsKept]
+    test_list = [testRowsWithoutTheMainFragmentAreSkipped, testFilesWithoutEmptyRowsAreUnchanged, \
+        testTheRaDecOfEachRowAreConvertedAtItsTime, testTheLegacyConversionAtTheReferenceTimeIsKept, \
+        testUnusedPointsOnlyGiveTheirMagnitudes]
 
     for test in test_list:
         test()

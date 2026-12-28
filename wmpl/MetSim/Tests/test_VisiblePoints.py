@@ -70,7 +70,8 @@ def makeContainer(site="B", n_points=3, **kwargs):
 
     return SimpleNamespace(sites=[site], time_data={site: time_data}, \
         height_data={site: 90000 - 10000*time_data}, abs_mag_data={site: np.full(n_points, 9.0)}, \
-        state_vect_dist_data={site: 15000*time_data}, lag_data={site: 0*time_data}, **kwargs)
+        state_vect_dist_data={site: 15000*time_data}, lag_data={site: 0*time_data}, \
+        used_data={site: np.ones(n_points, dtype=bool)}, **kwargs)
 
 
 
@@ -89,6 +90,23 @@ def testOnlyShownMagnitudesAreTaken():
     assert len(light_curves[1].abs_mag_data) == 3
 
     assert [len(points.len_data) for points in lengths] == [5, 3]
+
+
+
+def testUnusedECSVPointsOnlyGiveTheirMagnitudes():
+    """ The points of an ECSV file which are not used in the trajectory are in the light curve, but not in the
+        lengths.
+    """
+
+    traj = SimpleNamespace(observations=[makeObservations()])
+    ecsv_obs = makeContainer()
+    ecsv_obs.used_data["B"][1] = False
+
+    lengths = visibleLengths(traj, ecsv_obs=ecsv_obs)[1]
+
+    assert len(visibleLightCurves(traj, ecsv_obs=ecsv_obs)[1].abs_mag_data) == 3
+    assert np.allclose(lengths.time_data, [0.0, 0.2])
+    assert np.allclose(lengths.len_data, [0.0, 3000.0])
 
 
 
@@ -150,9 +168,11 @@ def testLagOfAnECSVFileDoesNotDependOnItsReferenceTime(t_late):
     ra_data, dec_data = altAz2RADec_vect(obs.azim_data, obs.elev_data, obs.JD_data, obs.lat, obs.lon)
     meteor = SimpleNamespace(station_id=obs.station_id, time_data=obs.time_data - t_late, ra_data=ra_data, \
         dec_data=dec_data, mag_data=np.zeros(len(ra_data)), latitude=obs.lat, longitude=obs.lon, \
-        height=obs.ele)
+        height=obs.ele, ignore_list=np.arange(len(ra_data)) == 3)
 
     ecsv_obs = ECSVObservations((traj.jdt_ref + t_late/86400, [meteor]), traj)
+
+    assert list(np.flatnonzero(~ecsv_obs.used_data[obs.station_id])) == [3]
 
     assert np.allclose(ecsv_obs.time_data[obs.station_id], obs.time_data, atol=1e-4)
     assert np.allclose(ecsv_obs.state_vect_dist_data[obs.station_id], obs.state_vect_dist, atol=5)
