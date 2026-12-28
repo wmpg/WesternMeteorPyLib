@@ -81,7 +81,7 @@ def updateOrbitFiles():
 
 # Columns of wmpl/share/Meteorites_with_Orbits.csv
 METEORITES_HEADER = u"# Ab.;Name;Type;Country;Date (UTC);Time (UTC);Time Zone;Mass (kg);a (AU);" \
-    u"a error (AU);e;e error (AU);i (\u00b0);i error (\u00b0);Arg. Peri. (\u00b0);" \
+    u"a error (AU);e;e error;i (\u00b0);i error (\u00b0);Arg. Peri. (\u00b0);" \
     u"Arg. Peri. Error (\u00b0);Asc. node (\u00b0);Asc. node error (\u00b0);Ref."
 
 
