@@ -358,7 +358,7 @@ The correlator keeps its state in SQLite databases in `--dbdir`:
 | `trajectories.db` | Every trajectory with its observations and the path of its folder (`trajectories`), the trajectories which failed to solve (`failed_trajectories`), the observations which failed to extend an existing trajectory (`rejected_obs`), when each day of `trajectories/` was last checked (`disk_sync`), and the changes which are being made now (`publish_journal`) |
 | `candidates.db` | The candidates written to `candidates/` and whether they were solved |
 | `ingest.db` | The observations read from the night folders, only with `--ingestcache` |
-| `trajectory_ids.db` | All trajectory IDs and which ID replaced which, only if it is [filled separately](#the-history-of-the-trajectory-ids) |
+| `trajectory_ids.db` | All trajectory IDs and which ID replaced which, only if it is [filled separately](#the-history-of-the-trajectory-ids). With `--trialids`, also the [permanent IDs on trial](#the-trial-of-the-permanent-ids) |
 
 The databases are split because SQLite allows only one writer at a time, so the stages block each
 other less. They use write-ahead logging, which does not work on network file systems such as NFS
@@ -724,6 +724,7 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `--cpucores` | Cores used by the Monte Carlo procedure. `-1` (all cores) by default. |
 | `--solvecores` | Worker processes which fit the simple solutions in parallel, see [Parallel solving](#parallel-solving). `1` by default. |
 | `--ingestcache` | Keep the observations read from the night folders in `ingest.db`, see [The ingest cache](#the-ingest-cache). |
+| `--trialids` | Record which permanent ID every published solution would get, without using it, see [The trial of the permanent IDs](#the-trial-of-the-permanent-ids). |
 | `--maxtrajs` | Most candidates or simple solutions loaded in one pass by a `1` or `2` process in `--auto` mode. `1000` by default. |
 | `--dbdir` | Folder of the databases, on a local disk. The data directory by default. |
 | `--outdir` | Folder of the output. The data directory by default. |
@@ -745,7 +746,7 @@ the command line to look into the databases.
 | :--- | :--- |
 | `--dir_path` | Folder of the databases (`--dbdir`). |
 | `--database` | `observations`, `trajectories`, `candidates` or `trajectory_ids`. |
-| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. For `trajectory_ids`, `status`, `fill` or `lookup`, see [The history of the trajectory IDs](#the-history-of-the-trajectory-ids). |
+| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. For `trajectory_ids`, `status`, `fill` or `lookup`, see [The history of the trajectory IDs](#the-history-of-the-trajectory-ids), or `report`, see [The trial of the permanent IDs](#the-trial-of-the-permanent-ids). |
 | `--stmt` | SQL statement for `--action execute`. |
 | `-r`, `--timerange` | Time range for `purge` and `copy`, as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. |
 | `--logdir` | Folder of the log. A `logs` folder next to the databases by default. |
@@ -852,6 +853,113 @@ Current ID: 20261213021949_snCw0
 
 There are two current IDs if the solution was split, and none if it was removed and not replaced.
 `--action status` prints the number of the IDs and links.
+
+## The trial of the permanent IDs
+
+One meteor should have one ID which does not change when stations are added. The rules for such permanent IDs
+are ready, but the correlator does not use them yet. With `--trialids` it only records which permanent ID
+every solution would get, so that the rules can be checked on real data. The IDs in use, the reports, the
+folders and `trajectories.db` stay the same as without it.
+
+The rules are:
+
+- A solution which replaces another one keeps its ID, whatever stations were added or rejected.
+- It also gets the ID of another solution which is not valid any more, if it uses the first observation of
+  that ID, or has more than half of its observations (used or rejected).
+- If there are several such IDs, the one with the earliest first observation stays. The other ones are merged
+  into it.
+- If there is none, a new ID is made from the time and a hash of the earliest observation, also if the solver
+  rejected it. If some observations had an ID before, the new one is recorded as split from it.
+- An ID never goes to a solution while another valid one has it. If the clean-up removes a duplicate or an
+  overlapping solution, its ID goes to the kept one by the same rules.
+
+The first observation of an ID is the earliest one when the ID is made. A station with an earlier observation
+which is added later does not change it.
+
+### Running the trial
+
+1. [Fill `trajectory_ids.db`](#filling-it-every-hour), if it does not exist yet. The trial does not make it.
+2. Stop the correlator, and add `--trialids` to the command of **every** process of the parent, also of the
+   Monte Carlo stage, as any of them can finish a publication which was interrupted. Child nodes do not need
+   it and ignore it.
+3. Let it run for about a week. The hourly filling goes on as before.
+4. Print the report (see below). To end the trial, start the correlator without the option.
+
+The log gets a line only for a merge, a split or a solution to look at:
+
+```
+trial of the permanent IDs: 20261214084413_cEltF gets 20261214084413_NP2XB; has 2 of the 2 observations of 20261214084418_Ynwqz, which is still valid as 20261214084418_ChNoF
+```
+
+If the database is missing, damaged or locked for more than 5 s, the solutions are published as always. The log
+then says `unable to record the permanent ID of ... in the trial`, only once for every kind of error, and the
+rest of the pass does not wait for the database again. The solutions of that time are listed in the report as
+valid solutions without a permanent ID.
+
+Recording takes about 3 ms for every solution on a local disk, or half a minute a day for 10 000 solutions,
+and `trajectory_ids.db` grows by about 600 bytes for each. The trial has its own tables in it, which nothing
+else reads:
+
+| Table | What it holds |
+| :--- | :--- |
+| `trial_ids` | Every permanent ID and its first observation |
+| `trial_solutions` | The permanent ID of every ID in use, `adopted` set to `1` for a solution from before the trial, which keeps its ID as the permanent one, and a `note` if it has to be looked at |
+| `trial_observations` | The permanent ID to which every observation leads |
+| `trial_links` | The merged and split permanent IDs |
+
+To begin a new trial, stop the correlator and delete these tables:
+
+``` bash
+sqlite3 /home/user/traj_db/trajectory_ids.db "drop table if exists trial_ids; \
+    drop table if exists trial_solutions; drop table if exists trial_observations; \
+    drop table if exists trial_links"
+```
+
+### Reading the report
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action report
+```
+
+The correlator can keep running. The report of the solutions which the GMN server published from 1 to 24
+December 2026 begins with:
+
+```
+    159486 solutions with a permanent ID
+    139636 permanent IDs
+     17821 permanent IDs whose meteor had several IDs until now
+        19 merged permanent IDs
+        25 split permanent IDs
+        61 solutions to look at
+        55 permanent IDs without a valid solution
+         1 permanent IDs lost when their solution was replaced
+         0 permanent IDs shared by several valid solutions, should be 0
+         0 valid solutions since the trial began without a permanent ID, should be 0
+         0 valid solutions from before the trial without a permanent ID
+```
+
+| Line | Meaning |
+| :--- | :--- |
+| `permanent IDs whose meteor had several IDs until now` | The meteors for which the permanent ID stayed the same while the ID in use changed |
+| `merged permanent IDs` | IDs which were given up for an earlier one, as two solutions became one |
+| `split permanent IDs` | New IDs of solutions with observations which had another ID before |
+| `solutions to look at` | Solutions with observations of another ID which is still valid, or which got an ID without using its first observation |
+| `permanent IDs without a valid solution` | The solution was removed and not solved again, as for the IDs in use |
+| `permanent IDs lost when their solution was replaced` | The solution was removed in favour of another one, which has too few of its observations to get the ID. Check whether it is the same meteor |
+| `shared by several valid solutions` | Two meteors with one ID, which is an error in the rules |
+| `valid solutions since the trial began without a permanent ID` | The trial was off, or the database could not be written. If there are many, check that every process has the option and look for errors in the log |
+| `valid solutions from before the trial` | They get a permanent ID when they are solved again |
+
+All cases behind these lines are listed below the counts, except the solutions from before the trial and the
+first and third line. To check a case, look up the stations and the times of its solutions. Two meteors a few seconds apart, or two detections
+of one station, should have two permanent IDs, and the same meteor only one:
+
+``` bash
+sqlite3 /home/user/traj_db/trajectory_ids.db "select t.traj_id, t.perm_id, o.obs_id, o.ignored \
+    from trial_solutions t join observations o on o.traj_id=t.traj_id \
+    where t.perm_id in ('20261214084413_NP2XB', '20261214084418_Ynwqz') order by t.traj_id, o.obs_id"
+```
 
 ## Troubleshooting
 
