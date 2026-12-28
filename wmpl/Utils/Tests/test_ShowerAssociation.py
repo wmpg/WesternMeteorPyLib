@@ -27,6 +27,30 @@ KNOWN_SHOWERS = [
 ]
 
 
+# Maxima of showers with a provisional designation and without an IAU number, in the same format
+PROVISIONAL_SHOWERS = [
+    ('M26Y14', 1.4, 234.0, -9.0, 62.0),
+    ('M26Y15', 9.1, 174.7, 49.2, 27.8),
+    ('M26Y16', 38.5, 316.6, 61.0, 22.9),
+    ('M26Y17', 56.1, 267.2, 38.8, 60.0),
+    ('M26Y18', 78.3, 213.6, 26.3, 47.1),
+    ('M26Y19', 86.5, 279.4, 29.2, 63.6),
+    ('M26Y20', 104.8, 225.6, -16.0, 56.2),
+    ('M26Y21', 132.6, 245.7, -38.5, 56.4),
+    ('M26Y22', 164.2, 221.3, 10.4, 52.7),
+    ('M26Y23', 178.3, 308.1, 51.4, 47.7),
+    ('M26Y24', 187.7, 202.2, -48.1, 37.0),
+    ('M26Y25', 192.4, 236.8, -43.4, 51.7),
+    ('M26Y26', 201.6, 224.9, 40.3, 48.9),
+    ('M26Y27', 212.7, 294.2, 8.2, 67.2),
+    ('M26Y28', 235.2, 228.9, -45.5, 49.0),
+    ('M26Y29', 236.8, 218.5, -27.6, 49.9),
+    ('M26Y30', 265.6, 315.2, -52.0, 45.2),
+    ('M26Y31', 336.2, 262.8, 49.4, 53.9),
+    ('M26Y32', 339.2, 237.4, 63.5, 42.2),
+]
+
+
 
 def _closestLine(la_sun, L_g, B_g, v_g):
     """ Find the best line of the table for one meteor, one line after the other.
@@ -63,9 +87,9 @@ def _closestLine(la_sun, L_g, B_g, v_g):
 
 
 def testKnownShowers():
-    """ Check that meteors at the maxima of the major showers get the right shower. """
+    """ Check that meteors at the maxima of the major and of the provisional showers get the right shower. """
 
-    for code, sol, lon, lat, vel in KNOWN_SHOWERS:
+    for code, sol, lon, lat, vel in KNOWN_SHOWERS + PROVISIONAL_SHOWERS:
         shower = associateShower(np.radians(sol), np.radians(lon + sol), np.radians(lat), 1000*vel)
 
         assert shower is not None, code
