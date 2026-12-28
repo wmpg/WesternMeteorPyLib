@@ -4,6 +4,8 @@ The meteoroid keeps its fitted properties, and the heights at which it erodes an
 the same physical condition is reached on the planet. The encounter is hypothetical, as the orbit first has to
 precess until it crosses the plane of the planet at the planet.
 
+The simulated meteor can also be shown to a camera in orbit or on the ground, to see if it would be detected.
+
 References:
     Vovk M., Brown P.G., Vida D. (2026), From Earth Meteors to Mars: Predicting Where to See the First
         Martian Meteors, arXiv:2608.16558
@@ -17,10 +19,12 @@ import os
 import matplotlib.pyplot as plt
 import numpy as np
 
+from wmpl.Dynesty.Likelihood import integrateLuminosity
 from wmpl.MetSim.GUI import SimulationResults, copyConstants, loadConstants, saveConstants
 from wmpl.MetSim.MetSimErosion import Constants, loadedConstantsRelativeToGround, runSimulation, \
     usesAtmDensityTable, zenithAngleAtSimulationBegin
 from wmpl.Utils.AtmosphereDensity import atmDensPoly, atmDensTable, loadPlanetAtmosphere
+from wmpl.Utils.CalibrateLuxLC import atmosphericExtinction
 from wmpl.Utils.Math import expSegmentIntegral
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.PlanetEncounter import PLANETS, planetEntrySpeed
@@ -43,6 +47,10 @@ CONDITIONS = {
 
 # Relative difference at which a condition counts as reached
 CONDITION_TOLERANCE = 1e-6
+
+# Height (m) and frame rate of the default camera, METEORCAM on the LightShip-1 orbiter
+CAMERA_HT = 5720000.0
+CAMERA_FPS = 15.0
 
 # Constants with results of the fit or measurements on the Earth, which are reset for the planet
 CONST_RESET = ('len_kill', 'wake_heights', 'atm_density_info', 'v_rotation', 'disruption_height', \
@@ -632,6 +640,205 @@ def plotLightCurves(sr_earth, sr_planet, events, file_path, mag_range=6.0):
 
 
 
+def apparentMagnitudes(sr, camera_ht, camera_dist=0.0, extinction=0.0):
+    """ Compute the apparent magnitudes of a simulated meteor for a camera above a spherical planet.
+
+    Arguments:
+        sr: [SimulationResults object] Results of the simulation.
+        camera_ht: [float] Height of the camera (m).
+
+    Keyword arguments:
+        camera_dist: [float] Distance along the ground between the camera and the brightest point of the
+            meteor, to the side of its path (m). 0 by default.
+        extinction: [float] Extinction for a camera below the meteor (magnitudes per air mass). 0 by default.
+
+    Return:
+        (mag, cam_range):
+            - mag: [ndarray] Apparent magnitude at every time step, inf without light and below the horizon.
+            - cam_range: [ndarray] Range between the camera and the brightest fragment (m).
+    """
+
+    radius, zenith_angle = sr.const.r_earth, sr.const.zenith_angle
+    length, peak = sr.brightest_length_arr, np.argmin(sr.abs_magnitude)
+    r_meteor, r_camera = radius + sr.brightest_height_arr, radius + camera_ht
+
+    if extinction and (r_camera >= r_meteor[peak]):
+        raise ValueError("The extinction can only be given for a camera below the meteor")
+
+    # Compute the angle which the meteor and the camera make at the centre of the planet
+    path_angle = np.arctan2(length*np.sin(zenith_angle), \
+        radius + sr.const.h_init - length*np.cos(zenith_angle))
+    cos_angle = np.cos(path_angle - path_angle[peak])*np.cos(camera_dist/radius)
+
+    cam_range = np.sqrt(r_camera**2 + r_meteor**2 - 2*r_camera*r_meteor*cos_angle)
+
+    # Find when the meteor shines and is not hidden by the planet
+    horizon_angle = np.arccos(radius/r_camera) + np.arccos(np.minimum(radius/r_meteor, 1.0))
+    seen = (sr.luminosity_arr > 0) & (np.arccos(np.clip(cos_angle, -1.0, 1.0)) < horizon_angle)
+
+    mag = np.full(len(length), np.inf)
+    mag[seen] = sr.abs_magnitude[seen] + 5*np.log10(cam_range[seen]/100000.0)
+
+    if extinction:
+        elevation = np.arcsin(np.clip((r_meteor*cos_angle - r_camera)[seen]/cam_range[seen], 0.0, 1.0))
+        mag[seen] += atmosphericExtinction(np.degrees(elevation), camera_ht, k=extinction)
+
+    return mag, cam_range
+
+
+
+def frameMagnitudes(time_arr, mag, dt, fps, n_starts=100):
+    """ Average the light of a meteor over the frames of a camera without gaps between them. The first frame
+        can start at any time, so the frames are computed for evenly spaced starts.
+
+    Arguments:
+        time_arr: [ndarray] Time at the end of every step of the simulation (s).
+        mag: [ndarray] Apparent magnitude at every step.
+        dt: [float] Time step of the simulation (s).
+        fps: [float] Frames per second.
+
+    Keyword arguments:
+        n_starts: [int] Number of the starts of the first frame. 100 by default.
+
+    Return:
+        (frame_ends, frame_mag):
+            - frame_ends: [ndarray] Times at the end of the frames (s), with a row for every start.
+            - frame_mag: [ndarray] Apparent magnitudes of the frames, inf without light.
+    """
+
+    n_frames = int(np.ceil((time_arr[-1] - time_arr[0])*fps)) + 1
+    frame_ends = time_arr[0] + (np.arange(n_frames) + np.arange(n_starts)[:, np.newaxis]/n_starts)/fps
+
+    with np.errstate(divide='ignore'):
+        frame_mag = integrateLuminosity(time_arr, frame_ends.ravel(), 10**(-0.4*mag), dt, fps, 1.0)[1]
+
+    # Take no light in the frames after the end of the simulation
+    frame_mag[np.isnan(frame_mag)] = np.inf
+
+    return frame_ends, frame_mag.reshape(frame_ends.shape)
+
+
+
+def detectInFrames(frame_mag, limiting_mag, min_frames):
+    """ Count the frames in which a meteor is seen, and find the limiting magnitude which it needs.
+
+    Arguments:
+        frame_mag: [ndarray] Apparent magnitudes of the frames, with a row for every start of the first frame.
+        limiting_mag: [float] Apparent limiting magnitude for moving objects.
+        min_frames: [int] Number of consecutive frames needed for a detection.
+
+    Return:
+        (n_seen, mag_needed):
+            - n_seen: [ndarray] Largest number of consecutive frames up to the limit, for every start.
+            - mag_needed: [ndarray] Limiting magnitude at which the meteor is just detected, for every start.
+    """
+
+    n_seen, n_row = np.zeros((2, len(frame_mag)), dtype=int)
+    for mag in frame_mag.T:
+        n_row = (n_row + 1)*(mag <= limiting_mag)
+        n_seen = np.maximum(n_seen, n_row)
+
+    # Take the faintest of the consecutive frames where they are the brightest
+    mag_needed = np.full(len(frame_mag), np.inf)
+    for i in range(frame_mag.shape[1] - min_frames + 1):
+        mag_needed = np.minimum(mag_needed, np.max(frame_mag[:, i:i + min_frames], axis=1))
+
+    return n_seen, mag_needed
+
+
+
+def detectionLines(mag, cam_range, frame_mag, limiting_mag, min_frames):
+    """ Describe if and how well a camera detects a meteor.
+
+    Arguments:
+        mag: [ndarray] Apparent magnitudes from apparentMagnitudes().
+        cam_range: [ndarray] Ranges from apparentMagnitudes() (m).
+        frame_mag: [ndarray] Magnitudes of the frames from frameMagnitudes().
+        limiting_mag: [float] Apparent limiting magnitude for moving objects.
+        min_frames: [int] Number of consecutive frames needed for a detection.
+
+    Return:
+        [str] Lines of the description.
+    """
+
+    peak = np.argmin(mag)
+    if np.isinf(mag[peak]):
+        return "Not detected, the meteor is below the horizon of the camera"
+
+    n_seen, mag_needed = detectInFrames(frame_mag, limiting_mag, min_frames)
+    detected = 100*np.mean(n_seen >= min_frames)
+    answer = {0: "no", 100: "yes"}.get(detected, "in {:.0f} % of the cases".format(detected))
+
+    # Compare the limit with the one which is enough for every start of the first frame
+    margin = limiting_mag - np.max(mag_needed)
+    comparison = "which is {:.2f} mag {:s} than the limit".format(abs(margin), \
+        "brighter" if (margin >= 0) else "fainter")
+    if np.isinf(margin):
+        comparison = "as the light is too short"
+
+    return "\n".join([ \
+        "Peak apparent magnitude: {:.2f} at a range of {:.1f} km".format(mag[peak], cam_range[peak]/1000), \
+        "Brightest frame: {:.2f} to {:.2f} mag, depending on when the frames start".format( \
+            *np.sort(np.min(frame_mag, axis=1))[[0, -1]]), \
+        "Consecutive frames brighter than the limiting magnitude {:.2f}: {:d} to {:d}".format( \
+            limiting_mag, np.min(n_seen), np.max(n_seen)), \
+        "Detected in at least {:d} frames: {:s}".format(min_frames, answer), \
+        "Limiting magnitude needed to always detect it: {:.2f}, {:s}".format(np.max(mag_needed), \
+            comparison)])
+
+
+
+def plotDetection(time_arr, mag, frame_mid, frame_mag, limiting_mag, title, file_path):
+    """ Plot the apparent magnitude of a meteor, the frames of the camera and its limiting magnitude.
+
+    Arguments:
+        time_arr: [ndarray] Time at every step of the simulation (s).
+        mag: [ndarray] Apparent magnitudes from apparentMagnitudes().
+        frame_mid: [ndarray] Times at the middle of the frames (s).
+        frame_mag: [ndarray] Magnitudes of the frames.
+        limiting_mag: [float] Apparent limiting magnitude for moving objects.
+        title: [str] Title of the plot.
+        file_path: [str] Path to the image file.
+
+    Return:
+        None
+    """
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+
+    # Show the time from the peak
+    peak = np.argmin(mag)
+    time_peak = time_arr[peak]
+    ax.plot(time_arr - time_peak, mag, color='tab:red', label="Simulation, peak {:.1f} mag".format(mag[peak]))
+
+    # Fill the frames which are bright enough
+    seen = frame_mag <= limiting_mag
+    for mask, color, label in ((seen, 'k', "Frame above the limit"), (~seen, 'w', "Frame below the limit")):
+        ax.plot(frame_mid[mask] - time_peak, frame_mag[mask], marker='o', color='k', markersize=4, \
+            markerfacecolor=color, linestyle='none', label=label)
+
+    ax.axhline(limiting_mag, color='k', linestyle='--', linewidth=1, \
+        label="Limiting magnitude {:.1f}".format(limiting_mag))
+
+    # Show the light curve down to below the limit
+    mag_faintest = max(limiting_mag, mag[peak]) + 1.5
+    shown = time_arr[mag < mag_faintest] - time_peak
+    margin = 0.05*(shown[-1] - shown[0]) + 0.05
+    ax.set_xlim(shown[0] - margin, shown[-1] + margin)
+    ax.set_ylim(mag_faintest, min(limiting_mag, mag[peak]) - 1)
+
+    ax.set_title(title)
+    ax.set_xlabel("Time from the peak (s)")
+    ax.set_ylabel("Apparent magnitude")
+    ax.grid(alpha=0.3)
+    ax.legend(loc='best', fontsize='small')
+
+    fig.tight_layout()
+    fig.savefig(file_path, dpi=200)
+    plt.close(fig)
+
+
+
 def printEntrySpeed(planet, a, e, incl):
     """ Compute the entry speed at the height at which the simulation starts, and print its range.
 
@@ -698,6 +905,24 @@ if __name__ == "__main__":
     arg_parser.add_argument('--p0m', metavar='POWER', type=float, \
         help='Power of a zero-magnitude meteor on the planet (W), which depends on the camera. The one of the fit by default.')
 
+    arg_parser.add_argument('--limiting_mag', metavar='MAG', type=float, \
+        help='Apparent limiting magnitude of a camera for moving objects. If given, the script computes if the camera would detect the meteor on the planet, with the options below.')
+
+    arg_parser.add_argument('--camera_ht', metavar='HEIGHT', type=float, default=CAMERA_HT/1000, \
+        help='Height of the camera above the surface (km), 0 for a camera on the ground. {:.0f} km by default, the orbit of METEORCAM on LightShip-1.'.format(CAMERA_HT/1000))
+
+    arg_parser.add_argument('--camera_dist', metavar='DISTANCE', type=float, default=0.0, \
+        help='Distance along the ground between the camera and the brightest point of the meteor, to the side of its path (km). 0 by default.')
+
+    arg_parser.add_argument('--fps', metavar='FPS', type=float, default=CAMERA_FPS, \
+        help='Frames per second of the camera. {:.0f} by default.'.format(CAMERA_FPS))
+
+    arg_parser.add_argument('--min_frames', metavar='FRAMES', type=int, default=4, \
+        help='Number of consecutive frames in which the meteor has to be brighter than the limit. 4 by default.')
+
+    arg_parser.add_argument('--extinction', metavar='EXTINCTION', type=float, default=0.0, \
+        help='Extinction in the atmosphere of the planet for a camera on the ground (magnitudes per air mass). 0 by default.')
+
     arg_parser.add_argument('--output_dir', metavar='OUTPUT_DIR', type=str, \
         help='Folder for the results. The folder of the fit by default.')
 
@@ -706,6 +931,10 @@ if __name__ == "__main__":
 
     if (cml_args.speed is None) and (cml_args.orbit is None) and (cml_args.trajectory is None):
         arg_parser.error("give the trajectory, the orbit or the speed on the planet")
+
+    if (cml_args.camera_ht < 0) or (cml_args.fps <= 0) or (cml_args.min_frames < 1):
+        arg_parser.error("the height of the camera cannot be negative, and the frame rate and the number " \
+            "of frames have to be positive")
 
     ############################
 
@@ -742,6 +971,10 @@ if __name__ == "__main__":
             condition=cml_args.condition, P_0m=cml_args.p0m, \
             zenith_angle=(None if cml_args.zenith is None else np.radians(cml_args.zenith)))
 
+        if cml_args.limiting_mag is not None:
+            mag_arr, range_arr = apparentMagnitudes(sr_planet, 1000*cml_args.camera_ht, \
+                camera_dist=1000*cml_args.camera_dist, extinction=cml_args.extinction)
+
     except ValueError as e:
         arg_parser.error(str(e))
 
@@ -768,6 +1001,24 @@ if __name__ == "__main__":
     base_name = "{:s}_{:s}".format(os.path.splitext(os.path.basename(cml_args.fit_path))[0], cml_args.planet)
     saveConstants(sr_planet.const, output_dir, base_name + ".json")
     plotLightCurves(sr_earth, sr_planet, events, os.path.join(output_dir, base_name + ".png"))
+    file_names = [base_name + ".json", base_name + ".png"]
+
+    # Check if the camera detects the meteor
+    if cml_args.limiting_mag is not None:
+
+        frame_ends, frame_mag = frameMagnitudes(sr_planet.time_arr, mag_arr, sr_planet.const.dt, cml_args.fps)
+
+        camera = "Camera {:.0f} km above {:s}, {:.0f} km to the side, {:g} fps".format(cml_args.camera_ht, \
+            planet_name, cml_args.camera_dist, cml_args.fps)
+        print()
+        print(camera)
+        print(detectionLines(mag_arr, range_arr, frame_mag, cml_args.limiting_mag, cml_args.min_frames))
+
+        # Plot the frames for one start, if the meteor is above the horizon
+        if np.any(np.isfinite(mag_arr)):
+            file_names.append(base_name + "_detection.png")
+            plotDetection(sr_planet.time_arr, mag_arr, frame_ends[0] - 0.5/cml_args.fps, frame_mag[0], \
+                cml_args.limiting_mag, camera, os.path.join(output_dir, file_names[-1]))
 
     print()
-    print("Saved to {:s}: {:s}.json, {:s}.png".format(output_dir, base_name, base_name))
+    print("Saved to {:s}: {:s}".format(output_dir, ", ".join(file_names)))
