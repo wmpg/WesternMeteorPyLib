@@ -709,8 +709,12 @@ def frameMagnitudes(time_arr, mag, dt, fps, n_starts=100):
     n_frames = int(np.ceil((time_arr[-1] - time_arr[0])*fps)) + 1
     frame_ends = time_arr[0] + (np.arange(n_frames) + np.arange(n_starts)[:, np.newaxis]/n_starts)/fps
 
+    # Add a frame without light before the simulation, so that the first frames are averaged in full
+    time_dark, mag_dark = np.append(time_arr[0] - dt, time_arr), np.append(np.inf, mag)
+
     with np.errstate(divide='ignore'):
-        frame_mag = integrateLuminosity(time_arr, frame_ends.ravel(), 10**(-0.4*mag), dt, fps, 1.0)[1]
+        frame_mag = integrateLuminosity(time_dark, frame_ends.ravel(), 10**(-0.4*mag_dark), 1.0/fps, fps, \
+            1.0)[1]
 
     # Take no light in the frames after the end of the simulation
     frame_mag[np.isnan(frame_mag)] = np.inf

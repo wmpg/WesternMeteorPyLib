@@ -656,6 +656,12 @@ def testFlashIsDiluted():
     # Check that all light is in the frames for every start
     assert np.allclose(np.sum(10**(-0.4*frame_mag), axis=1)/200.0, 0.01*10**(0.4*5.0))
 
+    # Check a flash in the first 10 ms of the simulation
+    time_arr = 0.001*np.arange(1, 201)
+    mag = np.where(time_arr < 0.0105, -5.0, np.inf)
+    frame_mag = frameMagnitudes(time_arr, mag, 0.001, 10.0)[1]
+    assert np.isclose(np.min(frame_mag), -2.5, atol=1e-6)
+
 
 
 def testNeededLimitingMagnitude():
