@@ -17,7 +17,8 @@ import matplotlib
 matplotlib.use('Agg')
 
 from wmpl.Trajectory.StationSystematics import stationSystematicErrors, systematicErrorSize
-from wmpl.Trajectory.Tests.SyntheticTrajectory import JDT_REF, stationAzimAlt
+from wmpl.Trajectory.Tests.SyntheticTrajectory import JDT_REF, GravityDragMeteor, observeMeteor, \
+    stationAzimAlt
 from wmpl.Trajectory.Trajectory import Trajectory, trajNoiseGenerator
 from wmpl.Utils.TrajConversions import altAz2RADec, geo2Cartesian, raDec2ECI
 
@@ -129,6 +130,24 @@ def testThePointingErrorOfAStationIsMeasured():
     # About 3 arcsec from the noise alone, and 17 arcsec with the pointing error
     assert sizes[0] < 6.0
     assert sizes[1] > 10.0
+
+
+
+def testAMeteorBentByGravityHasNoSystematicErrors():
+    """ Check that the errors of the stations are close to zero without noise for a meteor which slows down,
+        falls and is dragged by the rotating air, as they are measured on the path of the solution.
+    """
+
+    meteor = GravityDragMeteor(18000.0, 120.0, 45.0, 1000.0, 4.0, ht_beg=80000.0, air_rotation=True)
+    traj = observeMeteor(meteor, noise=0.05, gravity_correction=True).run()
+    errors = stationSystematicErrors(traj)
+    assert sorted(errors) == ['A', 'B', 'C']
+
+    for obs in traj.observations:
+
+        # Take the error of the station at the first and at the last point
+        along = np.dot(obs.model_eci[[0, -1]] - traj.state_vect_mini, -traj.radiant_eci_mini)
+        assert np.all(np.abs(np.polyval(errors[obs.station_id], along)) < np.radians(1.0/3600))
 
 
 
