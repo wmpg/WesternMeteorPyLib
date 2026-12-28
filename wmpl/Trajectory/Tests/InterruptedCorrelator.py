@@ -13,7 +13,7 @@ import sqlite3
 import types
 
 import wmpl.Trajectory.CorrelateRMS as correlate_rms
-from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase
+from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase, TrajectoryIDDatabase
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, \
     TrajectoryConstraints, TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced
@@ -326,6 +326,11 @@ def nothing():
 
 
 class SmallCorrelator(object):
+
+    # Run the trial of the permanent IDs, whose database is made at the first start
+    trial_ids = False
+
+
     def __init__(self, base, monkeypatch, mc_mode, mc_shift=0):
         """ Correlator with light solutions of one meteor, which can be stopped and started again.
 
@@ -364,10 +369,13 @@ class SmallCorrelator(object):
         self.stop()
         if mc_mode is not None:
             self.mc_mode = mc_mode
+        if self.trial_ids:
+            TrajectoryIDDatabase(self.db_dir).closeIDDatabase()
 
         self.dh = RMSDataHandle(self.data_dir, dt_range=list(DT_RANGE), db_dir=self.db_dir, \
             output_dir=self.output_dir, mcmode=self.mc_mode, auto=1, clear_flags=True, \
-            geocentric_dir=os.path.join(self.output_dir, 'geocentric') if self.bound else None)
+            geocentric_dir=os.path.join(self.output_dir, 'geocentric') if self.bound else None, \
+            trial_ids=self.trial_ids)
 
         self.correlator = TrajectoryCorrelator(self.dh, self.constraints, 0.4, enableOSM=False)
         self.correlator.last_heartbeat = 0
