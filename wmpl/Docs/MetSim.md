@@ -113,6 +113,8 @@ The script prints what it does and saves two files next to the fit, or in `--out
   the GUI saves its latest fit next to the trajectory and would write over the one for the Earth.
 - `fit_mars.png`, the two light curves against the height.
 
+It can also compute if [a camera would detect the meteor](#would-a-camera-detect-it) on the planet.
+
 **The encounter is hypothetical.** A meteoroid which hit the Earth has a node of its orbit at the Earth. To
 hit Mars, its orbit first has to precess until a node is at the orbit of Mars.
 
@@ -236,6 +238,68 @@ If you publish the results, cite Forget et al. (1999), *Improved general circula
 atmosphere from the surface to above 80 km*, JGR 104, 24155, and Millour et al. (2018), *The Mars Climate
 Database (version 5.3)*, From Mars Express to ExoMars Scientific Workshop.
 
+#### Would a camera detect it?
+
+Give the limiting magnitude of a camera with `--limiting_mag`, and the script also computes if the camera would
+detect the meteor on the planet. The other options describe the camera. By default, it is METEORCAM on the
+LightShip-1 orbiter of ESA, right above the meteor. For the example files:
+
+```
+python -m wmpl.MetSim.PlanetMeteor \
+    wmpl/MetSim/examples/20100228_222447_Kosice/20100228_222447_sim_fit.json \
+    --trajectory wmpl/MetSim/examples/20100228_222447_Kosice/20100228_222447_trajectory.pickle \
+    --atmosphere wmpl/MetSim/examples/mars_atmosphere_example.csv --planet mars --limiting_mag 4 --output_dir .
+```
+
+This prints:
+
+```
+Camera 5720 km above Mars, 0 km to the side, 15 fps
+Peak apparent magnitude: -8.90 at a range of 5706.9 km
+Brightest frame: -8.82 to -8.64 mag, depending on when the frames start
+Consecutive frames brighter than the limiting magnitude 4.00: 143 to 144
+Detected in at least 4 frames: yes
+Limiting magnitude needed to always detect it: -8.36, which is 12.36 mag brighter than the limit
+```
+
+It also saves `fit_mars_detection.png`:
+
+![Kosice on Mars seen from an orbiter](figures/MetSim_planet_detection.png)
+
+*The Kosice fireball in the example atmosphere of Mars, seen from a height of 5720 km. The line is the
+simulation, and the points are the frames of the camera.*
+
+| Option | Meaning |
+|---|---|
+| `--limiting_mag` | Apparent limiting magnitude of the camera for **moving** objects. It turns this calculation on. |
+| `--camera_ht` | Height of the camera above the surface (km), 0 for a camera on the ground. 5720 by default. |
+| `--camera_dist` | Distance along the ground between the camera and the brightest point of the meteor (km), to the side of its path. 0 by default, with the camera right above or below this point. |
+| `--fps` | Frames per second. 15 by default, the rate assumed for METEORCAM. |
+| `--min_frames` | Number of consecutive frames in which the meteor has to be brighter than the limit. 4 by default. |
+| `--extinction` | Extinction in the atmosphere (magnitudes per air mass) for a camera on the ground. 0 by default. |
+
+How it is computed:
+
+- **Magnitude.** The apparent magnitude is `m = M + 5*log10(range/100 km)`. The range is taken at every time step
+  from the camera to the fragment which is the brightest at that time.
+- **Horizon.** The planet hides the part of the path which is below the horizon of the camera. The peak is then
+  the brightest point which the camera sees.
+- **Extinction.** It is multiplied by the air mass, which is about `1/sin(elevation)` and at most 40 at the
+  horizon. This formula was made for the Earth, so it is not accurate within a few degrees of the horizon.
+- **Frames.** The magnitude of a frame is from the mean light during its exposure, which is `1/fps`. A flash which
+  is shorter than a frame is therefore fainter in the frame than in the simulation.
+- **Start of the frames.** The camera does not know when the meteor comes, so the script tries 100 evenly spaced
+  starts of the first frame. If only some of them give enough frames, it prints e.g.
+  `Detected in at least 4 frames: in 54 % of the cases`. The figure shows the frames for one start.
+- **Needed limiting magnitude.** With this limit, the camera would just detect the meteor for every start of the
+  frames. It shows how far the camera is from the detection, or how much it has to spare.
+
+The light of a moving meteor is spread over many pixels, and the script does not compute this loss. The limiting
+magnitude for stars is therefore too optimistic, so give the one for meteors.
+
+The script does not check if the meteor is in the field of view. The magnitudes are in the band of the
+zero-magnitude power, so choose `--p0m` for the band of the camera.
+
 #### Limits
 
 - The luminous efficiencies were measured or computed for the air of the Earth. How bright a meteor is in the
@@ -246,12 +310,12 @@ Database (version 5.3)*, From Mars Express to ExoMars Scientific Workshop.
   on it. The peak of the Winchcombe fireball on Mars is at -10.9 mag and 36.3 km with the dynamic pressure, at
   -11.1 mag and 34.4 km with the density, and at -10.7 mag and 38.6 km with the energy.
 - The planet is a sphere without rotation or wind.
-- Whether a camera would see the meteor is not computed.
 
 The method follows Vovk et al. (2026), *From Earth Meteors to Mars: Predicting Where to See the First Martian
 Meteors*, [arXiv:2608.16558](https://arxiv.org/abs/2608.16558).
 
-In Python, `simulateOnPlanet()` of the same module gives the two simulations and the moved heights. To change
+In Python, `simulateOnPlanet()` of the same module gives the two simulations and the moved heights, and
+`apparentMagnitudes()`, `frameMagnitudes()` and `detectInFrames()` compute what the camera sees. To change
 the planet by hand, set `g0` (m/s^2), `r_earth` (m) and the density table (`atm_table_ht`, m, from the bottom
 up, and `atm_table_log10_rho`) in the constants.
 
