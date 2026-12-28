@@ -16,7 +16,8 @@ there (wmpl.Utils.DragFit), and flies on its own under the drag, the gravity and
 where v_air is the velocity relative to the air, which rotates with the Earth, rho the MSIS air density,
 sigma the ablation coefficient and K = Gamma*A/(m**(1/3)*rho_m**(2/3)) the ballistic coefficient, which grows
 as m**(-1/3). There is no wind. The heights of separation and the values of K which bring the fragment to
-where it was seen are weighted by the likelihood of the measured positions along the path.
+where it was seen are weighted by the likelihood of the measured positions along the path. A break-up also
+pushes the fragments sideways, by an unknown velocity which is part of the errors of these positions.
 
 The lag alone does not fix the height of separation well, as a heavier fragment which separated higher arrives
 at the same place as a lighter one which separated lower. If the height is known, e.g. from a flare, K and the
@@ -48,6 +49,10 @@ FRAGMENT_FLIGHT_STEP = 0.01
 
 # Error of the time offset between two stations (s), measured on simulated fireballs with estimated offsets
 FRAGMENT_TIME_ERROR = 0.007
+
+# Standard deviation of each of the two components of the velocity a fragment gets across the motion when it
+#   separates (m/s), for speeds which are below 150 m/s in 95 % of the cases
+FRAGMENT_SIDE_SPEED = 60.0
 
 # Quantiles of the values of a fragment, the 95 % and the 68 % intervals and the median
 FRAGMENT_QUANTILES = (0.025, 0.16, 0.5, 0.84, 0.975)
@@ -353,10 +358,9 @@ class FragmentFlight(object):
     def pointErrors(self, station_ids, times, stat, los):
         """ Estimate the errors of the positions of a fragment along the path. Every point has its own, from
             the scatter of the points of its station about a smooth motion and from the angular residuals of
-            the station in the trajectory. All points of a station share three others: the mismatch of its
-            points of the main body, its time offset, which moves the points in proportion to their speed,
-            and the distance of the fragment off the path, which is seen across the line of sight and may be
-            as large along it. The errors given to the object replace all of them.
+            the station in the trajectory. All points of a station share two others: the mismatch of its
+            points of the main body, and its time offset, which moves the points in proportion to their speed.
+            The errors given to the object replace all of them.
 
         Arguments:
             station_ids: [list] ID of the station of every line of sight.
@@ -365,20 +369,20 @@ class FragmentFlight(object):
             los: [ndarray] ECI unit vectors of the lines of sight, one row each.
 
         Return:
-            (point_std, shared): [tuple of ndarrays] Standard deviations of the own errors (m), and the three
+            (point_std, shared): [tuple of ndarrays] Standard deviations of the own errors (m), and the two
                 shared errors of every point (m), one row for each one.
         """
 
         # Use the given errors
         if self.errors is not None:
-            return np.full(len(times), float(self.errors[0])), np.outer([self.errors[1], 0.0, 0.0], \
+            return np.full(len(times), float(self.errors[0])), np.outer([self.errors[1], 0.0], \
                 np.ones(len(times)))
 
         station_ids = np.array([str(station_id) for station_id in station_ids])
         points = self.projectPoints(times, stat, los)
         ang_res = {str(obs.station_id): obs.ang_res_std for obs in self.traj.observations}
 
-        point_std, shared = np.zeros(len(times)), np.zeros((3, len(times)))
+        point_std, shared = np.zeros(len(times)), np.zeros((2, len(times)))
         for station_id in np.unique(station_ids):
 
             sel = station_ids == station_id
@@ -404,9 +408,40 @@ class FragmentFlight(object):
             # Errors common to the points of the station
             shared[0, sel] = self.mainMismatch(station_id, np.mean(times[sel]))
             shared[1, sel] = FRAGMENT_TIME_ERROR*speed
-            shared[2, sel] = np.sqrt(np.mean(points['off'][sel]**2))*points['cot_angle'][sel]
 
         return point_std, shared
+
+
+
+    def sidewaysErrors(self, t_sep, times, los):
+        """ Compute the errors of the positions of a fragment along the path due to the unknown velocity it
+            got across the motion when it separated. It moves away from the path ever since, and a line of
+            sight which is not perpendicular to the motion then passes ahead of it or behind it. The errors
+            given to the object replace this one too.
+
+        Arguments:
+            t_sep: [ndarray] Times of the separation from the reference time of the trajectory (s).
+            times: [ndarray] Times of the lines of sight (s).
+            los: [ndarray] ECI unit vectors of the lines of sight, one row each.
+
+        Return:
+            [ndarray] Errors for a velocity of 1 sigma along every ECI axis (m), of shape (separations, lines
+                of sight, 3). All points share them, also those of other stations.
+        """
+
+        if self.errors is not None:
+            return np.zeros((len(t_sep), len(times), 3))
+
+        # Compute the shift along the motion for a metre across it in every direction
+        motion = self.mainState(times)[1]
+        motion /= np.linalg.norm(motion, axis=1)[:, None]
+        cos_angle = np.sum(motion*los, axis=1)[:, None]
+        shift = cos_angle*(los - cos_angle*motion)/np.maximum(1.0 - cos_angle**2, 1e-12)
+
+        # Multiply it by the distance from the path, which grows from the separation
+        dist = FRAGMENT_SIDE_SPEED*np.maximum(times - t_sep[:, None], 0.0)
+
+        return dist[:, :, None]*shift
 
 
 
@@ -444,7 +479,6 @@ class FragmentFlight(object):
         point_std, shared = self.pointErrors(station_ids, times, stat, los)
         ids = np.array([str(station_id) for station_id in station_ids])
         cov = np.diag(point_std**2) + shared.T.dot(shared)*(ids[:, None] == ids[None, :])
-        cov_inv = np.linalg.inv(cov)
 
         # Take the heights over the whole range first, and then over those which fit. The height and the
         #   ballistic coefficient are so correlated that the latter is narrowed down at every height
@@ -453,17 +487,25 @@ class FragmentFlight(object):
         log_k_high = np.full(n_hts, np.log(FRAGMENT_K_MAX))
         for n_steps in (4, 3):
 
+            # Add the errors which depend on the time since the separation, with the change of the
+            #   determinant of the covariance, which is part of the likelihood
+            t_sep = self.timeAtHeight(hts)
+            sideways = self.sidewaysErrors(t_sep, times, los)
+            cov_sep = cov + np.matmul(sideways, np.swapaxes(sideways, 1, 2))
+            cov_inv = np.linalg.inv(cov_sep)
+            log_det = np.linalg.slogdet(cov_sep)[1] - np.linalg.slogdet(cov)[1]
+
             for i_step in range(n_steps):
 
                 log_k = np.linspace(log_k_low, log_k_high, n_k, axis=1)
                 step_k = log_k[:, 1] - log_k[:, 0]
 
                 # Compare every flight with the points
-                pos, vel, k_obs = self.fly(np.repeat(self.timeAtHeight(hts), n_k), np.exp(log_k.ravel()), \
-                    times)
+                pos, vel, k_obs = self.fly(np.repeat(t_sep, n_k), np.exp(log_k.ravel()), times)
                 res = np.array([alongMotionDistance(pos[i], vel[i], stat[i], los[i])[0] \
                     for i in range(len(times))])
-                chi2 = np.einsum('ij,ik,kj->j', res, cov_inv, res).reshape(n_hts, n_k)
+                res_sep = np.swapaxes(res.reshape(len(times), n_hts, n_k), 0, 1)
+                chi2 = np.sum(res_sep*np.matmul(cov_inv, res_sep), axis=1) + log_det[:, None]
 
                 if i_step == n_steps - 1:
                     break
@@ -497,7 +539,7 @@ class FragmentFlight(object):
             (ht_low, ht_high), prior=np.repeat(step_k, n_k), t_last=times[last], \
             ht_last=self.heightAt(pos[last]), vel_last=speed, k_last=k_obs[last], \
             rms=np.sqrt(np.mean(res**2, axis=0)), point_std=point_std, shared_errors=shared, \
-            points=self.projectPoints(times, stat, los))
+            points=self.projectPoints(times, stat, los), sigma=self.sigma)
 
 
 
@@ -508,15 +550,15 @@ class FragmentFit(object):
         Arguments:
             ht_sep: [ndarray] Heights of separation above the mean sea level (m), one for every flight.
             k_sep: [ndarray] Ballistic coefficients at the separation (m^2/kg).
-            chi2: [ndarray] Chi-squares of the points.
+            chi2: [ndarray] Chi-squares of the points, with the change of the determinant of their covariance.
             n_points: [int] Number of points.
             ht_range: [tuple] Lowest and highest heights of separation allowed (m).
 
         Keyword arguments:
             **attributes: Values of every flight: prior (its weight before the fit), ht_last (m), vel_last
                 (relative to the ground, m/s) and k_last (m^2/kg) at the last point of the fragment, and rms
-                (scatter of the residuals of the points, m). Also the time of that point t_last (s), and the
-                errors and the projections of the points.
+                (scatter of the residuals of the points, m). Also the time of that point t_last (s), the
+                errors and the projections of the points, and the ablation coefficient sigma (s^2/m^2).
         """
 
         self.ht_sep, self.k_sep, self.chi2 = ht_sep, k_sep, chi2

@@ -136,6 +136,57 @@ def testTheFragmentIsRecoveredFromOneStation():
 
 
 
+def testTheSidewaysErrorsAreTheShiftsSeen():
+    """ Check that the errors due to a velocity across the motion are the distances by which lines of sight
+        to a fragment which has it pass ahead of the path, growing from the separation.
+    """
+
+    _, flight = solvedMeteor()
+    times, t_sep = np.array([1.5, 2.5, 4.0]), 2.0
+    pos, vel = flight.mainState(times)
+    motion = vel/np.linalg.norm(vel, axis=1)[:, None]
+
+    # Move the fragment across the motion at 60 m/s from its separation
+    across = np.cross(motion, [0.0, 0.0, 1.0])
+    across /= np.linalg.norm(across, axis=1)[:, None]
+    moved = pos + 60.0*np.maximum(times - t_sep, 0.0)[:, None]*across
+
+    # See it from a station on the ground, not perpendicular to the motion
+    stat = pos[1]*(6371e3/np.linalg.norm(pos[1])) + np.array([60e3, 60e3, 0.0])
+    los = moved - stat
+    los /= np.linalg.norm(los, axis=1)[:, None]
+    ahead, _ = alongMotionDistance(pos, vel, stat, los)
+
+    errors = flight.sidewaysErrors(np.array([t_sep]), times, los)[0]
+    shifts = np.sum(errors*across, axis=1)
+
+    assert abs(ahead[2]) > 20.0
+    assert np.allclose(np.abs(shifts), np.abs(ahead), rtol=0.01, atol=1e-3)
+    assert np.all(shifts*ahead <= 0) or np.all(shifts*ahead >= 0)
+
+
+
+@pytest.mark.parametrize('v_side', [(100.0, 0.0), (-100.0, 0.0), (60.0, 60.0), (-60.0, 60.0)])
+def testAFragmentPushedSidewaysIsRecovered(v_side):
+    """ Check that the true height of separation and ballistic coefficient are within the 95 % intervals of a
+        fragment which left the main body at 85 to 100 m/s across the motion, as it is flown without that
+        velocity.
+    """
+
+    meteor, flight = solvedMeteor()
+    fragment = SeparatedFragment(meteor, T_SEP, K_SEP, v_side=v_side)
+    summary = flight.fit(*fragmentPoints(fragment)).summary()
+
+    # Check that the fragment moves away from where it would be without that velocity
+    apart = fragment.eciAtTime(T_END - T_SEP) - separatedFragment().eciAtTime(T_END - T_SEP)
+    assert np.linalg.norm(apart) > 150.0
+
+    ht_sep = flight.heightAt(meteor.eciAtTime(T_SEP))[0]
+    assert summary['ht_sep'][0] <= ht_sep <= summary['ht_sep'][-1]
+    assert summary['k_sep'][0] <= K_SEP <= summary['k_sep'][-1]
+
+
+
 @pytest.mark.parametrize('t_sep, k_sep', [(1.3, 0.0077), (2.0, 0.0016)])
 def testTheTrueFlightIsAmongThoseWhichFit(t_sep, k_sep):
     """ Check that the true height of separation fits, with its own ballistic coefficient, for tracks with
@@ -187,6 +238,7 @@ def testTheGivenErrorsReplaceTheEstimatedOnes():
 
     assert np.all(fit.point_std == 200.0)
     assert np.all(np.linalg.norm(fit.shared_errors, axis=0) == 300.0)
+    assert not np.any(flight.sidewaysErrors(np.array([T_SEP]), np.array([T_END]), np.eye(3)[:1]))
     assert given[-1]/given[0] > estimated[-1]/estimated[0]
     assert given[0] <= K_SEP <= given[-1]
 
