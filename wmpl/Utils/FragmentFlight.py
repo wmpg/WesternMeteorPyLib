@@ -19,6 +19,10 @@ as m**(-1/3). There is no wind. The heights of separation and the values of K wh
 where it was seen are weighted by the likelihood of the measured positions along the path. A break-up also
 pushes the fragments sideways, by an unknown velocity which is part of the errors of these positions.
 
+The picks of a fragment have the noise of those of the main body from the same station, measured about its
+drag fit. A part of it drifts slowly, e.g. as the picks follow the wake or as the image saturates, so the
+points close in time are off together. If they were taken as independent, the intervals would be too narrow.
+
 The lag alone does not fix the height of separation well, as a heavier fragment which separated higher arrives
 at the same place as a lighter one which separated lower. If the height is known, e.g. from a flare, K and the
 mass are known much better.
@@ -34,7 +38,7 @@ import numpy as np
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
 from wmpl.Utils.DragFit import BULK_DENSITY, DragFit
 from wmpl.Utils.GeoidHeightEGM96 import mslToWGS84Height
-from wmpl.Utils.Math import weightedQuantiles
+from wmpl.Utils.Math import correlatedNoise, weightedQuantiles
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, EARTH_ROTATION_RATE, GAMMA_A, ballisticCoeffMass, \
     earthRotationVelocity
 from wmpl.Utils.TrajConversions import EARTH, G, cartesian2Geo, geodeticHeight
@@ -53,6 +57,9 @@ FRAGMENT_TIME_ERROR = 0.007
 # Standard deviation of each of the two components of the velocity a fragment gets across the motion when it
 #   separates (m/s), for speeds which are below 150 m/s in 95 % of the cases
 FRAGMENT_SIDE_SPEED = 60.0
+
+# Smallest noise of the picks of a station (rad), 0.1 arcsec
+FRAGMENT_MIN_NOISE = np.radians(0.1/3600)
 
 # Quantiles of the values of a fragment, the 95 % and the 68 % intervals and the median
 FRAGMENT_QUANTILES = (0.025, 0.16, 0.5, 0.84, 0.975)
@@ -91,6 +98,127 @@ def alongMotionDistance(pos, vel, stat, los):
 
 
 
+def pickNoise(drag_fit):
+    """ Measure the noise of the picks of every station along the path, from how far its points of the main
+        body are from the drag fit. A part of it is a drift, which the points close in time share (see
+        wmpl.Utils.Math.correlatedNoise).
+
+    Arguments:
+        drag_fit: [DragFit object] Drag fit of the main body.
+
+    Return:
+        (noise, drift_time):
+            - noise: [dict] {station_id: (own, drift)}, standard deviations of the noise which is different in
+                every point and of the drift, as angles on the sky (rad).
+            - drift_time: [float] Correlation time of the drift (s).
+    """
+
+    traj = drag_fit.traj
+
+    station_ids, times, lengths, scale = [], [], [], []
+    for obs in traj.observations:
+
+        if obs.ignore_station:
+            continue
+
+        used = np.array(obs.ignore_list) == 0
+        station_ids += [str(obs.station_id)]*np.count_nonzero(used)
+        times.append(np.array(obs.time_data)[used])
+        lengths.append(np.array(obs.state_vect_dist)[used])
+
+        # Compute the length along the path of a radian on the sky
+        from_station = np.array(obs.model_eci)[used] - np.array(obs.stat_eci_los)[used]
+        dist = np.linalg.norm(from_station, axis=1)
+        cos_angle = from_station.dot(traj.radiant_eci_mini)/dist
+        scale.append(dist/np.sqrt(np.maximum(1.0 - cos_angle**2, 1e-12)))
+
+    station_ids = np.array(station_ids)
+    times, lengths, scale = np.concatenate(times), np.concatenate(lengths), np.concatenate(scale)
+
+    # Take the residuals as angles, with the derivatives of the fit, which follows a part of the drift
+    residuals = (lengths - drag_fit.lengthAtTime(times))/scale
+    derivatives = drag_fit.lengthDerivatives(times)/scale[:, None]
+    known = np.isfinite(residuals) & np.all(np.isfinite(derivatives), axis=1)
+
+    std_list, fraction, drift_time, _ = correlatedNoise(times[known], residuals[known], station_ids[known], \
+        FRAGMENT_MIN_NOISE, derivatives=derivatives[known])
+    noise = {station_id: (np.sqrt(1.0 - fraction)*std, np.sqrt(fraction)*std) \
+        for station_id, std in zip(np.unique(station_ids[known]), std_list)}
+
+    return noise, drift_time
+
+
+
+def stationNoise(noise, station_id):
+    """ Get the noise of the picks of a station, the median one if it has no points of the main body.
+
+    Arguments:
+        noise: [dict] Noise of the picks of every station, from pickNoise().
+        station_id: [str] ID of the station.
+
+    Return:
+        (own, drift): [tuple of floats] Standard deviations of the noise of every point and of the drift
+            (rad).
+    """
+
+    return noise.get(station_id, np.median(list(noise.values()), axis=0))
+
+
+
+def driftCovariance(drift_std, times, drift_time):
+    """ Compute the covariance of the drift of the picks of a station, which falls exponentially with the time
+        between them.
+
+    Arguments:
+        drift_std: [ndarray] Standard deviations of the drift of the picks.
+        times: [ndarray] Times of the picks (s).
+        drift_time: [float] Correlation time of the drift (s).
+
+    Return:
+        [ndarray] Covariance matrix.
+    """
+
+    return np.outer(drift_std, drift_std)*np.exp(-np.abs(times[:, None] - times[None, :])/drift_time)
+
+
+
+def stationErrors(traj, drag_fit, station_id, times, speed, n_points=15):
+    """ Estimate the two errors along the path which all points of a fragment from a station share. One is how
+        far off the modelled motion the points of the main body from the station are at that time, as the mean
+        over the closest ones. The other is the error of the time offset of the station, which moves the
+        points in proportion to their speed.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory of the main body.
+        drag_fit: [DragFit object] Drag fit of the main body.
+        station_id: [str] ID of the station in the trajectory.
+        times: [ndarray] Times of the points from the reference time of the trajectory (s).
+        speed: [ndarray] Speeds at those times (m/s).
+
+    Keyword arguments:
+        n_points: [int] Number of points of the main body. 15 by default.
+
+    Return:
+        [ndarray] The two errors of every point (m), one row for each error. The first one is 0 if the station
+            has no used points of the main body.
+    """
+
+    mismatch = 0.0
+    for obs in traj.observations:
+
+        used = np.array(obs.ignore_list) == 0
+        if (str(obs.station_id) != str(station_id)) or (not np.any(used)):
+            continue
+
+        time_data, len_data = np.array(obs.time_data)[used], np.array(obs.state_vect_dist)[used]
+        near = np.argsort(np.abs(time_data - np.mean(times)))[:n_points]
+        mismatch = float(np.nanmean(len_data[near] - drag_fit.lengthAtTime(time_data[near])))
+        break
+
+    return np.array([np.full(len(times), mismatch), FRAGMENT_TIME_ERROR*speed])
+
+
+
 class FragmentFlight(object):
     def __init__(self, traj, sigma=ABLATION_COEFF_CHONDRITE, drag_fit=None, errors=None):
         """ Prepare the motion of the main body and the air for the flights of its fragments.
@@ -115,6 +243,9 @@ class FragmentFlight(object):
         self.sigma = sigma
         self.errors = errors
         self.drag_fit = DragFit(traj) if (drag_fit is None) else drag_fit
+
+        # Measure the noise of the picks on the main body
+        self.noise, self.drift_time = pickNoise(self.drag_fit) if (errors is None) else ({}, np.inf)
 
         # Tabulate the motion of the main body from its first point to the end of its model
         times = self.drag_fit.timeAtLength([self.drag_fit.len_first, self.drag_fit.len_last])
@@ -325,42 +456,12 @@ class FragmentFlight(object):
 
 
 
-    def mainMismatch(self, station_id, t_mid, n_points=15):
-        """ Compute how far off the modelled motion the points of the main body from a station are, around a
-            time, as the mean over its closest points in time.
-
-        Arguments:
-            station_id: [str] ID of the station in the trajectory.
-            t_mid: [float] Time from the reference time of the trajectory (s).
-
-        Keyword arguments:
-            n_points: [int] Number of points. 15 by default.
-
-        Return:
-            [float] Mean distance ahead of the model (m), 0 if the station has no used points.
-        """
-
-        for obs in self.traj.observations:
-
-            used = np.array(obs.ignore_list) == 0
-            if (str(obs.station_id) != str(station_id)) or (not np.any(used)):
-                continue
-
-            time_data, len_data = np.array(obs.time_data)[used], np.array(obs.state_vect_dist)[used]
-            near = np.argsort(np.abs(time_data - t_mid))[:n_points]
-
-            return float(np.nanmean(len_data[near] - self.drag_fit.lengthAtTime(time_data[near])))
-
-        return 0.0
-
-
-
     def pointErrors(self, station_ids, times, stat, los):
         """ Estimate the errors of the positions of a fragment along the path. Every point has its own, from
-            the scatter of the points of its station about a smooth motion and from the angular residuals of
-            the station in the trajectory. All points of a station share two others: the mismatch of its
-            points of the main body, and its time offset, which moves the points in proportion to their speed.
-            The errors given to the object replace all of them.
+            the noise of its station on the main body (see pickNoise()), or from the scatter of the points
+            about a smooth motion if it is larger. The points of a station close in time share its drift, and
+            all of them share two others (see stationErrors()). The errors given to the object replace all of
+            them.
 
         Arguments:
             station_ids: [list] ID of the station of every line of sight.
@@ -369,47 +470,55 @@ class FragmentFlight(object):
             los: [ndarray] ECI unit vectors of the lines of sight, one row each.
 
         Return:
-            (point_std, shared): [tuple of ndarrays] Standard deviations of the own errors (m), and the two
-                shared errors of every point (m), one row for each one.
+            (point_std, shared, drift_std): [tuple of ndarrays] Standard deviations of the own errors (m),
+                the two errors every point shares with all of its station (m), one row for each one, and
+                standard deviations of the drift (m).
         """
 
         # Use the given errors
         if self.errors is not None:
             return np.full(len(times), float(self.errors[0])), np.outer([self.errors[1], 0.0], \
-                np.ones(len(times)))
+                np.ones(len(times))), np.zeros(len(times))
 
         station_ids = np.array([str(station_id) for station_id in station_ids])
         points = self.projectPoints(times, stat, los)
-        ang_res = {str(obs.station_id): obs.ang_res_std for obs in self.traj.observations}
 
-        point_std, shared = np.zeros(len(times)), np.zeros((2, len(times)))
+        # Length along the path of a radian on the sky
+        scale = points['dist']*np.hypot(1.0, points['cot_angle'])
+
+        point_std, shared, drift_std = np.zeros(len(times)), np.zeros((2, len(times))), np.zeros(len(times))
         for station_id in np.unique(station_ids):
 
             sel = station_ids == station_id
             t, path = times[sel] - np.mean(times[sel]), points['path'][sel]
+
+            # Take the noise of the station on the main body, at the distance of the fragment
+            own_noise, drift_noise = stationNoise(self.noise, station_id)
+            drift_std[sel] = drift_noise*scale[sel]
 
             # Fit the motion with a polynomial of a degree which leaves enough points for the scatter
             degree = int(np.clip((len(np.unique(t)) - 1)//3, 0, 3))
             motion = np.polyfit(t, path, degree)
             scatter = 0.0
             if len(t) > degree + 2:
-                scatter = np.sqrt(np.sum((path - np.polyval(motion, t))**2)/(len(t) - degree - 1))
 
-            # Angular residual of the station on the path, at the distance of the fragment
-            angular = np.nan_to_num(ang_res.get(station_id, 0.0))*points['dist'][sel] \
-                *np.hypot(1.0, points['cot_angle'][sel])
+                # Leave out the part of the scatter which the drift is expected to give
+                basis = np.linalg.qr(np.vander(t, degree + 1))[0]
+                drift_cov = driftCovariance(drift_std[sel], t, self.drift_time)
+                drift_part = np.trace(drift_cov) - np.sum(basis*drift_cov.dot(basis))
+                res_sq = np.sum((path - np.polyval(motion, t))**2)
+                scatter = np.sqrt(max(res_sq - drift_part, 0.0)/(len(t) - degree - 1))
 
-            point_std[sel] = np.maximum(np.maximum(scatter, angular), 1.0)
+            point_std[sel] = np.maximum(np.maximum(scatter, own_noise*scale[sel]), 1.0)
 
             # Take the speed of the main body if there are too few points
             speed = np.polyval(np.polyder(motion), t) if (degree > 0) else \
                 np.linalg.norm(self.mainState(times[sel])[1], axis=1)
 
             # Errors common to the points of the station
-            shared[0, sel] = self.mainMismatch(station_id, np.mean(times[sel]))
-            shared[1, sel] = FRAGMENT_TIME_ERROR*speed
+            shared[:, sel] = stationErrors(self.traj, self.drag_fit, station_id, times[sel], speed)
 
-        return point_std, shared
+        return point_std, shared, drift_std
 
 
 
@@ -476,9 +585,10 @@ class FragmentFlight(object):
             return None
 
         # Build the covariance of the points, which share some errors in every station
-        point_std, shared = self.pointErrors(station_ids, times, stat, los)
+        point_std, shared, drift_std = self.pointErrors(station_ids, times, stat, los)
         ids = np.array([str(station_id) for station_id in station_ids])
-        cov = np.diag(point_std**2) + shared.T.dot(shared)*(ids[:, None] == ids[None, :])
+        drift_cov = driftCovariance(drift_std, times, self.drift_time)
+        cov = np.diag(point_std**2) + (shared.T.dot(shared) + drift_cov)*(ids[:, None] == ids[None, :])
 
         # Take the heights over the whole range first, and then over those which fit. The height and the
         #   ballistic coefficient are so correlated that the latter is narrowed down at every height
@@ -539,7 +649,8 @@ class FragmentFlight(object):
             (ht_low, ht_high), prior=np.repeat(step_k, n_k), t_last=times[last], \
             ht_last=self.heightAt(pos[last]), vel_last=speed, k_last=k_obs[last], \
             rms=np.sqrt(np.mean(res**2, axis=0)), point_std=point_std, shared_errors=shared, \
-            points=self.projectPoints(times, stat, los), sigma=self.sigma)
+            drift_std=drift_std, drift_time=self.drift_time, points=self.projectPoints(times, stat, los), \
+            sigma=self.sigma)
 
 
 
@@ -558,7 +669,8 @@ class FragmentFit(object):
             **attributes: Values of every flight: prior (its weight before the fit), ht_last (m), vel_last
                 (relative to the ground, m/s) and k_last (m^2/kg) at the last point of the fragment, and rms
                 (scatter of the residuals of the points, m). Also the time of that point t_last (s), the
-                errors and the projections of the points, and the ablation coefficient sigma (s^2/m^2).
+                errors of the points (point_std, shared_errors and drift_std, m, and drift_time, s) and their
+                projections, and the ablation coefficient sigma (s^2/m^2).
         """
 
         self.ht_sep, self.k_sep, self.chi2 = ht_sep, k_sep, chi2

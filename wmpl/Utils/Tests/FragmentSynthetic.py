@@ -12,7 +12,7 @@ import io
 import numpy as np
 import scipy.integrate
 
-from wmpl.Trajectory.Tests.SyntheticTrajectory import JDT_REF, GravityDragMeteor, observeMeteor
+from wmpl.Trajectory.Tests.SyntheticTrajectory import JDT_REF, STATIONS, GravityDragMeteor, observeMeteor
 from wmpl.Utils.AtmosphereDensity import getAtmDensity
 from wmpl.Utils.FragmentFlight import FragmentFlight
 from wmpl.Utils.Math import vectNorm
@@ -27,6 +27,11 @@ T_END = 4.4
 
 # The station which sees the fragment, in the last part of its flight
 FRAGMENT_STATIONS = [('A', 45.6, 14.6, 200.0, 0.35, 1.0)]
+
+# Drift of the picks along the path, as the delay with which they follow the meteor (s), and its correlation
+#   time (s)
+PICK_DRIFT = 0.003
+PICK_DRIFT_TIME = 0.4
 
 
 
@@ -92,9 +97,33 @@ class SeparatedFragment(object):
 
 
 
+def driftingPicks(drift, seed):
+    """ Simulate picks which drift slowly along the path, by a different distance in every station.
+
+    Arguments:
+        drift: [float] Standard deviation of the delays with which the picks follow the meteor (s).
+        seed: [int] Seed of the drifts.
+
+    Return:
+        [dict] Functions of the time which give the delays (s), per station ID, for observeMeteor().
+    """
+
+    rng = np.random.default_rng(seed)
+
+    times = np.arange(0.0, T_END, 0.02)
+    chol = np.linalg.cholesky(np.exp(-np.abs(times[:, None] - times[None, :])/PICK_DRIFT_TIME))
+
+    return {station[0]: functools.partial(np.interp, xp=times, \
+        fp=drift*chol.dot(rng.normal(size=len(times)))) for station in STATIONS}
+
+
+
 @functools.lru_cache(maxsize=None)
-def solvedMeteor():
+def solvedMeteor(drift=0.0):
     """ Simulate, observe and solve the main body, and prepare the flights of its fragments (computed once).
+
+    Keyword arguments:
+        drift: [float] Drift of the picks (s), see driftingPicks(). 0.0 by default.
 
     Return:
         (meteor, flight):
@@ -105,7 +134,7 @@ def solvedMeteor():
     # The air of the synthetic meteor is about 5 times denser than the MSIS one, so its mass is larger
     meteor = GravityDragMeteor(18000.0, 120.0, 45.0, 5000.0, T_END, ht_beg=80000.0, air_rotation=True)
 
-    traj = observeMeteor(meteor, gravity_correction=True)
+    traj = observeMeteor(meteor, gravity_correction=True, delays=driftingPicks(drift, 1))
     with contextlib.redirect_stdout(io.StringIO()):
         traj = traj.run()
 
@@ -113,18 +142,21 @@ def solvedMeteor():
 
 
 
-def solutionTime(time_arr):
+def solutionTime(time_arr, drift=0.0):
     """ Convert times from the beginning of the synthetic meteor to those from the reference time of its
         solved trajectory, which the solver moves to the first point.
 
     Arguments:
         time_arr: [float or ndarray] Times (s).
 
+    Keyword arguments:
+        drift: [float] Drift of the picks of the main body (s), see solvedMeteor(). 0.0 by default.
+
     Return:
         [float or ndarray] Times (s).
     """
 
-    return time_arr + (JDT_REF - solvedMeteor()[1].traj.jdt_ref)*86400.0
+    return time_arr + (JDT_REF - solvedMeteor(drift)[1].traj.jdt_ref)*86400.0
 
 
 
@@ -140,7 +172,7 @@ def separatedFragment():
 
 
 
-def observeFragment(fragment, stations=FRAGMENT_STATIONS, noise=30.0):
+def observeFragment(fragment, stations=FRAGMENT_STATIONS, noise=30.0, drift=0.0, seed=2):
     """ Observe a fragment from its separation, at the Julian date it happened.
 
     Arguments:
@@ -149,34 +181,37 @@ def observeFragment(fragment, stations=FRAGMENT_STATIONS, noise=30.0):
     Keyword arguments:
         stations: [list] Stations as in SyntheticTrajectory.STATIONS. FRAGMENT_STATIONS by default.
         noise: [float] Noise of the points (arcsec). 30 by default.
+        drift: [float] Drift of the picks (s), see driftingPicks(). 0.0 by default.
+        seed: [int] Seed of the noise and of the drift. 2 by default.
 
     Return:
         [Trajectory object] Trajectory with the observations, not solved.
     """
 
-    return observeMeteor(fragment, stations=stations, noise=noise, seed=2, \
-        jdt_ref=JDT_REF + fragment.t_sep/86400.0)
+    return observeMeteor(fragment, stations=stations, noise=noise, seed=seed, \
+        delays=driftingPicks(drift, seed), jdt_ref=JDT_REF + fragment.t_sep/86400.0)
 
 
 
-def fragmentPoints(fragment, **kwargs):
+def fragmentPoints(fragment, drift=0.0, **kwargs):
     """ Compute the lines of sight to a fragment.
 
     Arguments:
         fragment: [SeparatedFragment object] The fragment.
 
     Keyword arguments:
-        **kwargs: Keyword arguments of observeFragment().
+        drift: [float] Drift of the picks of the fragment and of the main body (s). 0.0 by default.
+        **kwargs: Other keyword arguments of observeFragment().
 
     Return:
         (station_ids, times, stat, los): [tuple] The lines of sight, as FragmentFlight.fit() takes them.
     """
 
-    observations = observeFragment(fragment, **kwargs).observations
+    observations = observeFragment(fragment, drift=drift, **kwargs).observations
 
     station_ids = [obs.station_id for obs in observations for _ in obs.time_data]
     times = np.concatenate([obs.time_data for obs in observations]) + fragment.t_sep
     stat = np.vstack([obs.stat_eci_los for obs in observations])
     los = np.vstack([obs.meas_eci_los for obs in observations])
 
-    return station_ids, solutionTime(times), stat, los
+    return station_ids, solutionTime(times, drift=drift), stat, los

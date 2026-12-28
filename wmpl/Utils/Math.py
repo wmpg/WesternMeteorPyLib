@@ -22,6 +22,11 @@ except ImportError:
         return func
 
 
+# Correlated fractions of the variance of the noise and correlation times (s) which correlatedNoise() compares
+NOISE_FRACTIONS = (0.0, 0.25, 0.5, 0.7, 0.85, 0.95)
+NOISE_TIMES = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
+
+
 ### BASIC FUNCTIONS ###
 ##############################################################################################################
 
@@ -1043,6 +1048,107 @@ def integratedAutocorrTime(data, max_lag=None):
         tau += 2*rho
 
     return tau
+
+
+
+def correlatedNoise(t, residuals, series, std_min, derivatives=None, fractions=NOISE_FRACTIONS, \
+    corr_times=NOISE_TIMES):
+    """ Estimate the noise of one or more series of points from their residuals: the robust scatter of every
+        series, and the fraction of its variance which is correlated and the correlation time, which are taken
+        to be the same for all series. The correlated part of two points of a series falls exponentially with
+        the time between them. The fraction and the time have the largest restricted likelihood, as the fitted
+        parameters absorb a part of the correlated noise, which would come out too small and too short.
+
+    Arguments:
+        t: [ndarray] Times of the points (s).
+        residuals: [ndarray] Residuals of the points.
+        series: [ndarray] Number or name of the series of every point.
+        std_min: [float] Smallest scatter of a series.
+
+    Keyword arguments:
+        derivatives: [ndarray] Derivatives of the residuals by the fitted parameters, one column for each.
+            None by default, if they are not known.
+        fractions: [list] Correlated fractions of the variance which are compared. NOISE_FRACTIONS by default.
+        corr_times: [list] Correlation times which are compared (s). NOISE_TIMES by default.
+
+    Return:
+        (std_list, fraction, corr_time, whitening):
+            - std_list: [ndarray] Standard deviation of every series, sorted by its number or name.
+            - fraction: [float] Correlated fraction of the variance.
+            - corr_time: [float] Correlation time (s).
+            - whitening: [list] Indices of the points of every series, and the matrix which makes their
+                residuals independent and of unit variance.
+    """
+
+    groups = [np.where(series == i)[0] for i in np.unique(series)]
+    std_list = np.array([1.4826*np.median(np.abs(residuals[ind] - np.median(residuals[ind]))) \
+        for ind in groups])
+
+    # Give the median scatter to the series with too few points for one, and at least the smallest one to all
+    few = np.array([len(ind) < 5 for ind in groups])
+    if np.any(few) and not np.all(few):
+        std_list[few] = np.median(std_list[~few])
+    std_list = np.maximum(std_list, std_min)
+
+    residuals = np.copy(residuals)
+    for ind, std in zip(groups, std_list):
+        residuals[ind] = np.clip(residuals[ind], -4*std, 4*std)
+
+    # Leave out the parameters with no effect, as the length of a jump with no growth
+    n_dof = len(residuals)
+    if derivatives is not None:
+        derivatives = derivatives[:, np.any(derivatives != 0, axis=0)]
+        n_dof = max(n_dof - derivatives.shape[1], 1)
+
+    best = None
+    for fraction in fractions:
+        for corr_time in corr_times:
+
+            log_like = 0.0
+            whitening = []
+            for ind, std in zip(groups, std_list):
+                time_diff = np.abs(t[ind][:, None] - t[ind][None, :])
+                chol = np.linalg.cholesky((1 - fraction)*np.eye(len(ind)) \
+                    + fraction*np.exp(-time_diff/corr_time))
+                log_like -= np.sum(np.log(np.diag(chol)))
+                whitening.append((ind, np.linalg.inv(chol)/std))
+
+            # Leave the part of the residuals which the parameters cannot absorb
+            res_white = whitenSeries(residuals, whitening)
+            if derivatives is not None:
+                q, r = np.linalg.qr(whitenSeries(derivatives, whitening))
+                res_white = res_white - q.dot(q.T.dot(res_white))
+                log_like -= np.sum(np.log(np.maximum(np.abs(np.diag(r)), 1e-300)))
+
+            scale = np.sqrt(max(np.sum(res_white**2)/n_dof, 1e-12))
+            log_like -= n_dof*np.log(scale)
+
+            if (best is None) or (log_like > best[0]):
+                best = (log_like, fraction, corr_time, scale, whitening)
+
+    _, fraction, corr_time, scale, whitening = best
+
+    return std_list*scale, fraction, corr_time, [(ind, matrix/scale) for ind, matrix in whitening]
+
+
+
+def whitenSeries(values, whitening):
+    """ Make the residuals of one or more series of points, or every column of their derivatives, independent
+        and of unit variance.
+
+    Arguments:
+        values: [ndarray] Residuals of the points, or their derivatives with one row for every point.
+        whitening: [list] Indices of the points and matrix of every series, from correlatedNoise().
+
+    Return:
+        [ndarray] The whitened values.
+    """
+
+    whitened = np.empty_like(values)
+    for ind, matrix in whitening:
+        whitened[ind] = matrix.dot(values[ind])
+
+    return whitened
 
 
 

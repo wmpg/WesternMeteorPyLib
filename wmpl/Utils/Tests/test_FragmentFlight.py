@@ -15,8 +15,8 @@ import pytest
 
 from wmpl.Utils.FragmentFlight import FragmentFlight, alongMotionDistance
 from wmpl.Utils.Physics import EARTH_ROTATION_RATE, ballisticCoeffMass
-from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, T_END, T_SEP, SeparatedFragment, fragmentPoints, \
-    separatedFragment, solutionTime, solvedMeteor
+from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, PICK_DRIFT, T_END, T_SEP, SeparatedFragment, \
+    fragmentPoints, separatedFragment, solutionTime, solvedMeteor
 
 
 @functools.lru_cache(maxsize=None)
@@ -136,6 +136,68 @@ def testTheFragmentIsRecoveredFromOneStation():
 
 
 
+@pytest.mark.parametrize('drift', [0.0, PICK_DRIFT])
+def testTheNoiseOfThePicksIsMeasuredOnTheMainBody(drift):
+    """ Check the noise of the picks of every station against the simulated one, without and with a slow drift
+        along the path.
+    """
+
+    _, flight = solvedMeteor(drift)
+
+    # Take the errors at the points of the main body, which move at its speed
+    for obs in flight.traj.observations:
+
+        times = obs.time_data
+        own_noise, _ = flight.noise[obs.station_id]
+        _, _, drift_std = flight.pointErrors([obs.station_id]*len(times), times, obs.stat_eci_los, \
+            obs.meas_eci_los)
+        speed = np.linalg.norm(flight.mainState(times)[1], axis=1)
+
+        assert 15.0 < np.degrees(own_noise)*3600 < 60.0
+        assert 0.5*drift <= np.median(drift_std/speed) <= 2.0*drift
+
+    assert (drift == 0) or (0.2 <= flight.drift_time <= 0.8)
+
+
+
+def testAStationWhichDidNotSeeTheMainBodyGetsTheMedianNoise():
+    """ Check that the noise of a station which is not in the solution is the median one of the others. """
+
+    flight = copy.copy(solvedMeteor()[1])
+    flight.noise = {'A': (1e-4, 2e-4), 'B': (3e-4, 4e-4), 'C': (6e-4, 5e-4)}
+    _, times, stat, los = fragmentPoints(separatedFragment())
+
+    errors = [flight.pointErrors([station_id]*len(times), times, stat, los) for station_id in ('B', 'New')]
+    assert np.allclose(errors[0][0], errors[1][0])
+    assert np.allclose(errors[0][2], errors[1][2])
+
+
+
+@pytest.mark.parametrize('seed', [3, 5])
+def testTheDriftOfThePicksIsInTheIntervals(seed):
+    """ Check that the true height of separation and ballistic coefficient are within the 95 % intervals of
+        two fragments whose picks drift slowly along the path. They would not be if the drift was taken as
+        noise which is different in every point.
+    """
+
+    meteor, flight = solvedMeteor(PICK_DRIFT)
+    points = fragmentPoints(separatedFragment(), drift=PICK_DRIFT, seed=seed)
+    summary = flight.fit(*points).summary()
+
+    ht_sep = flight.heightAt(meteor.eciAtTime(T_SEP))[0]
+    assert summary['ht_sep'][0] <= ht_sep <= summary['ht_sep'][-1]
+    assert summary['k_sep'][0] <= K_SEP <= summary['k_sep'][-1]
+
+    # Take all of the noise as independent
+    flight = copy.copy(flight)
+    flight.noise = {station_id: (np.hypot(*noise), 0.0) for station_id, noise in flight.noise.items()}
+    independent = flight.fit(*points).summary()['k_sep']
+
+    assert not (independent[0] <= K_SEP <= independent[-1])
+    assert independent[-1]/independent[0] < summary['k_sep'][-1]/summary['k_sep'][0]
+
+
+
 def testTheSidewaysErrorsAreTheShiftsSeen():
     """ Check that the errors due to a velocity across the motion are the distances by which lines of sight
         to a fragment which has it pass ahead of the path, growing from the separation.
@@ -238,6 +300,7 @@ def testTheGivenErrorsReplaceTheEstimatedOnes():
 
     assert np.all(fit.point_std == 200.0)
     assert np.all(np.linalg.norm(fit.shared_errors, axis=0) == 300.0)
+    assert np.all(fit.drift_std == 0)
     assert not np.any(flight.sidewaysErrors(np.array([T_SEP]), np.array([T_END]), np.eye(3)[:1]))
     assert given[-1]/given[0] > estimated[-1]/estimated[0]
     assert given[0] <= K_SEP <= given[-1]

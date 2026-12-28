@@ -951,6 +951,17 @@ def fragmentFlightReport(fits):
             quantiles[-1]/scale, digits)
 
 
+    def errorsStr(fit):
+        """ Format the errors of the points of a fragment along the path. """
+
+        errors_str = "{:.0f} m each, ".format(np.median(fit.point_std))
+        if np.any(fit.drift_std > 0):
+            errors_str += "{:.0f} m of drift over {:g} s, ".format(np.median(fit.drift_std), fit.drift_time)
+
+        return errors_str + "{:.0f} m common to each station".format( \
+            np.median(np.linalg.norm(fit.shared_errors, axis=0)))
+
+
     out_str = "\n"
     out_str += "Flights of the additional fragments from their separation from the main one\n"
     out_str += "--------------------------------------------------------------------------\n"
@@ -983,6 +994,7 @@ def fragmentFlightReport(fits):
         out_str += "  Last point            : {:.2f} km high, at {:s} km/s from the ground\n".format( \
             summary['ht_last'][2]/1000, intervalStr(summary['vel_last'], 1000))
         out_str += "  Points off the flight : {:.0f} m along the path (rms)\n".format(summary['rms'])
+        out_str += "  Errors of the points  : {:s}\n".format(errorsStr(fit))
 
         # Warn about a fragment which does not move as one released from the main one
         if summary['chi2'] > FRAGMENT_FLIGHT_CHI2_LIMIT*fit.n_points:
