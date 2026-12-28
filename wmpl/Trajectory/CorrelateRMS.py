@@ -42,7 +42,7 @@ from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
     unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
     gzipRotator, storedPath, localPath, isDirChecked, isFileChecked, dirChangeStamp, exitWorkerOnSignal, \
-    replaceDir
+    exitProcess, replaceDir
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -6178,7 +6178,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             data_handle.closeDatabasesOnStop()
         log.info('DONE')
         log.info('======================================')
-        sys.exit(0)
+        exitProcess()
 
     # Catch only CTRL-C, as the worker processes inherit the handlers and a pool stops them with SIGTERM,
     #   which must end a worker at once even when it is blocked on a lock inherited from the fork
