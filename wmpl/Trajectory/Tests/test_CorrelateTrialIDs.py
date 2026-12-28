@@ -14,8 +14,8 @@ import pytest
 import wmpl.Trajectory.CorrelateRMS as correlate_rms
 from wmpl.Trajectory.CorrelateDB import TrajectoryDatabase, TrajectoryIDDatabase, makePermanentID
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2
-from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, OBS_D, SmallCorrelator, \
-    findProblems, makeSolution, readTable
+from wmpl.Trajectory.Tests.InterruptedCorrelator import OBS_A, OBS_B, OBS_C, OBS_D, Killed, \
+    SmallCorrelator, findProblems, makeSolution, readTable
 from wmpl.Trajectory.Tests.test_CorrelateChildProtocol import ARRIVALS, makeNetwork
 from wmpl.Trajectory.Tests.test_CorrelateJournal import MCMODE_SIMPLE, addedStation, secondSolution, \
     stopAtEveryStep
@@ -491,10 +491,18 @@ def testSolutionsOfChildNodes(tmp_path, monkeypatch, trialOn, arrivals):
 
 
 
-def testUploadWithoutAStation(tmp_path, monkeypatch, trialOn):
-    """ An uploaded solution keeps the ID of the one which was solved again, also if it does not have all of its
-        observations.
+@pytest.mark.parametrize('stopped', [False, True])
+def testUploadWithoutAStation(tmp_path, monkeypatch, trialOn, stopped):
+    """ An uploaded solution keeps the ID of the one which was solved again, also if it does not have all
+        observations of that one, and if the process stops before the publication is finished.
     """
+
+    def stopProcess(*args, **kwargs):
+        """ Stop the process. """
+
+        raise Killed()
+
+
 
     small, _, action = addedStation(tmp_path, monkeypatch, MCMODE_SIMPLE, OBS_C)
     action()
@@ -506,7 +514,14 @@ def testUploadWithoutAStation(tmp_path, monkeypatch, trialOn):
     claim_path = os.path.join(str(tmp_path), 'upload', traj_name)
     os.makedirs(claim_path)
     savePickle(traj, claim_path, traj.file_name + '_trajectory.pickle')
-    assert small.dh._publishUpload(traj, claim_path, base_id='ID_ABC')
+    if stopped:
+        monkeypatch.setattr(small.dh, 'recordTrialID', stopProcess)
+        with pytest.raises(Killed):
+            small.dh._publishUpload(traj, claim_path, base_id='ID_ABC')
+        assert readTrial(small.db_dir)[0] == first_ids
+        small.start()
+    else:
+        assert small.dh._publishUpload(traj, claim_path, base_id='ID_ABC')
 
     solutions, _ = readTrial(small.db_dir)
     assert [row[0] for row in small.getState()['rows'] if row[1] == 1] == ['ID_CD']
@@ -656,8 +671,15 @@ def testReport(tmp_path):
     published = PublishedSolutions(tmp_path)
     assert "There was no trial" in runReport().stdout
 
-    # One solution from before the trial, a chain, a merge, a split into three parts, and a solution which was not recorded
+    # Add a solution from before the trial, and the first one of the trial with one which replaced it and was
+    #   not recorded
     addSolution(trajdb, 'old', 'YZ')
+    addSolution(trajdb, 'first', 'TU')
+    published.publish('first', 'TU')
+    published.valid_ids.remove('first')
+    addSolution(trajdb, 'missing', 'TUV', removed_ids=['first'])
+
+    # Add a chain, a merge and a split into three parts
     for traj_id, obs, replaced_ids in [('t1', 'AB', []), ('t2', 'ABC', ['t1']), ('m1', 'EF', []), \
         ('m2', 'GH', []), ('m3', 'EFGH', ['m1', 'm2']), ('s1', 'KLMNOP', []), ('s2', 'KL', ['s1']), \
         ('s3', 'MN', []), ('s4', 'OP', [])]:
@@ -665,16 +687,15 @@ def testReport(tmp_path):
         addSolution(trajdb, traj_id, obs, removed_ids=replaced_ids)
         published.valid_ids.difference_update(replaced_ids)
         published.publish(traj_id, obs, replaced_id=(replaced_ids + [None])[0])
-    addSolution(trajdb, 'missing', 'QR')
     trajdb.closeTrajDatabase()
 
     result = runReport()
     assert result.returncode == 0
     lines = result.stdout.splitlines()
     counts = dict((line[11:].split(',')[0], int(line[:10])) for line in lines if line[:10].strip().isdigit())
-    assert counts == {'solutions with a permanent ID': 9, 'permanent IDs': 5, \
+    assert counts == {'solutions with a permanent ID': 10, 'permanent IDs': 6, \
         'permanent IDs whose meteor had several IDs until now': 3, 'merged permanent IDs': 1, \
-        'split permanent IDs': 2, 'solutions to look at': 2, 'permanent IDs without a valid solution': 0, \
+        'split permanent IDs': 2, 'solutions to look at': 2, 'permanent IDs without a valid solution': 1, \
         'permanent IDs lost when their solution was replaced': 0, \
         'permanent IDs shared by several valid solutions': 0, \
         'valid solutions since the trial began without a permanent ID': 1, \

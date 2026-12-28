@@ -4041,7 +4041,17 @@ class RMSDataHandle(object):
             self.addTrajectory(traj)
         if old_traj is not None:
             self.linkReplacedID(old_traj, traj)
-        self.recordTrialID(traj, replaced_traj=old_traj)
+
+        # Record the permanent ID, also with the solutions which were removed before an uploaded one was added
+        trial_trajs = [TrajectoryReduced(None, json_dict=json_dict) \
+            for json_dict in entry.get('trial_trajs', [])]
+        base_trajs = [trial_traj for trial_traj in trial_trajs if trial_traj.traj_id == entry['base_id']]
+        for replaced_traj in base_trajs + [old_traj]:
+            self.recordTrialID(traj, replaced_traj=replaced_traj)
+        for trial_traj in trial_trajs:
+            if trial_traj not in base_trajs:
+                self.recordTrialID(traj, removed_traj=trial_traj)
+
         if self.trajectory_db.getTrajStatus(traj.traj_id, traj_version=entry['traj_version']) == 1:
 
             # The input of an uploaded solution is given out after all uploads were imported, as one of them
@@ -5015,6 +5025,10 @@ class RMSDataHandle(object):
         entry = self.publication[1]
         entry['obs_ids'] = obs_ids
         entry['uploaded'] = True
+        if getattr(self, 'trial_ids', False):
+            entry['base_id'] = base_id
+            entry['trial_trajs'] = [{'traj_id': old_traj.traj_id, 'obs_ids': old_traj.obs_ids, \
+                'ign_obs_ids': old_traj.ign_obs_ids} for old_traj in other_trajs]
 
         try:
             # Remove nothing before the new solution is there
@@ -5040,8 +5054,6 @@ class RMSDataHandle(object):
         if published:
             for old_traj in other_trajs:
                 self.linkReplacedID(old_traj, traj)
-                self.recordTrialID(traj, **{'replaced_traj' if (old_traj.traj_id == base_id) \
-                    else 'removed_traj': old_traj})
 
         return published
 

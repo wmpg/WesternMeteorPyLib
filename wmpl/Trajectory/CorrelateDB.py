@@ -3783,10 +3783,10 @@ class TrajectoryIDDatabase(object):
         solutions = dict((rw[0], rw[1:]) for rw in self.dbhandle.execute( \
             'select traj_id, perm_id, adopted, note, date from trial_solutions'))
 
-        # The solutions which were saved after the first one of the trial need a permanent ID
-        trial_beg = next((i for i, traj_id in enumerate(valid_ids) if (traj_id in solutions) \
-            and (not solutions[traj_id][1])), len(valid_ids))
-        missing_ids = [traj_id for traj_id in valid_ids[trial_beg:] if traj_id not in solutions]
+        # The solutions which were saved after the first one of the trial, which can be removed, need an ID
+        trial_beg = next((i for i, rw in enumerate(rws) if (rw[0] in solutions) \
+            and (not solutions[rw[0]][1])), len(rws))
+        missing_ids = [rw[0] for rw in rws[trial_beg:] if rw[1] and (rw[0] not in solutions)]
         cases = [("", "{:s} has no permanent ID".format(traj_id)) for traj_id in missing_ids]
 
         # Find the permanent IDs with several valid solutions
@@ -3831,7 +3831,7 @@ class TrajectoryIDDatabase(object):
             ("permanent IDs shared by several valid solutions, should be 0", len(shared)), \
             ("valid solutions since the trial began without a permanent ID, should be 0", len(missing_ids)), \
             ("valid solutions from before the trial without a permanent ID", \
-                sum(traj_id not in solutions for traj_id in valid_ids[:trial_beg]))]
+                sum(bool(rw[1]) and (rw[0] not in solutions) for rw in rws[:trial_beg]))]
 
         return counts, cases
 
