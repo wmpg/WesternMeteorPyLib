@@ -17,10 +17,10 @@ import scipy.optimize
 from wmpl.Formats.ECSV import ecsvFragments, loadECSVs
 from wmpl.Trajectory.FlareHeights import projectPoints, runTimeOffsets, timeReferenceStations, \
     timeReferenceStr
-from wmpl.Trajectory.FragmentTrajectories import FRAGMENT_MIN_CONVERGENCE, FRAGMENT_OFF_PATH_LIMIT, \
-    addToReport, convergenceAngle, fragmentFlightReport, fragmentFlights, mainDragFit, offMainPath, \
-    originalPicksTrajectory, projectionMismatch, saveWithOriginalPicks
-from wmpl.Utils.Math import vectNorm
+from wmpl.Trajectory.FragmentTrajectories import FRAGMENT_END_WINDOW, FRAGMENT_MIN_CONVERGENCE, \
+    FRAGMENT_OFF_PATH_LIMIT, addToReport, convergenceAngle, fragmentFlightReport, fragmentFlights, \
+    mainDragFit, offMainPath, originalPicksTrajectory, projectionMismatch, saveWithOriginalPicks
+from wmpl.Utils.Math import valuesAtEnds, vectNorm
 from wmpl.Utils.TrajConversions import jd2Date
 
 
@@ -85,14 +85,9 @@ def oneStationSolution(traj, meteor, input_meteors, drag_fit, time_diffs=None, *
     off_poly = np.polyfit(t, off, 1)
     off_residuals = off - np.polyval(off_poly, t)
 
-    # Fit the distance ahead of the main fragment, with a cubic as its lag grows faster than a parabola
+    # Distance ahead of the main fragment, over the noise of the points at its ends
     ahead = np.dot(eci - main_eci, direction)
-    ahead_first = ahead_last = np.nan
-    known = np.isfinite(ahead)
-    if np.any(known):
-        ahead_poly = np.polyfit(t[known], ahead[known], min(3, len(np.unique(t[known])) - 1))
-        ahead_first = np.polyval(ahead_poly, t[0]) if known[0] else np.nan
-        ahead_last = np.polyval(ahead_poly, t[-1]) if known[-1] else np.nan
+    ahead_first, ahead_last = valuesAtEnds(t, ahead, FRAGMENT_END_WINDOW)
 
     # Take how long it was seen outside the main fragment
     used_jd = np.concatenate([obs.JD_data[obs.ignore_list == 0] + (time_diffs or {}).get( \

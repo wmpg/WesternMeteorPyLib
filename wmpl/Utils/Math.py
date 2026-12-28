@@ -1556,6 +1556,41 @@ def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
 
 
 
+def valuesAtEnds(t, values, window):
+    """ Compute the values of a quantity at its first and last time over the noise of its points, from a
+        parabola fitted to the points close to each of them.
+
+    Arguments:
+        t: [ndarray] Times of the points, sorted.
+        values: [ndarray] Values of the points, NaN if they are not known.
+        window: [float] Time from each end within which the points are fitted. If they are at fewer than 10
+            distinct times, those of the 10 closest ones are taken.
+
+    Return:
+        (first, last): [tuple] Values at the first and the last time, NaN if the one there is not known.
+    """
+
+    known = np.isfinite(values)
+
+    ends = []
+    for i in (0, -1):
+
+        if not known[i]:
+            ends.append(np.nan)
+            continue
+
+        # Take the known points close to the end
+        distance = np.abs(t - t[i])
+        near = known & (distance <= max(window, np.unique(distance[known])[:10][-1]))
+
+        # The constant term of the parabola is its value at the end
+        degree = min(2, len(np.unique(t[near])) - 1)
+        ends.append(np.polyfit(t[near] - t[i], values[near], degree)[-1])
+
+    return ends[0], ends[1]
+
+
+
 def scaleByNoise(values, noise, noise_rel):
     """ Convert the values to a scale on which their noise is 1 everywhere, if it has a constant part and a
         part which is relative to the value.

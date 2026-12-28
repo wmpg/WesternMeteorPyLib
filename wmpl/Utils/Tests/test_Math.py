@@ -11,7 +11,8 @@ import scipy.stats
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
     isGraphConnected, weightedMedian, weightedQuantiles, integratedAutocorrTime, hermiteInterpolate, \
-    percentileSigma, boundaryDistance, circularInterval, jackknifeInterval, boundedLeastSquaresStep
+    percentileSigma, boundaryDistance, circularInterval, jackknifeInterval, boundedLeastSquaresStep, \
+    valuesAtEnds
 
 
 
@@ -324,6 +325,33 @@ def testBoundedLeastSquaresStep():
 
 
 
+def testValuesAtTheEndsOfAFastGrowingQuantity():
+    """ Check that the values of a quantity which grows exponentially are recovered at both ends from noisy
+        points, that values which are not known are left out, and that few points are enough.
+    """
+
+    rng = np.random.RandomState(1)
+    t = np.arange(0, 3.0, 0.04)
+    truth = -500.0*(np.exp(t) - 1 - t)
+
+    # The scatter of the noise at the ends is 0.7 of that of one point
+    errors = [np.array(valuesAtEnds(t, truth + rng.normal(0, 20.0, len(t)), 0.5)) - truth[[0, -1]] \
+        for _ in range(200)]
+    assert np.all(np.abs(np.mean(errors, axis=0)) < 10.0)
+    assert np.all(np.std(errors, axis=0) < 17.0)
+
+    # The last value is not known, and the ones before it do not change the first
+    values = truth.copy()
+    values[-3:] = np.nan
+    first, last = valuesAtEnds(t, values, 0.5)
+    assert np.isclose(first, truth[0], atol=10.0) and np.isnan(last)
+
+    # Two points on each of two frames
+    assert np.allclose(valuesAtEnds(np.array([0.0, 0.0, 0.1, 0.1]), np.array([1.0, 3.0, 5.0, 7.0]), 0.5), \
+        [2.0, 6.0])
+
+
+
 if __name__ == "__main__":
 
     # Run all tests
@@ -331,7 +359,8 @@ if __name__ == "__main__":
         testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
         testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
         testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc, \
-        testJackknifeIntervalOfTheMeanIsTheStudentInterval, testBoundedLeastSquaresStep]
+        testJackknifeIntervalOfTheMeanIsTheStudentInterval, testBoundedLeastSquaresStep, \
+        testValuesAtTheEndsOfAFastGrowingQuantity]
 
     for test in test_list:
         test()
