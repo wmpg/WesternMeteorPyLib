@@ -18,7 +18,7 @@ from wmpl.Formats.GenericFunctions import pointsToUse, prepareObservations, solv
 from wmpl.Trajectory.StationSystematics import stationSystematicErrors, systematicErrorSize
 from wmpl.Utils.DragFit import BULK_DENSITY, DragFit
 from wmpl.Utils.FragmentFlight import FRAGMENT_K_MAX, FRAGMENT_K_MIN, FragmentFlight
-from wmpl.Utils.Math import angleBetweenSphericalCoords, vectMag, vectNorm
+from wmpl.Utils.Math import angleBetweenSphericalCoords, valuesAtEnds, vectMag, vectNorm
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajectoryKML import trajectoryToKML
@@ -41,6 +41,10 @@ FRAGMENT_OFF_PATH_SIGMA = 3.0
 #   offsets of the main trajectory (m). In fireballs simulated with MetSim 0.2-0.3 % of the fragments of the
 #   main one were further, and 56-70 % of those whose stations measured different fragments
 FRAGMENT_TIMING_LIMIT = 1000.0
+
+# Time from the first and the last point of a fragment within which its points give how far ahead of the main
+#   one it is there (s)
+FRAGMENT_END_WINDOW = 0.5
 
 # Chi-square per point beyond which a fragment does not fly as released from the main one
 FRAGMENT_FLIGHT_CHI2_LIMIT = 4.0
@@ -688,16 +692,7 @@ def distanceAhead(traj, frag_traj, drag_fit):
     main_eci = drag_fit.eciAtLength(drag_fit.lengthAtTime(frag_t))
     ahead = np.dot(frag_eci - main_eci, -vectNorm(traj.radiant_eci_mini))
 
-    known = np.isfinite(ahead)
-    if not np.any(known):
-        return np.nan, np.nan
-
-    # Fit the differences over the noise of the individual points, with a cubic as the lag of a fragment
-    #   grows faster than a parabola
-    degree = min(3, len(np.unique(frag_t[known])) - 1)
-    ahead_first, ahead_last = np.polyval(np.polyfit(frag_t[known], ahead[known], degree), frag_t[[0, -1]])
-
-    return ahead_first if known[0] else np.nan, ahead_last if known[-1] else np.nan
+    return valuesAtEnds(frag_t, ahead, FRAGMENT_END_WINDOW)
 
 
 

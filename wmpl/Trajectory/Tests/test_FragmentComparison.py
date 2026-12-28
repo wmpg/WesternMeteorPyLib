@@ -180,7 +180,7 @@ def testAFragmentStoppedByTheAirIsReportedWhereItIs():
 
     truth = np.dot(eci - meteor.eciAtTime(times), -flight.traj.radiant_eci_mini)
     assert truth[-1] < -4500.0
-    assert np.allclose(ahead, truth[[0, -1]], rtol=0, atol=100.0)
+    assert np.allclose(ahead, truth[[0, -1]], rtol=0, atol=20.0)
 
 
 
