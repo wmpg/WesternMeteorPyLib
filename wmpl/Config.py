@@ -227,10 +227,10 @@ class ConfigStruct(object):
         self.jenniskens_shower_table_npy = os.path.join(abs_path, 'share', 'ShowerLookUpTable.npy')
 
         # GMN shower table
-        self.gmn_shower_table_file = os.path.join(abs_path, 'share', 'gmn_shower_table_20261223.txt')
+        self.gmn_shower_table_file = os.path.join(abs_path, 'share', 'gmn_shower_table_20261228.txt')
 
         # GMN shower table in numpy format, for faster loading
-        self.gmn_shower_table_npy = os.path.join(abs_path, 'share', 'gmn_shower_table_20261223.npy')
+        self.gmn_shower_table_npy = os.path.join(abs_path, 'share', 'gmn_shower_table_20261228.npy')
 
         # IAU shower table
         self.iau_shower_table_file = os.path.join(abs_path, 'share', 'streamfulldata.csv')
