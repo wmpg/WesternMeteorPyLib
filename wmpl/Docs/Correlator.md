@@ -866,8 +866,8 @@ The rules are:
 - A solution which replaces another one keeps its ID, whatever stations were added or rejected.
 - It also gets the ID of another solution which is not valid any more, if it uses the first observation of
   that ID, or has more than half of its observations (used or rejected).
-- If there are several such IDs, the one with the earliest first observation stays. The other ones are merged
-  into it.
+- If there are several such IDs, the one with the earliest first observation stays. If two of them have the same
+  first observation, the older one stays. The other ones are merged into it.
 - If there is none, a new ID is made from the time and a hash of the earliest observation, also if the solver
   rejected it. If some observations had an ID before, the new one is recorded as split from it.
 - An ID never goes to a solution while another valid one has it. If the clean-up removes a duplicate or an
@@ -944,7 +944,7 @@ December 2026 begins with:
 | `permanent IDs whose meteor had several IDs until now` | The meteors for which the permanent ID stayed the same while the ID in use changed |
 | `merged permanent IDs` | IDs which were given up for an earlier one, as two solutions became one |
 | `split permanent IDs` | New IDs of solutions with observations which had another ID before |
-| `solutions to look at` | Solutions with observations of another ID which is still valid, or which got an ID without using its first observation |
+| `solutions to look at` | Solutions with observations of another ID which is still valid, which got an ID without using its first observation, or which use none of the observations of the solution they replaced |
 | `permanent IDs without a valid solution` | The solution was removed and not solved again, as for the IDs in use |
 | `permanent IDs lost when their solution was replaced` | The solution was removed in favour of another one, which has too few of its observations to get the ID. Check whether it is the same meteor |
 | `shared by several valid solutions` | Two meteors with one ID, which is an error in the rules |
@@ -952,8 +952,8 @@ December 2026 begins with:
 | `valid solutions from before the trial` | They get a permanent ID when they are solved again |
 
 All cases behind these lines are listed below the counts, except the solutions from before the trial and the
-first and third line. To check a case, look up the stations and the times of its solutions. Two meteors a few seconds apart, or two detections
-of one station, should have two permanent IDs, and the same meteor only one:
+first and third line. To check a case, look up the stations and the times of its solutions. Two meteors a few
+seconds apart, or two detections of one station, should have two permanent IDs, and the same meteor only one:
 
 ``` bash
 sqlite3 /home/user/traj_db/trajectory_ids.db "select t.traj_id, t.perm_id, o.obs_id, o.ignored \

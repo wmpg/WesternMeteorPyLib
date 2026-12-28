@@ -3514,9 +3514,10 @@ class TrajectoryIDDatabase(object):
 
             The solution keeps the ID of the one which it replaces. It also takes the ID of another solution
             with its observations if that one is not valid any more, and if it uses the first observation of
-            the ID or has more than half of them. The earliest of these IDs stays, and the others are merged
-            into it. If there is none, the ID is made from the earliest observation. The result is the same if
-            this is called again for the same solution.
+            the ID or has more than half of them. The ID with the earliest first observation stays, or the
+            older one if two IDs have the same, and the others are merged into it. If there is none, the ID is
+            made from the earliest observation. The result is the same if this is called again for the same
+            solution.
 
         Arguments:
             solution: [tuple] Trajectory ID, used observations and rejected observations of the solution.
@@ -3555,8 +3556,8 @@ class TrajectoryIDDatabase(object):
     def _createTrialTables(self):
         """ Create the tables of the trial of the permanent IDs, without committing them. """
 
-        # The permanent IDs, and the present ID of every solution with its permanent one. The adopted column
-        #   is 1 for the solutions from before the trial, and note tells why a solution has to be looked at
+        # The permanent IDs, and the present ID of every solution with its permanent one, 1 in the adopted
+        #   column if it is from before the trial, and why it has to be looked at in the note
         self.dbhandle.execute('CREATE TABLE IF NOT EXISTS trial_ids(' \
             'perm_id VARCHAR PRIMARY KEY, first_obs_id VARCHAR) WITHOUT ROWID')
         self.dbhandle.execute('CREATE TABLE IF NOT EXISTS trial_solutions(' \
@@ -3602,8 +3603,8 @@ class TrajectoryIDDatabase(object):
         Keyword arguments:
             replaced: [tuple] Solution which it replaces, see assignPermanentID(). None by default.
             removed: [tuple] Duplicate which is removed. None by default.
-            adopted: [bool] Take the trajectory ID as the permanent one if a new one is needed. False by
-                default.
+            adopted: [bool] Make the trajectory ID a permanent one, for a solution which was published before
+                the trial began. False by default.
 
         Return:
             perm_id: [str] Permanent ID.
@@ -3616,18 +3617,28 @@ class TrajectoryIDDatabase(object):
             if one_solution is not None]
 
         # Find the permanent IDs of the solutions and of the observations
-        found_ids = set([kept_perm_id, replaced_perm_id, removed_perm_id])
+        own_perm_id = self._addTrialID(obs_ids, traj_id) if adopted else kept_perm_id
+        found_ids = set([own_perm_id, replaced_perm_id, removed_perm_id])
         for obs_id in obs_ids:
             found_ids.update(self.dbhandle.execute('select perm_id from trial_observations where obs_id=?', \
                 (obs_id,)).fetchone() or ())
 
-        # Find which of them the solution takes, with the time of their first observation
+        # Find which of them the solution takes
         taken_ids, other_ids, notes = [], [], []
+        replaced_obs_ids = self._sortObservations((None, replaced[1], None)) if replaced else []
+        if replaced_obs_ids and (not set(replaced_obs_ids).intersection(solution[1] or [])):
+            notes.append("uses no observation which {:s} used".format(replaced[0]))
         for found_id in sorted(found_ids - set([None])):
 
             first_obs_id = self.dbhandle.execute('select first_obs_id from trial_ids where perm_id=?', \
                 (found_id,)).fetchone()[0]
             first_time = first_obs_id.split('_')[1].replace('-', "") if first_obs_id else found_id
+
+            # Of two IDs with the same first observation, the one from before the trial or the older one stays
+            has_adopted, first_row = self.dbhandle.execute('select ifnull(max(adopted), ?), ' \
+                'ifnull(min(rowid), 0) from trial_solutions where perm_id=?', \
+                (int(adopted), found_id)).fetchone()
+            order = (first_time, 1 - has_adopted, first_row, found_id)
 
             # The observations of a duplicate can be recorded for the solution which is kept already
             known_obs_ids = set(rw[0] for rw in self.dbhandle.execute( \
@@ -3643,10 +3654,10 @@ class TrajectoryIDDatabase(object):
             if valid_ids:
                 other_ids.append(found_id)
                 notes.append("{:s}, which is still valid as {:s}".format(note, valid_ids[0]))
-            elif (found_id in (kept_perm_id, replaced_perm_id)) or (first_obs_id in (solution[1] or [])):
-                taken_ids.append((first_time, found_id))
+            elif (found_id in (own_perm_id, replaced_perm_id)) or (first_obs_id in (solution[1] or [])):
+                taken_ids.append(order)
             elif 2*n_shared > len(known_obs_ids):
-                taken_ids.append((first_time, found_id))
+                taken_ids.append(order)
                 notes.append("{:s}, but does not use the first one".format(note))
             else:
                 other_ids.append(found_id)
@@ -3655,12 +3666,13 @@ class TrajectoryIDDatabase(object):
         date = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
         changes = []
         if taken_ids:
-            perm_id = min(taken_ids)[1]
-            for _, merged_id in sorted(taken_ids)[1:]:
+            taken_ids = [order[-1] for order in sorted(taken_ids)]
+            perm_id = taken_ids[0]
+            for merged_id in taken_ids[1:]:
                 self._mergeTrialID(merged_id, perm_id, date)
                 changes.append("merged with {:s}".format(merged_id))
         else:
-            perm_id = self._addTrialID(obs_ids, traj_id if (adopted or (not obs_ids)) else None)
+            perm_id = self._addTrialID(obs_ids, None if obs_ids else traj_id)
             for other_id in other_ids:
                 self.dbhandle.execute('insert into trial_links values (?, ?, ?, ?)', \
                     (other_id, perm_id, 'split', date))
@@ -3812,7 +3824,7 @@ class TrajectoryIDDatabase(object):
             ("permanent IDs whose meteor had several IDs until now", \
                 sum(n > 1 for n in n_solutions.values())), \
             ("merged permanent IDs", sum(link[0] == 'merged' for link in links)), \
-            ("split permanent IDs", len(set(link[2] for link in links if link[0] == 'split'))), \
+            ("split permanent IDs", len(set(link[3] for link in links if link[0] == 'split'))), \
             ("solutions to look at", len(noted)), \
             ("permanent IDs without a valid solution", len(unused)), \
             ("permanent IDs lost when their solution was replaced", len(set(rw[2] for rw in lost))), \

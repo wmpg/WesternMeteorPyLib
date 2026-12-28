@@ -20,6 +20,7 @@ from wmpl.Trajectory.Tests.test_CorrelateChildProtocol import ARRIVALS, makeNetw
 from wmpl.Trajectory.Tests.test_CorrelateJournal import MCMODE_SIMPLE, addedStation, secondSolution, \
     stopAtEveryStep
 from wmpl.Trajectory.Tests.test_TrajectoryIDs import addSolution
+from wmpl.Utils.Pickling import savePickle
 
 
 # Query which lists the tables of the trial
@@ -238,9 +239,10 @@ def testDuplicateIsRemoved(published):
     published.publish('t1', 'AB')
     assert published.publish('t2', 'ABC') == (makeTrialID('A', n_taken=1), [])
     assert published.read('trial_links') == [(makeTrialID('A'), makeTrialID('A', n_taken=1), 'split')]
-    perm_ids = sorted([makeTrialID('A'), makeTrialID('A', n_taken=1)])
-    assert published.removeDuplicate('t2', 't1') == (perm_ids[0], perm_ids[1:])
-    assert published.read('trial_links') == [(perm_ids[1], perm_ids[0], 'merged')]
+
+    # Both IDs have the same first observation, so the older one stays
+    assert published.removeDuplicate('t2', 't1') == (makeTrialID('A'), [makeTrialID('A', n_taken=1)])
+    assert published.read('trial_links') == [(makeTrialID('A', n_taken=1), makeTrialID('A'), 'merged')]
 
     # Only one of three observations is of the kept solution
     published.publish('t3', 'KLM')
@@ -254,6 +256,18 @@ def testDuplicateIsRemoved(published):
     published.publish('t6', 'QRS')
     assert published.publish('t7', 'RSTU') == (makeTrialID('R'), [])
     assert published.removeDuplicate('t7', 't6') == (makeTrialID('Q'), [makeTrialID('R')])
+
+
+
+def testOlderIDStays(published):
+    """ The older one of two IDs with the same first observation stays, for any hash of the IDs. """
+
+    for i, name in enumerate('ADGJMPSV'):
+        obs = "".join(chr(ord(name) + j) for j in range(3))
+        old_id, new_id = 'old{:d}'.format(i), 'new{:d}'.format(i)
+        published.publish(old_id, obs[:2])
+        published.publish(new_id, obs)
+        assert published.removeDuplicate(new_id, old_id)[0] == makeTrialID(name)
 
 
 
@@ -372,6 +386,22 @@ def testSolutionsFromBeforeTheTrial(published):
     assert published.publish('t3', 'MN', replaced_id='empty') == ('empty', [])
     assert published.publish('t4', "") == ('t4', [])
 
+    # The clean-up keeps the solution with the earlier first observation, so the ID of the other one is merged
+    for traj_id, obs in [('kept', 'PQR'), ('removed', 'QR')]:
+        published.solutions[traj_id] = (traj_id, [makeTimedObsID(name) for name in obs], [])
+        published.valid_ids.add(traj_id)
+    assert published.removeDuplicate('kept', 'removed') == ('kept', ['removed'])
+
+
+
+def testReplacementWithoutTheOldStations(published):
+    """ A solution which uses no observation of the one it replaces keeps the ID, but has to be looked at. """
+
+    published.publish('t1', 'AB')
+    assert published.publish('t2', 'CD', ign_obs='AB', replaced_id='t1') == (makeTrialID('A'), [])
+    notes = published.id_db.dbhandle.execute('select traj_id, note from trial_solutions').fetchall()
+    assert notes == [('t1', None), ('t2', "uses no observation which t1 used")]
+
 
 
 def testTwoProcessesAtOnce(tmp_path):
@@ -458,6 +488,30 @@ def testSolutionsOfChildNodes(tmp_path, monkeypatch, trialOn, arrivals):
         assert readTable(os.path.join(node.db_dir, 'trajectory_ids.db'), TRIAL_TABLES) == []
     for small in (parent, simple_node, mc_node):
         small.stop()
+
+
+
+def testUploadWithoutAStation(tmp_path, monkeypatch, trialOn):
+    """ An uploaded solution keeps the ID of the one which was solved again, also if it does not have all of its
+        observations.
+    """
+
+    small, _, action = addedStation(tmp_path, monkeypatch, MCMODE_SIMPLE, OBS_C)
+    action()
+    first_ids, _ = readTrial(small.db_dir)
+
+    # Upload a solution with a new station and only one of the three old ones
+    traj = makeSolution([OBS_C, OBS_D])
+    traj_name = os.path.basename(small.dh.generateTrajOutputDirectoryPath(traj))
+    claim_path = os.path.join(str(tmp_path), 'upload', traj_name)
+    os.makedirs(claim_path)
+    savePickle(traj, claim_path, traj.file_name + '_trajectory.pickle')
+    assert small.dh._publishUpload(traj, claim_path, base_id='ID_ABC')
+
+    solutions, _ = readTrial(small.db_dir)
+    assert [row[0] for row in small.getState()['rows'] if row[1] == 1] == ['ID_CD']
+    assert solutions['ID_CD'] == first_ids['ID_ABC']
+    small.stop()
 
 
 
@@ -602,25 +656,25 @@ def testReport(tmp_path):
     published = PublishedSolutions(tmp_path)
     assert "There was no trial" in runReport().stdout
 
-    # One solution from before the trial, a chain, a merge, a split, and a solution which was not recorded
+    # One solution from before the trial, a chain, a merge, a split into three parts, and a solution which was not recorded
     addSolution(trajdb, 'old', 'YZ')
     for traj_id, obs, replaced_ids in [('t1', 'AB', []), ('t2', 'ABC', ['t1']), ('m1', 'EF', []), \
-        ('m2', 'GH', []), ('m3', 'EFGH', ['m1', 'm2']), ('s1', 'KLMN', []), ('s2', 'KL', ['s1']), \
-        ('s3', 'MN', [])]:
+        ('m2', 'GH', []), ('m3', 'EFGH', ['m1', 'm2']), ('s1', 'KLMNOP', []), ('s2', 'KL', ['s1']), \
+        ('s3', 'MN', []), ('s4', 'OP', [])]:
 
         addSolution(trajdb, traj_id, obs, removed_ids=replaced_ids)
         published.valid_ids.difference_update(replaced_ids)
         published.publish(traj_id, obs, replaced_id=(replaced_ids + [None])[0])
-    addSolution(trajdb, 'missing', 'PQ')
+    addSolution(trajdb, 'missing', 'QR')
     trajdb.closeTrajDatabase()
 
     result = runReport()
     assert result.returncode == 0
     lines = result.stdout.splitlines()
     counts = dict((line[11:].split(',')[0], int(line[:10])) for line in lines if line[:10].strip().isdigit())
-    assert counts == {'solutions with a permanent ID': 8, 'permanent IDs': 4, \
+    assert counts == {'solutions with a permanent ID': 9, 'permanent IDs': 5, \
         'permanent IDs whose meteor had several IDs until now': 3, 'merged permanent IDs': 1, \
-        'split permanent IDs': 1, 'solutions to look at': 1, 'permanent IDs without a valid solution': 0, \
+        'split permanent IDs': 2, 'solutions to look at': 2, 'permanent IDs without a valid solution': 0, \
         'permanent IDs lost when their solution was replaced': 0, \
         'permanent IDs shared by several valid solutions': 0, \
         'valid solutions since the trial began without a permanent ID': 1, \
@@ -637,4 +691,4 @@ def testReport(tmp_path):
     published.id_db.closeIDDatabase()
     lines = runReport().stdout.splitlines()
     assert "         1 permanent IDs shared by several valid solutions, should be 0" in lines
-    assert any("{:s} is shared by t2, m3, s2, s3".format(makeTrialID('A')) in line for line in lines)
+    assert any("{:s} is shared by t2, m3, s2, s3, s4".format(makeTrialID('A')) in line for line in lines)

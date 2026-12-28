@@ -1680,14 +1680,14 @@ class RMSDataHandle(object):
                 if not os.path.isfile(rw.traj_file_path):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id))
                     self.retireTrajectory(rw.traj_id, rw.traj_version, (rw.obs_ids or []) \
-                        + (rw.ign_obs_ids or []))
+                        + (rw.ign_obs_ids or []), trial_pair=getTrialPair(rw, rw.traj_id))
                     removed_ids.add(rw.traj_id)
                     traj_df.drop(idx, inplace=True)
                     continue
                 if not os.path.isfile(rw.traj_path_next):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id_next))
                     self.retireTrajectory(rw.traj_id_next, rw.traj_version_next, (rw.obs_ids_next or []) \
-                        + (rw.ign_obs_ids_next or []))
+                        + (rw.ign_obs_ids_next or []), trial_pair=getTrialPair(rw, rw.traj_id_next))
                     removed_ids.add(rw.traj_id_next)
                     traj_df.drop(idx, inplace=True)
                     continue
@@ -4152,6 +4152,11 @@ class RMSDataHandle(object):
         if (not getattr(self, 'trial_ids', False)) or self.isRemoteChild():
             return
 
+        # Helper to tell if a solution is published, which fails if the database cannot be read
+        def isValid(traj_id):
+            return self.trajectory_db.dbhandle.execute('select 1 from trajectories where traj_id=? and ' \
+                'status in (1, 2)', (traj_id,)).fetchone() is not None
+
         try:
             if not os.path.isfile(os.path.join(self.db_dir, ID_DB_NAME)):
                 raise RuntimeError("{} was not found in {}, fill it first".format(ID_DB_NAME, self.db_dir))
@@ -4161,9 +4166,7 @@ class RMSDataHandle(object):
                 solution, replaced, removed = [None if one_traj is None else (one_traj.traj_id, \
                     one_traj.obs_ids, one_traj.ign_obs_ids) \
                     for one_traj in (traj, replaced_traj, removed_traj)]
-                id_db.assignPermanentID(solution, \
-                    lambda traj_id: self.trajectory_db.getTrajStatus(traj_id) in (1, 2), replaced=replaced, \
-                    removed=removed)
+                id_db.assignPermanentID(solution, isValid, replaced=replaced, removed=removed)
             finally:
                 id_db.closeIDDatabase()
 
@@ -5037,6 +5040,8 @@ class RMSDataHandle(object):
         if published:
             for old_traj in other_trajs:
                 self.linkReplacedID(old_traj, traj)
+                self.recordTrialID(traj, **{'replaced_traj' if (old_traj.traj_id == base_id) \
+                    else 'removed_traj': old_traj})
 
         return published
 
