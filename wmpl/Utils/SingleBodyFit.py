@@ -62,6 +62,7 @@ except ImportError:
 
 from wmpl.Utils.AtmosphereDensity import atmDensTable, getAtmDensity_vect
 from wmpl.Utils.DragFit import G_SURFACE
+from wmpl.Utils.Math import correlatedNoise, whitenSeries
 from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, ballisticCoeffMass, groundSpeed, \
     propagateSingleBodyAblation
 from wmpl.Utils.TrajConversions import cartesian2Geo, derotatedRadiantAltAz
@@ -81,10 +82,6 @@ SINGLE_BODY_SIGMA_FACTOR = 2.0
 # Bayesian information criterion above the lowest one at which a number of jumps is excluded, where it is 20
 #   times less probable
 SINGLE_BODY_MAX_DELTA_BIC = 6.0
-
-# Correlated fractions of the variance of the noise and correlation times (s) which are compared
-SINGLE_BODY_NOISE_FRACTIONS = (0.0, 0.25, 0.5, 0.7, 0.85, 0.95)
-SINGLE_BODY_NOISE_TIMES = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
 
 # Speed through the air below which a meteor does not shine (m/s), half of that at which its ablation stops
 SINGLE_BODY_MIN_SPEED = 1500.0
@@ -299,10 +296,8 @@ class SingleBodyFit(object):
 
 
     def _setNoise(self, residuals, derivatives=None):
-        """ Estimate the noise of the lengths from their residuals: the robust scatter of every station, and
-            the fraction of its variance which is correlated and the correlation time, which are taken to be
-            the same for all stations. They have the largest restricted likelihood, as the fitted parameters
-            absorb a part of the correlated noise, which would come out too small and too short.
+        """ Estimate the noise of the lengths of every station from their residuals, a part of which is
+            correlated (see wmpl.Utils.Math.correlatedNoise).
 
         Arguments:
             residuals: [ndarray] Residuals of the lengths (m).
@@ -312,57 +307,11 @@ class SingleBodyFit(object):
                 None by default, if the residuals are not those of this model.
         """
 
-        groups = [np.where(self.stations == i)[0] for i in np.unique(self.stations)]
-        std_list = np.array([1.4826*np.median(np.abs(residuals[ind] - np.median(residuals[ind]))) \
-            for ind in groups])
-
-        # Give the median scatter to the stations with too few points for one, and at least 1 m to all
-        few = np.array([len(ind) < 5 for ind in groups])
-        if np.any(few) and not np.all(few):
-            std_list[few] = np.median(std_list[~few])
-        std_list = np.maximum(std_list, 1.0)
-
-        residuals = np.copy(residuals)
-        for ind, std in zip(groups, std_list):
-            residuals[ind] = np.clip(residuals[ind], -4*std, 4*std)
-
-        # Leave out the parameters with no effect, as the length of a jump with no growth
-        n_dof = len(residuals)
-        if derivatives is not None:
-            derivatives = derivatives[:, np.any(derivatives != 0, axis=0)]
-            n_dof -= derivatives.shape[1]
-
-        best = None
-        for fraction in SINGLE_BODY_NOISE_FRACTIONS:
-            for corr_time in SINGLE_BODY_NOISE_TIMES:
-
-                log_like = 0.0
-                self.whitening = []
-                for ind, std in zip(groups, std_list):
-                    time_diff = np.abs(self.time_data[ind][:, None] - self.time_data[ind][None, :])
-                    chol = np.linalg.cholesky((1 - fraction)*np.eye(len(ind)) \
-                        + fraction*np.exp(-time_diff/corr_time))
-                    log_like -= np.sum(np.log(np.diag(chol)))
-                    self.whitening.append((ind, np.linalg.inv(chol)/std))
-
-                # Leave the part of the residuals which the parameters cannot absorb
-                res_white = self._whiten(residuals)
-                if derivatives is not None:
-                    q, r = np.linalg.qr(self._whiten(derivatives))
-                    res_white = res_white - q.dot(q.T.dot(res_white))
-                    log_like -= np.sum(np.log(np.maximum(np.abs(np.diag(r)), 1e-300)))
-
-                scale = np.sqrt(max(np.sum(res_white**2)/n_dof, 1e-12))
-                log_like -= n_dof*np.log(scale)
-
-                if (best is None) or (log_like > best[0]):
-                    best = (log_like, fraction, corr_time, scale, self.whitening)
-
-        _, self.noise_fraction, self.noise_time, scale, whitening = best
-        self.whitening = [(ind, matrix/scale) for ind, matrix in whitening]
+        std_list, self.noise_fraction, self.noise_time, self.whitening = correlatedNoise(self.time_data, \
+            residuals, self.stations, 1.0, derivatives=derivatives)
 
         # Count the independent points, which would give the means of the stations the same uncertainties
-        self.n_eff = sum([np.sum(matrix.dot(np.full(len(ind), std*scale))**2) \
+        self.n_eff = sum([np.sum(matrix.dot(np.full(len(ind), std))**2) \
             for (ind, matrix), std in zip(self.whitening, std_list)])
 
 
@@ -372,11 +321,7 @@ class SingleBodyFit(object):
             variance.
         """
 
-        res_white = np.empty_like(residuals)
-        for ind, matrix in self.whitening:
-            res_white[ind] = matrix.dot(residuals[ind])
-
-        return res_white
+        return whitenSeries(residuals, self.whitening)
 
 
 

@@ -12,7 +12,7 @@ import scipy.stats
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
     isGraphConnected, weightedMedian, weightedQuantiles, integratedAutocorrTime, hermiteInterpolate, \
     percentileSigma, boundaryDistance, circularInterval, jackknifeInterval, boundedLeastSquaresStep, \
-    valuesAtEnds
+    valuesAtEnds, correlatedNoise, whitenSeries
 
 
 
@@ -200,6 +200,67 @@ def testIntegratedAutocorrTime():
 
 
 
+def testCorrelatedNoiseOfThreeSeries():
+    """ Check the scatter of three series of points, the fraction of their variance which is correlated and
+        its correlation time against those of simulated noise, and that the noise is whitened.
+    """
+
+    rng = np.random.RandomState(4)
+    t = np.tile(np.arange(100)*0.04, 3)
+    series = np.repeat(['A', 'B', 'C'], 100)
+    std_list = np.array([10.0, 20.0, 40.0])
+    std = np.repeat(std_list, 100)
+
+    # Independent points
+    std_white, fraction, _, _ = correlatedNoise(t, std*rng.normal(size=300), series, 1.0)
+    assert fraction == 0
+    assert np.allclose(std_white, std_list, rtol=0.25)
+
+    # Points with 85 % of the variance in a drift over 0.4 s, which is different in every series
+    corr = 0.15*np.eye(300) + 0.85*np.exp(-np.abs(t[:, None] - t[None, :])/0.4) \
+        *(series[:, None] == series[None, :])
+    residuals = std*np.linalg.cholesky(corr).dot(rng.normal(size=300))
+    std_drift, fraction, corr_time, whitening = correlatedNoise(t, residuals, series, 1.0)
+    assert 0.7 <= fraction <= 0.95
+    assert 0.2 <= corr_time <= 0.8
+    assert np.allclose(std_drift, std_list, rtol=0.5)
+
+    # The neighbouring points are independent after they are whitened
+    white = whitenSeries(residuals, whitening)
+    assert np.isclose(np.std(white), 1.0, atol=0.15)
+    assert np.corrcoef(residuals[:-1]/std[:-1], residuals[1:]/std[1:])[0, 1] > 0.6
+    assert abs(np.corrcoef(white[:-1], white[1:])[0, 1]) < 0.15
+
+    # The smallest scatter is used if the points have none, also with more parameters than points
+    std_none, _, _, _ = correlatedNoise(t[:3], np.zeros(3), series[:3], 1.0, derivatives=np.eye(3))
+    assert np.all(np.isfinite(std_none)) and (std_none[0] <= 1.0)
+
+
+
+def testCorrelatedNoiseAbsorbedByAFit():
+    """ A curve fitted to the points follows their drift, so the residuals have less noise and a shorter
+        correlation time. The derivatives of the fit correct for it.
+    """
+
+    rng = np.random.RandomState(1)
+    t = np.arange(100)*0.04
+    series = np.zeros(100)
+    chol = np.linalg.cholesky(0.15*np.eye(100) + 0.85*np.exp(-np.abs(t[:, None] - t[None, :])/0.4))
+    derivatives = np.vander(t - 2.0, 6)
+
+    values = []
+    for _ in range(20):
+        noise = 10.0*chol.dot(rng.normal(size=100))
+        residuals = noise - derivatives.dot(np.linalg.lstsq(derivatives, noise, rcond=None)[0])
+        values.append([correlatedNoise(t, residuals, series, 0.1, derivatives=deriv)[0][0] \
+            for deriv in (None, derivatives)])
+
+    std_residuals, std_corrected = np.median(values, axis=0)
+    assert std_residuals < 8.0
+    assert np.isclose(std_corrected, 10.0, atol=2.0)
+
+
+
 def testJackknifeIntervalOfTheMeanIsTheStudentInterval():
     """ The jackknife interval of the mean of a sample is the Student's t interval of the mean, as the
         jackknife standard error of the mean is the standard error of the sample over sqrt(n).
@@ -360,7 +421,8 @@ if __name__ == "__main__":
         testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
         testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc, \
         testJackknifeIntervalOfTheMeanIsTheStudentInterval, testBoundedLeastSquaresStep, \
-        testValuesAtTheEndsOfAFastGrowingQuantity]
+        testValuesAtTheEndsOfAFastGrowingQuantity, testCorrelatedNoiseOfThreeSeries, \
+        testCorrelatedNoiseAbsorbedByAFit]
 
     for test in test_list:
         test()

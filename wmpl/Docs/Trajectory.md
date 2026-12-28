@@ -78,7 +78,7 @@ python -m wmpl.Formats.ECSV /path/to/event/*.ecsv --fragments
 | `--fragments` | After the main fragment, solve every additional fragment seen from at least 2 stations with the same options (Monte Carlo included), save each one in a `fragment_k` folder of the output directory, and print how it differs from the main one: convergence angle of its stations, radiant, velocities, heights, distance from the main path and how far ahead of the main fragment it is at the same time. |
 | `--fragtimefit` | Estimate the station time offsets for every fragment, instead of reusing those of the main trajectory, which its larger number of points constrains better. Without the timing estimation (`-e`), the fragments take the same fixed offsets as the main fragment. |
 | `--fragnosys` | Leave out of the Monte Carlo uncertainties of the fragments the systematic errors of the stations, which are otherwise included when the main trajectory has 3 stations or more (see below). |
-| `--fragerr POINT STATION` | Errors along the path (m) of every point of the fragments and shared by all points of a station, used to fit their flights from their separation (see below) instead of the estimated ones. |
+| `--fragerr POINT STATION` | Errors along the path (m) of every point of the fragments and shared by all points of a station, used to fit their flights from their separation (see below) instead of the estimated ones, the drift of the picks included. |
 | `--fragsigma SIGMA` | Ablation coefficient of the fragments (s^2/km^2) in their flights from their separation, 0.005 by default. A short track does not give it, so the report says the one assumed. |
 
 Two solutions differ slightly even for identical data, as each goes through its own iterations of the
@@ -178,20 +178,29 @@ also works with stations which hardly converge for the fragment. The fragment le
 with its position and velocity there, from the drag fit of the main trajectory, and flies in 3D with the drag
 against the air rotating with the Earth, gravity and ablation, in the MSIS atmosphere and without wind. The
 heights of separation and the ballistic coefficients are weighted by how well the fragment arrives to where
-every line of sight passes closest to it, along its motion. Every point has its own error, from the scatter of
-the points and the residuals of the station, and all points of a station share another one, from its time
-offset and its mismatch with the main trajectory. A break-up also pushes the fragments sideways, by an unknown
+every line of sight passes closest to it, along its motion. The report gives the medians and the 95 %
+intervals of the height of separation, the ballistic coefficient, the masses at the separation and at the last
+point, for a density of 3500 kg/m^3 and a Gamma*A of 0.78, and the speed at the last point.
+
+The errors of the points are taken from the main fragment. How far its points are from its drag fit shows, for
+every station, a noise which is different in every point, and a slow drift of the picks along the path, e.g.
+as they follow the wake or as the image saturates. The points which are close in time share the drift, so many
+of them do not give a better position than a few. All points of a station share the error of its time offset
+and its mismatch with the main trajectory too. A break-up also pushes the fragments sideways, by an unknown
 velocity (60 m/s, 1 sigma, in each of the two directions across the motion). A station sees it as a distance
-ahead or behind which grows from the separation, so it is part of the errors too. The report gives the medians
-and the 95 % intervals of the height of separation, the ballistic coefficient, the masses at the separation
-and at the last point, for a density of 3500 kg/m^3 and a Gamma*A of 0.78, and the speed at the last point.
+ahead or behind which grows from the separation, so it is part of the errors too. The report gives the errors
+of the points, with the size of the drift and the time over which it changes.
 
 On 240 fragments of a simulated fireball seen by 1 or 2 stations, with a noise of 30 to 120 arcsec, an error
 of the clocks of 7 ms (1 sigma) and sideways speeds between 0 and 150 m/s, the true height of separation and
 the true ballistic coefficient were within the 95 % intervals in 92 % of the cases, and in 96 and 97 % without
-sideways speeds. The intervals do not include the errors of the air density, to which the ballistic
-coefficient is inversely proportional, nor of the ablation coefficient, nor picks which drift along the wake
-of the fragment. If those picks matter, give larger errors with `--fragerr`.
+sideways speeds. On 192 fragments of 24 simulated fireballs seen by 2 or 3 stations, with a noise of 30 arcsec
+and picks which also drift by 60 arcsec along the path over 0.25 s, they were in 92 and 95 % of the cases,
+against 64 and 61 % if the drift is left out of the errors.
+
+The intervals do not include the errors of the air density, to which the ballistic coefficient is inversely
+proportional, nor of the ablation coefficient. The picks of a fragment can drift more than those of the main
+one, e.g. along its wake. If they do, give larger errors with `--fragerr`.
 
 A heavier fragment which separated higher arrives at the same place as a lighter one which separated lower, so
 the height and the mass are correlated, and both are poorly known for a short track. If the height is known,

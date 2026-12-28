@@ -13,7 +13,8 @@ import functools
 import numpy as np
 
 from wmpl.Trajectory.FragmentTrajectories import flareSpans, fragmentFlights, fragmentFlightReport
-from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, T_SEP, observeFragment, separatedFragment, solvedMeteor
+from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, PICK_DRIFT, T_SEP, observeFragment, \
+    separatedFragment, solvedMeteor
 
 
 # Stations which see the fragment, close to each other so they hardly converge
@@ -95,6 +96,24 @@ def testTheReportSaysTheAblationCoefficient():
     left, left_ablated = [fit.summary()['mass_last'][2]/fit.summary()['mass_sep'][2] \
         for fit in (fits[1], fits_ablated[1])]
     assert left_ablated < left
+
+
+
+def testTheReportSaysTheDriftOfThePicks():
+    """ Check that the report gives the errors of the points, with the drift of the picks if the ones of the
+        main body have it.
+    """
+
+    _, _, fits = _flights()
+    assert "Errors of the points" in fragmentFlightReport(fits)
+    assert "of drift over" not in fragmentFlightReport(fits)
+
+    _, flight = solvedMeteor(PICK_DRIFT)
+    fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS, drift=PICK_DRIFT)
+    fits_drift = fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit)
+    drift_std = np.median(fits_drift[1].drift_std)
+    assert "{:.0f} m of drift over {:g} s".format(drift_std, flight.drift_time) \
+        in fragmentFlightReport(fits_drift)
 
 
 
