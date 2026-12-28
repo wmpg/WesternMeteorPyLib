@@ -4,6 +4,8 @@
 
 from __future__ import print_function, division, absolute_import
 
+import collections
+
 
 # Metadata of a station, with STATION replaced by its code
 META = """# %ECSV 0.9
@@ -85,3 +87,27 @@ def writeFragmentECSV(path, station, fragments=True):
         f.write("".join(",".join(row) + "\n" for row in rows))
 
     return str(path)
+
+
+
+def editECSV(path, edit):
+    """ Change the table of an ECSV file.
+
+    Arguments:
+        path: [str] Path of the file.
+        edit: [function] Takes the table, a dictionary with the list of values (as strings) of every column,
+            and changes it in place.
+    """
+
+    with open(path) as f:
+        lines = f.read().splitlines()
+
+    n_meta = len([line for line in lines if line.startswith('#')])
+    rows = [line.split(',') for line in lines[n_meta:]]
+    table = collections.OrderedDict((values[0], list(values[1:])) for values in zip(*rows))
+
+    edit(table)
+
+    rows = zip(*[[name] + values for name, values in table.items()])
+    with open(path, 'w') as f:
+        f.write("\n".join(lines[:n_meta] + [",".join(row) for row in rows]) + "\n")

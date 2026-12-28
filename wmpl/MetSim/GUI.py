@@ -28,6 +28,7 @@ from PyQt5.uic import loadUi
 
 from wmpl.Formats.Met import loadMet
 from wmpl.Formats.ECSV import loadECSVs
+from wmpl.Formats.GenericFunctions import pointsToUse
 from wmpl.MetSim.FitWindow import FitWindow, HistoryWindow
 from wmpl.MetSim.GUITools import MatplotlibPopupWindow, printSlotError
 from wmpl.MetSim.MetSimErosion import runSimulation, Constants, zenithAngleAtSimulationBegin, \
@@ -328,6 +329,9 @@ class ECSVObservations(object):
         self.lag_data = {}
         self.abs_mag_data = {}
 
+        # True for the points whose lengths are used, the others only give their magnitudes
+        self.used_data = {}
+
         # Compute the lag and the magnitude using the given observations
         if self.ecsv_data is not None:
 
@@ -405,6 +409,7 @@ class ECSVObservations(object):
                 self.time_data[site] = time_data
                 self.height_data[site] = np.array(height_data)
                 self.abs_mag_data[site] = np.array(abs_mag_data)
+                self.used_data[site] = pointsToUse(meteor)
 
 
 

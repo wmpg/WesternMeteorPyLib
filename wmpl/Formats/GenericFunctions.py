@@ -35,6 +35,8 @@ class MeteorObservation(object):
         Attributes:
             radec_per_point: [bool] True when each R.A./Dec. was computed at its own point's time, as RMS
                 does, rather than all at jdt_ref, as CAMS does. False by default.
+            ignore_list: [ndarray] 1 for the points which are not used in the trajectory and only give their
+                magnitudes, 0 for the others.
 
     """
     def __init__(self, jdt_ref, station_id, latitude, longitude, height, fps, ff_name=None):
@@ -58,12 +60,13 @@ class MeteorObservation(object):
         self.dec_data = []
         self.mag_data = []
         self.abs_mag_data = []
+        self.ignore_list = []
 
         self.radec_per_point = False
 
 
 
-    def addPoint(self, frame_n, x, y, azim, elev, ra, dec, mag):
+    def addPoint(self, frame_n, x, y, azim, elev, ra, dec, mag, ignore=False):
         """ Adds the measurement point to the meteor.
 
         Arguments:
@@ -75,6 +78,9 @@ class MeteorObservation(object):
             ra: [float] Right ascension, J2000 in degrees.
             dec: [float] Declination, J2000 in degrees.
             mag: [float] Visual magnitude.
+
+        Keyword arguments:
+            ignore: [bool] Do not use the point in the trajectory, only its magnitude. False by default.
 
         """
 
@@ -94,6 +100,7 @@ class MeteorObservation(object):
         self.ra_data.append(np.radians(ra))
         self.dec_data.append(np.radians(dec))
         self.mag_data.append(mag)
+        self.ignore_list.append(int(ignore))
 
 
 
@@ -109,11 +116,14 @@ class MeteorObservation(object):
         self.ra_data = np.array(self.ra_data)
         self.dec_data = np.array(self.dec_data)
         self.mag_data = np.array(self.mag_data)
+        self.ignore_list = np.array(self.ignore_list, dtype=np.uint8)
 
         # Sort by frame
         temp_arr = np.c_[self.frames, self.time_data, self.x_data, self.y_data, self.azim_data, \
         self.elev_data, self.ra_data, self.dec_data, self.mag_data]
-        temp_arr = temp_arr[np.argsort(temp_arr[:, 0])]
+        frame_order = np.argsort(temp_arr[:, 0])
+        temp_arr = temp_arr[frame_order]
+        self.ignore_list = self.ignore_list[frame_order]
         self.frames, self.time_data, self.x_data, self.y_data, self.azim_data, self.elev_data, self.ra_data, \
             self.dec_data, self.mag_data = temp_arr.T
 
@@ -146,6 +156,24 @@ class MeteorObservation(object):
 
 
         return out_str
+
+
+
+def pointsToUse(meteor):
+    """ Find the points of an observation which are used in the trajectory.
+
+    Arguments:
+        meteor: [MeteorObservation object] Observation, also one without an ignore_list.
+
+    Return:
+        [ndarray] True for the points which are used, False for those which only give their magnitudes.
+    """
+
+    ignore_list = getattr(meteor, 'ignore_list', None)
+    if ignore_list is None:
+        return np.ones(len(meteor.time_data), dtype=bool)
+
+    return np.array(ignore_list) == 0
 
 
 
@@ -275,6 +303,9 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
         else:
             velmodel = 0
 
+        # Leave out the stations which only give their light curves
+        meteor_list = [meteor for meteor in meteor_list if np.any(pointsToUse(meteor))]
+
         traj = GuralTrajectory(len(meteor_list), jdt_ref, velmodel=velmodel, meastype=1, verbose=1, 
             output_dir=output_dir)
 
@@ -285,6 +316,8 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
 
     # Add meteor observations to the solver
     for meteor in meteor_list:
+
+        used = pointsToUse(meteor)
 
         if solver == 'original':
 
@@ -298,7 +331,8 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
 
             traj.infillTrajectory(meteor.ra_data, meteor.dec_data, meteor.time_data, meteor.latitude, 
                 meteor.longitude, meteor.height, station_id=meteor.station_id, \
-                magnitudes=meteor.mag_data, comment=comment, radec_jd=radec_jd)
+                ignore_list=(~used).astype(np.uint8), magnitudes=meteor.mag_data, comment=comment, \
+                radec_jd=radec_jd)
 
             # Take the refraction scale the file gives, if any (see Trajectory.meteor_refraction)
             traj.observations[-1].refraction_scale = getattr(meteor, 'refraction_scale', None)
@@ -321,7 +355,8 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
             if not config.legacy_j2000_precession_only:
                 ra_data = (ra_data - calcEquationOfEquinoxes(jdt_ref))%(2*np.pi)
 
-            traj.infillTrajectory(ra_data, dec_data, meteor.time_data, meteor.latitude, \
+            # Leave out the points which are not used, as the Gural solver cannot ignore them
+            traj.infillTrajectory(ra_data[used], dec_data[used], meteor.time_data[used], meteor.latitude, \
                 meteor.longitude, meteor.height)
 
 
@@ -350,6 +385,9 @@ def writeMiligInputFileMeteorObservation(jdt_ref, meteor_list, file_path, conver
         None
     """
     
+    # Leave out the stations which only give their light curves
+    meteor_list = [meteor for meteor in meteor_list if np.any(pointsToUse(meteor))]
+
     # Take the first station's longitude for the GST calculation
     lon = meteor_list[0].longitude
 
@@ -385,7 +423,8 @@ def writeMiligInputFileMeteorObservation(jdt_ref, meteor_list, file_path, conver
                 )
 
             # Go through every point in the meteor
-            for i, (azim, elev, t) in enumerate(zip(meteor.azim_data, meteor.elev_data, meteor.time_data)):
+            for i, (azim, elev, t, used) in enumerate(zip(meteor.azim_data, meteor.elev_data, \
+                meteor.time_data, pointsToUse(meteor))):
 
                 # Compute the zenith angle from the elevation angle
                 zangle = np.pi/2 - elev
@@ -405,7 +444,7 @@ def writeMiligInputFileMeteorObservation(jdt_ref, meteor_list, file_path, conver
                 else:
                     time_format = "{:8.6f}"
                 f.write(("{:9.5f}{:8.5f}{:3d}{:3d}" + time_format + "\n").format(np.degrees(azim), \
-                    np.degrees(zangle), last_pick, 0, t))
+                    np.degrees(zangle), last_pick, int(not used), t))
 
         # Flag indicating that the meteor data ends here
         f.write('-1\n')
