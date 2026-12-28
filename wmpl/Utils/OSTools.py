@@ -9,6 +9,7 @@ import gzip
 import html
 import logging
 import logging.handlers
+import multiprocessing
 import os
 import pathlib
 import signal
@@ -711,6 +712,23 @@ def exitWorkerOnSignal(sig, main_pid):
 
     # Exit in case the signal was blocked
     os._exit(1)
+
+
+
+def exitProcess():
+    """ Exit at once from a signal handler, together with all worker processes. sys.exit() only raises an
+        exception there, which is lost if the signal comes while a process is started, and a pool whose
+        workers were stopped by the same signal can wait for them forever.
+    """
+
+    for worker in multiprocessing.active_children():
+        worker.terminate()
+
+    # Write what is still in the buffers, as the normal clean-up at the exit does not run
+    logging.shutdown()
+    sys.stdout.flush()
+
+    os._exit(0)
 
 
 

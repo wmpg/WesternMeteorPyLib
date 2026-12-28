@@ -1,6 +1,7 @@
 from __future__ import print_function
 
 import multiprocessing
+import signal
 
 from contextlib import closing
 
@@ -51,8 +52,10 @@ def parallelComputeGenerator(generator, workerFunc, resultsCheckFunc, req_num, n
         max_runs = 10*req_num
 
 
-    # Init the pool
-    with multiprocessing.Pool(processes=n_proc) as pool:
+    # Init the pool, whose workers ignore CTRL-C because the main process stops them. If they stopped
+    #   themselves, the main process could wait for their results forever
+    with multiprocessing.Pool(processes=n_proc, initializer=signal.signal, \
+        initargs=(signal.SIGINT, signal.SIG_IGN)) as pool:
 
         results = []
 
