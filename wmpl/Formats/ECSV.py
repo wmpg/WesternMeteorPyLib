@@ -14,7 +14,10 @@ from wmpl.Formats.GenericFunctions import addKMLOptions, addSolverOptions, solve
     MeteorObservation, prepareObservations, writeMiligInputFileMeteorObservation
 from wmpl.Trajectory.StationSystematics import stationSystematicErrors, systematicErrorSize
 from wmpl.Trajectory.Trajectory import calibrationErrorFromArcsec
+from wmpl.Utils.DragFit import BULK_DENSITY
+from wmpl.Utils.FragmentFlight import FRAGMENT_K_MAX, FRAGMENT_K_MIN, FragmentFlight
 from wmpl.Utils.Math import vectNorm, vectMag, angleBetweenSphericalCoords
+from wmpl.Utils.Physics import GAMMA_A
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, altAz2RADec_vect, equatorialCoordDateToJ2000_vect, jd2Date
 from wmpl.Utils.TrajectoryKML import trajectoryToKML
@@ -1170,6 +1173,125 @@ def fragmentComparison(traj, fragment_trajs, reuse_timing=True):
 
 
 
+# Chi-square per point beyond which a fragment does not fly as released from the main one
+FRAGMENT_FLIGHT_CHI2_LIMIT = 4.0
+
+
+
+def fragmentFlights(traj, fragment_trajs, **kwargs):
+    """ Fit the flights of additional fragments from their separation from the main one to where every station
+        saw them. Only their lines of sight are used, not their trajectories, which are poor if the stations
+        hardly converge (see wmpl.Utils.FragmentFlight).
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory of the main fragment, the solution with the original
+            picks (see originalPicksTrajectory()).
+        fragment_trajs: [list] (fragment, trajectory) pairs, from solveFragmentTrajectories().
+
+    Keyword arguments:
+        **kwargs: Keyword arguments of FragmentFlight, e.g. the errors of the points.
+
+    Return:
+        [dict] {fragment: FragmentFit object}, None for a fragment seen as early as the main one. Empty if
+            the motion of the main fragment could not be modelled.
+    """
+
+    if not fragment_trajs:
+        return {}
+
+    try:
+        flight = FragmentFlight(traj, **kwargs)
+
+    except ValueError as e:
+        print("The flights of the fragments could not be fitted: {:s}".format(str(e)))
+        return {}
+
+    fits = {}
+    for fragment, frag_traj in fragment_trajs:
+
+        # Collect the lines of sight, at their times from the reference time of the main trajectory
+        station_ids, times, stat, los = [], [], [], []
+        for obs in frag_traj.observations:
+
+            if obs.ignore_station:
+                continue
+
+            used = np.array(obs.ignore_list) == 0
+            station_ids += [str(obs.station_id)]*np.count_nonzero(used)
+            times.append((obs.JD_data[used] - traj.jdt_ref)*86400)
+            stat.append(obs.stat_eci_los[used])
+            los.append(obs.meas_eci_los[used])
+
+        fits[fragment] = flight.fit(station_ids, np.concatenate(times), np.vstack(stat), np.vstack(los))
+
+
+    return fits
+
+
+
+def fragmentFlightReport(fits):
+    """ Summarize the flights of additional fragments from their separation from the main one.
+
+    Arguments:
+        fits: [dict] {fragment: FragmentFit object}, from fragmentFlights().
+
+    Return:
+        [str] The summary, empty without fragments.
+    """
+
+    if not fits:
+        return ""
+
+
+    def intervalStr(quantiles, scale=1.0, digits=3):
+        """ Format the median and the 95 % interval of a value. """
+
+        return "{0:#.{3:d}g} ({1:#.{3:d}g} - {2:#.{3:d}g})".format(quantiles[2]/scale, quantiles[0]/scale, \
+            quantiles[-1]/scale, digits)
+
+
+    out_str = "\n"
+    out_str += "Flights of the additional fragments from their separation from the main one\n"
+    out_str += "--------------------------------------------------------------------------\n"
+    out_str += "Every fragment leaves the main one with its velocity, and the air slows it down until where " \
+        "it\nwas seen. Medians, with the 95 % intervals. The masses are for a density of {:.0f} kg/m^3 and " \
+        "a\nGamma*A of {:.2f}.\n".format(BULK_DENSITY, GAMMA_A)
+
+    for fragment, fit in sorted(fits.items()):
+
+        out_str += "\n"
+        out_str += "Fragment {:d}\n".format(fragment)
+
+        if fit is None:
+            out_str += "  Seen as early as the main fragment, so its separation was not seen\n"
+            continue
+
+        summary = fit.summary()
+        out_str += "  Separation height     : {:s} km\n".format(intervalStr(summary['ht_sep'], 1000, 4))
+        out_str += "  Ballistic coefficient : {:s} m^2/kg at the separation\n".format( \
+            intervalStr(summary['k_sep']))
+        out_str += "  Mass                  : {:s} kg at the separation,\n".format( \
+            intervalStr(summary['mass_sep']))
+        out_str += "                          {:s} kg at its last point\n".format( \
+            intervalStr(summary['mass_last']))
+        out_str += "  Last point            : {:.2f} km high, at {:s} km/s from the ground\n".format( \
+            summary['ht_last'][2]/1000, intervalStr(summary['vel_last'], 1000))
+        out_str += "  Points off the flight : {:.0f} m along the path (rms)\n".format(summary['rms'])
+
+        # Warn about a fragment which does not move as one released from the main one
+        if summary['chi2'] > FRAGMENT_FLIGHT_CHI2_LIMIT*fit.n_points:
+            out_str += "  NOTE: it does not move as one body released from the main one: another body, " \
+                "different\n        fragments under one number, or did it break up again?\n"
+
+        # Warn about a fragment whose lag is within the errors, or which almost stopped
+        if (summary['k_sep'][0] < 1.1*FRAGMENT_K_MIN) or (summary['k_sep'][-1] > 0.9*FRAGMENT_K_MAX):
+            out_str += "  NOTE: its lag behind the main one only limits its ballistic coefficient and mass\n"
+
+
+    return out_str
+
+
+
 def saveECSV(dir_path, meteor_observations, 
              network_name='RMS', x_res=None, y_res=None, photom_band=None, img_name=None, calib_stars=None, 
              fov_mid_azim=None, fov_mid_elev=None, fov_mid_rot_horiz=None, fov_horiz=None, fov_vert=None):
@@ -1381,6 +1503,11 @@ if __name__ == "__main__":
             "points.", \
         action="store_true")
 
+    arg_parser.add_argument('--fragerr', metavar='METRES', nargs=2, type=float, \
+        help="With --fragments, errors of the positions of the fragments along the path, used to fit their " \
+            "flights from their separation instead of the estimated ones: the one of every point, and the " \
+            "one shared by all points of a station (m, 1 sigma). E.g. --fragerr 100 200")
+
     arg_parser.add_argument('--radec_at_ref', \
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
         action="store_true")
@@ -1525,11 +1652,16 @@ if __name__ == "__main__":
                 reuse_timing=(not cml_args.fragtimefit), systematics=(not cml_args.fragnosys), \
                 calib_error=calib_error, radec_per_point=(not cml_args.radec_at_ref), **solver_kwargs)
 
+            # Fly the fragments from their separation from the main one
+            fragment_flights = fragmentFlights(originalPicksTrajectory(traj), fragment_trajs, \
+                errors=cml_args.fragerr)
+
             # Keep the solved fragments in the saved solution
-            saveWithOriginalPicks(traj, fragment_trajs=fragment_trajs)
+            saveWithOriginalPicks(traj, fragment_trajs=fragment_trajs, fragment_flights=fragment_flights)
 
             print(fragmentComparison(originalPicksTrajectory(traj), fragment_trajs, \
                 reuse_timing=(not cml_args.fragtimefit)))
+            print(fragmentFlightReport(fragment_flights))
 
 
     # Save the 3D KML again with the fragments

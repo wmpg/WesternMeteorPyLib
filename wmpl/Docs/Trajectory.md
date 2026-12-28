@@ -74,6 +74,7 @@ python -m wmpl.Formats.ECSV /path/to/event/*.ecsv --fragments
 | `--fragments` | After the main fragment, solve every additional fragment seen from at least 2 stations with the same options (Monte Carlo included), save each one in a `fragment_k` folder of the output directory, and print how it differs from the main one: convergence angle of its stations, radiant, velocities, heights, distance from the main path and how far ahead of the main fragment it is at the same time. |
 | `--fragtimefit` | Estimate the station time offsets for every fragment, instead of reusing those of the main trajectory, which its larger number of points constrains better. Without the timing estimation (`-e`), the fragments take the same fixed offsets as the main fragment. |
 | `--fragnosys` | Leave out of the Monte Carlo uncertainties of the fragments the systematic errors of the stations, which are otherwise included when the main trajectory has 3 stations or more (see below). |
+| `--fragerr POINT STATION` | Errors along the path (m) of every point of the fragments and shared by all points of a station, used to fit their flights from their separation (see below) instead of the estimated ones. |
 
 Two solutions differ slightly even for identical data, as each goes through its own iterations of the
 timing and velocity estimation: in tests, by about 0.001 deg and tens of metres with well spread stations,
@@ -123,6 +124,42 @@ only its uncertainties change. On fireballs simulated with MetSim, with 2 to 7 f
 saturation, the true direction of a fragment was within the 95 % region of its uncertainties in 93 % of the
 cases with them, and in 75 % without. With 2 stations in the main trajectory there is nothing to measure,
 and the solver says so.
+
+Finally, every fragment is flown from the main one, to get where it separated and its mass from how far it
+lags behind (`wmpl.Utils.FragmentFlight`). Only its lines of sight are used, not its own trajectory, so it
+also works with stations which hardly converge for the fragment. The fragment leaves the main one at a height
+with its position and velocity there, from the drag fit of the main trajectory, and flies in 3D with the drag
+against the air rotating with the Earth, gravity and ablation (0.005 s^2/km^2), in the MSIS atmosphere and
+without wind. The heights of separation and the ballistic coefficients are weighted by how well the fragment
+arrives to where every line of sight passes closest to it, along its motion. Every point has its own error,
+from the scatter of the points and the residuals of the station, and all points of a station share another one,
+from its time offset, its mismatch with the main trajectory and the distance of the fragment off its path over
+the ground. The report gives the medians and the 95 % intervals of the height of separation, the ballistic
+coefficient, the masses at the separation and at the last point, for a density of 3500 kg/m^3 and a Gamma*A of
+0.78, and the speed at the last point.
+
+On 60 fragments of a simulated fireball, each seen by one station with a noise of 30 to 120 arcsec and an
+error of its clock of 7 ms (1 sigma), the true height of separation was within the 95 % interval in 95 % of
+the cases, and the true ballistic coefficient in 97 % (95 % with the height known within 100 m). The intervals
+do not include the errors of the air density, to which the ballistic coefficient is inversely proportional,
+nor picks which drift along the wake of the fragment. If those matter, give larger errors with `--fragerr`.
+
+A heavier fragment which separated higher arrives at the same place as a lighter one which separated lower, so
+the height and the mass are correlated, and both are poorly known for a short track. If the height is known,
+`FragmentFit.summary(ht_min, ht_max)` gives the values for a separation in that range, and
+`FragmentFit.deltaChi2(ht)` how much worse a height fits than the best one. The saved solution keeps the fits
+in `traj.fragment_flights`:
+
+```python
+fit = traj.fragment_flights[1]
+summary = fit.summary(ht_min=44800.0, ht_max=45200.0)
+
+# Median and 95 % interval of the mass at the separation (kg)
+print(summary['mass_sep'][2], summary['mass_sep'][0], summary['mass_sep'][-1])
+```
+
+The mass at the separation depends on the ablation coefficient, and all masses scale with
+(Gamma*A)^3/density^2.
 
 ## The trajectory pickle
 
