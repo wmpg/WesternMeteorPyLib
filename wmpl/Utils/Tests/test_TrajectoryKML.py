@@ -281,27 +281,27 @@ def testTheKMLColor():
 
 def testTheFragmentsAreDrawnInTheirColoursInSkyFit2():
     """ Check that every additional fragment is a line from its first to its last point, in the colour of
-        its number in SkyFit2, which repeat after fragment 8.
+        its number in SkyFit2. They start again after fragment 8, without the red of the main fragment.
     """
 
     traj = _solve()
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         kml_path = TrajectoryKML.trajectoryToKML(traj, os.path.join(tmp_dir, 'test_3D.kml'), \
-            fragments=[(2, traj), (10, traj)])
+            fragments=[(2, traj), (9, traj)])
         root = ET.parse(kml_path).getroot()
 
     folders = {folder.find(KML_NS + 'name').text: folder for folder in root.iter(KML_NS + 'Folder')}
     styles = {style.get('id'): style for style in root.iter(KML_NS + 'Style')}
     placemarks = folders["3. Fragments"].findall(KML_NS + 'Placemark')
 
-    assert [placemark.find(KML_NS + 'name').text for placemark in placemarks] == ["Fragment 2", "Fragment 10"]
+    assert [placemark.find(KML_NS + 'name').text for placemark in placemarks] == ["Fragment 2", "Fragment 9"]
 
-    # Check the green of fragment 2, and the cyan of fragment 10 as for fragment 1
+    # Check the lime of fragment 2, and the cyan of fragment 9 as for fragment 1
     colors = [styles[placemark.find(KML_NS + 'styleUrl').text[1:]].find('.//' + KML_NS + 'color').text \
         for placemark in placemarks]
 
-    assert colors == ['ff00ff00', 'ffffff00']
+    assert colors == ['ff00cd96', 'ffffff00']
 
     # Check the first and the last point
     ends = np.array([[np.degrees(traj.rbeg_lon), np.degrees(traj.rbeg_lat), traj.rbeg_ele], \
