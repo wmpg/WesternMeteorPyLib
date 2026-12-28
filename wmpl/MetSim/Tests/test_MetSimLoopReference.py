@@ -35,7 +35,8 @@ CONSTANTS_OUTPUTS = ['total_time', 'n_active', 'total_fragments', 'erosion_beg_v
 
 # Outputs of the fragmentation entries
 ENTRY_OUTPUTS = ['done', 'time', 'dyn_pressure', 'velocity', 'parent_mass', 'mass', 'final_mass', \
-    'main_time_data', 'main_luminosity', 'main_tau_over_lum', 'grains_time_data', 'grains_luminosity', \
+    'main_time_data', 'main_luminosity', 'main_tau_over_lum', 'main_motion_time_data', 'main_length_data', \
+    'main_frag_height_data', 'main_vel_data', 'main_mass_data', 'grains_time_data', 'grains_luminosity', \
     'grains_tau_over_lum']
 
 
@@ -230,6 +231,18 @@ def testTableAtmosphereAndGammaGrains():
     const_ref, _, _ = assertSameAsReference(const)
 
     assert const_ref.mass_at_erosion_change is not None
+
+
+
+def testGrainFractions():
+    """ Check an eroding meteoroid which releases fractions of a grain in every step, with the wake. """
+
+    const = baseConstants(m_init=1e-6, erosion_mass_min=1e-10, erosion_mass_max=1e-7, \
+        erosion_bins_per_10mass=5, erosion_grain_fractions=True, wake_heights=[97000.0, 95000.0])
+
+    _, _, n_wakes = assertSameAsReference(const, compute_wake=True)
+
+    assert n_wakes == 2
 
 
 

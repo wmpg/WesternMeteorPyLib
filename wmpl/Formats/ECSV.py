@@ -13,6 +13,7 @@ import numpy as np
 from wmpl.Formats.GenericFunctions import addKMLOptions, addSolverOptions, solveTrajectoryGeneric, \
     MeteorObservation, prepareObservations, writeMiligInputFileMeteorObservation
 from wmpl.Trajectory.StationSystematics import stationSystematicErrors, systematicErrorSize
+from wmpl.Trajectory.Trajectory import calibrationErrorFromArcsec
 from wmpl.Utils.Math import vectNorm, vectMag, angleBetweenSphericalCoords
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, altAz2RADec_vect, equatorialCoordDateToJ2000_vect, jd2Date
@@ -110,6 +111,8 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True, fragment=0):
         station_ele = None
         station_id = None
         image_file = ''
+        refraction = {}
+        calib_error = {}
 
         # Load the station information from the ECSV file
         with open(ecsv_file) as f:
@@ -147,6 +150,16 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True, fragment=0):
 
                     if (station_id is None) and (key == 'dfn_camera_codename'):
                         station_id = text
+
+                    # What the astrometry removed from the directions (CroatianMeteorNetwork/RMS#1239), with a
+                    #   YAML null taken as not given
+                    if key.startswith('refraction_'):
+                        refraction[key[len('refraction_'):]] = None if (text.lower() in ('null', '~', '')) \
+                            else text
+
+                    # The error of the astrometric calibration at the meteor (arcsec)
+                    if key.startswith('calib_error_'):
+                        calib_error[key[len('calib_error_'):]] = text
 
 
             if (station_lat is None) or (station_lon is None) or (station_ele is None) \
@@ -256,6 +269,16 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True, fragment=0):
 
             # The R.A./Dec. above were computed at each point's own time
             meteor.radec_per_point = radec_per_point
+
+            # Keep the scale of Bennett's formula with which RMS removed the refraction of a star, if it says
+            #   it
+            meteor.refraction_scale = None
+            if (str(refraction.get('corrected')).lower() == 'true') and (refraction.get('scale') is not None):
+                meteor.refraction_scale = float(refraction['scale'])
+
+            # Keep the error of the astrometric calibration, or None if it is not given
+            meteor.calib_error = calibrationErrorFromArcsec(calib_error.get('offset_arcsec'), \
+                calib_error.get('tilt_arcsec'))
 
             # Add data to meteor object
             for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag in zip(time_data, x_data, y_data, \
@@ -519,7 +542,7 @@ def monteCarloRuns(traj):
 
 
 def solveFragmentTrajectories(traj, ecsv_paths, solver='original', reuse_timing=True, systematics=True, \
-    **kwargs):
+    calib_error=None, radec_per_point=True, **kwargs):
     """ Solve the trajectories of the additional fragments described in ECSV files (see ecsvFragments()),
         after the main one and with the same solver options. Each one is saved in a fragment_k folder of the
         output directory of the main trajectory.
@@ -538,6 +561,10 @@ def solveFragmentTrajectories(traj, ecsv_paths, solver='original', reuse_timing=
         systematics: [bool] Include in the Monte Carlo uncertainties of every fragment the systematic errors
             of the stations, measured on the main trajectory if it has 3 stations or more (see
             StationSystematics). True by default.
+        calib_error: [tuple] Error of the astrometric calibration (see calibrationErrorFromArcsec()) of the
+            stations whose file does not give it. None by default.
+        radec_per_point: [bool] How the R.A./Dec. of the points are converted, see loadECSVs(). True by
+            default.
         **kwargs: Keyword arguments for the trajectory solver, those the main trajectory was solved with.
 
     Return:
@@ -578,8 +605,15 @@ def solveFragmentTrajectories(traj, ecsv_paths, solver='original', reuse_timing=
         print("Solving the trajectory of fragment {:d}...".format(fragment))
 
         # A fragment needs two stations, which several files of the same station are not
-        _, meteor_list = loadECSVs(ecsv_paths, no_prepare=True, fragment=fragment)
+        _, meteor_list = loadECSVs(ecsv_paths, no_prepare=True, radec_per_point=radec_per_point, \
+            fragment=fragment)
         n_stations = len(set(str(meteor.station_id) for meteor in meteor_list))
+
+        # Use the given error of the astrometric calibration for the stations without one
+        for meteor in meteor_list:
+            if meteor.calib_error is None:
+                meteor.calib_error = calib_error
+
         if n_stations < 2:
             print("Fragment {:d} has enough points (4 or more) from only {:d} station(s), but 2 are needed, "
                 "skipping.".format(fragment, n_stations))
@@ -1211,6 +1245,20 @@ def saveECSV(dir_path, meteor_observations,
             'fov_vert': fov_vert,                          # Vertical extent of the field of view, decimal degrees
            }
 
+        # Keep the scale of Bennett's formula with which the refraction of a star was removed, if it is known
+        #   (CroatianMeteorNetwork/RMS#1239)
+        refraction_scale = getattr(meteor, 'refraction_scale', None)
+        if refraction_scale is not None:
+            meta_dict.update({'refraction_corrected': True, 'refraction_target': 'star', \
+                'refraction_model': 'bennett', 'refraction_scale': refraction_scale})
+
+        # Keep the error of the astrometric calibration (arcsec), if it is known
+        calib_error = getattr(meteor, 'calib_error', None)
+        if calib_error is not None:
+            calib_offset, calib_tilt = 3600*np.degrees(calib_error)
+            meta_dict.update({'calib_error_offset_arcsec': round(calib_offset, 2), \
+                'calib_error_tilt_arcsec': round(calib_tilt, 2)})
+
                 # Write the header
         out_str = """# %ECSV 0.9
 # ---
@@ -1231,8 +1279,11 @@ def saveECSV(dir_path, meteor_observations,
 
             value = meta_dict[key]
 
+            # Write a string quoted and a boolean as YAML writes it
             if isinstance(value, str):
                 value_str = "'{:s}'".format(value)
+            elif isinstance(value, (bool, np.bool_)):
+                value_str = 'true' if value else 'false'
             else:
                 value_str = str(value)
 
@@ -1301,12 +1352,8 @@ if __name__ == "__main__":
         help="Path to 2 of more ECSV files. Wildcards are supported, so e.g. /path/to/*.ecsv also works.")
 
     # Add other solver options
-    arg_parser = addSolverOptions(arg_parser, skip_velpart=True)
+    arg_parser = addSolverOptions(arg_parser)
     arg_parser = addKMLOptions(arg_parser)
-
-    arg_parser.add_argument('-p', '--velpart', metavar='VELOCITY_PART', \
-        help="Fixed part from the beginning of the meteor on which the initial velocity estimation using the sliding fit will start. Default is 0.4 (40 percent), but for noisier data this might be bumped up to 0.5.", \
-        type=float, default=0.4)
 
     arg_parser.add_argument('-w', '--walk', \
         help="Recursively find all ECSV files in the given folder and use them for trajectory estimation. If a directory containing the file contains the word 'REJECT', it will be skipped. ", \
@@ -1337,6 +1384,9 @@ if __name__ == "__main__":
     arg_parser.add_argument('--radec_at_ref', \
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
         action="store_true")
+
+    arg_parser.add_argument('--caliberr', metavar='ARCSEC', nargs='+', type=float, \
+        help="Error of the astrometric calibration for the stations whose ECSV file does not give it: the error common to all points of the meteor, and optionally its change from the middle to the ends of the track (arcsec, 1 sigma along one direction on the sky). The Monte Carlo uncertainties then include it. E.g. --caliberr 30 6")
 
     # Parse the command line arguments
     cml_args = arg_parser.parse_args()
@@ -1398,6 +1448,14 @@ if __name__ == "__main__":
     # Load the observations into container objects
     jdt_ref, meteor_list = loadECSVs(ecsv_paths, radec_per_point=not cml_args.radec_at_ref)
 
+    # Use the given error of the astrometric calibration for the stations without one
+    calib_error = None
+    if cml_args.caliberr is not None:
+        calib_error = calibrationErrorFromArcsec(*cml_args.caliberr[:2])
+        for meteor in meteor_list:
+            if meteor.calib_error is None:
+                meteor.calib_error = calib_error
+
 
     # Write the observations to a MILIG input file and exit
     if cml_args.writemilig:
@@ -1419,7 +1477,7 @@ if __name__ == "__main__":
         max_toffset = cml_args.maxtoffset[0]
 
     velpart = None
-    if cml_args.velpart:
+    if cml_args.velpart is not None:
         velpart = cml_args.velpart
 
     vinitht = None
@@ -1465,7 +1523,7 @@ if __name__ == "__main__":
         else:
             fragment_trajs = solveFragmentTrajectories(traj, ecsv_paths, solver=cml_args.solver,
                 reuse_timing=(not cml_args.fragtimefit), systematics=(not cml_args.fragnosys), \
-                **solver_kwargs)
+                calib_error=calib_error, radec_per_point=(not cml_args.radec_at_ref), **solver_kwargs)
 
             # Keep the solved fragments in the saved solution
             saveWithOriginalPicks(traj, fragment_trajs=fragment_trajs)

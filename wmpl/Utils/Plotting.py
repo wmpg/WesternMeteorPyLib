@@ -162,6 +162,63 @@ def stationColors(n_stations):
 
 
 
+def logAxis(lower, upper, max_ticks=4):
+    """ Choose the limits and the ticks of a logarithmic axis, so that at least two powers of ten are on it. A
+        shorter axis is extended to the next ones.
+
+    Arguments:
+        lower: [float] The smallest value, which has to be above zero.
+        upper: [float] The largest value.
+
+    Keyword arguments:
+        max_ticks: [int] Largest number of ticks. 4 by default.
+
+    Return:
+        (limits, ticks): [tuple of ndarray] The limits, and the powers of ten.
+    """
+
+    log_lower, log_upper = np.log10(lower), np.log10(upper)
+
+    # Find the powers of ten in the range, with a margin for rounding errors
+    first, last = int(np.ceil(log_lower - 1e-9)), int(np.floor(log_upper + 1e-9))
+
+    # Add the closer ones on both sides
+    while last - first < 1:
+        if log_lower - (first - 1) <= (last + 1) - log_upper:
+            first -= 1
+        else:
+            last += 1
+
+    step = int(np.ceil((last - first + 1)/max_ticks))
+    ticks = 10.0**np.arange(first, last + 1, step)
+
+    return np.array([min(lower, 10.0**first), max(upper, 10.0**last)]), ticks
+
+
+
+def numberLabel(value, power=False):
+    """ Write a number for the ticks of a plot. The exponent of a small or large number is a power of ten.
+
+    Arguments:
+        value: [float] The number.
+
+    Keyword arguments:
+        power: [bool] Write a number of any size with a power of ten. False by default.
+
+    Return:
+        [str] The label, e.g. "0.05" or "$1.8\\times10^{-8}$".
+    """
+
+    if (value == 0) or ((not power) and (0.001 <= abs(value) < 1e5)):
+        return ("{:.4g}" if abs(value) < 1e4 else "{:.0f}").format(value)
+
+    number, exponent = "{:.3e}".format(value).split('e')
+    number = "" if float(number) == 1 else "{:g}\\times".format(float(number))
+
+    return "${:s}10^{{{:d}}}$".format(number, int(exponent))
+
+
+
 
 if __name__ == '__main__':
 

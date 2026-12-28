@@ -91,7 +91,8 @@ def _observeUnequalNoise(seed, noise_arcsec=(10.0, 40.0, 10.0), los_fit='least_s
 
     traj = Trajectory(STRAIGHT_JDT_REF, meastype=2, max_toffset=1.0, gravity_correction=False, \
         monte_carlo=False, show_plots=False, save_results=False, verbose=False, filter_picks=False, \
-        calc_orbit=False, drag_fit_timing=False, estimate_timing_vel=False, los_fit=los_fit)
+        calc_orbit=False, drag_fit_timing=False, estimate_timing_vel=False, los_fit=los_fit, \
+        meteor_refraction=False)
 
     for (station_id, s_lat, s_lon, ele), noise in zip(STRAIGHT_STATIONS, \
         np.radians(np.array(noise_arcsec)/3600.0)):
@@ -252,7 +253,8 @@ def testHuberSoftL1SeedResistsMiscalibratedStation():
         rng = np.random.default_rng(42)
         traj = Trajectory(STRAIGHT_JDT_REF, meastype=2, max_toffset=1.0, gravity_correction=False, \
             monte_carlo=False, show_plots=False, save_results=False, verbose=False, filter_picks=False, \
-            calc_orbit=False, drag_fit_timing=False, estimate_timing_vel=False, los_fit=los_fit)
+            calc_orbit=False, drag_fit_timing=False, estimate_timing_vel=False, los_fit=los_fit, \
+            meteor_refraction=False)
 
         for idx, (station_id, s_lat, s_lon, ele) in enumerate(four_stations):
             azim, elev = stationAzimAlt(points, STRAIGHT_JDT_REF + times/86400.0, s_lat, s_lon, ele)
@@ -344,10 +346,11 @@ def testHuberIsDefaultAndLegacyFallbackWorks():
     """
 
     traj = Trajectory(2460600.25)
-    assert traj.lineOfSightMethod() == (leastSquaresLine, {'loss': 'huber'})
+    huber = (leastSquaresLine, {'loss': 'huber', 'refraction': traj.correctMeteorRefraction})
+    assert traj.lineOfSightMethod() == huber
 
     del traj.los_fit
-    assert traj.lineOfSightMethod() == (leastSquaresLine, {'loss': 'huber'})
+    assert traj.lineOfSightMethod() == huber
 
     traj_ang = Trajectory(2460600.25, los_fit='angles')
     assert traj_ang.lineOfSightMethod()[0] is nelderMeadLine

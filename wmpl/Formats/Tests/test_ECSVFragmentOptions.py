@@ -234,6 +234,9 @@ def testTheReturnedTrajectoryKeepsNothingAboutTheOptions(tmp_path, monkeypatch):
 
     class FakeTrajectory(object):
 
+        # The generic solver sets what the files give about every station on its observations
+        observations = [SimpleNamespace()]
+
         def __init__(self, *args, **kwargs):
             given.append(kwargs)
 
@@ -300,3 +303,33 @@ def testFragmentsGetTheSystematicErrorsOfTheMainOne(tmp_path, monkeypatch):
         ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, **options)
 
         assert (calls[0].get('mc_systematics') is size) == expected
+
+
+
+def testFragmentsGetTheCalibrationErrorAndTheEpochOfTheMainOne(tmp_path, monkeypatch):
+    """ Check that the calibration error given on the command line is used for the stations of a fragment
+        whose file does not give it, and that its points are converted as those of the main fragment.
+    """
+
+    given = []
+
+    def solve(jdt_ref, meteor_list, dir_path, **kwargs):
+
+        given.extend((meteor.calib_error, meteor.radec_per_point) for meteor in meteor_list)
+
+        return SimpleNamespace(uncertainties=None)
+
+    monkeypatch.setattr(ECSV, 'solveTrajectoryGeneric', solve)
+
+    # Give the calibration error in the file of the second station
+    paths = _twoStations(tmp_path)
+    with open(paths[1]) as f:
+        text = f.read()
+    with open(paths[1], 'w') as f:
+        f.write(text.replace("# - {image_file", "# - {calib_error_offset_arcsec: 20.0}\n# - {image_file"))
+
+    ECSV.solveFragmentTrajectories(_solvedMain(paths, 0.0), paths, calib_error=(1e-4, 0.0), \
+        radec_per_point=False)
+
+    assert given[0] == ((1e-4, 0.0), False)
+    assert np.allclose(given[1][0], (np.radians(20.0/3600), 0.0)) and (given[1][1] is False)

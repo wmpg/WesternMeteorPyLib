@@ -370,6 +370,47 @@ The dynamic mass is meant for fireballs. For faint meteors, which fragment and e
 grains, the deceleration follows the grains and the dynamic mass comes out orders of magnitude below
 the photometric mass (e.g. 1e-10 kg for the faint example trajectory in the repository).
 
+### The mass below the last fragmentation
+
+The drag fit turns a fragmentation into a ramp of `K`, which biases the final dynamic mass if the
+fragmentation is close to the end and its height is not given. Without heights,
+`wmpl.Utils.DynamicMassFit` finds the last fragmentation from the motion and gives the dynamic mass of the
+single body below it:
+
+```
+python -m wmpl.Utils.DynamicMassFit traj.pickle
+```
+
+Its third plot shows what the fit looks for. Against the mass of the air crossed, the logarithm of the
+speed of a single body falls along a line with the slope `-K`, which its ablation bends a little, and a
+fragmentation is a kink. In the 2023 CX1 fireball the last one is at 25.9 km (25.3 to 26.3 km at 1 sigma),
+where `K` grows by a factor of 2.4, and having none has a probability of 24%:
+
+![DynamicMassFit of the 2023 CX1 fireball](figures/DynamicMassFit_fragmentation.png)
+
+[Egal et al. (2025)](https://doi.org/10.1038/s41550-025-02659-8) have the main fragmentation at about 28 km
+and suspect a later one. With their density and `Gamma*A` (`--dens 3300 --ga 0.7`) the mass is 1.5 kg (0.7 to
+3.2 kg at 2 sigma), and they expect about 1.5 kg for the largest fragment.
+
+The Zadzim iron is fitted well by a single body without fragmentation
+([Borovička et al., 2026](https://arxiv.org/abs/2611.32268)). The most probable fit has a small kink at
+19.7 km, where `K` grows by a factor of 1.3, but having none has a probability of 39%, so `K` is averaged
+over both. With the density and `Gamma*A` of that paper (`--dens 7500 --ga 0.7`) the mass is 2.8 kg (1.8 to
+4.4 kg at 2 sigma), and the recovered meteorite weighs 2.87 kg:
+
+![DynamicMassFit of the Zadzim iron](figures/DynamicMassFit_single_body.png)
+
+The default `Gamma*A` gives masses 1.4 times larger in both.
+
+The fit is made to the lengths, and the speeds are only plotted to compare. Those farther from the fit than
+`--sigma_clip` robust standard deviations of their station (3 by default) are left out, and the third plot
+has the means of the rest over 0.25 s. A fragmentation with some 20 points or fewer below it can be missed.
+
+When a meteor fades, the picks of the last camera can stop following it, which looks like a fragmentation. If
+the body below the last one would shine for less than 0.5 s, up to the last point or until it is slower than
+1.5 km/s, the points there are left out with a warning, and the mass is that of the body above. A real
+fragmentation so close to the last point cannot be told from such picks.
+
 ---
 
 ## Limits of the model

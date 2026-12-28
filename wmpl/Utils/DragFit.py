@@ -1678,8 +1678,9 @@ def plotDragFit(drag_fit, show=True, gamma_a=None, bulk_density=BULK_DENSITY):
     time_margin = 0.2*(time_end - time_beg)
     ax_ht.set_xlim(time_beg - time_margin, time_end + time_margin)
 
+    # Limit the velocity axis by the finite observed velocities, which are NaN between points at the same time
     vel_obs = np.concatenate([obs.velocities[1:] for obs in traj.observations if not obs.ignore_station])
-    ax_vel.set_xlim(0, 1.2*np.percentile(vel_obs, 95)/1000)
+    ax_vel.set_xlim(0, 1.2*np.percentile(vel_obs[np.isfinite(vel_obs)], 95)/1000)
 
     ax_k.set_xscale('log')
     ax_k.set_xlim(k_min, k_max)

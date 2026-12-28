@@ -11,6 +11,8 @@ import sys
 
 import pytest
 
+from wmpl.Utils.Tests.OptionalModules import requires_astropy
+
 
 REBOUND_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "REBOUND.py")
 
@@ -111,12 +113,10 @@ def testMissingReboundxCommandLineError(monkeypatch):
     assert "Windows Subsystem for Linux" in stdout.getvalue()
 
 
+# Rebound and reboundx are mocked, so only astropy, imported for real by REBOUND.py, has to be installed
+@requires_astropy
 def testAvailableReboundDependenciesAreSilent(monkeypatch):
     """ Successful optional imports must preserve the normal REBOUND execution path. """
-
-    # rebound and reboundx are mocked, so the platform does not matter here; astropy is the one real
-    #   import in REBOUND.py's optional block, and without it the loader reports it missing
-    pytest.importorskip("astropy")
 
     _mockReboundImports(monkeypatch, reboundx_found=True)
     module, import_output = _loadReboundModule()

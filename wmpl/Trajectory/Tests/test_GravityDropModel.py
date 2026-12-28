@@ -108,7 +108,7 @@ def testAnIgnoredStationDoesNotSetTheBeginning():
     # Solve the observations again with station C ignored, with the air at rest as the meteor has no drag
     solved = Trajectory(traj.jdt_ref, meastype=2, max_toffset=1.0, estimate_timing_vel=False, \
         gravity_correction=True, filter_picks=False, monte_carlo=False, calc_orbit=False, show_plots=False, \
-        save_results=False, verbose=False, air_rotation=False)
+        save_results=False, verbose=False, air_rotation=False, meteor_refraction=False)
 
     for obs in traj.observations:
         solved.infillTrajectory(obs.azim_data, obs.elev_data, obs.time_data, obs.lat, obs.lon, obs.ele, \
@@ -139,7 +139,7 @@ def testAnIgnoredPickDoesNotSetTheBeginning():
     # Solve the observations again with the pick ignored, with the air at rest as the meteor has no drag
     solved = Trajectory(traj.jdt_ref, meastype=2, max_toffset=1.0, estimate_timing_vel=False, \
         gravity_correction=True, filter_picks=False, monte_carlo=False, calc_orbit=False, show_plots=False, \
-        save_results=False, verbose=False, air_rotation=False)
+        save_results=False, verbose=False, air_rotation=False, meteor_refraction=False)
 
     for obs, station_ignore_list in zip(traj.observations, [ignore_list, None, None]):
         solved.infillTrajectory(obs.azim_data, obs.elev_data, obs.time_data, obs.lat, obs.lon, obs.ele, \
@@ -168,7 +168,7 @@ def testIgnoredLeadingPicksDoNotShiftTheDrop():
     #   meteor has no drag
     solved = Trajectory(traj.jdt_ref, meastype=2, max_toffset=1.0, estimate_timing_vel=False, \
         gravity_correction=True, filter_picks=False, monte_carlo=False, calc_orbit=False, show_plots=False, \
-        save_results=False, verbose=False, air_rotation=False)
+        save_results=False, verbose=False, air_rotation=False, meteor_refraction=False)
 
     for obs in traj.observations:
         solved.infillTrajectory(obs.azim_data, obs.elev_data, obs.time_data, obs.lat, obs.lon, obs.ele, \

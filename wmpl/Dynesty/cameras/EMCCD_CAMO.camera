@@ -1,0 +1,15 @@
+# Light curve from the EMCCD cameras and lag from the CAMO narrow-field cameras
+# The stations which are not in the file are not used
+
+ID = 1G,2G,1F,2F
+P_0m = 935
+fps = 32
+data = lum
+
+ID = 1K,2K
+data = none
+
+ID = 1T,2T
+P_0m = 840
+fps = 80
+data = lag

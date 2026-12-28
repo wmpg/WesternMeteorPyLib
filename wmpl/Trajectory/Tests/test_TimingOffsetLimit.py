@@ -148,6 +148,24 @@ def testStationOffTheOtherWayIsNotTakenForTheFaultyOne():
 
 
 
+def testStationIsIgnoredIfTheFitStopsBeforeTheLimit():
+    """ With the clock of A ahead the fit of the time offsets stops shortly before the limit, or close to
+        zero. The closed-form offsets without the limit must still show that a clock is off.
+    """
+
+    for clock_error, stations in [(15.0, SAME_STATIONS), (20.0, SAME_STATIONS), (30.0, SAME_STATIONS), \
+        (8.0, FOUR_STATIONS), (11.0, FOUR_STATIONS), (15.0, FOUR_STATIONS)]:
+
+        traj, time_offsets = solveWithClockError('A', clock_error, stations=stations, max_toffset=5.0)
+
+        assert ignoredStations(traj) == ['A']
+
+        # Check that the clocks of the used stations agree
+        used_offsets = [offset for station_id, offset in time_offsets.items() if station_id != 'A']
+        assert np.ptp(used_offsets) < 1e-2
+
+
+
 def testHealthyStationIsNotIgnoredWithTheBridgeStation():
     """ Station D overlaps only with B, whose clock is 20 s ahead. Ignoring B would make D lose its overlap
         and be ignored too, so the solver must not ignore a station for its clock in that case.

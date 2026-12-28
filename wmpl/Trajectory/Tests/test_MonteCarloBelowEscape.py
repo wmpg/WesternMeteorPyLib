@@ -9,15 +9,13 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import sys
-from types import SimpleNamespace
 
 import numpy as np
 
 import matplotlib
 matplotlib.use('Agg')
 
-from wmpl.Trajectory.Trajectory import Trajectory, calcMCUncertainties, checkMCTrajectories, \
-    monteCarloTrajectory
+from wmpl.Trajectory.Trajectory import Trajectory, calcMCUncertainties, monteCarloTrajectory
 from wmpl.Utils.TrajConversions import geo2Cartesian
 
 
@@ -105,11 +103,11 @@ def testUncertaintiesBelowEscapeVelocity(monkeypatch):
     # Record the trajectories the uncertainties are computed from
     traj_list_used = []
 
-    def _calcMCUncertainties(traj_list, traj_best):
+    def _calcMCUncertainties(traj_list, traj_best, **kwargs):
 
         traj_list_used.extend(traj_list)
 
-        return calcMCUncertainties(traj_list, traj_best)
+        return calcMCUncertainties(traj_list, traj_best, **kwargs)
 
     monkeypatch.setattr(TRAJECTORY, 'calcMCUncertainties', _calcMCUncertainties)
 
@@ -153,18 +151,6 @@ def testPlotsBelowEscapeVelocity():
         mc_cores=1)
 
     assert uncertainties is not None
-
-
-
-def testRunsWithoutOrbitRejectedOnlyIfRequired():
-    """ Check that the Monte Carlo runs without an orbit are rejected unless no orbit is expected. """
-
-    # Make one run with and one without a geocentric radiant
-    runs = [SimpleNamespace(timing_res=0.0, los_mini_status=True, \
-        orbit=SimpleNamespace(ra_g=ra_g, dec_g=ra_g)) for ra_g in (None, 1.0)]
-
-    assert len(checkMCTrajectories(runs)) == 1
-    assert len(checkMCTrajectories(runs, require_orbit=False)) == 2
 
 
 

@@ -8,6 +8,7 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,9 +18,13 @@ matplotlib.use('Agg')
 
 from wmpl.Trajectory.StationSystematics import stationSystematicErrors, systematicErrorSize
 from wmpl.Trajectory.Tests.SyntheticTrajectory import JDT_REF, stationAzimAlt
-from wmpl.Trajectory.Trajectory import Trajectory
+from wmpl.Trajectory.Trajectory import Trajectory, trajNoiseGenerator
 from wmpl.Utils.TrajConversions import altAz2RADec, geo2Cartesian, raDec2ECI
 
+
+# The module itself, to replace its functions in the tests (importing wmpl sets an attribute of the same
+#   name on the package)
+TRAJECTORY = sys.modules['wmpl.Trajectory.Trajectory']
 
 # Duration (s), number of points per station and the velocity (m/s)
 DURATION = 1.5
@@ -172,3 +177,68 @@ def testMonteCarloIncludesTheSystematicErrors():
     # About 4 m and 19 arcsec without them, 24 m with the constant and 250 arcsec with the slope
     assert spreads['constant'][0] > 3*spreads['none'][0]
     assert spreads['slope'][1] > 3*spreads['none'][1]
+
+
+
+def testAKnownCalibrationErrorIsNotCountedTwice():
+    """ Check that the systematic error drawn for a station is only what is left of the measured size after
+        its calibration error, which the Monte Carlo runs draw on their own if it is known.
+    """
+
+    traj = _simulateMeteor(STATIONS[:2]).run()
+
+    # Make the noise of the points negligible, so the runs only have the systematic errors
+    for obs in traj.observations:
+        obs.ang_res_std = 1e-9
+
+    sigma_c = np.radians(30/3600)
+    traj.mc_systematics = {'sigma_c': sigma_c, 'sigma_g': 0.0}
+
+    # The calibration error is not known, smaller and larger than the measured size
+    cases = [(None, 30.0), ((np.radians(18/3600), 0.0), 24.0), ((np.radians(40/3600), 0.0), 0.0)]
+    for calib_error, expected in cases:
+
+        for obs in traj.observations:
+            obs.calib_error = calib_error
+
+        np.random.seed(3)
+        generator = trajNoiseGenerator(traj, 1.0, geometric_uncert=True)
+
+        # Take the mean shift of the elevation and the azimuth of the first station in every run
+        shifts = []
+        obs = traj.observations[0]
+        for _ in range(100):
+            obs_mc = next(generator)[1].observations[0]
+            shifts.append(np.hypot(np.mean((obs_mc.meas1 - obs.azim_data)*np.cos(obs.elev_data)), \
+                np.mean(obs_mc.meas2 - obs.elev_data)))
+
+        # The scatter is known to about 7 % with 100 runs
+        spread = np.degrees(np.sqrt(np.mean(np.array(shifts)**2)))*3600
+        assert abs(spread - expected) < 0.2*30.0
+
+
+
+def testRunsWithSystematicErrorsAreNotLimitedByTheirTiming(monkeypatch):
+    """ Check that the noise generator knows that the runs with systematic errors are all kept, so it does
+        not leave out the calibration errors of those with larger timing residuals.
+    """
+
+    given = []
+
+    def _trajNoiseGenerator(traj, noise_sigma, geometric_uncert=False):
+
+        given.append(geometric_uncert)
+
+        return trajNoiseGenerator(traj, noise_sigma, geometric_uncert=geometric_uncert)
+
+    monkeypatch.setattr(TRAJECTORY, 'trajNoiseGenerator', _trajNoiseGenerator)
+
+    for mc_systematics, expected in [(None, False), ({'sigma_c': 1e-4, 'sigma_g': 0.0}, True)]:
+
+        traj = _simulateMeteor(STATIONS[:2], monte_carlo=True, mc_runs=3, mc_cores=1)
+        if mc_systematics is not None:
+            traj.mc_systematics = mc_systematics
+
+        traj.run()
+        assert given[0] is expected
+        given.clear()

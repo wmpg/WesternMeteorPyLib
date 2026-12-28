@@ -12,7 +12,7 @@ import numpy as np
 import scipy.optimize
 
 from wmpl.Trajectory.Orbit import calcOrbit
-from wmpl.Utils.TrajConversions import date2JD, raDec2ECI
+from wmpl.Utils.TrajConversions import EARTH, date2JD, raDec2ECI
 from wmpl.Utils.Math import angleBetweenSphericalCoords, vectMag
 
 
@@ -54,7 +54,7 @@ def geocentricRadiantToApparent(ra_g, dec_g, v_g, state_vector, jd_ref):
 
 
     # Assume that the velocity at infinity corresponds to the initial velocity
-    v_init = np.sqrt(v_g**2 + (2*6.67408*5.9722)*1e13/vectMag(np.array(state_vector, dtype=np.float64)))
+    v_init = np.sqrt(v_g**2 + 2*EARTH.GM/vectMag(np.array(state_vector, dtype=np.float64)))
 
     # Numerically find the apparent radiant
     res = scipy.optimize.minimize(_radiantDiff, x0=[ra_g, dec_g], args=(ra_g, dec_g, v_init, state_vector, jd_ref), \

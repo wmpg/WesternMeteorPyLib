@@ -70,6 +70,7 @@ def testVelocityPlotAndCommonFeaturesOverlayDragFit():
         simulation_results_prev=None,
         plot_beg_ht=60.0,
         plot_end_ht=20.0,
+        fit_heights=None,
         velocityPlot=SimpleNamespace(canvas=vel_canvas),
     )
     gui.updateCommonPlotFeatures = lambda ax, sr, plot_text=False: \

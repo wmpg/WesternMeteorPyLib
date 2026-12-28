@@ -285,7 +285,8 @@ def stationAzimAlt(eci_points, jds, lat, lon, ele):
 
 
 
-def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_offsets=None, **kwargs):
+def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_offsets=None, delays=None, \
+    jdt_ref=None, **kwargs):
     """ Observe the visible part of the synthetic meteor from the stations, three by default, and make a
         trajectory object. The times are relative to the beginning of the visible part.
 
@@ -299,6 +300,11 @@ def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_off
         stations: [list] Stations in the form of STATIONS. None by default, in which case STATIONS is used.
         clock_offsets: [dict] Seconds by which the clock of the station is ahead, per station ID. None by
             default, when all clocks are exact.
+        delays: [dict] Functions of the time which give the seconds by which the picks of the station lag
+            behind the meteor, per station ID, e.g. picks of a fading meteor. None by default, when all picks
+            are on the meteor.
+        jdt_ref: [float] Julian date of the beginning of the visible part. None by default, in which case
+            JDT_REF is used.
         kwargs: Passed to the Trajectory object. The solver takes the drag against the rotating air into
             account only for a meteor integrated with it.
 
@@ -314,11 +320,19 @@ def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_off
     if clock_offsets is None:
         clock_offsets = {}
 
+    if delays is None:
+        delays = {}
+
+    if jdt_ref is None:
+        jdt_ref = JDT_REF
+
+    # Take the directions as true ones, without a star's refraction removed, so they are not corrected for the
+    #   refraction of the meteor
     traj_kwargs = dict(meastype=2, max_toffset=1.0, gravity_correction=False, monte_carlo=False, \
         show_plots=False, save_results=False, verbose=False, \
-        air_rotation=getattr(meteor, 'air_rotation', False))
+        air_rotation=getattr(meteor, 'air_rotation', False), meteor_refraction=False)
     traj_kwargs.update(kwargs)
-    traj = Trajectory(JDT_REF, **traj_kwargs)
+    traj = Trajectory(jdt_ref, **traj_kwargs)
 
     duration = meteor.t_vis_end - meteor.t_vis_beg
     noise = np.radians(noise/3600.0)
@@ -327,10 +341,11 @@ def observeMeteor(meteor, noise=30.0, fps=25.0, seed=1, stations=None, clock_off
 
         # Sample the frames with a random phase
         times = np.arange(frac_beg*duration + rng.uniform(0, 1/fps), frac_end*duration, 1/fps)
-        jds = JDT_REF + times/86400.0
+        jds = jdt_ref + times/86400.0
 
-        # Compute the direction of every point as seen from the station
-        azim, elev = stationAzimAlt(meteor.eciAtTime(times), jds, lat, lon, ele)
+        # Compute the direction of every point as seen from the station, lagging behind if the picks do
+        delay = delays[station_id](times) if station_id in delays else 0.0
+        azim, elev = stationAzimAlt(meteor.eciAtTime(times - delay), jds, lat, lon, ele)
 
         # Add noise to the measurements
         azim = azim + rng.normal(0, noise, len(azim))/np.cos(elev)
@@ -445,8 +460,10 @@ def observeStraightMeteor(noise=1e-4, seed=1, duration=STRAIGHT_DURATION, v_init
     times, points, begin, radiant_eci = straightMeteorPoints(duration=duration, v_init=v_init, \
         elevation=elevation, gravity_drop=gravity_drop)
 
+    # Take the directions as true ones, without a star's refraction removed, so they are not corrected for the
+    #   refraction of the meteor
     traj_kwargs = dict(meastype=2, max_toffset=1.0, gravity_correction=False, monte_carlo=False, \
-        show_plots=False, save_results=False, verbose=False, air_rotation=False)
+        show_plots=False, save_results=False, verbose=False, air_rotation=False, meteor_refraction=False)
     traj_kwargs.update(kwargs)
     traj = Trajectory(STRAIGHT_JDT_REF, **traj_kwargs)
 

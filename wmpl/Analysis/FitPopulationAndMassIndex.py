@@ -9,7 +9,6 @@ import os
 import numpy as np
 import matplotlib.pyplot as plt
 import scipy.stats
-import scipy.misc
 
 
 def line(x, m, k):
@@ -42,7 +41,7 @@ def fitSlope(input_data, mass, ref_point=None):
             - inflection_point: [float] Magnitude or mass at which the PDF has the inflection point.
             - ref_point: [float] The reference point at which the slope is taken. +1 mag brighter if the 
                 magnitudes are given, and +0.4 higher in log mass if masses are used.
-            - slope: [float] The derivative of the PDF at the reference point.
+            - slope: [float] Negative derivative of the log10 survival function at the reference point.
             - slope_report: [float] Population or mass index.
             - sign: [float] Sign of the slope. It's negative for the population index because the magnitude
                 scale is inverted.
@@ -56,9 +55,11 @@ def fitSlope(input_data, mass, ref_point=None):
     # Kolmogorov-Smirnov test
     kstest = scipy.stats.kstest(input_data, scipy.stats.gamma.cdf, params)
 
-    # Compute the derivative of the PDF
+    # Compute the derivative of the PDF by central differences
+    dx = 0.01
     x_arr = np.linspace(np.min(input_data), np.max(input_data), 100)
-    pdf_derivative = scipy.misc.derivative(scipy.stats.gamma.pdf, x_arr, dx=0.01, args=params)
+    pdf_derivative = (scipy.stats.gamma.pdf(x_arr + dx, *params) \
+        - scipy.stats.gamma.pdf(x_arr - dx, *params))/(2*dx)
 
     # Find the minimum of the PDF derivative
     inflection_point = x_arr[pdf_derivative.argmin()]
@@ -75,12 +76,10 @@ def fitSlope(input_data, mass, ref_point=None):
             ref_point = inflection_point + 0.4
 
 
-    # Find the slope of the log survival function
-    def logsf(*args, **kwargs):
-        return np.log10(scipy.stats.gamma.sf(*args, **kwargs))
-
-    slope = 1.0/(10**scipy.misc.derivative(logsf, ref_point, dx=0.01, args=params))
-    slope = np.log10(slope)
+    # Take the negative slope of the log survival function at the reference point
+    logsf_low = np.log10(scipy.stats.gamma.sf(ref_point - dx, *params))
+    logsf_high = np.log10(scipy.stats.gamma.sf(ref_point + dx, *params))
+    slope = (logsf_low - logsf_high)/(2*dx)
 
 
     # Compute the slope for reporting, the sign for plotting

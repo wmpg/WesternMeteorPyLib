@@ -1,5 +1,5 @@
 """ Tests that the comparison plot of the GUI does not change the observations from a .met file, which the
-automated fit and the time offset of the simulation use afterwards, and that its legend names the renamed
+fits and the time offset of the simulation use afterwards, and that its legend names the renamed
 CAMO sites.
 
 Run with pytest:
@@ -18,8 +18,9 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-from wmpl.MetSim.GUI import MetSimGUI, plotObsAndSimComparison
+from wmpl.MetSim.GUI import plotObsAndSimComparison
 from wmpl.MetSim.Tests.DisplacedFirstPoint import simulate, observe
+from wmpl.MetSim.VisiblePoints import visibleLightCurves
 
 
 
@@ -69,9 +70,10 @@ def testComparisonPlotKeepsTheMetSites():
     for key in ['height_data', 'abs_mag_data', 'time_data']:
         assert sorted(getattr(met_obs, key)) == sorted(getattr(met_obs_before, key))
 
-    # The input data of the fit has all points of the trajectory and of the .met file
-    fit_input_data = MetSimGUI.fitInputData(SimpleNamespace(traj=traj, ecsv_obs=None, met_obs=met_obs))
-    assert len(fit_input_data) == 2*sum(len(obs.time_data) for obs in traj.observations)
+    # The light curves of the fit have all points of the trajectory and of the .met file
+    light_curves = visibleLightCurves(traj, met_obs=met_obs)
+    assert sum(len(points.abs_mag_data) for points in light_curves) \
+        == 2*sum(len(obs.time_data) for obs in traj.observations)
 
 
 
