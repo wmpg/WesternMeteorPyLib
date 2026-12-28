@@ -1,6 +1,7 @@
 """ Tests of the simulation of a meteor fitted on the Earth on another planet.
 
 All atmospheres are synthetic and exponential. The tests check that:
+    - the example density profile of the guide is read and follows its formula,
     - the same planet gives back the same heights and the same light curve, for all conditions,
     - the heights agree with the ones computed from the exponential atmosphere and the energy conservation,
     - the pressure at every fragmentation, as MetSim computes it, is the same on both planets,
@@ -29,12 +30,18 @@ from wmpl.MetSim.GUI import FragmentationEntry, loadConstants, saveConstants, sa
 from wmpl.MetSim.MetSimErosion import Constants, atmDensity, energyReceivedBeforeErosion, runSimulation
 from wmpl.MetSim.PlanetMeteor import CONDITIONS, H_INIT, peakOfLightCurve, planetConstants, simulateOnPlanet
 from wmpl.MetSim.Tests.ExampleGUI import openGUI, qtApp
+from wmpl.Utils.AtmosphereDensity import atmDensTable, loadPlanetAtmosphere
 from wmpl.Utils.PlanetEncounter import PLANETS
 
 
 # Density at the ground (kg/m^3) and scale height (m) of the synthetic atmospheres
 EARTH_ATMOSPHERE = (1.3, 7000.0)
 MARS_ATMOSPHERE = (0.015, 10500.0)
+
+# Example density profile, and the density at the ground (kg/m^3) and the scale height (m) of its formula
+EXAMPLE_PROFILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'examples', \
+    'mars_atmosphere_example.csv')
+EXAMPLE_ATMOSPHERE = (0.02, 11000.0)
 
 
 
@@ -476,6 +483,28 @@ def testTheGUIKeepsThePlanet(qtApp, tmp_path):
     warnings = savedFitWarnings(loadConstants(json_path)[0], gui.atm_info_event)
     assert len(warnings) == 1
     assert "Mars" in warnings[0]
+
+
+
+def testExampleDensityProfile():
+    """ Compare the example density profile with its formula, and simulate a meteor with both of them. """
+
+    atm_table = loadPlanetAtmosphere(EXAMPLE_PROFILE, ht_top=H_INIT)
+
+    # Check the density at the heights of the table and between them
+    ht_arr = np.array([0.0, 34000.0, 100000.0, 125000.0, H_INIT, 200000.0])
+    dens_arr = EXAMPLE_ATMOSPHERE[0]*np.exp(-ht_arr/EXAMPLE_ATMOSPHERE[1])
+    assert np.allclose(atmDensTable(ht_arr, *atm_table), dens_arr, rtol=1e-3, atol=0)
+
+    # Simulate the meteor on Mars
+    peaks = []
+    for table in (atm_table, exponentialTable(*EXAMPLE_ATMOSPHERE)):
+        _, sr_planet, events = simulateOnPlanet(fittedConstants(), 'mars', table, 15000.0)
+        peaks.append(peakOfLightCurve(sr_planet))
+        assert all([event.height_planet is not None for event in events])
+
+    print("Peak with the file and with the formula:", peaks)
+    assert np.allclose(peaks[0], peaks[1], rtol=1e-3)
 
 
 
