@@ -1409,12 +1409,12 @@
       <rect>
        <x>200</x>
        <y>60</y>
-       <width>57</width>
+       <width>31</width>
        <height>15</height>
       </rect>
      </property>
      <property name="text">
-      <string>A</string>
+      <string>&lt;p&gt;&amp;Gamma;A&lt;/p&gt;</string>
      </property>
      <property name="alignment">
       <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
@@ -1452,33 +1452,35 @@
       <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
      </property>
     </widget>
-    <widget class="QLabel" name="label_35">
+    <widget class="QComboBox" name="gammaAComboBox">
      <property name="geometry">
       <rect>
-       <x>200</x>
-       <y>90</y>
-       <width>57</width>
-       <height>15</height>
-      </rect>
-     </property>
-     <property name="text">
-      <string>&lt;p&gt;&amp;Gamma;&lt;/p&gt;</string>
-     </property>
-     <property name="alignment">
-      <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
-     </property>
-    </widget>
-    <widget class="QLineEdit" name="inputShapeFact">
-     <property name="geometry">
-      <rect>
-       <x>270</x>
+       <x>237</x>
        <y>60</y>
-       <width>71</width>
+       <width>150</width>
        <height>23</height>
       </rect>
      </property>
+     <property name="toolTip">
+      <string>Product of the drag coefficient and the shape factor: 1.21 for faint meteors, 0.78 for fireballs, or a custom value typed in the box below</string>
+     </property>
+     <item>
+      <property name="text">
+       <string>Faint meteors</string>
+      </property>
+     </item>
+     <item>
+      <property name="text">
+       <string>Fireballs</string>
+      </property>
+     </item>
+     <item>
+      <property name="text">
+       <string>Custom</string>
+      </property>
+     </item>
     </widget>
-    <widget class="QLineEdit" name="inputGamma">
+    <widget class="QLineEdit" name="inputGammaA">
      <property name="geometry">
       <rect>
        <x>270</x>

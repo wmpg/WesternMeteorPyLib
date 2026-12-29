@@ -16,6 +16,7 @@ simulation computes is explained in [the MetSim ablation model](MetSim.md).
   - [Light curve file](#light-curve-file)
   - [USG/CNEOS input file](#usgcneos-input-file)
 - [Making the fit](#making-the-fit)
+  - [Drag of faint meteors and fireballs](#drag-of-faint-meteors-and-fireballs)
   - [Fragmentation file](#fragmentation-file)
   - [Stations used in the fits](#stations-used-in-the-fits)
   - [Going back to an earlier solution](#going-back-to-an-earlier-solution)
@@ -142,8 +143,7 @@ As the file is run as Python code, only open files you trust.
 ## Making the fit
 
 1. Set the mass, the speed, the bulk density and the ablation coefficient, and click `Run simulation`.
-   For a fireball, also set the shape factor `A` to 0.78 and keep `Γ` at 1. The default `A` of 1.21 is for faint meteors,
-   see [the drag coefficient](MetSim.md#the-drag-coefficient-078-for-fireballs-121-for-faint-meteors).
+   For a fireball, also choose `Fireballs` in the menu `ΓA`, see [Drag of faint meteors and fireballs](#drag-of-faint-meteors-and-fireballs).
 2. Compare the light curve, the velocity and the lag with the observations. `Fit time offset t0` fits the time
    at which the simulation passes the first observed point.
 3. Turn on the erosion if the meteoroid sheds grains, and add a fragmentation file if it breaks up. The types
@@ -154,6 +154,26 @@ As the file is run as Python code, only open files you trust.
    best values of the parameters you choose and their uncertainties. The state of a running fit is shown next to the
    button.
 5. Click `Save fit parameters`.
+
+### Drag of faint meteors and fireballs
+
+![The menu with the drag for faint meteors, for fireballs and a custom value](figures/MetSimGUI_drag_menu.png)
+
+The menu `ΓA` sets the product of the drag coefficient `Γ` and the shape factor `A`, which decides how strongly a body of a
+given mass and density slows down:
+
+- `Faint meteors`: 1.21, the default.
+- `Fireballs`: 0.78, for bodies larger than a few cm.
+- `Custom`: the value typed in the box below the menu.
+
+The box shows the value which is used. [The MetSim guide](MetSim.md#the-drag-coefficient-078-for-fireballs-121-for-faint-meteors) explains where the values come from
+and which one to use for the sizes in between.
+
+- **Saved fits** are loaded with their own `Γ` and `A`, and the menu shows `Custom` if their product is another value.
+- **Fragmentation file:** the `Gamma` of an entry is relative to the one in the `INIT` line. An entry with the same `Gamma`
+  has the `ΓA` of the menu, and one with half of it has half of the `ΓA`.
+- **Fit window:** the drag coefficient in the table is `Γ` alone, which is 1 at the start of a new fit. A fitted value of
+  1.1 means that `ΓA` is 10% larger than the one in the menu, and the menu shows the new product after `Accept`.
 
 ### Fragmentation file
 
