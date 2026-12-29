@@ -13,8 +13,8 @@ import functools
 import numpy as np
 
 from wmpl.Trajectory.FragmentTrajectories import fragmentFlights, fragmentFlightReport
-from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, PICK_DRIFT, T_SEP, observeFragment, \
-    separatedFragment, solvedMeteor
+from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, PICK_DRIFT, T_SEP, SeparatedFragment, \
+    observeFragment, separatedFragment, solvedMeteor
 
 
 # Stations which see the fragment, close to each other so they hardly converge
@@ -107,6 +107,28 @@ def testAFragmentWhichDoesNotFitIsNoted():
     fit.chi2 = fit.chi2 + 100.0*fit.n_points
 
     assert "does not move as one body" in fragmentFlightReport({1: fit})
+
+
+
+def testAFragmentWhichBreaksUpAgainIsNoted():
+    """ Check that a fragment which breaks up again while it is seen is noted, as its ballistic coefficient is
+        wrong then, with picks whose drift hides most of its distance to the best flight.
+    """
+
+    # Double its ballistic coefficient in the middle of its track
+    meteor, flight = solvedMeteor(PICK_DRIFT)
+    fragment = SeparatedFragment(meteor, T_SEP, K_SEP, break_up=(3.6, 2.0))
+    fragment_obs = observeFragment(fragment, stations=CLOSE_STATIONS, drift=PICK_DRIFT)
+    fits = fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit)
+    summary = fits[1].summary()
+
+    assert not (summary['k_sep'][0] <= K_SEP <= summary['k_sep'][-1])
+    assert summary['chi2'] < 4.0*fits[1].n_points
+
+    report = fragmentFlightReport(fits)
+    assert "does not move as one body" in report
+    assert "use its separation height, ballistic coefficient and mass" in report
+    assert max([len(line) for line in report.split("\n")]) <= 110
 
 
 

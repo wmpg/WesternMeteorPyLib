@@ -36,7 +36,8 @@ PICK_DRIFT_TIME = 0.4
 
 
 class SeparatedFragment(object):
-    def __init__(self, meteor, t_sep, k_sep, sigma=ABLATION_COEFF_CHONDRITE, t_end=T_END, v_side=(0.0, 0.0)):
+    def __init__(self, meteor, t_sep, k_sep, sigma=ABLATION_COEFF_CHONDRITE, t_end=T_END, v_side=(0.0, 0.0), \
+        break_up=None):
         """ Integrate the motion of a fragment released from a synthetic meteor, in ECI coordinates.
 
         Arguments:
@@ -49,6 +50,8 @@ class SeparatedFragment(object):
             t_end: [float] End of the integration (s). T_END by default.
             v_side: [tuple] Velocities the fragment gets across the motion at the separation, one horizontal
                 and the other perpendicular to it (m/s). (0.0, 0.0) by default.
+            break_up: [tuple] Time at which the fragment breaks up again (s) and factor by which its ballistic
+                coefficient grows then. None by default, for a fragment which stays as one body.
         """
 
         # The visible part begins at the separation
@@ -57,6 +60,7 @@ class SeparatedFragment(object):
         self.air_rotation = True
 
         omega = np.array([0.0, 0.0, 2*np.pi/86164.09053])
+        t_break, k_factor = (np.inf, 1.0) if (break_up is None) else break_up
 
         def derivatives(t, state):
 
@@ -68,9 +72,11 @@ class SeparatedFragment(object):
             lat, lon, ht = cartesian2Geo(JDT_REF, *pos)
             rho = getAtmDensity(lat, lon, ht, JDT_REF)
 
-            acc = -k*rho*speed*vel_air - G*EARTH.MASS*pos/np.sum(pos**2)**1.5
+            # Slow it down as the largest piece after the break-up, which ablates faster too
+            factor = k_factor if (t > t_break) else 1.0
+            acc = -factor*k*rho*speed*vel_air - G*EARTH.MASS*pos/np.sum(pos**2)**1.5
 
-            return np.r_[vel, acc, sigma*k**2*rho*speed**3/3.0]
+            return np.r_[vel, acc, factor*sigma*k**2*rho*speed**3/3.0]
 
         # Add the velocity across the motion to that of the meteor
         pos, vel = meteor.eciAtTime(t_sep)[0], meteor.velocityAtTime(t_sep)[0]
