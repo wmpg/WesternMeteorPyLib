@@ -207,6 +207,13 @@ The intervals do not include the errors of the air density, to which the ballist
 proportional, nor of the ablation coefficient. The picks of a fragment can drift more than those of the main
 one, e.g. along its wake. If they do, give larger errors with `--fragerr`.
 
+If the points are further from the best flight than their errors allow (a probability of the chi-square under
+0.001), the report notes that the fragment does not move as one body released from the main one. It can be
+another body, different fragments under one number, a fragment which broke up again, or one which ablates more
+than assumed. Its height of separation, ballistic coefficient and mass should not be used then. None of 1920
+simulated fragments which are one body with the assumed ablation coefficient got the note, and 52 % of 640
+which broke up again while they were seen did, so a fragment without it may have broken up again too.
+
 A heavier fragment which separated higher arrives at the same place as a lighter one which separated lower, so
 the height and the mass are correlated, and both are poorly known for a short track. If the height is known,
 `FragmentFit.summary(ht_min, ht_max)` gives the values for a separation in that range, and

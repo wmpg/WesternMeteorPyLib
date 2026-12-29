@@ -12,6 +12,7 @@ import itertools
 import os
 
 import numpy as np
+import scipy.stats
 
 from wmpl.Formats.ECSV import ecsvFragments, loadECSVs
 from wmpl.Formats.GenericFunctions import pointsToUse, prepareObservations, solveTrajectoryGeneric
@@ -46,8 +47,8 @@ FRAGMENT_TIMING_LIMIT = 1000.0
 #   one it is there (s)
 FRAGMENT_END_WINDOW = 0.5
 
-# Chi-square per point beyond which a fragment does not fly as released from the main one
-FRAGMENT_FLIGHT_CHI2_LIMIT = 4.0
+# Probability of the chi-square of a fragment below which it does not fly as released from the main one
+FRAGMENT_FLIGHT_MIN_PROBABILITY = 0.001
 
 
 
@@ -1105,10 +1106,14 @@ def fragmentFlightReport(fits, flares=None):
             out_str += "      mass {:s} kg at the separation, {:s} kg at its last point\n".format( \
                 intervalStr(at_flare['mass_sep']), intervalStr(at_flare['mass_last']))
 
+        # Compute the probability of its chi-square, with the height and the ballistic coefficient fitted
+        probability = scipy.stats.chi2.sf(summary['chi2'], fit.n_points - 2)
+
         # Warn about a fragment which does not move as one released from the main one
-        if summary['chi2'] > FRAGMENT_FLIGHT_CHI2_LIMIT*fit.n_points:
+        if probability < FRAGMENT_FLIGHT_MIN_PROBABILITY:
             out_str += "  NOTE: it does not move as one body released from the main one: another body, " \
-                "different\n        fragments under one number, or did it break up again?\n"
+                "different\n        fragments under one number, a second break-up, or more ablation than " \
+                "assumed? Do not\n        use its separation height, ballistic coefficient and mass\n"
 
         # Warn about a fragment whose lag is within the errors, or which almost stopped
         if (summary['k_sep'][0] < 1.1*FRAGMENT_K_MIN) or (summary['k_sep'][-1] > 0.9*FRAGMENT_K_MAX):
