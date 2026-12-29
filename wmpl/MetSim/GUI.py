@@ -41,7 +41,7 @@ from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensity, atmDensPoly,
 from wmpl.Utils.Math import mergeClosePoints, findClosestPoints, vectMag, vectNorm, lineFunc, meanAngle, \
     weightedMedian, sphericalToCartesian
 from wmpl.Utils.Misc import precisionText
-from wmpl.Utils.Physics import calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
+from wmpl.Utils.Physics import GAMMA_A, calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.Plotting import saveImage
 from wmpl.Utils.TrajConversions import unixTime2JD, datetime2JD, jd2Date, geo2Cartesian, cartesian2Geo, \
@@ -90,6 +90,10 @@ FIT_STATE_INTERVAL = 5.0
 
 # Lines of the result of a fit which was not accepted yet
 FIT_CANDIDATE_STYLE = {'color': 'magenta', 'linewidth': 1.5, 'alpha': 0.8, 'label': "Fit, not accepted"}
+
+# Products of the drag coefficient and the shape factor in the drop-down menu, for faint meteors and fireballs,
+#   in the order of the menu, whose last item is a custom value
+GAMMA_A_CHOICES = (1.21, GAMMA_A)
 
 # Input parameters of the fragmentation entries
 FRAG_ENTRY_INPUTS = ['frag_type', 'height', 'number', 'mass_percent', 'sigma', 'gamma', 'erosion_coeff', \
@@ -1215,6 +1219,9 @@ class FragmentationContainer(object):
 # of that fragment. The outputs of such an entry are those of one of these fragments.
 # The Name and the Parent are two optional columns after the Mass index, separated by commas. Older versions of WMPL
 # cannot read files with these columns.
+#
+# An entry with the Gamma of the INIT line has the Gamma*A chosen in the GUI, and one with half of it has half of the
+# Gamma*A.
 #
 """
 
@@ -3515,6 +3522,9 @@ class MetSimGUI(QMainWindow):
         # Update boxes when the luminous efficiency type is changes
         self.lumEffComboBox.currentIndexChanged.connect(self.updateLumEffType)
 
+        # Show the chosen product of the drag coefficient and the shape factor
+        self.gammaAComboBox.currentIndexChanged.connect(self.updateGammaA)
+
         self.wakePlotUpdateButton.clicked.connect(self.updateWakePlot)
         self.wakeIncrementPlotHeightButton.clicked.connect(self.incrementWakePlotHeight)
         self.wakeDecrementPlotHeightButton.clicked.connect(self.decrementWakePlotHeight)
@@ -3841,11 +3851,16 @@ class MetSimGUI(QMainWindow):
         self._writeBox(self.inputMassInit, const.m_init, "{:.2e}")
         self._writeBox(self.inputAblationCoeff, const.sigma, "{:.4f}", unit=1e-6)
         self._writeBox(self.inputVelInit, const.v_init, "{:.3f}", unit=1000)
-        self._writeBox(self.inputShapeFact, const.shape_factor, "{:.2f}")
-        self._writeBox(self.inputGamma, const.gamma, "{:.2f}")
         self._writeBox(self.inputZenithAngle, const.zenith_angle, "{:.3f}", unit=np.radians(1.0))
         self._writeBox(self.inputLumEff, const.lum_eff, "{:.2f}")
-        
+
+        # Show the product of the drag coefficient and the shape factor, and its item in the menu
+        gamma_a = const.gamma*const.shape_factor
+        self._writeBox(self.inputGammaA, gamma_a, "{:.3g}")
+        is_choice = [np.isclose(gamma_a, choice, rtol=1e-6) for choice in GAMMA_A_CHOICES]
+        self.gammaAComboBox.setCurrentIndex(is_choice.index(True) if any(is_choice) else len(is_choice))
+        self.inputGammaA.setDisabled(any(is_choice))
+
         # Block the signal so that showing the previous simulation does not change the current model
         self.lumEffComboBox.blockSignals(True)
         self.lumEffComboBox.setCurrentIndex(const.lum_eff_type)
@@ -3964,6 +3979,23 @@ class MetSimGUI(QMainWindow):
 
 
         self.updateInputBoxes()
+
+
+    def updateGammaA(self):
+        """ Show the product of the drag coefficient and the shape factor chosen in the drop-down menu. Only a
+            custom value can be typed.
+        """
+
+        if self.writing_input_boxes:
+            return None
+
+        index = self.gammaAComboBox.currentIndex()
+        is_custom = index >= len(GAMMA_A_CHOICES)
+
+        if not is_custom:
+            self._writeBox(self.inputGammaA, GAMMA_A_CHOICES[index], "{:.3g}")
+
+        self.inputGammaA.setDisabled(not is_custom)
 
 
     def updateLumEffType(self):
@@ -4328,10 +4360,14 @@ class MetSimGUI(QMainWindow):
         self.const.m_init = self._tryReadBox(self.inputMassInit, self.const.m_init)
         self.const.sigma = self._tryReadBox(self.inputAblationCoeff, self.const.sigma, unit=1e-6)
         self.const.v_init = self._tryReadBox(self.inputVelInit, self.const.v_init, unit=1000)
-        self.const.shape_factor = self._tryReadBox(self.inputShapeFact, self.const.shape_factor)
-        self.const.gamma = self._tryReadBox(self.inputGamma, self.const.gamma)
         self.const.zenith_angle = self._tryReadBox(self.inputZenithAngle, self.const.zenith_angle, \
             unit=np.radians(1.0))
+
+        # Change only the shape factor if there is a new product of the drag coefficient and the shape factor
+        gamma_a = self.const.gamma*self.const.shape_factor
+        gamma_a_read = self._tryReadBox(self.inputGammaA, gamma_a)
+        if gamma_a_read != gamma_a:
+            self.const.shape_factor = gamma_a_read/self.const.gamma
 
         # If the bulk density is higher than the grain density, set the grain density to the bulk density
         if self.const.rho > self.const.rho_grain:

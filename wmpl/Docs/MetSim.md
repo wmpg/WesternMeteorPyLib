@@ -76,18 +76,20 @@ below the line (next section).
 
 ## The drag coefficient: 0.78 for fireballs, 1.21 for faint meteors
 
-The simulation only uses the product `Gamma*A` of the drag coefficient and the shape factor. MetSim starts with
-`Gamma = 1` and `A = 1.21`, which is right for faint meteors. **For fireballs, set `Gamma = 1` and `A = 0.78`**:
+The simulation only uses the product `Gamma*A` of the drag coefficient and the shape factor. MetSim starts with 1.21,
+which is right for faint meteors. **For fireballs, choose `Fireballs` in the menu `ΓA` of the GUI**, which sets 0.78:
 
-| Meteor | `Gamma*A` | GUI and saved fit | Prior file |
+| Meteor | `Gamma*A` | Menu `ΓA` in the GUI | Prior file |
 |---|---|---|---|
-| Faint meteors, up to a few mm | 1.21 | `Gamma = 1`, `A = 1.21` (default) | no lines needed |
-| Fireballs, larger than a few cm | 0.78 | `Gamma = 1`, `A = 0.78` | `gamma,1.0,fix` and `shape_factor,0.78,fix` |
+| Faint meteors, up to a few mm | 1.21 | `Faint meteors` (default) | no lines needed |
+| Fireballs, larger than a few cm | 0.78 | `Fireballs` | `gamma,1.0,fix` and `shape_factor,0.78,fix` |
+| Any other value | | `Custom`, and type the value below | `gamma,1.0,fix` and `shape_factor` with the value |
 
-`Gamma` is half of the drag coefficient `C_d` used in aerodynamics. With `Gamma = 1`, the dynamic pressures in the GUI
-stay `rho_atm*v^2`, the form in which the strengths of meteoroids are usually published. The `Gamma` of a fragmentation
-entry is multiplied by the same `A`, so 1 is also the usual value there. An older fit with `Gamma = 0.65` and `A = 1.21`
-has the same product. The masses of fireballs elsewhere in WMPL use the same 0.78 (`wmpl.Utils.Physics.GAMMA_A`).
+`Gamma` is half of the drag coefficient `C_d` used in aerodynamics. The menu only changes `A` (`shape_factor` in the
+saved fit) and leaves `Gamma` at 1. The dynamic pressures in the GUI then stay `rho_atm*v^2`, the form in which the
+strengths of meteoroids are usually published. The `Gamma` of a fragmentation entry is multiplied by the same `A`, so 1 is
+also the usual value there. An older fit with another `Gamma` keeps it, and the menu shows its product. The masses of
+fireballs elsewhere in WMPL use the same 0.78 (`wmpl.Utils.Physics.GAMMA_A`).
 
 The value matters: for the same deceleration, the mass goes as `(Gamma*A)^3` and the density as `(Gamma*A)^1.5`. A
 fireball modelled with 1.21 instead of 0.78 needs 3.7 times the mass or 1.9 times the density.
