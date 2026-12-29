@@ -142,6 +142,8 @@ As the file is run as Python code, only open files you trust.
 ## Making the fit
 
 1. Set the mass, the speed, the bulk density and the ablation coefficient, and click `Run simulation`.
+   For a fireball, also set the shape factor `A` to 0.78 and keep `Γ` at 1. The default `A` of 1.21 is for faint meteors,
+   see [the drag coefficient](MetSim.md#the-drag-coefficient-078-for-fireballs-121-for-faint-meteors).
 2. Compare the light curve, the velocity and the lag with the observations. `Fit time offset t0` fits the time
    at which the simulation passes the first observed point.
 3. Turn on the erosion if the meteoroid sheds grains, and add a fragmentation file if it breaks up. The types

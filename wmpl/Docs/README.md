@@ -20,10 +20,10 @@ and what the options are for.
   the orbit around the Earth before the atmosphere, and its uncertainties.
 - [REBOUND orbital integration](REBOUND.md) — integrating a meteoroid orbit backwards or forwards,
   close encounters and impacts, Monte Carlo clones, radiation forces, and chaos indicators.
-- [The MetSim ablation model](MetSim.md) — what the erosion simulation computes, gravity, stepping through
-  time, erosion into grains, the fragmentation entries, checks against an exact solution, old fits run again,
-  how to choose the time step, and simulating a fitted meteor on Mars or another planet and checking
-  if a camera would detect it there.
+- [The MetSim ablation model](MetSim.md) — what the erosion simulation computes, which drag coefficient to
+  use for fireballs and faint meteors, gravity, stepping through time, erosion into grains, the fragmentation
+  entries, checks against an exact solution, old fits run again, how to choose the time step, and simulating a
+  fitted meteor on Mars or another planet and checking if a camera would detect it there.
 - [Fitting a meteor by hand with the MetSim GUI](MetSimGUI.md) — the options, the formats of the light curve
   and USG/CNEOS input files, the saved files, and how to go on from a manual fit to the uncertainties.
 - [DynestyMetSim](../Dynesty/README.md) — nested-sampling fits of the erosion ablation model to a

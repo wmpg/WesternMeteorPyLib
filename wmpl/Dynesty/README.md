@@ -23,6 +23,7 @@
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
   - [The Wake](#the-wake)
   - [Relative Noise of the Light Curve](#relative-noise-of-the-light-curve)
+  - [Drag Coefficient](#drag-coefficient)
   - [Recovered Mass and Calibration Error](#recovered-mass-and-calibration-error)
   - [Advanced Configuration](#advanced-configuration)
 - [Output Description](#output-description)
@@ -624,6 +625,13 @@ noise_lum, lum_min/10, lum_max, log   # Constant noise [W]
 noise_lum_rel, 0.001, 1, log          # Relative noise
 ```
 The gray band in the residuals of the luminosity shows both parts together. A `noise_lum_rel` above about 0.3 means that the simulation does not follow the light curve.
+
+### Drag Coefficient
+Fireballs should be fitted with a product of the drag coefficient and the shape factor of 0.78, and faint meteors with the default of 1.21. The [MetSim guide](../Docs/MetSim.md#the-drag-coefficient-078-for-fireballs-121-for-faint-meteors) explains why and which value to use for sizes in between. With `--metsim_json`, both values are taken from the manual fit. With a prior file, add these lines for a fireball:
+```text
+gamma, 1.0, fix                       # Drag coefficient
+shape_factor, 0.78, fix               # Shape factor
+```
 
 ### Recovered Mass and Calibration Error
 The deceleration only gives the drag relative to the mass: with the same lag, the mass goes as the drag coefficient `gamma` to the power of three. The mass itself comes from the light curve. An error in the calibration of the magnitudes therefore changes the mass and the drag coefficient together, and the fit does not show it. If a meteorite was recovered, its mass can separate them.
