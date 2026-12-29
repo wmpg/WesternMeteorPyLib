@@ -19,7 +19,7 @@ from wmpl.Trajectory.FragmentProjections import poorFragmentTrajectories, proces
     unsolvedFragmentReport, unsolvedFragments
 from wmpl.Trajectory.FragmentTrajectories import mainDragFit
 from wmpl.Trajectory.Tests.SyntheticEvent import DIRECTION, FPS, FRAGMENT_START, N_FRAMES, SPEED, \
-    mainPoint, monteCarloRuns, onPath, solveMain, station, writeEvent
+    mainPoint, monteCarloRuns, onPath, solveMain, solveMainWithRuns, station, writeEvent
 from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import ecef2LatLonAlt
@@ -206,19 +206,18 @@ def testAFragmentSeenAfterTheMainOneIsComparedWithItsDragFit(tmp_path):
 
 
 
-def testTheTimeOffsetOfTheStationIsTheOneOfTheMainTrajectory(tmp_path):
+def testTheTimeOffsetOfTheStationIsTheOneOfTheMainTrajectory(tmp_path, monkeypatch):
     """ Check that a clock 40 ms late at the station of the fragment, which is not the reference station, does
         not make it appear behind the main one, which at this speed would be 800 m, also in the Monte Carlo
         runs of the solver, so that only the error of the time offset is left in the uncertainty.
     """
 
     paths = writeEvent(tmp_path, {'XX0002': {1: onPath}}, clocks={'XX0002': 0.040})
-    traj = solveMain(paths, tmp_path, estimate_timing_vel=True, monte_carlo=True, mc_runs=3, mc_cores=1, \
-        calc_orbit=True)
+    traj, runs = solveMainWithRuns(paths, tmp_path, monkeypatch, estimate_timing_vel=True)
 
     assert np.max(np.abs(traj.time_diffs_final)) > 0.03
 
-    frag = unsolvedFragments(traj, paths, [1], mainDragFit(traj), mc_trajs=traj.mc_traj_list)[0]
+    frag = unsolvedFragments(traj, paths, [1], mainDragFit(traj), mc_trajs=runs)[0]
 
     assert frag['station_id'] == 'XX0002'
     assert np.max(np.abs(frag['ahead'])) < 30.0

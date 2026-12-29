@@ -18,7 +18,8 @@ from wmpl.Formats.ECSV import ecsvFragments, loadECSVs
 from wmpl.Trajectory.FlareHeights import projectPoints, timeReferenceStations, timeReferenceStr
 from wmpl.Trajectory.FragmentTrajectories import FRAGMENT_END_WINDOW, FRAGMENT_MIN_CONVERGENCE, \
     FRAGMENT_OFF_PATH_LIMIT, addToReport, convergenceAngle, fragmentFlightReport, fragmentFlights, \
-    mainDragFit, offMainPath, originalPicksTrajectory, projectionMismatch, saveWithOriginalPicks
+    mainDragFit, monteCarloRuns, offMainPath, originalPicksTrajectory, projectionMismatch, \
+    saveWithOriginalPicks
 from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR, pickNoise, stationErrors
 from wmpl.Utils.Math import valuesAtEnds, vectNorm
 from wmpl.Utils.TrajConversions import jd2Date
@@ -566,7 +567,7 @@ def processProjections(traj, ecsv_paths, fragment_trajs, flares=None, **kwargs):
         return []
 
     traj_orig = originalPicksTrajectory(traj)
-    mc_trajs = getattr(traj, 'mc_traj_list', None)
+    mc_trajs = monteCarloRuns(traj)
     drag_fit = mainDragFit(traj_orig)
 
     # Project the fragments which were not solved, and those whose trajectory says little

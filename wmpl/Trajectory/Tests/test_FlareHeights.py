@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 
 import copy
 import os
+import pickle
 import sys
 
 import numpy as np
@@ -17,7 +18,7 @@ import numpy as np
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Trajectory.FlareHeights import flareHeights, flareReport, loadFlares, processFlares, projectPoints
 from wmpl.Trajectory.Tests.SyntheticEvent import DIRECTION, FPS, FRAGMENT_START, SPEED, flaggedEvent, \
-    flagFrames, mainPoint, monteCarloRuns, solveMain, writeEvent
+    flagFrames, mainPoint, monteCarloRuns, solveMain, solveMainWithRuns, writeEvent
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
 from wmpl.Utils.DragFit import DragFit
 from wmpl.Utils.Math import vectNorm
@@ -189,7 +190,23 @@ def testTheHeightOfAFlareHasTheNoiseOfThePicks(tmp_path, monkeypatch):
 
 
 
-def testTheTimeOffsetsOfTheRunsAreNotAddedTwice(tmp_path):
+def testTheRunsAreLoadedFromTheSavedResults(tmp_path, monkeypatch):
+    """ Check that the flares take the Monte Carlo runs from the saved results, and that the solution does not
+        have them, as they would be in every file it is saved to.
+    """
+
+    paths = writeEvent(tmp_path)
+    flagFrames(paths, 'XX0002', flares=[FLARE])
+    traj, runs = solveMainWithRuns(paths, tmp_path, monkeypatch)
+
+    assert len(runs) >= 3
+    assert len(pickle.dumps(traj, protocol=2)) < 1.5*len(pickle.dumps(runs[0], protocol=2))
+
+    assert processFlares(traj, paths)[0]['ht_std_mc'] is not None
+
+
+
+def testTheTimeOffsetsOfTheRunsAreNotAddedTwice(tmp_path, monkeypatch):
     """ Check that a flare is at the same time in all Monte Carlo runs of an event with a clock 40 ms late, as
         both methods of the solver apply the time offsets of a run to its times.
     """
@@ -199,13 +216,13 @@ def testTheTimeOffsetsOfTheRunsAreNotAddedTwice(tmp_path):
 
     for drag_fit_timing in (False, True):
 
-        traj = solveMain(paths, tmp_path, estimate_timing_vel=True, drag_fit_timing=drag_fit_timing, \
-            monte_carlo=True, mc_runs=3, mc_cores=1, calc_orbit=True)
+        traj, runs = solveMainWithRuns(paths, tmp_path, monkeypatch, estimate_timing_vel=True, \
+            drag_fit_timing=drag_fit_timing)
 
         assert (traj.drag_timing_fit is not None) == drag_fit_timing
-        assert any(np.max(np.abs(run.time_diffs_final)) > 0.03 for run in traj.mc_traj_list)
+        assert any(np.max(np.abs(run.time_diffs_final)) > 0.03 for run in runs)
 
-        flares = flareHeights(traj, paths, mc_trajs=traj.mc_traj_list)
+        flares = flareHeights(traj, paths, mc_trajs=runs)
 
         assert len(flares) == 1
         assert flares[0]['t_std_mc'] < 1e-3

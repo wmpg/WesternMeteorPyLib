@@ -15,7 +15,7 @@ import numpy as np
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.GenericFunctions import pointsToUse
 from wmpl.Trajectory.FragmentTrajectories import addToReport, appliedTimeOffsets, mainDragFit, \
-    originalPicksTrajectory, saveWithOriginalPicks, solverStationIDs, updateKML
+    monteCarloRuns, originalPicksTrajectory, saveWithOriginalPicks, solverStationIDs, updateKML
 from wmpl.Trajectory.Trajectory import ObservedPoints
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
 from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR, driftCovariance, pickNoise, stationNoise
@@ -970,7 +970,7 @@ def processFlares(traj, ecsv_paths, save_kml=False, kml_measured=False):
 
     # Use the solution with the original picks, which the saved report describes
     traj_orig = originalPicksTrajectory(traj)
-    mc_trajs = getattr(traj, 'mc_traj_list', None)
+    mc_trajs = monteCarloRuns(traj)
 
     flares = flareHeights(traj_orig, ecsv_paths, mc_trajs=mc_trajs)
     if not flares:

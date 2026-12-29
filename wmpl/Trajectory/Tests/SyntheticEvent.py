@@ -14,6 +14,8 @@ import numpy as np
 from wmpl.Formats.ECSV import loadECSVs
 from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
 from wmpl.Formats.Tests.SyntheticECSV import FRAGMENT, MAIN, editECSV
+import wmpl.Trajectory.FragmentTrajectories as FragmentTrajectories
+from wmpl.Trajectory.Trajectory import Trajectory
 from wmpl.Utils.TrajConversions import ecef2ENU, latLonAlt2ECEF
 
 
@@ -233,6 +235,31 @@ def solveMain(paths, dir_path, **kwargs):
     jdt_ref, meteor_list = loadECSVs(paths)
 
     return solveTrajectoryGeneric(jdt_ref, meteor_list, str(dir_path), solver='original', **options)
+
+
+
+def solveMainWithRuns(paths, dir_path, monkeypatch, **kwargs):
+    """ Solve the main fragment of an event with three Monte Carlo runs, save the results without the plots,
+        and load the runs from them.
+
+    Arguments:
+        paths: [list] Paths of the ECSV files.
+        dir_path: [str] Output directory.
+        monkeypatch: [MonkeyPatch object] Fixture of pytest.
+
+    Keyword arguments:
+        **kwargs: Options of the solver to change (see solveMain()).
+
+    Return:
+        (traj, runs): [tuple] The solved trajectory, and the list of the trajectories of its runs.
+    """
+
+    monkeypatch.setattr(Trajectory, 'savePlots', lambda *args, **kwargs: None)
+
+    traj = solveMain(paths, dir_path, monte_carlo=True, mc_runs=3, mc_cores=1, calc_orbit=True, \
+        save_results=True, **kwargs)
+
+    return traj, FragmentTrajectories.monteCarloRuns(traj)
 
 
 
