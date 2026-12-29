@@ -248,36 +248,34 @@ def testMainStationHasMagnitudes(tmp_path):
 
 
 @pytest.mark.parametrize("settings", [{}, {'use_all_cameras': True}, {'camera_file': EMCCD_CAMO_FILE}])
-def testIgnoredPointsAreNotUsed(tmp_path, settings):
-    """ Check that the points which are ignored in the trajectory are in neither the light curve nor the lag.
-
+def testIgnoredPointsOnlyGiveTheirMagnitudes(tmp_path, settings):
+    """ Check that the points which are ignored in the trajectory are not in the lag, but stay in the light
+        curve, at the height at which the meteor was at their times instead of the one of their positions.
     """
 
-    # Ignore every third point of the event, and make it much brighter
+    # Ignore every third point between the first and the last one, with positions far off
     traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
-    n_used = 0
     for obs_traj in traj.observations:
         obs_traj.ignore_list = np.array(obs_traj.ignore_list)
-        obs_traj.ignore_list[1::3] = 1
-
-        if obs_traj.absolute_magnitudes is not None:
-            obs_traj.absolute_magnitudes = np.array(obs_traj.absolute_magnitudes, dtype=float)
-            obs_traj.absolute_magnitudes[1::3] = -20.0
+        obs_traj.ignore_list[1:-1:3] = 1
+        obs_traj.model_ht = np.array(obs_traj.model_ht)
+        obs_traj.model_ht[1:-1:3] += 5000.0
 
     savePickle(traj, str(tmp_path), EXAMPLE_PICKLE)
 
     obs_all = loadExample(**settings)
     obs = loadExample(folder=str(tmp_path), **settings)
 
-    # Count the points which are not ignored
-    for obs_traj in traj.observations:
-        if (obs_traj.absolute_magnitudes is not None) and (obs_traj.station_id in obs.stations_lum):
-            n_used += np.count_nonzero((obs_traj.ignore_list == 0) & (obs_traj.absolute_magnitudes < 8))
+    # Compare the light curves in the order of the stations and times
+    order, order_all = [np.lexsort((data.time_lum, data.stations_lum)) for data in (obs, obs_all)]
+    assert np.allclose(obs.absolute_magnitudes[order], obs_all.absolute_magnitudes[order_all])
+    assert np.allclose(obs.height_lum[order], obs_all.height_lum[order_all], atol=200)
+    assert np.isclose(obs.m_init, obs_all.m_init)
 
-    assert np.min(obs.absolute_magnitudes) > -10
-    assert len(obs.absolute_magnitudes) == n_used
-    assert 0 < len(obs.absolute_magnitudes) < len(obs_all.absolute_magnitudes)
-    assert 0 < len(obs.lag) < len(obs_all.lag)
+    # Count the points of the lag which are not ignored
+    n_used = sum([np.count_nonzero(obs_traj.ignore_list == 0) for obs_traj in traj.observations \
+        if obs_traj.station_id in obs.stations_lag])
+    assert len(obs.lag) == n_used < len(obs_all.lag)
 
     # The frame rate does not depend on the ignored points
     assert (obs.fps_lum, obs.fps_lag) == (obs_all.fps_lum, obs_all.fps_lag)
@@ -298,6 +296,21 @@ def ignoreStations(tmp_path, stations):
             obs_traj.ignore_list = np.ones(len(obs_traj.time_data), dtype=int)
 
     savePickle(traj, str(tmp_path), EXAMPLE_PICKLE)
+
+
+
+@pytest.mark.parametrize("settings", [{}, {'camera_file': EMCCD_CAMO_FILE}])
+def testIgnoredStationsAreNotInTheLightCurve(tmp_path, settings):
+    """ Check that a station with all points ignored gives no magnitudes, neither for the initial mass. """
+
+    ignoreStations(tmp_path, ['02G'])
+    obs = loadExample(folder=str(tmp_path), **settings)
+    assert set(loadExample(**settings).stations_lum) == {'01G', '02G'}
+    assert set(obs.stations_lum) == {'01G'}
+
+    # Take the light curve of the other station alone
+    text = "ID = 1G\nP_0m = 935\nfps = 32\nID = 1T,2T\nP_0m = 840\nfps = 100\ndata = lag\n"
+    assert np.isclose(obs.m_init, loadExample(tmp_path, text).m_init)
 
 
 

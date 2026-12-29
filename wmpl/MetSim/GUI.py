@@ -3766,16 +3766,14 @@ class MetSimGUI(QMainWindow):
             # Extract time vs. magnitudes from the trajectory pickle file
             for obs in self.traj.observations:
 
-                # If there are not magnitudes for this site, skip it
-                if obs.absolute_magnitudes is None:
+                # If there are not magnitudes for this site or it was ignored in the trajectory, skip it
+                if (obs.absolute_magnitudes is None) or np.all(obs.ignore_list):
                     continue
 
                 # Compute average time difference
                 avg_t_diff_max = max(avg_t_diff_max, np.median(obs.time_data[1:] - obs.time_data[:-1]))
 
-                for t, mag in zip(obs.time_data[obs.ignore_list == 0], \
-                    obs.absolute_magnitudes[obs.ignore_list == 0]):
-
+                for t, mag in zip(obs.time_data, obs.absolute_magnitudes):
                     if (mag is not None) and (not np.isnan(mag)) and (not np.isinf(mag)):
                         time_mag_arr.append([t, mag])
 

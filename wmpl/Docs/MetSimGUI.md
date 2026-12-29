@@ -190,7 +190,8 @@ The fit window, `Fit time offset t0` and the RMS in the history use the points w
   cameras without photometry often have such values.
 - **Length:** the points of the trajectory and of the ECSV files, and those of a `.met` file if they were
   measured with mirfit.
-- Points which were ignored in the trajectory solution are not used.
+- Points which were ignored in the trajectory solution only give their magnitudes, at the height at which the
+  meteor was at their times. A station with all points ignored is not used.
 
 A station can be left out in the [first step of the fit window](#step-1-the-data), separately for its light curve and its
 length. A station which is in the trajectory more than once has a row for each of its observations. The choice is not

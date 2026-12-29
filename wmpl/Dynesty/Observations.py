@@ -24,7 +24,7 @@ from wmpl.MetSim.GUI import LightCurveContainer, SimulationResults, loadConstant
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation, zenithAngleAtSimulationBegin, \
     atmDensityDescription, constantsToInertial, Fragment
 from wmpl.Utils.Math import meanAngle, mergeClosePoints, movingAverage
-from wmpl.Utils.Physics import calcMass, earthRotationSpeed, trapezoid
+from wmpl.Utils.Physics import calcMass, earthRotationSpeed, lightCurveHeights, trapezoid
 from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensityTable, atmDensityTableInfo, \
     ATM_TABLE_HT_MIN, ATM_TABLE_HT_MAX
 from wmpl.Utils.Pickling import loadPickle
@@ -906,11 +906,12 @@ class ObservationData:
                     # make an array that is long as len(obs.model_ht) and has only obs.station_id
                     'flag_station': np.array([obs.station_id]*len(obs.model_ht)),
                     'flag_file': np.array([current_file_name]*len(obs.model_ht)),
-                    'height': np.array(obs.model_ht), # m
+                    'height': lightCurveHeights(obs), # m
                     'absolute_magnitudes': np.array(obs.absolute_magnitudes),
                     'luminosity': np.array(P_0m*(10 ** (obs.absolute_magnitudes/(-2.5)))), # const.P_0m)
                     'time': np.array(obs.time_data), # s
                     'ignore_list': np.array(obs.ignore_list),
+                    'ignore_station': np.full(len(obs.model_ht), np.all(obs.ignore_list)),
                     'velocities': np.array(obs.velocities), # m/s
                     'lag': np.array(obs.lag), # m
                     'length': np.array(obs.state_vect_dist), # m
@@ -1097,10 +1098,10 @@ class ObservationData:
                 height_step[indices] = np.concatenate(([diffs[0]], diffs))[inverse.ravel()]
         lum_data['height_step'] = height_step
 
-        # Leave out the points which are ignored in the trajectory, as in the MetSim GUI
-        if ('ignore_list' in lum_data) and np.any(lum_data['ignore_list'] != 0):
-            used = lum_data['ignore_list'] == 0
-            print("Points of the light curve which are ignored in the trajectory and not used: {:d}".format( \
+        # Leave out the stations which are ignored in the trajectory, as in the MetSim GUI
+        if ('ignore_station' in lum_data) and np.any(lum_data['ignore_station']):
+            used = ~lum_data['ignore_station']
+            print("Points of the light curve of stations ignored in the trajectory, not used: {:d}".format( \
                 np.count_nonzero(~used & (lum_data['absolute_magnitudes'] < 8))))
             lum_data = {key: lum_data[key][used] for key in lum_data.keys()}
 
@@ -1276,16 +1277,14 @@ class ObservationData:
                 if obs.station_id not in lum_stations:
                     continue
 
-                # If there are not magnitudes for this site, skip it
-                if obs.absolute_magnitudes is None:
+                # If there are not magnitudes for this site or it is ignored in the trajectory, skip it
+                if (obs.absolute_magnitudes is None) or np.all(obs.ignore_list):
                     continue
 
                 # Compute average time difference
                 avg_t_diff_max = max(avg_t_diff_max, np.median(obs.time_data[1:] - obs.time_data[:-1]))
 
-                for t, mag in zip(obs.time_data[obs.ignore_list == 0], \
-                    obs.absolute_magnitudes[obs.ignore_list == 0]):
-
+                for t, mag in zip(obs.time_data, obs.absolute_magnitudes):
                     if (mag is not None) and (not np.isnan(mag)) and (not np.isinf(mag)):
                         time_mag_arr.append([t, mag + mag_offsets.get(obs.station_id, 0.0)])
 
@@ -1428,10 +1427,10 @@ class ObservationData:
             camera = matchCamera(station, cameras)
             mask = combined_obs_dict['flag_station'] == station
 
-            # The points fainter than magnitude 8 and the ignored ones are not used
-            used = combined_obs_dict['ignore_list'][mask] == 0
-            n_lag_points[station] = np.sum(used)
-            n_lum_points[station] = np.sum((combined_obs_dict['absolute_magnitudes'][mask] < 8) & used)
+            # Count the points used for the lag, and the magnitudes brighter than 8 of the used stations
+            n_lag_points[station] = np.sum(combined_obs_dict['ignore_list'][mask] == 0)
+            n_lum_points[station] = np.sum((combined_obs_dict['absolute_magnitudes'][mask] < 8) \
+                & ~combined_obs_dict['ignore_station'][mask])
 
             # Compute the frame rate if it is not given
             fps = None if camera is None else camera['fps']
@@ -1583,7 +1582,8 @@ class ObservationData:
                 'time': combined_obs_dict['time'][combined_obs_dict['flag_station'] == camera],
                 'flag_station': combined_obs_dict['flag_station'][combined_obs_dict['flag_station'] == camera],
                 'apparent_magnitudes': combined_obs_dict['apparent_magnitudes'][combined_obs_dict['flag_station'] == camera],
-                'ignore_list': combined_obs_dict['ignore_list'][combined_obs_dict['flag_station'] == camera]
+                'ignore_station': combined_obs_dict['ignore_station'][combined_obs_dict['flag_station'] \
+                    == camera]
             }
             # Extract heights
             heights = lum_data['height']
