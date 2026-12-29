@@ -14,6 +14,7 @@ time step, or before you change the simulation.
 
 - [The idea in one paragraph](#the-idea-in-one-paragraph)
 - [The equations](#the-equations)
+- [The drag coefficient: 0.78 for fireballs, 1.21 for faint meteors](#the-drag-coefficient-078-for-fireballs-121-for-faint-meteors)
 - [Gravity](#gravity)
 - [Stepping through time](#stepping-through-time)
 - [The motion of the grains](#the-motion-of-the-grains)
@@ -72,6 +73,76 @@ no ionization, as the formulas of both are out of their range there.
 The height comes from the length: the path is a straight line in space from the beginning height at the
 beginning zenith angle, so the height follows the curvature of the Earth, and gravity pulls the fragment
 below the line (next section).
+
+## The drag coefficient: 0.78 for fireballs, 1.21 for faint meteors
+
+The simulation only uses the product `Gamma*A` of the drag coefficient and the shape factor. MetSim starts with
+`Gamma = 1` and `A = 1.21`, which is right for faint meteors. **For fireballs, set `Gamma = 1` and `A = 0.78`**:
+
+| Meteor | `Gamma*A` | GUI and saved fit | Prior file |
+|---|---|---|---|
+| Faint meteors, up to a few mm | 1.21 | `Gamma = 1`, `A = 1.21` (default) | no lines needed |
+| Fireballs, larger than a few cm | 0.78 | `Gamma = 1`, `A = 0.78` | `gamma,1.0,fix` and `shape_factor,0.78,fix` |
+
+`Gamma` is half of the drag coefficient `C_d` used in aerodynamics. With `Gamma = 1`, the dynamic pressures in the GUI
+stay `rho_atm*v^2`, the form in which the strengths of meteoroids are usually published. The `Gamma` of a fragmentation
+entry is multiplied by the same `A`, so 1 is also the usual value there. An older fit with `Gamma = 0.65` and `A = 1.21`
+has the same product. The masses of fireballs elsewhere in WMPL use the same 0.78 (`wmpl.Utils.Physics.GAMMA_A`).
+
+The value matters: for the same deceleration, the mass goes as `(Gamma*A)^3` and the density as `(Gamma*A)^1.5`. A
+fireball modelled with 1.21 instead of 0.78 needs 3.7 times the mass or 1.9 times the density.
+
+![The drag of a sphere with height, the constant value which returns the right density, and the Winchcombe fireball](figures/MetSim_drag_coefficient.png)
+
+*(a) The drag coefficient of a sphere at 20 km/s. (b) Simulated stones with 0.78 in dense air and 1.21 in thin air, fitted
+with one constant value: the value which gives the right density. (c) The misfit of the Winchcombe fireball for different
+constant values.*
+
+**Why there are two values.** Around small meteoroids high in the atmosphere, the air molecules hit the surface one by
+one (free molecular flow), and `Gamma` is about 1 for any shape. Around large bodies lower down, the air flows as a
+continuous gas and is compressed in front of the body. There `Gamma` is 0.46 for a sphere and 0.83 for a cube which flies
+with a face forward ([Carter et al. 2011](https://ntrs.nasa.gov/citations/20110016614)). The formula of
+[Singh et al. (2022)](https://arxiv.org/abs/2012.04813) for a sphere gives the change in between, shown in panel (a). At
+20 km/s, a 20 cm body goes through it between about 101 and 90 km, long before it slows down, so one constant value is
+enough for a fireball.
+
+**Where 0.78 comes from.**
+
+- The Canadian fireball network used `C_d = 1` and a brick with sides 2:3:5 which flies with its largest face forward
+  ([Halliday et al. 1996](https://doi.org/10.1111/j.1945-5100.1996.tb02014.x)). This is `Gamma = 0.5` and `A = 1.55`, so
+  `Gamma*A = 0.78`.
+- [Borovička et al. (2020)](https://doi.org/10.3847/1538-3881/ab9608) use 0.8 as the standard value for fireballs of the
+  European Fireball Network. [Henych et al. (2026)](https://arxiv.org/abs/2512.14516) use 0.8 for Geminid fireballs and
+  `Gamma = 1` for faint Geminids.
+- For stones which tumble, a simple calculation (Newtonian flow averaged over all orientations) gives 0.69 for a cube and
+  0.74 for the 2:3:5 brick, compared to 0.56 for a sphere.
+- Meteorites whose mass is known give 0.55 to 1.10, with a mean of 0.78: four stones of Innisfree 0.79, 0.55, 0.97 and
+  0.72 (from the mass ratios in [Halliday et al. 1984](https://doi.org/10.1126/science.223.4643.1405)), Lost City 1.10
+  ([Ceplecha et al. 1998](https://doi.org/10.1023/A:1005069928850)) and Winchcombe 0.55 near the end
+  ([McMullan et al. 2024](https://doi.org/10.1111/maps.13977)).
+- One constant value for the whole path of Winchcombe is best at 0.77, and values from 0.67 to 0.91 fit almost as well.
+  The misfit with 1.21 is 1.5 times larger, see panel (c).
+
+**How uncertain it is.** The shape differs from stone to stone, so `Gamma*A` of a single fireball is only known to about
+30%, which is a factor of 2 to 3 in a mass from the deceleration alone. Fit it only if something else gives the mass, such
+as a well calibrated light curve or a [recovered meteorite](../Dynesty/README.md#recovered-mass-and-calibration-error).
+Otherwise keep 0.78.
+
+**Sizes in between.** A body of a few mm to a few cm can go through the change while it is observed. In panel (b), one
+constant value returns the right density at:
+
+| Diameter | 18 km/s | 35 km/s | 60 km/s |
+|---|---|---|---|
+| 1 mm | 1.21 | 1.21 | 1.21 |
+| 3 mm | 1.03 | 1.21 | 1.21 |
+| 5 mm | 0.89 | 1.18 | 1.21 |
+| 1 cm | 0.82 | 0.98 | 1.21 |
+| 3 cm | 0.78 | 0.82 | 1.27 |
+| 10 cm | 0.78 | 0.78 | 0.90 |
+
+Use the nearest value for such a meteor, and make a second fit with the other end of the range to see how much the
+density changes. The table is a guide and not a measurement: the formula was only tested up to about Mach 6 in the change
+between the two kinds of flow, the vapour around the body is left out, and the simulated stones do not fragment.
 
 ## Gravity
 
@@ -641,6 +712,9 @@ flare as short as one step. The total light of the flare does not change.
   (`constantsRelativeToGround()`), but the path is a straight line in that rotating frame, so the
   vertical Coriolis acceleration, `2*Omega*cos(latitude)*v_east`, is left out. It is up to about 5 % of
   `g`.
+- `Gamma*A` is constant along the path, while the drag of bodies of a few mm to a few cm changes on the way
+  ([the drag coefficient](#the-drag-coefficient-078-for-fireballs-121-for-faint-meteors)). The ablation coefficient
+  should also change with the kind of flow, which is left out.
 - The drag and the mass loss of a fragment do not depend on the other fragments, and the grains do not
   shield each other.
 - The light of a step is its average over the step, so the peak of a flare shorter than a step depends on
