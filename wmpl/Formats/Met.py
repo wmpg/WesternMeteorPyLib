@@ -8,14 +8,36 @@ import sys
 from collections import OrderedDict
 
 import numpy as np
-import scipy.stats
 import matplotlib.pyplot as plt
 
 from wmpl.Formats.GenericFunctions import addSolverOptions
 from wmpl.Formats.Plates import AffPlate, AstPlate, plateExactMap, plateScaleMap
 from wmpl.Trajectory.Trajectory import Trajectory
 from wmpl.Trajectory.GuralTrajectory import GuralTrajectory
+from wmpl.Utils.Math import angleBetweenSphericalCoords
 from wmpl.Utils.TrajConversions import unixTime2JD
+
+
+# Smallest difference between the computed directions and the ones in the file (deg) at which the picks of a
+#   george file are in the frame of the first mirfit builds (era A). It is above 1 deg in all of these files,
+#   and below 0.01 deg in the later ones
+GEORGE_ERA_A_OFFSET = 0.5
+
+# Largest difference between the computed directions and the ones in the file (deg) which is not reported
+DIRECTION_OFFSET_LIMIT = 1.0/60
+
+# Largest distance of the recorded mirror positions from a straight line if they were only rounded (encoder
+#   counts)
+MIRROR_ROUNDING_LIMIT = 1.0
+
+# Longest time from the recorded mirror positions to a pick (s), about one exposure
+MIRROR_TIME_LIMIT = 0.01
+
+# Image sizes of the narrow-field cameras (px)
+IMAGE_SIZES = [(640, 480), (900, 900), (1024, 1024)]
+
+# Largest difference between an image size and the one computed from the picks (px)
+IMAGE_SIZE_TOLERANCE = 12
 
 
 class Star(object):
@@ -88,6 +110,9 @@ class MetStruct(object):
         # Mirfit flag
         self.mirfit = False
 
+        # Flag for the mirfit files from 2011 to 2014, which have the header word george
+        self.george = False
+
         # Site geo coordinates
         self.sites_location = {}
 
@@ -117,43 +142,56 @@ class MetStruct(object):
 
 
     def pairFrame2MirPos(self):
-        """ Pairs frames to their respective mirror positions. """
+        """ Pairs frames to their respective mirror positions. The mirror moves at a constant rate and the
+            recorded positions are rounded to whole encoder counts, so a line is fitted to them, as in mirfit
+            since 2016. The positions are interpolated if they are not on a line. Picks which are too far
+            from the time span of the recorded positions are removed, as their mirror positions are not known.
+        """
 
         # Do this for both sites
         for site in self.sites:
 
-            # Extract time data and encoder positions
-            time_data = np.array(self.mirror_pos[site])[:, 0]
-            hx_data = np.array(self.mirror_pos[site])[:, 1]
-            hy_data = np.array(self.mirror_pos[site])[:, 2]
+            # Extract time data and encoder positions, sorted by time
+            mirror_pos = np.array(self.mirror_pos[site])
+            mirror_pos = mirror_pos[np.argsort(mirror_pos[:, 0], kind='stable')]
+            time_data = mirror_pos[:, 0] - mirror_pos[0, 0]
+            encoder_data = mirror_pos[:, 1:3]
 
-            # Linear regression: time vs. hx
-            hx_slope, hx_intercept, _, _, _ = scipy.stats.linregress(time_data, hx_data)
+            # Fit a line to the positions on both axes
+            line_fit = np.polyfit(time_data, encoder_data, 1)
+            line_residuals = encoder_data - (np.outer(time_data, line_fit[0]) + line_fit[1])
 
-            # Linear regression: time vs. hy
-            hy_slope, hy_intercept, _, _, _ = scipy.stats.linregress(time_data, hy_data)
+            # Check if the positions are on the line, which can then be extended by a short time
+            is_line = np.max(np.abs(line_residuals)) <= MIRROR_ROUNDING_LIMIT
+            time_limit = MIRROR_TIME_LIMIT if is_line else 0
 
-            # print 'SITE: ', site
+            if not is_line:
+                print("WARNING! The mirror positions of site {:s} are not on a line, so they are " \
+                    "interpolated!".format(site))
 
             # Go through all picks
+            picks_inside = []
             for pick in self.picks[site]:
 
-                # Extract frame number
-                # frame = pick['fr']
+                # Get the time of the frame from the first mirror position
+                frame_time = pick['ts'] - mirror_pos[0, 0] + pick['tu']/(10**6)
 
-                # Get pick frame time
-                ts, tu = pick['ts'], pick['tu']
-                frame_time = ts + tu/(10**6)
+                # Skip the pick if it is too far from the recorded mirror positions
+                if (frame_time < -time_limit) or (frame_time > time_data[-1] + time_limit):
+                    print("WARNING! Site {:s}, frame {:d} is outside the time span of the mirror " \
+                        "positions, skipping it!".format(site, int(pick['fr'])))
+                    continue
 
                 # Calculate mirror positions
-                hx = hx_slope*frame_time + hx_intercept
-                hy = hy_slope*frame_time + hy_intercept
+                if is_line:
+                    pick['hx'], pick['hy'] = line_fit[0]*frame_time + line_fit[1]
+                else:
+                    pick['hx'] = np.interp(frame_time, time_data, encoder_data[:, 0])
+                    pick['hy'] = np.interp(frame_time, time_data, encoder_data[:, 1])
 
-                # print 'fr', frame, 'frtime, {:f}'.format(frame_time), 'hx', hx, 'hy', hy
+                picks_inside.append(pick)
 
-                # Append mirror positions to the pick
-                pick['hx'] = hx
-                pick['hy'] = hy
+            self.picks[site] = picks_inside
 
 
 
@@ -229,11 +267,88 @@ def coordinatesImageToSky(mx, my, exact, scale, hx_centre, hy_centre):
 
 
 
+def imageSizeFromPicks(picks, exact, scale):
+    """ Find the size of the image which mirfit used, from the image coordinates of the picks and the sky
+        coordinates which mirfit computed from them.
+
+    Arguments:
+        picks: [list] Dictionaries with the picks of one site and their mirror positions.
+        exact: [AstPlate object] Exact plate.
+        scale: [AffPlate object] Scale plate.
+
+    Return:
+        [tuple] Width and height of the image (px). None if there are no sky coordinates, or if they do not
+            agree with any of the known sizes.
+    """
+
+    sizes = []
+    for pick in picks:
+
+        # Skip picks without sky coordinates
+        theta, phi = np.radians(pick.get('th', 0)), np.radians(pick.get('phi', 0))
+        if (theta == 0) and (phi == 0):
+            continue
+
+        # Compute the position of the pick relative to the image centre
+        hx, hy = plateExactMap(exact, theta, phi, reverse_map=True)
+        nx, ny = plateScaleMap(scale, hx - pick['hx'], hy - pick['hy'], reverse_map=True)
+
+        sizes.append([2*(pick['cx'] - nx), 2*(pick['cy'] + ny)])
+
+    if sizes:
+        for known_size in IMAGE_SIZES:
+            if np.max(np.abs(np.median(sizes, axis=0) - known_size)) < IMAGE_SIZE_TOLERANCE:
+                return known_size
+
+    return None
+
+
+
+def checkDirections(met, site, theta, phi, image_size):
+    """ Compare the computed directions of the picks with the ones which mirfit wrote in the file, and report
+        if they differ, or raise an error if the picks are in the frame of the first mirfit builds.
+
+        The computed directions are not changed, as there are both files whose plates were replaced by better
+        ones after the picks were made, and files with a wrong plate.
+
+    Arguments:
+        met: [MetStruct object] Loaded file.
+        site: [str] Site code.
+        theta: [ndarray] Computed zenith angles of the picks (radians).
+        phi: [ndarray] Computed azimuths of the picks (radians).
+        image_size: [tuple] Image size which mirfit used (px), None if it is not known.
+    """
+
+    # Get the directions in the file, which are zero if they were not computed
+    file_theta = np.radians([pick.get('th', 0) for pick in met.picks[site]])
+    file_phi = np.radians([pick.get('phi', 0) for pick in met.picks[site]])
+    is_given = (file_theta != 0) | (file_phi != 0)
+    if not np.any(is_given):
+        return None
+
+    offset = np.degrees(np.median(angleBetweenSphericalCoords(np.pi/2 - theta[is_given], phi[is_given], \
+        np.pi/2 - file_theta[is_given], file_phi[is_given])))
+
+    if met.george and (offset > GEORGE_ERA_A_OFFSET):
+        raise ValueError("The .met file is an era A (george) mirfit file, which cannot be read! Its picks " \
+            "are in a different frame, {:.1f} deg from the directions in the file.".format(offset))
+
+    if offset > DIRECTION_OFFSET_LIMIT:
+        print("WARNING! The directions of site {:s} are {:.2f} deg from the ones which mirfit computed, so " \
+            "check the plates of this site!".format(site, offset))
+
+        scale = met.scale_plates[site]
+        if (image_size is not None) and (image_size != (scale.wid, scale.ht)):
+            print("    The scale plate has an image size of {:.0f}x{:.0f}, and mirfit used " \
+                "{:d}x{:d}.".format(scale.wid, scale.ht, image_size[0], image_size[1]))
+
+
+
 def extractPicks(met, mirfit=False, photom_dict=None):
     """ Extracts picks from the list and convert them to pick objects. """
 
     # Go though all sites
-    for site in met.sites:
+    for site in list(met.sites):
 
         # If there are no picks for this site, skip it and remove from the list of sites
         if not met.picks[site]:
@@ -242,6 +357,12 @@ def extractPicks(met, mirfit=False, photom_dict=None):
 
         # Extract mirfit picks into mirfit objects
         if mirfit: 
+
+            # Find the image size, which can be missing in plates from before 2015, when it was the first one
+            scale = met.scale_plates[site]
+            image_size = imageSizeFromPicks(met.picks[site], met.exact_plates[site], scale)
+            if 0 in (scale.wid, scale.ht):
+                scale.wid, scale.ht = image_size or IMAGE_SIZES[0]
 
             # Extract frames
             frames = np.array([pick['fr'] for pick in met.picks[site]]).astype(int)
@@ -274,6 +395,9 @@ def extractPicks(met, mirfit=False, photom_dict=None):
             for i in range(len(cx_data)):
                 theta[i], phi[i] = coordinatesImageToSky(cx_data[i], cy_data[i], met.exact_plates[site], 
                     met.scale_plates[site], hx_data[i], hy_data[i])
+
+            # Compare the directions with the ones in the file
+            checkDirections(met, site, theta, phi, image_size)
 
             # Init a list of picks for this site
             met.picks_objs[site] = []
@@ -309,7 +433,12 @@ def extractPicks(met, mirfit=False, photom_dict=None):
                 pick.mag = None
                 if photom_dict is not None:
                     if site in photom_dict:
-                        pick.mag = pick.lsp + photom_dict[site]
+
+                        # An lsp of 0, nan or inf is written for a pick with no photometry
+                        if np.isfinite(pick.lsp) and (pick.lsp != 0):
+                            pick.mag = pick.lsp + photom_dict[site]
+                        else:
+                            pick.mag = np.nan
 
                 # Add the pick to the list of all picks
                 met.picks_objs[site].append(pick)
@@ -366,6 +495,21 @@ def extractPicks(met, mirfit=False, photom_dict=None):
 
 
     return met
+
+
+
+def isGeorgeEraALine(line):
+    """ Check if a line of a george mirfit file is in the era A format, which has METAL-style meteor marks
+        and milig lines without a space before the semicolon.
+
+    Arguments:
+        line: [str] Line of the .met file.
+
+    Return:
+        [bool] True if the line is in the era A format.
+    """
+
+    return (line.lstrip().startswith('mark ;') and (' rx ' in line)) or line.startswith('milig;')
 
 
 
@@ -450,9 +594,20 @@ def loadMet(dir_path, file_name, photom_dict=None):
         mirfit = False
         for i, line in enumerate(f):
 
+            # Refuse the oldest george files, which have METAL-style picks
+            if met.george and isGeorgeEraALine(line):
+                raise ValueError("The .met file is an era A (george) mirfit file, which cannot be read! " \
+                    "Line {:d}: {:s}".format(i + 1, line.strip()))
+
             # The first line determines if it's a METAL or mirfit .met file
             if i == 0:
                 if line.startswith('mirfit'):
+                    mirfit = True
+                    met.mirfit = True
+
+                # Mirfit builds from 2011 to 2014 used the header word george
+                if line.startswith('george'):
+                    met.george = True
                     mirfit = True
                     met.mirfit = True
 
@@ -513,8 +668,8 @@ def loadMet(dir_path, file_name, photom_dict=None):
             # Scale plate prefix
             scale_prefix = "scale ; site " + str(site) + " type 'AFF'"
 
-            # Video file prefix
-            vid_prefix = "video ; site " + str(site)
+            # Video file prefix, ending with a space so that site 1 does not match site 12
+            vid_prefix = "video ; site " + str(site) + " "
             vid_prefix_nosite = "video ; site "
 
             # Mirror positions prefix
@@ -621,7 +776,13 @@ def loadMet(dir_path, file_name, photom_dict=None):
                         # Mirfit-style pick
 
                         # Extract pick data
-                        met.picks[site].append(parseMetalLine(line.replace(pick_prefix, '')))
+                        pick_data = parseMetalLine(line.replace(pick_prefix, ''))
+
+                        # Skip picks rejected by the user
+                        if pick_data.get('reject', 0):
+                            continue
+
+                        met.picks[site].append(pick_data)
 
                     else:
 
@@ -682,7 +843,7 @@ def loadMet(dir_path, file_name, photom_dict=None):
     met = extractPicks(met, mirfit=mirfit, photom_dict=photom_dict)
 
     # Remove sites with no picks
-    for site in met.sites:
+    for site in list(met.sites):
         if not site in met.picks_objs:
             print()
             print("WARNING! No picks found for site {:s}, removing it from the list of sites!".format(site))
@@ -790,7 +951,8 @@ def solveTrajectoryMet(met, solver='original', velmodel=3, **kwargs):
             time_picks = time_data[site]
             mag_picks = mag_data[site]
 
-            if not np.any(mag_picks):
+            # Don't pass the magnitudes if none of them are known
+            if not np.any(np.isfinite(np.array(mag_picks, dtype=np.float64))):
                 mag_picks = None
 
             lat = met.lat[site]
