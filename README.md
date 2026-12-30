@@ -267,8 +267,9 @@ Run:
 pip install PyQt5
 ```
 
-PyQt5 is only needed by the GUIs, MetSim, the Dynesty fits and `wmpl.Utils.DynamicMassFit`. The trajectory
-solver and the correlator work without it, e.g. on a server or in a container where it cannot be installed.
+PyQt5 is only needed by the GUIs (also the one of MetSim), the Dynesty fits and `wmpl.Utils.DynamicMassFit`. The
+trajectory solver and the correlator work without it, e.g. on a server or in a container where it cannot be
+installed.
 
 ### Manually downloading data files
 
