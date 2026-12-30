@@ -255,8 +255,10 @@ at that time, from the drag fit of the trajectory (`wmpl.Utils.DragFit`), which 
 point.
 
 The flares of a station are its flare points in consecutive rows of its file, among the points of the main
-fragment: to separate two flares, leave a point between them that is not flagged. This works in the same way
-for any frame rate, and when only every second frame or fewer were picked.
+fragment: to separate two flares, leave a point between them that is not flagged. A flare goes on over one or
+two missing points, e.g. on saturated frames, but three or more separate two flares. This is measured with the
+median step between the points of the station, so it works in the same way for any frame rate, and when only
+every second frame or fewer were picked.
 
 The uncertainties come from the Monte Carlo runs, with the noise and the slow drift of the picks along the
 path (see above), and from the duration of the frame the flare was seen in, as it happened at any time within

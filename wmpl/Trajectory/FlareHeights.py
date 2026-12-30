@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 
 from wmpl.Formats.ECSV import loadECSVs
+from wmpl.Formats.GenericFunctions import flareStarts
 from wmpl.Trajectory.FragmentTrajectories import addToReport, mainDragFit, monteCarloRuns, \
     originalPicksTrajectory, saveWithOriginalPicks, solvedObservations, updateKML
 from wmpl.Utils.FragmentFlight import lengthPerRadian, pickNoise, stationNoise
@@ -48,8 +49,9 @@ def frameDuration(meteor):
 
 def joinFlares(flares):
     """ Join the flare points into the flares of the meteor, by their times. The points of a station in
-        consecutive rows of its file are one flare, so a point not flagged separates two. The flares of
-        different stations are the same one if they are at most FLARE_JOIN_FRAMES apart in time.
+        consecutive rows of its file are one flare, so a point not flagged separates two, and so does a
+        long time without points (see flareStarts()). The flares of different stations are the same one if
+        they are at most FLARE_JOIN_FRAMES apart in time.
 
     Arguments:
         flares: [list] Flare points from flareHeights(). Each one gets the number of its flare, from 1 on in
@@ -61,7 +63,8 @@ def joinFlares(flares):
     for flare in sorted(flares, key=lambda flare: (flare['ecsv_file'], flare['row'])):
 
         prev = station_flares[-1][-1] if station_flares else {'ecsv_file': None}
-        if (flare['ecsv_file'] == prev['ecsv_file']) and (flare['row'] == prev['row'] + 1):
+        if (flare['ecsv_file'] == prev['ecsv_file']) and (flare['row'] == prev['row'] + 1) \
+            and (not flare['starts']):
             station_flares[-1].append(flare)
         else:
             station_flares.append([flare])
@@ -104,6 +107,7 @@ def flareHeights(traj, ecsv_paths, mc_trajs=None):
             the main fragment could not be modelled, with:
             - number, the flare of the meteor the point belongs to (see joinFlares()).
             - station_id, ecsv_file, row (position among the points of the file) and used (in the trajectory).
+            - starts, True for the first point of a flare of the station (see flareStarts()).
             - jd, t_rel (s from the reference time of the trajectory) and frame_dt (duration of a frame, s).
             - ht (m above sea level), lat and lon (rad).
             - v, the speed relative to the ground (m/s), and p, the dynamic pressure (Pa).
@@ -159,6 +163,7 @@ def flareHeights(traj, ecsv_paths, mc_trajs=None):
 
         # Leave out the points not used in the trajectory at times the drag fit does not reach
         rows = np.flatnonzero(meteor.flare_data)
+        starts = flareStarts(meteor)
         t_rel = (obs.JD_data[rows] - traj.jdt_ref)*86400
         used = obs.ignore_list[rows] == 0
         known = used | np.isfinite(drag_fit.heightAtTime(t_rel))
@@ -211,8 +216,9 @@ def flareHeights(traj, ecsv_paths, mc_trajs=None):
 
         for i, row in enumerate(rows):
             flares.append({'station_id': str(obs.station_id), 'ecsv_file': meteor.ecsv_file, \
-                'row': int(row), 'used': bool(used[i]), 'jd': jd[i], 't_rel': t_rel[i], \
-                'frame_dt': frame_dt, 'ht': ht[i], 'lat': lat[i], 'lon': lon[i], 'v': v[i], 'p': p[i], \
+                'row': int(row), 'starts': bool(starts[row]), 'used': bool(used[i]), 'jd': jd[i], \
+                't_rel': t_rel[i], 'frame_dt': frame_dt, 'ht': ht[i], 'lat': lat[i], 'lon': lon[i], \
+                'v': v[i], 'p': p[i], \
                 't_std': stds[0][i], 'ht_std': stds[1][i], 'v_std': stds[2][i], 'p_std': stds[3][i]})
 
     joinFlares(flares)

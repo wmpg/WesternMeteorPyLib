@@ -8,6 +8,8 @@ Run with pytest:
 
 from __future__ import print_function, division, absolute_import
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from wmpl.Formats.ECSV import loadECSVs
@@ -37,6 +39,16 @@ def testEveryStationGivesTheTimesOfTheFirstPointsOfItsFlares(tmp_path):
     assert np.allclose(times['XX0002'], np.array([FLARE, FLARE + 8])/FPS + 0.040, atol=1e-4)
     assert np.allclose(times['XX0001'], [(FLARE + 4)/FPS], atol=1e-4)
     assert times['XX0003'] is None
+
+
+
+def testALongTimeWithoutPointsStartsAnotherFlare():
+    """ Check that a flare goes on after two missing points and not after three, whatever the usual step. """
+
+    for step in (0.04, 0.12):
+        times = step*np.array([0, 1, 2, 5, 9, 10])
+        meteor = SimpleNamespace(time_data=times, flare_data=[False, False, True, True, True, False])
+        assert np.allclose(flareTimes(meteor), times[[2, 4]])
 
 
 
