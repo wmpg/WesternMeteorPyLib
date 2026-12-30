@@ -7,7 +7,7 @@ from collections import defaultdict
 
 import numpy as np
 from scipy.optimize import curve_fit
-from scipy.stats import norm, invgamma
+from scipy.special import gammainccinv, ndtri
 
 from wmpl.Dynesty.Wake import WAKE_NOISE, WAKE_NOISE_RANGE
 
@@ -1034,9 +1034,11 @@ def priorDynesty(cube, bounds, flags_dict):
     for (min_or_sigma, MAX_or_mean), param_name in zip(bounds, param_names):
         # check if the flags_dict at index i is empty
         if 'norm' in flags_dict[param_name]:
-            x[i_prior] = norm.ppf(cube[i_prior], loc=MAX_or_mean, scale=min_or_sigma)
+            # Same as norm.ppf in scipy.stats, which is much slower for single values
+            x[i_prior] = ndtri(cube[i_prior])*min_or_sigma + MAX_or_mean
         elif 'invgamma' in flags_dict[param_name]:
-            x[i_prior] = invgamma.ppf(cube[i_prior], min_or_sigma, scale=MAX_or_mean*(min_or_sigma + 1))
+            # Same as invgamma.ppf in scipy.stats
+            x[i_prior] = 1.0/gammainccinv(min_or_sigma, cube[i_prior])*(MAX_or_mean*(min_or_sigma + 1))
         else:
             x[i_prior] = cube[i_prior]*(MAX_or_mean - min_or_sigma) + min_or_sigma  # Scale and shift
         i_prior += 1
