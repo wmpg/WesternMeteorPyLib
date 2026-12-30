@@ -249,3 +249,32 @@ def testTheSamplesFollowTheJumps():
     ht_arr = np.array(traj_samples.ht)
     assert np.allclose(traj_samples.vel, jumps.velocityAtLength(jumps.lengthAtHeight(ht_arr)), rtol=1e-9)
     assert traj_samples.drag_fit.log_k_spread is not None
+
+
+
+def testTheVelocityBeforeAFragmentationWithoutDragHasAnUncertainty():
+    """ Check that the uncertainty of the velocity stays finite before a fragmentation above which the fit
+        finds no drag, so that the data do not constrain K there, while the one of K is infinite.
+    """
+
+    traj, _ = fragmentedTrajectory()
+    drag_fit = copy.copy(fitDrag(traj, knot_hts=[HT_FRAG]))
+    knot = 3 + np.where(drag_fit.pen_weight == 0)[0][0]
+
+    # Lower K by a factor of 1e8 until the jump, which gives it back, and take that direction as unconstrained
+    params = np.copy(drag_fit.params)
+    params[3:knot] = 0.0
+    params[2] -= np.log(1e8)
+    params[knot] += np.log(1e8)
+    drag_fit.params = params
+    drag_fit._solveFull()
+    drag_fit.params_null = np.zeros((len(params), 1))
+    drag_fit.params_null[[2, knot], 0] = np.array([1.0, -1.0])/np.sqrt(2)
+
+    len_frag = drag_fit.lengthAtHeight(np.array([HT_FRAG]))[0]
+    len_arr = np.array([len_frag - 20000.0, len_frag - 1000.0])
+
+    assert np.all(np.isinf(drag_fit.ballisticCoeffAtLength(len_arr)[1]))
+
+    vel_std, _ = drag_fit.motionStdAtLength(len_arr)
+    assert np.all((vel_std > 0) & (vel_std < 100.0))

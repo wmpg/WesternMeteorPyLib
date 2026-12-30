@@ -573,6 +573,24 @@ def earthRotationVelocity(eci_pos):
 
 
 
+def groundFixed(vectors, times):
+    """ Rotate ECI vectors to the frame fixed to the ground which matches ECI at the reference time.
+
+    Arguments:
+        vectors: [ndarray] ECI vectors, one row each.
+        times: [ndarray] Their times from the reference time (s).
+
+    Return:
+        [ndarray] The rotated vectors.
+    """
+
+    vectors, angle = np.asarray(vectors), EARTH_ROTATION_RATE*np.asarray(times)
+    x, y, z = vectors.T
+
+    return np.column_stack([x*np.cos(angle) + y*np.sin(angle), y*np.cos(angle) - x*np.sin(angle), z])
+
+
+
 def groundSpeed(traj, eci_pos, vel):
     """ Compute the speed relative to the ground of points on a trajectory, from the speeds along the fitted
         line that the solver measures in the ECI frame.

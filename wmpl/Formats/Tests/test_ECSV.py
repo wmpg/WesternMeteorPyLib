@@ -21,7 +21,7 @@ import matplotlib
 matplotlib.use('Agg')
 
 from wmpl.Formats.ECSV import ecsvFragments, loadECSVs
-from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric
+from wmpl.Formats.GenericFunctions import flareTimes, solveTrajectoryGeneric
 from wmpl.Formats.Tests.StraightMeteorECSV import writeStraightMeteorECSVs
 from wmpl.Formats.Tests.SyntheticECSV import FRAGMENT, editECSV, writeFragmentECSV
 from wmpl.Utils.Math import angleBetweenVectors
@@ -219,6 +219,40 @@ def testStationWithTooFewPointsToUseKeepsItsLightCurve(tmp_path, n_used):
     # The flags are those of the main fragment
     _, meteors = loadECSVs([path], no_prepare=True, fragment=1)
     assert not np.any(meteors[0].ignore_list)
+
+
+
+def testFlaresOfTheMainFragment(tmp_path):
+    """ Check that the points of the main fragment flagged as flares are marked in flare_data, also the ones
+        not used in the trajectory, in the order of time whatever that of the rows, and that the flares are
+        not taken for an additional fragment.
+    """
+
+    path = writeFragmentECSV(tmp_path/"a.ecsv", "XX0001")
+
+
+    def flagFlares(table):
+        """ Flag frames 2 (not used in the trajectory) and 4 as flares, and reverse the rows. """
+
+        table['flare'][2] = table['flare'][4] = 'True'
+        for values in table.values():
+            values.reverse()
+
+
+    editECSV(path, flagFlares)
+
+    _, meteors = loadECSVs([path], no_prepare=True)
+    assert list(meteors[0].flare_data) == [False, False, True, False, True, False]
+    assert list(meteors[0].ignore_list) == [0, 0, 1, 0, 0, 0]
+    assert list(meteors[0].frame_numbers) == [0, 1, 2, 3, 4, 5]
+    assert np.all(np.diff(meteors[0].time_data) > 0)
+
+    # Each one gives the time of its first point
+    assert np.allclose(flareTimes(meteors[0]), meteors[0].time_data[[2, 4]])
+
+    _, meteors = loadECSVs([path], no_prepare=True, fragment=1)
+    assert not np.any(meteors[0].flare_data)
+    assert flareTimes(meteors[0]) is None
 
 
 

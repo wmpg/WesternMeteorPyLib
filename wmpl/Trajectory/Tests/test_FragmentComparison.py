@@ -46,7 +46,7 @@ def _solution(times, model_eci):
 
     return SimpleNamespace(observations=[obs], radiant_eci_mini=np.array([1.0, 0.0, 0.0]), \
         state_vect_mini=np.array([6.5e6, 0.0, 0.0]), orbit=None, uncertainties=None, v_init=SPEED, \
-        rbeg_ele=1e5, rend_ele=5e4, rbeg_jd=obs.JD_data[0])
+        rbeg_ele=1e5, rend_ele=5e4, rbeg_jd=obs.JD_data[0], jdt_ref=JDT_REF)
 
 
 
@@ -184,6 +184,25 @@ def testAFragmentStoppedByTheAirIsReportedWhereItIs():
 
 
 
+def testAFragmentWhichFollowsTheMainOneOverTheGroundIsOnItsPath():
+    """ Check that a fragment which passes 1 s after the main one over the same places, which the Earth moved
+        by more than 100 m across the path in the meantime, is not put off the path.
+    """
+
+    meteor, traj, drag_fit = _mainFragment()
+    times = np.arange(2.0, 3.0, 1/FPS)
+
+    # Turn the places of the main fragment with the Earth during 1 s
+    angle = 2*np.pi/86164.09053
+    rotation = np.array([[np.cos(angle), np.sin(angle), 0.0], [-np.sin(angle), np.cos(angle), 0.0], \
+        [0.0, 0.0, 1.0]])
+    fragment = _solution(times, meteor.eciAtTime(times - 1.0).dot(rotation))
+
+    assert np.all(np.array(offMainPath(traj, fragment, drag_fit)) < 10.0)
+    assert np.all(np.array(offMainPath(traj, fragment, None)) > 100.0)
+
+
+
 def testAFragmentWithFewPoints():
     """ Check that a fragment with 4 points of two stations on two frames is put where it is. """
 
@@ -250,7 +269,7 @@ def testWithoutTheMotionOfTheMainFragmentTheDistanceIsNotKnown():
 def testAMotionWhichCannotBeModelledIsReported(monkeypatch, capsys):
     """ Check that a drag fit which fails gives none and says why. """
 
-    def failedFit(traj):
+    def failedFit(traj, **kwargs):
         raise ValueError("The drag model could not be fitted")
 
     monkeypatch.setattr(sys.modules['wmpl.Trajectory.FragmentTrajectories'], 'DragFit', failedFit)
@@ -307,7 +326,7 @@ def testAFragmentOfStationsHardlyConvergingIsNoted():
     assert "Convergence angle     : 10.0 deg" in reports[1]
     assert "the least the trajectory correlator" not in reports[1]
 
-    assert np.allclose(offMainPath(main, fragment), 300.0)
+    assert np.allclose(offMainPath(main, fragment, None), 300.0)
     assert "Off the main path     : 300 m at the fragment's first point, 300 m at its last" in reports[1]
 
 
@@ -329,21 +348,21 @@ def testTheDistanceOffTheMainPathIsGivenInSigma():
         fragment = _straightSolution(later)
         _offsetSolution(fragment, axis, 300.0)
 
-        sigmas.append(offMainPathSigma(main, fragment, main_runs, _runs(fragment, 20.0, 200.0)))
+        sigmas.append(offMainPathSigma(main, fragment, main_runs, _runs(fragment, 20.0, 200.0), None))
 
     assert np.allclose(sigmas[0], 300.0/np.hypot(10.0, 20.0))
     assert np.allclose(sigmas[1], 300.0/np.hypot(100.0, 200.0))
 
     # Without enough runs of either trajectory, or without any scatter, there is none
-    assert offMainPathSigma(main, fragment, main_runs[:9], _runs(fragment, 20.0, 200.0)) == (None, None)
-    assert offMainPathSigma(main, fragment, main_runs, _runs(fragment, 20.0, 200.0)[:9]) == (None, None)
-    assert offMainPathSigma(main, fragment, _runs(main, 0.0, 0.0), _runs(fragment, 0.0, 0.0)) \
+    assert offMainPathSigma(main, fragment, main_runs[:9], _runs(fragment, 20.0, 200.0), None) == (None, None)
+    assert offMainPathSigma(main, fragment, main_runs, _runs(fragment, 20.0, 200.0)[:9], None) == (None, None)
+    assert offMainPathSigma(main, fragment, _runs(main, 0.0, 0.0), _runs(fragment, 0.0, 0.0), None) \
         == (None, None)
 
     # Nor with a run parallel to the plane across the main path, which never crosses it
     frag_runs = _runs(fragment, 20.0, 200.0)
     frag_runs[0].radiant_eci_mini = np.array([0.0, 1.0, 0.0])
-    assert offMainPathSigma(main, fragment, main_runs, frag_runs) == (None, None)
+    assert offMainPathSigma(main, fragment, main_runs, frag_runs, None) == (None, None)
 
 
 

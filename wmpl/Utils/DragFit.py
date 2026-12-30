@@ -592,9 +592,10 @@ class DragFit(object):
 
         std = np.sqrt(np.maximum(np.sum(grad.dot(self.params_cov)*grad, axis=1), 0.0))
 
+        # Ignore a negligible dependence, e.g. of the velocity on K where there is no measurable drag yet
         if self.params_null.size:
             grad_norm = np.linalg.norm(grad, axis=1)[:, None]
-            unconstrained = np.any(np.abs(grad.dot(self.params_null)) > 1e-6*grad_norm, axis=1)
+            unconstrained = np.any(np.abs(grad.dot(self.params_null)) > 1e-4*grad_norm, axis=1)
             std[unconstrained] = np.inf
 
         return std

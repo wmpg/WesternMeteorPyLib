@@ -67,7 +67,7 @@ without `x_image1`, `y_image1` or `mag_data1` it has no image coordinates or mag
 fragment 0, is always solved from the columns without a suffix (or with the optional suffix 0). Its points
 with `trajectory_use` = False (e.g. saturated flares kept in the file) are ignored in the trajectory, but
 their magnitudes stay in its light curve. A station with fewer than 4 points to use only gives its light
-curve.
+curve. Its points with `flare` = True are reported as [flares](#flares-in-ecsv-files).
 
 ```
 python -m wmpl.Formats.ECSV /path/to/event/*.ecsv --fragments
@@ -89,7 +89,9 @@ about 1 sigma even for identical data), and the differences are also given in un
 uncertainty. The time offsets reused by the fragments are also those of the main solution with the original
 picks, the ones in its report.
 
-The comparison notes a fragment more than 1.5 km off the main path at its first or last point. No fragment
+The distance off the main path is over the ground: a fragment which lags follows the path of the main one over
+the ground, while the Earth turns, so its points are first turned back to when the main one was there. The
+comparison notes a fragment more than 1.5 km off the main path at its first or last point. No fragment
 of the main went further in fireballs simulated with MetSim (2 to 7 fragments, with the lateral speeds of
 real fragmentations, stations converging by 20 deg), while fragments of another body 2 km away did in 97 %
 of the cases. Such a fragment may come from another body, the stations may have measured different fragments
@@ -142,6 +144,42 @@ stations, so their size rests on a single residual and is often too small. If th
 are known, give them with `--caliberr`. With 2 stations in the main trajectory there is nothing to measure,
 and the solver says so.
 
+A fragment seen with enough points (4 or more) from only one station cannot be solved, as one station gives a
+plane and not a line, and the trajectory of a fragment seen from more can still fail, or say little: its
+stations can converge by less than 3 deg, or it can be more than 1.5 km off the main path (see above). The
+points of such a fragment are projected on the main trajectory, each station on its own, at the times of their
+frames corrected by the time offset of the station, as the flares are (see below), and the report says why
+(`wmpl.Trajectory.FragmentProjections`). It gives the height and time of every point, how far off the main
+path over the ground it is and how fast it moves away from it, and how far ahead of the main fragment it is at
+the same time.
+This assumes that the fragment is on the main path, which one station cannot test. Only the part of a
+separation across the line of sight is seen, so the distances off the path and the speeds are lower limits.
+The rest moves the point along the line of sight, which the report gives as the error of the height, and of
+how far ahead it is, per 100 m off the path. The uncertainties come from the Monte Carlo runs of the main
+trajectory, with the scatter of the points of the fragment as their noise, and the slow drift of the picks of
+the main one along the path (see below). On 160 fragments of 40 simulated fireballs whose picks drifted by 60
+arcsec (1 sigma) over 0.25 s, 94 % of the true heights were in the 95 % intervals, against 61 % if the drift
+is left out. How far ahead the fragment is also has the two errors which all points of a station share in the
+flights below: how far its points of the main fragment are from the motion of that one, and 7 ms in its time
+offset. None of them includes a separation from the main path. A station which is not in the main trajectory
+is skipped, as its time offset is unknown.
+
+When several fragments are close together, two stations can measure them under crossed numbers, which their
+trajectory hardly shows (see above). So the fragments of every two stations are also matched by where they
+are along the main path at the same times, whatever their numbers in the files. The points of every station
+are projected on the main trajectory on their own, as above, and the distance of two fragments is how far
+apart along the path their projections are, as a constant difference in a joint fit of their positions in
+time. Pairs more than 1.5 km apart are not matched, and the pairs are chosen by the least total distance
+(Hungarian algorithm). The report lists the matches of every two stations with the distance of the closest
+other candidate of either fragment (which can be closer than the match, as the pairs are chosen together),
+calls a match ambiguous when it is less than 0.5 km closer than that one, and notes a match of different
+numbers, and a fragment more than 1.5 km from the one with its number at the other station. The numbers in
+the files are not changed. On fireballs simulated with MetSim (2 or 3 stations, 2 to 7 fragments, noise and
+saturation, 100 events per case), 96 to 99 % of the true pairs were matched. The 1 to 3 % of the matches
+which joined different fragments were all ambiguous, and 0.2 % of the true pairs were more than 1.5 km
+apart. As the matching does not use the numbers, crossed numbers are noted without ambiguity about two times
+out of three, and as ambiguous in most of the rest.
+
 Finally, every fragment is flown from the main one, to get where it separated and its mass from how far it
 lags behind (`wmpl.Utils.FragmentFlight`). Only its lines of sight are used, not its own trajectory, so it
 also works with stations which hardly converge for the fragment. The fragment leaves the main one at a height
@@ -182,8 +220,12 @@ which broke up again while they were seen did, so a fragment without it may have
 A heavier fragment which separated higher arrives at the same place as a lighter one which separated lower, so
 the height and the mass are correlated, and both are poorly known for a short track. If the height is known,
 `FragmentFit.summary(ht_min, ht_max)` gives the values for a separation in that range, and
-`FragmentFit.deltaChi2(ht)` how much worse a height fits than the best one. The saved solution keeps the fits
-in `traj.fragment_flights`:
+`FragmentFit.deltaChi2(ht)` how much worse a height fits than the best one. The fragments without a trajectory
+of their own, seen from one station or not solved, are flown to their lines of sight in the same way. If the
+files flag flares, the report also gives the ballistic coefficient and the masses of every fragment for a
+separation at each flare, between the heights of its first and last points at any station, and how much worse
+it fits there than at the best height (dchi2). A flare below the first point of the fragment cannot be where
+it separated. The saved solution keeps the fits in `traj.fragment_flights`:
 
 ```python
 fit = traj.fragment_flights[1]
@@ -197,8 +239,74 @@ The ballistic coefficient and the masses depend on the ablation coefficient. Sol
 values of `--fragsigma` to see how much, and whether one of them fits the points of a long track worse. All
 masses scale with (Gamma*A)^3/density^2.
 
-`wmpl.Trajectory.FragmentTrajectories` does all of this, with one function for every step
-(`processFragments()` runs them all), and `wmpl.Formats.ECSV` only reads the files.
+`wmpl.Trajectory.FragmentTrajectories` solves the fragments and compares them with the main one
+(`processFragments()`), `wmpl.Trajectory.FragmentProjections` projects them on its path, flies them and
+matches them between the stations (`processProjections()`), and `wmpl.Formats.ECSV` only reads the files.
+
+### Flares in ECSV files
+
+Points of the main fragment flagged with `flare` = True are used in the trajectory like the others, unless
+they are also flagged with `trajectory_use` = False. Either way, the time, height, speed and dynamic pressure
+of every flare point are given in the terminal and at the end of the saved report
+(`wmpl.Trajectory.FlareHeights`). A point used in the trajectory is where the solver put it. A point not used,
+because of its flag or as the solver rejected it, is only a time, as where it was clicked is not a
+measurement (e.g. a saturated flare in which the meteor cannot be seen). It is put where the main fragment was
+at that time, from the drag fit of the trajectory (`wmpl.Utils.DragFit`), which also follows it past its last
+point.
+
+The flares of a station are its flare points in consecutive rows of its file, among the points of the main
+fragment: to separate two flares, leave a point between them that is not flagged. This works in the same way
+for any frame rate, and when only every second frame or fewer were picked.
+
+The uncertainties come from the Monte Carlo runs, with the noise and the slow drift of the picks along the
+path (see above), and from the duration of the frame the flare was seen in, as it happened at any time within
+it. The frame gives most of the uncertainty of the height, e.g. 160 m at 25 fps against 23 m from the runs in
+the simulated fireballs. Its duration comes from the frame numbers of the file, if it gives them, so it is
+that of one frame also when not every frame was picked. The times are relative to the clock of the reference
+station, which the report names, whose time offset is not estimated, so the runs give it no uncertainty in
+time, but the frame does.
+
+The speed is relative to the ground, from the drag fit with the knots of the solver at the flares (see below),
+and the dynamic pressure is p = rho*v^2 with the NRLMSISE air density at the height of the flare, whose own
+error is not included. The uncertainty of the speed comes from the covariance of the drag fit
+(`DragFit.motionStdAtTime()`) and from its change during a frame. In the simulated fireballs it was about 30
+m/s, and held the real error within 1 sigma in 68 % of the cases, against 51 % without the knots.
+
+The flares of different stations are joined by their times. In the order of time, each flare of a station is
+the same as the previous flare of the meteor if at most two frames of the slower camera separate them, and if
+its station has no flare in that one yet, so two flares which one station separates always stay apart. In the
+40 simulated fireballs, seen by 3 stations which flagged 1 to 3 frames, starting up to a frame off each
+fragmentation, this gave exactly the 54 fragmentations with flares. If only one station separates two flares
+which are close in time, the single flare of the others is joined to the first one. The report also lists the
+points of every flare, to check it.
+
+Every joined flare takes the values of its first point in time among its stations. A camera flags a flare once
+the light it integrates over a frame stands out, on average after the fragmentation, so the earliest camera is
+the least late.
+
+The drag fit of the solver lets the ballistic coefficient K jump at the flares, as at a fragmentation: it
+gets a knot of K at the first point of every flare, used in the trajectory or not, with the penalty of the
+other steps of K. Each station places its flares with its own used points around them, in its own time, so the
+knots need no time offsets, and a flare after the last used point of its station gives none. The flares of
+different stations closer than two frames along the path give one knot, at their median position. Other input
+formats can give the flares to `Trajectory.infillTrajectory()` as `flare_times`. `--noflareknots` leaves the
+knots out.
+
+A flare with fewer than 5 used points after it, from all stations together, gives no knot, as K cannot be
+measured after it, and the report says so. E.g. a flare 3 frames before the end of Winchcombe would raise the
+uncertainty of the speed at the last point from 0.2 to 2 km/s. In 190 simulated cases with a flare 1 to 14
+frames before the end, a knot with 5 to 9 points after it lowered the error of that speed from 418 to 156 m/s
+RMS if K doubled at the flare, and raised it from 9 to 77 m/s if K did not change. With 1 to 4 points it
+raised it in both cases, from 211 to 384 m/s and from 11 to 369 m/s.
+
+On 120 deep fireballs simulated with MetSim (2 or 3 fragmentations, the last one 1.5 to 9 km above the end),
+with every camera flagging the frame nearest to each fragmentation give or take one frame, the knots lowered
+the error of the speed at the last point from 128 to 57 m/s RMS, and the median error of the dynamic mass
+there from 18 to 7 %, and left the initial velocity as it was. Flares where the meteor did not fragment did
+not change the speed at the end beyond the noise. After the last iteration the fit is done again without the
+knots. They are dropped with a warning, and the trajectory solved again without them, if the fit with them
+ends with a cost more than 1 % higher or moves the initial velocity by more than its standard deviation. The
+report lists the knots with their stations, and what the fit without them gives.
 
 ## The trajectory pickle
 

@@ -149,11 +149,12 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True, fragment=0):
             all at the reference time, which rotates each line of sight by the Earth's rotation since then.
         fragment: [int] Fragment to load. 0 (default) is the main fragment, whose points flagged as not to be
             used in its trajectory (trajectory_use = False) are kept in the ignore_list, for their
-            magnitudes. An additional fragment k is read from the columns with the suffix k (e.g. azimuth1),
-            as in Appendix 4 of the GFE standard, which makes the suffix 0 optional for the main fragment;
-            files without the columns of the fragment are skipped. The standard only asks for the directions
-            of every fragment, so the time of the row is taken if the fragment has none of its own, and the
-            image coordinates and the magnitudes are NaN if they are not given.
+            magnitudes, and whose flares (flare = True) are kept in flare_data. An additional fragment k is
+            read from the columns with the suffix k (e.g. azimuth1), as in Appendix 4 of the GFE standard,
+            which makes the suffix 0 optional for the main fragment; files without the columns of the
+            fragment are skipped. The standard only asks for the directions of every fragment, so the time of
+            the row is taken if the fragment has none of its own, and the image coordinates and the
+            magnitudes are NaN if they are not given.
 
     """
 
@@ -266,11 +267,13 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True, fragment=0):
                     + "(integrated pixel value 1), they have no magnitude").format(station_id, \
                     int(np.sum(no_photometry)), len(mag_data)))
 
-            # Find the points of the main fragment which only give their magnitudes
+            # Find the points of the main fragment which only give their magnitudes, and its flares
             ignore_data = np.zeros(len(data), dtype=bool)
+            flare_data = np.zeros(len(data), dtype=bool)
             if not fragment:
                 trajectory_use = ecsvColumn(data, header, 'trajectory_use', numeric=False)
                 ignore_data = np.char.lower(trajectory_use) == 'false'
+                flare_data = np.char.lower(ecsvColumn(data, header, 'flare', numeric=False)) == 'true'
 
 
             # Convert time to JD
@@ -313,16 +316,21 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True, fragment=0):
                 calib_error.get('tilt_arcsec'))
 
             # Add data to meteor object
-            for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag, ignore in zip(time_data, x_data, \
-                y_data, np.degrees(ra_data), np.degrees(dec_data), azim_data, alt_data, mag_data, \
-                ignore_data):
+            for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag, ignore, flare in zip(time_data, \
+                x_data, y_data, np.degrees(ra_data), np.degrees(dec_data), azim_data, alt_data, mag_data, \
+                ignore_data, flare_data):
 
-                meteor.addPoint(t_rel*FPS, x_centroid, y_centroid, azim, alt, ra, dec, mag, ignore=ignore)
+                meteor.addPoint(t_rel*FPS, x_centroid, y_centroid, azim, alt, ra, dec, mag, ignore=ignore, \
+                    flare=flare)
 
             meteor.finish()
 
             # Keep the file the observation comes from, to match the fragments in it to the main one
             meteor.ecsv_file = ecsv_file
+
+            # Keep the numbers of the frames in the order of the points, for the duration of a frame
+            meteor.frame_numbers = ecsvColumn(data, header, 'frame_number')[np.argsort(time_data, \
+                kind='stable')]
 
 
             # Check that the observation has a minimum number of points
@@ -538,7 +546,9 @@ if __name__ == "__main__":
 
     import argparse
 
-    # Import the solver of the fragments here, as it reads the files with this module
+    # Import the reports of the flares and of the fragments here, as they read the files with this module
+    from wmpl.Trajectory.FlareHeights import processFlares
+    from wmpl.Trajectory.FragmentProjections import processProjections
     from wmpl.Trajectory.FragmentTrajectories import addFragmentOptions, processFragments
 
 
@@ -560,6 +570,14 @@ if __name__ == "__main__":
     
     arg_parser.add_argument('--writemilig', metavar='MILIG_PATH', type=str, \
         help="Write the observations to a MILIG input file and exit. The MILIG_PATH argument is the path to the output file.")
+
+    arg_parser.add_argument('--noflareknots', \
+        help="Do not let the ballistic coefficient K of the drag fit of the solver jump at the flares " \
+            "flagged in the ECSV files (flare column). By default the fit has a knot of K at the first " \
+            "point of every flare, and drops the knots with a warning if the fit with them fails, ends " \
+            "with a higher cost than the fit without them, or moves the initial velocity by more than its " \
+            "standard deviation.", \
+        action="store_true")
 
     # Add the options of the additional fragments
     arg_parser = addFragmentOptions(arg_parser)
@@ -677,6 +695,7 @@ if __name__ == "__main__":
         air_rotation=(not cml_args.disableairrot), \
         drag_fit_timing=(not cml_args.disabledragfit), \
         pre_atm_correction=(not cml_args.disablepreatm), \
+        flare_knots=(not cml_args.noflareknots), \
         los_fit=cml_args.losfit, \
         gravity_factor=cml_args.gfact,
         plot_all_spatial_residuals=cml_args.plotallspatial, plot_file_type=cml_args.imgformat, \
@@ -691,8 +710,27 @@ if __name__ == "__main__":
     traj = solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver=cml_args.solver, **solver_kwargs)
 
 
+    # Report the flares of the main fragment
+    flares = []
+    if (cml_args.solver == 'original') and (traj is not None):
+        try:
+            flares = processFlares(traj, ecsv_paths, save_kml=solver_kwargs['save_kml'], \
+                kml_measured=cml_args.kmlmeas)
+
+        except Exception as e:
+
+            # The trajectory is already saved, so go on with the fragments
+            print("WARNING: The flares could not be reported: {:s}".format(repr(e)))
+
+
     # Solve the trajectories of the additional fragments, after the main one
     if cml_args.fragments and (traj is not None):
-        processFragments(traj, ecsv_paths, solver=cml_args.solver, reuse_timing=(not cml_args.fragtimefit), \
-            errors=cml_args.fragerr, sigma=cml_args.fragsigma/1e6, systematics=(not cml_args.fragnosys), \
+
+        fragment_trajs = processFragments(traj, ecsv_paths, solver=cml_args.solver, \
+            reuse_timing=(not cml_args.fragtimefit), flares=flares, systematics=(not cml_args.fragnosys), \
             calib_error=calib_error, radec_per_point=(not cml_args.radec_at_ref), **solver_kwargs)
+
+        # Project those without a useful trajectory on the main one, and fly them all from their separation
+        if cml_args.solver == 'original':
+            processProjections(traj, ecsv_paths, fragment_trajs, flares=flares, errors=cml_args.fragerr, \
+                sigma=cml_args.fragsigma/1e6)

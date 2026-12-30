@@ -33,14 +33,16 @@ The mass at the separation also depends on the assumed ablation coefficient, whi
 
 from __future__ import print_function, division, absolute_import
 
+import copy
+
 import numpy as np
 
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
 from wmpl.Utils.DragFit import BULK_DENSITY, DragFit
 from wmpl.Utils.GeoidHeightEGM96 import mslToWGS84Height
-from wmpl.Utils.Math import correlatedNoise, weightedQuantiles
-from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, EARTH_ROTATION_RATE, GAMMA_A, ballisticCoeffMass, \
-    earthRotationVelocity
+from wmpl.Utils.Math import correlatedNoise, vectNorm, weightedQuantiles
+from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, ballisticCoeffMass, \
+    earthRotationVelocity, groundFixed
 from wmpl.Utils.TrajConversions import EARTH, G, cartesian2Geo, geodeticHeight
 
 
@@ -98,6 +100,25 @@ def alongMotionDistance(pos, vel, stat, los):
 
 
 
+def lengthPerRadian(traj, obs):
+    """ Compute the length along the path of a radian on the sky, at every point of a station.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory.
+        obs: [ObservedPoints object] One of its observations.
+
+    Return:
+        [ndarray] Lengths along the path (m).
+    """
+
+    from_station = np.array(obs.model_eci) - np.array(obs.stat_eci_los)
+    dist = np.linalg.norm(from_station, axis=1)
+    cos_angle = from_station.dot(traj.radiant_eci_mini)/dist
+
+    return dist/np.sqrt(np.maximum(1.0 - cos_angle**2, 1e-12))
+
+
+
 def pickNoise(drag_fit):
     """ Measure the noise of the picks of every station along the path, from how far its points of the main
         body are from the drag fit. A part of it is a drift, which the points close in time share (see
@@ -125,12 +146,7 @@ def pickNoise(drag_fit):
         station_ids += [str(obs.station_id)]*np.count_nonzero(used)
         times.append(np.array(obs.time_data)[used])
         lengths.append(np.array(obs.state_vect_dist)[used])
-
-        # Compute the length along the path of a radian on the sky
-        from_station = np.array(obs.model_eci)[used] - np.array(obs.stat_eci_los)[used]
-        dist = np.linalg.norm(from_station, axis=1)
-        cos_angle = from_station.dot(traj.radiant_eci_mini)/dist
-        scale.append(dist/np.sqrt(np.maximum(1.0 - cos_angle**2, 1e-12)))
+        scale.append(lengthPerRadian(traj, obs)[used])
 
     station_ids = np.array(station_ids)
     times, lengths, scale = np.concatenate(times), np.concatenate(lengths), np.concatenate(scale)
@@ -252,21 +268,14 @@ class FragmentFlight(object):
         t_end = np.nanmax(self.drag_fit.time_grid[self.drag_fit._valid])
         self.t_beg, self.t_last = times
         self.t_grid = np.linspace(self.t_beg, min(t_end, self.t_last + 3.0), 2000)
-        self.pos_grid = self.drag_fit.eciAtLength(self.drag_fit.lengthAtTime(self.t_grid))
-        self.vel_grid = np.gradient(self.pos_grid, self.t_grid, axis=0)
-
-        # Path of the main body over the ground, which the fragments follow later, and the distance along it
-        self.ground_grid = self.groundFixed(self.pos_grid, self.t_grid)
-        self.ground_dir_grid = np.gradient(self.ground_grid, self.t_grid, axis=0)
-        self.ground_dir_grid /= np.linalg.norm(self.ground_dir_grid, axis=1)[:, None]
-        steps = np.linalg.norm(np.diff(self.ground_grid, axis=0), axis=1)
-        self.path_grid = np.r_[0.0, np.cumsum(steps)]
+        pos_grid = self.drag_fit.eciAtLength(self.drag_fit.lengthAtTime(self.t_grid))
 
         # Height of the mean sea level above the ellipsoid at the middle of the path
         self.jd = traj.jdt_ref + np.mean(times)/86400.0
-        self.lat, self.lon, _ = cartesian2Geo(self.jd, *self.pos_grid[len(self.pos_grid)//2])
+        self.lat, self.lon, _ = cartesian2Geo(self.jd, *pos_grid[len(pos_grid)//2])
         self.geoid_height = float(mslToWGS84Height(self.lat, self.lon, 0.0))
-        self.ht_grid = self.heightAt(self.pos_grid)
+
+        self._setPath(pos_grid)
 
         # Tabulate the air density there
         self.atm_ht = np.arange(0.0, np.max(self.ht_grid) + 5000.0, 250.0)
@@ -275,21 +284,51 @@ class FragmentFlight(object):
 
 
 
-    def groundFixed(self, vectors, times):
-        """ Rotate ECI vectors to the frame fixed to the ground which matches ECI at the reference time.
+    def _setPath(self, pos_grid):
+        """ Set the path of the main body, and compute what is tabulated along it.
 
         Arguments:
-            vectors: [ndarray] ECI vectors, one row each.
-            times: [ndarray] Their times from the reference time of the trajectory (s).
-
-        Return:
-            [ndarray] The rotated vectors.
+            pos_grid: [ndarray] ECI positions of the main body at the times of the grid (m), one row each.
         """
 
-        vectors, angle = np.asarray(vectors), EARTH_ROTATION_RATE*np.asarray(times)
-        x, y, z = vectors.T
+        self.pos_grid = pos_grid
+        self.vel_grid = np.gradient(self.pos_grid, self.t_grid, axis=0)
+        self.ht_grid = self.heightAt(self.pos_grid)
 
-        return np.column_stack([x*np.cos(angle) + y*np.sin(angle), y*np.cos(angle) - x*np.sin(angle), z])
+        # Path of the main body over the ground, which the fragments follow later, and the distance along it
+        self.ground_grid = groundFixed(self.pos_grid, self.t_grid)
+        self.ground_dir_grid = np.gradient(self.ground_grid, self.t_grid, axis=0)
+        self.ground_dir_grid /= np.linalg.norm(self.ground_dir_grid, axis=1)[:, None]
+        steps = np.linalg.norm(np.diff(self.ground_grid, axis=0), axis=1)
+        self.path_grid = np.r_[0.0, np.cumsum(steps)]
+
+
+
+    def movedTo(self, traj):
+        """ Move the path of the main body to another solution of its trajectory, e.g. one of the Monte Carlo
+            runs, by a straight line in time fitted to the differences between the points of that solution
+            and it, so one drag fit serves all runs. Only for projectPoints(), as the air stays the same.
+
+        Arguments:
+            traj: [Trajectory object] The other solution.
+
+        Return:
+            [FragmentFlight object] The flights from the moved path.
+        """
+
+        used = [obs for obs in traj.observations if not obs.ignore_station]
+        jd = np.concatenate([obs.JD_data[obs.ignore_list == 0] for obs in used])
+        eci = np.concatenate([obs.model_eci[obs.ignore_list == 0] for obs in used])
+
+        # Fit the differences of the points on the grid
+        times = (jd - self.traj.jdt_ref)*86400.0
+        on_grid = (times >= self.t_grid[0]) & (times <= self.t_grid[-1])
+        slope, offset = np.polyfit(times[on_grid], (eci - self.mainState(times)[0])[on_grid], 1)
+
+        moved = copy.copy(self)
+        moved._setPath(self.pos_grid + np.outer(self.t_grid, slope) + offset)
+
+        return moved
 
 
 
@@ -426,29 +465,31 @@ class FragmentFlight(object):
         Return:
             [dict] For every line of sight, in arrays: path (distance along the path, m), ht (height above
                 the mean sea level, m), dist (distance from the station, m), off (distance between the line
-                of sight and the path, m), cot_angle (cotangent of the angle between them) and lag (distance
-                along the path behind the main body at the same time, m, NaN outside its modelled motion).
+                of sight and the path, m, with opposite signs on the two sides of it), cot_angle (cotangent
+                of the angle between them) and lag (distance along the path behind the main body at the same
+                time, m, NaN outside its modelled motion). A line of sight which passes beyond an end of the
+                modelled path is compared with its straight continuation.
         """
 
-        stat, los = self.groundFixed(stat, times), self.groundFixed(los, times)
+        stat, los = groundFixed(stat, times), groundFixed(los, times)
 
-        points = {name: np.zeros(len(times)) for name in ('path', 'dist', 'off', 'cot_angle')}
+        points = {name: np.zeros(len(times)) for name in ('path', 'ht', 'dist', 'off', 'cot_angle')}
         for i in range(len(times)):
 
             # Find the closest node of the path, and the closest point around it
             from_station = self.ground_grid - stat[i]
             across = from_station - np.outer(from_station.dot(los[i]), los[i])
             j = np.argmin(np.sum(across**2, axis=1))
-            ahead, off = alongMotionDistance(self.ground_grid[j][None, :], self.ground_dir_grid[j][None, :], \
-                stat[i], los[i])
+            direction = self.ground_dir_grid[j]
+            ahead = alongMotionDistance(self.ground_grid[j][None, :], direction[None, :], stat[i], los[i])[0]
 
-            cos_angle = abs(np.dot(self.ground_dir_grid[j], los[i]))
+            cos_angle = abs(np.dot(direction, los[i]))
             points['path'][i] = self.path_grid[j] + ahead[0]
+            points['ht'][i] = self.heightAt(self.ground_grid[j] + ahead*direction)
             points['dist'][i] = np.linalg.norm(from_station[j])
-            points['off'][i] = off[0]
+            points['off'][i] = np.dot(from_station[j], vectNorm(np.cross(los[i], direction)))
             points['cot_angle'][i] = cos_angle/np.sqrt(max(1.0 - cos_angle**2, 1e-12))
 
-        points['ht'] = np.interp(points['path'], self.path_grid, self.ht_grid)
         points['lag'] = np.interp(times, self.t_grid, self.path_grid, left=np.nan, right=np.nan) \
             - points['path']
 

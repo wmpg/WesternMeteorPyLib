@@ -418,6 +418,7 @@ def loadFTPDetectInfo(ftpdetectinfo_file_name, stations, time_offsets=None,
                 met1.dec_data = np.append(met1.dec_data, met2.dec_data)
                 met1.mag_data = np.append(met1.mag_data, met2.mag_data)
                 met1.ignore_list = np.append(met1.ignore_list, met2.ignore_list)
+                met1.flare_data = np.append(met1.flare_data, met2.flare_data)
 
                 # Merge the FF file name and track the latest FF in the chain
                 met1.ff_name = met1.ff_name + ',' + met2.ff_name

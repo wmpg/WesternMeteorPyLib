@@ -12,7 +12,7 @@ import functools
 
 import numpy as np
 
-from wmpl.Trajectory.FragmentTrajectories import fragmentFlights, fragmentFlightReport
+from wmpl.Trajectory.FragmentTrajectories import fragmentFlights, fragmentFlightReport, mainFlight
 from wmpl.Utils.Tests.FragmentSynthetic import K_SEP, PICK_DRIFT, T_SEP, SeparatedFragment, \
     observeFragment, separatedFragment, solvedMeteor
 
@@ -33,7 +33,7 @@ def _flights():
     meteor, flight = solvedMeteor()
     fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
 
-    return meteor, flight, fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit)
+    return meteor, flight, fragmentFlights(flight, [(1, fragment_obs)])
 
 
 
@@ -71,7 +71,7 @@ def testTheReportSaysTheAblationCoefficient():
     assert "an ablation coefficient of 0.005 s^2/km^2" in fragmentFlightReport(fits)
 
     fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
-    fits_ablated = fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit, sigma=0.02e-6)
+    fits_ablated = fragmentFlights(mainFlight(flight.traj, sigma=0.02e-6), [(1, fragment_obs)])
     assert "an ablation coefficient of 0.02 s^2/km^2" in fragmentFlightReport(fits_ablated)
 
     # Take the fraction of the mass left at the last point
@@ -92,7 +92,7 @@ def testTheReportSaysTheDriftOfThePicks():
 
     _, flight = solvedMeteor(PICK_DRIFT)
     fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS, drift=PICK_DRIFT)
-    fits_drift = fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit)
+    fits_drift = fragmentFlights(flight, [(1, fragment_obs)])
     drift_std = np.median(fits_drift[1].drift_std)
     assert "{:.0f} m of drift over {:g} s".format(drift_std, flight.drift_time) \
         in fragmentFlightReport(fits_drift)
@@ -119,7 +119,7 @@ def testAFragmentWhichBreaksUpAgainIsNoted():
     meteor, flight = solvedMeteor(PICK_DRIFT)
     fragment = SeparatedFragment(meteor, T_SEP, K_SEP, break_up=(3.6, 2.0))
     fragment_obs = observeFragment(fragment, stations=CLOSE_STATIONS, drift=PICK_DRIFT)
-    fits = fragmentFlights(flight.traj, [(1, fragment_obs)], flight.drag_fit)
+    fits = fragmentFlights(flight, [(1, fragment_obs)])
     summary = fits[1].summary()
 
     assert not (summary['k_sep'][0] <= K_SEP <= summary['k_sep'][-1])
@@ -138,19 +138,60 @@ def testAFragmentSeenAsEarlyAsTheMainOneIsReported():
     assert "Seen as early as the main fragment" in fragmentFlightReport({2: None})
     assert "Assumed" not in fragmentFlightReport({2: None})
     assert fragmentFlightReport({}) == ""
-    assert fragmentFlights(None, [], None) == {}
+    assert fragmentFlights(None, []) == {}
 
 
 
-def testAMainFragmentWithFixedStationsGivesNoFlights(capsys):
-    """ Check that a solution which cannot be flown from is reported instead of raising an error. """
+def testAMainFragmentWithFixedStationsGivesNoFlights(monkeypatch, capsys):
+    """ Check that a solution which cannot be flown from is reported instead of raising an error, also when
+        its motion could not be modelled.
+    """
 
     _, flight, _ = _flights()
     traj = copy.copy(flight.traj)
     traj.orbit_los_success = False
 
-    assert fragmentFlights(traj, [(1, None)], flight.drag_fit) == {}
-    assert "could not be fitted" in capsys.readouterr().out
+    assert mainFlight(traj) is None
+    assert "with fixed stations" in capsys.readouterr().out
 
-    # Without the drag fit of the main fragment there is nothing to fly from
-    assert fragmentFlights(flight.traj, [(1, None)], None) == {}
+    monkeypatch.setattr('wmpl.Trajectory.FragmentTrajectories.mainDragFit', lambda traj: None)
+    assert mainFlight(flight.traj) is None
+
+
+
+def testAFragmentWithoutATrajectoryIsFlownToItsProjections():
+    """ Check that the lines of sight of a fragment without a trajectory give the same flight as those of a
+        solved one, and that a solved one is not taken twice.
+    """
+
+    _, flight, fits = _flights()
+    fragment_obs = observeFragment(separatedFragment(), stations=CLOSE_STATIONS)
+    projections = [{'fragment': 1, 'station_id': str(obs.station_id), 'jd': obs.JD_data, \
+        'stat': obs.stat_eci_los, 'los': obs.meas_eci_los} for obs in fragment_obs.observations]
+
+    unsolved = fragmentFlights(flight, [], projections=projections)
+    solved = fragmentFlights(flight, [(1, fragment_obs)], projections=projections)
+
+    assert np.allclose(unsolved[1].summary()['k_sep'], fits[1].summary()['k_sep'])
+    assert solved[1].n_points == fits[1].n_points
+
+
+
+def testTheReportGivesTheValuesAtTheFlares():
+    """ Check the flare at which the fragment separated fits, and the ones much higher and lower do not, each
+        one between the heights of its points.
+    """
+
+    meteor, flight, fits = _flights()
+
+    ht_sep = flight.heightAt(meteor.eciAtTime(T_SEP))[0]
+    flares = [{'number': number, 'ht': ht} for number, ht in [(1, ht_sep + 20000.0), (2, ht_sep + 100.0), \
+        (2, ht_sep - 100.0), (3, 30000.0)]]
+    lines = fragmentFlightReport(fits, flares=flares).split("\n")
+
+    at_flares = [line for line in lines if " km: " in line]
+    assert len(at_flares) == 3
+    assert "does not fit" in at_flares[0]
+    assert "{:.2f} - {:.2f} km: dchi2".format(ht_sep/1000 + 0.1, ht_sep/1000 - 0.1) in at_flares[1]
+    assert float(at_flares[1].split("dchi2 ")[1].split(",")[0]) < 4.0
+    assert "outside the heights" in at_flares[2]

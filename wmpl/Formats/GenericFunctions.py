@@ -37,6 +37,7 @@ class MeteorObservation(object):
                 does, rather than all at jdt_ref, as CAMS does. False by default.
             ignore_list: [ndarray] 1 for the points which are not used in the trajectory and only give their
                 magnitudes, 0 for the others.
+            flare_data: [ndarray] True for the points which belong to a flare.
 
     """
     def __init__(self, jdt_ref, station_id, latitude, longitude, height, fps, ff_name=None):
@@ -61,12 +62,13 @@ class MeteorObservation(object):
         self.mag_data = []
         self.abs_mag_data = []
         self.ignore_list = []
+        self.flare_data = []
 
         self.radec_per_point = False
 
 
 
-    def addPoint(self, frame_n, x, y, azim, elev, ra, dec, mag, ignore=False):
+    def addPoint(self, frame_n, x, y, azim, elev, ra, dec, mag, ignore=False, flare=False):
         """ Adds the measurement point to the meteor.
 
         Arguments:
@@ -81,6 +83,7 @@ class MeteorObservation(object):
 
         Keyword arguments:
             ignore: [bool] Do not use the point in the trajectory, only its magnitude. False by default.
+            flare: [bool] The point belongs to a flare. False by default.
 
         """
 
@@ -101,6 +104,7 @@ class MeteorObservation(object):
         self.dec_data.append(np.radians(dec))
         self.mag_data.append(mag)
         self.ignore_list.append(int(ignore))
+        self.flare_data.append(bool(flare))
 
 
 
@@ -117,13 +121,15 @@ class MeteorObservation(object):
         self.dec_data = np.array(self.dec_data)
         self.mag_data = np.array(self.mag_data)
         self.ignore_list = np.array(self.ignore_list, dtype=np.uint8)
+        self.flare_data = np.array(self.flare_data, dtype=bool)
 
         # Sort by frame
         temp_arr = np.c_[self.frames, self.time_data, self.x_data, self.y_data, self.azim_data, \
         self.elev_data, self.ra_data, self.dec_data, self.mag_data]
-        frame_order = np.argsort(temp_arr[:, 0])
+        frame_order = np.argsort(temp_arr[:, 0], kind='stable')
         temp_arr = temp_arr[frame_order]
         self.ignore_list = self.ignore_list[frame_order]
+        self.flare_data = self.flare_data[frame_order]
         self.frames, self.time_data, self.x_data, self.y_data, self.azim_data, self.elev_data, self.ra_data, \
             self.dec_data, self.mag_data = temp_arr.T
 
@@ -174,6 +180,27 @@ def pointsToUse(meteor):
         return np.ones(len(meteor.time_data), dtype=bool)
 
     return np.array(ignore_list) == 0
+
+
+
+def flareTimes(meteor):
+    """ Find the times of the flares of an observation, the first point of each one.
+
+    Arguments:
+        meteor: [MeteorObservation object] Observation, also one without flare_data.
+
+    Return:
+        [ndarray] Times of the flares (s, as time_data), None if there are none.
+    """
+
+    flare_data = getattr(meteor, 'flare_data', None)
+    if (flare_data is None) or (not np.any(flare_data)):
+        return None
+
+    # Take the points whose previous point does not belong to a flare
+    flare_data = np.array(flare_data, dtype=bool)
+
+    return meteor.time_data[flare_data & np.r_[True, ~flare_data[:-1]]]
 
 
 
@@ -332,7 +359,7 @@ def solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver='original', **
             traj.infillTrajectory(meteor.ra_data, meteor.dec_data, meteor.time_data, meteor.latitude, 
                 meteor.longitude, meteor.height, station_id=meteor.station_id, \
                 ignore_list=(~used).astype(np.uint8), magnitudes=meteor.mag_data, comment=comment, \
-                radec_jd=radec_jd)
+                radec_jd=radec_jd, flare_times=flareTimes(meteor))
 
             # Take the refraction scale the file gives, if any (see Trajectory.meteor_refraction)
             traj.observations[-1].refraction_scale = getattr(meteor, 'refraction_scale', None)
