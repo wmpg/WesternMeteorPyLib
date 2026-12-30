@@ -14,15 +14,16 @@ import numpy as np
 import pytest
 import scipy.stats
 
+from wmpl.Dynesty import DynestyMetSim
 from wmpl.Dynesty.DynestyMetSim import autoSetupDynestyFiles, constructConstants, describeRunSettings, \
     jsonDefault, runSimulationDynesty
 from wmpl.Dynesty.Plots import plotWake
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, boundsMinMaxFlags
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE, _observations
-from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_NOISE, WAKE_NOISE_RANGE, WAKE_PSF, \
-    WAKE_SCALE_SIGMA, WakeError, WakeProfile, bestWakeNoise, chooseWakeProfiles, defaultPointSpread, \
-    findWakeFiles, findWakeFolder, lightExtent, logLikelihoodWake, matchWakes, measureBackgroundNoise, \
-    measurePointSpread, pointSpread, wakeExtension, wakeHeightsToSimulate
+from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_COPY_FOLDER, WAKE_NOISE, WAKE_NOISE_RANGE, \
+    WAKE_PSF, WAKE_SCALE_SIGMA, WakeError, WakeProfile, bestWakeNoise, chooseWakeProfiles, copyWakeFiles, \
+    defaultPointSpread, findWakeFiles, findWakeFolder, lightExtent, logLikelihoodWake, matchWakes, \
+    measureBackgroundNoise, measurePointSpread, pointSpread, wakeExtension, wakeHeightsToSimulate
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.Math import scaleByNoise
@@ -435,6 +436,94 @@ def testFoundWakeIsFitted(tmp_path):
         assert len(finder.base_names) == n_events
         if n_events:
             assert not getattr(finder.obsInstance(finder.base_names[0]), 'wake_profiles', None)
+
+
+
+def testCopyOfTheLastRunIsFound(tmp_path):
+    """ Check that the copy of the wake files is used in the output folder, but not for the observations. """
+
+    elev, azim = np.radians(np.linspace(50, 48, 30)), np.radians(np.linspace(100, 102, 30))
+    obs = types.SimpleNamespace(station_id='1', elev_data=elev, azim_data=azim)
+    pickle_files = [tmp_path/'event'/'event.pickle', tmp_path/'event'/'out'/'event.pickle']
+    for pickle_file in pickle_files:
+        pickle_file.parent.mkdir()
+        with open(str(pickle_file), 'wb') as f:
+            pickle.dump(types.SimpleNamespace(observations=[obs]), f)
+
+    # The wake was measured again after the first run
+    wake_dir, copy_dir = tmp_path/'event'/'event_mir', tmp_path/'event'/'out'/WAKE_COPY_FOLDER
+    _writeWake(wake_dir, elev, azim, frames=(4, 7, 10))
+    copyWakeFiles([str(path) for path in sorted(wake_dir.glob('wid_*'))], str(copy_dir.parent))
+    assert len(list(copy_dir.iterdir())) == 3
+    _writeWake(wake_dir, elev, azim, frames=(4, 7, 10), intensity=900)
+
+    assert findWakeFolder([str(pickle_files[0])]) == str(wake_dir)
+    assert findWakeFolder([str(pickle_files[1])]) == str(copy_dir)
+
+    # The files of the next run replace those of the first one
+    copyWakeFiles([str(path) for path in sorted(wake_dir.glob('wid_*'))][:2], str(copy_dir.parent))
+    assert sorted([path.name for path in copy_dir.iterdir()]) == ['wid_01_004.txt', 'wid_01_007.txt']
+    assert '900' in (copy_dir/'wid_01_004.txt').read_text()
+
+    # Nothing is copied if the files are already in the output folder
+    copyWakeFiles([str(path) for path in wake_dir.glob('wid_*')], str(tmp_path/'event'))
+    assert not (tmp_path/'event'/WAKE_COPY_FOLDER).exists()
+
+
+
+def testOutputFolderHasTheWake(tmp_path):
+    """ Check that a run saves the wake files and their plot, and that it can be set up again from its output
+        folder without the original files.
+    """
+
+    pytest.importorskip('dynesty')
+
+    event_dir = tmp_path/'event'
+    event_dir.mkdir()
+    shutil.copy(os.path.join(EXAMPLE_DIR, EXAMPLE_PICKLE), str(event_dir))
+    with open(str(event_dir/EXAMPLE_PICKLE), 'rb') as f:
+        traj = pickle.load(f, encoding='latin1')
+
+    obs, = [obs for obs in traj.observations if obs.station_id.startswith('01T')]
+    _writeWake(event_dir/'event_mir', obs.elev_data, obs.azim_data)
+
+    DynestyMetSim.setupDirAndRunDynesty(str(event_dir/EXAMPLE_PICKLE), output_dir=str(tmp_path/'out'), \
+        prior=os.path.join(EXAMPLE_DIR, 'stony_meteoroid.prior'), only_plot=True, cores=1)
+    out_dir, = (tmp_path/'out').iterdir()
+    assert len(list(out_dir.glob('*_measured_wake.png'))) == 1
+
+    # Move the output folder and remove the original event
+    finder = autoSetupDynestyFiles(str(event_dir/EXAMPLE_PICKLE))
+    wake_settings = finder.obsInstance(finder.base_names[0]).wake_settings
+    shutil.move(str(out_dir), str(tmp_path/'moved'))
+    shutil.rmtree(str(event_dir))
+
+    finder = autoSetupDynestyFiles(str(tmp_path/'moved'/EXAMPLE_PICKLE))
+    obs_data = finder.obsInstance(finder.base_names[0])
+    assert 'wake' in obs_data.available_data
+    assert obs_data.wake_settings == wake_settings
+
+
+
+def testMeasuredWakeIsPlotted(tmp_path, monkeypatch):
+    """ Check that the measured wake is plotted without a simulation, and which frames are marked as fitted
+        if the run does not fit the wake.
+    """
+
+    profiles = simulateProfiles(makeConstants())
+    profiles[0].fitted = False
+
+    titles = []
+    close = plt.close
+    monkeypatch.setattr(plt, 'close', lambda fig: (titles.extend([ax.get_title() for ax in fig.axes]), \
+        close(fig)))
+
+    for fit_data, n_not_fitted in ((('lum', 'lag', 'wake'), 1), (('lum', 'lag'), len(profiles))):
+        titles.clear()
+        plotWake(types.SimpleNamespace(wake_profiles=profiles, fit_data=fit_data), None, str(tmp_path), \
+            'event_measured')
+        assert os.path.isfile(str(tmp_path/'event_measured_wake.png'))
+        assert sum(['not fitted' in title for title in titles]) == n_not_fitted
 
 
 

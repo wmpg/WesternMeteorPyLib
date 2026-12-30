@@ -583,7 +583,21 @@ python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO
 ```
 The folder is printed as `Wake found in: ...`, and `Fitted data: lum, lag, wake` shows that the wake is fitted. This also works for a folder with many events (`"PATH_TO_FOLDER"` in place of the pickle file), where every event gets its own wake. The files are only used if the leading fragment in them is on the track of the meteor (within 0.1 deg of the picks from at least one site), so the wake of another meteor in the same folder is not taken by mistake. If no files match, or if the meteor is not visible in them, a note is printed and only the other data are fitted. If there are several folders with different files for the same meteor, the event is skipped and the folders are listed. Choose one of them, or a folder in another place, with `--wake "PATH_TO_WAKE_FOLDER"`.
 
-To leave the wake out of the fit, e.g. because it is of poor quality, use `--fit_data lum,lag`. The best fit is then only compared with it. Always look at the measured wakes in `_best_fit_wake.png`.
+To leave the wake out of the fit, e.g. because it is of poor quality, use `--fit_data lum,lag`. The best fit is then only compared with it.
+
+Look at the measured wakes before a long fit. They are plotted in `_measured_wake.png` in the output folder when the run starts, or with `-plot` without starting a fit:
+
+![Measured wake of a simulated CAMO meteor](../Docs/figures/Dynesty_measured_wake.png)
+
+*A simulated CAMO meteor. The points are the measured brightness, relative to the peak. The blue line is a leading fragment without a wake, as wide as the point spread function of the camera, so the wake is what is above the line. The gray band is the noise of the background, which is only visible in the faint frames. The frames with gray titles are not fitted.*
+
+Check that the peak is close to zero, where the leading fragment was measured (the fit allows a shift of up to 20 m), that there is no star in the wake, and that the background is flat. The titles have the site and the number of the frame, so a bad `wid_<site>_<frame>.txt` file can be found and removed. The number of files which cannot be used is printed at the start. Most of them are usually empty, which are the frames rejected in mirfit.
+
+The wake files are copied to the folder `wake_files` in the output folder, like the pickle and the prior files. The output folder is then all that is needed to resume the fit or to make the plots again, e.g. on another computer:
+```bash
+python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_OUTPUT_FOLDER_OF_THE_EVENT/PICKLE_FILE"
+```
+The results are saved in the same folder. Add the options which change the used data, such as `--n_wakes`, `--all_cameras` or `--lc`, if the run was started with them. Output folders of runs from before December 31, 2026 have no copy of the wake. It is added if the run is resumed or plotted once with the original files.
 
 The files of the sites in the pickle file are used. The file `wid_01_<frame>.txt` belongs to the station `1`, as in the trajectories of mirfit, or to `01T`, also with an ending such as `01T'-Mirfit`, if the trajectory has other cameras too. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same wake files are needed to resume or plot a run which fits the wake. A run which was started without the wake is resumed without it. To fit only some of the data, use `--fit_data`, e.g. `--fit_data lag,wake`.
 
@@ -689,10 +703,10 @@ For greater flexibility, use the `--extraprior` flag with a specialized file. Th
 
 ### Initial Output
 Upon starting, the tool creates the output directory containing:
-1.  Copies of input pickle and prior files.
+1.  Copies of input pickle and prior files, and of the [wake files](#the-wake) in the folder `wake_files`.
 2.  `report.txt`: Trajectory solution details.
 3.  `log_[timestamp]_combined.txt`: Contains prior ranges and initial status.
-4.  Initial data plots (to verify data loading).
+4.  Initial data plots (to verify data loading): `*_LumLag_plot.png` with the light curve and the lag, and `*_measured_wake.png` with the [wake](#the-wake).
 
 ### Final Results
 When finished, a `_results` folder is generated (e.g., `20191023_091225_results`).
