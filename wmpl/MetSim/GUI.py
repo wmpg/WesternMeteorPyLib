@@ -10,6 +10,7 @@ import time
 import datetime
 import json
 import glob
+import re
 import importlib.machinery
 
 import numpy as np
@@ -42,7 +43,7 @@ from wmpl.Utils.AtmosphereDensity import fitAtmPoly, getAtmDensity, atmDensPoly,
 from wmpl.Utils.Math import mergeClosePoints, findClosestPoints, vectMag, vectNorm, lineFunc, meanAngle, \
     weightedMedian, sphericalToCartesian
 from wmpl.Utils.Misc import precisionText
-from wmpl.Utils.Physics import calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
+from wmpl.Utils.Physics import GAMMA_A, calcMass, dynamicPressure, calcRadiatedEnergy, earthRotationSpeed
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.Plotting import saveImage
 from wmpl.Utils.TrajConversions import unixTime2JD, datetime2JD, jd2Date, geo2Cartesian, cartesian2Geo, \
@@ -91,6 +92,10 @@ FIT_STATE_INTERVAL = 5.0
 
 # Lines of the result of a fit which was not accepted yet
 FIT_CANDIDATE_STYLE = {'color': 'magenta', 'linewidth': 1.5, 'alpha': 0.8, 'label': "Fit, not accepted"}
+
+# Products of the drag coefficient and the shape factor in the drop-down menu, for faint meteors and fireballs,
+#   in the order of the menu, whose last item is a custom value
+GAMMA_A_CHOICES = (1.21, GAMMA_A)
 
 # Input parameters of the fragmentation entries
 FRAG_ENTRY_INPUTS = ['frag_type', 'height', 'number', 'mass_percent', 'sigma', 'gamma', 'erosion_coeff', \
@@ -1221,6 +1226,9 @@ class FragmentationContainer(object):
 # The Name and the Parent are two optional columns after the Mass index, separated by commas. Older versions of WMPL
 # cannot read files with these columns.
 #
+# An entry with the Gamma of the INIT line has the Gamma*A chosen in the GUI, and one with half of it has half of the
+# Gamma*A.
+#
 """
 
         # Write the header of the table
@@ -2279,6 +2287,31 @@ def wakeFrameTime(obs, azim, elev):
 
 
 
+def wakeStation(traj, site_id):
+    """ Find the observations of the narrow-field camera with which the wake was measured.
+
+    Arguments:
+        traj: [Trajectory object] Trajectory.
+        site_id: [str] Number of the site in the name of the wake file, without the zeros in front.
+
+    Return:
+        [ObservedPoints object] Observations from the site. None if the trajectory does not have them.
+    """
+
+    # Take the station with the number of the site, as in the trajectories of mirfit
+    for obs in traj.observations:
+        if str(obs.station_id) == site_id:
+            return obs
+
+    # Take the CAMO tracking camera of the site if there are other cameras too, e.g. 01T or 01T'-Mirfit
+    for obs in traj.observations:
+        if re.match(r"0*{:s}T(?![A-Za-z0-9])".format(site_id), str(obs.station_id)):
+            return obs
+
+    return None
+
+
+
 def loadWakeFile(traj, file_path):
     """ Load a mirfit wake "wid" file. 
     
@@ -2287,7 +2320,8 @@ def loadWakeFile(traj, file_path):
         file_path: Path to the wid file.
 
     Return:
-        wake_container: WakeContainer object.
+        wake_container: WakeContainer object. None if the file has no points, or if the trajectory does not
+            have the site.
     
     """
 
@@ -2300,10 +2334,11 @@ def loadWakeFile(traj, file_path):
     print('wid file: ', site_id, frame_n, end='')
 
 
-    # Extract geo coordinates of sites
-    lat_dict = {obs.station_id:obs.lat for obs in traj.observations}
-    lon_dict = {obs.station_id:obs.lon for obs in traj.observations}
-    ele_dict = {obs.station_id:obs.ele for obs in traj.observations}
+    # Find the station on which the wake was measured
+    obs = wakeStation(traj, site_id)
+    if obs is None:
+        print("... rejected, there is no such site in the trajectory")
+        return None
 
     # Read the direction of the leading fragment, and compute the time of the frame from it
     jd = traj.jdt_ref
@@ -2314,7 +2349,6 @@ def loadWakeFile(traj, file_path):
                 th, phi = float(values[1]), float(values[2])
 
                 if not np.any(np.isnan([th, phi])):
-                    obs = [obs for obs in traj.observations if obs.station_id == site_id][0]
                     jd += wakeFrameTime(obs, np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th))/86400
 
     wake_container = None
@@ -2345,11 +2379,10 @@ def loadWakeFile(traj, file_path):
             ### Compute the projection of the wake line of sight to the trajectory ###
 
             # Calculate RA/Dec
-            ra, dec = altAz2RADec(np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th), jd, \
-                lat_dict[site_id], lon_dict[site_id])
+            ra, dec = altAz2RADec(np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th), jd, obs.lat, obs.lon)
 
             # Compute the station coordinates at the given time
-            stat = np.array(geo2Cartesian(lat_dict[site_id], lon_dict[site_id], ele_dict[site_id], jd))
+            stat = np.array(geo2Cartesian(obs.lat, obs.lon, obs.ele, jd))
 
             # Compute measurement rays in cartesian coordinates
             meas = np.array(raDec2ECI(ra, dec))
@@ -3520,6 +3553,9 @@ class MetSimGUI(QMainWindow):
         # Update boxes when the luminous efficiency type is changes
         self.lumEffComboBox.currentIndexChanged.connect(self.updateLumEffType)
 
+        # Show the chosen product of the drag coefficient and the shape factor
+        self.gammaAComboBox.currentIndexChanged.connect(self.updateGammaA)
+
         self.wakePlotUpdateButton.clicked.connect(self.updateWakePlot)
         self.wakeIncrementPlotHeightButton.clicked.connect(self.incrementWakePlotHeight)
         self.wakeDecrementPlotHeightButton.clicked.connect(self.decrementWakePlotHeight)
@@ -3761,16 +3797,14 @@ class MetSimGUI(QMainWindow):
             # Extract time vs. magnitudes from the trajectory pickle file
             for obs in self.traj.observations:
 
-                # If there are not magnitudes for this site, skip it
-                if obs.absolute_magnitudes is None:
+                # If there are not magnitudes for this site or it was ignored in the trajectory, skip it
+                if (obs.absolute_magnitudes is None) or np.all(obs.ignore_list):
                     continue
 
                 # Compute average time difference
                 avg_t_diff_max = max(avg_t_diff_max, np.median(obs.time_data[1:] - obs.time_data[:-1]))
 
-                for t, mag in zip(obs.time_data[obs.ignore_list == 0], \
-                    obs.absolute_magnitudes[obs.ignore_list == 0]):
-
+                for t, mag in zip(obs.time_data, obs.absolute_magnitudes):
                     if (mag is not None) and (not np.isnan(mag)) and (not np.isinf(mag)):
                         time_mag_arr.append([t, mag])
 
@@ -3846,11 +3880,16 @@ class MetSimGUI(QMainWindow):
         self._writeBox(self.inputMassInit, const.m_init, "{:.2e}")
         self._writeBox(self.inputAblationCoeff, const.sigma, "{:.4f}", unit=1e-6)
         self._writeBox(self.inputVelInit, const.v_init, "{:.3f}", unit=1000)
-        self._writeBox(self.inputShapeFact, const.shape_factor, "{:.2f}")
-        self._writeBox(self.inputGamma, const.gamma, "{:.2f}")
         self._writeBox(self.inputZenithAngle, const.zenith_angle, "{:.3f}", unit=np.radians(1.0))
         self._writeBox(self.inputLumEff, const.lum_eff, "{:.2f}")
-        
+
+        # Show the product of the drag coefficient and the shape factor, and its item in the menu
+        gamma_a = const.gamma*const.shape_factor
+        self._writeBox(self.inputGammaA, gamma_a, "{:.3g}")
+        is_choice = [np.isclose(gamma_a, choice, rtol=1e-6) for choice in GAMMA_A_CHOICES]
+        self.gammaAComboBox.setCurrentIndex(is_choice.index(True) if any(is_choice) else len(is_choice))
+        self.inputGammaA.setDisabled(any(is_choice))
+
         # Block the signal so that showing the previous simulation does not change the current model
         self.lumEffComboBox.blockSignals(True)
         self.lumEffComboBox.setCurrentIndex(const.lum_eff_type)
@@ -3969,6 +4008,23 @@ class MetSimGUI(QMainWindow):
 
 
         self.updateInputBoxes()
+
+
+    def updateGammaA(self):
+        """ Show the product of the drag coefficient and the shape factor chosen in the drop-down menu. Only a
+            custom value can be typed.
+        """
+
+        if self.writing_input_boxes:
+            return None
+
+        index = self.gammaAComboBox.currentIndex()
+        is_custom = index >= len(GAMMA_A_CHOICES)
+
+        if not is_custom:
+            self._writeBox(self.inputGammaA, GAMMA_A_CHOICES[index], "{:.3g}")
+
+        self.inputGammaA.setDisabled(not is_custom)
 
 
     def updateLumEffType(self):
@@ -4333,10 +4389,14 @@ class MetSimGUI(QMainWindow):
         self.const.m_init = self._tryReadBox(self.inputMassInit, self.const.m_init)
         self.const.sigma = self._tryReadBox(self.inputAblationCoeff, self.const.sigma, unit=1e-6)
         self.const.v_init = self._tryReadBox(self.inputVelInit, self.const.v_init, unit=1000)
-        self.const.shape_factor = self._tryReadBox(self.inputShapeFact, self.const.shape_factor)
-        self.const.gamma = self._tryReadBox(self.inputGamma, self.const.gamma)
         self.const.zenith_angle = self._tryReadBox(self.inputZenithAngle, self.const.zenith_angle, \
             unit=np.radians(1.0))
+
+        # Change only the shape factor if there is a new product of the drag coefficient and the shape factor
+        gamma_a = self.const.gamma*self.const.shape_factor
+        gamma_a_read = self._tryReadBox(self.inputGammaA, gamma_a)
+        if gamma_a_read != gamma_a:
+            self.const.shape_factor = gamma_a_read/self.const.gamma
 
         # If the bulk density is higher than the grain density, set the grain density to the bulk density
         if self.const.rho > self.const.rho_grain:
@@ -5601,38 +5661,14 @@ class MetSimGUI(QMainWindow):
                     mass_ax = wake_ht_plot.twinx()
                     mass_ax.set_yscale("log")
 
-                    frag_main = None
-                    frag_len_list = []
-                    #m_init_list = []
-                    m_list = []
-                    for frag in wake.frag_list:
-
-                        if frag.main:
-                            frag_main = frag
-
-                        if frag.m > 1.0e-11:
-
-                            # Compute the fragment length on the wake plot
-                            frag_wake_len = frag.length - wake.leading_frag_length
-
-                            frag_len_list.append(frag_wake_len)
-                            #m_init_list.append(frag.m_init)
-                            m_list.append(frag.m)
-
-
                     # Plot the mass of the main fragment
-                    if frag_main is not None:
-                        # mass_ax.scatter(frag_main.length - wake.leading_frag_length, frag_main.m_init, c='k', \
-                        #     s=10, alpha=0.5)
-                        mass_ax.scatter(frag_main.length - wake.leading_frag_length, frag_main.m, c='r', \
-                            s=20, alpha=0.5)
-
-
-                    # # Plot the fragment initial mass at the position of the fragment length
-                    # mass_ax.scatter(frag_len_list, m_init_list, c='k', s=0.5, label="$m_0$")
+                    mass_ax.scatter(wake.length_points[wake.main_points], \
+                        wake.mass_points[wake.main_points], c='r', s=20, alpha=0.5)
 
                     # Plot the instantaneous fragment mass
-                    mass_ax.scatter(frag_len_list, m_list, c='r', s=0.5, label="$m$")
+                    visible = wake.mass_points > 1.0e-11
+                    mass_ax.scatter(wake.length_points[visible], wake.mass_points[visible], c='r', s=0.5, \
+                        label="$m$")
 
 
                     # Set the mass range (from ablation limit to initial mass)

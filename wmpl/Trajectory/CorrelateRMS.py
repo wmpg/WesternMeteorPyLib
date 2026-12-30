@@ -42,7 +42,7 @@ from wmpl.Utils.Math import generateDatetimeBins
 from wmpl.Utils.OSTools import mkdirP, safeCopyOrMove, lockFile, unlockFile, lockFileProcess, \
     unlockFileProcess, fileNameTime, ProgressPrinter, writeTextAtomic, cleanOldFiles, gzipFiles, gzipNamer, \
     gzipRotator, storedPath, localPath, isDirChecked, isFileChecked, dirChangeStamp, exitWorkerOnSignal, \
-    replaceDir
+    exitProcess, replaceDir
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajConversions import datetime2JD, jd2Date
 from wmpl.Utils.remoteDataHandling import RemoteDataHandler, UPLOAD_COMPLETE_MARKER, HEARTBEAT_FILE, \
@@ -112,6 +112,9 @@ station_listings = {}
 
 # Time of the last search for solutions missing from the Monte Carlo queue by this process
 last_requeue_times = {}
+
+# Errors in the trial of the permanent IDs which this process logged already
+trial_errors = set()
 
 
 class TrajectoryReduced(object):
@@ -501,7 +504,7 @@ def resolveRemoteCfgPath(dir_path, db_dir=None, remote_cfg=None):
 class RMSDataHandle(object):
     def __init__(self, dir_path, dt_range=None, db_dir=None, output_dir=None, mcmode=MCMODE_ALL, \
             max_trajs=1000, verbose=False, archivemonths=0, auto=False, max_toffset=10, clear_flags=False, \
-            remote_cfg_path=None, ingest_cache=False, geocentric_dir=None):
+            remote_cfg_path=None, ingest_cache=False, geocentric_dir=None, trial_ids=False):
         """ Handles data interfacing between the trajectory correlator and RMS data files on disk. 
     
         Arguments:
@@ -528,10 +531,16 @@ class RMSDataHandle(object):
             geocentric_dir: [str] Root folder of the geocentric pipeline, into whose queue the solutions bound
                 to the Earth go instead of the trajectories. None by default, in which case they are not
                 routed.
+            trial_ids: [bool] Record which permanent ID every published solution would get, without using it.
+                False by default.
         """
 
         self.mc_mode = mcmode
         self.geocentric_dir = geocentric_dir
+
+        # Trial of the permanent IDs, and the longest wait for its database (s)
+        self.trial_ids = trial_ids
+        self.trial_timeout = 5.0
 
         self.auto_mode = auto
         self.clear_flags = clear_flags
@@ -1607,6 +1616,13 @@ class RMSDataHandle(object):
                 return False
             return any(i in next_obs_ids for i in obs_ids)
 
+        # Helper to give the kept and the removed trajectory of a pair to the trial of the permanent IDs
+        def getTrialPair(rw, remove_id):
+            pair = [{'traj_id': rw.traj_id_next, 'obs_ids': rw.obs_ids_next, \
+                'ign_obs_ids': rw.ign_obs_ids_next}, \
+                {'traj_id': rw.traj_id, 'obs_ids': rw.obs_ids, 'ign_obs_ids': rw.ign_obs_ids}]
+            return pair if remove_id == rw.traj_id else pair[::-1]
+
         log.info("  Looking for duplicate trajectories...")
 
         # Refresh the trajectory list before checking duplicates so already-removed rows are skipped
@@ -1664,14 +1680,14 @@ class RMSDataHandle(object):
                 if not os.path.isfile(rw.traj_file_path):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id))
                     self.retireTrajectory(rw.traj_id, rw.traj_version, (rw.obs_ids or []) \
-                        + (rw.ign_obs_ids or []))
+                        + (rw.ign_obs_ids or []), trial_pair=getTrialPair(rw, rw.traj_id))
                     removed_ids.add(rw.traj_id)
                     traj_df.drop(idx, inplace=True)
                     continue
                 if not os.path.isfile(rw.traj_path_next):
                     log.info('   - removing nonexistent trajectory {} from database'.format(rw.traj_id_next))
                     self.retireTrajectory(rw.traj_id_next, rw.traj_version_next, (rw.obs_ids_next or []) \
-                        + (rw.ign_obs_ids_next or []))
+                        + (rw.ign_obs_ids_next or []), trial_pair=getTrialPair(rw, rw.traj_id_next))
                     removed_ids.add(rw.traj_id_next)
                     traj_df.drop(idx, inplace=True)
                     continue
@@ -1688,14 +1704,16 @@ class RMSDataHandle(object):
                         remove_id, remove_version = rw.traj_id, rw.traj_version
                         removed_obs = (rw.obs_ids or []) + (rw.ign_obs_ids or [])
                     log.info('   - removing duplicate trajectory {} from database'.format(remove_id))
-                    self.retireTrajectory(remove_id, remove_version, removed_obs)
+                    self.retireTrajectory(remove_id, remove_version, removed_obs, \
+                        trial_pair=getTrialPair(rw, remove_id))
                     removed_ids.add(remove_id)
                 else:
                     # If the locations are different, remove the first one
                     log.info('   - removing duplicate trajectory {} from database'.format(rw.traj_id))
                     log.info('    - and removing files from {}'.format(rw.traj_file_path))
                     self.retireTrajectory(rw.traj_id, rw.traj_version, (rw.obs_ids or []) \
-                        + (rw.ign_obs_ids or []), traj_file_path=rw.traj_file_path)
+                        + (rw.ign_obs_ids or []), traj_file_path=rw.traj_file_path, \
+                        trial_pair=getTrialPair(rw, rw.traj_id))
                     removed_ids.add(rw.traj_id)
 
                 # Remove the row from the dataframe to avoid reprocessing it
@@ -1740,7 +1758,7 @@ class RMSDataHandle(object):
                             remove_path = None
 
                         self.retireTrajectory(remove_id, remove_version, removed_obs, \
-                            traj_file_path=remove_path)
+                            traj_file_path=remove_path, trial_pair=getTrialPair(rw, remove_id))
                         removed_ids.add(remove_id)
 
 
@@ -1816,11 +1834,13 @@ class RMSDataHandle(object):
 
                                 if verbose:
                                     log.info('adding {} to database'.format(short_name))
-                                add_sts = self.trajectory_db.addTrajectory(TrajectoryReduced(file_name), \
-                                    force_add=False, verbose=True)
+                                found_traj = TrajectoryReduced(file_name)
+                                add_sts = self.trajectory_db.addTrajectory(found_traj, force_add=False, \
+                                    verbose=True)
                                 if add_sts > 0:
                                     # Trajectory added
                                     counter += 1
+                                    self.recordTrialID(found_traj)
                                     if rel_path is not None:
                                         known_paths.add(rel_path)
                                 elif add_sts < 0:
@@ -3045,6 +3065,7 @@ class RMSDataHandle(object):
             if not self.trajectory_db.markBeingProcessed(traj.traj_id, traj_version=getTrajVersion(traj)):
                 log.info('{} could not be claimed after re-insert, skipped for now'.format(traj.traj_id))
                 return False
+            self.recordTrialID(traj)
 
         finally:
             if lock_file is not None:
@@ -4020,6 +4041,17 @@ class RMSDataHandle(object):
             self.addTrajectory(traj)
         if old_traj is not None:
             self.linkReplacedID(old_traj, traj)
+
+        # Record the permanent ID, also with the solutions which were removed before an uploaded one was added
+        trial_trajs = [TrajectoryReduced(None, json_dict=json_dict) \
+            for json_dict in entry.get('trial_trajs', [])]
+        base_trajs = [trial_traj for trial_traj in trial_trajs if trial_traj.traj_id == entry['base_id']]
+        for replaced_traj in base_trajs + [old_traj]:
+            self.recordTrialID(traj, replaced_traj=replaced_traj)
+        for trial_traj in trial_trajs:
+            if trial_traj not in base_trajs:
+                self.recordTrialID(traj, removed_traj=trial_traj)
+
         if self.trajectory_db.getTrajStatus(traj.traj_id, traj_version=entry['traj_version']) == 1:
 
             # The input of an uploaded solution is given out after all uploads were imported, as one of them
@@ -4114,7 +4146,53 @@ class RMSDataHandle(object):
 
 
 
-    def retireTrajectory(self, traj_id, traj_version, obs_ids, traj_file_path=None, only_active=False):
+    def recordTrialID(self, traj, replaced_traj=None, removed_traj=None):
+        """ Record which permanent ID a solution would get, if the trial of the permanent IDs is on. Nothing
+            else uses it, and an error does not stop the publication.
+
+        Arguments:
+            traj: [Trajectory object] Full or reduced trajectory which is published.
+
+        Keyword arguments:
+            replaced_traj: [Trajectory object] Full or reduced trajectory which it replaces. None by default.
+            removed_traj: [Trajectory object] Full or reduced trajectory which is removed as a duplicate of
+                the given one, which is published already. None by default.
+        """
+
+        if (not getattr(self, 'trial_ids', False)) or self.isRemoteChild():
+            return
+
+        # Helper to tell if a solution is published, which fails if the database cannot be read
+        def isValid(traj_id):
+            return self.trajectory_db.dbhandle.execute('select 1 from trajectories where traj_id=? and ' \
+                'status in (1, 2)', (traj_id,)).fetchone() is not None
+
+        try:
+            if not os.path.isfile(os.path.join(self.db_dir, ID_DB_NAME)):
+                raise RuntimeError("{} was not found in {}, fill it first".format(ID_DB_NAME, self.db_dir))
+
+            id_db = TrajectoryIDDatabase(self.db_dir, timeout=self.trial_timeout)
+            try:
+                solution, replaced, removed = [None if one_traj is None else (one_traj.traj_id, \
+                    one_traj.obs_ids, one_traj.ign_obs_ids) \
+                    for one_traj in (traj, replaced_traj, removed_traj)]
+                id_db.assignPermanentID(solution, isValid, replaced=replaced, removed=removed)
+            finally:
+                id_db.closeIDDatabase()
+
+        except Exception as e:
+
+            # Do not wait again in this pass, and log every error only once and not more than 10 of them
+            self.trial_timeout = 0
+            if (str(e) not in trial_errors) and (len(trial_errors) < 10):
+                trial_errors.add(str(e))
+                log.warning("unable to record the permanent ID of {} in the trial, the same error is not " \
+                    "logged again".format(traj.traj_id), exc_info=True)
+
+
+
+    def retireTrajectory(self, traj_id, traj_version, obs_ids, traj_file_path=None, only_active=False, \
+        trial_pair=None):
         """ Remove a duplicate or missing trajectory from the database, release its observations, and remove
             its files. The removal is written down in the journal first, so it is finished if the process
             stops. The publication lock has to be held.
@@ -4128,6 +4206,8 @@ class RMSDataHandle(object):
             traj_file_path: [str] Path to the trajectory pickle whose folder and input of the Monte Carlo
                 stage are removed. None by default, in which case no files are removed.
             only_active: [bool] Remove it only if it was not claimed for processing. False by default.
+            trial_pair: [list] Dictionaries with the IDs and observations of the trajectory which is kept and
+                of this one, for the trial of the permanent IDs. None by default, if it is not a duplicate.
 
         Return:
             [bool] True if it was removed.
@@ -4136,6 +4216,8 @@ class RMSDataHandle(object):
         entry = {'kind': 'removal', 'mc_mode': self.mc_mode, 'traj_id': traj_id, \
             'traj_version': int(traj_version), 'obs_ids': list(obs_ids), 'only_active': only_active, \
             'traj_file_path': None if traj_file_path is None else self.relativeTrajPath(traj_file_path)}
+        if getattr(self, 'trial_ids', False) and (trial_pair is not None):
+            entry['trial_pair'] = trial_pair
 
         entry_id = self.trajectory_db.addJournalEntry(entry)
         removed = self._finishRemoval(entry)
@@ -4170,6 +4252,11 @@ class RMSDataHandle(object):
             if os.path.isfile(traj_path):
                 log.warning("unable to remove {}".format(traj_path))
             self.removePhase1Input(traj_path)
+
+        if 'trial_pair' in entry:
+            kept_traj, removed_traj = [TrajectoryReduced(None, json_dict=json_dict) \
+                for json_dict in entry['trial_pair']]
+            self.recordTrialID(kept_traj, removed_traj=removed_traj)
 
         return True
 
@@ -4938,6 +5025,10 @@ class RMSDataHandle(object):
         entry = self.publication[1]
         entry['obs_ids'] = obs_ids
         entry['uploaded'] = True
+        if getattr(self, 'trial_ids', False):
+            entry['base_id'] = base_id
+            entry['trial_trajs'] = [{'traj_id': old_traj.traj_id, 'obs_ids': old_traj.obs_ids, \
+                'ign_obs_ids': old_traj.ign_obs_ids} for old_traj in other_trajs]
 
         try:
             # Remove nothing before the new solution is there
@@ -5995,6 +6086,8 @@ contain data folders. Data folders should have FTPdetectinfo files together with
 
     arg_parser.add_argument('--ingestcache', help='Keep the observations of the night folders in a local cache in the database folder (ingest.db), so each night folder is read from the data disk again only when its FTPdetectinfo or recalibrated platepars change.', default=False, action="store_true")
 
+    arg_parser.add_argument('--trialids', help='Record in trajectory_ids.db which permanent ID every published solution would get, see "The trial of the permanent IDs" in wmpl/Docs/Correlator.md. The IDs in use do not change.', default=False, action="store_true")
+
     arg_parser.add_argument('--geocentric', default=False, action="store_true", \
         help="Route the solutions bound to the Earth to the queue of the geocentric pipeline instead of the trajectories, and pair the long passes of such objects among the observations left unpaired. Without it, they are handled as before: the simple solution is saved and the Monte Carlo stage rejects it.")
 
@@ -6085,7 +6178,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             data_handle.closeDatabasesOnStop()
         log.info('DONE')
         log.info('======================================')
-        sys.exit(0)
+        exitProcess()
 
     # Catch only CTRL-C, as the worker processes inherit the handlers and a pool stops them with SIGTERM,
     #   which must end a worker at once even when it is blocked on a lock inherited from the fork
@@ -6332,7 +6425,7 @@ contain data folders. Data folders should have FTPdetectinfo files together with
             mcmode=mcmode, max_trajs=max_trajs, verbose=verbose, archivemonths=archivemonths, \
             auto=cml_args.auto, max_toffset=cml_args.maxtoffset, clear_flags=(not previous_start_time), \
             remote_cfg_path=cml_args.remotecfg, ingest_cache=cml_args.ingestcache, \
-            geocentric_dir=geocentric_dir)
+            geocentric_dir=geocentric_dir, trial_ids=cml_args.trialids)
         data_handles[:] = [dh]
 
         # Stop a child whose code the parent does not accept, telling its operator why

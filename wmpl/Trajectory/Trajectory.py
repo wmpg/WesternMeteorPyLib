@@ -9168,8 +9168,8 @@ class Trajectory(object):
                 if isinstance(d[key], dict):
                     d_new[key] = _convertDict(d[key])
 
-                # Recursively convert items in lists
-                if isinstance(d[key], list):
+                # Recursively convert items in lists and tuples
+                if isinstance(d[key], (list, tuple)):
 
                     # Skip empty lists
                     if len(d[key]) == 0:

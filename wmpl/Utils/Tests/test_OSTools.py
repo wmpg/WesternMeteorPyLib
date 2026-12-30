@@ -24,9 +24,8 @@ import pytest
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, isFileChecked, jsonValues, keepSigintHandler, \
-    exitWorkerOnSignal, reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, LogStream, \
-    initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace, \
-    startIndependentProcess
+    exitWorkerOnSignal, exitProcess, reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, \
+    LogStream, initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace, startIndependentProcess
 
 
 
@@ -814,3 +813,65 @@ def testExitWorkerOnSignalEndsTheWorkerOnly(tmp_path):
 
     assert proc.exitcode == -signal.SIGTERM
     assert not os.path.isfile(marker_path)
+
+
+
+def _runUntilStopped(state):
+    """ Run until CTRL-C, which is handled as in the correlator.
+
+    Arguments:
+        state: [str] What the process does when it is stopped: 'pool' if some workers of a pool are waiting,
+            or 'fork' if the workers are started.
+    """
+
+    main_pid = os.getpid()
+
+    def handler(sig, frame):
+        exitWorkerOnSignal(sig, main_pid)
+        signal.signal(sig, signal.SIG_IGN)
+        exitProcess()
+
+    signal.signal(signal.SIGINT, handler)
+
+    # Send the signal as soon as the first worker is started
+    if state == 'fork':
+        print('started', flush=True)
+        os.register_at_fork(after_in_parent=lambda: os.kill(main_pid, signal.SIGINT))
+
+    # Keep only one of the workers busy
+    with multiprocessing.get_context('fork').Pool(4) as pool:
+        pool.map(abs, range(4))
+        print('started', flush=True)
+        pool.map(time.sleep, [60])
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="Worker processes are not forked on Windows")
+@pytest.mark.parametrize('state', ['pool', 'fork'])
+def testExitProcess(state):
+    """ A process and all its workers exit after CTRL-C, which a terminal sends to all of them. """
+
+    command = "from wmpl.Utils.Tests.test_OSTools import _runUntilStopped; _runUntilStopped('{:s}')"
+    proc = subprocess.Popen([sys.executable, '-c', command.format(state)], stdout=subprocess.PIPE, \
+        start_new_session=True, universal_newlines=True)
+
+    try:
+        while proc.stdout.readline().strip() != 'started':
+            assert proc.poll() is None
+
+        # Stop the process while the pool computes
+        if state == 'pool':
+            time.sleep(0.5)
+            os.killpg(proc.pid, signal.SIGINT)
+        assert proc.wait(timeout=20) == 0
+
+        # The output is closed when the last worker exits
+        assert proc.stdout.read() == ""
+
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        proc.stdout.close()

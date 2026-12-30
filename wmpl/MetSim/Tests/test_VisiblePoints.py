@@ -76,8 +76,8 @@ def makeContainer(site="B", n_points=3, **kwargs):
 
 
 def testOnlyShownMagnitudesAreTaken():
-    """ Ignored, faint and invalid magnitudes of the trajectory are left out, while their lengths stay, and
-        the other files have no limit of the magnitude.
+    """ Faint and invalid magnitudes of the trajectory are left out, while their lengths stay, an ignored
+        point only gives its magnitude, and the other files have no limit of the magnitude.
     """
 
     traj = SimpleNamespace(observations=[makeObservations()])
@@ -86,7 +86,7 @@ def testOnlyShownMagnitudesAreTaken():
     lengths = visibleLengths(traj, ecsv_obs=makeContainer())
 
     assert [points.key() for points in light_curves] == [('trajectory', "A", 0), ('ECSV', "B", 0)]
-    assert list(light_curves[0].abs_mag_data) == [1.0, 0.0]
+    assert list(light_curves[0].abs_mag_data) == [1.0, 0.0, -1.0]
     assert len(light_curves[1].abs_mag_data) == 3
 
     assert [len(points.len_data) for points in lengths] == [5, 3]
@@ -124,6 +124,24 @@ def testLightCurveFileReplacesTheMagnitudes():
 
     # The rows are sorted from the top
     assert np.all(np.diff(rows[:, 0]) <= 0)
+
+
+
+def testIgnoredPointsAreShownAtTheHeightsOfTheirTimes():
+    """ The magnitude of a point which was ignored in the trajectory is shown at the height at which the
+        meteor was at its time, and a station which was ignored as a whole is not shown.
+    """
+
+    obs = makeObservations(magnitudes=(1.0, -5.0, 0.0), ignore_list=(0, 1, 0))
+    heights = np.array(obs.model_ht)
+    obs.model_ht[1] += 3000.0
+    rejected = makeObservations("rejected", ignore_list=6*(1,))
+
+    light_curves = visibleLightCurves(SimpleNamespace(observations=[obs, rejected]))
+
+    assert [points.station_id for points in light_curves] == ["A"]
+    assert list(light_curves[0].abs_mag_data) == [1.0, -5.0, 0.0]
+    assert np.allclose(light_curves[0].height_data, heights)
 
 
 

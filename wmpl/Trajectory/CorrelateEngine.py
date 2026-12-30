@@ -2295,6 +2295,8 @@ class TrajectoryCorrelator(object):
 
                         if use_journal and orig_traj:
                             self.dh.linkReplacedID(orig_traj, traj)
+                        if use_journal:
+                            self.dh.recordTrialID(traj, replaced_traj=orig_traj)
 
                         self.dh.publishPhase1Input(traj, save_phase1=manage_phase1, verbose=verbose)
 

@@ -245,12 +245,8 @@ def testLightExtent():
         where they are.
     """
 
-    class Fragment(object):
-        def __init__(self, m_init):
-            self.m_init = m_init
-
     class SimulatedWake(object):
-        frag_list = [Fragment(mass) for mass in (1e-9, 1e-3, 1e-9, 1e-9)]
+        mass_init_points = np.array([1e-9, 1e-3, 1e-9, 1e-9])
         length_points = np.array([-10.0, 0.0, -30.0, -18.0])
 
     back, front = lightExtent(SimulatedWake())
@@ -334,8 +330,12 @@ def testFilesOfOtherSites(tmp_path):
     wake_files = findWakeFiles(Trajectory(['1', '2']), str(tmp_path))
     assert wake_files == [str(tmp_path/'wid_01_028.txt'), str(tmp_path/'wid_02_027.txt')]
 
+    # The tracking cameras of the sites have other names if they are combined with the EMCCD cameras
+    assert findWakeFiles(Trajectory(['01G', "01T'-Mirfit", '02G', '02T']), str(tmp_path)) == wake_files
+    assert findWakeFiles(Trajectory(['01G', "02T'-Mirfit"]), str(tmp_path)) == wake_files[1:]
+
     # The trajectory from the EMCCD cameras has none of the sites
-    assert findWakeFiles(Trajectory(['01G', '02G']), str(tmp_path)) == []
+    assert findWakeFiles(Trajectory(['01G', '02G', '01K', '11T', '01TX']), str(tmp_path)) == []
 
 
 

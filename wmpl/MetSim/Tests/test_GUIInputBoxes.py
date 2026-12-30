@@ -24,6 +24,7 @@ if PYQT5_MISSING is not None:
 import wmpl.MetSim.GUI as GUI
 from wmpl.MetSim.GUI import loadConstants
 from wmpl.MetSim.Tests.ExampleGUI import qtApp, openGUI, saveModel
+from wmpl.Utils.Physics import GAMMA_A
 
 
 # Model values which the shown digits of the input boxes round, in the units of the model
@@ -155,6 +156,72 @@ def testEditedBoxIsReadAsTyped(qtApp, tmp_path):
     model_values = {key: MODEL_VALUES[key] for key in MODEL_VALUES \
         if key not in ['erosion_coeff', 'compressive_strength', 'h_init']}
     checkModel(gui.const, model_values)
+
+
+
+def testGammaAMenu(qtApp, tmp_path):
+    """ The menu sets the product of the drag coefficient and the shape factor for faint meteors and fireballs,
+        and only a custom value can be typed. The edits in the other boxes are kept.
+    """
+
+    gui = openGUI(str(tmp_path))
+
+    # A new fit has the value for faint meteors
+    assert gui.gammaAComboBox.currentText() == "Faint meteors"
+    assert (gui.const.gamma, gui.const.shape_factor) == (1.0, 1.21)
+    assert not gui.inputGammaA.isEnabled()
+
+    # The value for fireballs is only in the shape factor
+    gui.inputVelInit.setText("15.5")
+    gui.gammaAComboBox.setCurrentIndex(gui.gammaAComboBox.findText("Fireballs"))
+    assert gui.inputGammaA.text() == "0.78"
+    assert not gui.inputGammaA.isEnabled()
+    gui.readInputBoxes()
+    assert (gui.const.gamma, gui.const.shape_factor) == (1.0, GAMMA_A)
+    assert gui.const.v_init == pytest.approx(15500.0)
+
+    # A custom value starts from the shown one
+    gui.gammaAComboBox.setCurrentIndex(gui.gammaAComboBox.findText("Custom"))
+    assert gui.inputGammaA.text() == "0.78"
+    assert gui.inputGammaA.isEnabled()
+    gui.inputGammaA.setText("0.9")
+    gui.readInputBoxes()
+    assert (gui.const.gamma, gui.const.shape_factor) == (1.0, 0.9)
+
+    # The menu shows the item of the value in the model
+    gui.updateInputBoxes()
+    assert gui.gammaAComboBox.currentText() == "Custom"
+    assert gui.inputGammaA.isEnabled()
+    gui.const.shape_factor = GAMMA_A
+    gui.updateInputBoxes()
+    assert gui.gammaAComboBox.currentText() == "Fireballs"
+    assert not gui.inputGammaA.isEnabled()
+
+
+
+def testGammaAOfASavedFit(qtApp, tmp_path):
+    """ A saved fit with another drag coefficient keeps it and its shape factor until another product is chosen,
+        which only changes the shape factor, so the fragments keep their drag relative to the main one.
+    """
+
+    gui = openGUI(str(tmp_path), saveModel(str(tmp_path), {'gamma': 0.8, 'shape_factor': 1.21}))
+
+    assert gui.gammaAComboBox.currentText() == "Custom"
+    assert gui.inputGammaA.text() == "0.968"
+    gui.readInputBoxes()
+    assert (gui.const.gamma, gui.const.shape_factor) == (0.8, 1.21)
+
+    gui.gammaAComboBox.setCurrentIndex(gui.gammaAComboBox.findText("Fireballs"))
+    gui.readInputBoxes()
+    assert gui.const.gamma == 0.8
+    assert gui.const.gamma*gui.const.shape_factor == pytest.approx(GAMMA_A, rel=1e-12)
+
+    # Reading and showing the boxes again does not change the model
+    shape_factor = gui.const.shape_factor
+    gui.updateInputBoxes()
+    gui.readInputBoxes()
+    assert gui.gammaAComboBox.currentText() == "Fireballs"
+    assert (gui.const.gamma, gui.const.shape_factor) == (0.8, shape_factor)
 
 
 
