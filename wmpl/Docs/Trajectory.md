@@ -280,7 +280,9 @@ its station has no flare in that one yet, so two flares which one station separa
 40 simulated fireballs, seen by 3 stations which flagged 1 to 3 frames, starting up to a frame off each
 fragmentation, this gave exactly the 54 fragmentations with flares. If only one station separates two flares
 which are close in time, the single flare of the others is joined to the first one. The report also lists the
-points of every flare, to check it.
+points of every flare, to check it. `--flarejoin SECONDS` gives another limit instead of the two frames, e.g.
+a shorter one to separate two flares close in time which slow cameras join. It changes the flares of the
+report, not the knots of K below.
 
 Every joined flare takes the values of its first point in time among its stations. A camera flags a flare once
 the light it integrates over a frame stands out, on average after the fragmentation, so the earliest camera is

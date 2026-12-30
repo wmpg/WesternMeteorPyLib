@@ -579,6 +579,11 @@ if __name__ == "__main__":
             "standard deviation.", \
         action="store_true")
 
+    arg_parser.add_argument('--flarejoin', metavar='SECONDS', type=float, \
+        help="Largest time between flares of different stations which are reported as the same flare of " \
+            "the meteor (s), two frames of the slower camera by default. A shorter one separates flares " \
+            "close in time. It does not change the knots of K.")
+
     # Add the options of the additional fragments
     arg_parser = addFragmentOptions(arg_parser)
 
@@ -715,7 +720,7 @@ if __name__ == "__main__":
     if (cml_args.solver == 'original') and (traj is not None):
         try:
             flares = processFlares(traj, ecsv_paths, save_kml=solver_kwargs['save_kml'], \
-                kml_measured=cml_args.kmlmeas)
+                kml_measured=cml_args.kmlmeas, join_time=cml_args.flarejoin)
 
         except Exception as e:
 
