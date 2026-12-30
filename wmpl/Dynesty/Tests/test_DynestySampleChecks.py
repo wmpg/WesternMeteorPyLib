@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import scipy.stats
 
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 import wmpl.Dynesty.Likelihood as Likelihood
@@ -168,6 +169,24 @@ def testEndsOfTheUnitCubeAreFinite():
     middle = DynestyMetSim.priorDynesty(np.full(3, 0.5), bounds, flags_dict)
     assert np.isclose(middle[0], 67000.0)
     assert middle[2] == -10.5
+
+
+
+def testPriorsFollowTheDistributions():
+    """ Check that the normal and the inverse gamma prior are the same as in scipy.stats. """
+
+    bounds = [(500.0, 67000.0), (5.0, 10.0)]
+    flags_dict = {'v_init': ['norm'], 'noise_lag': ['invgamma']}
+
+    for value in (1e-9, 0.01, 0.3, 0.5, 0.9, 1.0 - 1e-9):
+
+        params = DynestyMetSim.priorDynesty(np.full(2, value), bounds, flags_dict)
+
+        # The second value of the inverse gamma prior is its mode
+        expected = [scipy.stats.norm.ppf(value, loc=67000.0, scale=500.0), \
+            scipy.stats.invgamma.ppf(value, 5.0, scale=10.0*6.0)]
+
+        assert np.allclose(params, expected, rtol=1e-12, atol=0)
 
 
 
