@@ -506,10 +506,8 @@ def testFitWithAPool():
         assert (result.n_sims >= 9) and result.improved
         assert result.log_likelihood == problem.logLikelihood(result.values)
 
-    # The simulations cannot be timed in another thread without a pool
-    if hasattr(signal, 'SIGALRM'):
-        error = runInThread(lambda: quickFit(problem))
-        assert isinstance(error, RuntimeError) and ("pool" in str(error))
+    # Check that the fit also runs in another thread without a pool
+    assert runInThread(lambda: quickFit(problem)).values == expected.values
 
 
 
@@ -556,7 +554,7 @@ def testProcessesEndWithTheMainProcess():
         "    os.kill(os.getpid(), signal.SIGKILL)"
     output = subprocess.run([sys.executable, '-c', code], stdout=subprocess.PIPE, universal_newlines=True, \
         timeout=120)
-    pids = [int(pid) for pid in output.stdout.split("PIDS")[1].split()]
+    pids = [int(pid) for pid in output.stdout.split("PIDS")[1].splitlines()[0].split()]
     assert len(pids) > 0
 
     # Wait for the processes to end

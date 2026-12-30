@@ -569,6 +569,46 @@ def testBandsOfSomeSamples(tmp_path, monkeypatch):
 
 
 
+def testPlotsOfRunsWithoutResults(tmp_path, monkeypatch, capsys):
+    """ Check that nothing is plotted if all samples were rejected, and that the other plots are made if the
+        mean of the samples cannot be simulated.
+    """
+
+    monkeypatch.setattr(sys, '__stdout__', sys.stdout)
+    problem = faintProblem()
+    values = {'v_init': 30000.0, 'm_init': np.log10(2e-5), 'noise_lag': np.log10(20.0), \
+        'noise_lum': np.log10(5.0)}
+    rng = np.random.default_rng(1)
+    samples = np.column_stack([rng.normal(values[name], 1e-3, 50) for name in problem.flags_dict])
+    args = problem.obs, problem.flags_dict, problem.fixed_values
+
+    results = makeResults(samples)
+    results['logl'][:] = -1e300
+    Plots.plotDynestyResults(results, *args, output_folder=str(tmp_path), file_name='event')
+    assert "None of the samples could be simulated" in capsys.readouterr().out
+    assert os.listdir(str(tmp_path)) == []
+
+    # Fail in the plots of the mean
+    plotSummarySample = Plots.plotSummarySample
+
+    def _failForTheMean(*args):
+        if args[-2] == 'mean':
+            raise ValueError("attempt to get argmin of an empty sequence")
+        plotSummarySample(*args)
+
+    with patch.object(Plots, 'plotSummarySample', _failForTheMean):
+        Plots.plotDynestyResults(makeResults(samples), *args, output_folder=str(tmp_path), \
+            file_name='event', cores=1)
+
+    assert "The mean of the parameters could not be plotted: attempt" in capsys.readouterr().out
+    plots = os.listdir(str(tmp_path/'fit_plots'))
+    for name in ('best_fit', 'mode', 'median'):
+        assert any(name in plot for plot in plots), name
+    assert not any('mean' in plot for plot in plots)
+    assert (tmp_path/'event_results_table.tex').exists()
+
+
+
 def testPlotsDoNotNeedTheRuns():
     """ Check that the plots can be imported without the code which starts the runs. """
 

@@ -59,9 +59,6 @@ WAKE_PSF_MIN_POINTS = 8
 # Longest time step of a simulation with the wake (s)
 WAKE_MAX_DT = 0.005
 
-# Factor by which the simulations with the wake may take longer
-WAKE_TIMEOUT_FACTOR = 3
-
 # Usual relative error of the wake, and its range if it is not in the prior file
 WAKE_NOISE = 0.2
 WAKE_NOISE_RANGE = (0.02, 1.0)

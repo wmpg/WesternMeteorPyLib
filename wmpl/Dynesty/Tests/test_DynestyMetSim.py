@@ -2,10 +2,10 @@
     compares the observations with the simulation only up to the first rise or the end of the leading
     fragment, that the uncertainty bands of the plots do the same, that the default kill velocity is below
     the slowest observed velocity, that the prior files are read with spaces around their parts, that the
-    fragments take the linear values of the log priors, and that the marginal mode of the results is computed
-    from the finite samples only.
+    fragments take the linear values of the log priors, that the marginal mode of the results is computed
+    from the finite samples only, and that samples with too many fragments are rejected.
 
-The simulations are stand-ins, so the tests run without MetSim or dynesty.
+Most of the simulations are stand-ins, and the tests run without dynesty.
 
 Run with pytest:
     python -m pytest wmpl/Dynesty/Tests/test_DynestyMetSim.py -v
@@ -15,6 +15,7 @@ from __future__ import print_function, division, absolute_import
 
 import json
 import pathlib
+import signal
 import tempfile
 import warnings
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ import pytest
 import wmpl.Dynesty.DynestyMetSim as DynestyMetSim
 import wmpl.Dynesty.Likelihood as Likelihood
 import wmpl.Dynesty.Plots as Plots
+from wmpl.Dynesty.Tests.SimulatedMeteors import faintProblem
 
 
 
@@ -124,6 +126,24 @@ def testFailedSimulationIsRejected():
             patch.object(Likelihood, 'runSimulation', side_effect=ZeroDivisionError('division')):
         with pytest.raises(ZeroDivisionError):
             DynestyMetSim.runSimulationDynesty([1.0], object(), ['v_init'], {})
+
+
+
+def testTooManyFragmentsAreRejected():
+    """ Check that a sample is rejected if its simulation has too many fragments, and that no alarm ends the
+        simulation, as the likelihood would then depend on the speed of the computer.
+    """
+
+    problem = faintProblem()
+    log_likelihood = problem.logLikelihood()
+    assert np.isfinite(log_likelihood)
+
+    with patch.object(Likelihood, 'MAX_FRAGMENT_STEPS', 100):
+        assert problem.logLikelihood() == -np.inf
+
+    if hasattr(signal, 'SIGALRM'):
+        with patch.object(signal, 'alarm', side_effect=AssertionError("time limit")):
+            assert problem.logLikelihood() == log_likelihood
 
 
 

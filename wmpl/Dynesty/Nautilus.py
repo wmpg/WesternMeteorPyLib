@@ -42,9 +42,6 @@ NAUTILUS_SUFFIX = '_nautilus.h5'
 CHECKPOINT_COPY_SUFFIX = '.copy'
 CHECKPOINT_COPY_INTERVAL = 600.0
 
-# Timeout of a simulation in seconds
-SIMULATION_TIMEOUT = 20
-
 # Number of live points
 N_LIVE = 2000
 
@@ -260,7 +257,7 @@ def logNormalPriors(params, bounds, flags_dict):
 
 
 
-def logLikelihoodNautilus(params, bounds, obs_metsim_obj, flags_dict, fix_var, timeout=SIMULATION_TIMEOUT):
+def logLikelihoodNautilus(params, bounds, obs_metsim_obj, flags_dict, fix_var):
     """ Compute the log likelihood of the samples made with priorNautilus.
 
     Arguments:
@@ -270,14 +267,11 @@ def logLikelihoodNautilus(params, bounds, obs_metsim_obj, flags_dict, fix_var, t
         flags_dict: [dict] Flags of the sampled parameters.
         fix_var: [dict] Values of the fixed parameters.
 
-    Keyword arguments:
-        timeout: [float] Timeout of the simulation (s). 20 by default.
-
     Return:
         [float] Log likelihood with the normal priors.
     """
 
-    return logLikelihoodDynesty(params, obs_metsim_obj, flags_dict, fix_var, timeout=timeout) \
+    return logLikelihoodDynesty(params, obs_metsim_obj, flags_dict, fix_var) \
         + float(logNormalPriors(params, bounds, flags_dict))
 
 
@@ -426,8 +420,7 @@ def makeNautilusSampler(nautilus_file, obs_data, bounds, flags_dict, fixed_value
         with open(priorsRecordPath(nautilus_file), 'w') as f:
             json.dump(run_record, f, indent=4)
 
-    likelihood_kwargs = {'obs_metsim_obj': obs_data, 'flags_dict': flags_dict, 'fix_var': fixed_values, \
-        'timeout': SIMULATION_TIMEOUT}
+    likelihood_kwargs = {'obs_metsim_obj': obs_data, 'flags_dict': flags_dict, 'fix_var': fixed_values}
 
     if uniform_normal_priors:
         prior, log_likelihood = priorNautilus, logLikelihoodNautilus
