@@ -62,7 +62,7 @@ from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, p
     plotUSGLightCurve, plotUSGSimulation, plotWake, plotDynestyResults
 from wmpl.MetSim.MetSimErosion import Fragment
 from wmpl.Utils.AtmosphereDensity import addAtmosphereArguments, setAtmosphere
-from wmpl.Utils.OSTools import lockFileProcess, mkdirP, unlockFileProcess
+from wmpl.Utils.OSTools import lockFileProcess, mkdirP, oneThreadPerProcess, unlockFileProcess
 from wmpl.Utils.Pickling import loadPickle
 
 
@@ -130,6 +130,7 @@ def jsonDefault(o):
 
 
 
+@oneThreadPerProcess()
 def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_all_cameras=True, 
     only_plot=True, cores=None, pool_MPI=None, pick_position=0, extraprior_file='', save_backup=True, \
     fit_lag_time_offset=True, fit_data=None, sampler=None, n_live=None, camera_file="", manual_fit=None, \
@@ -654,6 +655,7 @@ def runFromManualFit(metsim_json, input_dir, fit_params=None, rel_noise=False, m
 
 
 
+@oneThreadPerProcess()
 def runFitProblem(problem_file, output_dir="", resume=True, only_plot=False, cores=None, save_backup=True, \
     n_live=None):
     """ Run a fit which was saved by the fit window of the MetSim GUI. The state of the run is saved in the
@@ -1687,6 +1689,7 @@ def replayInTheFrameOfTheRun(obs_data, ground_frame, source):
 
 
 
+@oneThreadPerProcess()
 def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_core=1, output_folder="", 
                     base_name="",log_file_path="", pool_MPI=None, save_backup=True, n_live=None, \
                     run_status=None, n_band_samples=None):

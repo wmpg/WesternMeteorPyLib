@@ -271,7 +271,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--fit_problem` | The input is a `_fit_problem.json` file saved by the MetSim GUI, see [Runs Started in the MetSim GUI](#runs-started-in-the-metsim-gui). |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
 | `--pick_pos` | Position of the picks in the frames (0 to 1), as the meteor moves during the exposure. The heights of the light curve are moved to the end of the frames. <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs).<br>• `1`: Trailing edge. |
-| `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
+| `--cores` | Specify the number of CPU cores to use. Default uses all available cores. Every process uses one thread, so a run does not use more cores than given here. |
 | `--fit_data` | Data to fit: `lum` (light curve), `lag`, `wake` (needs `--wake`), or several of them separated by commas, e.g. `lum,lag`. All the available data by default, so the light curve and the lag, and the wake with `--wake`. The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
 | `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |
 | `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
@@ -611,6 +611,15 @@ Without limits, a prior with a peak has it at 0.2, with an alpha of 10 for `invg
 With the wake, the simulation releases fractions of a grain in every time step instead of whole grains (`erosion_grain_fractions` in MetSim). The wake is then the average of many meteoroids with the same parameters and changes smoothly with them. With whole grains, the wake jumps whenever a large grain is released a step earlier or later, and the sampler cannot find its way. A real wake with only a few large grains can therefore differ from the simulated one by individual grains, which `noise_wake` takes in. All simulations of the run use the fractions, also those of the light curve and the lag, and the option is saved in the `_sim_fit_dynesty_*.json` files, so MetSim gives the same wake.
 
 The simulations with the wake have a time step of at most 5 ms, which is short enough also for fast meteors: the log likelihood of the wake of an Orionid changed by less than 3 per frame with a 10 times shorter step. Correcting the samples of a fit of a real CAMO meteor with 10 wakes to a step of 1.25 ms moved the medians of all parameters by less than 10% of their 95% ranges. They take longer than the simulations without the wake, about 0.5 s for a typical CAMO meteor and several seconds for a slow one with large grains. A sample which takes longer than 60 s with the wake, or 20 s without it, is rejected. So do not make the time step much shorter for slow meteors, and do not use more `--cores` than there are free ones, as the simulations on a busy computer take longer.
+
+Every process of a run uses one thread for the numerical libraries. In versions from before December 30, 2026 every process used as many threads as there are cores, and fits with the wake were then many times slower, as the likelihood of the wake solves many small systems of equations:
+
+| Processes on as many cores | One thread each | As many threads as cores each |
+|---|---|---|
+| 8 | 13 to 16 simulations/s | 1.1 simulations/s |
+| 24 | 37 simulations/s | 0.5 simulations/s |
+
+With such a version, set the number of threads before the run, e.g. `export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1` on Linux. A run which was started without it can be resumed with it. Fits without the wake are not affected much.
 
 ### Relative Noise of the Light Curve
 A light curve which spans many magnitudes should be fitted with a noise relative to the luminosity besides the constant one. The constant noise `noise_lum` (W) is then the noise of the faint points, and `noise_lum_rel` the noise of the bright ones, e.g. 0.1 for 10%, or about 0.1 mag. The difference to the simulation is computed in watts for the faint points and in magnitudes for the bright ones, [as for the USG/CNEOS fireballs](#usgcneos-fireballs), so every part of the light curve counts.
