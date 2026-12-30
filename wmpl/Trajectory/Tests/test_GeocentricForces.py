@@ -329,6 +329,7 @@ def testDensityVersionsAgreeBeyondTheTable(trackAtmosphere):
 
 
 
+@requires_rebound
 @pytest.mark.parametrize('atm_name', ['trackAtmosphere', 'nodeAtmosphere'])
 def testCompiledDragForceMatchesThePythonOne(atm_name, request):
     """ The compiled drag force gives the same path as the force in Python, to better than a micrometre, on a
@@ -383,6 +384,7 @@ def testZeroBallisticCoefficientGivesTheGravityOnlyPath(atmosphere):
 
 
 
+@requires_rebound
 def testCompiledSlotsOfLiveSimulationsAreKept(trackAtmosphere):
     """ The slot of the parameters of a simulation which is still used is not given to other simulations,
         however many are built after it, and it is freed when the simulation is no longer used.
