@@ -8,6 +8,7 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import contextlib
+import copy
 import functools
 import io
 import logging
@@ -239,6 +240,79 @@ def testTheKnotsAreDroppedWhenTheFitWithThemFails(monkeypatch):
     assert abs(traj.v_init - traj_free.v_init) < 0.1*traj_free.v_init_stddev
 
     assert "Knots of K at the flares, not used (the fit with them failed" in report(traj)
+
+
+
+def testAFlareGetsAKnotOnlyWithEnoughPointsAfterIt():
+    """ Check that a flare of one station gives a knot with 5 used points of all stations after it, and none
+        with 4, and that the report says why there is none.
+    """
+
+    traj = copy.deepcopy(solvedJumpMeteor()[0])
+    lens = np.sort(np.concatenate([obs.state_vect_dist[obs.ignore_list == 0] for obs in traj.observations]))
+
+
+    def knotsWithPointsAfter(n_points):
+        """ Compute the knots of a flare only at the point with the given number of points after it. """
+
+        for obs in traj.observations:
+            obs.flare_index = np.where(obs.state_vect_dist == lens[-1 - n_points])[0]
+
+        return traj.flareKnotLengths()
+
+
+    knot_lens, knot_stations = knotsWithPointsAfter(5)
+    assert np.allclose(knot_lens, [lens[-6]])
+    assert len(knot_stations) == 1
+
+    knot_lens, knot_stations = knotsWithPointsAfter(4)
+    assert len(knot_lens) == 0
+    assert knot_stations == []
+
+    traj.flare_knot_info = None
+    assert "none inside the descending part of the drag fit with at least 5 points after them" in report(traj)
+
+
+
+def testAFlareCloseToTheEndDoesNotChangeTheSolution(monkeypatch):
+    """ Check that a flare one frame before the end leaves the solution as it is with only the flare at the
+        jump of K, and that the report counts it. Without the limit on the points after it, it gets a knot
+        which makes the speed at the last point more uncertain.
+    """
+
+
+    def solveWithLateFlare():
+        """ Solve the meteor with one more flare, at the second to last point of station A. """
+
+        traj = observeMeteor(jumpMeteor(), noise=10.0, clock_offsets={'B': 0.4}, \
+            flare_time=JUMP_TIME - VIS_BEG, max_toffset=5.0)
+        obs = traj.observations[0]
+        obs.flare_index = np.append(obs.flare_index, len(obs.time_data) - 2)
+
+        return traj.run()
+
+
+    def endSpeedStd(traj):
+        """ Compute the uncertainty of the speed of the main fragment at the last point (m/s). """
+
+        t_last = max(obs.time_data[obs.ignore_list == 0][-1] for obs in traj.observations)
+
+        return mainDragFit(traj).motionStdAtTime(t_last)[0][0]
+
+
+    traj, _ = solvedJumpMeteor()
+    traj_late = solveWithLateFlare()
+
+    assert len(traj_late.flare_knot_info['hts']) == 1
+    assert np.allclose(traj_late.drag_timing_fit.vel_grid, traj.drag_timing_fit.vel_grid, rtol=1e-9)
+    assert "Left out: 1 with fewer than 5 points after" in report(traj_late)
+    assert "Left out" not in report(traj)
+
+    monkeypatch.setattr(wmpl.Trajectory.Trajectory, 'DRAG_TRAJ_FLARE_MIN_POINTS', 0)
+    traj_two = solveWithLateFlare()
+
+    assert len(traj_two.flare_knot_info['hts']) == 2
+    assert endSpeedStd(traj_two) > 2*endSpeedStd(traj_late)
 
 
 

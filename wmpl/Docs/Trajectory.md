@@ -292,6 +292,13 @@ different stations closer than two frames along the path give one knot, at their
 formats can give the flares to `Trajectory.infillTrajectory()` as `flare_times`. `--noflareknots` leaves the
 knots out.
 
+A flare with fewer than 5 used points after it, from all stations together, gives no knot, as K cannot be
+measured after it, and the report says so. E.g. a flare 3 frames before the end of Winchcombe would raise the
+uncertainty of the speed at the last point from 0.2 to 2 km/s. In 190 simulated cases with a flare 1 to 14
+frames before the end, a knot with 5 to 9 points after it lowered the error of that speed from 418 to 156 m/s
+RMS if K doubled at the flare, and raised it from 9 to 77 m/s if K did not change. With 1 to 4 points it
+raised it in both cases, from 211 to 384 m/s and from 11 to 369 m/s.
+
 On 120 deep fireballs simulated with MetSim (2 or 3 fragmentations, the last one 1.5 to 9 km above the end),
 with every camera flagging the frame nearest to each fragmentation give or take one frame, the knots lowered
 the error of the speed at the last point from 128 to 57 m/s RMS, and the median error of the dynamic mass

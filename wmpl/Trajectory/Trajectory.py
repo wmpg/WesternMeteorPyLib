@@ -4353,6 +4353,9 @@ DRAG_PHOTOMETRIC_K_COEFF = 0.022
 DRAG_PHOTOMETRIC_K_MIN = 0.03
 DRAG_PHOTOMETRIC_K_MAX = 2.0
 
+# Smallest number of used points after a flare, from all stations, to give it a knot of K
+DRAG_TRAJ_FLARE_MIN_POINTS = 5
+
 # Largest shift of the initial velocity by the knots of K at the flares (standard deviations)
 DRAG_TRAJ_FLARE_MAX_DV_SIGMA = 1.0
 
@@ -7474,7 +7477,8 @@ class Trajectory(object):
             flare_times: [list] Times of the flares the station saw (s), in the time of time_data, e.g. the
                 first point of each flare. The drag-coupled fit gets a knot of ln K at the position on the
                 trajectory of each one (see flareKnotLengths()), unless flare_knots is False. Flares before
-                the first used point of the station or after the last one are ignored. None by default.
+                the first used point of the station, after the last one or with too few points after them to
+                measure K are ignored. None by default.
         Return:
             None
         """
@@ -9283,7 +9287,8 @@ class Trajectory(object):
                 return "\nKnots of K at the flares: not used (disabled)\n"
 
             if flares_given:
-                return "\nKnots of K at the flares: none inside the descending part of the drag fit\n"
+                return ("\nKnots of K at the flares: none inside the descending part of the drag fit with " \
+                    + "at least {:d} points after them\n").format(DRAG_TRAJ_FLARE_MIN_POINTS)
 
             return ""
 
@@ -9296,6 +9301,12 @@ class Trajectory(object):
         for idx_k, (ht, stations) in enumerate(zip(info['hts'], info['stations'])):
             out_str += "  {:d}. h = {:6.2f} km (stations {:s})\n".format(idx_k + 1, ht/1000.0, \
                 ", ".join(stations))
+
+        # Count the flares which are too close to the end
+        n_left_out = len(self.flareKnotLengths(min_points=0)[0]) - len(self.flareKnotLengths()[0])
+        if n_left_out > 0:
+            out_str += "  Left out: {:d} with fewer than {:d} points after\n".format(n_left_out, \
+                DRAG_TRAJ_FLARE_MIN_POINTS)
 
         # Give the fit without the knots when they are used
         if (info['dropped'] is None) and (info.get('v_init_free') is not None):
@@ -11823,11 +11834,15 @@ class Trajectory(object):
 
 
 
-    def flareKnotLengths(self):
+    def flareKnotLengths(self, min_points=None):
         """ Compute the lengths along the line (m, as state_vect_dist) of the flares the stations saw, from
             the points of each station around the flare in its own time, so no time offset is needed. The
             flares of different stations closer than two frames along the line give one knot, at their
-            median length.
+            median length. Flares with too few points after them to measure K there give none.
+
+        Keyword arguments:
+            min_points: [int] Smallest number of used points after a knot, from all stations. None by
+                default, in which case DRAG_TRAJ_FLARE_MIN_POINTS is used.
 
         Return:
             (knot_lens, knot_stations):
@@ -11835,6 +11850,9 @@ class Trajectory(object):
                     flare_knots is False or if the knots were dropped.
                 - knot_stations: [list] IDs of the stations of every knot.
         """
+
+        if min_points is None:
+            min_points = DRAG_TRAJ_FLARE_MIN_POINTS
 
         info = getattr(self, 'flare_knot_info', None)
         if (not getattr(self, 'flare_knots', True)) or ((info is not None) and (info['dropped'] is not None)):
@@ -11870,7 +11888,12 @@ class Trajectory(object):
         knot_lens = np.array([np.median(lens[group]) for group in groups])
         knot_stations = [sorted(set(stations[i] for i in group)) for group in groups]
 
-        return knot_lens, knot_stations
+        # Keep the knots with enough points after them
+        used_lens = np.concatenate([obs.state_vect_dist[obs.ignore_list == 0] for obs in self.observations \
+            if (not obs.ignore_station) and (obs.state_vect_dist is not None)])
+        keep = [np.count_nonzero(used_lens > knot_len) >= min_points for knot_len in knot_lens]
+
+        return knot_lens[keep], [stats for stats, kept in zip(knot_stations, keep) if kept]
 
 
 
