@@ -13,7 +13,7 @@ import scipy.linalg
 import scipy.optimize
 import scipy.signal
 
-from wmpl.MetSim.GUI import loadWakeFile
+from wmpl.MetSim.GUI import loadWakeFile, wakeStation
 from wmpl.Utils.Math import scaleByNoise
 
 
@@ -518,14 +518,12 @@ def findWakeFiles(traj, wake_dir):
         wake_files: [list of str] Paths to the files, sorted by name.
     """
 
-    site_ids = [obs.station_id for obs in traj.observations]
-
     wake_files = []
     for file_path in sorted(glob.glob(os.path.join(wake_dir, 'wid_*_*.txt'))):
 
         # Take the site as loadWakeFile does, without the zeros in front, and skip the copies of the files
         match = re.match(r'wid_(\d+)_\d+\.txt$', os.path.basename(file_path))
-        if match and (str(int(match.group(1))) in site_ids):
+        if match and (wakeStation(traj, str(int(match.group(1)))) is not None):
             wake_files.append(file_path)
 
     return wake_files

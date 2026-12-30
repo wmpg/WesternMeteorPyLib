@@ -10,6 +10,7 @@ import time
 import datetime
 import json
 import glob
+import re
 import importlib.machinery
 
 import numpy as np
@@ -2286,6 +2287,31 @@ def wakeFrameTime(obs, azim, elev):
 
 
 
+def wakeStation(traj, site_id):
+    """ Find the observations of the narrow-field camera with which the wake was measured.
+
+    Arguments:
+        traj: [Trajectory object] Trajectory.
+        site_id: [str] Number of the site in the name of the wake file, without the zeros in front.
+
+    Return:
+        [ObservedPoints object] Observations from the site. None if the trajectory does not have them.
+    """
+
+    # Take the station with the number of the site, as in the trajectories of mirfit
+    for obs in traj.observations:
+        if str(obs.station_id) == site_id:
+            return obs
+
+    # Take the CAMO tracking camera of the site if there are other cameras too, e.g. 01T or 01T'-Mirfit
+    for obs in traj.observations:
+        if re.match(r"0*{:s}T(?![A-Za-z0-9])".format(site_id), str(obs.station_id)):
+            return obs
+
+    return None
+
+
+
 def loadWakeFile(traj, file_path):
     """ Load a mirfit wake "wid" file. 
     
@@ -2294,7 +2320,8 @@ def loadWakeFile(traj, file_path):
         file_path: Path to the wid file.
 
     Return:
-        wake_container: WakeContainer object.
+        wake_container: WakeContainer object. None if the file has no points, or if the trajectory does not
+            have the site.
     
     """
 
@@ -2307,10 +2334,11 @@ def loadWakeFile(traj, file_path):
     print('wid file: ', site_id, frame_n, end='')
 
 
-    # Extract geo coordinates of sites
-    lat_dict = {obs.station_id:obs.lat for obs in traj.observations}
-    lon_dict = {obs.station_id:obs.lon for obs in traj.observations}
-    ele_dict = {obs.station_id:obs.ele for obs in traj.observations}
+    # Find the station on which the wake was measured
+    obs = wakeStation(traj, site_id)
+    if obs is None:
+        print("... rejected, there is no such site in the trajectory")
+        return None
 
     # Read the direction of the leading fragment, and compute the time of the frame from it
     jd = traj.jdt_ref
@@ -2321,7 +2349,6 @@ def loadWakeFile(traj, file_path):
                 th, phi = float(values[1]), float(values[2])
 
                 if not np.any(np.isnan([th, phi])):
-                    obs = [obs for obs in traj.observations if obs.station_id == site_id][0]
                     jd += wakeFrameTime(obs, np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th))/86400
 
     wake_container = None
@@ -2352,11 +2379,10 @@ def loadWakeFile(traj, file_path):
             ### Compute the projection of the wake line of sight to the trajectory ###
 
             # Calculate RA/Dec
-            ra, dec = altAz2RADec(np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th), jd, \
-                lat_dict[site_id], lon_dict[site_id])
+            ra, dec = altAz2RADec(np.pi/2 - np.radians(phi), np.pi/2 - np.radians(th), jd, obs.lat, obs.lon)
 
             # Compute the station coordinates at the given time
-            stat = np.array(geo2Cartesian(lat_dict[site_id], lon_dict[site_id], ele_dict[site_id], jd))
+            stat = np.array(geo2Cartesian(obs.lat, obs.lon, obs.ele, jd))
 
             # Compute measurement rays in cartesian coordinates
             meas = np.array(raDec2ECI(ra, dec))
