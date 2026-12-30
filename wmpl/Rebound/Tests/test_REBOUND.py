@@ -11,6 +11,8 @@ import sys
 
 import pytest
 
+# Import it before the tests, as it prints which file with the leap seconds it uses
+import wmpl.Utils.TrajConversions
 from wmpl.Utils.Tests.OptionalModules import requires_astropy
 
 
