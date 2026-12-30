@@ -15,8 +15,10 @@ import logging
 import numpy as np
 
 import wmpl.Trajectory.Trajectory
+from wmpl.Trajectory.FragmentTrajectories import mainDragFit
 from wmpl.Trajectory.Tests.SyntheticTrajectory import DragMeteor, JDT_REF, observeMeteor
 from wmpl.Trajectory.Trajectory import Trajectory, trajNoiseGenerator
+from wmpl.Utils.DragFit import DragFit
 from wmpl.Utils.TrajConversions import cartesian2Geo
 
 
@@ -147,6 +149,31 @@ def testTheKnotImprovesTheSpeedAtTheEndAfterTheJump():
 
 
 
+def testTheSpeedAtTheFlaresIsTheOneWithTheKnots():
+    """ Check that the drag fit which gives the speeds at the flares and the motion of the main fragment has
+        the knots the solver used, so that it follows the jump of K instead of smearing it.
+    """
+
+    traj, _ = solvedJumpMeteor()
+
+    # Compare the speeds from 0.3 s before the jump to 0.3 s after it
+    times = np.arange(JUMP_TIME - 0.3, JUMP_TIME + 0.31, 0.1) - VIS_BEG
+    truth = np.array([jumpMeteor().velocityAtTime(t)[0] for t in times])
+
+
+    def maxSpeedError(drag_fit):
+        """ Compute the largest error of the speeds of a drag fit around the jump (m/s). """
+
+        speeds = drag_fit.velocityAtTime(times - (traj.jdt_ref - JDT_REF)*86400)
+
+        return np.max(np.abs(speeds - truth))
+
+
+    assert maxSpeedError(mainDragFit(traj)) < 5.0
+    assert maxSpeedError(DragFit(traj)) > 20.0
+
+
+
 def testTheKnotsAreDroppedWhenTheyMoveTheInitialVelocity(monkeypatch):
     """ Check that the knots are dropped with a warning, and the trajectory solved again without them, when
         they move the initial velocity by more than allowed, here by anything.
@@ -165,6 +192,9 @@ def testTheKnotsAreDroppedWhenTheyMoveTheInitialVelocity(monkeypatch):
     assert abs(traj.v_init - traj_free.v_init) < 0.1*traj_free.v_init_stddev
 
     assert "Knots of K at the flares, not used (they move the initial velocity" in report(traj)
+
+    # The motion of the main fragment does not have them either
+    assert len(mainDragFit(traj).knot_hts) == 0
 
 
 

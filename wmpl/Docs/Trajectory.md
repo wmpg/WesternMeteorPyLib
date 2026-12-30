@@ -89,7 +89,9 @@ about 1 sigma even for identical data), and the differences are also given in un
 uncertainty. The time offsets reused by the fragments are also those of the main solution with the original
 picks, the ones in its report.
 
-The comparison notes a fragment more than 1.5 km off the main path at its first or last point. No fragment
+The distance off the main path is over the ground: a fragment which lags follows the path of the main one over
+the ground, while the Earth turns, so its points are first turned back to when the main one was there. The
+comparison notes a fragment more than 1.5 km off the main path at its first or last point. No fragment
 of the main went further in fireballs simulated with MetSim (2 to 7 fragments, with the lateral speeds of
 real fragmentations, stations converging by 20 deg), while fragments of another body 2 km away did in 97 %
 of the cases. Such a fragment may come from another body, the stations may have measured different fragments
@@ -148,7 +150,8 @@ stations can converge by less than 3 deg, or it can be more than 1.5 km off the 
 points of such a fragment are projected on the main trajectory, each station on its own, at the times of their
 frames corrected by the time offset of the station, as the flares are (see below), and the report says why
 (`wmpl.Trajectory.FragmentProjections`). It gives the height and time of every point, how far off the main
-path it is and how fast it moves away from it, and how far ahead of the main fragment it is at the same time.
+path over the ground it is and how fast it moves away from it, and how far ahead of the main fragment it is at
+the same time.
 This assumes that the fragment is on the main path, which one station cannot test. Only the part of a
 separation across the line of sight is seen, so the distances off the path and the speeds are lower limits.
 The rest moves the point along the line of sight, which the report gives as the error of the height, and of
@@ -245,10 +248,11 @@ matches them between the stations (`processProjections()`), and `wmpl.Formats.EC
 Points of the main fragment flagged with `flare` = True are used in the trajectory like the others, unless
 they are also flagged with `trajectory_use` = False. Either way, the time, height, speed and dynamic pressure
 of every flare point are given in the terminal and at the end of the saved report
-(`wmpl.Trajectory.FlareHeights`). A point used in the trajectory is projected on it. A point not used is only
-a time, as where it was clicked is not a measurement (e.g. a saturated flare in which the meteor cannot be
-seen). It is put where the main fragment was at that time, from the drag fit of the trajectory
-(`wmpl.Utils.DragFit`), which also follows it past its last point.
+(`wmpl.Trajectory.FlareHeights`). A point used in the trajectory is where the solver put it. A point not used,
+because of its flag or as the solver rejected it, is only a time, as where it was clicked is not a
+measurement (e.g. a saturated flare in which the meteor cannot be seen). It is put where the main fragment was
+at that time, from the drag fit of the trajectory (`wmpl.Utils.DragFit`), which also follows it past its last
+point.
 
 The flares of a station are its flare points in consecutive rows of its file, among the points of the main
 fragment: to separate two flares, leave a point between them that is not flagged. This works in the same way
@@ -259,48 +263,26 @@ path (see above), and from the duration of the frame the flare was seen in, as i
 it. The frame gives most of the uncertainty of the height, e.g. 160 m at 25 fps against 23 m from the runs in
 the simulated fireballs. Its duration comes from the frame numbers of the file, if it gives them, so it is
 that of one frame also when not every frame was picked. The times are relative to the clock of the reference
-station, whose time offset is not estimated, so the runs give it no uncertainty in time, but the frame does.
+station, which the report names, whose time offset is not estimated, so the runs give it no uncertainty in
+time, but the frame does.
 
-The speed is relative to the ground, from the drag fit, and the dynamic pressure is p = rho*v^2 with the
-NRLMSISE air density at the height of the flare, whose own error is not included. On fireballs simulated with
-MetSim, the drag fit gave the dynamic pressure at the fragmentations within 0.7 % in 90 % of the cases. The
-noise of the Monte Carlo runs only moves the radiant, so every run also shifts the speed within its
-uncertainty from the covariance of the drag fit (`DragFit.motionStdAtTime()`), about 30 m/s in these
-fireballs. It is somewhat small, as it held the real error within 1 sigma in 50 to 55 % of the cases: the bias
-of the fit where the meteor fragments is not included. Its share of the uncertainty of the pressure is small
-next to that of the frame.
+The speed is relative to the ground, from the drag fit with the knots of the solver at the flares (see below),
+and the dynamic pressure is p = rho*v^2 with the NRLMSISE air density at the height of the flare, whose own
+error is not included. The uncertainty of the speed comes from the covariance of the drag fit
+(`DragFit.motionStdAtTime()`) and from its change during a frame. In the simulated fireballs it was about 30
+m/s, and held the real error within 1 sigma in 68 % of the cases, against 51 % without the knots.
 
-Two cameras can see a fireball flaring at different times, so the report compares the flares of every two
-stations. They can also mark the same flare a frame apart, e.g. as it lasts longer than a frame, so one frame
-of the slower camera is taken off the time between two flares before it is weighed against its uncertainty.
-When the solver estimated the time offsets, that uncertainty also includes their real error, 7 ms (1 sigma,
-measured in the same simulations), which the fit and the Monte Carlo runs do not predict. About 3 % of the
-same flares of a 25 and a 13 fps camera were then further apart than 3 sigma, and 1 % with two 25 fps cameras.
+The flares of different stations are joined by their times. In the order of time, each flare of a station is
+the same as the previous flare of the meteor if at most two frames of the slower camera separate them, and if
+its station has no flare in that one yet, so two flares which one station separates always stay apart. In the
+40 simulated fireballs, seen by 3 stations which flagged 1 to 3 frames, starting up to a frame off each
+fragmentation, this gave exactly the 54 fragmentations with flares. If only one station separates two flares
+which are close in time, the single flare of the others is joined to the first one. The report also lists the
+points of every flare, to check it.
 
-With the Monte Carlo runs, the report then proposes the flares of the event. Two flares of different stations
-are taken as the same flare when they are consistent and each one is the only consistent flare of its station
-for the other. A flare consistent with two or more flares of another station is left alone as ambiguous, and
-so are the flares of a group that would hold two flares of one station. When two of the flares it could be are
-flares of one station with a single point not flagged between them, the report says so, as a frame left
-unflagged inside a flare splits it in two. In the simulated fireballs this joined no flares of different
-fragmentations. Of the fragmentations seen by two or more stations whose flares held only that fragmentation,
-92 % were joined and 8 % left ambiguous. A third of the fragmentations had a flare that already held another
-one, a median 85 ms apart, which no comparison of stations can split.
-
-Every flare of the event takes the values of its first point in time among its stations. A camera flags a
-flare once the light it integrates over a frame stands out, on average after the fragmentation, so the
-earliest camera is the least late. In the simulated fireballs, with the frames flagged when the light of the
-dust exceeds the rest by 0.25 mag:
-
-| Time of the joined flare | Bias in time | Bias in pressure | Error of the pressure, median / 90th pct. |
-|---|---|---|---|
-| first point of any camera (used) | -2 ms | -0.3 % | 1.5 % / 4.3 % |
-| mean of the beginnings of the stations | +10 ms | +1.7 % | 1.8 % / 5.1 % |
-| one station | +10 ms | +1.7 % | 2.0 % / 5.8 % |
-| mean of the centres of the flares | +35 ms | +6.4 % | 6.4 % / 31 % |
-
-The first point also does better with a threshold of 0.5 mag. With 0.1 mag, which flags almost any
-brightening, the mean of the beginnings does slightly better, as the first point is then early.
+Every joined flare takes the values of its first point in time among its stations. A camera flags a flare once
+the light it integrates over a frame stands out, on average after the fragmentation, so the earliest camera is
+the least late.
 
 The drag fit of the solver lets the ballistic coefficient K jump at the flares, as at a fragmentation: it
 gets a knot of K at the first point of every flare, used in the trajectory or not, with the penalty of the

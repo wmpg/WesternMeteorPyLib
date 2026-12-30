@@ -114,7 +114,7 @@ def testThePointsAreProjectedOnThePathOverTheGround():
     points = flight.projectPoints(times, stat, los)
     path = np.interp(times, flight.t_grid, flight.path_grid)
 
-    assert np.all(points['off'] < 1.0)
+    assert np.all(np.abs(points['off']) < 1.0)
     path_before = np.interp(times - 0.5, flight.t_grid, flight.path_grid)
     assert np.allclose(points['lag'], path - path_before, atol=5.0)
 

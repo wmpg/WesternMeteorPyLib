@@ -15,6 +15,7 @@ import shutil
 import numpy as np
 
 from wmpl.Trajectory.FragmentProjections import fragmentMatches, fragmentMatchReport
+from wmpl.Trajectory.FragmentTrajectories import mainFlight
 from wmpl.Trajectory.Tests.SyntheticEvent import DIRECTION, FRAGMENT_START, N_FRAMES, solveMain, writeEvent
 
 
@@ -59,7 +60,7 @@ def testCrossedNumbersAreMatched(tmp_path):
     paths = writeEvent(tmp_path, {'XX0001': {1: behind(800.0), 2: behind(2500.0)}, \
         'XX0002': {1: behind(2500.0), 2: behind(800.0)}, 'XX0004': {1: behind(800.0)}})
 
-    matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
+    matches = fragmentMatches(mainFlight(solveMain(paths, tmp_path)), paths, [1, 2])
 
     assert [match['stations'] for match in matches] == [('XX0001', 'XX0002')]
 
@@ -91,7 +92,7 @@ def testRightNumbersCloseToEachOtherAreAmbiguous(tmp_path):
     shutil.copy(paths[0], second)
     paths.append(second)
 
-    matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
+    matches = fragmentMatches(mainFlight(solveMain(paths, tmp_path)), paths, [1, 2])
 
     assert [match['stations'] for match in matches] == [('XX0001', 'XX0002'), ('XX0001_2', 'XX0002')]
 
@@ -113,7 +114,7 @@ def testAFragmentFarFromItsNumberIsNotMatched(tmp_path):
     paths = writeEvent(tmp_path, {'XX0001': {1: behind(800.0)}, \
         'XX0002': {1: behind(3000.0), 2: behind(5000.0)}})
 
-    matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
+    matches = fragmentMatches(mainFlight(solveMain(paths, tmp_path)), paths, [1, 2])
 
     assert matches[0]['pairs'] == []
 
@@ -132,7 +133,7 @@ def testAFragmentWhoseNumberIsMatchedWithAnotherOneSaysWhich(tmp_path):
     paths = writeEvent(tmp_path, {'XX0001': {1: behind(800.0), 2: behind(1000.0)}, \
         'XX0002': {1: behind(1000.0)}})
 
-    matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
+    matches = fragmentMatches(mainFlight(solveMain(paths, tmp_path)), paths, [1, 2])
 
     assert [(pair[0], pair[1]) for pair in matches[0]['pairs']] == [(2, 1)]
 
@@ -152,7 +153,7 @@ def testFragmentsNotSeenAtTheSameTimesAreNotCompared(tmp_path):
         'XX0001': {1: behind(800.0, last=FRAGMENT_START + 10), 2: behind(2500.0)}, \
         'XX0002': {1: behind(800.0, first=FRAGMENT_START + 11), 2: behind(2500.0)}})
 
-    matches = fragmentMatches(solveMain(paths, tmp_path), paths, [1, 2])
+    matches = fragmentMatches(mainFlight(solveMain(paths, tmp_path)), paths, [1, 2])
 
     assert [(pair[0], pair[1]) for pair in matches[0]['pairs']] == [(2, 2)]
     assert np.isnan(matches[0]['distance'][0, 0])

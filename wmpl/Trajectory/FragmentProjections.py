@@ -9,20 +9,23 @@ every two stations, whatever their numbers in the ECSV files.
 
 from __future__ import print_function, division, absolute_import
 
+import copy
 import itertools
 
 import numpy as np
 import scipy.optimize
 
 from wmpl.Formats.ECSV import ecsvFragments, loadECSVs
-from wmpl.Trajectory.FlareHeights import projectPoints, timeReferenceStations, timeReferenceStr
+from wmpl.Trajectory.FlareHeights import timeReferenceStr
 from wmpl.Trajectory.FragmentTrajectories import FRAGMENT_END_WINDOW, FRAGMENT_MIN_CONVERGENCE, \
-    FRAGMENT_OFF_PATH_LIMIT, addToReport, convergenceAngle, fragmentFlightReport, fragmentFlights, \
-    mainDragFit, monteCarloRuns, offMainPath, originalPicksTrajectory, projectionMismatch, \
-    saveWithOriginalPicks
-from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR, pickNoise, stationErrors
+    FRAGMENT_OFF_PATH_LIMIT, addToReport, appliedTimeOffsets, convergenceAngle, fragmentFlightReport, \
+    fragmentFlights, mainFlight, monteCarloRuns, offMainPath, originalPicksTrajectory, projectionMismatch, \
+    saveWithOriginalPicks, solverStationIDs
+from wmpl.Trajectory.Trajectory import ObservedPoints
+from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR, driftCovariance, pickNoise, stationErrors, \
+    stationNoise
 from wmpl.Utils.Math import valuesAtEnds, vectNorm
-from wmpl.Utils.TrajConversions import jd2Date
+from wmpl.Utils.TrajConversions import equatorialCoordJ2000ToDate_vect, jd2Date
 
 
 # Largest distance along the path between the projections of a fragment from two stations (m)
@@ -36,78 +39,120 @@ FRAGMENT_MATCH_OVERLAP = 0.08
 
 
 
-def oneStationSolution(traj, meteor, input_meteors, drag_fit, **noise_kwargs):
-    """ Measure the points of a fragment seen from one station against a solution of the main trajectory, on
-        which they are projected as the flares are (see projectPoints()).
+def fragmentSights(traj, meteor, input_meteors, noise_sigma=None, los_noise=0.0, pick_noise=None):
+    """ Compute the lines of sight to the points of a fragment from one file as the solver does with its own
+        points, at their times corrected by the time offset a trajectory applied to the station.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory of the main fragment, or one of its Monte Carlo runs.
-        meteor: [MeteorObservation object] Points of the fragment from one file, from loadECSVs().
-        input_meteors: [list] Observations the trajectory was solved from.
-        drag_fit: [DragFit object] Drag fit of the main fragment, from mainDragFit(), None if its motion could
-            not be modelled (see projectPoints()).
+        meteor: [MeteorObservation object] Points of the fragment, from loadECSVs().
+        input_meteors: [list] Observations the trajectory was solved from, from loadECSVs().
 
     Keyword arguments:
-        noise_kwargs: [dict] noise_sigma, ang_res_std and pick_noise of projectPoints().
+        noise_sigma: [float] Add Gaussian noise of this many times the noise of the points, as in the Monte
+            Carlo runs of the solver. None by default, for no noise.
+        los_noise: [float] Noise of the points in every direction (rad). 0 by default.
+        pick_noise: [tuple] Noise of the picks of every station along the path and correlation time of its
+            drift, from pickNoise(). The points have that noise along the path if it is larger than los_noise,
+            and they also drift together. None by default.
 
     Return:
-        [dict] None if the station is not in the trajectory. Otherwise the station_id, and for every point
-            sorted by time, in arrays: jd, eci (point on the path), stat and los (ECI position of the station
-            and line of sight), ht (m), off (signed distance between its line of sight and the path, m),
-            ahead (distance along the path from the main fragment at the same time, m, NaN where the motion
-            of that one is not known), ht_per_m and ahead_per_m (errors of ht and ahead per metre off the
-            path in the plane of the path and the line of sight). Also off_first, off_last, off_rate (m/s),
-            ahead_first and ahead_last from fits over the noise of the points, off_noise (scatter about the
-            fit, m), los_noise (the same as an angle, rad) and outside (time seen outside the main fragment,
-            s).
+        [tuple] None if the station is not in the trajectory. Otherwise the ID of the station in it, the
+            Julian dates of the points, and the ECI positions of the station (m) and unit vectors of the lines
+            of sight, one row for every point.
     """
 
-    projected = projectPoints(traj, [meteor], input_meteors, drag_fit=drag_fit, **noise_kwargs)
-    if not projected:
+    offset = appliedTimeOffsets(traj, input_meteors).get(meteor.ecsv_file)
+    if offset is None:
         return None
 
-    points = [projected[(meteor.ecsv_file, i)] for i in range(len(meteor.time_data))]
-    jd = np.array([point['jd'] for point in points])
-    eci = np.array([point['eci'] for point in points])
-    stat = np.array([point['stat'] for point in points])
-    los = np.array([point['los'] for point in points])
-    main_eci = np.array([point['eci_time'] for point in points])
-    t = (jd - jd[0])*86400
+    station_id = dict(zip([other.ecsv_file for other in input_meteors], \
+        solverStationIDs(input_meteors)))[meteor.ecsv_file]
+    input_jd = meteor.jdt_ref + np.array(meteor.time_data)/86400
+    t_rel = (input_jd - traj.jdt_ref)*86400 + offset
 
-    direction = -vectNorm(traj.radiant_eci_mini)
+    # Precess and nutate to the epoch of date, and take the times the R.A./Dec. were computed at
+    ra, dec = equatorialCoordJ2000ToDate_vect(np.zeros_like(meteor.ra_data) + traj.jdt_ref, meteor.ra_data, \
+        meteor.dec_data)
+    obs = ObservedPoints(traj.jdt_ref, ra, dec, t_rel, meteor.latitude, meteor.longitude, meteor.height, 1, \
+        station_id=station_id, radec_jd=input_jd if meteor.radec_per_point else None)
 
-    # Distance between the line of sight and the path, along the normal to both
-    normal = np.cross(los, direction)
-    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
-    off = np.sum((eci - stat)*normal, axis=1)
-    off_poly = np.polyfit(t, off, 1)
-    off_residuals = off - np.polyval(off_poly, t)
+    # Correct them for the refraction of the meteor if the solver corrected its own
+    if any([getattr(main_obs, 'meteor_refraction_applied', False) for main_obs in traj.observations]):
+        obs.refraction_scale = getattr(meteor, 'refraction_scale', None)
+        traj_points = copy.copy(traj)
+        traj_points.observations, traj_points.meastype = [obs], 1
+        traj_points.correctMeteorRefraction(np.r_[traj.state_vect_mini, traj.radiant_eci_mini])
 
-    # Distance ahead of the main fragment, over the noise of the points at its ends
-    ahead = np.dot(eci - main_eci, direction)
-    ahead_first, ahead_last = valuesAtEnds(t, ahead, FRAGMENT_END_WINDOW)
+    los = np.array([vectNorm(rhat) for rhat in obs.meas_eci_los])
 
-    # Take how long it was seen outside the main fragment
-    used_jd = np.concatenate([obs.JD_data[obs.ignore_list == 0] for obs in traj.observations \
-        if not obs.ignore_station])
-    outside = max(jd[-1] - np.max(used_jd), np.min(used_jd) - jd[0])*86400
+    if noise_sigma is not None:
 
-    # Errors of the height and of the distance ahead per metre off the path along the line of sight
-    los_path_angle = np.arccos(np.clip(np.abs(np.dot(los, direction)), 0, 1))
+        # Draw the drift of the picks along the path, and their noise if it is larger there
+        own_noise, drift_noise = (0.0, 0.0) if (pick_noise is None) else stationNoise(pick_noise[0], \
+            station_id)
+        cov = max(own_noise**2 - los_noise**2, 0.0)*np.eye(len(t_rel))
+        if pick_noise is not None:
+            cov += driftCovariance(np.full(len(t_rel), drift_noise), t_rel, pick_noise[1])
+        along_noise = np.random.multivariate_normal(np.zeros(len(t_rel)), cov)
+
+        # Move the lines of sight along the path and across it
+        for i, rhat in enumerate(los):
+            across = vectNorm(np.cross(rhat, traj.radiant_eci_mini))
+            along = np.cross(rhat, across)
+            los[i] = vectNorm(rhat + noise_sigma*((along_noise[i] + los_noise*np.random.normal())*along \
+                + los_noise*np.random.normal()*across))
+
+    return station_id, obs.JD_data, np.array(obs.stat_eci_los), los
+
+
+
+def oneStationSolution(flight, sights):
+    """ Measure the points of a fragment seen from one station against the path of the main one over the
+        ground, which a fragment that lags follows later (see FragmentFlight.projectPoints()).
+
+    Arguments:
+        flight: [FragmentFlight object] Flights from the main trajectory, or moved to one of its Monte Carlo
+            runs with FragmentFlight.movedTo().
+        sights: [tuple] Lines of sight from fragmentSights().
+
+    Return:
+        [dict] The station_id, and for every point, in arrays: jd, t_rel (s from the reference time of the
+            trajectory), stat and los (ECI position of the station and line of sight), ht (m), off (signed
+            distance between its line of sight and the path, m), ahead (distance along the path from the main
+            fragment at the same time, m, NaN where the motion of that one is not known), ht_per_m and
+            ahead_per_m (errors of ht and ahead per metre off the path in the plane of the path and the line
+            of sight). Also off_first, off_last, off_rate (m/s), ahead_first and ahead_last from fits over the
+            noise of the points, off_noise (scatter about the fit, m), los_noise (the same as an angle, rad)
+            and outside (time seen outside the main fragment, s).
+    """
+
+    station_id, jd, stat, los = sights
+    t_rel = (jd - flight.traj.jdt_ref)*86400
+    points = flight.projectPoints(t_rel, stat, los)
+
+    # Fit the distance off the path and the one ahead of the main fragment over the noise of the points
+    t = t_rel - t_rel[0]
+    off_poly = np.polyfit(t, points['off'], 1)
+    off_residuals = points['off'] - np.polyval(off_poly, t)
+    ahead_first, ahead_last = valuesAtEnds(t, -points['lag'], FRAGMENT_END_WINDOW)
+
+    # Sine of the altitude of the lines of sight at the path, for the errors of the heights
+    eci = stat + points['dist'][:, None]*los
     sin_altitude = np.abs(np.sum(los*eci, axis=1))/np.linalg.norm(eci, axis=1)
 
-    return {'station_id': points[0]['station_id'], 'jd': jd, 'eci': eci, 'stat': stat, 'los': los, \
-        'ht': np.array([point['ht'] for point in points]), 'off': off, 'ahead': ahead, \
-        'ht_per_m': sin_altitude/np.sin(los_path_angle), 'ahead_per_m': 1/np.tan(los_path_angle), \
+    return {'station_id': station_id, 'jd': jd, 't_rel': t_rel, 'stat': stat, 'los': los, \
+        'ht': points['ht'], 'off': points['off'], 'ahead': -points['lag'], \
+        'ht_per_m': sin_altitude*np.hypot(1.0, points['cot_angle']), 'ahead_per_m': points['cot_angle'], \
         'off_first': np.polyval(off_poly, t[0]), 'off_last': np.polyval(off_poly, t[-1]), \
         'off_rate': off_poly[0], 'ahead_first': ahead_first, 'ahead_last': ahead_last, \
         'off_noise': np.std(off_residuals, ddof=2), \
-        'outside': outside, \
-        'los_noise': np.std(off_residuals/np.linalg.norm(eci - stat, axis=1), ddof=2)}
+        'los_noise': np.std(off_residuals/points['dist'], ddof=2), \
+        'outside': max(t_rel[-1] - flight.t_last, flight.t_beg - t_rel[0])}
 
 
 
-def poorFragmentTrajectories(traj, fragment_trajs):
+def poorFragmentTrajectories(traj, fragment_trajs, drag_fit):
     """ Find the solved fragments whose trajectory says little, to project their points on the main
         trajectory too (see unsolvedFragments()). Their stations converge by less than
         FRAGMENT_MIN_CONVERGENCE, or they are further than FRAGMENT_OFF_PATH_LIMIT off the main path.
@@ -116,6 +161,7 @@ def poorFragmentTrajectories(traj, fragment_trajs):
         traj: [Trajectory object] Solved trajectory of the main fragment, the solution with the original
             picks (see originalPicksTrajectory()).
         fragment_trajs: [list] (fragment, trajectory) pairs, from solveFragmentTrajectories().
+        drag_fit: [DragFit object] Drag fit of the main fragment, from mainDragFit() (see offMainPath()).
 
     Return:
         [dict] {fragment: why}, with why saying it in a few words.
@@ -125,7 +171,7 @@ def poorFragmentTrajectories(traj, fragment_trajs):
     for fragment, frag_traj in fragment_trajs:
 
         conv_angle = convergenceAngle(frag_traj)
-        off = max(offMainPath(traj, frag_traj))
+        off = max(offMainPath(traj, frag_traj, drag_fit))
 
         # Note a small convergence angle, or a trajectory far off the main path
         if (conv_angle is not None) and (conv_angle < FRAGMENT_MIN_CONVERGENCE):
@@ -138,18 +184,15 @@ def poorFragmentTrajectories(traj, fragment_trajs):
 
 
 
-def unsolvedFragments(traj, ecsv_paths, fragments, drag_fit, mc_trajs=None, why=None):
+def unsolvedFragments(flight, ecsv_paths, fragments, mc_trajs=None, why=None):
     """ Project on the main trajectory the points of additional fragments in ECSV files which have no
         useful trajectory of their own, each station on its own (see oneStationSolution()). This assumes
         that the fragment is on the main path.
 
     Arguments:
-        traj: [Trajectory object] Solved trajectory of the main fragment, the solution with the original
-            picks (see originalPicksTrajectory()).
+        flight: [FragmentFlight object] Flights from the main trajectory, from mainFlight().
         ecsv_paths: [list] List of paths to ECSV files it was solved from.
         fragments: [list] Numbers of the fragments to project.
-        drag_fit: [DragFit object] Drag fit of the main fragment, from mainDragFit(), None if its motion could
-            not be modelled (see projectPoints()).
 
     Keyword arguments:
         mc_trajs: [list] Its Monte Carlo runs, on which the points are projected with the scatter of the
@@ -160,17 +203,18 @@ def unsolvedFragments(traj, ecsv_paths, fragments, drag_fit, mc_trajs=None, why=
 
     Return:
         [list] A dictionary for every file of every fragment: the values of oneStationSolution(), with also
-            fragment, n_stations (distinct stations of the fragment), why, n_points, t_rel (s from the
-            reference time of the trajectory), and std, the standard deviations in the Monte Carlo runs of
-            the time of every point (t, s), of its height (ht), and of off_first, off_last, off_rate,
-            ahead_first and ahead_last. Those of the last two include the errors which all points of the
-            station share (see stationErrors()). std is None without runs.
+            fragment, n_stations (distinct stations of the fragment), why, n_points, and std, the standard
+            deviations in the Monte Carlo runs of the time of every point (t_rel, s), of its height (ht), and
+            of off_first, off_last, off_rate, ahead_first and ahead_last. Those of the last two include the
+            errors which all points of the station share (see stationErrors()). std is None without runs.
     """
 
+    traj = flight.traj
     _, input_meteors = loadECSVs(ecsv_paths, no_prepare=True)
 
-    # Measure the noise of the picks along the path on the main fragment
-    pick_noise = pickNoise(drag_fit) if (drag_fit is not None) else None
+    # Measure the noise of the picks along the path on the main fragment, and move its path to every run
+    pick_noise = pickNoise(flight.drag_fit) if mc_trajs else None
+    runs = [(mc_traj, flight.movedTo(mc_traj)) for mc_traj in (mc_trajs or [])]
 
     solutions = []
     for fragment in fragments:
@@ -180,44 +224,42 @@ def unsolvedFragments(traj, ecsv_paths, fragments, drag_fit, mc_trajs=None, why=
 
         for meteor in meteors:
 
-            solution = oneStationSolution(traj, meteor, input_meteors, drag_fit)
-            if solution is None:
+            sights = fragmentSights(traj, meteor, input_meteors)
+            if sights is None:
                 print("Fragment {:d} from {:s} is not projected, as the station is not in the main " \
                     "trajectory: {:s}".format(fragment, str(meteor.station_id), meteor.ecsv_file))
                 continue
 
+            solution = oneStationSolution(flight, sights)
             solution.update(fragment=fragment, n_stations=n_stations, n_points=len(meteor.time_data), \
-                std=None, t_rel=(solution['jd'] - traj.jdt_ref)*86400)
+                std=None)
             solution['why'] = (why or {}).get(fragment, "seen from one station" if (n_stations == 1) \
                 else "its trajectory could not be solved")
 
             # Project the points on every Monte Carlo run of the main trajectory
             mc_solutions = []
-            for mc_traj in (mc_trajs or []):
+            for mc_traj, mc_flight in runs:
 
-                mc_solution = oneStationSolution(mc_traj, meteor, input_meteors, drag_fit, \
-                    noise_sigma=traj.mc_noise_std, \
-                    ang_res_std={solution['station_id']: solution['los_noise']}, pick_noise=pick_noise)
-
-                if mc_solution is not None:
-                    mc_solutions.append(mc_solution)
+                mc_sights = fragmentSights(mc_traj, meteor, input_meteors, noise_sigma=traj.mc_noise_std, \
+                    los_noise=solution['los_noise'], pick_noise=pick_noise)
+                if mc_sights is not None:
+                    mc_solutions.append(oneStationSolution(mc_flight, mc_sights))
 
             # Standard deviations in the Monte Carlo runs
             if len(mc_solutions) > 1:
 
-                solution['std'] = {'t': np.std([(mc['jd'] - solution['jd'])*86400 for mc in mc_solutions], \
-                    axis=0), 'ht': np.std([mc['ht'] for mc in mc_solutions], axis=0)}
+                solution['std'] = {name: np.std([mc[name] for mc in mc_solutions], axis=0) \
+                    for name in ('t_rel', 'ht')}
                 for name in ('off_first', 'off_last', 'off_rate', 'ahead_first', 'ahead_last'):
                     values = np.array([mc[name] for mc in mc_solutions])
                     solution['std'][name] = np.std(values[np.isfinite(values)]) \
                         if np.any(np.isfinite(values)) else np.nan
 
                 # Add the errors which all points of the station share along the path
-                if drag_fit is not None:
-                    shared = np.hypot(*stationErrors(traj, drag_fit, solution['station_id'], \
-                        solution['t_rel'], drag_fit.velocityAtTime(solution['t_rel'])))
-                    for name, i in (('ahead_first', 0), ('ahead_last', -1)):
-                        solution['std'][name] = np.hypot(solution['std'][name], shared[i])
+                shared = np.hypot(*stationErrors(traj, flight.drag_fit, solution['station_id'], \
+                    solution['t_rel'], flight.drag_fit.velocityAtTime(solution['t_rel'])))
+                for name, i in (('ahead_first', 0), ('ahead_last', -1)):
+                    solution['std'][name] = np.hypot(solution['std'][name], shared[i])
 
             solutions.append(solution)
 
@@ -225,7 +267,7 @@ def unsolvedFragments(traj, ecsv_paths, fragments, drag_fit, mc_trajs=None, why=
 
 
 
-def unsolvedFragmentReport(solutions, traj, ref_stations=None):
+def unsolvedFragmentReport(solutions, traj, clock_str=""):
     """ Report the projections of the fragments without a trajectory, from unsolvedFragments().
 
     Arguments:
@@ -233,8 +275,7 @@ def unsolvedFragmentReport(solutions, traj, ref_stations=None):
         traj: [Trajectory object] Solved trajectory of the main fragment they were projected on.
 
     Keyword arguments:
-        ref_stations: [list] Stations whose clocks the times refer to, from timeReferenceStations(), to say
-            so in the report. None by default, to leave it out.
+        clock_str: [str] The clock the times refer to, from timeReferenceStr(). Empty by default.
 
     Return:
         [str] The report.
@@ -273,7 +314,7 @@ def unsolvedFragmentReport(solutions, traj, ref_stations=None):
     out_str += "seen, so the distances off the path and the speeds are lower limits, and the rest moves the\n"
     out_str += "heights, as given below. The heights are those of the main path where the line of sight\n"
     out_str += "passes closest to it.\n"
-    out_str += timeReferenceStr(ref_stations)
+    out_str += clock_str
     if any(frag['std'] is not None for frag in solutions):
         out_str += "Uncertainties (1 sigma) from projecting them on the Monte Carlo runs, with the\n"
         out_str += "scatter of the points of each fragment as their noise, and the drift along the path of\n"
@@ -331,7 +372,7 @@ def unsolvedFragmentReport(solutions, traj, ref_stations=None):
         for i in range(frag['n_points']):
             out_str += "  {:s}    {:21s}  {:20s}  {:7.0f}  {:>9s}\n".format( \
                 jd2Date(frag['jd'][i], dt_obj=True).strftime("%H:%M:%S.%f")[:-3], \
-                valueStr(frag['t_rel'][i], stdOf(frag, 't', i), "{:.4f}"), \
+                valueStr(frag['t_rel'][i], stdOf(frag, 't_rel', i), "{:.4f}"), \
                 valueStr(frag['ht'][i], stdOf(frag, 'ht', i), "{:.3f}", 1000), abs(frag['off'][i]), \
                 "-" if np.isnan(frag['ahead'][i]) else "{:+.0f}".format(frag['ahead'][i]))
 
@@ -339,15 +380,14 @@ def unsolvedFragmentReport(solutions, traj, ref_stations=None):
 
 
 
-def fragmentMatches(traj, ecsv_paths, fragments):
+def fragmentMatches(flight, ecsv_paths, fragments):
     """ Match the additional fragments seen from every two stations by where they are along the main path at
         the same times, whatever their numbers in the ECSV files. The points of every station are projected
-        on the main trajectory on their own (see projectPoints()), and the pairs closer than
+        on the main path on their own (see FragmentFlight.projectPoints()), and the pairs closer than
         FRAGMENT_MATCH_LIMIT are chosen by the least total distance (Hungarian algorithm).
 
     Arguments:
-        traj: [Trajectory object] Solved trajectory of the main fragment, the solution with the original
-            picks (see originalPicksTrajectory()).
+        flight: [FragmentFlight object] Flights from the main trajectory, from mainFlight().
         ecsv_paths: [list] List of paths to ECSV files it was solved from.
         fragments: [list] Numbers of the fragments to match.
 
@@ -361,27 +401,23 @@ def fragmentMatches(traj, ecsv_paths, fragments):
     """
 
     _, input_meteors = loadECSVs(ecsv_paths, no_prepare=True)
-    direction = -vectNorm(traj.radiant_eci_mini)
 
     # Times and positions along the path of every fragment from every station in the trajectory
     tracks, cameras = {}, {}
     for fragment in fragments:
 
         _, meteors = loadECSVs(ecsv_paths, no_prepare=True, fragment=fragment)
-        projected = projectPoints(traj, meteors, input_meteors)
-
         for meteor in meteors:
 
-            points = [projected[(meteor.ecsv_file, i)] for i in range(len(meteor.time_data)) \
-                if (meteor.ecsv_file, i) in projected]
-            if not points:
+            sights = fragmentSights(flight.traj, meteor, input_meteors)
+            if sights is None:
                 continue
 
-            station_id = points[0]['station_id']
+            station_id, jd, stat, los = sights
+            t_rel = (jd - flight.traj.jdt_ref)*86400
             cameras[station_id] = str(meteor.station_id)
-            tracks.setdefault(station_id, {})[fragment] = ( \
-                np.array([(point['jd'] - traj.jdt_ref)*86400 for point in points]), \
-                np.array([np.dot(point['eci'] - traj.state_vect_mini, direction) for point in points]))
+            tracks.setdefault(station_id, {})[fragment] = (t_rel, flight.projectPoints(t_rel, stat, \
+                los)['path'])
 
     matches = []
     for station_a, station_b in itertools.combinations(sorted(tracks), 2):
@@ -567,21 +603,22 @@ def processProjections(traj, ecsv_paths, fragment_trajs, flares=None, **kwargs):
         return []
 
     traj_orig = originalPicksTrajectory(traj)
-    mc_trajs = monteCarloRuns(traj)
-    drag_fit = mainDragFit(traj_orig)
+    flight = mainFlight(traj_orig, **kwargs)
+    if flight is None:
+        return []
 
     # Project the fragments which were not solved, and those whose trajectory says little
     solved = [fragment for fragment, _ in fragment_trajs]
-    why = poorFragmentTrajectories(traj_orig, fragment_trajs)
-    projections = unsolvedFragments(traj_orig, ecsv_paths, [fragment for fragment in fragments \
-        if (fragment not in solved) or (fragment in why)], drag_fit, mc_trajs=mc_trajs, why=why)
+    why = poorFragmentTrajectories(traj_orig, fragment_trajs, flight.drag_fit)
+    projections = unsolvedFragments(flight, ecsv_paths, [fragment for fragment in fragments \
+        if (fragment not in solved) or (fragment in why)], mc_trajs=monteCarloRuns(traj), why=why)
 
     if projections:
         addToReport(traj, unsolvedFragmentReport(projections, traj_orig, \
-            ref_stations=timeReferenceStations(traj_orig, mc_trajs=mc_trajs)))
+            clock_str=timeReferenceStr(traj_orig)))
 
     # Fly the fragments from their separation from the main one
-    flights = fragmentFlights(traj_orig, fragment_trajs, drag_fit, projections=projections, **kwargs)
+    flights = fragmentFlights(flight, fragment_trajs, projections=projections)
     if flights:
         addToReport(traj, fragmentFlightReport(flights, flares=flares))
 
@@ -589,7 +626,7 @@ def processProjections(traj, ecsv_paths, fragment_trajs, flares=None, **kwargs):
     saveWithOriginalPicks(traj, unsolved_fragments=projections, fragment_flights=flights)
 
     # Match the fragments of every two stations
-    matches = fragmentMatches(traj_orig, ecsv_paths, fragments)
+    matches = fragmentMatches(flight, ecsv_paths, fragments)
     if matches:
         addToReport(traj, fragmentMatchReport(matches))
 

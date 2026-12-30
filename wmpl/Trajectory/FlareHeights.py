@@ -1,60 +1,25 @@
 """ Times, heights, speeds and dynamic pressures of the flares of a meteor, flagged in its ECSV files.
 
 Every flare point is placed on the solved trajectory of the main fragment, with its uncertainty from the Monte
-Carlo runs and the duration of a frame. A point used in the trajectory is where its line of sight passes
-closest to it, and a point not used is only a time. The flares of different stations are then compared, to
-propose the flares of the event.
+Carlo runs and the duration of a frame. A point used in the trajectory is where the solver put it, and a point
+not used is only a time. The flares of different stations are joined by their times.
 """
 
 from __future__ import print_function, division, absolute_import
 
-import copy
-
 import numpy as np
 
 from wmpl.Formats.ECSV import loadECSVs
-from wmpl.Formats.GenericFunctions import pointsToUse
-from wmpl.Trajectory.FragmentTrajectories import addToReport, appliedTimeOffsets, mainDragFit, \
-    monteCarloRuns, originalPicksTrajectory, saveWithOriginalPicks, solverStationIDs, updateKML
-from wmpl.Trajectory.Trajectory import ObservedPoints
-from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
-from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR, driftCovariance, pickNoise, stationNoise
-from wmpl.Utils.Math import vectNorm
-from wmpl.Utils.TrajConversions import cartesian2Geo, equatorialCoordJ2000ToDate_vect, jd2Date
+from wmpl.Trajectory.FragmentTrajectories import addToReport, mainDragFit, monteCarloRuns, \
+    originalPicksTrajectory, saveWithOriginalPicks, solvedObservations, updateKML
+from wmpl.Utils.FragmentFlight import lengthPerRadian, pickNoise, stationNoise
+from wmpl.Utils.Physics import dynamicPressure
+from wmpl.Utils.TrajConversions import cartesian2Geo, jd2Date
 
 
-def loadFlares(ecsv_paths):
-    """ Load the observations of the main fragment from ECSV files, and their points flagged as flares.
-
-    Arguments:
-        ecsv_paths: [list] List of paths to ECSV files.
-
-    Return:
-        (flare_meteors, input_meteors):
-            - flare_meteors: [list] MeteorObservation objects with only the points flagged as flares, used in
-                the trajectory or not. Their positions among the points of the file in time are in flare_rows.
-            - input_meteors: [list] MeteorObservation objects with all points, which the main trajectory is
-                solved from.
-    """
-
-    _, input_meteors = loadECSVs(ecsv_paths, no_prepare=True)
-
-    flare_meteors = []
-    for meteor in input_meteors:
-
-        flare_rows = np.flatnonzero(meteor.flare_data)
-        if len(flare_rows) == 0:
-            continue
-
-        # Keep only the points flagged as flares
-        flare_meteor = copy.copy(meteor)
-        for name in ('time_data', 'ra_data', 'dec_data', 'ignore_list'):
-            setattr(flare_meteor, name, getattr(meteor, name)[flare_rows])
-
-        flare_meteor.flare_rows = flare_rows
-        flare_meteors.append(flare_meteor)
-
-    return flare_meteors, input_meteors
+# Largest time between the flares of two stations which are the same flare of the meteor (frames of the slower
+#   camera)
+FLARE_JOIN_FRAMES = 2.0
 
 
 
@@ -81,244 +46,50 @@ def frameDuration(meteor):
 
 
 
-def mainMotion(traj, drag_fit=None):
-    """ Get the motion of the main fragment on a solution of its trajectory. It is that of the drag fit of the
-        solution with the original picks, moved by a straight line in time fitted to the differences between
-        the points of this solution and it, so one drag fit serves all Monte Carlo runs.
+def joinFlares(flares):
+    """ Join the flare points into the flares of the meteor, by their times. The points of a station in
+        consecutive rows of its file are one flare, so a point not flagged separates two. The flares of
+        different stations are the same one if they are at most FLARE_JOIN_FRAMES apart in time.
 
     Arguments:
-        traj: [Trajectory object] Solved trajectory of the main fragment, or one of its Monte Carlo runs.
-
-    Keyword arguments:
-        drag_fit: [DragFit object] Drag fit of the solution with the original picks, see mainDragFit(). None
-            by default, in which case the motion is interpolated between the points.
-
-    Return:
-        [function] The ECI coordinates (m) of the main fragment at the given Julian dates, one row per date,
-            NaN where the drag fit does not reach, or outside the points without it.
+        flares: [list] Flare points from flareHeights(). Each one gets the number of its flare, from 1 on in
+            the order of time.
     """
 
-    # Take the used points of this solution
-    main_obs = [obs for obs in traj.observations if not obs.ignore_station]
-    main_jd = np.concatenate([obs.JD_data[obs.ignore_list == 0] for obs in main_obs])
-    main_eci = np.concatenate([obs.model_eci[obs.ignore_list == 0] for obs in main_obs])
+    # Join the points of every file in consecutive rows
+    station_flares = []
+    for flare in sorted(flares, key=lambda flare: (flare['ecsv_file'], flare['row'])):
 
+        prev = station_flares[-1][-1] if station_flares else {'ecsv_file': None}
+        if (flare['ecsv_file'] == prev['ecsv_file']) and (flare['row'] == prev['row'] + 1):
+            station_flares[-1].append(flare)
+        else:
+            station_flares.append([flare])
 
-    def pointsAt(jd):
-        """ Interpolate the ECI coordinates between the points at the given Julian dates (m). """
+    # Join every flare to the previous one of the meteor, unless its station already has a flare in it
+    joined = []
+    for points in sorted(station_flares, key=lambda points: points[0]['t_rel']):
 
-        order = np.argsort(main_jd)
+        prev = joined[-1] if joined else []
+        gap = points[0]['t_rel'] - max([flare['t_rel'] for flare in prev], default=-np.inf)
+        frame_dt = max(flare['frame_dt'] for flare in prev + points)
 
-        return np.column_stack([np.interp(jd, main_jd[order], main_eci[order, i], left=np.nan, \
-            right=np.nan) for i in range(3)])
+        if (gap <= FLARE_JOIN_FRAMES*frame_dt) \
+            and (points[0]['ecsv_file'] not in [flare['ecsv_file'] for flare in prev]):
+            prev += points
+        else:
+            joined.append(points)
 
-
-    if drag_fit is None:
-        return pointsAt
-
-
-    def dragFitAt(jd):
-        """ Compute the ECI coordinates of the drag fit at the given Julian dates (m). """
-
-        return drag_fit.eciAtLength(drag_fit.lengthAtTime((jd - drag_fit.traj.jdt_ref)*86400))
-
-
-    # Fit the differences of the points from the drag fit
-    diff = main_eci - dragFitAt(main_jd)
-    known = np.all(np.isfinite(diff), axis=1)
-    coeffs = np.polyfit((main_jd[known] - traj.jdt_ref)*86400, diff[known], 1)
-
-
-    def movedFitAt(jd):
-        """ Compute the ECI coordinates of the drag fit moved to the points at the given Julian dates (m). """
-
-        t = (jd - traj.jdt_ref)*86400
-
-        return dragFitAt(jd) + np.column_stack([np.polyval(coeffs[:, i], t) for i in range(3)])
-
-
-    return movedFitAt
-
-
-
-def projectPoints(traj, meteors, input_meteors, drag_fit=None, noise_sigma=None, ang_res_std=None, \
-    pick_noise=None):
-    """ Project points, e.g. those of the flares or of another fragment, on a solved trajectory as the solver
-        does with its own points, at their times corrected by the time offset the trajectory applied to their
-        station.
-
-    Arguments:
-        traj: [Trajectory object] Solved trajectory of the main fragment, or one of its Monte Carlo runs.
-        meteors: [list] MeteorObservation objects with the points, from loadFlares() or loadECSVs().
-        input_meteors: [list] Observations the trajectory was solved from, from loadECSVs().
-
-    Keyword arguments:
-        drag_fit: [DragFit object] Drag fit of the main fragment, for where it was at the time of every point
-            (see mainMotion()). None by default, in which case that is only known between its points.
-        noise_sigma: [float] Add Gaussian noise of this many times the angular residual of the station to
-            the lines of sight, as in the Monte Carlo runs of the solver. None by default, for no noise.
-        ang_res_std: [dict] Angular residual of every station ID (rad), used with noise_sigma. None by
-            default.
-        pick_noise: [tuple] Noise of the picks of every station along the path and correlation time of its
-            drift, from pickNoise(), used with noise_sigma. The points have that noise along the path if it is
-            larger than the angular residual, and those of a file also drift together. None by default.
-
-    Return:
-        [dict] For the key (ecsv_file, index) of every point of a station in the trajectory:
-            - station_id, ecsv_file, and row, its position in time among the points of the main fragment in
-                the file (see loadFlares(), None if not known).
-            - jd (corrected time), used (in the trajectory) and frame_dt (duration of a frame, s).
-            - stat (station) and los (line of sight), ECI vectors.
-            - eci, the ECI coordinates of the point of the trajectory closest to the line of sight (m), and
-                its ht (m above sea level), lat and lon (rad).
-            - eci_time, ht_time, lat_time and lon_time, the same for the point of the trajectory at the time
-                of the point.
-    """
-
-    offsets = appliedTimeOffsets(traj, input_meteors)
-    station_ids = dict(zip([meteor.ecsv_file for meteor in input_meteors], solverStationIDs(input_meteors)))
-    frame_dts = {meteor.ecsv_file: frameDuration(meteor) for meteor in input_meteors}
-
-    # Correct the points for the refraction of the meteor if the solver corrected its own
-    refraction_applied = any([getattr(obs, 'meteor_refraction_applied', False) for obs in traj.observations])
-
-    point_obs, obs_meteors = [], []
-    for meteor in meteors:
-
-        if meteor.ecsv_file not in offsets:
-            continue
-
-        # Times from the reference time of the trajectory, with the time offset of the station
-        t_rel = (meteor.jdt_ref - traj.jdt_ref)*86400 + np.array(meteor.time_data) + offsets[meteor.ecsv_file]
-
-        # Precess and nutate to the epoch of date, as for the solver
-        ra, dec = equatorialCoordJ2000ToDate_vect(np.zeros_like(meteor.ra_data) + traj.jdt_ref, \
-            meteor.ra_data, meteor.dec_data)
-
-        # Take the times the R.A./Dec. were computed at, as the solver does
-        radec_jd = None
-        if meteor.radec_per_point:
-            radec_jd = meteor.jdt_ref + np.array(meteor.time_data)/86400.0
-
-        obs = ObservedPoints(traj.jdt_ref, ra, dec, t_rel, meteor.latitude, meteor.longitude, meteor.height, \
-            1, station_id=station_ids[meteor.ecsv_file], radec_jd=radec_jd)
-
-        # Raise the lines of sight as the solver does, with their distances to its line
-        if refraction_applied:
-            obs.refraction_scale = getattr(meteor, 'refraction_scale', None)
-            traj_points = copy.copy(traj)
-            traj_points.observations, traj_points.meastype = [obs], 1
-            traj_points.correctMeteorRefraction(np.r_[traj.state_vect_mini, traj.radiant_eci_mini])
-
-        # Add noise to the lines of sight as the Monte Carlo runs of the solver do
-        if noise_sigma is not None:
-
-            sigma = noise_sigma*abs(ang_res_std.get(str(obs.station_id), np.nan))
-            if not (sigma >= 0):
-                sigma = np.radians(1)
-
-            # Draw the drift of the picks along the path, and their noise if it is larger there
-            along_noise = np.zeros(len(t_rel))
-            if pick_noise is not None:
-                own_noise, drift_noise = noise_sigma*np.array(stationNoise(pick_noise[0], \
-                    str(obs.station_id)))
-                cov = driftCovariance(np.full(len(t_rel), drift_noise), t_rel, pick_noise[1]) \
-                    + max(own_noise**2 - sigma**2, 0.0)*np.eye(len(t_rel))
-                along_noise = np.random.multivariate_normal(along_noise, cov)
-
-            motion = -vectNorm(traj.radiant_eci_mini)
-            for i, rhat in enumerate(obs.meas_eci_los):
-                rhat = vectNorm(rhat)
-                uhat = vectNorm(np.cross(rhat, np.array([0.0, 0.0, 1.0])))
-                vhat = vectNorm(np.cross(uhat, rhat))
-                along = vectNorm(motion - np.dot(motion, rhat)*rhat)
-                obs.meas_eci_los[i] = vectNorm(rhat + np.random.normal(0, sigma)*uhat \
-                    + np.random.normal(0, sigma)*vhat + along_noise[i]*along)
-
-        point_obs.append(obs)
-        obs_meteors.append(meteor)
-
-    if not point_obs:
-        return {}
-
-    # Project the points with the observations of the trajectory, on a copy of it
-    traj_copy = copy.copy(traj)
-    observations = copy.deepcopy(traj.observations) + point_obs
-    traj_copy.calcECIEqAltAz(traj.state_vect_mini, traj.radiant_eci_mini, observations)
-    traj_copy.calcLLA(traj.state_vect_mini, traj.radiant_eci_mini, observations)
-
-    # Get the motion of the main fragment, for the points of the trajectory at the times of the given ones
-    eciAt = mainMotion(traj, drag_fit=drag_fit)
-
-    projected = {}
-    for meteor, obs in zip(obs_meteors, point_obs):
-
-        eci_time = eciAt(obs.JD_data)
-        rows = getattr(meteor, 'flare_rows', None)
-
-        for i, used in enumerate(pointsToUse(meteor)):
-
-            lat_time, lon_time, ht_time = cartesian2Geo(obs.JD_data[i], *eci_time[i])
-
-            projected[(meteor.ecsv_file, i)] = {'station_id': str(obs.station_id), \
-                'ecsv_file': meteor.ecsv_file, 'row': None if (rows is None) else int(rows[i]), \
-                'jd': obs.JD_data[i], 'used': bool(used), 'frame_dt': frame_dts[meteor.ecsv_file], \
-                'stat': np.array(obs.stat_eci_los[i]), 'los': np.array(obs.meas_eci_los[i]), \
-                'eci': np.array(obs.model_eci[i]), 'ht': obs.model_ht[i], 'lat': obs.model_lat[i], \
-                'lon': obs.model_lon[i], 'eci_time': eci_time[i], 'ht_time': ht_time, \
-                'lat_time': lat_time, 'lon_time': lon_time}
-
-    return projected
-
-
-
-def groundSpeedFit(traj, drag_fit):
-    """ Get the speed of the meteor relative to the ground along a solved trajectory from its drag fit, for
-        the dynamic pressure.
-
-    Arguments:
-        traj: [Trajectory object] Solved trajectory.
-        drag_fit: [DragFit object] Drag fit of the trajectory, from mainDragFit(), None if its motion could
-            not be modelled.
-
-    Return:
-        (speedAt, speedStdAt):
-            - speedAt: [function] The speed relative to the ground (m/s) at the given times from the reference
-                time of the trajectory (s), NaN outside the drag fit.
-            - speedStdAt: [function] The uncertainty of that speed from the covariance of the fit (m/s, see
-                DragFit.motionStdAtTime()), from the noise of the points only.
-            Both are None without the drag fit.
-    """
-
-    if drag_fit is None:
-        return None, None
-
-    # Take the Earth's rotation along the path off the inertial speeds of the fit
-    v_rotation = 0.0
-    if (traj.orbit is not None) and (getattr(traj.orbit, 'v_init_norot', None) is not None):
-        v_rotation = traj.orbit.v_init - traj.orbit.v_init_norot
-
-
-    def speedAt(t_rel):
-        """ Compute the speed relative to the ground at the given times (m/s). """
-
-        return drag_fit.velocityAtTime(np.atleast_1d(t_rel)) - v_rotation
-
-
-    def speedStdAt(t_rel):
-        """ Compute the uncertainty of the speed at the given times (m/s). """
-
-        return drag_fit.motionStdAtTime(np.atleast_1d(t_rel))[0]
-
-
-    return speedAt, speedStdAt
+        for flare in points:
+            flare['number'] = len(joined)
 
 
 
 def flareHeights(traj, ecsv_paths, mc_trajs=None):
     """ Compute the times and heights of the points of the main fragment flagged as flares in ECSV files, on
-        a solution of it (see projectPoints()), with their uncertainties from its Monte Carlo runs. A point
-        not used in the trajectory takes the point of the trajectory at its time.
+        a solution of it, with their uncertainties from its Monte Carlo runs. A point used in the trajectory
+        is where the solver put it, and a point not used is where the drag fit of the trajectory was at its
+        time.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory of the main fragment, the solution with the original
@@ -326,627 +97,223 @@ def flareHeights(traj, ecsv_paths, mc_trajs=None):
         ecsv_paths: [list] List of paths to ECSV files it was solved from.
 
     Keyword arguments:
-        mc_trajs: [list] Its Monte Carlo runs, on which the flares are projected with the noise of the runs,
-            and that of the picks along the path (see pickNoise()). Every run also shifts the speed of the
-            drag fit within its uncertainty. None by default.
+        mc_trajs: [list] Its Monte Carlo runs. None by default.
 
     Return:
-        [list] Dictionaries of the flare points sorted by time, with the station_id, jd, t_rel (s from the
-            reference time of the trajectory), ht (m above sea level), used, frame_dt (s), ht_rate (rate of
-            change of the height of the trajectory, m/s), the uncertainties t_std (s) and ht_std (m), and
-            their parts from the Monte Carlo runs, t_std_mc and ht_std_mc, None without the runs. Also the
-            speed relative to the ground v (m/s, see groundSpeedFit()) and the dynamic pressure p (Pa), with
-            v_std, v_std_mc, p_std and p_std_mc, None if the drag model could not be fitted.
+        [list] Dictionaries of the flare points sorted by time, empty if there are none or if the motion of
+            the main fragment could not be modelled, with:
+            - number, the flare of the meteor the point belongs to (see joinFlares()).
+            - station_id, ecsv_file, row (position among the points of the file) and used (in the trajectory).
+            - jd, t_rel (s from the reference time of the trajectory) and frame_dt (duration of a frame, s).
+            - ht (m above sea level), lat and lon (rad).
+            - v, the speed relative to the ground (m/s), and p, the dynamic pressure (Pa).
+            - t_std, ht_std, v_std and p_std, their uncertainties with the frame, None without the runs.
     """
 
-    flare_meteors, input_meteors = loadFlares(ecsv_paths)
+    _, input_meteors = loadECSVs(ecsv_paths, no_prepare=True)
+    flare_meteors = [meteor for meteor in input_meteors if np.any(meteor.flare_data)]
     if not flare_meteors:
         return []
 
-    # Fit the motion of this solution, for the points not used in it and for the dynamic pressure
     drag_fit = mainDragFit(traj)
-    speedAt, speedStdAt = groundSpeedFit(traj, drag_fit)
+    if drag_fit is None:
+        print("The flares are not reported, as the motion of the main fragment is not known")
+        return []
 
-    projected = projectPoints(traj, flare_meteors, input_meteors, drag_fit=drag_fit)
+    solved = solvedObservations(traj, input_meteors)
+    noise = pickNoise(drag_fit)[0] if mc_trajs else {}
+
+    # Move the heights of the drag fit to the points of every Monte Carlo run, by a straight line in time
+    runs = []
+    for mc_traj in (mc_trajs or []):
+
+        used_obs = [obs for obs in mc_traj.observations if not obs.ignore_station]
+        times = np.concatenate([obs.JD_data[obs.ignore_list == 0] - traj.jdt_ref for obs in used_obs])*86400
+        hts = np.concatenate([obs.model_ht[obs.ignore_list == 0] for obs in used_obs])
+        shift = hts - drag_fit.heightAtTime(times)
+        known = np.isfinite(shift)
+        runs.append((solvedObservations(mc_traj, input_meteors), np.polyfit(times[known], shift[known], 1)))
 
 
-    def pressureAt(t_rel, ht, lat, lon, speed_shift=0.0):
-        """ Compute the dynamic pressure (Pa), with the speed shifted by speed_shift, NaN without the fit. """
+    def motionAt(times, jd, lat, lon):
+        """ Compute the height (m), the speed relative to the ground (m/s) and the dynamic pressure (Pa) of
+            the drag fit at the given times.
+        """
 
-        if speedAt is None:
-            return np.nan
+        hts = drag_fit.heightAtTime(times)
+        speeds = drag_fit.groundVelocityAtLength(drag_fit.lengthAtTime(times))
 
-        rho = getAtmDensity_vect(np.atleast_1d(lat), np.atleast_1d(lon), np.atleast_1d(ht), traj.jdt_ref)
+        return np.array([hts, speeds, dynamicPressure(lat, lon, hts, jd, speeds)])
 
-        return float(rho[0]*(speedAt(t_rel)[0] + speed_shift)**2)
-
-
-    # Note the stations which are not in the main trajectory
-    for meteor in flare_meteors:
-        if (meteor.ecsv_file, 0) not in projected:
-            print("The flares of station {:s} are skipped, as it is not in the main trajectory: " \
-                "{:s}".format(str(meteor.station_id), meteor.ecsv_file))
-
-    # Leave out the points not used in the trajectory at times its motion does not reach
-    for key, flare in list(projected.items()):
-        if (not flare['used']) and (not np.isfinite(flare['ht_time'])):
-            print("The flare of station {:s} at t = {:.2f} s is skipped, as the motion of the main " \
-                "fragment is not known there".format(flare['station_id'], (flare['jd'] - traj.jdt_ref)*86400))
-            del projected[key]
-
-    # Collect the values of the flares in the Monte Carlo runs
-    mc_values = {key: [] for key in projected}
-    if mc_trajs:
-
-        # Uncertainty of the speed of every flare point from the drag fit
-        speed_std = {key: 0.0 for key in projected}
-        if speedAt is not None:
-            stds = speedStdAt(np.array([(flare['jd'] - traj.jdt_ref)*86400 for flare in projected.values()]))
-            speed_std = {key: (float(std) if np.isfinite(std) else 0.0) for key, std in zip(projected, stds)}
-
-        ang_res_std = {str(obs.station_id): obs.ang_res_std for obs in traj.observations}
-        pick_noise = pickNoise(drag_fit) if (drag_fit is not None) else None
-        for mc_traj in mc_trajs:
-
-            # Draw the shift of the speed of the run within the uncertainty of the drag fit
-            speed_draw = np.random.normal(0, 1)
-
-            mc_projected = projectPoints(mc_traj, flare_meteors, input_meteors, drag_fit=drag_fit, \
-                noise_sigma=traj.mc_noise_std, ang_res_std=ang_res_std, pick_noise=pick_noise)
-
-            for key, flare in mc_projected.items():
-                if key in mc_values:
-                    ht, lat, lon = (flare['ht'], flare['lat'], flare['lon']) if flare['used'] \
-                        else (flare['ht_time'], flare['lat_time'], flare['lon_time'])
-                    t_rel = (flare['jd'] - traj.jdt_ref)*86400
-                    speed_shift = speed_draw*speed_std[key]
-                    speed = (float(speedAt(t_rel)[0]) + speed_shift) if (speedAt is not None) else np.nan
-                    mc_values[key].append(((flare['jd'] - projected[key]['jd'])*86400, ht, \
-                        pressureAt(t_rel, ht, lat, lon, speed_shift), speed))
-
-    # Heights of the trajectory in time, to compare flares seen at different times
-    used_obs = [obs for obs in traj.observations if not obs.ignore_station]
-    traj_t = np.concatenate([obs.time_data[obs.ignore_list == 0] for obs in used_obs])
-    traj_ht = np.concatenate([obs.model_ht[obs.ignore_list == 0] for obs in used_obs])
 
     flares = []
-    for key, flare in projected.items():
+    for meteor in flare_meteors:
 
-        flare['t_rel'] = (flare['jd'] - traj.jdt_ref)*86400
-        if not flare['used']:
-            flare['ht'], flare['lat'], flare['lon'] = flare['ht_time'], flare['lat_time'], flare['lon_time']
+        if meteor.ecsv_file not in solved:
+            print("The flares of station {:s} are skipped, as it is not in the main trajectory: " \
+                "{:s}".format(str(meteor.station_id), meteor.ecsv_file))
+            continue
 
-        # Local rate of change of the height, from the points of the trajectory within 0.3 s
-        near = np.abs(traj_t - flare['t_rel']) <= 0.3
-        if np.sum(near) < 3:
-            near = np.ones_like(traj_t, dtype=bool)
-        flare['ht_rate'] = np.polyfit(traj_t[near], traj_ht[near], 1)[0]
-        flare['t_std'] = flare['ht_std'] = flare['t_std_mc'] = flare['ht_std_mc'] = None
+        obs = solved[meteor.ecsv_file]
+        frame_dt = frameDuration(meteor)
 
-        # Speed and dynamic pressure, and how fast they change along the trajectory
-        flare['v'] = flare['p'] = flare['p_std'] = flare['p_std_mc'] = None
-        flare['v_std'] = flare['v_std_mc'] = None
-        if speedAt is not None:
-            flare['v'] = float(speedAt(flare['t_rel'])[0])
-            flare['p'] = pressureAt(flare['t_rel'], flare['ht'], flare['lat'], flare['lon'])
-            p_rate = (pressureAt(flare['t_rel'] + 0.01, flare['ht'] + 0.01*flare['ht_rate'], flare['lat'], \
-                flare['lon']) - pressureAt(flare['t_rel'] - 0.01, flare['ht'] - 0.01*flare['ht_rate'], \
-                flare['lat'], flare['lon']))/0.02
-            v_rate = (speedAt(flare['t_rel'] + 0.01)[0] - speedAt(flare['t_rel'] - 0.01)[0])/0.02
+        # Leave out the points not used in the trajectory at times the drag fit does not reach
+        rows = np.flatnonzero(meteor.flare_data)
+        t_rel = (obs.JD_data[rows] - traj.jdt_ref)*86400
+        used = obs.ignore_list[rows] == 0
+        known = used | np.isfinite(drag_fit.heightAtTime(t_rel))
+        for t in t_rel[~known]:
+            print("The flare of station {:s} at t = {:.2f} s is skipped, as the motion of the main " \
+                "fragment is not known there".format(str(obs.station_id), t))
 
-        # Uncertainties from the Monte Carlo runs
-        if len(mc_values[key]) > 1:
-            values = np.array(mc_values[key])
-            flare['t_std_mc'], flare['ht_std_mc'] = np.std(values[:, :2], axis=0)
+        rows, t_rel, used = rows[known], t_rel[known], used[known]
+        if len(rows) == 0:
+            continue
 
-            # Add the duration of the frame, as a uniform distribution in time and in height
-            frame_std = flare['frame_dt']/np.sqrt(12)
-            flare['t_std'] = np.hypot(flare['t_std_mc'], frame_std)
-            flare['ht_std'] = np.hypot(flare['ht_std_mc'], flare['ht_rate']*frame_std)
+        # Take the points of the solver, and those of the drag fit for the ones not used
+        jd = obs.JD_data[rows]
+        length = drag_fit.lengthAtTime(t_rel)
+        eci = np.where(used[:, None], obs.model_eci[rows], drag_fit.eciAtLength(length))
+        lat, lon, ht = np.array([cartesian2Geo(*point) for point in np.column_stack([jd, eci])]).T
+        v = drag_fit.groundVelocityAtLength(length)
+        p = dynamicPressure(lat, lon, ht, jd, v)
 
-            # The same for the dynamic pressure, from the runs in which it could be computed
-            pressures = values[:, 2][np.isfinite(values[:, 2])]
-            if (flare['p'] is not None) and np.isfinite(flare['p']) and (len(pressures) > 1):
-                flare['p_std_mc'] = np.std(pressures)
-                flare['p_std'] = np.hypot(flare['p_std_mc'], p_rate*frame_std) if np.isfinite(p_rate) \
-                    else flare['p_std_mc']
+        stds = [[None]*len(rows)]*4
+        if len(runs) > 1:
 
-            # The same for the speed
-            speeds = values[:, 3][np.isfinite(values[:, 3])]
-            if (flare['v'] is not None) and np.isfinite(flare['v']) and (len(speeds) > 1):
-                flare['v_std_mc'] = np.std(speeds)
-                flare['v_std'] = np.hypot(flare['v_std_mc'], v_rate*frame_std) if np.isfinite(v_rate) \
-                    else flare['v_std_mc']
+            # Scatter of the times and of the heights in the runs
+            run_obs = [(run_solved[meteor.ecsv_file], shift) for run_solved, shift in runs \
+                if meteor.ecsv_file in run_solved]
+            run_t = np.array([(mc_obs.JD_data[rows] - traj.jdt_ref)*86400 for mc_obs, _ in run_obs])
+            run_ht = np.array([np.where(used, mc_obs.model_ht[rows], drag_fit.heightAtTime(times) \
+                + np.polyval(shift, times)) for (mc_obs, shift), times in zip(run_obs, run_t)])
+            t_std, ht_std = np.std(run_t, axis=0), np.std(run_ht, axis=0)
 
-        # Leave out the speed and the pressure outside the drag fit
-        if (flare['p'] is not None) and (not np.isfinite(flare['p'])):
-            flare['v'] = flare['p'] = flare['v_std'] = flare['v_std_mc'] = None
+            # Change of the height, of the speed and of the pressure during a frame
+            frame_change = np.abs(motionAt(t_rel + frame_dt/2, jd, lat, lon) \
+                - motionAt(t_rel - frame_dt/2, jd, lat, lon))
 
-        flares.append(flare)
+            # Add the noise of the picks along the path, which the runs do not have, to the heights
+            own_noise, drift = stationNoise(noise, str(obs.station_id))
+            path_noise = traj.mc_noise_std*np.hypot(max(own_noise, obs.ang_res_std), drift) \
+                *lengthPerRadian(traj, obs)[rows]
+            descent = frame_change[0]/frame_dt
+            ht_std = np.hypot(ht_std, used*path_noise*descent/drag_fit.velocityAtTime(t_rel))
+
+            # Move the pressure by the errors of the height and of the speed
+            v_std = drag_fit.motionStdAtTime(t_rel)[0]
+            p_std = np.hypot(dynamicPressure(lat, lon, ht + ht_std, jd, v) - p, \
+                dynamicPressure(lat, lon, ht, jd, v + v_std) - p)
+
+            # Add the frame, in which the flare was at any time
+            stds = [np.hypot(std, change/np.sqrt(12)) for std, change in zip((t_std, ht_std, v_std, p_std), \
+                (frame_dt,) + tuple(frame_change))]
+
+        for i, row in enumerate(rows):
+            flares.append({'station_id': str(obs.station_id), 'ecsv_file': meteor.ecsv_file, \
+                'row': int(row), 'used': bool(used[i]), 'jd': jd[i], 't_rel': t_rel[i], \
+                'frame_dt': frame_dt, 'ht': ht[i], 'lat': lat[i], 'lon': lon[i], 'v': v[i], 'p': p[i], \
+                't_std': stds[0][i], 'ht_std': stds[1][i], 'v_std': stds[2][i], 'p_std': stds[3][i]})
+
+    joinFlares(flares)
 
     return sorted(flares, key=lambda flare: flare['jd'])
 
 
 
-def timeReferenceStations(traj, mc_trajs=None):
-    """ Find the stations whose time offsets a solution does not estimate, to whose clocks the times of all
-        stations refer. That is the reference station, or the stations with fixed time offsets.
+def timeReferenceStr(traj):
+    """ Say which clock the times of a trajectory refer to. That is the one of the station whose time offset
+        is zero, or those of the stations with fixed time offsets.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory.
 
-    Keyword arguments:
-        mc_trajs: [list] Its Monte Carlo runs, which estimate the time offsets even if the solution does not,
-            and give the uncertainties of the times. None by default.
-
     Return:
-        [list] Station IDs, empty if the time offsets were not estimated.
+        [str] The sentence.
     """
 
-    # Take the timing of the Monte Carlo runs, if any
-    timing_traj = mc_trajs[0] if mc_trajs else traj
-    stations_time_dict = getattr(timing_traj, 'stations_time_dict', None)
-    if (not timing_traj.estimate_timing_vel) or (not stations_time_dict):
-        return []
+    if not traj.estimate_timing_vel:
+        return "Times from the clock of each station, as the time offsets were not estimated.\n"
 
-    return [str(station_id) for station_id, status in stations_time_dict.items() \
-        if not isinstance(status, bool)]
+    used = {str(obs.station_id): offset for obs, offset in zip(traj.observations, traj.time_diffs_final) \
+        if not obs.ignore_station}
 
+    fixed = [station_id for station_id in used if station_id in traj.fixed_time_offsets]
+    if fixed:
+        return "Times from the clocks of the stations with fixed time offsets: {:s}.\n".format( \
+            ", ".join(fixed))
 
-
-def timeReferenceStr(ref_stations):
-    """ Say which clocks the times of a report refer to.
-
-    Arguments:
-        ref_stations: [list] Stations whose clocks the times refer to, from timeReferenceStations(), or None.
-
-    Return:
-        [str] The sentence, empty if ref_stations is None.
-    """
-
-    if ref_stations is None:
-        return ""
-
-    if len(ref_stations) == 1:
-        return "Times relative to the clock of the reference station {:s}, whose time offset is not\n" \
-            "estimated: their absolute accuracy depends on how well it was synchronised (e.g. NTP, GPS).\n" \
-            .format(ref_stations[0])
-
-    if ref_stations:
-        return "Times relative to the clocks of the stations with fixed time offsets, {:s}: their\n" \
-            "absolute accuracy depends on how well those clocks were synchronised (e.g. NTP, GPS).\n" \
-            .format(", ".join(ref_stations))
-
-    return "The time offsets of the stations were not estimated: times from the clock of each station.\n"
+    # Take the smallest offset, as that of the reference is not exactly zero if the solver changed it when it
+    #   rejected picks
+    return "Times from the clock of station {:s}, the reference of the time offsets.\n".format( \
+        min(used, key=lambda station_id: abs(used[station_id])))
 
 
 
-def flareReport(flares, match_window=1.0, ref_stations=None):
-    """ Report the flare points from flareHeights(), the flares of every station, and how the flares of
-        different stations compare. The flares of a station are its flare points in consecutive rows of its
-        file, or at most 1.5 frames apart if the rows are not known.
+def flareReport(flares, clock_str=""):
+    """ Report the flares of the meteor and their points.
 
     Arguments:
         flares: [list] Flare points from flareHeights().
 
     Keyword arguments:
-        match_window: [float] Largest time between the flares of two stations compared (s). 1 by default.
-        ref_stations: [list] Stations whose clocks the times refer to, from timeReferenceStations(). The
-            comparison of two stations not both among them adds FRAGMENT_TIME_ERROR to the uncertainty
-            of their times. None by default, to leave both out.
+        clock_str: [str] The clock the times refer to, from timeReferenceStr(). Empty by default.
 
     Return:
         [str] The report.
     """
 
-    def valueStr(value, std, fmt):
-        """ Format a value with its uncertainty, if known. """
-
-        return (fmt + " +/- " + fmt).format(value, std) if (std is not None) else fmt.format(value)
+    columns = "{:19s}  {:17s}  {:16s}  {:18s}"
+    header = columns.format("t (s)", "Ht (km)", "v (km/s)", "p (kPa)")
 
 
-    def timeStr(jd):
-        """ Format the time of a Julian date. """
+    def valuesStr(flare):
+        """ Format the time, the height, the speed and the dynamic pressure of a flare point. """
 
-        return jd2Date(jd, dt_obj=True).strftime("%H:%M:%S.%f")[:-3]
+        values = []
+        for name, std_name, scale, fmt in (('t_rel', 't_std', 1, "{:.4f}"), ('ht', 'ht_std', 1000, \
+            "{:.3f}"), ('v', 'v_std', 1000, "{:.3f}"), ('p', 'p_std', 1000, "{:.1f}")):
 
+            value_str = fmt.format(flare[name]/scale)
+            if flare[std_name] is not None:
+                value_str += " +/- " + fmt.format(flare[std_name]/scale)
 
-    def motionStr(flare):
-        """ Format the speed and the dynamic pressure of a flare point, if known. """
+            values.append(value_str)
 
-        if flare.get('p') is None:
-            return ""
-
-        return ", v = {:s} km/s, p = {:s} kPa".format(speedStr(flare), pressureStr(flare))
-
-
-    def speedStr(flare):
-        """ Format the speed of a flare point in km/s, empty if not known. """
-
-        if flare.get('v') is None:
-            return ""
-
-        return valueStr(flare['v']/1000, None if flare.get('v_std') is None else flare['v_std']/1000, \
-            "{:.3f}")
+        return columns.format(*values)
 
 
-    def pressureStr(flare):
-        """ Format the dynamic pressure of a flare point in kPa, empty if not known. """
+    flares = sorted(flares, key=lambda flare: (flare['number'], flare['jd']))
 
-        if flare.get('p') is None:
-            return ""
-
-        return valueStr(flare['p']/1000, None if flare.get('p_std') is None else flare['p_std']/1000, \
-            "{:.1f}")
-
-
-    def sameFlare(prev, flare):
-        """ Check whether a flare point is in the row after the previous flare point of its file, or without
-            the rows, at most 1.5 frames after it.
-        """
-
-        if (prev.get('row') is None) or (flare.get('row') is None):
-            return (flare['jd'] - prev['jd'])*86400 <= 1.5*flare['frame_dt']
-
-        return (flare.get('ecsv_file') == prev.get('ecsv_file')) and (flare['row'] == prev['row'] + 1)
-
-
-    # Flares of every station, from the flare points of each of its files in consecutive rows
-    events = []
-    for station_id in sorted(set(flare['station_id'] for flare in flares)):
-
-        station_flares = [flare for flare in flares if flare['station_id'] == station_id]
-
-        station_events = []
-        for ecsv_file in list(dict.fromkeys(flare.get('ecsv_file') for flare in station_flares)):
-
-            file_events = []
-            for flare in [flare for flare in station_flares if flare.get('ecsv_file') == ecsv_file]:
-                if file_events and sameFlare(file_events[-1][-1], flare):
-                    file_events[-1].append(flare)
-                else:
-                    file_events.append([flare])
-
-            station_events += file_events
-
-        events += sorted(station_events, key=lambda event: event[0]['jd'])
-
-    uncertain = any(flare['ht_std'] is not None for flare in flares)
-
-    # Explain the report
     out_str = "\n"
     out_str += "Flares\n"
     out_str += "------\n"
-    out_str += "Points flagged as flares, used in the trajectory or not, at the times of their frames\n"
-    out_str += "corrected by the time offsets of their stations. Heights above sea level. A point used in\n"
-    out_str += "the trajectory is projected on it. A point not used (trajectory_use = False) is only a\n"
-    out_str += "time, as where it was clicked is not a measurement (e.g. a saturated flare in which the\n"
-    out_str += "meteor cannot be seen): it takes the height of the trajectory at that time.\n"
-    out_str += "The flares of a station are its flare points in consecutive rows of its file: a point not\n"
-    out_str += "flagged as a flare between two flagged ones separates two flares.\n"
-    out_str += timeReferenceStr(ref_stations)
-    if uncertain:
-        out_str += "Uncertainties (1 sigma) from projecting them on the Monte Carlo runs, with the noise of\n"
-        out_str += "the picks along the path, and from the duration of the frame the flare was seen in, at\n"
-        out_str += "any time within it (in time, and in height as the meteor descends during the frame).\n"
+    out_str += "Heights above sea level, speeds relative to the ground, and dynamic pressures rho*v^2 with\n"
+    out_str += "the NRLMSISE air density. "
+    if flares[0]['t_std'] is None:
+        out_str += "Without the Monte Carlo runs they have no uncertainties.\n"
     else:
-        out_str += "Without the Monte Carlo runs the times and heights have no uncertainties.\n"
-    if any(flare.get('p') is not None for flare in flares):
-        out_str += "Speeds v relative to the ground from a drag fit of the trajectory (wmpl.Utils.DragFit),\n"
-        out_str += "and dynamic pressures p = rho*v^2 with the NRLMSISE air density, whose own error is not\n"
-        out_str += "included.\n"
-        if uncertain:
-            out_str += "The uncertainty of the speed from the noise of the points, from the covariance\n"
-            out_str += "of the drag fit, is drawn in every Monte Carlo run. The bias of the fit where the\n"
-            out_str += "meteor fragments is not included.\n"
+        out_str += "The uncertainties (1 sigma) include the duration of a frame.\n"
+    out_str += clock_str
     out_str += "\n"
 
-    # List the flares of every station
-    out_str += "Flares of every station (t from the reference time of the trajectory):\n"
-    for i, event in enumerate(events):
-        used = sum(flare['used'] for flare in event)
-        out_str += "{:2d}  {:12s} {:s}-{:s} UTC, {:d} point(s), {:s} used in the trajectory\n".format(i + 1, \
-            event[0]['station_id'], timeStr(event[0]['jd']), timeStr(event[-1]['jd']), len(event), \
-            "all" if used == len(event) else ("none" if used == 0 else "{:d}".format(used)))
-        out_str += "      Begin: t = {:s} s, ht = {:s} km{:s}\n".format(valueStr(event[0]['t_rel'], \
-            event[0]['t_std'], "{:.4f}"), valueStr(event[0]['ht']/1000, \
-            None if event[0]['ht_std'] is None else event[0]['ht_std']/1000, "{:.3f}"), motionStr(event[0]))
-        if len(event) > 1:
-            out_str += "      End:   t = {:s} s, ht = {:s} km{:s}\n".format(valueStr(event[-1]['t_rel'], \
-                event[-1]['t_std'], "{:.4f}"), valueStr(event[-1]['ht']/1000, \
-                None if event[-1]['ht_std'] is None else event[-1]['ht_std']/1000, "{:.3f}"), \
-                motionStr(event[-1]))
+    # List the flares of the meteor with the values of their first points in time
+    out_str += "Flares joined by their times between the stations, at their first points:\n"
+    out_str += " #  {:s}  Stations\n".format(header)
+    for number in range(1, flares[-1]['number'] + 1):
 
+        points = [flare for flare in flares if flare['number'] == number]
+        out_str += "{:2d}  {:s}  {:s}\n".format(number, valuesStr(points[0]), \
+            ", ".join(sorted(set(flare['station_id'] for flare in points))))
+
+    # List their points
     out_str += "\n"
-
-    # Give the speed and the dynamic pressure of every point, if any is known
-    motion = any(flare.get('p') is not None for flare in flares)
-
-    # List the flare points
-    out_str += "Flare points:\n"
-    out_str += "Flare  Station       Time (UTC)      t (s)                  Ht (km)               " \
-        + ("{:18s}  {:20s}  ".format("v (km/s)", "p (kPa)") if motion else "") + "Used\n"
-    for i, event in enumerate(events):
-        for flare in event:
-            motion_str = "{:18s}  {:20s}  ".format(speedStr(flare), pressureStr(flare)) if motion else ""
-            out_str += "{:5d}  {:12s}  {:s}    {:21s}  {:20s}  {:s}{:s}\n".format(i + 1, \
-                flare['station_id'], timeStr(flare['jd']), \
-                valueStr(flare['t_rel'], flare['t_std'], "{:.4f}"), \
-                valueStr(flare['ht']/1000, None if flare['ht_std'] is None else flare['ht_std']/1000, \
-                "{:.3f}"), motion_str, "yes" if flare['used'] else "no")
-
-    # Compare the flares of different stations, which need not be the same
-    stations = sorted(set(event[0]['station_id'] for event in events))
-    if len(stations) > 1:
-
-        def compare(a, b):
-            """ Compute the time between two flares (0 if their times overlap), and the difference of their
-                heights at the same time, between their closest points in time, which are also returned.
-            """
-
-            gap = max(0.0, b[0]['t_rel'] - a[-1]['t_rel'], a[0]['t_rel'] - b[-1]['t_rel'])
-            pa, pb = min(((fa, fb) for fa in a for fb in b), \
-                key=lambda x: abs(x[1]['t_rel'] - x[0]['t_rel']))
-
-            # Height of b at the time of a, along the trajectory
-            dht = pb['ht'] - pa['ht'] - pa['ht_rate']*(pb['t_rel'] - pa['t_rel'])
-
-            return gap, dht, pa, pb
-
-
-        def pairTest(a, b):
-            """ Compare two flares of different stations as compare() does, and weigh the time between them
-                and the difference of their heights against their uncertainties. Return also both in sigma,
-                and whether they are consistent at 3 sigma, None without the uncertainties.
-            """
-
-            gap, dht, pa, pb = compare(a, b)
-            if (pa['t_std'] is None) or (pb['t_std'] is None):
-                return gap, dht, None, None, None
-
-            # Add the real error of the estimated time offsets, unless both stations are references
-            offset_error = 0.0
-            if ref_stations and not ((pa['station_id'] in ref_stations) \
-                and (pb['station_id'] in ref_stations)):
-                offset_error = FRAGMENT_TIME_ERROR
-
-            # Uncertainties of the time between them, and of the heights at the same time without the frames
-            t_sig = np.sqrt(pa['t_std']**2 + pb['t_std']**2 + offset_error**2)
-            ht_sig = np.sqrt(pa['ht_std_mc']**2 + pb['ht_std_mc']**2 \
-                + (pa['ht_rate']**2)*(pa['t_std_mc']**2 + pb['t_std_mc']**2 + offset_error**2))
-
-            # Take a frame of the slower camera off the time between the flares
-            t_dist = max(gap - max(pa['frame_dt'], pb['frame_dt']), 0.0)
-
-            consistent = (t_dist <= 3*t_sig) and (abs(dht) <= 3*ht_sig)
-
-            return gap, dht, t_dist/t_sig, abs(dht)/ht_sig, consistent
-
-
-        out_str += "\n"
-        out_str += "Flares of different stations compared, each one with the closest one in time of every " \
-            "other\n"
-        out_str += "station: the time between them (none if their times overlap; the time uncertainty " \
-            "includes a\n"
-        out_str += "frame of each camera) and the difference of their heights at the same time. Between\n"
-        out_str += "points not used in the trajectory, whose heights are those of the trajectory, only the\n"
-        out_str += "times count. Two cameras can mark the same flare a frame apart, e.g. as it lasts longer\n"
-        out_str += "than a frame, so one frame of the slower camera is taken off the time between them\n"
-        out_str += "before it is weighed against its uncertainty.\n"
-        if ref_stations and any(station_id not in ref_stations for station_id in stations):
-            out_str += "The uncertainty of the time between two stations also includes the real error of\n"
-            out_str += "the time offsets the solver estimated, {:.0f} ms, measured in simulations, far\n" \
-                .format(1000*FRAGMENT_TIME_ERROR)
-            out_str += "above the uncertainty of their fit.\n"
-
-        # Compare every flare with the closest flare of every other station
-        compared = set()
-        for i, event in enumerate(events):
-            for station_id in stations:
-
-                if station_id == event[0]['station_id']:
-                    continue
-
-                others = [j for j, other in enumerate(events) if other[0]['station_id'] == station_id]
-                j = min(others, key=lambda j: (compare(event, events[j])[0], \
-                    abs(compare(event, events[j])[3]['t_rel'] - compare(event, events[j])[2]['t_rel'])))
-                gap, dht, pa, pb = compare(event, events[j])
-
-                if gap > match_window:
-                    out_str += "{:2d} {:s}: no flare of {:s} within {:.1f} s\n".format(i + 1, \
-                        event[0]['station_id'], station_id, match_window)
-                    continue
-
-                # Compare every two flares once
-                if (min(i, j), max(i, j)) in compared:
-                    continue
-                compared.add((min(i, j), max(i, j)))
-
-                line = "{:2d} {:s} - {:2d} {:s}: {:s}, heights {:+.3f} km apart".format(i + 1, \
-                    event[0]['station_id'], j + 1, station_id, \
-                    "times overlap" if gap == 0 else "{:.3f} s apart".format(gap), dht/1000)
-
-                _, _, t_sigma, ht_sigma, consistent = pairTest(event, events[j])
-                if consistent is not None:
-                    line += " ({:.1f} and {:.1f} sigma): {:s}".format(t_sigma, ht_sigma, \
-                        "consistent" if consistent else "NOT consistent, different flares?")
-
-                out_str += line + "\n"
-
-        out_str += eventFlaresStr(events, pairTest, valueStr, speedStr, pressureStr)
-
-    return out_str
-
-
-
-def joinFlares(events, consistent):
-    """ Join the flares of different stations taken as the same flare of the event. Two flares are linked if
-        each one is the only consistent flare of its station for the other. A flare consistent with several
-        flares of a station, and the flares of a group with two flares of one station, are ambiguous.
-
-    Arguments:
-        events: [list] Flares of the stations, each a list of flare points with their station_id.
-        consistent: [function] consistent(i, j) says whether the flares i and j of two stations are
-            consistent.
-
-    Return:
-        (groups, ambiguous):
-            - groups: [list] Flares of the event, each a list of the indices of its flares in events, sorted
-                by the time of their first point.
-            - ambiguous: [dict] For the index of every ambiguous flare, the indices of the flares it could be.
-    """
-
-    stations = [event[0]['station_id'] for event in events]
-
-    # The consistent flares of every flare in every other station
-    matches = {}
-    for i in range(len(events)):
-        for j in range(len(events)):
-            if (stations[i] != stations[j]) and consistent(i, j):
-                matches.setdefault((i, stations[j]), []).append(j)
-
-    # Link the flares which are the only consistent flare of each other in their stations
-    parent = list(range(len(events)))
-
-
-    def root(i):
-        """ Find the root of the group of a flare. """
-
-        while parent[i] != i:
-            i = parent[i]
-
-        return i
-
-
-    ambiguous = {}
-    for (i, station_id), others in matches.items():
-
-        # A flare and the flares it could be are all ambiguous
-        if len(others) > 1:
-            ambiguous.setdefault(i, set()).update(others)
-            for j in others:
-                ambiguous.setdefault(j, set()).add(i)
-            continue
-
-        j = others[0]
-        if matches.get((j, stations[i])) == [i]:
-            parent[root(i)] = root(j)
-
-    groups = {}
-    for i in range(len(events)):
-        groups.setdefault(root(i), []).append(i)
-
-    # Leave alone the flares of a group with two flares of one station
-    joined = []
-    for group in groups.values():
-
-        group_stations = [stations[i] for i in group]
-        if len(set(group_stations)) < len(group_stations):
-            for i in group:
-                ambiguous.setdefault(i, set()).update(j for j in group if j != i)
-                joined.append([i])
-
-        else:
-            joined.append(sorted(group, key=lambda i: events[i][0]['jd']))
-
-    joined = sorted(joined, key=lambda group: min(events[i][0]['jd'] for i in group))
-
-    return joined, {i: sorted(others) for i, others in ambiguous.items()}
-
-
-
-def eventFlaresStr(events, pairTest, valueStr, speedStr, pressureStr):
-    """ Report the flares of the event proposed by joinFlares() from the comparison of the flares of different
-        stations, with the values of the first point of each one in time among its stations.
-
-    Arguments:
-        events: [list] Flares of the stations, each a list of flare points.
-        pairTest: [function] Comparison of two flares of different stations in flareReport().
-        valueStr: [function] Formats a value with its uncertainty.
-        speedStr: [function] Formats the speed of a flare point.
-        pressureStr: [function] Formats the dynamic pressure of a flare point.
-
-    Return:
-        [str] The report, which says that the flares are not joined without the uncertainties.
-    """
-
-    out_str = "\n"
-
-    tests = {(i, j): pairTest(events[i], events[j]) for i in range(len(events)) for j in range(len(events)) \
-        if events[i][0]['station_id'] != events[j][0]['station_id']}
-    if any(test[4] is None for test in tests.values()):
-        out_str += "Without the Monte Carlo runs the flares of different stations are not joined.\n"
-        return out_str
-
-    groups, ambiguous = joinFlares(events, lambda i, j: tests[(i, j)][4])
-
-
-    def onePointApart(indices):
-        """ Find the pairs of the given flares of one file with a single point not flagged between them. """
-
-        pairs = []
-        for a in indices:
-            for b in indices:
-                last, first = events[a][-1], events[b][0]
-                if (last.get('row') is not None) and (first.get('row') is not None) \
-                    and (last.get('ecsv_file') == first.get('ecsv_file')) \
-                    and (first['row'] - last['row'] == 2):
-                    pairs.append((a, b))
-
-        return pairs
-
-
-    motion = any(flare.get('p') is not None for event in events for flare in event)
-
-    out_str += "Flares of the event, proposed from the comparison above: two flares of different stations\n"
-    out_str += "are taken as the same flare when they are consistent and each one is the only consistent\n"
-    out_str += "flare of its station for the other. A flare consistent with two or more flares of another\n"
-    out_str += "station is left alone as ambiguous, and so are the flares of a group that would hold two\n"
-    out_str += "flares of one station. The values are those of the first point of the flare in time among\n"
-    out_str += "its stations, the earliest any camera saw it.\n"
-    out_str += " #  t (s)                  Ht (km)               " \
-        + ("{:18s}  {:s}".format("v (km/s)", "p (kPa)") if motion else "") + "\n"
-
-    for k, group in enumerate(groups):
-
-        # Take the first point in time among the stations (see Docs/Trajectory.md)
-        first = min((events[i][0] for i in group), key=lambda flare: flare['jd'])
-        ht_std = None if first['ht_std'] is None else first['ht_std']/1000
-        motion_str = "{:18s}  {:s}".format(speedStr(first), pressureStr(first)) if motion else ""
-        out_str += "{:2d}  {:21s}  {:20s}  {:s}".format(k + 1, valueStr(first['t_rel'], first['t_std'], \
-            "{:.4f}"), valueStr(first['ht']/1000, ht_std, "{:.3f}"), motion_str).rstrip() + "\n"
-
-        names = ["{:d} {:s}".format(i + 1, events[i][0]['station_id']) for i in group]
-
-        # Flares seen by one station, alone or ambiguous
-        if len(group) == 1:
-            i = group[0]
-            line = "      Flare {:s} only".format(names[0])
-            if i in ambiguous:
-                line += ", ambiguous: it could be flare(s) {:s}".format(", ".join(["{:d} {:s}".format(j + 1, \
-                    events[j][0]['station_id']) for j in ambiguous[i]]))
-            out_str += line + "\n"
-
-            # Two of the flares it could be may be one flare split by a frame left unflagged
-            for a, b in onePointApart(ambiguous.get(i, [])):
-                out_str += ("      Flares {:d} and {:d} of {:s} are one point apart: if they are one " \
-                    + "flare, flag the point between them\n").format(a + 1, b + 1, events[a][0]['station_id'])
-
-            continue
-
-        # Compare the beginnings of the flare at its stations
-        begins = [events[i][0]['t_rel'] for i in group]
-        frame_dt = max(events[i][0]['frame_dt'] for i in group)
-        t_sigma = max(tests[(i, j)][2] for i in group for j in group if tests.get((i, j)) is not None)
-        line = "      Flares {:s}: beginnings {:.1f} frames apart, up to {:.1f} sigma in time".format( \
-            ", ".join(names), (max(begins) - min(begins))/frame_dt, t_sigma)
-
-        # How far apart the pressures at the beginnings are
-        pressures = [events[i][0]['p'] for i in group if events[i][0].get('p') is not None]
-        if len(pressures) > 1:
-            line += ", pressures {:.0f} % apart".format(100*(max(pressures) - min(pressures))/min(pressures))
-
-        out_str += line + "\n"
+    out_str += "Points (one not used in the trajectory is where the meteor was at its time):\n"
+    out_str += " #  {:12s}  {:12s}  {:s}  Used\n".format("Station", "Time (UTC)", header)
+    for flare in flares:
+        out_str += "{:2d}  {:12s}  {:s}  {:s}  {:s}\n".format(flare['number'], flare['station_id'], \
+            jd2Date(flare['jd'], dt_obj=True).strftime("%H:%M:%S.%f")[:-3], valuesStr(flare), \
+            "yes" if flare['used'] else "no")
 
     return out_str
 
@@ -970,13 +337,12 @@ def processFlares(traj, ecsv_paths, save_kml=False, kml_measured=False):
 
     # Use the solution with the original picks, which the saved report describes
     traj_orig = originalPicksTrajectory(traj)
-    mc_trajs = monteCarloRuns(traj)
 
-    flares = flareHeights(traj_orig, ecsv_paths, mc_trajs=mc_trajs)
+    flares = flareHeights(traj_orig, ecsv_paths, mc_trajs=monteCarloRuns(traj))
     if not flares:
         return []
 
-    addToReport(traj, flareReport(flares, ref_stations=timeReferenceStations(traj_orig, mc_trajs=mc_trajs)))
+    addToReport(traj, flareReport(flares, clock_str=timeReferenceStr(traj_orig)))
 
     # Keep the flares in the saved solution
     traj_orig = saveWithOriginalPicks(traj, flares=flares)

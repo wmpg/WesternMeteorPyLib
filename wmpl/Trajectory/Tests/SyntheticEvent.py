@@ -303,7 +303,8 @@ def flaggedEvent(dir_path, flares, step=1, unpicked=(), frame_numbers=True):
 
 
 def monteCarloRuns(traj, n=6):
-    """ Make copies of a solution with a slightly different path, standing in for its Monte Carlo runs.
+    """ Make copies of a solution with a slightly different path and its points on it, standing in for its
+        Monte Carlo runs.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory.
@@ -321,33 +322,33 @@ def monteCarloRuns(traj, n=6):
     for _ in range(n):
 
         run = copy.copy(traj)
+        run.observations = copy.deepcopy(traj.observations)
         run.state_vect_mini = traj.state_vect_mini + rng.normal(0, 20.0, 3)
+        run.calcECIEqAltAz(run.state_vect_mini, run.radiant_eci_mini, run.observations)
+        run.calcLLA(run.state_vect_mini, run.radiant_eci_mini, run.observations)
         runs.append(run)
 
     return runs
 
 
 
-def flarePoint(station_id, t, frame_dt=0.04, row=None, ecsv_file=None):
-    """ Make a flare point of a meteor descending at 10 km/s, with uncertainties as from flareHeights().
+def flarePoint(station_id, frame, frame_dt=0.04, late=0.0):
+    """ Make a flare point of a meteor descending at 10 km/s, as from flareHeights() with Monte Carlo runs.
 
     Arguments:
         station_id: [str] Station ID.
-        t: [float] Time from the reference time (s).
+        frame: [int] Frame of the point, which is also its row, as every frame is picked.
 
     Keyword arguments:
-        frame_dt: [float] Duration of the frame of the camera (s). 0.04 by default.
-        row: [int] Position of the point among the points of the main fragment in its file. None by default,
-            if it is not known.
-        ecsv_file: [str] File of the point. None by default, for one file per station.
+        frame_dt: [float] Duration of a frame of the camera (s). 0.04 by default.
+        late: [float] Time of the first frame (s). 0 by default.
 
     Return:
         [dict] The flare point.
     """
 
-    frame_std = frame_dt/np.sqrt(12)
+    t = frame*frame_dt + late
 
-    return {'station_id': station_id, 'jd': 2461070.9 + t/86400, 't_rel': t, 'ht': 90000.0 - 10000.0*t, \
-        'used': True, 'frame_dt': frame_dt, 'ht_rate': -10000.0, 't_std_mc': 0.0005, 'ht_std_mc': 50.0, \
-        't_std': np.hypot(0.0005, frame_std), 'ht_std': np.hypot(50.0, 10000.0*frame_std), 'row': row, \
-        'ecsv_file': (station_id + '.ecsv') if (ecsv_file is None) else ecsv_file}
+    return {'station_id': station_id, 'ecsv_file': station_id + '.ecsv', 'row': frame, 'used': True, \
+        'jd': 2461070.9 + t/86400, 't_rel': t, 'frame_dt': frame_dt, 'ht': 90000.0 - 10000.0*t, \
+        'v': 15000.0, 'p': 50000.0, 't_std': 0.0115, 'ht_std': 115.0, 'v_std': 30.0, 'p_std': 900.0}

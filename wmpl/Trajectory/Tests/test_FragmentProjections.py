@@ -15,18 +15,24 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from wmpl.Trajectory.FragmentProjections import poorFragmentTrajectories, processProjections, \
-    unsolvedFragmentReport, unsolvedFragments
-from wmpl.Trajectory.FragmentTrajectories import mainDragFit
+from wmpl.Formats.ECSV import loadECSVs
+from wmpl.Trajectory.FragmentProjections import fragmentSights, poorFragmentTrajectories, \
+    processProjections, unsolvedFragmentReport, unsolvedFragments
+from wmpl.Trajectory.FragmentTrajectories import mainFlight
 from wmpl.Trajectory.Tests.SyntheticEvent import DIRECTION, FPS, FRAGMENT_START, N_FRAMES, SPEED, \
     mainPoint, monteCarloRuns, onPath, solveMain, solveMainWithRuns, station, writeEvent
 from wmpl.Utils.FragmentFlight import FRAGMENT_TIME_ERROR
+from wmpl.Utils.Math import vectNorm
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import ecef2LatLonAlt
 
 
 # Frame in the middle of the additional fragment
 MIDDLE = (FRAGMENT_START + N_FRAMES)//2
+
+# Noise of the picks, the one of every point and their drift along the path (rad), and correlation time of the
+#   drift (s)
+PICK_NOISE = ({'XX0001': (5e-5, 1e-4)}, 0.4)
 
 
 
@@ -82,7 +88,7 @@ def projectOffset(dir_path, offset, **kwargs):
     paths = writeEvent(dir_path, {'XX0001': {1: offset}}, **kwargs)
     traj = solveMain(paths, dir_path)
 
-    return traj, unsolvedFragments(traj, paths, [1], mainDragFit(traj))[0]
+    return traj, unsolvedFragments(mainFlight(traj), paths, [1])[0]
 
 
 
@@ -102,6 +108,25 @@ def testAFragmentOnTheMainPathGetsTheHeightsOfTheMainOne(tmp_path):
     assert np.max(np.abs(frag['off'])) < 5.0
     assert np.max(np.abs(frag['ahead'])) < 20.0
     assert frag['outside'] < 1e-3
+
+
+
+def testAFragmentWhichFollowsTheMainOneOverTheGroundIsOnItsPath(tmp_path):
+    """ Check that a fragment which passes 1 s after the main one over the same places is not seen off the
+        path, nor moving away from it, and gets the heights of those places, although the Earth moved them by
+        almost 300 m in the meantime.
+    """
+
+    late = int(FPS)
+    traj, frag = projectOffset(tmp_path, lambda i: mainPoint(i - late) - mainPoint(i))
+
+    # Heights of the main fragment 1 s earlier
+    obs = [obs for obs in traj.observations if str(obs.station_id) == 'XX0001'][0]
+
+    assert np.max(np.abs(frag['off'])) < 5.0
+    assert abs(frag['off_rate']) < 2.0
+    assert np.max(np.abs(frag['ht'] - obs.model_ht[FRAGMENT_START - late:-late])) < 5.0
+    assert np.allclose(frag['ahead'], -SPEED*late/FPS, rtol=0, atol=20.0)
 
 
 
@@ -175,7 +200,7 @@ def testAFragmentBehindTheMainOneIsReportedBehind(tmp_path):
 
 def testAFragmentSeenAfterTheMainOneIsComparedWithItsDragFit(tmp_path):
     """ Check that how far ahead of the main fragment a fragment is comes from the drag fit of the main one
-        when that one is not seen any more, and is not known without the drag fit.
+        when that one is not seen any more.
     """
 
     paths = writeEvent(tmp_path)
@@ -190,19 +215,12 @@ def testAFragmentSeenAfterTheMainOneIsComparedWithItsDragFit(tmp_path):
 
     traj = solveMain(paths, tmp_path)
 
-    frag = unsolvedFragments(traj, paths, [1], mainDragFit(traj))[0]
+    frag = unsolvedFragments(mainFlight(traj), paths, [1])[0]
     assert abs(frag['outside'] - 10/FPS) < 1e-3
     assert abs(frag['ahead_last']) < 50.0
 
     report = unsolvedFragmentReport([frag], traj)
     assert "seen 0.40 s outside the main one, whose motion there is extrapolated" in report
-
-    # Only the points at the same times are compared without the drag fit
-    frag = unsolvedFragments(traj, paths, [1], None)[0]
-    assert np.all(np.isnan(frag['ahead'][-9:])) and np.all(np.isfinite(frag['ahead'][:-10]))
-    assert abs(frag['ahead_first']) < 20.0
-    assert np.isnan(frag['ahead_last'])
-    assert "not known at its last" in unsolvedFragmentReport([frag], traj)
 
 
 
@@ -217,11 +235,11 @@ def testTheTimeOffsetOfTheStationIsTheOneOfTheMainTrajectory(tmp_path, monkeypat
 
     assert np.max(np.abs(traj.time_diffs_final)) > 0.03
 
-    frag = unsolvedFragments(traj, paths, [1], mainDragFit(traj), mc_trajs=runs)[0]
+    frag = unsolvedFragments(mainFlight(traj), paths, [1], mc_trajs=runs)[0]
 
     assert frag['station_id'] == 'XX0002'
     assert np.max(np.abs(frag['ahead'])) < 30.0
-    assert np.max(frag['std']['t']) < 1e-3
+    assert np.max(frag['std']['t_rel']) < 1e-3
     assert abs(frag['std']['ahead_first'] - FRAGMENT_TIME_ERROR*SPEED) < 20.0
 
 
@@ -234,7 +252,7 @@ def testAFragmentOfTwoStationsWithoutATrajectoryIsProjectedFromEach(tmp_path):
     paths = writeEvent(tmp_path, {'XX0001': {1: onPath}, 'XX0002': {1: onPath}})
     traj = solveMain(paths, tmp_path)
 
-    solutions = unsolvedFragments(traj, paths, [1], mainDragFit(traj))
+    solutions = unsolvedFragments(mainFlight(traj), paths, [1])
 
     assert sorted(frag['station_id'] for frag in solutions) == ['XX0001', 'XX0002']
     assert all(frag['n_stations'] == 2 for frag in solutions)
@@ -248,8 +266,7 @@ def testAFragmentOfTwoStationsWithoutATrajectoryIsProjectedFromEach(tmp_path):
     shutil.copy(paths[0], second)
     paths.append(second)
 
-    traj = solveMain(paths, dir_one)
-    solutions = unsolvedFragments(traj, paths, [1], mainDragFit(traj))
+    solutions = unsolvedFragments(mainFlight(solveMain(paths, dir_one)), paths, [1])
 
     assert len(solutions) == 2
     assert all(frag['n_stations'] == 1 for frag in solutions)
@@ -262,9 +279,8 @@ def testAStationOutOfTheMainTrajectoryIsNotProjected(tmp_path, capsys):
     """
 
     paths = writeEvent(tmp_path, {'XX0004': {1: onPath}})
-    traj = solveMain(paths, tmp_path)
 
-    assert unsolvedFragments(traj, paths, [1], mainDragFit(traj)) == []
+    assert unsolvedFragments(mainFlight(solveMain(paths, tmp_path)), paths, [1]) == []
     assert "Fragment 1 from XX0004 is not projected" in capsys.readouterr().out
 
 
@@ -282,21 +298,20 @@ def testTheReportWithAndWithoutTheMonteCarloRuns(tmp_path):
     paths = writeEvent(tmp_path, {'XX0001': {1: lambda i: (100.0 + noise[i])*across}})
 
     traj = solveMain(paths, tmp_path)
-    drag_fit = mainDragFit(traj)
+    flight = mainFlight(traj)
 
-    report = unsolvedFragmentReport(unsolvedFragments(traj, paths, [1], drag_fit), traj, \
-        ref_stations=['XX0002'])
+    report = unsolvedFragmentReport(unsolvedFragments(flight, paths, [1]), traj, clock_str="From a clock.\n")
 
     assert "Additional fragments projected on the main trajectory" in report
     assert "Fragment 1, from XX0001 (seen from one station)" in report
     assert "which one station cannot test" in report
-    assert "reference station XX0002" in report
+    assert "From a clock." in report
     assert "Without the Monte Carlo runs" in report
     assert "+/-" not in report
     assert "extrapolated" not in report
 
     why = {1: "its stations converge by only 2.0 deg"}
-    solutions = unsolvedFragments(traj, paths, [1], drag_fit, mc_trajs=monteCarloRuns(traj), why=why)
+    solutions = unsolvedFragments(flight, paths, [1], mc_trajs=monteCarloRuns(traj), why=why)
 
     assert np.all(solutions[0]['std']['ht'] > 0)
     assert solutions[0]['std']['off_last'] > 0
@@ -310,6 +325,46 @@ def testTheReportWithAndWithoutTheMonteCarloRuns(tmp_path):
 
 
 
+def testTheNoiseOfThePicksMovesThePointsAlongThePath(tmp_path):
+    """ Check that points projected with the noise of the picks of their station scatter along the path as
+        much as they should, and that their drift moves those which are close in time together.
+    """
+
+    paths = writeEvent(tmp_path)
+    traj = solveMain(paths, tmp_path)
+    flight = mainFlight(traj)
+
+    _, input_meteors = loadECSVs(paths, no_prepare=True)
+    _, (meteor, ) = loadECSVs(paths, no_prepare=True, fragment=1)
+
+
+    def project(**kwargs):
+        """ Project the fragment on the path, with the noise in the keyword arguments. """
+
+        _, jd, stat, los = fragmentSights(traj, meteor, input_meteors, **kwargs)
+
+        return flight.projectPoints((jd - traj.jdt_ref)*86400, stat, los)
+
+
+    np.random.seed(1)
+    lengths = np.array([project(noise_sigma=2.0, los_noise=1e-6, pick_noise=PICK_NOISE)['path'] \
+        for _ in range(150)])
+
+    # Compute the noise along the path at the distance of every point
+    exact = project()
+    own_noise, drift = PICK_NOISE[0]['XX0001']
+    expected = 2.0*np.hypot(own_noise, drift)*exact['dist']*np.hypot(1.0, exact['cot_angle'])
+
+    assert np.isclose(np.mean(np.std(lengths, axis=0)/expected), 1.0, atol=0.15)
+
+    # Points one frame and 1 s apart
+    corr = np.corrcoef(lengths.T)
+    for step in (1, int(FPS)):
+        expected_corr = drift**2/(own_noise**2 + drift**2)*np.exp(-step/FPS/PICK_NOISE[1])
+        assert np.isclose(np.mean(np.diag(corr, step)), expected_corr, atol=0.15)
+
+
+
 def testTheNoiseOfThePicksIsInTheUncertaintiesAlongThePath(tmp_path, monkeypatch):
     """ Check that the noise of the picks of the main fragment along the path, and their drift, widen the
         uncertainties of the heights and of how far ahead of it a fragment is, which the scatter of its points
@@ -318,7 +373,7 @@ def testTheNoiseOfThePicksIsInTheUncertaintiesAlongThePath(tmp_path, monkeypatch
 
     paths = writeEvent(tmp_path)
     traj = solveMain(paths, tmp_path)
-    drag_fit = mainDragFit(traj)
+    flight = mainFlight(traj)
 
     # Take the solution itself as all of the runs, so that only the noise of the picks is left
     stds = []
@@ -326,11 +381,11 @@ def testTheNoiseOfThePicksIsInTheUncertaintiesAlongThePath(tmp_path, monkeypatch
         monkeypatch.setattr('wmpl.Trajectory.FragmentProjections.pickNoise', \
             lambda drag_fit, noise=noise: ({'XX0001': noise}, 0.4))
         np.random.seed(1)
-        frag = unsolvedFragments(traj, paths, [1], drag_fit, mc_trajs=[traj]*60)[0]
+        frag = unsolvedFragments(flight, paths, [1], mc_trajs=[traj]*60)[0]
         stds.append(frag['std'])
 
     # Length along the path of the drift at the last point, a part of which the fit at the end averages out
-    dist = np.linalg.norm(frag['eci'][-1] - frag['stat'][-1])
+    dist = np.linalg.norm(mainPoint(N_FRAMES - 1) - station('XX0001'))
     drift_len = 2e-4*dist*np.hypot(1.0, frag['ahead_per_m'][-1])
     drift_std = np.sqrt(stds[1]['ahead_last']**2 - stds[0]['ahead_last']**2)
 
@@ -355,8 +410,8 @@ def testPoorFragmentTrajectoriesAreFound():
             ignore_list=np.zeros(20, dtype=int))
 
         return SimpleNamespace(observations=[obs], radiant_eci_mini=np.array([1.0, 0.0, 0.0]), \
-            state_vect_mini=np.array([6.5e6, 0.0, 0.0]), best_conv_inter=None if (conv_angle is None) \
-            else SimpleNamespace(conv_angle=np.radians(conv_angle)))
+            state_vect_mini=np.array([6.5e6, 0.0, 0.0]), jdt_ref=2461000.5, best_conv_inter=None \
+            if (conv_angle is None) else SimpleNamespace(conv_angle=np.radians(conv_angle)))
 
 
     # Two poor fragments and two good ones
@@ -364,8 +419,8 @@ def testPoorFragmentTrajectoriesAreFound():
     fragment_trajs = [(1, solution(0.0, 2.0)), (2, solution(2000.0, 10.0)), (3, solution(300.0, 10.0)), \
         (4, solution(300.0, None))]
 
-    assert poorFragmentTrajectories(main, fragment_trajs) == {1: "its stations converge by only 2.0 deg", \
-        2: "its trajectory is 2.0 km off the main path"}
+    assert poorFragmentTrajectories(main, fragment_trajs, None) == \
+        {1: "its stations converge by only 2.0 deg", 2: "its trajectory is 2.0 km off the main path"}
 
 
 

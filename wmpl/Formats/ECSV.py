@@ -713,8 +713,14 @@ if __name__ == "__main__":
     # Report the flares of the main fragment
     flares = []
     if (cml_args.solver == 'original') and (traj is not None):
-        flares = processFlares(traj, ecsv_paths, save_kml=solver_kwargs['save_kml'], \
-            kml_measured=cml_args.kmlmeas)
+        try:
+            flares = processFlares(traj, ecsv_paths, save_kml=solver_kwargs['save_kml'], \
+                kml_measured=cml_args.kmlmeas)
+
+        except Exception as e:
+
+            # The trajectory is already saved, so go on with the fragments
+            print("WARNING: The flares could not be reported: {:s}".format(repr(e)))
 
 
     # Solve the trajectories of the additional fragments, after the main one

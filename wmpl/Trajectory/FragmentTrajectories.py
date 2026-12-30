@@ -20,7 +20,7 @@ from wmpl.Trajectory.StationSystematics import stationSystematicErrors, systemat
 from wmpl.Utils.DragFit import BULK_DENSITY, DragFit
 from wmpl.Utils.FragmentFlight import FRAGMENT_K_MAX, FRAGMENT_K_MIN, FragmentFlight
 from wmpl.Utils.Math import angleBetweenSphericalCoords, valuesAtEnds, vectMag, vectNorm
-from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A
+from wmpl.Utils.Physics import ABLATION_COEFF_CHONDRITE, GAMMA_A, groundFixed
 from wmpl.Utils.Pickling import loadPickle, savePickle
 from wmpl.Utils.TrajectoryKML import trajectoryToKML
 
@@ -157,6 +157,45 @@ def fragmentStationOffsets(offsets, main_ids, station_ids, meteors):
 
 
 
+def solvedObservations(traj, input_meteors):
+    """ Match the observations a trajectory was solved from to the solved ones.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory.
+        input_meteors: [list] MeteorObservation objects it was solved from, from loadECSVs(), in the order
+            they were given to the solver.
+
+    Return:
+        [dict] {ecsv_file: ObservedPoints object} of every input observation matched by a solved one which was
+            not ignored, by the station ID the solver gave it (see solverStationIDs()), its number of points
+            and its time steps.
+    """
+
+    solved = {str(obs.station_id): obs for obs in traj.observations}
+
+    matched = {}
+    for station_id, meteor in zip(solverStationIDs(input_meteors), input_meteors):
+
+        obs = solved.get(station_id)
+
+        # Skip the stations the solver ignored, e.g. without an overlap in time to estimate their offsets
+        if (obs is None) or getattr(obs, 'ignore_station', False):
+            continue
+
+        # Check that the solved observation has the same points
+        if len(meteor.time_data) != len(obs.JD_data):
+            continue
+
+        if not np.allclose(np.array(meteor.time_data) - meteor.time_data[0], \
+            (obs.JD_data - obs.JD_data[0])*86400, atol=1e-3):
+            continue
+
+        matched[meteor.ecsv_file] = obs
+
+    return matched
+
+
+
 def appliedTimeOffsets(traj, input_meteors):
     """ Compute the time offset applied to every observation of a solved trajectory, as the shift of its
         times from the input ones. It includes the offsets fixed in the input, and can differ by about a
@@ -169,33 +208,14 @@ def appliedTimeOffsets(traj, input_meteors):
             they were given to the solver.
 
     Return:
-        [dict] {ecsv_file: time offset (s)} of every input observation matched by a solved one which was not
-            ignored, by the station ID the solver gave it (see solverStationIDs()), its number of points and
-            its time steps.
+        [dict] {ecsv_file: time offset (s)} of every input observation used in the trajectory (see
+            solvedObservations()).
     """
 
-    solved = {str(obs.station_id): obs for obs in traj.observations}
+    solved = solvedObservations(traj, input_meteors)
 
-    offsets = {}
-    for station_id, meteor in zip(solverStationIDs(input_meteors), input_meteors):
-
-        obs = solved.get(station_id)
-        input_jd = meteor.jdt_ref + np.array(meteor.time_data)/86400
-
-        # Skip the stations the solver ignored, e.g. without an overlap in time to estimate their offsets
-        if (obs is None) or getattr(obs, 'ignore_station', False):
-            continue
-
-        # Check that the solved observation has the same points
-        if len(input_jd) != len(obs.JD_data):
-            continue
-
-        if not np.allclose((input_jd - input_jd[0])*86400, (obs.JD_data - obs.JD_data[0])*86400, atol=1e-3):
-            continue
-
-        offsets[meteor.ecsv_file] = np.mean(obs.JD_data - input_jd)*86400
-
-    return offsets
+    return {meteor.ecsv_file: np.mean(solved[meteor.ecsv_file].JD_data - meteor.jdt_ref \
+        - np.array(meteor.time_data)/86400)*86400 for meteor in input_meteors if meteor.ecsv_file in solved}
 
 
 
@@ -490,13 +510,17 @@ def trajectoryModelPoints(traj):
 
 
 
-def offMainPath(traj, frag_traj, vectors=False):
+def offMainPath(traj, frag_traj, drag_fit, vectors=False):
     """ Compute how far the first and the last point of a fragment are from the main path, each one from the
-        point of the main path as far along it.
+        point of the main path as far along it. A fragment which lags follows the path of the main one over
+        the ground, so its points are first turned with the Earth to when the main one was there.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory of the main fragment.
         frag_traj: [Trajectory object] Solved trajectory of the fragment.
+        drag_fit: [DragFit object] Drag fit of the main fragment, from mainDragFit(), for when it was at every
+            place. Without it (None) the points are not turned, nor for a solution with fixed stations, whose
+            frame rotates with the Earth.
 
     Keyword arguments:
         vectors: [bool] Return the offsets from the main path as ECI vectors (m) instead of their lengths.
@@ -524,21 +548,33 @@ def offMainPath(traj, frag_traj, vectors=False):
     main_along = np.dot(main_eci - traj.state_vect_mini, direction)
     along_order = np.argsort(main_along)
 
-    def crossOffset(point):
+    turn_points = (drag_fit is not None) and (getattr(traj, 'orbit_los_success', True) is not False)
+
+
+    def crossOffset(point, time):
         """ Compute the offset (m) of a point across the main path, from its point as far along. """
 
         along = np.dot(point - traj.state_vect_mini, direction)
 
+        # Turn the point with the Earth to when the main fragment was there. That moves it along the path too,
+        #   by little, so three steps are enough
+        turned = point
+        for _ in range(3 if turn_points else 0):
+
+            delay = np.nan_to_num(time - drag_fit.timeAtLength(along))
+            turned = groundFixed(point[None, :], delay)[0]
+            along = np.dot(turned - traj.state_vect_mini, direction)
+
         # Point of the main path as far along as the given one, with the gravity drop
         main_point = np.array([interpolate(along, main_along[along_order], main_eci[along_order, i]) \
             for i in range(3)])
-        diff = point - main_point
+        diff = turned - main_point
 
         return diff - np.dot(diff, direction)*direction
 
 
-    _, frag_eci = trajectoryModelPoints(frag_traj)
-    off_first, off_last = crossOffset(frag_eci[0]), crossOffset(frag_eci[-1])
+    frag_jd, frag_eci = trajectoryModelPoints(frag_traj)
+    off_first, off_last = [crossOffset(frag_eci[i], (frag_jd[i] - traj.jdt_ref)*86400) for i in (0, -1)]
 
     if vectors:
         return off_first, off_last
@@ -547,7 +583,7 @@ def offMainPath(traj, frag_traj, vectors=False):
 
 
 
-def offMainPathSigma(traj, frag_traj, main_runs, frag_runs):
+def offMainPathSigma(traj, frag_traj, main_runs, frag_runs, drag_fit):
     """ Compute how far the first and the last point of a fragment are from the main path in units of the
         uncertainty of both paths there. It is the Mahalanobis distance across the main path, with the
         scatter of the lines of the Monte Carlo runs of both trajectories where they cross it.
@@ -557,6 +593,7 @@ def offMainPathSigma(traj, frag_traj, main_runs, frag_runs):
         frag_traj: [Trajectory object] Solved trajectory of the fragment.
         main_runs: [list] Trajectories of the Monte Carlo runs of the main fragment (see monteCarloRuns()).
         frag_runs: [list] Trajectories of the Monte Carlo runs of the fragment.
+        drag_fit: [DragFit object] Drag fit of the main fragment (see offMainPath()).
 
     Return:
         (sigma_first, sigma_last): [tuple] The distances in units of the uncertainty, None with fewer than
@@ -587,7 +624,7 @@ def offMainPathSigma(traj, frag_traj, main_runs, frag_runs):
 
 
     _, frag_eci = trajectoryModelPoints(frag_traj)
-    offsets = offMainPath(traj, frag_traj, vectors=True)
+    offsets = offMainPath(traj, frag_traj, drag_fit, vectors=True)
 
     sigmas = []
     for point, offset in zip((frag_eci[0], frag_eci[-1]), offsets):
@@ -697,7 +734,7 @@ def stationsApart(traj):
 
 def mainDragFit(traj):
     """ Fit the motion of the main fragment along its path under drag, which also gives it past its last
-        point.
+        point. The ballistic coefficient can jump at the flares, as in the solver, if it kept their knots.
 
     Arguments:
         traj: [Trajectory object] Solved trajectory of the main fragment.
@@ -706,8 +743,12 @@ def mainDragFit(traj):
         [DragFit object] The fit, None if the motion could not be fitted.
     """
 
+    # Take the heights of the knots the solver used at the flares
+    info = getattr(traj, 'flare_knot_info', None)
+    knot_hts = None if ((info is None) or (info['dropped'] is not None)) else info['hts']
+
     try:
-        return DragFit(traj)
+        return DragFit(traj, knot_hts=knot_hts)
 
     except ValueError as e:
         print("The motion of the main fragment could not be modelled: {:s}".format(str(e)))
@@ -747,7 +788,7 @@ def fragmentComparison(traj, fragment_trajs, drag_fit, reuse_timing=True):
             picks (see originalPicksTrajectory()).
         fragment_trajs: [list] (fragment, trajectory) pairs, from solveFragmentTrajectories().
         drag_fit: [DragFit object] Drag fit of the main fragment, from mainDragFit(). Without it (None) the
-            distances of the fragments ahead of the main one are not given.
+            distances of the fragments ahead of the main one are not given (see also offMainPath()).
 
     Keyword arguments:
         reuse_timing: [bool] Whether the fragments took the time offsets of the main trajectory. True by
@@ -857,10 +898,10 @@ def fragmentComparison(traj, fragment_trajs, drag_fit, reuse_timing=True):
             "km)\n".format(frag_traj.rbeg_ele/1000, frag_traj.rend_ele/1000, traj.rbeg_ele/1000, \
             traj.rend_ele/1000)
 
-        off_first, off_last = offMainPath(traj, frag_traj)
+        off_first, off_last = offMainPath(traj, frag_traj, drag_fit)
 
         # The distances in units of the uncertainty of both paths, with their Monte Carlo runs
-        sigmas = offMainPathSigma(traj, frag_traj, main_runs, monteCarloRuns(frag_traj))
+        sigmas = offMainPathSigma(traj, frag_traj, main_runs, monteCarloRuns(frag_traj), drag_fit)
         off_sigmas = ["" if sigma is None else " ({:.1f} sigma)".format(sigma) for sigma in sigmas]
         out_str += "  Off the main path     : {:.0f} m at the fragment's first point{:s}, {:.0f} m at its " \
             "last{:s}\n".format(off_first, off_sigmas[0], off_last, off_sigmas[1])
@@ -918,39 +959,51 @@ def fragmentComparison(traj, fragment_trajs, drag_fit, reuse_timing=True):
 
 
 
-def fragmentFlights(traj, fragment_trajs, drag_fit, projections=None, **kwargs):
+def mainFlight(traj, **kwargs):
+    """ Prepare the flights of the additional fragments from the main one.
+
+    Arguments:
+        traj: [Trajectory object] Solved trajectory of the main fragment, the solution with the original
+            picks (see originalPicksTrajectory()).
+
+    Keyword arguments:
+        **kwargs: Keyword arguments of FragmentFlight, e.g. the errors of the points or the ablation
+            coefficient.
+
+    Return:
+        [FragmentFlight object] The flights, None if the motion of the main fragment could not be modelled.
+    """
+
+    drag_fit = mainDragFit(traj)
+    if drag_fit is None:
+        return None
+
+    try:
+        return FragmentFlight(traj, drag_fit=drag_fit, **kwargs)
+
+    except ValueError as e:
+        print("The fragments could not be compared with the main path: {:s}".format(str(e)))
+        return None
+
+
+
+def fragmentFlights(flight, fragment_trajs, projections=None):
     """ Fit the flights of additional fragments from their separation from the main one to where every station
         saw them. Only their lines of sight are used, not their trajectories, which are poor if the stations
         hardly converge (see wmpl.Utils.FragmentFlight).
 
     Arguments:
-        traj: [Trajectory object] Solved trajectory of the main fragment, the solution with the original
-            picks (see originalPicksTrajectory()).
+        flight: [FragmentFlight object] Flights from the main trajectory, from mainFlight().
         fragment_trajs: [list] (fragment, trajectory) pairs, from solveFragmentTrajectories().
-        drag_fit: [DragFit object] Drag fit of the main fragment, from mainDragFit(), None if its motion could
-            not be modelled.
 
     Keyword arguments:
         projections: [list] Fragments projected on the main trajectory, from
             FragmentProjections.unsolvedFragments(). Those without a trajectory are flown to their lines of
             sight too. None by default.
-        **kwargs: Keyword arguments of FragmentFlight, e.g. the errors of the points or the ablation
-            coefficient.
 
     Return:
-        [dict] {fragment: FragmentFit object}, None for a fragment seen as early as the main one. Empty if
-            the motion of the main fragment could not be modelled.
+        [dict] {fragment: FragmentFit object}, None for a fragment seen as early as the main one.
     """
-
-    if (not (fragment_trajs or projections)) or (drag_fit is None):
-        return {}
-
-    try:
-        flight = FragmentFlight(traj, drag_fit=drag_fit, **kwargs)
-
-    except ValueError as e:
-        print("The flights of the fragments could not be fitted: {:s}".format(str(e)))
-        return {}
 
     # Collect the station, the Julian dates, the station positions and the lines of sight of every fragment
     sights = {}
@@ -976,38 +1029,13 @@ def fragmentFlights(traj, fragment_trajs, drag_fit, projections=None, **kwargs):
 
         # Take the times from the reference time of the main trajectory
         station_ids = [station_id for station_id, jd, _, _ in stations for _ in jd]
-        times = (np.concatenate([jd for _, jd, _, _ in stations]) - traj.jdt_ref)*86400
+        times = (np.concatenate([jd for _, jd, _, _ in stations]) - flight.traj.jdt_ref)*86400
 
         fits[fragment] = flight.fit(station_ids, times, np.vstack([stat for _, _, stat, _ in stations]), \
             np.vstack([los for _, _, _, los in stations]))
 
 
     return fits
-
-
-
-def flareSpans(flares):
-    """ Join the flare points of all stations which are less than 1.5 frames apart in time.
-
-    Arguments:
-        flares: [list] Flare points, from FlareHeights.flareHeights().
-
-    Return:
-        [list] (highest, lowest) heights above sea level (m) of every group of points, sorted by time.
-    """
-
-    groups = []
-    for flare in sorted(flares, key=lambda flare: flare['jd']):
-
-        # Take the longest frame of the two cameras
-        if groups and ((flare['jd'] - groups[-1][-1]['jd'])*86400 \
-            <= 1.5*max(flare['frame_dt'], groups[-1][-1]['frame_dt'])):
-            groups[-1].append(flare)
-        else:
-            groups.append([flare])
-
-    return [(max([flare['ht'] for flare in group]), min([flare['ht'] for flare in group])) \
-        for group in groups]
 
 
 
@@ -1082,12 +1110,13 @@ def fragmentFlightReport(fits, flares=None):
         out_str += "  Errors of the points  : {:s}\n".format(errorsStr(fit))
 
         # Give the values for a separation at every flare, before the fragment was first seen
-        spans = flareSpans(flares or [])
-        if spans:
+        if flares:
             out_str += "  If it separated at a flare (dchi2 is how much worse it fits than at any height):\n"
 
-        for ht_high, ht_low in spans:
+        for number in sorted(set(flare['number'] for flare in (flares or []))):
 
+            hts = [flare['ht'] for flare in flares if flare['number'] == number]
+            ht_high, ht_low = max(hts), min(hts)
             span_str = "{:.2f}".format(ht_high/1000)
             if ht_high - ht_low >= 10.0:
                 span_str += " - {:.2f}".format(ht_low/1000)
