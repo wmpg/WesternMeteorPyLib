@@ -57,6 +57,149 @@ To run this over a whole archive instead of one event at a time, pairing observa
 automatically, continuously, and optionally across several servers, see
 [the correlator manual](Correlator.md).
 
+### Additional fragments in ECSV files
+
+ECSV files can describe more fragments than the main one, as in Appendix 4 of the GFE standard: one row
+per frame, with the columns of each additional fragment carrying its number as a suffix (`datetime1`,
+`ra1`, `dec1`, `azimuth1`, `altitude1`, ...), empty or `nan` on the frames where it was not measured. Only
+the azimuth and the altitude of a fragment are needed: without a time of its own it takes that of the row, and
+without `x_image1`, `y_image1` or `mag_data1` it has no image coordinates or magnitudes. The main fragment,
+fragment 0, is always solved from the columns without a suffix (or with the optional suffix 0). Its points
+with `trajectory_use` = False (e.g. saturated flares kept in the file) are ignored in the trajectory, but
+their magnitudes stay in its light curve. A station with fewer than 4 points to use only gives its light
+curve.
+
+```
+python -m wmpl.Formats.ECSV /path/to/event/*.ecsv --fragments
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--fragments` | After the main fragment, solve every additional fragment seen from at least 2 stations with the same options (Monte Carlo included), save each one in a `fragment_k` folder of the output directory, and print how it differs from the main one: convergence angle of its stations, radiant, velocities, heights, distance from the main path and how far ahead of the main fragment it is at the same time. |
+| `--fragtimefit` | Estimate the station time offsets for every fragment, instead of reusing those of the main trajectory, which its larger number of points constrains better. Without the timing estimation (`-e`), the fragments take the same fixed offsets as the main fragment. |
+| `--fragnosys` | Leave out of the Monte Carlo uncertainties of the fragments the systematic errors of the stations, which are otherwise included when the main trajectory has 3 stations or more (see below). |
+| `--fragerr POINT STATION` | Errors along the path (m) of every point of the fragments and shared by all points of a station, used to fit their flights from their separation (see below) instead of the estimated ones, the drift of the picks included. |
+| `--fragsigma SIGMA` | Ablation coefficient of the fragments (s^2/km^2) in their flights from their separation, 0.005 by default. A short track does not give it, so the report says the one assumed. |
+
+Two solutions differ slightly even for identical data, as each goes through its own iterations of the
+timing and velocity estimation: in tests, by about 0.001 deg and tens of metres with well spread stations,
+and up to about 0.1 deg and a few hundred metres with nearly parallel ones. With the Monte Carlo runs, the
+solutions compared are still those with the original picks (not the best Monte Carlo runs, which differ by
+about 1 sigma even for identical data), and the differences are also given in units of the combined
+uncertainty. The time offsets reused by the fragments are also those of the main solution with the original
+picks, the ones in its report.
+
+The comparison notes a fragment more than 1.5 km off the main path at its first or last point. No fragment
+of the main went further in fireballs simulated with MetSim (2 to 7 fragments, with the lateral speeds of
+real fragmentations, stations converging by 20 deg), while fragments of another body 2 km away did in 97 %
+of the cases. Such a fragment may come from another body, the stations may have measured different fragments
+under the same number, or its trajectory may be poorly constrained: with stations converging by 8 deg, 8 to
+14 % of the fragments of the main went further. Two stations measuring different fragments mostly give a line
+close to the main path anyway, and often no trajectory at all.
+
+With the Monte Carlo runs, the distance off the main path is also given in units of the uncertainty of both
+paths there, from the scatter of their runs across it (the Mahalanobis distance), and a fragment more than
+1.5 km off but within 3 sigma is noted as poorly constrained instead. On 24 simulated fireballs seen by 3
+stations, each with 4 fragments of the main and 4 of another body flying 2 km away, with a noise and pointing
+errors of 30 arcsec, all the fragments of the other body were noted with stations converging by 20 deg, and
+98 % by 8 deg, and none of the main. With pointing errors of 3 arcmin and stations converging by 8 deg, 11 %
+of the fragments of the main were more than 1.5 km off, but only 1 % were noted, against 91 % of those of the
+other body. A fragment of the main is often more than 3 sigma off, as it truly separates from it, so the
+sigma alone is not a note.
+
+With the time offsets of the main trajectory, the comparison also gives how far apart along the path of the
+fragment every two of its stations see it at the same times, from their points on its line, as a constant
+difference in a joint fit of their positions in time, and notes more than 1 km. Two stations measuring
+different fragments see them where the line passes closest to their lines of sight, at different places
+along it. In the simulated fireballs, 0.2 to 0.3 % of the fragments of the main went further, against 70 %
+of the fragments whose 2 stations measured different fragments, and 56 % with 3 stations, one of which did.
+Time offsets estimated for the fragment (`--fragtimefit`) would absorb the difference, so it is then not
+given.
+
+The comparison also gives the convergence angle of the stations of every fragment, against that of the main
+trajectory, and notes one below 3 deg, the least the trajectory correlator of WMPL takes. Two stations that
+hardly converge for a fragment, e.g. close to each other and looking the same way, still give a line, but one
+which the small errors of their picks can turn far from the true path.
+
+How far ahead of the main fragment a fragment is comes from the drag fit of the main trajectory
+(`wmpl.Utils.DragFit`), which also follows the main fragment past its last point, with the drag it had at its
+end. The comparison says for how long the fragment was seen outside the main one, as the distance is less
+certain there. On 192 fragments of 24 simulated fireballs seen by 2 or 3 stations with a noise of 30 arcsec,
+the rms error at the last point of a fragment was 30 m while the main one was still seen, 60 m up to 0.5 s
+after its last point and 330 m later (1.4 s at most).
+
+The pointing of a station can be off by the same amount at all its points (its calibration, or the centroid
+of a saturated meteor), which does not average out with their number, so the Monte Carlo runs do not include
+it. With 3 or more stations in the main trajectory, the others constrain its path, and the residuals of each
+station across it, from its lines of sight to the points the solver keeps for them on the path, show its own
+error, as a constant and a slope along the trajectory. Their typical size is added to the Monte Carlo runs
+of every fragment, as a random constant and slope of each station in every run. The solution of the fragment
+is the one with the original picks, as without them, and only its uncertainties change. On 192 fragments of
+24 simulated fireballs seen by 3 stations, with a noise of 30 arcsec and pointing errors of 60 arcsec (1
+sigma), the true direction of a fragment was within the 95 % region of its uncertainties in 64 % of the
+cases, against 46 % without the errors of the stations. The path absorbs two of the errors of the 3
+stations, so their size rests on a single residual and is often too small. If the errors of the calibration
+are known, give them with `--caliberr`. With 2 stations in the main trajectory there is nothing to measure,
+and the solver says so.
+
+Finally, every fragment is flown from the main one, to get where it separated and its mass from how far it
+lags behind (`wmpl.Utils.FragmentFlight`). Only its lines of sight are used, not its own trajectory, so it
+also works with stations which hardly converge for the fragment. The fragment leaves the main one at a height
+with its position and velocity there, from the drag fit of the main trajectory, and flies in 3D with the drag
+against the air rotating with the Earth, gravity and ablation, in the MSIS atmosphere and without wind. The
+heights of separation and the ballistic coefficients are weighted by how well the fragment arrives to where
+every line of sight passes closest to it, along its motion. The report gives the medians and the 95 %
+intervals of the height of separation, the ballistic coefficient, the masses at the separation and at the last
+point, for a density of 3500 kg/m^3 and a Gamma*A of 0.78, and the speed at the last point.
+
+The errors of the points are taken from the main fragment. How far its points are from its drag fit shows, for
+every station, a noise which is different in every point, and a slow drift of the picks along the path, e.g.
+as they follow the wake or as the image saturates. The points which are close in time share the drift, so many
+of them do not give a better position than a few. All points of a station share the error of its time offset
+and its mismatch with the main trajectory too. A break-up also pushes the fragments sideways, by an unknown
+velocity (60 m/s, 1 sigma, in each of the two directions across the motion). A station sees it as a distance
+ahead or behind which grows from the separation, so it is part of the errors too. The report gives the errors
+of the points, with the size of the drift and the time over which it changes.
+
+On 240 fragments of a simulated fireball seen by 1 or 2 stations, with a noise of 30 to 120 arcsec, an error
+of the clocks of 7 ms (1 sigma) and sideways speeds between 0 and 150 m/s, the true height of separation and
+the true ballistic coefficient were within the 95 % intervals in 92 % of the cases, and in 96 and 97 % without
+sideways speeds. On 192 fragments of 24 simulated fireballs seen by 2 or 3 stations, with a noise of 30 arcsec
+and picks which also drift by 60 arcsec along the path over 0.25 s, they were in 92 and 95 % of the cases,
+against 64 and 61 % if the drift is left out of the errors.
+
+The intervals do not include the errors of the air density, to which the ballistic coefficient is inversely
+proportional, nor of the ablation coefficient. The picks of a fragment can drift more than those of the main
+one, e.g. along its wake. If they do, give larger errors with `--fragerr`.
+
+If the points are further from the best flight than their errors allow (a probability of the chi-square under
+0.001), the report notes that the fragment does not move as one body released from the main one. It can be
+another body, different fragments under one number, a fragment which broke up again, or one which ablates more
+than assumed. Its height of separation, ballistic coefficient and mass should not be used then. None of 1920
+simulated fragments which are one body with the assumed ablation coefficient got the note, and 52 % of 640
+which broke up again while they were seen did, so a fragment without it may have broken up again too.
+
+A heavier fragment which separated higher arrives at the same place as a lighter one which separated lower, so
+the height and the mass are correlated, and both are poorly known for a short track. If the height is known,
+`FragmentFit.summary(ht_min, ht_max)` gives the values for a separation in that range, and
+`FragmentFit.deltaChi2(ht)` how much worse a height fits than the best one. The saved solution keeps the fits
+in `traj.fragment_flights`:
+
+```python
+fit = traj.fragment_flights[1]
+summary = fit.summary(ht_min=44800.0, ht_max=45200.0)
+
+# Median and 95 % interval of the mass at the separation (kg)
+print(summary['mass_sep'][2], summary['mass_sep'][0], summary['mass_sep'][-1])
+```
+
+The ballistic coefficient and the masses depend on the ablation coefficient. Solve the event again with other
+values of `--fragsigma` to see how much, and whether one of them fits the points of a long track worse. All
+masses scale with (Gamma*A)^3/density^2.
+
+`wmpl.Trajectory.FragmentTrajectories` does all of this, with one function for every step
+(`processFragments()` runs them all), and `wmpl.Formats.ECSV` only reads the files.
+
 ## The trajectory pickle
 
 A successful run writes `<event>_trajectory.pickle` (plus plots and a text report) into the output

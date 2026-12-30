@@ -1,5 +1,6 @@
 """ Tests that the MILIG input file and the Gural solver get the direction of every ECSV row at its time, and
-    that the ECSV files written by saveECSV are read back and do not overwrite each other.
+    not the points which are not used in the trajectory, and that the ECSV files written by saveECSV are read
+    back and do not overwrite each other.
 
 Run with pytest:
     python -m pytest wmpl/Formats/Tests/test_ECSVOutputs.py -v
@@ -19,6 +20,7 @@ matplotlib.use('Agg')
 
 from wmpl.Formats.ECSV import loadECSVs, saveECSV
 from wmpl.Formats.GenericFunctions import solveTrajectoryGeneric, writeMiligInputFileMeteorObservation
+from wmpl.Formats.Milig import loadMiligInput
 from wmpl.Formats.Tests.StraightMeteorECSV import COLUMNS, writeStraightMeteorECSVs
 from wmpl.Trajectory.Tests.SyntheticTrajectory import STRAIGHT_STATIONS
 from wmpl.Utils.Earth import calcEquationOfEquinoxes
@@ -111,6 +113,46 @@ def testMiligFileHasTheAzimuthsOfTheRows():
 
 
 
+def loadWithUnusedPoints(dir_path):
+    """ Load the straight meteor with the first two points of its first station and all of the last one
+        flagged as not to be used in the trajectory.
+
+    Arguments:
+        dir_path: [str] Directory where the ECSV files are written.
+
+    Return:
+        (jdt_ref, meteor_list): [tuple] The observations, as given by loadECSVs().
+    """
+
+    paths, _, _ = writeStraightMeteorECSVs(dir_path)
+    jdt_ref, meteor_list = loadECSVs(paths)
+
+    meteor_list[0].ignore_list[:2] = 1
+    meteor_list[-1].ignore_list[:] = 1
+
+    return jdt_ref, meteor_list
+
+
+
+def testMiligFileFlagsTheUnusedPoints():
+    """ Check that the points which are not used are flagged in the MILIG input file, and that a station
+        without any other is left out.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+
+        jdt_ref, meteor_list = loadWithUnusedPoints(tmp_dir)
+
+        milig_path = os.path.join(tmp_dir, "20240101_milig.txt")
+        writeMiligInputFileMeteorObservation(jdt_ref, meteor_list, milig_path)
+        _, stations = loadMiligInput(milig_path)
+
+    assert len(stations) == len(STRAIGHT_STATIONS) - 1
+    assert np.array_equal(stations[0].ignore_picks, meteor_list[0].ignore_list)
+    assert not np.any(stations[1].ignore_picks)
+
+
+
 class GuralStub(object):
     """ Stand-in for the Gural solver which records the measurements instead of solving the trajectory. """
 
@@ -164,6 +206,22 @@ def testGuralSolverGetsTheRaDecAtTheReferenceTime():
 
 
 
+def testGuralSolverGetsOnlyTheUsedPoints(monkeypatch):
+    """ Check that the Gural solver, which cannot ignore points, does not get those which are not used, nor a
+        station without any other.
+    """
+
+    monkeypatch.setattr(sys.modules['wmpl.Formats.GenericFunctions'], 'GuralTrajectory', GuralStub)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        jdt_ref, meteor_list = loadWithUnusedPoints(tmp_dir)
+        stub = solveTrajectoryGeneric(jdt_ref, meteor_list, tmp_dir, solver='gural')
+
+    n_points = len(meteor_list[0].time_data)
+    assert [len(ra) for ra, _, _, _ in stub.infilled] == [n_points - 2, n_points]
+
+
+
 @requires_astropy
 def testSavedECSVIsReadBack():
     """ Check that the ECSV files written by saveECSV declare the columns they have, so that astropy can read
@@ -197,6 +255,34 @@ def testSavedECSVIsReadBack():
 
         # The files have 6 decimals of a degree
         assert np.max(angleArcsec(meteor.azim_data, meteor.elev_data, azim, alt)) < 0.01
+
+
+
+def testTheUnusedPointsAreSaved():
+    """ Check that the flags of the points which are not used are written by saveECSV and read back, only in
+        the files of the stations which have any.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+
+        _, meteor_list = loadWithUnusedPoints(tmp_dir)
+
+        out_dir = os.path.join(tmp_dir, "saved")
+        os.makedirs(out_dir)
+        saveECSV(out_dir, meteor_list)
+
+        saved_paths = sorted(os.path.join(out_dir, name) for name in os.listdir(out_dir))
+        flagged = []
+        for path in saved_paths:
+            with open(path) as f:
+                flagged.append('trajectory_use' in f.read())
+
+        _, saved_meteors = loadECSVs(saved_paths)
+
+    assert flagged == [True, False, True]
+    for meteor, saved in zip(meteor_list, saved_meteors):
+        assert meteor.station_id == saved.station_id
+        assert np.array_equal(meteor.ignore_list, saved.ignore_list)
 
 
 
@@ -240,8 +326,10 @@ if __name__ == "__main__":
 
     testPreparedAzimuthsAreThoseOfTheFile()
     testMiligFileHasTheAzimuthsOfTheRows()
+    testMiligFileFlagsTheUnusedPoints()
     testGuralSolverGetsTheRaDecAtTheReferenceTime()
     testSavedECSVIsReadBack()
+    testTheUnusedPointsAreSaved()
     testSavedECSVNamesAreUnique()
 
     print("All tests passed.")

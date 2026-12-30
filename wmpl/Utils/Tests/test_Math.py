@@ -11,7 +11,8 @@ import scipy.stats
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
     isGraphConnected, weightedMedian, weightedQuantiles, integratedAutocorrTime, hermiteInterpolate, \
-    percentileSigma, boundaryDistance, circularInterval, jackknifeInterval, boundedLeastSquaresStep
+    percentileSigma, boundaryDistance, circularInterval, jackknifeInterval, boundedLeastSquaresStep, \
+    valuesAtEnds, correlatedNoise, whitenSeries
 
 
 
@@ -199,6 +200,67 @@ def testIntegratedAutocorrTime():
 
 
 
+def testCorrelatedNoiseOfThreeSeries():
+    """ Check the scatter of three series of points, the fraction of their variance which is correlated and
+        its correlation time against those of simulated noise, and that the noise is whitened.
+    """
+
+    rng = np.random.RandomState(4)
+    t = np.tile(np.arange(100)*0.04, 3)
+    series = np.repeat(['A', 'B', 'C'], 100)
+    std_list = np.array([10.0, 20.0, 40.0])
+    std = np.repeat(std_list, 100)
+
+    # Independent points
+    std_white, fraction, _, _ = correlatedNoise(t, std*rng.normal(size=300), series, 1.0)
+    assert fraction == 0
+    assert np.allclose(std_white, std_list, rtol=0.25)
+
+    # Points with 85 % of the variance in a drift over 0.4 s, which is different in every series
+    corr = 0.15*np.eye(300) + 0.85*np.exp(-np.abs(t[:, None] - t[None, :])/0.4) \
+        *(series[:, None] == series[None, :])
+    residuals = std*np.linalg.cholesky(corr).dot(rng.normal(size=300))
+    std_drift, fraction, corr_time, whitening = correlatedNoise(t, residuals, series, 1.0)
+    assert 0.7 <= fraction <= 0.95
+    assert 0.2 <= corr_time <= 0.8
+    assert np.allclose(std_drift, std_list, rtol=0.5)
+
+    # The neighbouring points are independent after they are whitened
+    white = whitenSeries(residuals, whitening)
+    assert np.isclose(np.std(white), 1.0, atol=0.15)
+    assert np.corrcoef(residuals[:-1]/std[:-1], residuals[1:]/std[1:])[0, 1] > 0.6
+    assert abs(np.corrcoef(white[:-1], white[1:])[0, 1]) < 0.15
+
+    # The smallest scatter is used if the points have none, also with more parameters than points
+    std_none, _, _, _ = correlatedNoise(t[:3], np.zeros(3), series[:3], 1.0, derivatives=np.eye(3))
+    assert np.all(np.isfinite(std_none)) and (std_none[0] <= 1.0)
+
+
+
+def testCorrelatedNoiseAbsorbedByAFit():
+    """ A curve fitted to the points follows their drift, so the residuals have less noise and a shorter
+        correlation time. The derivatives of the fit correct for it.
+    """
+
+    rng = np.random.RandomState(1)
+    t = np.arange(100)*0.04
+    series = np.zeros(100)
+    chol = np.linalg.cholesky(0.15*np.eye(100) + 0.85*np.exp(-np.abs(t[:, None] - t[None, :])/0.4))
+    derivatives = np.vander(t - 2.0, 6)
+
+    values = []
+    for _ in range(20):
+        noise = 10.0*chol.dot(rng.normal(size=100))
+        residuals = noise - derivatives.dot(np.linalg.lstsq(derivatives, noise, rcond=None)[0])
+        values.append([correlatedNoise(t, residuals, series, 0.1, derivatives=deriv)[0][0] \
+            for deriv in (None, derivatives)])
+
+    std_residuals, std_corrected = np.median(values, axis=0)
+    assert std_residuals < 8.0
+    assert np.isclose(std_corrected, 10.0, atol=2.0)
+
+
+
 def testJackknifeIntervalOfTheMeanIsTheStudentInterval():
     """ The jackknife interval of the mean of a sample is the Student's t interval of the mean, as the
         jackknife standard error of the mean is the standard error of the sample over sqrt(n).
@@ -324,6 +386,33 @@ def testBoundedLeastSquaresStep():
 
 
 
+def testValuesAtTheEndsOfAFastGrowingQuantity():
+    """ Check that the values of a quantity which grows exponentially are recovered at both ends from noisy
+        points, that values which are not known are left out, and that few points are enough.
+    """
+
+    rng = np.random.RandomState(1)
+    t = np.arange(0, 3.0, 0.04)
+    truth = -500.0*(np.exp(t) - 1 - t)
+
+    # The scatter of the noise at the ends is 0.7 of that of one point
+    errors = [np.array(valuesAtEnds(t, truth + rng.normal(0, 20.0, len(t)), 0.5)) - truth[[0, -1]] \
+        for _ in range(200)]
+    assert np.all(np.abs(np.mean(errors, axis=0)) < 10.0)
+    assert np.all(np.std(errors, axis=0) < 17.0)
+
+    # The last value is not known, and the ones before it do not change the first
+    values = truth.copy()
+    values[-3:] = np.nan
+    first, last = valuesAtEnds(t, values, 0.5)
+    assert np.isclose(first, truth[0], atol=10.0) and np.isnan(last)
+
+    # Two points on each of two frames
+    assert np.allclose(valuesAtEnds(np.array([0.0, 0.0, 0.1, 0.1]), np.array([1.0, 3.0, 5.0, 7.0]), 0.5), \
+        [2.0, 6.0])
+
+
+
 if __name__ == "__main__":
 
     # Run all tests
@@ -331,7 +420,9 @@ if __name__ == "__main__":
         testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
         testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
         testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc, \
-        testJackknifeIntervalOfTheMeanIsTheStudentInterval, testBoundedLeastSquaresStep]
+        testJackknifeIntervalOfTheMeanIsTheStudentInterval, testBoundedLeastSquaresStep, \
+        testValuesAtTheEndsOfAFastGrowingQuantity, testCorrelatedNoiseOfThreeSeries, \
+        testCorrelatedNoiseAbsorbedByAFit]
 
     for test in test_list:
         test()

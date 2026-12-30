@@ -1345,6 +1345,25 @@ class DragFit(object):
 
 
 
+    def lengthDerivatives(self, time_arr):
+        """ Compute the derivatives of the lengths along the trajectory at the given times by the parameters
+            with which the fit follows the points. The ramps along which the ballistic coefficient does not
+            grow are left out, as they are held by their bound and not by the points.
+
+        Arguments:
+            time_arr: [float or ndarray] Times relative to the reference Julian date (s).
+
+        Return:
+            [ndarray] Derivatives, one row per time and one column per parameter, NaN outside the modelled
+                part.
+        """
+
+        free = np.append(np.full(3, True), self.params[3:] > 1e-3)
+
+        return self._motionGradients(np.atleast_1d(time_arr).astype(np.float64), True)[1][:, free]
+
+
+
     def ballisticCoeffGrowth(self):
         """ Compute the growth of the ballistic coefficient between the first and the last observed point,
             and the equivalent mass loss of a single body.

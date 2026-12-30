@@ -16,6 +16,10 @@ MAX_FRAMES_WEB = 1000
 # Number of dashes in each residual line
 N_DASHES = 6
 
+# RGB colours of the fragments in SkyFit2 (RMS), the first one only for the main fragment
+FRAGMENT_COLORS = [(255, 0, 0), (0, 255, 255), (150, 205, 0), (170, 60, 255), (100, 160, 210), \
+    (255, 160, 150), (225, 130, 255), (0, 150, 90), (255, 200, 90)]
+
 
 
 def generateTrajectoryKML(traj, dir_path):
@@ -437,7 +441,25 @@ def kmlColor(rgb, alpha=255):
 
 
 
-def trajectoryToKML(traj, output_kml_path, measured=False, n_samples=500):
+def fragmentColor(fragment):
+    """ Get the colour of a fragment in SkyFit2. The colours of the additional fragments start again after the
+        last one, without that of the main fragment.
+
+    Arguments:
+        fragment: [int] Number of the fragment, 0 for the main one.
+
+    Return:
+        [tuple] RGB colour (0 - 255).
+    """
+
+    if fragment == 0:
+        return FRAGMENT_COLORS[0]
+
+    return FRAGMENT_COLORS[1 + (fragment - 1)%(len(FRAGMENT_COLORS) - 1)]
+
+
+
+def trajectoryToKML(traj, output_kml_path, measured=False, n_samples=500, fragments=None):
     """ Save a 3D KML with the trajectory of the drag fit, the vertical plane and the stations, and optionally
         the measured points.
 
@@ -456,6 +478,9 @@ def trajectoryToKML(traj, output_kml_path, measured=False, n_samples=500):
         measured: [bool] Add the projected points, the lines of sight and the residuals of the measurements.
             False by default.
         n_samples: [int] Number of samples of the drag fit, at least 2. 500 by default.
+        fragments: [list] (fragment, trajectory) of the additional fragments, from
+            FragmentTrajectories.solveFragmentTrajectories(), drawn from their first to their last point in
+            their colours in SkyFit2. None by default.
 
     Return:
         output_kml_path: [str] Path of the KML file.
@@ -493,6 +518,8 @@ def trajectoryToKML(traj, output_kml_path, measured=False, n_samples=500):
     folder_names = ['Vertical Plane']
     if traj_samples is not None:
         folder_names.append('Drag Fit Trajectory')
+    if fragments:
+        folder_names.append('Fragments')
     if measured:
         folder_names += ['Projected Points', 'Lines of Sight', 'Residuals']
     folder_names.append('Stations')
@@ -528,6 +555,18 @@ def trajectoryToKML(traj, output_kml_path, measured=False, n_samples=500):
             point.description = "t = {:.4f} s<br>Alt = {:.3f} km<br>v = {:.3f} km/s<br>" \
                 "v ground = {:.3f} km/s<br>Lat {:.5f}, Lon {:.5f}".format(t, coords[2]/1000, vel/1000, \
                 vel_norot/1000, coords[1], coords[0])
+
+    # Draw the fragments from their first to their last point
+    for fragment, frag_traj in (fragments or []):
+
+        line = folders['Fragments'].newlinestring(name="Fragment {:d}".format(fragment), \
+            coords=[(np.degrees(frag_traj.rbeg_lon), np.degrees(frag_traj.rbeg_lat), frag_traj.rbeg_ele), \
+            (np.degrees(frag_traj.rend_lon), np.degrees(frag_traj.rend_lat), frag_traj.rend_ele)])
+        line.altitudemode = simplekml.AltitudeMode.absolute
+        line.style.linestyle.color = kmlColor(np.array(fragmentColor(fragment))/255)
+        line.style.linestyle.width = 3
+        line.description = "Begin {:.3f} km, end {:.3f} km".format(frag_traj.rbeg_ele/1000, \
+            frag_traj.rend_ele/1000)
 
     for i, obs in enumerate(traj.observations):
 

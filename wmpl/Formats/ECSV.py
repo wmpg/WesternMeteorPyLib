@@ -10,7 +10,7 @@ import datetime
 import numpy as np
 
 from wmpl.Formats.GenericFunctions import addKMLOptions, addSolverOptions, solveTrajectoryGeneric, \
-    MeteorObservation, prepareObservations, writeMiligInputFileMeteorObservation
+    MeteorObservation, pointsToUse, prepareObservations, writeMiligInputFileMeteorObservation
 from wmpl.Trajectory.Trajectory import calibrationErrorFromArcsec
 from wmpl.Utils.TrajConversions import datetime2JD, altAz2RADec_vect, equatorialCoordDateToJ2000_vect, jd2Date
 
@@ -19,6 +19,39 @@ from wmpl.Utils.TrajConversions import datetime2JD, altAz2RADec_vect, equatorial
 # Use a fixed FPS (not really important in the grand scheme of things, it's just for compatibility with
 #   used functions)
 FPS = 15
+
+# Ways of writing in an ECSV file that a value is not given, in lower case
+ECSV_NOT_GIVEN = ['', 'nan', 'null', 'none', '--']
+
+# Least number of points of a station to be used in the trajectory
+MIN_POINTS = 4
+
+
+
+def ecsvFragments(ecsv_paths):
+    """ Find the additional fragments described in ECSV files, whose columns have a numeric suffix (e.g.
+        ra1, azimuth1) as in Appendix 4 of the GFE standard.
+
+    Arguments:
+        ecsv_paths: [list] List of paths to ECSV files.
+
+    Return:
+        [list] Sorted numbers of the additional fragments (1, 2, ...), empty if there are none.
+    """
+
+    fragments = set()
+    for ecsv_file in ecsv_paths:
+
+        with open(ecsv_file) as f:
+            header = next((line for line in f if not line.startswith('#')), '')
+
+        for name in header.split(','):
+
+            suffix = name.strip()[len('azimuth'):]
+            if name.strip().startswith('azimuth') and suffix.isdigit() and int(suffix):
+                fragments.add(int(suffix))
+
+    return sorted(fragments)
 
 
 
@@ -49,7 +82,60 @@ def parseECSVDatetime(date):
 
 
 
-def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
+def ecsvColumnName(header, name, fragment=0):
+    """ Find the name which a column of a fragment has in an ECSV file. The columns of an additional fragment
+        end in its number, and those of the main one may end in 0, as in Appendix 4 of the GFE standard.
+
+    Arguments:
+        header: [list] Names of the columns of the file.
+        name: [str] Name of the column without the number, e.g. azimuth.
+
+    Keyword arguments:
+        fragment: [int] Number of the fragment. 0 by default, the main one.
+
+    Return:
+        [str] Name in the file, None if the file does not have the column.
+    """
+
+    names = [name + str(fragment)] if fragment else [name, name + '0']
+
+    return next((column for column in names if column in header), None)
+
+
+
+def ecsvColumn(data, header, name, fragment=0, numeric=True):
+    """ Read a column of a fragment from the rows of an ECSV file.
+
+    Arguments:
+        data: [ndarray] Rows of the file, as strings.
+        header: [list] Names of the columns of the file.
+        name: [str] Name of the column without the number of the fragment, e.g. azimuth.
+
+    Keyword arguments:
+        fragment: [int] Number of the fragment. 0 by default, the main one.
+        numeric: [bool] Convert the values to numbers. True by default.
+
+    Return:
+        [ndarray] Values of the column, NaN (or empty strings if numeric is False) where they are not given,
+            also if the file does not have the column.
+    """
+
+    column = ecsvColumnName(header, name, fragment)
+    if column is None:
+        values = np.full(len(data), '')
+
+    else:
+        values = np.char.strip(data[:, header.index(column)], ' \t"\'')
+        values = np.where(np.isin(np.char.lower(values), ECSV_NOT_GIVEN), '', values)
+
+    if not numeric:
+        return values
+
+    return np.where(values == '', 'nan', values).astype(np.float64)
+
+
+
+def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True, fragment=0):
     """ Load meteor observations from ECSV files. 
     
     Arguments:
@@ -61,10 +147,18 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
             that point's own time, at which they were computed from the file. True by default. False is
             incorrect and only for reproducing solutions from before this option existed: it converts them
             all at the reference time, which rotates each line of sight by the Earth's rotation since then.
-    
+        fragment: [int] Fragment to load. 0 (default) is the main fragment, whose points flagged as not to be
+            used in its trajectory (trajectory_use = False) are kept in the ignore_list, for their
+            magnitudes. An additional fragment k is read from the columns with the suffix k (e.g. azimuth1),
+            as in Appendix 4 of the GFE standard, which makes the suffix 0 optional for the main fragment;
+            files without the columns of the fragment are skipped. The standard only asks for the directions
+            of every fragment, so the time of the row is taken if the fragment has none of its own, and the
+            image coordinates and the magnitudes are NaN if they are not given.
+
     """
 
     # Init meteor objects
+    jdt_ref = None
     meteor_list = []
     for ecsv_file in ecsv_paths:
 
@@ -134,56 +228,49 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
 
             # Load meteor measurements
             delimiter = ','
-            data = np.loadtxt(ecsv_file, comments='#', delimiter=delimiter, dtype=str)
+            data = np.loadtxt(ecsv_file, comments='#', delimiter=delimiter, dtype=str, ndmin=2)
 
-            # Determine the column indices from the header
-            header = data[0].tolist()
-            dt_indx = header.index('datetime')
-            azim_indx = header.index('azimuth')
-            alt_indx = header.index('altitude')
-            x_indx = header.index('x_image')
-            y_indx = header.index('y_image')
-
-            if 'mag_data' in header:
-                mag_indx = header.index('mag_data')
-            else:
-                mag_indx = None
-
-
-            # Skip the header
+            # Read the names of the columns
+            header = [name.strip() for name in data[0].tolist()]
             data = data[1:]
 
-            # Skip the rows without the main fragment (fragment 0), i.e. the frames on which only other
-            #   fragments were measured (their columns have a numeric suffix, e.g. azimuth1)
-            data = data[np.char.strip(data[:, azim_indx]) != '']
+            # Skip the files which do not describe the fragment
+            if ecsvColumnName(header, 'azimuth', fragment) is None:
+                continue
+
+            # Skip the rows without this fragment, e.g. for the main fragment (fragment 0) the frames on which
+            #   only other fragments were measured (their columns have a numeric suffix, e.g. azimuth1)
+            directions = [ecsvColumn(data, header, name, fragment) for name in ('azimuth', 'altitude')]
+            data = data[np.all(np.isfinite(directions), axis=0)]
+
+            if len(data) == 0:
+                print("The station {:s} has no points of fragment {:d}, skipping: {:s}".format(station_id, \
+                    fragment, ecsv_file))
+                continue
 
             # Unpack data
-            dt_data, azim_data, alt_data, x_data, y_data = data[:, dt_indx], data[:, azim_indx], \
-                data[:, alt_indx], data[:, x_indx], data[:, y_indx]
+            azim_data, alt_data, x_data, y_data, mag_data = [ecsvColumn(data, header, name, fragment) \
+                for name in ('azimuth', 'altitude', 'x_image', 'y_image', 'mag_data')]
 
-            azim_data = azim_data.astype(np.float64)
-            alt_data = alt_data.astype(np.float64)
-            x_data = x_data.astype(np.float64)
-            y_data = y_data.astype(np.float64)
+            # Take the time of the row where the fragment has none of its own
+            dt_data = ecsvColumn(data, header, 'datetime', fragment, numeric=False)
+            dt_data = np.where(dt_data == '', ecsvColumn(data, header, 'datetime', numeric=False), dt_data)
 
-            # Get magnitude data, if any
-            if mag_indx is not None:
-                mag_data = data[:, mag_indx].astype(np.float64)
+            # SkyFit2 sets the integrated pixel value to 1 if no photometry pixels were chosen, which leaves
+            #   the magnitude at the photometric offset, so these points get no magnitude
+            no_photometry = ecsvColumn(data, header, 'integrated_pixel_value', fragment) <= 1
+            mag_data[no_photometry] = np.nan
 
-                # SkyFit2 sets the integrated pixel value to 1 if no photometry pixels were chosen, which
-                #   leaves the magnitude at the photometric offset, so these points get no magnitude
-                if 'integrated_pixel_value' in header:
-                    no_photometry = data[:, header.index('integrated_pixel_value')].astype(np.float64) <= 1
-                    mag_data[no_photometry] = np.nan
+            if np.any(no_photometry):
+                print(("Station {:s}: {:d} of {:d} points were picked without photometry " \
+                    + "(integrated pixel value 1), they have no magnitude").format(station_id, \
+                    int(np.sum(no_photometry)), len(mag_data)))
 
-                    if np.any(no_photometry):
-                        print(("Station {:s}: {:d} of {:d} points were picked without photometry " \
-                            + "(integrated pixel value 1), they have no magnitude").format(station_id, \
-                            int(np.sum(no_photometry)), len(mag_data)))
-
-            # Without a magnitude column, the points have no magnitude
-            else:
-                mag_data = np.zeros_like(azim_data) + np.nan
+            # Find the points of the main fragment which only give their magnitudes
+            ignore_data = np.zeros(len(data), dtype=bool)
+            if not fragment:
+                trajectory_use = ecsvColumn(data, header, 'trajectory_use', numeric=False)
+                ignore_data = np.char.lower(trajectory_use) == 'false'
 
 
             # Convert time to JD
@@ -226,18 +313,29 @@ def loadECSVs(ecsv_paths, no_prepare=False, radec_per_point=True):
                 calib_error.get('tilt_arcsec'))
 
             # Add data to meteor object
-            for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag in zip(time_data, x_data, y_data, \
-                np.degrees(ra_data), np.degrees(dec_data), azim_data, alt_data, mag_data):
+            for t_rel, x_centroid, y_centroid, ra, dec, azim, alt, mag, ignore in zip(time_data, x_data, \
+                y_data, np.degrees(ra_data), np.degrees(dec_data), azim_data, alt_data, mag_data, \
+                ignore_data):
 
-                meteor.addPoint(t_rel*FPS, x_centroid, y_centroid, azim, alt, ra, dec, mag)
+                meteor.addPoint(t_rel*FPS, x_centroid, y_centroid, azim, alt, ra, dec, mag, ignore=ignore)
 
             meteor.finish()
 
+            # Keep the file the observation comes from, to match the fragments in it to the main one
+            meteor.ecsv_file = ecsv_file
+
 
             # Check that the observation has a minimum number of points
-            if len(meteor.time_data) < 4:
-                print("The station {:s} has too few points (<4), skipping: {:s}".format(station_id, ecsv_file))
+            if len(meteor.time_data) < MIN_POINTS:
+                print("The station {:s} has too few points (<{:d}), skipping: {:s}".format(station_id, \
+                    MIN_POINTS, ecsv_file))
                 continue
+
+            # Keep only the light curve of a station with too few points to use in the trajectory
+            if np.sum(pointsToUse(meteor)) < MIN_POINTS:
+                print("The station {:s} has too few points to use in the trajectory (<{:d}), only its " \
+                    "light curve is used: {:s}".format(station_id, MIN_POINTS, ecsv_file))
+                meteor.ignore_list[:] = 1
 
 
             meteor_list.append(meteor)
@@ -359,9 +457,16 @@ def saveECSV(dir_path, meteor_observations,
 # - {name: x_image, unit: pix, datatype: float64}
 # - {name: y_image, unit: pix, datatype: float64}
 # - {name: mag_data, datatype: float64}
-# delimiter: ','
-# meta: !!omap
 """
+
+        # Flag the points which are not used in the trajectory, if there are any
+        used = pointsToUse(meteor)
+        flag_points = not np.all(used)
+        if flag_points:
+            out_str += "# - {name: trajectory_use, datatype: bool}\n"
+
+        out_str += "# delimiter: ','\n# meta: !!omap\n"
+
         # Add the meta information
         for key in meta_dict:
 
@@ -379,7 +484,8 @@ def saveECSV(dir_path, meteor_observations,
 
         
         out_str += "# schema: astropy-2.0\n"
-        out_str += "datetime,ra,dec,azimuth,altitude,x_image,y_image,mag_data\n"
+        out_str += "datetime,ra,dec,azimuth,altitude,x_image,y_image,mag_data{:s}\n".format( \
+            ",trajectory_use" if flag_points else "")
 
 
         # Go though the meteor points
@@ -387,12 +493,12 @@ def saveECSV(dir_path, meteor_observations,
             t_rel, 
             x_centroid, y_centroid, 
             azim, alt, ra, dec, 
-            mag
+            mag, use
             ) in zip(
             meteor.time_data, 
             meteor.x_data, meteor.y_data, 
             meteor.azim_data, meteor.elev_data, meteor.ra_data, meteor.dec_data, 
-            meteor.mag_data
+            meteor.mag_data, used
             ):
 
             # Compute the absolute time
@@ -411,6 +517,8 @@ def saveECSV(dir_path, meteor_observations,
                 "{:9.3f}".format(x_centroid), "{:9.3f}".format(y_centroid),
                 "{:+7.2f}".format(mag)
                 ]
+            if flag_points:
+                entry.append(str(bool(use)))
 
             out_str += ",".join(entry) + "\n"
 
@@ -429,6 +537,9 @@ def saveECSV(dir_path, meteor_observations,
 if __name__ == "__main__":
 
     import argparse
+
+    # Import the solver of the fragments here, as it reads the files with this module
+    from wmpl.Trajectory.FragmentTrajectories import addFragmentOptions, processFragments
 
 
     ### COMMAND LINE ARGUMENTS
@@ -449,6 +560,9 @@ if __name__ == "__main__":
     
     arg_parser.add_argument('--writemilig', metavar='MILIG_PATH', type=str, \
         help="Write the observations to a MILIG input file and exit. The MILIG_PATH argument is the path to the output file.")
+
+    # Add the options of the additional fragments
+    arg_parser = addFragmentOptions(arg_parser)
 
     arg_parser.add_argument('--radec_at_ref', \
         help="Legacy and incorrect, only to reproduce older solutions. Convert every point's R.A./Dec. to azimuth/altitude at the reference time, as before this option existed, instead of at the time each was computed, which rotates each line of sight by the Earth's rotation since the reference time.", \
@@ -518,10 +632,12 @@ if __name__ == "__main__":
     jdt_ref, meteor_list = loadECSVs(ecsv_paths, radec_per_point=not cml_args.radec_at_ref)
 
     # Use the given error of the astrometric calibration for the stations without one
+    calib_error = None
     if cml_args.caliberr is not None:
+        calib_error = calibrationErrorFromArcsec(*cml_args.caliberr[:2])
         for meteor in meteor_list:
             if meteor.calib_error is None:
-                meteor.calib_error = calibrationErrorFromArcsec(*cml_args.caliberr[:2])
+                meteor.calib_error = calib_error
 
 
     # Write the observations to a MILIG input file and exit
@@ -554,8 +670,8 @@ if __name__ == "__main__":
     ### ###
 
 
-    # Solve the trajectory
-    traj = solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver=cml_args.solver, \
+    # Options of the trajectory solver, the same for the main fragment and the additional ones
+    solver_kwargs = dict(
         max_toffset=max_toffset, monte_carlo=(not cml_args.disablemc), mc_runs=cml_args.mcruns, \
         geometric_uncert=cml_args.uncertgeom, gravity_correction=(not cml_args.disablegravity), 
         air_rotation=(not cml_args.disableairrot), \
@@ -571,3 +687,12 @@ if __name__ == "__main__":
         enable_OSM_plot=cml_args.enableOSM, save_kml=(cml_args.kml or cml_args.kmlmeas), \
         kml_measured=cml_args.kmlmeas)
 
+    # Solve the trajectory
+    traj = solveTrajectoryGeneric(jdt_ref, meteor_list, dir_path, solver=cml_args.solver, **solver_kwargs)
+
+
+    # Solve the trajectories of the additional fragments, after the main one
+    if cml_args.fragments and (traj is not None):
+        processFragments(traj, ecsv_paths, solver=cml_args.solver, reuse_timing=(not cml_args.fragtimefit), \
+            errors=cml_args.fragerr, sigma=cml_args.fragsigma/1e6, systematics=(not cml_args.fragnosys), \
+            calib_error=calib_error, radec_per_point=(not cml_args.radec_at_ref), **solver_kwargs)

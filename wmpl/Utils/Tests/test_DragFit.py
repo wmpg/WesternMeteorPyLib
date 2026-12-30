@@ -540,6 +540,31 @@ def testMotionUncertaintyUnconstrained():
 
 
 
+def testLengthDerivativesByTheFreeParameters():
+    """ Check the derivatives of the lengths by the time and by the velocity at the first point, and that the
+        ramps along which the ballistic coefficient does not grow are left out.
+    """
+
+    _, _, drag_fit = _solvedMeteor()
+
+    # A later first point moves the meteor back by its velocity
+    time_arr = np.array([0.1, 1.5, 3.0])
+    derivatives = drag_fit.lengthDerivatives(time_arr)
+    assert np.allclose(derivatives[:, 0], -drag_fit.velocityAtTime(time_arr), rtol=1e-3)
+
+    # A larger velocity moves it ahead by the time since the first point, before the drag matters
+    assert np.isclose(derivatives[0, 1], time_arr[0] - drag_fit.params[0], rtol=0.02)
+
+    # Hold all ramps at their bound
+    n_ramps = np.count_nonzero(drag_fit.params[3:] > 1e-3)
+    drag_fit = copy.copy(drag_fit)
+    drag_fit.params = np.append(drag_fit.params[:3], np.zeros(len(drag_fit.params) - 3))
+    assert n_ramps > 0
+    assert derivatives.shape == (3, 3 + n_ramps)
+    assert drag_fit.lengthDerivatives(time_arr).shape == (3, 3)
+
+
+
 def testDynamicPressureOfTheTableIsRelativeToTheGround():
     """ Check that the velocity relative to the ground adds back the rotation of the Earth, and that the
         dynamic pressure in the table is computed with it.
@@ -588,7 +613,7 @@ if __name__ == "__main__":
         testUnconstrainedCoefficient, testPlotWithALargeUncertainty, testNoUsedPoints, testPlotDragFit, \
         testDecelerationMatchesTheModel, testMotionUncertaintyIsTheLinearPropagation, \
         testMotionUncertaintyAboveAndBelow, testMotionUncertaintyUnconstrained, \
-        testDynamicPressureOfTheTableIsRelativeToTheGround]
+        testLengthDerivativesByTheFreeParameters, testDynamicPressureOfTheTableIsRelativeToTheGround]
 
     for test in test_list:
         test()

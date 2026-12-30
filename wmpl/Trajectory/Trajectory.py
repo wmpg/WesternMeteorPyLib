@@ -3210,6 +3210,25 @@ def trajNoiseGenerator(traj, noise_sigma, geometric_uncert=False):
             azim_noise_list = []
             elev_noise_list = []
 
+            # Draw a systematic error of the station for this run, if its size is given, as a cross-track
+            #   constant and slope along the trajectory, the same for all its points
+            systematics = getattr(traj, 'mc_systematics', None)
+            if systematics is not None:
+
+                along = traj.v_init*(np.array(obs.time_data) - np.mean(obs.time_data))
+                sigma_c, sigma_g = systematics['sigma_c'], systematics['sigma_g']
+
+                # Take out the error of the calibration if it is known, as it is drawn on its own
+                calib_error = getattr(obs, 'calib_error', None)
+                if calib_error is not None:
+                    calib_offset, calib_tilt = calib_error
+                    sigma_c = np.sqrt(max(sigma_c**2 - calib_offset**2, 0.0))
+                    sigma_g = np.sqrt(max(sigma_g**2 - (2*calib_tilt/max(np.ptp(along), 1.0))**2, 0.0))
+
+                constant = np.random.normal(0, sigma_c)
+                slope = np.random.normal(0, sigma_g)
+                systematic_offsets = iter(constant + slope*along)
+
             # Go through all ECI unit vectors of measurement LoS, add the noise and calculate alt/az coords
             for jd, rhat in zip(obs.JD_data, obs.meas_eci_los):
 
@@ -3240,6 +3259,10 @@ def trajNoiseGenerator(traj, noise_sigma, geometric_uncert=False):
 
                 # Add noise to observations
                 meas_eci_noise = rhat + np.random.normal(0, sigma)*uhat + np.random.normal(0, sigma)*vhat
+
+                # Add the systematic error of the station across the trajectory
+                if systematics is not None:
+                    meas_eci_noise += next(systematic_offsets)*vectNorm(np.cross(rhat, traj.radiant_eci_mini))
 
                 # Normalize to a unit vector
                 meas_eci_noise = vectNorm(meas_eci_noise)
@@ -3614,6 +3637,11 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     log.info("Doing {} successful Monte Carlo runs...".format(mc_runs))
 
 
+    # Runs with systematic errors of the stations cannot be judged by their timing residuals
+    with_systematics = getattr(traj, 'mc_systematics', None) is not None
+    if with_systematics:
+        geometric_uncert = True
+
     # Init the trajectory noise generator
     traj_generator = trajNoiseGenerator(traj, noise_sigma, geometric_uncert=geometric_uncert)
 
@@ -3628,7 +3656,6 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
     mc_counts = {'runs': 0, 'bound': 0, 'bound_no_pre_atm': 0}
     sample_rng = np.random.default_rng(0) if sample_velocities else None
 
-    
     # Run the MC solutions
     results_check_kwagrs = {"timing_res": traj.timing_res, "geometric_uncert": geometric_uncert, \
         "nominal_bound": nominal_bound, "counts": mc_counts, "sample_rng": sample_rng}
@@ -3665,9 +3692,13 @@ def monteCarloTrajectory(traj, mc_runs=None, mc_pick_multiplier=1, noise_sigma=1
         return traj, None
 
 
+    # With systematic errors of the stations the runs are not better solutions, so keep the original one
+    if with_systematics:
+        traj_best = traj
+
     # Choose the run nearest the mean of the runs weighted by their timing residuals, among the runs bound
     #   to the Earth if the nominal solution is bound, so the chosen run has no heliocentric orbit either
-    if nominal_bound:
+    elif nominal_bound:
         bound_runs = [mc_traj for mc_traj in mc_results if mc_traj.orbit.isBound()]
         traj_best = bound_runs[timingWeightedRun(bound_runs, traj)]
 
