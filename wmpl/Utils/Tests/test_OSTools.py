@@ -25,7 +25,8 @@ from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFilePro
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, isFileChecked, jsonValues, keepSigintHandler, \
     exitWorkerOnSignal, exitProcess, reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, \
-    LogStream, initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace, startIndependentProcess
+    LogStream, initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace, startIndependentProcess, \
+    oneThreadPerProcess, threadpoolctl
 
 
 
@@ -875,3 +876,54 @@ def testExitProcess(state):
             pass
         proc.wait()
         proc.stdout.close()
+
+
+
+def _numberOfThreads(_):
+    """ Largest number of threads of the numerical libraries in this process. """
+
+    np.ones((2, 2)).dot(np.ones((2, 2)))
+    return max([library['num_threads'] for library in threadpoolctl.threadpool_info()])
+
+
+
+@pytest.mark.skipif(threadpoolctl is None, reason="The threads are counted with threadpoolctl")
+@pytest.mark.parametrize('method', multiprocessing.get_all_start_methods())
+def testOneThreadPerProcess(method):
+    """ The processes started in the block use one thread each, and the number of threads of this process is
+        the same as before when the block ends.
+    """
+
+    n_threads, environment = _numberOfThreads(None), dict(os.environ)
+
+    with oneThreadPerProcess():
+        assert _numberOfThreads(None) == 1
+        pool = multiprocessing.get_context(method).Pool(2)
+
+    try:
+        assert pool.map(_numberOfThreads, range(2)) == [1, 1]
+    finally:
+        pool.terminate()
+
+    assert _numberOfThreads(None) == n_threads
+    assert dict(os.environ) == environment
+
+
+
+def testOneThreadPerProcessWithoutThreadpoolctl(monkeypatch):
+    """ Without threadpoolctl the number of threads is set for the new processes, also if the block fails. """
+
+    monkeypatch.setattr('wmpl.Utils.OSTools.threadpoolctl', None)
+    monkeypatch.setenv('OMP_NUM_THREADS', '3')
+    monkeypatch.delenv('OPENBLAS_NUM_THREADS', raising=False)
+
+    @oneThreadPerProcess()
+    def _fail():
+        assert os.environ['OMP_NUM_THREADS'] == os.environ['OPENBLAS_NUM_THREADS'] == '1'
+        raise ValueError("failed")
+
+    with pytest.raises(ValueError):
+        _fail()
+
+    assert os.environ['OMP_NUM_THREADS'] == '3'
+    assert 'OPENBLAS_NUM_THREADS' not in os.environ

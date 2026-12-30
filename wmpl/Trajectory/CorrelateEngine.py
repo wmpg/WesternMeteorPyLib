@@ -21,6 +21,7 @@ from wmpl.Trajectory.Trajectory import ObservedPoints, PlaneIntersection, Trajec
 from wmpl.Utils.Earth import greatCircleDistance
 from wmpl.Utils.Math import vectNorm, vectMag, angleBetweenVectors, vectorFromPointDirectionAndAngle, \
     findClosestPoints, generateDatetimeBins, meanAngle, angleBetweenSphericalCoords
+from wmpl.Utils.OSTools import oneThreadPerProcess
 from wmpl.Utils.PyDomainParallelizer import ComputationCancelled
 from wmpl.Utils.ShowerAssociation import associateShowerTraj
 from wmpl.Utils.TrajConversions import geo2Cartesian, cartesian2Geo, raDec2AltAz, altAz2RADec, \
@@ -191,21 +192,8 @@ def createFitPool(workers):
         [Pool] Pool of worker processes.
     """
 
-    # The workers take the number of threads from the environment when they start
-    thread_vars = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS']
-    saved_vars = {var: os.environ.get(var) for var in thread_vars}
-    for var in thread_vars:
-        os.environ[var] = '1'
-
-    try:
+    with oneThreadPerProcess():
         pool = multiprocessing.get_context('spawn').Pool(workers, initializer=initFitWorker)
-
-    finally:
-        for var, value in saved_vars.items():
-            if value is None:
-                del os.environ[var]
-            else:
-                os.environ[var] = value
 
     return pool
 

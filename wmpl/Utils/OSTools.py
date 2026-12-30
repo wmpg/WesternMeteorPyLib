@@ -25,6 +25,12 @@ import urllib.parse
 
 import numpy as np
 
+# Changes the number of threads of a running process, installed together with nautilus
+try:
+    import threadpoolctl
+except ImportError:
+    threadpoolctl = None
+
 
 # not used here but required to force-load Cartopy before basemap. Otherwise
 # loadBaseMap() crashes on Windows 10
@@ -812,6 +818,38 @@ def keepSigintHandler():
         # Install the Python handler again, which replaces the one of the C library
         if handler is not None:
             signal.signal(signal.SIGINT, handler)
+
+
+
+@contextlib.contextmanager
+def oneThreadPerProcess():
+    """ Let the numerical libraries use one thread in this process and in the processes started inside of the
+        block. By default they use as many threads as there are cores, so many processes which work with small
+        matrices at the same time are much slower than with one thread each. It can also be used as a
+        decorator of a function.
+    """
+
+    # New interpreters take the number of threads from the environment
+    thread_vars = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS']
+    saved_vars = {var: os.environ.get(var) for var in thread_vars}
+    for var in thread_vars:
+        os.environ[var] = '1'
+
+    # Limit the loaded libraries of this process and of its copies
+    thread_limits = contextlib.nullcontext()
+    if threadpoolctl is not None:
+        thread_limits = threadpoolctl.threadpool_limits(1)
+
+    try:
+        with thread_limits:
+            yield
+
+    finally:
+        for var, value in saved_vars.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
 
 
 
