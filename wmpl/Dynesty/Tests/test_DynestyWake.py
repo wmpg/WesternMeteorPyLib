@@ -427,6 +427,15 @@ def testFoundWakeIsFitted(tmp_path):
         assert obs_data.available_data == DEFAULT_FIT_DATA + ('wake', )
         assert len(obs_data.wake_profiles) == 3
 
+    # The other data are fitted if the files have no light, but not if the user asked for this wake
+    _writeWake(tmp_path/'event_mir', obs.elev_data, obs.azim_data, intensity=0)
+    for wake_dir, n_events in (("", 1), (str(tmp_path/'event_mir'), 0)):
+        finder = autoSetupDynestyFiles(str(tmp_path/EXAMPLE_PICKLE), output_dir=str(tmp_path/'out'), \
+            wake_dir=wake_dir)
+        assert len(finder.base_names) == n_events
+        if n_events:
+            assert not getattr(finder.obsInstance(finder.base_names[0]), 'wake_profiles', None)
+
 
 
 def testSavedProfiles():

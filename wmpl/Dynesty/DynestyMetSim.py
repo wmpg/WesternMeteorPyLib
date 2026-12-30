@@ -1268,16 +1268,22 @@ class autoSetupDynestyFiles:
             if camera_file:
                 print("Camera file:", camera_file)
 
-            # Take the folder with the wake given by the user, or find it with the observations
-            wake_dir = self.wake_dir
-            if (not wake_dir) and (not self.usg_input):
-                wake_dir = findWakeFolder(input_paths)
-                if wake_dir:
-                    print("Wake found in:", wake_dir)
-
             observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
-                self.lc_file, usg_input=self.usg_input, wake_dir=wake_dir, n_wakes=self.n_wakes)
+                self.lc_file, usg_input=self.usg_input, wake_dir=self.wake_dir, n_wakes=self.n_wakes)
+
+            # Find the wake with the observations if the user did not give its folder
+            wake_dir = ""
+            if (not self.wake_dir) and (not self.usg_input) and input_paths[0].endswith('.pickle'):
+                wake_dir = findWakeFolder(input_paths)
+
+            # Fit the other data if the files which were found cannot be used
+            if wake_dir:
+                try:
+                    observation_instance.loadWake(wake_dir, n_wakes=self.n_wakes)
+                    print("Wake found in:", wake_dir)
+                except WakeError as e:
+                    print("The wake found in {:s} is not used: {}".format(wake_dir, e))
 
         except (CameraFileError, NoLightCurveError, NoLagError, WakeError) as e:
             print("Skipping {}: {}".format(input_file, e))
