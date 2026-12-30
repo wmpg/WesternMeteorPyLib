@@ -45,6 +45,22 @@ WORKER_PID_FILE = "worker.pid"
 
 
 
+def testCorrelatorRunsWithoutRebound():
+    """ The correlator can be imported and started if REBOUND and REBOUNDx are not installed, as there is no
+        REBOUNDx for some systems.
+    """
+
+    code = "import runpy, sys; sys.modules['rebound'] = sys.modules['reboundx'] = None; " \
+        "sys.argv = ['CorrelateRMS', '--help']; " \
+        "runpy.run_module('wmpl.Trajectory.CorrelateRMS', run_name='__main__')"
+    result = subprocess.run([sys.executable, '-c', code], env=wmplEnv(), stdout=subprocess.PIPE, \
+        stderr=subprocess.STDOUT, universal_newlines=True)
+
+    assert result.returncode == 0, result.stdout
+    assert '--mcmode' in result.stdout
+
+
+
 class _FakeGeocentric(object):
     def __init__(self, traj, **kwargs):
         """ A stand-in for the geocentric solver, which writes a report and a pickle of the given text. """

@@ -554,7 +554,8 @@ def solveGeocentric(traj, root_dir, solver_kwargs=None, plots=True):
             - out_dir: [str] Folder of the solution in the dated tree.
     """
 
-    # The geocentric solver needs REBOUND, which the correlator does not
+    # NOTE: Keep this import here, as the correlator uses this module and has to run without REBOUND, which only
+    #   the geocentric solver needs
     from wmpl.Trajectory.GeocentricTrajectory import GeocentricTrajectory
 
     if solver_kwargs is None:
