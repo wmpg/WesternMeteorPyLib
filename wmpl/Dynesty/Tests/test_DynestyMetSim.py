@@ -145,6 +145,11 @@ def testTooManyFragmentsAreRejected():
         with patch.object(signal, 'alarm', side_effect=AssertionError("time limit")):
             assert problem.logLikelihood() == log_likelihood
 
+    # Check that the checkpoints of MPI runs with a time limit can be continued
+    guess, flags_dict = problem.linearSample()
+    assert DynestyMetSim.logLikelihoodDynesty(guess, problem.obs, flags_dict, problem.fixed_values, 20) \
+        == log_likelihood
+
 
 
 def makeRisingSim():

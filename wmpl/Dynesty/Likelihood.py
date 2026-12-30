@@ -1122,7 +1122,7 @@ def simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var):
 
 
 
-def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var):
+def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=None):
     """ Calculate the log-likelihood for Dynesty.
 
     Arguments:
@@ -1130,6 +1130,9 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var):
         obs_metsim_obj: [object] Observation object containing observed data.
         flags_dict: [dict] Dictionary of flags defining variable types and transformations.
         fix_var: [dict] Dictionary of fixed variables.
+
+    Keyword arguments:
+        timeout: [float] Not used. The checkpoints of old MPI runs call the function with it.
 
     Return:
         log_likelihood: [float] Calculated log-likelihood (or -np.inf if the sample is rejected).
