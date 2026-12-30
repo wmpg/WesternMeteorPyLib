@@ -5661,38 +5661,14 @@ class MetSimGUI(QMainWindow):
                     mass_ax = wake_ht_plot.twinx()
                     mass_ax.set_yscale("log")
 
-                    frag_main = None
-                    frag_len_list = []
-                    #m_init_list = []
-                    m_list = []
-                    for frag in wake.frag_list:
-
-                        if frag.main:
-                            frag_main = frag
-
-                        if frag.m > 1.0e-11:
-
-                            # Compute the fragment length on the wake plot
-                            frag_wake_len = frag.length - wake.leading_frag_length
-
-                            frag_len_list.append(frag_wake_len)
-                            #m_init_list.append(frag.m_init)
-                            m_list.append(frag.m)
-
-
                     # Plot the mass of the main fragment
-                    if frag_main is not None:
-                        # mass_ax.scatter(frag_main.length - wake.leading_frag_length, frag_main.m_init, c='k', \
-                        #     s=10, alpha=0.5)
-                        mass_ax.scatter(frag_main.length - wake.leading_frag_length, frag_main.m, c='r', \
-                            s=20, alpha=0.5)
-
-
-                    # # Plot the fragment initial mass at the position of the fragment length
-                    # mass_ax.scatter(frag_len_list, m_init_list, c='k', s=0.5, label="$m_0$")
+                    mass_ax.scatter(wake.length_points[wake.main_points], \
+                        wake.mass_points[wake.main_points], c='r', s=20, alpha=0.5)
 
                     # Plot the instantaneous fragment mass
-                    mass_ax.scatter(frag_len_list, m_list, c='r', s=0.5, label="$m$")
+                    visible = wake.mass_points > 1.0e-11
+                    mass_ax.scatter(wake.length_points[visible], wake.mass_points[visible], c='r', s=0.5, \
+                        label="$m$")
 
 
                     # Set the mass range (from ablation limit to initial mass)

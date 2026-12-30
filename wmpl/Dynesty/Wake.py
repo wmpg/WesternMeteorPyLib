@@ -335,7 +335,7 @@ def lightExtent(wake):
     back_gap, front_gap = np.zeros(len(length)), np.zeros(len(length))
 
     # Sort the fragments by the initial mass, and by the length for the same mass
-    mass = np.array([frag.m_init for frag in wake.frag_list])
+    mass = wake.mass_init_points
     order = np.lexsort((length, mass))
     same = np.isclose(mass[order][1:], mass[order][:-1], rtol=1e-9, atol=0)
     gap = np.where(same, np.diff(root[order]), 0.0)

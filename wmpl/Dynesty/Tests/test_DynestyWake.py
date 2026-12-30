@@ -245,12 +245,8 @@ def testLightExtent():
         where they are.
     """
 
-    class Fragment(object):
-        def __init__(self, m_init):
-            self.m_init = m_init
-
     class SimulatedWake(object):
-        frag_list = [Fragment(mass) for mass in (1e-9, 1e-3, 1e-9, 1e-9)]
+        mass_init_points = np.array([1e-9, 1e-3, 1e-9, 1e-9])
         length_points = np.array([-10.0, 0.0, -30.0, -18.0])
 
     back, front = lightExtent(SimulatedWake())
