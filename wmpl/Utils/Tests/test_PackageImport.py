@@ -39,14 +39,14 @@ def runPython(code):
 
 
 def testModulesAreImportedOnceUnderTheirFullNames():
-    """ Check in a fresh process that after importing the correlator and the GUI, no module is also loaded
+    """ Check in a fresh process that after importing the correlator and MetSim, no module is also loaded
         without the wmpl prefix, and that a module reached through the package attributes is the one in
         sys.modules.
     """
 
     # List the modules loaded under the names of the top-level packages of wmpl, without the prefix
     code = "import pkgutil, sys, wmpl; import wmpl.Utils.AtmosphereDensity as module; " \
-        "import wmpl.Trajectory.CorrelateRMS, wmpl.MetSim.GUI; " \
+        "import wmpl.Trajectory.CorrelateRMS, wmpl.MetSim.MetSimErosion; " \
         "print(module is sys.modules['wmpl.Utils.AtmosphereDensity']); " \
         "packages = [info.name for info in pkgutil.iter_modules(wmpl.__path__)]; " \
         "print(sorted(name for name in sys.modules if name.split('.')[0] in packages))"
