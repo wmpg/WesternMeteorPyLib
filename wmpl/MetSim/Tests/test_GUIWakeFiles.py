@@ -120,3 +120,12 @@ def testHeightsAtTheTimeOfTheFrame(tmp_path):
 
     assert np.allclose([point.ht for point in container.points], heights, atol=2.0)
     assert np.allclose([point.leading_frag_length for point in container.points], -10.0*n_points, atol=0.5)
+
+    # The wake is the same if the site is called as in a trajectory with other cameras
+    traj.observations[0].station_id = "01T'-Mirfit"
+    renamed = loadWakeFile(traj, str(file_path))
+    assert [point.ht for point in renamed.points] == [point.ht for point in container.points]
+
+    # A file of a site which is not in the trajectory is not used
+    traj.observations[0].station_id = '02T'
+    assert loadWakeFile(traj, str(file_path)) is None

@@ -581,7 +581,7 @@ Measure the wake in mirfit, which saves one `wid_<site>_<frame>.txt` file for ev
 ```bash
 python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE" --wake "PATH_TO_WAKE_FOLDER"
 ```
-The files of the sites in the pickle file are used. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same folder is needed to resume or plot a run which fits the wake. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
+The files of the sites in the pickle file are used. The file `wid_01_<frame>.txt` belongs to the station `1`, as in the trajectories of mirfit, or to `01T`, also with an ending such as `01T'-Mirfit`, if the trajectory has other cameras too. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same folder is needed to resume or plot a run which fits the wake. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
 
 ![Fit of a simulated CAMO meteor with the wake](../Docs/figures/Dynesty_wake.png)
 

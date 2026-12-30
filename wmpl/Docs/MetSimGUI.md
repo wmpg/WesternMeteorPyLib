@@ -64,7 +64,7 @@ python -m wmpl.MetSim.GUI 20240313_080411_trajectory.pickle --lc light_curve.csv
 | `-c`, `--lc` | Adds a light curve from a CSV file, see [below](#light-curve-file). |
 | `-e`, `--ecsv` | Adds observations from ECSV files. Wildcards can be used, e.g. `/path/*.ecsv`. |
 | `-m`, `--met` | Adds the magnitudes or the lag from a METAL or mirfit `.met` file. |
-| `-w`, `--wid` | Loads mirfit `wid` files with the wake. Wildcards can be used, e.g. `/path/wid*.txt`. |
+| `-w`, `--wid` | Loads mirfit `wid` files with the wake. Wildcards can be used, e.g. `/path/wid*.txt`. The file `wid_01_<frame>.txt` belongs to the station `1` or `01T`, also with an ending such as `01T'-Mirfit`. |
 | `-a`, `--all` | Finds the trajectory, ECSV, METAL `.met` and `wid` files by itself. For data in `20200526_012345_mir` and `20200526_012345_met`, give `/path/20200526_012345 --all`. |
 | `--usg` | Opens a [USG/CNEOS input file](#usgcneos-input-file) instead of a trajectory. |
 | `--refitatm` | Fits the air density of an old saved fit again, instead of using the saved one. |
