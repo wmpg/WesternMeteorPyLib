@@ -11,6 +11,7 @@ diagram, and they give the initial and final masses, the dynamic mass at the end
 - [The fit to the lag](#the-fit-to-the-lag)
 - [Uncertainties of alpha and beta](#uncertainties-of-alpha-and-beta)
 - [The summary plot and the final masses](#the-summary-plot-and-the-final-masses)
+- [Start points for a strewn field model](#start-points-for-a-strewn-field-model)
 - [Example: the 2020-01-09 fireball over Croatia](#example-the-2020-01-09-fireball-over-croatia)
 - [When beta only has an upper limit](#when-beta-only-has-an-upper-limit)
 - [When the lag gives no upper limit of beta](#when-the-lag-gives-no-upper-limit-of-beta)
@@ -267,6 +268,27 @@ the survival diagram is marked as not constrained.
 
 The initial mass is not shown in the plots, as the dynamics alone do not constrain it well (it is usually
 underestimated 4-10 times).
+
+---
+
+## Start points for a strewn field model
+
+Every run prints the start points for a strewn field model in the form of Table 1 of [Moilanen et al.
+(2021)](https://doi.org/10.1093/mnras/stab586): the height above sea level, the WGS84 coordinates, the azimuth
+towards which the meteor moves (0 = N, 90 = E), the slope of the path, the velocity and the deceleration. They
+are given every 5 km, or at the heights given in km with `--startht`:
+
+```
+python -m wmpl.Utils.AlphaBeta /path/to/20200109_232639_trajectory.pickle --errors --startht 45 32.5
+```
+
+The direction is that of the path over the ground at every height, so it changes along the path with the
+curvature of the Earth. The velocity is relative to the ground, and the deceleration is that by the drag
+alone, without gravity. With `--errors`, the ranges of the velocity and the deceleration of the models within
+the 95% interval are given too. With `--saveplots`, the table is saved as
+`<timestamp>_alpha_beta_start_points.csv`. The uncertainties of the position and the direction are in the
+trajectory report. The table does not say which height to start from: that paper advises a point where the
+trajectory is accurate, not at the peak brightness or close to the end.
 
 ---
 
