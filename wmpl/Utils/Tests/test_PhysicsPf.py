@@ -27,7 +27,8 @@ from wmpl.Trajectory.Tests.SyntheticTrajectory import DragMeteor, JDT_REF, obser
 from wmpl.Utils.AlphaBeta import alphaBetaVelocity, rescaleHeightToExponentialAtmosphere
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect
 from wmpl.Utils.Physics import averageZenithDistance, calcMass, calcPf, groundDragFit, groundVelocityFit, \
-    maxDynamicPressure, photometricMassBorovicka2022, trajectoryLatLon, trajectoryLightCurve
+    lightCurveHeights, maxDynamicPressure, photometricMassBorovicka2022, trajectoryLatLon, \
+    trajectoryLightCurve
 from wmpl.Utils.Pickling import loadPickle
 from wmpl.Utils.TrajConversions import cartesian2Geo, eci2RaDec, raDec2AltAz
 
@@ -290,6 +291,31 @@ def testTheLightCurveIsTheOneOfAggregateAndPlot():
     assert np.all((ht_arr <= traj.rbeg_ele + 1000) & (ht_arr >= traj.rend_ele - 1000))
 
     assert computeMass(traj, 1210) == calcMass(time_arr, mag_arr, traj.orbit.v_avg_norot, P_0m=1210)
+
+
+
+def testTheLightCurveHasTheIgnoredPointsAtTheHeightsOfTheirTimes():
+    """ Check that the points which are ignored in the trajectory stay in the light curve, at the height at
+        which the meteor was at their times instead of the one of their positions. The ones before the first
+        used point or after the last one keep their heights.
+    """
+
+    traj = loadPickle(EXAMPLE_DIR, EXAMPLE_PICKLE)
+    light_curve = trajectoryLightCurve(traj)
+
+    # Ignore every third point between the first and the last one, with positions far off
+    for obs in traj.observations:
+        obs.ignore_list = np.array(obs.ignore_list)
+        obs.ignore_list[1:-1:3] = 1
+        obs.model_ht[1:-1:3] += 5000.0
+
+    for values, values_ignored, tol in zip(light_curve, trajectoryLightCurve(traj), (0.0, 0.0, 200.0)):
+        assert np.allclose(values, values_ignored, atol=(tol + 1e-9), rtol=0)
+
+    # Ignore the first and the last point too
+    obs = traj.observations[0]
+    obs.ignore_list[[0, -1]] = 1
+    assert np.array_equal(lightCurveHeights(obs)[[0, -1]], obs.model_ht[[0, -1]])
 
 
 

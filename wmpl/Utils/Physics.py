@@ -442,6 +442,32 @@ def calcKB(lat, lon, ht_beg, jd, v, zenith_angle, gmn_correction=False):
 
 
 
+def lightCurveHeights(obs):
+    """ Compute the heights of the points of a station for its light curve. The positions of the points which
+        are ignored in the trajectory are not reliable, so their heights are interpolated at their times
+        between the points which are used. The ones before the first used point or after the last one keep
+        their heights.
+
+    Arguments:
+        obs: [ObservedPoints object] Observations of one station of a solved trajectory.
+
+    Return:
+        [ndarray] Heights (m).
+    """
+
+    time_data = np.array(obs.time_data)
+    heights = np.array(obs.model_ht, dtype=np.float64)
+    used = np.array(obs.ignore_list) == 0
+
+    # Interpolate the heights of the ignored points between the used ones
+    if np.any(used):
+        between = ~used & (time_data > np.min(time_data[used])) & (time_data < np.max(time_data[used]))
+        heights[between] = np.interp(time_data[between], time_data[used], heights[used])
+
+    return heights
+
+
+
 def trajectoryLightCurve(traj, mag_limit=8.0):
     """ Extract the light curve of a solved trajectory, as AggregateAndPlot.computeMass() takes it for the
         photometric mass.
@@ -483,7 +509,9 @@ def trajectoryLightCurve(traj, mag_limit=8.0):
         if not np.any(mag_filter):
             continue
 
-        for t, mag, ht in zip(obs.time_data[mag_filter], abs_mags[mag_filter], obs.model_ht[mag_filter]):
+        for t, mag, ht in zip(obs.time_data[mag_filter], abs_mags[mag_filter], \
+            lightCurveHeights(obs)[mag_filter]):
+
             if np.isfinite(ht):
                 time_mag_ht.append([t, mag, ht])
 

@@ -101,6 +101,24 @@ def testThePhotometricMassUsesTheChosenModel():
 
 
 
+def testIgnoredPointsCountForThePhotometricMass():
+    """ Check that the photometric mass has the magnitudes of the points which were ignored in the trajectory,
+        e.g. those of a saturated flare, but not the ones of a station which was ignored as a whole.
+    """
+
+    # Ignore the brightest part of the light curve
+    gui = _standIn()
+    obs = gui.traj.observations[0]
+    obs.ignore_list[30:70] = 1
+    assert np.isclose(MetSimGUI.calcPhotometricMass(gui)[1], _expectedMass(0.007), rtol=1e-12)
+
+    # Add a brighter station which the solver ignored
+    gui.traj.observations.append(SimpleNamespace(time_data=TIME, absolute_magnitudes=MAG_ABS - 5.0, \
+        ignore_list=np.ones(len(TIME), dtype=int)))
+    assert np.isclose(MetSimGUI.calcPhotometricMass(gui)[1], _expectedMass(0.007), rtol=1e-12)
+
+
+
 def testVelocityModelRescalesTheInitialMass():
     """ Check the mass and input box when switching from constant efficiency to type 9 and then iron. """
 
