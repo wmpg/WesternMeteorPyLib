@@ -24,7 +24,7 @@ from wmpl.Utils.Physics import GAMMA_A, dynamicPressure, dynamicMass, earthRotat
 from wmpl.Utils.Plotting import stationColors
 from wmpl.Utils.AtmosphereDensity import getAtmDensity_vect, addAtmosphereArguments, setAtmosphere, \
     loadAtmosphereProfile, atmDensProfileMSIS, atmProfileJoinFactor, msisModelName
-from wmpl.Utils.TrajConversions import EARTH, G
+from wmpl.Utils.TrajConversions import EARTH, G, latLonAlt2ECEF, ecef2ENU
 
 
 # Scale height
@@ -1714,6 +1714,72 @@ class AlphaBetaPath(object):
         decel = np.interp(length, self.length_grid, decel_grid)
 
         return vel, decel
+
+
+def trajectoryStartPoints(length_data, lat_data, lon_data, ht_data, ht_start):
+    """ Compute the position and the ground-fixed direction of the motion at the given heights along the path,
+        e.g. as the start points of a strewn field model (Table 1 of Moilanen et al. 2021).
+
+        The coordinates of the points are smoothed with cubic polynomials in the distance along the path. The
+        direction is the tangent to the smoothed path, so it includes the curvature of the Earth and the
+        gravity drop.
+
+    Arguments:
+        length_data: [ndarray] Distance along the path of every point (m).
+        lat_data: [ndarray] Latitude of every point (rad).
+        lon_data: [ndarray] Longitude of every point (rad).
+        ht_data: [ndarray] Height of every point above sea level (m).
+        ht_start: [ndarray] Heights of the start points, within the observed heights (m).
+
+    Return:
+        (length, lat, lon, azim, slope):
+            - length: [ndarray] Distance along the path of every start point (m).
+            - lat: [ndarray] Latitude (rad).
+            - lon: [ndarray] Longitude (rad).
+            - azim: [ndarray] Azimuth towards which the meteor moves, +E of due N (rad).
+            - slope: [ndarray] Slope of the path below the horizontal (rad).
+    """
+
+    ht_start = np.atleast_1d(np.asarray(ht_start, dtype=np.float64))
+
+    if (np.min(ht_start) < np.min(ht_data)) or (np.max(ht_start) > np.max(ht_data)):
+        raise ValueError("The start points have to be within the observed heights, {:.2f} - {:.2f} km" \
+            .format(np.min(ht_data)/1000, np.max(ht_data)/1000))
+
+    # Normalize the distance, and keep the longitudes continuous
+    length_beg, length_span = np.min(length_data), np.ptp(length_data)
+    x_data = (length_data - length_beg)/length_span
+    lon_ref = meanAngle(lon_data)
+    lon_diff = (lon_data - lon_ref + np.pi)%(2*np.pi) - np.pi
+
+    # Smooth the coordinates of the path
+    lat_poly = np.polyfit(x_data, lat_data, 3)
+    lon_poly = np.polyfit(x_data, lon_diff, 3)
+    ht_poly = np.polyfit(x_data, ht_data, 3)
+
+    # Find the distance at which the path reaches every height
+    x_grid = np.linspace(0, 1, 10001)
+    ht_grid = np.minimum.accumulate(np.polyval(ht_poly, x_grid))
+    x_start = np.interp(ht_start, ht_grid[::-1], x_grid[::-1])
+
+    def _ecef(x):
+        """ ECEF coordinates of the smoothed path. """
+
+        return np.array([latLonAlt2ECEF(lat, lon, ht) for lat, lon, ht in zip(np.polyval(lat_poly, x), \
+            lon_ref + np.polyval(lon_poly, x), np.polyval(ht_poly, x))])
+
+    lat_start = np.polyval(lat_poly, x_start)
+    lon_start = lon_ref + np.polyval(lon_poly, x_start)
+
+    # Direction of the motion in the local horizontal system
+    dx = 1e-3
+    motion = _ecef(x_start + dx) - _ecef(x_start - dx)
+    east, north, up = ecef2ENU(lat_start, lon_start, *motion.T)
+    azim = np.arctan2(east, north)%(2*np.pi)
+    slope = np.arctan2(-up, np.hypot(east, north))
+
+    return length_beg + x_start*length_span, lat_start, (lon_start + np.pi)%(2*np.pi) - np.pi, azim, slope
+
 
 
 def fitAlphaBetaLag(time_data, length_data, ht_data, v_init, x0_alpha_beta=None, fit_v_init=True, \
@@ -8398,12 +8464,17 @@ if __name__ == "__main__":
         "velocity (Stevenson et al. 2026) and fit alpha to the lag, with the full fit only. That paper " \
         "takes 0.025 for asteroidal and 0.050 for cometary sporadic meteoroids, and 0.0743 for small irons.")
 
+    arg_parser.add_argument('--startht', metavar='START_HT', type=float, nargs='+', default=None, \
+        help="Heights in km at which to give the start points for a strewn field model (Table 1 of " \
+        "Moilanen et al. 2021). By default, every 5 km within the observed heights.")
+
     arg_parser.add_argument('-x', '--hideplots', action="store_true", \
         help="Don't show the plots on the screen. Combine with --saveplots to only write them to disk.")
 
     arg_parser.add_argument('-s', '--saveplots', action="store_true", \
         help="Save the plots as PNGs to the trajectory pickle directory, named after the trajectory "
-        "timestamp: the summary (e.g. 20191023_091225_alpha_beta_summary.png) and the dynamic pressure.")
+        "timestamp: the summary (e.g. 20191023_091225_alpha_beta_summary.png) and the dynamic pressure. "
+        "Also save the start points for a strewn field model as a CSV file.")
 
     # Add the atmosphere model options
     addAtmosphereArguments(arg_parser)
@@ -9109,6 +9180,74 @@ if __name__ == "__main__":
                 ht_dyn/1000))
 
         print("-----------------------------------")
+
+        ### ###
+
+
+        ### Give the start points for a strewn field model ###
+
+        # Take the given heights, or every 5 km within the observed heights
+        ht_min, ht_max = np.min(ht_data), np.max(ht_data)
+        if cml_args.startht is not None:
+            ht_start = np.sort(1000*np.array(cml_args.startht))[::-1]
+            outside = (ht_start < ht_min) | (ht_start > ht_max)
+            if np.any(outside):
+                print()
+                print("NOTE: No start points at {:s} km, outside the observed heights, {:.2f} - {:.2f} " \
+                    "km".format(", ".join(["{:g}".format(ht/1000) for ht in ht_start[outside]]), \
+                    ht_min/1000, ht_max/1000))
+            ht_start = ht_start[~outside]
+        else:
+            ht_start = np.arange(5000*np.ceil(ht_min/5000), ht_max, 5000)[::-1]
+
+        if len(ht_start):
+
+            length_start, lat_start, lon_start, azim_start, slope_start = trajectoryStartPoints(length_path, \
+                lat_data, lon_data, ht_data, ht_start)
+
+            # Velocities relative to the ground, which the full fit gives directly
+            ground_offset = 0.0 if (cml_args.lagfit == 'full') \
+                else airSpeedAlongPath(traj.state_vect_mini, traj.radiant_eci_mini)
+            vel_start, decel_start = ab_path.velocityDeceleration(length_start, alpha, beta, v_init)
+            vel_start = vel_start - ground_offset
+
+            # Range of the velocity and the deceleration of the models within the 95% interval
+            start_models = np.array([ab_path.velocityDeceleration(length_start, a, b, v0) \
+                for a, b, v0 in interval_models])
+
+            start_header = ["Ht (m)", "Lat (deg)", "Lon (deg)", "Azim (deg)", "Slope (deg)", "V (m/s)", \
+                "Decel (m/s^2)"]
+            start_formats = ["{:.0f}", "{:.5f}", "{:.5f}", "{:.2f}", "{:.2f}", "{:.0f}", "{:.1f}"]
+            start_columns = [ht_start, np.degrees(lat_start), np.degrees(lon_start), np.degrees(azim_start), \
+                np.degrees(slope_start), vel_start, decel_start]
+            if len(start_models):
+                start_header += ["V 95% low", "V 95% high", "Decel 95% low", "Decel 95% high"]
+                start_formats += ["{:.0f}", "{:.0f}", "{:.1f}", "{:.1f}"]
+                start_columns += [np.min(start_models[:, 0], axis=0) - ground_offset, \
+                    np.max(start_models[:, 0], axis=0) - ground_offset, \
+                    np.min(start_models[:, 1], axis=0), np.max(start_models[:, 1], axis=0)]
+
+            start_rows = [[fmt.format(value) for fmt, value in zip(start_formats, row)] \
+                for row in zip(*start_columns)]
+
+            print()
+            print("Start points for a strewn field model (Table 1 of Moilanen et al. 2021):")
+            print("------------------------------------------------------------------------")
+            print("  ".join(["{:>14s}".format(name) for name in start_header]))
+            for row in start_rows:
+                print("  ".join(["{:>14s}".format(value) for value in row]))
+            print("End height   = {:.0f} m".format(ht_min))
+            print("Bulk density = {:d} kg/m^3 (assumed)".format(int(cml_args.dens)))
+            print("  Heights above sea level, WGS84 coordinates (+N, +E), azimuth towards which the meteor " \
+                "moves (0 = N, 90 = E)")
+            print("  Velocity relative to the ground, deceleration by the drag alone, without gravity")
+            print("------------------------------------------------------------------------")
+
+            if cml_args.saveplots:
+                start_path = os.path.join(dir_path, traj.file_name + "_alpha_beta_start_points.csv")
+                with open(start_path, 'w') as f:
+                    for row in [start_header] + start_rows:
+                        f.write(",".join(row) + "\n")
 
         ### ###
 
