@@ -17,7 +17,7 @@ from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase
 from wmpl.Trajectory.CorrelateEngine import MCMODE_CANDS, MCMODE_PHASE1, MCMODE_PHASE2, \
     TrajectoryConstraints, TrajectoryCorrelator
 from wmpl.Trajectory.CorrelateRMS import RMSDataHandle, TrajectoryReduced
-from wmpl.Trajectory.Tests.test_CorrelateDistributed import FakeSFTP, _makeNodeHome
+from wmpl.Trajectory.Tests.test_CorrelateDistributed import FakeSFTP, _makeNodeHome, reportOfficialCode
 from wmpl.Trajectory.Tests.test_CorrelateGeocentricRouting import _boundTraj
 from wmpl.Trajectory.Tests.test_CorrelateVersions import setDatabaseValues
 from wmpl.Utils.Pickling import loadPickle
@@ -629,6 +629,7 @@ class ChildNode(SmallCorrelator):
 
 
         monkeypatch.setattr(correlate_rms.RemoteDataHandler, 'getSFTPConnection', connect)
+        reportOfficialCode(monkeypatch)
         monkeypatch.setattr(OfficialCommitChecker, 'isOfficial', lambda self, commit: True)
         super().__init__(node_dir, monkeypatch, mc_mode, mc_shift=mc_shift)
 

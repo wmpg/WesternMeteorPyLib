@@ -123,9 +123,9 @@ OFFICIAL_TEST_COMMIT = 'a'*40
 
 
 
-@pytest.fixture(autouse=True)
-def officialChildCode(monkeypatch):
-    """ Let the test children report the official test commit without local modifications.
+def reportOfficialCode(monkeypatch):
+    """ Let the child nodes report the official test commit without local modifications, whatever the state of
+        the code which is tested.
 
     Arguments:
         monkeypatch: [MonkeyPatch] Pytest fixture.
@@ -133,6 +133,18 @@ def officialChildCode(monkeypatch):
 
     monkeypatch.setattr(rdh_mod, 'wmplGitInfo', lambda: {'commit': OFFICIAL_TEST_COMMIT, 'branch': 'master', \
         'origin': 'https://example.org/wmpl.git', 'dirty': False})
+
+
+
+@pytest.fixture(autouse=True)
+def officialChildCode(monkeypatch):
+    """ Let the test children report the official test commit and the present solver version.
+
+    Arguments:
+        monkeypatch: [MonkeyPatch] Pytest fixture.
+    """
+
+    reportOfficialCode(monkeypatch)
     monkeypatch.setattr(rdh_mod, 'SOLVER_VERSION', SOLVER_VERSION)
 
 
