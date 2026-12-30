@@ -4,7 +4,9 @@ from __future__ import print_function, division, absolute_import
 
 import copy
 import json
+import os
 import pickle
+import shutil
 import types
 
 import matplotlib.pyplot as plt
@@ -12,15 +14,15 @@ import numpy as np
 import pytest
 import scipy.stats
 
-from wmpl.Dynesty.DynestyMetSim import constructConstants, describeRunSettings, jsonDefault, \
-    runSimulationDynesty
+from wmpl.Dynesty.DynestyMetSim import autoSetupDynestyFiles, constructConstants, describeRunSettings, \
+    jsonDefault, runSimulationDynesty
 from wmpl.Dynesty.Plots import plotWake
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, boundsMinMaxFlags
-from wmpl.Dynesty.Tests.test_DynestyGroundFrame import _observations
+from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE, _observations
 from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_NOISE, WAKE_NOISE_RANGE, WAKE_PSF, \
-    WAKE_SCALE_SIGMA, WakeProfile, bestWakeNoise, chooseWakeProfiles, defaultPointSpread, findWakeFiles, \
-    lightExtent, logLikelihoodWake, matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, \
-    wakeExtension, wakeHeightsToSimulate
+    WAKE_SCALE_SIGMA, WakeError, WakeProfile, bestWakeNoise, chooseWakeProfiles, defaultPointSpread, \
+    findWakeFiles, findWakeFolder, lightExtent, logLikelihoodWake, matchWakes, measureBackgroundNoise, \
+    measurePointSpread, pointSpread, wakeExtension, wakeHeightsToSimulate
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.Math import scaleByNoise
@@ -336,6 +338,94 @@ def testFilesOfOtherSites(tmp_path):
 
     # The trajectory from the EMCCD cameras has none of the sites
     assert findWakeFiles(Trajectory(['01G', '02G', '01K', '11T', '01TX']), str(tmp_path)) == []
+
+
+
+def _writeWake(folder, elev, azim, frames=(4, 7, 10), intensity=1000):
+    """ Write wake files of site 1 for a meteor which moves on the given track.
+
+    Arguments:
+        folder: [Path] Folder for the files.
+        elev: [ndarray] Elevations of the leading fragment in all frames (radians).
+        azim: [ndarray] Azimuths of the leading fragment in all frames, +E of due N (radians).
+
+    Keyword arguments:
+        frames: [tuple of int] Frames for which the files are written.
+        intensity: [float] Brightness of the leading fragment. 1000 by default.
+    """
+
+    folder.mkdir(parents=True, exist_ok=True)
+
+    # Space the points by a small part of the motion between the frames, with positive numbers in the wake as in
+    #   the files of mirfit
+    numbers = np.arange(-40, 61)
+    for frame in frames:
+
+        track = frame + numbers/200.0
+        theta = 90 - np.degrees(np.interp(track, np.arange(len(elev)), elev))
+        phi = 90 - np.degrees(np.interp(track, np.arange(len(azim)), np.unwrap(azim)))
+        light = intensity*np.exp(-np.abs(numbers)/np.where(numbers > 0, 10.0, 2.0))
+
+        lines = ["{:d} {:.5f} {:+.5f} 100 95 0 0 {:.0f} 0 0 0 0".format(*values) \
+            for values in zip(numbers, theta, phi, light)]
+        (folder/'wid_01_{:03d}.txt'.format(frame)).write_text("# wid\n" + "\n".join(lines) + "\n")
+
+
+
+def testFoundWakeFolder(tmp_path):
+    """ Check that the wake of the meteor is found below the folder of its pickle file, and that the wakes of
+        other meteors are not taken.
+    """
+
+    # A track 2 deg long, seen from one site
+    elev, azim = np.radians(np.linspace(50, 48, 30)), np.radians(np.linspace(359, 361, 30)%360)
+    obs = types.SimpleNamespace(station_id='1', elev_data=elev, azim_data=azim)
+    pickle_file = tmp_path/'event'/'event_trajectory.pickle'
+    pickle_file.parent.mkdir()
+    with open(str(pickle_file), 'wb') as f:
+        pickle.dump(types.SimpleNamespace(observations=[obs]), f)
+
+    # There is no wake, or only one of a meteor in another part of the sky
+    assert findWakeFolder([str(pickle_file)]) == ""
+    _writeWake(tmp_path/'event'/'other_mir', elev + np.radians(2.0), azim)
+    assert findWakeFolder([str(pickle_file)]) == ""
+
+    # The names of the folders may have brackets
+    wake_dir = tmp_path/'event'/'skyfit2 [1]'/'event_mir'
+    _writeWake(wake_dir, elev, azim)
+    assert findWakeFolder([str(pickle_file)]) == str(wake_dir)
+
+    # The wake is found if the pickle file with its sites is in the folder of the other cameras, but not with
+    #   other kinds of files
+    json_file = tmp_path/'event'/'skyfit2 [1]'/'event.json'
+    assert findWakeFolder([str(json_file), str(pickle_file)]) == str(wake_dir)
+    assert findWakeFolder([str(json_file)]) == ""
+
+    # A copy of the files does not matter, but the user has to choose between different ones
+    _writeWake(tmp_path/'event'/'wake', elev, azim)
+    assert os.path.basename(findWakeFolder([str(pickle_file)])) in ('event_mir', 'wake')
+    _writeWake(tmp_path/'event'/'wake', elev, azim, intensity=900)
+    with pytest.raises(WakeError, match="--wake"):
+        findWakeFolder([str(pickle_file)])
+
+
+
+def testFoundWakeIsFitted(tmp_path):
+    """ Check that the wake below the folder of the pickle file is loaded without giving its folder. """
+
+    shutil.copy(os.path.join(EXAMPLE_DIR, EXAMPLE_PICKLE), str(tmp_path))
+    with open(str(tmp_path/EXAMPLE_PICKLE), 'rb') as f:
+        traj = pickle.load(f, encoding='latin1')
+
+    obs, = [obs for obs in traj.observations if obs.station_id.startswith('01T')]
+    _writeWake(tmp_path/'event_mir', obs.elev_data, obs.azim_data)
+
+    # The input is the folder or the file
+    for input_path in (tmp_path, tmp_path/EXAMPLE_PICKLE):
+        finder = autoSetupDynestyFiles(str(input_path), output_dir=str(tmp_path/'out'))
+        obs_data = finder.obsInstance(finder.base_names[0])
+        assert obs_data.available_data == DEFAULT_FIT_DATA + ('wake', )
+        assert len(obs_data.wake_profiles) == 3
 
 
 

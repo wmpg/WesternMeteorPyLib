@@ -115,7 +115,7 @@ Which options are needed depends on the observations:
 | Fireball with a separate light curve | [`--lc`](#the-light-curve-file) |
 | Fireball seen by US government sensors (CNEOS) | [`--usg`](#usgcneos-fireballs) with a manual fit or a prior file |
 | Fireball with a manual fit | [`--metsim_json`](#starting-from-a-manual-fit), [`--rel_noise`](#relative-noise-of-the-light-curve), and `--fit_params` if it has many fragments |
-| CAMO meteor with a measured wake | [`--wake`](#the-wake) |
+| CAMO meteor with a measured wake | none if the wake files are in the folder of the pickle file or its subfolders, otherwise [`--wake`](#the-wake) |
 | Meteorite fall, or a light curve with an uncertain calibration | [`--final_mass`, `--mag_offset`](#recovered-mass-and-calibration-error) |
 | Light curve or lag which cannot be trusted | `--fit_data lag` or `--fit_data lum` |
 
@@ -266,13 +266,13 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--final_mass_error` | Relative error of `--final_mass` or `--final_mass_min`, 0.05 by default. |
 | `--camera` | Path to a `.camera` file, which chooses the stations and their settings, see [The Camera File](#the-camera-file). |
 | `--lc` | Path to a CSV file with the light curve, which is used in place of the one in the pickle file, see [The Light Curve File](#the-light-curve-file). |
-| `--wake` | Folder with the [wake profiles](#the-wake) measured with mirfit (`wid_*.txt`), which are fitted together with the light curve and the lag. |
+| `--wake` | Folder with the [wake profiles](#the-wake) measured with mirfit (`wid_*.txt`), which are fitted together with the light curve and the lag. By default they are looked for in the folder of the pickle file and in its subfolders. |
 | `--n_wakes` | Number of wake profiles which are fitted, 10 by default, see [The Wake](#the-wake). `0` fits all. |
 | `--fit_problem` | The input is a `_fit_problem.json` file saved by the MetSim GUI, see [Runs Started in the MetSim GUI](#runs-started-in-the-metsim-gui). |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
 | `--pick_pos` | Position of the picks in the frames (0 to 1), as the meteor moves during the exposure. The heights of the light curve are moved to the end of the frames. <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs).<br>• `1`: Trailing edge. |
 | `--cores` | Specify the number of CPU cores to use. Default uses all available cores. Every process uses one thread, so a run does not use more cores than given here. |
-| `--fit_data` | Data to fit: `lum` (light curve), `lag`, `wake` (needs `--wake`), or several of them separated by commas, e.g. `lum,lag`. All the available data by default, so the light curve and the lag, and the wake with `--wake`. The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
+| `--fit_data` | Data to fit: `lum` (light curve), `lag`, [`wake`](#the-wake), or several of them separated by commas, e.g. `lum,lag`. All the available data by default, so the light curve and the lag, and the wake if there are wake files. The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
 | `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |
 | `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
 | `--nlive` | Number of live points. By default 2000 for nautilus and 500 for dynesty. It is only used at the start of a new run, and a resumed run keeps its number. |
@@ -577,11 +577,15 @@ A simulated fireball shows how well the parameters can be recovered. It was made
 ### The Wake
 The CAMO narrow-field cameras resolve the wake, the light of the grains which fall behind the leading fragment. Its shape shows how fast the meteoroid erodes and how fast the grains ablate, which the light curve and the lag alone often do not tell apart.
 
-Measure the wake in mirfit, which saves one `wid_<site>_<frame>.txt` file for every frame, and give the folder with these files:
+Measure the wake in mirfit, which saves one `wid_<site>_<frame>.txt` file for every frame. If these files are in the folder of the pickle file or in one of its subfolders, e.g. in the `_mir` folder of the event, they are found and fitted automatically:
 ```bash
-python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE" --wake "PATH_TO_WAKE_FOLDER"
+python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE"
 ```
-The files of the sites in the pickle file are used. The file `wid_01_<frame>.txt` belongs to the station `1`, as in the trajectories of mirfit, or to `01T`, also with an ending such as `01T'-Mirfit`, if the trajectory has other cameras too. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same folder is needed to resume or plot a run which fits the wake. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
+The folder is printed as `Wake found in: ...`, and `Fitted data: lum, lag, wake` shows that the wake is fitted. This also works for a folder with many events (`"PATH_TO_FOLDER"` in place of the pickle file), where every event gets its own wake. The files are only used if the leading fragment in them is on the track of the meteor (within 0.1 deg of the picks from at least one site), so the wake of another meteor in the same folder is not taken by mistake. If no files match, a note is printed and the wake is not used. If there are several folders with different files for the same meteor, the event is skipped and the folders are listed. Choose one of them, or a folder in another place, with `--wake "PATH_TO_WAKE_FOLDER"`.
+
+To leave the wake out of the fit, e.g. because it is of poor quality, use `--fit_data lum,lag`. The best fit is then only compared with it. Always look at the measured wakes in `_best_fit_wake.png`.
+
+The files of the sites in the pickle file are used. The file `wid_01_<frame>.txt` belongs to the station `1`, as in the trajectories of mirfit, or to `01T`, also with an ending such as `01T'-Mirfit`, if the trajectory has other cameras too. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same wake files are needed to resume or plot a run which fits the wake. A run which was started without the wake is resumed without it. To fit only some of the data, use `--fit_data`, e.g. `--fit_data lag,wake`.
 
 ![Fit of a simulated CAMO meteor with the wake](../Docs/figures/Dynesty_wake.png)
 
@@ -597,7 +601,7 @@ How the wake is compared:
 A `noise_wake` above about 0.3 means that the simulation does not have the shape of the wake, even if the light curve and the lag fit well. Compare the measured and the simulated wakes in `_best_fit_wake.png` in the `fit_plots` folder. With `--metsim_json`, the wake of the manual fit is plotted in `_manual_fit_wake.png` before the run starts, also with `-plot`. Look at it first.
 
 It is worth checking first if the light curve and the lag alone predict the wake, as a fit with the wake has narrow ranges even if the model cannot explain all the data:
-1. Fit only the light curve and the lag, but give the wake as well: `--wake "PATH_TO_WAKE_FOLDER" --fit_data lum,lag`. The best fit is then compared with all measured wakes in `_best_fit_wake.png`, and the relative error of the predicted wake is printed and saved in the log. Look at the plot too: most points are in the smooth tail, so the error can be small even if the simulated leading fragment is much too faint or too bright. A finished run without the wake can also be compared later, with `-plot --wake "PATH_TO_WAKE_FOLDER"`.
+1. Fit only the light curve and the lag with `--fit_data lum,lag`. The best fit is then compared with all measured wakes in `_best_fit_wake.png`, and the relative error of the predicted wake is printed and saved in the log. Look at the plot too: most points are in the smooth tail, so the error can be small even if the simulated leading fragment is much too faint or too bright. A finished run without the wake can also be compared later, with `-plot`.
 2. Fit everything in another output folder, without `--fit_data`, and compare the ranges of the parameters.
 
 If the parameters of the second fit are inside the ranges of the first one, the wake only makes the solution more precise. If they are far outside of them, the model is missing something, e.g. a second erosion stage or a fragmentation, and the narrow ranges of the second fit should not be trusted. Do not use the result of the first fit as the prior of the second one, as the light curve and the lag would then be counted twice.

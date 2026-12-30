@@ -52,7 +52,7 @@ from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, N_EFFECTIVE, \
     RunStopped, nautilusFilePath, isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, \
     runNautilus, restoreNautilusResults
-from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile, findWakeFolder
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, plotJSONDataVsObs, \
     plotSimVsObsResiduals, _init_worker, \
@@ -169,7 +169,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI, of which only the light curve
             is fitted. False by default.
         wake_dir: [str] Path to the folder with the wake profiles measured with mirfit, which are fitted too.
-            The input can then only have one event. Empty string by default.
+            The input can then only have one event. Empty string by default, which looks for the wake of every
+            event in the folder of its pickle file and in the subfolders.
         n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
     Return:
@@ -985,7 +986,8 @@ class autoSetupDynestyFiles:
                 folder of the observations.
             lc_file: [str] Path to a CSV file with the light curve. Empty string by default.
             usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI. False by default.
-            wake_dir: [str] Path to the folder with the measured wake profiles. Empty string by default.
+            wake_dir: [str] Path to the folder with the measured wake profiles. Empty string by default, which
+                looks for them in the folder of the observations and in its subfolders.
             n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
         """
@@ -1266,9 +1268,16 @@ class autoSetupDynestyFiles:
             if camera_file:
                 print("Camera file:", camera_file)
 
+            # Take the folder with the wake given by the user, or find it with the observations
+            wake_dir = self.wake_dir
+            if (not wake_dir) and (not self.usg_input):
+                wake_dir = findWakeFolder(input_paths)
+                if wake_dir:
+                    print("Wake found in:", wake_dir)
+
             observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
-                self.lc_file, usg_input=self.usg_input, wake_dir=self.wake_dir, n_wakes=self.n_wakes)
+                self.lc_file, usg_input=self.usg_input, wake_dir=wake_dir, n_wakes=self.n_wakes)
 
         except (CameraFileError, NoLightCurveError, NoLagError, WakeError) as e:
             print("Skipping {}: {}".format(input_file, e))
@@ -1965,7 +1974,8 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('--wake', metavar='WAKE_DIR', type=str, default="",
         help="Path to the folder with the wake profiles measured with mirfit (wid_<site>_<frame>.txt), " \
-        "which are fitted together with the light curve and the lag.")
+        "which are fitted together with the light curve and the lag. If not given, they are taken from the " \
+        "folder of the pickle file or its subfolders. Use --fit_data lum,lag to leave the wake out of the fit.")
 
     arg_parser.add_argument('--n_wakes', metavar='N_WAKES', type=int, default=WAKE_N_PROFILES, \
         help="Number of wake profiles which are fitted, {:d} by default. They are spread over the whole " \

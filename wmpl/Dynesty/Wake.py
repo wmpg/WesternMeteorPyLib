@@ -4,6 +4,7 @@ from __future__ import print_function, division, absolute_import
 
 import contextlib
 import glob
+import hashlib
 import io
 import os
 import re
@@ -14,7 +15,8 @@ import scipy.optimize
 import scipy.signal
 
 from wmpl.MetSim.GUI import loadWakeFile, wakeStation
-from wmpl.Utils.Math import scaleByNoise
+from wmpl.Utils.Math import angleBetweenSphericalCoords, scaleByNoise
+from wmpl.Utils.Pickling import loadPickle
 
 
 # Part of the wake which is compared with the simulation, behind and in front of the leading fragment (m)
@@ -38,6 +40,9 @@ WAKE_BACKGROUND_SIGMA = 5.0
 
 # Number of fitted profiles
 WAKE_N_PROFILES = 10
+
+# Largest median angle between the leading fragments in the wake files and the picks of the meteor (deg)
+WAKE_MAX_SEPARATION = 0.1
 
 # Fewest points of a profile
 WAKE_MIN_POINTS = 20
@@ -519,7 +524,7 @@ def findWakeFiles(traj, wake_dir):
     """
 
     wake_files = []
-    for file_path in sorted(glob.glob(os.path.join(wake_dir, 'wid_*_*.txt'))):
+    for file_path in sorted(glob.glob(os.path.join(glob.escape(wake_dir), 'wid_*_*.txt'))):
 
         # Take the site as loadWakeFile does, without the zeros in front, and skip the copies of the files
         match = re.match(r'wid_(\d+)_\d+\.txt$', os.path.basename(file_path))
@@ -527,6 +532,109 @@ def findWakeFiles(traj, wake_dir):
             wake_files.append(file_path)
 
     return wake_files
+
+
+
+def isWakeOfTrajectory(traj, wake_files):
+    """ Check that the wake was measured on the meteor of the trajectory. The wake files only have the numbers
+        of the site and the frame, so the directions of the leading fragment are compared with the picks. They
+        have to agree for one site, as the picks of the other one can be from a different plate.
+
+    Arguments:
+        traj: [Trajectory object] Trajectory.
+        wake_files: [list of str] Paths to the wake files of the sites in the trajectory.
+
+    Return:
+        [bool] True if the leading fragments are on the track of the meteor.
+    """
+
+    separations = {}
+    for file_path in wake_files:
+
+        site_id = str(int(os.path.basename(file_path).split('_')[1]))
+        obs = wakeStation(traj, site_id)
+
+        with open(file_path) as f:
+            for line in f:
+                values = line.split()
+                if len(values) and (values[0] == '0'):
+
+                    # The files have the zenith angle, and the azimuth +N of due E
+                    elev = np.pi/2 - np.radians(float(values[1]))
+                    azim = np.pi/2 - np.radians(float(values[2]))
+                    if np.isfinite(elev) and np.isfinite(azim):
+                        separations.setdefault(site_id, []).append(np.min(angleBetweenSphericalCoords(elev, \
+                            azim, np.array(obs.elev_data), np.array(obs.azim_data))))
+
+    return any([np.degrees(np.median(site)) < WAKE_MAX_SEPARATION for site in separations.values()])
+
+
+
+def findWakeFolder(file_paths):
+    """ Find the folder with the wake files of an event, in the folders of its pickle files and in all their
+        subfolders.
+
+    Arguments:
+        file_paths: [list of str] Paths to the files with the observations.
+
+    Return:
+        [str] Path to the folder, an empty string if there is none.
+    """
+
+    # Find all folders with wake files
+    folders = []
+    for file_path in file_paths:
+        for folder, _, names in os.walk(os.path.dirname(file_path) or '.'):
+            if any([name.startswith('wid_') for name in names]) and (folder not in folders):
+                folders.append(folder)
+
+    if not folders:
+        return ""
+
+    # Take the folders with the wake of this meteor, and those with the same files only once
+    wake_folders = {}
+    for file_path in [path for path in file_paths if path.endswith('.pickle')]:
+
+        # Use the first trajectory which has the sites of the wake
+        if wake_folders:
+            break
+
+        traj = loadPickle(*os.path.split(file_path))
+        for folder in sorted(folders):
+
+            wake_files = findWakeFiles(traj, folder)
+            if wake_files and isWakeOfTrajectory(traj, wake_files):
+                wake_folders.setdefault(wakeFilesHash(wake_files), folder)
+
+    if not wake_folders:
+        print("NOTE: The wake files in {:s} are not used, as they do not have the sites or the track of this " \
+            "meteor. Use --wake if they belong to it.".format(", ".join(sorted(folders))))
+        return ""
+
+    if len(wake_folders) > 1:
+        raise WakeError("There are several folders with the wake: {:s}. Choose one with --wake.".format( \
+            ", ".join(wake_folders.values())))
+
+    return list(wake_folders.values())[0]
+
+
+
+def wakeFilesHash(wake_files):
+    """ Compute a hash of the content of the wake files.
+
+    Arguments:
+        wake_files: [list of str] Paths to the files.
+
+    Return:
+        [str] Hash.
+    """
+
+    content = hashlib.md5()
+    for file_path in wake_files:
+        with open(file_path, 'rb') as f:
+            content.update(f.read())
+
+    return content.hexdigest()
 
 
 
