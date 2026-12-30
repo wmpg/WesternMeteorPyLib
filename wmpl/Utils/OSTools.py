@@ -4,6 +4,7 @@ from __future__ import print_function, absolute_import, division
 
 import contextlib
 import datetime
+import gc
 import glob
 import gzip
 import html
@@ -850,6 +851,25 @@ def oneThreadPerProcess():
                 os.environ.pop(var, None)
             else:
                 os.environ[var] = value
+
+
+
+@contextlib.contextmanager
+def pauseGarbageCollector():
+    """ Pause the search of Python for unused objects which refer to each other. It takes a large part of the
+        time of a function which makes a lot of objects and keeps them. It can be used as a context manager or
+        as a decorator.
+    """
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+
+    try:
+        yield
+
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 

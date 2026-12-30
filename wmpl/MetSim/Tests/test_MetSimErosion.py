@@ -19,10 +19,13 @@ Run under pytest, or directly:
     python -m wmpl.MetSim.Tests.test_MetSimErosion --plot  # also save a diagnostic figure
 """
 
+import gc
 import os
 import sys
+from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 import wmpl.MetSim.MetSimErosion as MetSimErosion
 from wmpl.MetSim.GUI import FragmentationEntry
@@ -188,6 +191,50 @@ def _savePlot(save_path=None):
     plt.close(fig)
     print("Saved diagnostic plot to {:s}".format(save_path))
     return save_path
+
+
+
+def testSimulationWithTooManyFragmentsIsGivenUp():
+    """ Check that a simulation ends with an error as soon as the sum of the active fragments over the time
+        steps is above the limit, that a limit which is not reached changes nothing, and that the garbage
+        collector works again after both.
+    """
+
+    const = _makeComplexScenarioConstants()
+    results = np.array(MetSimErosion.runSimulation(const)[1], dtype=float)
+
+    # Count the fragments of every step
+    n_active = []
+    ablateAll = MetSimErosion.ablateAll
+
+    def _countFragments(fragments, const, **kwargs):
+        n_active.append(const.n_active)
+        return ablateAll(fragments, const, **kwargs)
+
+    with patch.object(MetSimErosion, 'ablateAll', _countFragments):
+        limited = MetSimErosion.runSimulation(_makeComplexScenarioConstants(), max_fragment_steps=10**7)[1]
+        n_steps, n_fragment_steps = len(n_active), sum(n_active)
+
+        # Check that the simulation ends one step before the limit is reached
+        with pytest.raises(MetSimErosion.SimulationLimitError):
+            MetSimErosion.runSimulation(_makeComplexScenarioConstants(), \
+                max_fragment_steps=n_fragment_steps - 1)
+
+    assert np.array_equal(np.array(limited, dtype=float), results, equal_nan=True)
+    assert len(n_active) == 2*n_steps - 1
+    assert gc.isenabled()
+
+
+def testDisruptionIsOnlyPrintedIfWanted(capsys):
+    """ Check that the masses of the fragments made by a disruption can be left out of the output. """
+
+    for print_disruption in (True, False):
+        const = _makeComplexScenarioConstants()
+        const.print_disruption = print_disruption
+        MetSimErosion.runSimulation(const)
+
+        assert const.disruption_height is not None
+        assert ("Disrupted mass" in capsys.readouterr().out) == print_disruption
 
 
 if __name__ == "__main__":

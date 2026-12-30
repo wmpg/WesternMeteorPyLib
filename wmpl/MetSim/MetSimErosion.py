@@ -20,6 +20,7 @@ import scipy.stats
 import scipy.integrate
 
 from wmpl.Utils.AtmosphereDensity import atmColumnTable
+from wmpl.Utils.OSTools import pauseGarbageCollector
 from wmpl.Utils.Physics import earthRotationSpeed
 
 
@@ -37,6 +38,11 @@ from wmpl.MetSim.MetSimErosionCyTools import luminousEfficiency, \
 G0 = 9.81
 
 ###
+
+
+class SimulationLimitError(Exception):
+    """ Raised when a simulation has to follow more fragments than allowed, see runSimulation. """
+
 
 
 class Constants(object):
@@ -213,6 +219,9 @@ class Constants(object):
 
         # Height of disruption (will be assigned when the disruption occurs)
         self.disruption_height = None
+
+        # Print the masses of the fragments made by the disruption
+        self.print_disruption = True
 
         # Erosion coefficient to use after disruption
         self.disruption_erosion_coeff = self.erosion_coeff
@@ -1134,13 +1143,14 @@ def disruptFragment(const, frag):
         const.disruption_height = frag.h
 
         # Print the masses of the fragments made by the disruption
-        print('Disrupting id', frag.id)
-        print('Height: {:.3f} km'.format(const.disruption_height/1000))
-        print('Disrupted mass: {:e}'.format(mass_frag_disruption))
-        print('Mass distribution:')
-        for f in frag_children:
-            print('{:4d}: {:e} kg'.format(f.n_grains, f.m))
-        print('Disrupted total mass: {:e}'.format(fragments_total_mass))
+        if const.print_disruption:
+            print('Disrupting id', frag.id)
+            print('Height: {:.3f} km'.format(const.disruption_height/1000))
+            print('Disrupted mass: {:e}'.format(mass_frag_disruption))
+            print('Mass distribution:')
+            for f in frag_children:
+                print('{:4d}: {:e} kg'.format(f.n_grains, f.m))
+            print('Disrupted total mass: {:e}'.format(fragments_total_mass))
 
     # Disrupt a portion of the leftover mass into grains
     mass_grain_disruption = frag.m - fragments_total_mass
@@ -1647,8 +1657,23 @@ def ablateAll(fragments, const, compute_wake=False, wake_heights_queue=None, atm
 
 
 
-def runSimulation(const, compute_wake=False):
-    """ Run the ablation simulation. """
+@pauseGarbageCollector()
+def runSimulation(const, compute_wake=False, max_fragment_steps=None):
+    """ Run the ablation simulation.
+
+    Arguments:
+        const: [Constants object] Simulation constants.
+
+    Keyword arguments:
+        compute_wake: [bool] Compute the wake. False by default.
+        max_fragment_steps: [int] Largest sum of the active fragments over all time steps, after which the
+            simulation is given up with a SimulationLimitError. The time of a simulation is about proportional
+            to this sum. None by default, which means no limit.
+
+    Return:
+        frag_main, results_list, wake_results: [tuple] The main fragment, the list of results for every time
+            step and the list of wakes.
+    """
 
     # Ensure that the grain mass min is smaller than the grain mass max
     if const.erosion_mass_min > const.erosion_mass_max:
@@ -1721,7 +1746,14 @@ def runSimulation(const, compute_wake=False):
     # Run the simulation until all fragments stop ablating
     results_list = []
     wake_results = []
+    n_fragment_steps = 0
     while const.n_active > 0:
+
+        # Give up a simulation with too many fragments
+        n_fragment_steps += const.n_active
+        if (max_fragment_steps is not None) and (n_fragment_steps > max_fragment_steps):
+            raise SimulationLimitError("The simulation needs more than {:d} steps of fragments".format( \
+                int(max_fragment_steps)))
 
         # Ablate the fragments
         fragments, const, luminosity_total, luminosity_main, luminosity_eroded, electron_density_total, \

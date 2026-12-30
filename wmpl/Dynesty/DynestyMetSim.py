@@ -39,8 +39,8 @@ from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS, \
     loadPriorsAndGenerateBounds, addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, \
     findStrongestFlare, parseFitData, readSimParams, removeUnusedNoise, priorDynesty
-from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
-    constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
+from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
+    addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
     isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodFinalMass, logLikelihoodDynesty, FINAL_MASS_ERROR
@@ -431,10 +431,12 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                 try:
                     dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, cml_args.cores, output_folder=out_folder, base_name=base_name, log_file_path=log_file_path, pool_MPI=pool_MPI, save_backup=save_backup, n_live=n_live)
                 except Exception as e:
-                    # Open the file in append mode and write the error message
+                    # Write the error and where it happened to the log file
                     with open(log_file_path, "a") as log_file:
-                        log_file.write(f"\nError encountered in dynestsy run: {e}\n")
-                    print(f"\nError encountered in dynestsy run: {e}\n")
+                        log_file.write("\nError encountered in dynesty run: {}\n{:s}\n".format(e, \
+                            traceback.format_exc()))
+                    print("\nError encountered in dynesty run: {}\n{:s}\n".format(e, traceback.format_exc()))
+
                     # now try and plot the dynesty file results
                     restored_run = restoreRunResults(dynesty_file, os.path.join(out_folder, \
                         "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path, bounds, flags_dict, \
@@ -448,8 +450,10 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                             plotDynestyResults(dsampler_results, obs_data, flags_dict, fixed_values, out_folder, base_name,log_file_path,cml_args.cores,save_backup=save_backup)
                         except Exception as e:
                             with open(log_file_path, "a") as log_file:
-                                log_file.write(f"\nError encountered plotting the dynestsy results : {e}\n")
-                            print(f"\nError encountered plotting the dynestsy results: {e}\n")
+                                log_file.write("\nError encountered plotting the dynesty results: {}\n{:s}" \
+                                    "\n".format(e, traceback.format_exc()))
+                            print("\nError encountered plotting the dynesty results: {}\n{:s}\n".format(e, \
+                                traceback.format_exc()))
 
                     # take only the name of the log file and the path
                     path_log_file, log_file_name = os.path.split(log_file_path)
@@ -1834,7 +1838,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
 
             # Provide logl_args and ptform_args with a single argument
             dsampler = dynesty.DynamicNestedSampler(logLikelihoodDynesty, priorDynesty, ndim,
-                                                    logl_args=(obs_data, flags_dict, fixed_values, 20),
+                                                    logl_args=(obs_data, flags_dict, fixed_values),
                                                     ptform_args=(bounds, flags_dict),
                                                     sample='rslice', # nlive=1000,
                                                     pool = pool_MPI)
@@ -1859,7 +1863,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             print("Starting new run:")
             # Start new run
             with dynesty.pool.Pool(n_core, logLikelihoodDynesty, priorDynesty,
-                                logl_args=(obs_data, flags_dict, fixed_values, 20),
+                                logl_args=(obs_data, flags_dict, fixed_values),
                                 ptform_args=(bounds, flags_dict)) as pool:
                 ### NEW RUN
                 dsampler = dynesty.DynamicNestedSampler(pool.loglike, 
@@ -1873,7 +1877,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             print('Warning: make sure the number of parameters and the bounds are the same as the previous run!')
             # Resume previous run
             with dynesty.pool.Pool(n_core, logLikelihoodDynesty, priorDynesty,
-                                logl_args=(obs_data, flags_dict, fixed_values, 20),
+                                logl_args=(obs_data, flags_dict, fixed_values),
                                 ptform_args=(bounds, flags_dict)) as pool:
                 ### RESUME:
                 dsampler = dynesty.DynamicNestedSampler.restore(dynesty_file,

@@ -4,16 +4,16 @@ from __future__ import print_function, division, absolute_import
 
 import os
 import re
-import signal
 
 import numpy as np
 from scipy.special import log_ndtr
 
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS
-from wmpl.Dynesty.Wake import WAKE_TIMEOUT_FACTOR, wakeExtension, wakeHeightsToSimulate, logLikelihoodWake
+from wmpl.Dynesty.Wake import wakeExtension, wakeHeightsToSimulate, logLikelihoodWake
 from wmpl.MetSim.GUI import FragmentationEntry, SimulationResults, saveConstants, fitLagTimeOffset, \
     lagTimeOffsetMax, sortedFragmentationEntries
-from wmpl.MetSim.MetSimErosion import Constants, runSimulation, constantsRelativeToGround
+from wmpl.MetSim.MetSimErosion import Constants, SimulationLimitError, runSimulation, \
+    constantsRelativeToGround
 from wmpl.Utils.Math import scaleByNoise
 
 
@@ -41,15 +41,9 @@ INHERITED_PARAMETERS = ('sigma', 'gamma', 'erosion_coeff', 'grain_mass_min', 'gr
 # Relative error of the measured final mass if it is not given
 FINAL_MASS_ERROR = 0.05
 
-
-class TimeoutException(Exception):
-    """Custom exception for timeouts."""
-    pass
-
-
-
-def timeout_handler(signum, frame):
-    raise TimeoutException("Function execution timed out")
+# Largest sum of the active fragments over all time steps of a simulation in a fit, see runSimulation. A limit
+#   of the time would make the likelihood depend on the speed of the computer
+MAX_FRAGMENT_STEPS = 50000000
 
 
 
@@ -280,7 +274,7 @@ def applyMagnitudeOffset(simulation_results, mag_offset):
 
 
 def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, compute_wake=False, \
-    all_wakes=False):
+    all_wakes=False, max_fragment_steps=None):
     """ Run the MetSim simulation with the given parameters.
 
     Arguments:
@@ -293,6 +287,8 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, comput
         compute_wake: [bool] Save the wake at the heights at which it was measured. False by default.
         all_wakes: [bool] Also save the wake at the heights of the profiles which are not fitted. False by
             default.
+        max_fragment_steps: [int] Largest sum of the active fragments over all time steps, see runSimulation.
+            None by default, which means no limit.
 
     Return:
         simulation_MetSim_object: [object] SimulationResults object containing the simulation results.
@@ -308,8 +304,12 @@ def runSimulationDynesty(parameter_guess, real_event, var_names, fix_var, comput
         const_nominal.wake_heights = wakeHeightsToSimulate(profiles, const_nominal)
         const_nominal.wake_extension = wakeExtension(profiles)
 
+    # Do not print the fragments of a disruption in every simulation of a fit
+    const_nominal.print_disruption = False
+
     # Run the simulation, leaving a ZeroDivisionError of an unphysical draw to the caller to reject
-    frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=compute_wake)
+    frag_main, results_list, wake_results = runSimulation(const_nominal, compute_wake=compute_wake, \
+        max_fragment_steps=max_fragment_steps)
     simulation_MetSim_object = SimulationResults(const_nominal, frag_main, results_list, \
         [None]*len(results_list))
     simulation_MetSim_object.wake_results = wake_results
@@ -1052,7 +1052,7 @@ def logLikelihoodFinalMass(simulation_results):
 
 
 
-def simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+def simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var):
     """ Simulate a sample of the parameters if MetSim can be run with it, and set the sampled noise of the
         observations.
 
@@ -1061,10 +1061,6 @@ def simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeou
         obs_metsim_obj: [object] Observation object containing observed data.
         flags_dict: [dict] Dictionary of flags defining variable types and transformations.
         fix_var: [dict] Dictionary of fixed variables.
-
-    Keyword arguments:
-        timeout: [int] Timeout in seconds for the simulation, WAKE_TIMEOUT_FACTOR times longer if the wake is
-            fitted. 20 by default.
 
     Return:
         simulation_results: [SimulationResults object] The simulation, None if the sample is rejected.
@@ -1114,46 +1110,19 @@ def simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeou
 
     fit_wake = 'wake' in getattr(obs_metsim_obj, 'fit_data', DEFAULT_FIT_DATA)
 
-    # Give more time to the simulations with the wake
-    if fit_wake:
-        timeout *= WAKE_TIMEOUT_FACTOR
+    # Reject the sample if it is not physical or if it has too many fragments to be simulated
+    try:
+        simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
+            compute_wake=fit_wake, max_fragment_steps=MAX_FRAGMENT_STEPS)
 
-    ### ONLY on LINUX ###
-
-    # check if the OS is not Linux
-    if os.name != 'posix':
-        # If not Linux, run the simulation without timeout
-        try:
-            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
-                compute_wake=fit_wake)
-
-        # Reject an unphysical draw
-        except ZeroDivisionError:
-            return None
-    else:
-        # Set timeout handler
-        signal.signal(signal.SIGALRM, timeout_handler)
-        signal.alarm(timeout)  # Start the timer for timeout
-        # get simulated LC intensity on the object
-        try: # try to run the simulation
-            simulation_results = runSimulationDynesty(guess_var, obs_metsim_obj, var_names, fix_var, \
-                compute_wake=fit_wake)
-        except TimeoutException:
-            print('timeout')
-            return None  # immediately reject if times out
-
-        # Reject an unphysical draw
-        except ZeroDivisionError:
-            return None
-
-        finally:
-            signal.alarm(0)  # Cancel alarm
+    except (ZeroDivisionError, SimulationLimitError):
+        return None
 
     return simulation_results
 
 
 
-def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=None):
     """ Calculate the log-likelihood for Dynesty.
 
     Arguments:
@@ -1163,16 +1132,14 @@ def logLikelihoodDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout
         fix_var: [dict] Dictionary of fixed variables.
 
     Keyword arguments:
-        timeout: [int] Timeout in seconds for the simulation, WAKE_TIMEOUT_FACTOR times longer if the wake is
-            fitted. 20 by default.
+        timeout: [float] Not used. The checkpoints of old MPI runs call the function with it.
 
     Return:
-        log_likelihood: [float] Calculated log-likelihood (or -np.inf if invalid/timeout).
+        log_likelihood: [float] Calculated log-likelihood (or -np.inf if the sample is rejected).
 
     """
 
-    simulation_results = simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, \
-        timeout=timeout)
+    simulation_results = simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var)
     if simulation_results is None:
         return -np.inf
 
@@ -1210,7 +1177,7 @@ def limitResidual(distance):
 
 
 
-def residualsDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+def residualsDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var):
     """ Calculate the residuals of a sample in units of the noise, for a least-squares fit. Half of the sum of
         their squares is the negative log-likelihood of logLikelihoodDynesty, without the terms which only
         depend on the noise.
@@ -1220,9 +1187,6 @@ def residualsDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20)
         obs_metsim_obj: [object] Observation object containing observed data.
         flags_dict: [dict] Dictionary of flags defining variable types and transformations.
         fix_var: [dict] Dictionary of fixed variables.
-
-    Keyword arguments:
-        timeout: [int] Timeout in seconds for the simulation. 20 by default.
 
     Return:
         [ndarray] Residuals of the light curve, the lag and the final mass, as far as they are fitted. None if
@@ -1235,8 +1199,7 @@ def residualsDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20)
         raise ValueError("The wake has no residuals, as its likelihood is integrated over the unknown " \
             "brightness and position")
 
-    simulation_results = simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var, \
-        timeout=timeout)
+    simulation_results = simulateSampleDynesty(guess_var, obs_metsim_obj, flags_dict, fix_var)
     if simulation_results is None:
         return None
 

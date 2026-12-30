@@ -33,7 +33,7 @@ FLAGS = {'rho': [], 'm_init': ['log']}
 
 
 
-def gaussianLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+def gaussianLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var):
     """ Compute a Gaussian likelihood around rho = 1800 +/- 50 and log10(m_init) = -5.2 +/- 0.05. """
 
     return -0.5*((guess_var[0] - 1800)/50)**2 - 0.5*((guess_var[1] + 5.2)/0.05)**2
@@ -88,7 +88,7 @@ def testParametersWhichDependOnEachOther(tmp_path):
     # Use a speed and a height which are not measured, but the speed is known to 1 m/s if the height is known
     bounds, flags_dict = [(500.0, 20000.0), (80000.0, 100000.0)], {'v_init': ['norm'], 'height': []}
 
-    def _ridgeLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+    def _ridgeLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var):
         return -0.5*((guess_var[0] - 20000.0) - 0.2*(guess_var[1] - 90000.0))**2
 
 
@@ -169,7 +169,7 @@ def testRunWithoutTheNormalPriorsInTheLikelihood(tmp_path, capsys):
     with open(Nautilus.priorsRecordPath(nautilus_file), 'w') as f:
         json.dump(dict(Nautilus.describePriors(bounds, flags_dict, {}), n_live=300), f)
 
-    def _logLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+    def _logLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var):
         return -0.5*((guess_var[0] - 20500.0)/500.0)**2 - 0.5*((guess_var[1] + 5.2)/0.05)**2
 
 
@@ -453,7 +453,7 @@ def failToCopy(source, target):
 
 
 
-def slowLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var, timeout=20):
+def slowLogLikelihood(guess_var, obs_metsim_obj, flags_dict, fix_var):
     """ Take 0.3 s for every sample, and make the file given as the observations at the start. """
 
     with open(obs_metsim_obj, 'w'):

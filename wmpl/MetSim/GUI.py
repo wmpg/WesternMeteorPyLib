@@ -113,12 +113,12 @@ DIFFERENT_VALUES = {
 STATE_ATTRIBUTES = ['const', 'fragmentation', 'dens_fit_ht_beg', 'dens_fit_ht_end'] + list(DIFFERENT_VALUES)
 
 # Constants which do not change the simulation: its outputs, the wake and the options of the plots
-CONST_NOT_SIMULATED = ['total_time', 'n_active', 'total_fragments', 'disruption_height', 'erosion_beg_vel', \
-    'erosion_beg_mass', 'erosion_beg_dyn_press', 'mass_at_erosion_change', 'energy_per_cs_before_erosion', \
-    'energy_per_mass_before_erosion', 'main_mass_exhaustion_ht', 'main_bottom_ht', 'lag_time_offset', \
-    'fit_lag_time_offset', 'fragmentation_show_individual_lcs', 'fragmentation_file_name', \
-    'atm_density_info', 'wake_heights', 'wake_psf', 'wake_psf_weights', 'wake_extension', \
-    'electron_density_meas_ht', 'electron_density_meas_q']
+CONST_NOT_SIMULATED = ['total_time', 'n_active', 'total_fragments', 'disruption_height', 'print_disruption', \
+    'erosion_beg_vel', 'erosion_beg_mass', 'erosion_beg_dyn_press', 'mass_at_erosion_change', \
+    'energy_per_cs_before_erosion', 'energy_per_mass_before_erosion', 'main_mass_exhaustion_ht', \
+    'main_bottom_ht', 'lag_time_offset', 'fit_lag_time_offset', 'fragmentation_show_individual_lcs', \
+    'fragmentation_file_name', 'atm_density_info', 'wake_heights', 'wake_psf', 'wake_psf_weights', \
+    'wake_extension', 'electron_density_meas_ht', 'electron_density_meas_q']
 
 # Largest difference between the times of the event and of the atmosphere of a saved fit (days)
 SAME_EVENT_TOLERANCE = 60/86400.0

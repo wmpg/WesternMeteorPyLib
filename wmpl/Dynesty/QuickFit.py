@@ -1179,8 +1179,7 @@ def quickFit(problem, pool=None, callback=None, stop_event=None, max_sims=MAX_SI
 
     Keyword arguments:
         pool: [ProcessPoolExecutor object] Processes in which the simulations are run, see makeFitPool. None
-            by default, which runs them one after another in this process. This only works in the main thread,
-            as the simulations are ended by a signal if they take too long.
+            by default, which runs them one after another in this process.
         callback: [function] Function called after every simulation with a QuickFitResult object with the best
             values so far. None by default. It is called in the thread of the fit.
         stop_event: [Event object] The fit ends with the best values so far when this event is set. None by
@@ -1190,11 +1189,6 @@ def quickFit(problem, pool=None, callback=None, stop_event=None, max_sims=MAX_SI
     Return:
         [QuickFitResult object] The best values.
     """
-
-    if (pool is None) and hasattr(signal, 'SIGALRM') \
-        and (threading.current_thread() is not threading.main_thread()):
-
-        raise RuntimeError("A pool is needed to run the fit outside of the main thread, see makeFitPool")
 
     run = QuickFitRun(problem, pool=pool, callback=callback, stop_event=stop_event, max_sims=max_sims)
 
