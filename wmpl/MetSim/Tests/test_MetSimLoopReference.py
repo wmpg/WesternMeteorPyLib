@@ -161,7 +161,7 @@ def runAndCollect(module, const, compute_wake):
             out['wake'].append(None)
         else:
             out['wake'].append([bits(wake.length_array), bits(wake.wake_luminosity_profile), \
-                len(wake.frag_list)])
+                bits(wake.mass_points), bits(wake.mass_init_points), wake.main_points.tolist()])
 
     return out, const, frag_main
 

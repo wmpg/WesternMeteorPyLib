@@ -308,7 +308,8 @@ class Constants(object):
 class Wake(object):
     def __init__(self, const, frag_list, leading_frag_length, length_array, n_released=0, \
         leading_frag_vel=None, dt=0.0):
-        """ Container for the evaluated wake. 
+        """ Container for the evaluated wake. The fragments change in the next time steps, so only their
+            values at this moment are kept.
         
         Arguments:
             const: [Constants]
@@ -329,9 +330,6 @@ class Wake(object):
         # Constants
         self.const = const
 
-        # List of active fragments within the window
-        self.frag_list = frag_list
-
         # Length of the leading fragment
         self.leading_frag_length = leading_frag_length
 
@@ -339,20 +337,27 @@ class Wake(object):
         self.length_array = length_array
 
         # Length of visible fragments
-        self.length_points = np.array([frag.length - self.leading_frag_length for frag in self.frag_list])
+        self.length_points = np.array([frag.length for frag in frag_list]) - self.leading_frag_length
 
         # Luminosity of visible fragments
-        self.luminosity_points = np.array([frag.lum for frag in self.frag_list])
+        self.luminosity_points = np.array([frag.lum for frag in frag_list])
+
+        # Mass and initial mass of visible fragments (kg)
+        self.mass_points = np.array([frag.m for frag in frag_list])
+        self.mass_init_points = np.array([frag.m_init for frag in frag_list])
+
+        # Mark the main fragment
+        self.main_points = np.array([frag.main for frag in frag_list], dtype=bool)
 
         # The grains released in the middle of this step only shine in its second half
-        time_back = np.full(len(self.frag_list), 0.5*dt)
+        time_back = np.full(len(frag_list), 0.5*dt)
         if n_released > 0:
             self.luminosity_points[-n_released:] *= 0.5
             time_back[-n_released:] *= 0.5
 
         # Move the fragments back to the mean time of their light, relative to the leading fragment
-        if (dt > 0) and len(self.frag_list):
-            self.length_points += time_back*(leading_frag_vel - np.array([frag.v for frag in self.frag_list]))
+        if (dt > 0) and len(frag_list):
+            self.length_points += time_back*(leading_frag_vel - np.array([frag.v for frag in frag_list]))
 
 
         # Luminosity profile, computed when it is first needed
@@ -1448,8 +1453,8 @@ def computeWake(const, fragments, released_grains, leading_frag, compute_wake, w
         front_len = np.inf
 
     # Take only the fragments inside the wake window, with the released grains at the end
-    frag_list = [frag.spawn_child() for frag in fragments if back_len < frag.length < front_len]
-    grain_list = [frag.spawn_child() for frag in released_grains if back_len < frag.length < front_len]
+    frag_list = [frag for frag in fragments if back_len < frag.length < front_len]
+    grain_list = [frag for frag in released_grains if back_len < frag.length < front_len]
 
     return Wake(const, frag_list + grain_list, leading_frag.length, length_array, \
         n_released=len(grain_list), leading_frag_vel=leading_frag.v, dt=dt)
