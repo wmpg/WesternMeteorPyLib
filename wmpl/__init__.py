@@ -1,6 +1,8 @@
-""" Import all submodules. """
+""" Install the compiler of the Cython modules, and import the modules of wmpl when they are first used. """
 
+from __future__ import print_function, division, absolute_import
 
+import functools
 import importlib
 import pkgutil
 
@@ -12,42 +14,39 @@ try:
 except ImportError:
     pass
 
-# Excluded packages
-# Note: "Tests" is excluded because importing the test modules on `import wmpl` executes their
-#   top-level code - e.g. wmpl/Utils/Tests/test_AlphaBeta.py calls matplotlib.use("Agg"), which
-#   would switch the whole process to the non-interactive Agg backend and break plt.show() in any
-#   script that imports wmpl (e.g. `python -m wmpl.Utils.AlphaBeta`).
-exclude = ["MetSim.ML", "GUI", "Tests"]
-
-__all__ = []
-for module_info in pkgutil.walk_packages(__path__, prefix=__name__ + '.'):
-
-    # Name of the module inside wmpl, e.g. Utils.Physics
-    module_name = module_info.name[len(__name__) + 1:]
-
-    # Skip the config module
-    if 'Config' in module_name:
-        continue
-
-    # Skip Supracenter
-    if 'Supracenter' in module_name:
-        continue
 
 
-    ### Skip excluded packages ###
-    skip_package = False
-    for exclude_test in exclude:
-        if exclude_test in module_name:
-            skip_package = True
-            break
+def importOnUse(package_name, name):
+    """ Import a module when it is first used as an attribute of its package, e.g. wmpl.Utils.Physics after
+        only "import wmpl". Python calls this for the attributes which a package does not have.
 
-    if skip_package:
-        continue
+    Arguments:
+        package_name: [str] Full name of the package, e.g. "wmpl.Utils".
+        name: [str] Name of the attribute.
 
-    ### ###
+    Return:
+        [module] The imported module.
+    """
+
+    module_name = package_name + '.' + name
+    try:
+        return importlib.import_module(module_name)
+
+    except ModuleNotFoundError as e:
+
+        # A module which exists but needs a package which is not installed reports that package
+        if e.name != module_name:
+            raise
+
+    raise AttributeError("module '{:s}' has no attribute '{:s}'".format(package_name, name))
 
 
-    __all__.append(module_name)
 
-    # Import the module under its full name only, so it is not loaded a second time without the wmpl prefix
-    importlib.import_module(module_info.name)
+__getattr__ = functools.partial(importOnUse, __name__)
+
+# Import only the packages, whose modules are imported when they are used. This way a module which needs a
+#   package which is not installed, e.g. PyQt5, does not stop the others
+__all__ = [module_info.name for module_info in pkgutil.iter_modules(__path__) if module_info.ispkg]
+for name in __all__:
+    package = importlib.import_module(__name__ + '.' + name)
+    package.__getattr__ = functools.partial(importOnUse, package.__name__)

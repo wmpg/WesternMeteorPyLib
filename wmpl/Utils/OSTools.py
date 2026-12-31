@@ -728,6 +728,11 @@ def exitProcess():
         workers were stopped by the same signal can wait for them forever.
     """
 
+    # A pool replaces its stopped workers, and the new ones could wait forever for a lock which a stopped
+    #   worker had, so let all new processes exit at once
+    if hasattr(os, 'register_at_fork'):
+        os.register_at_fork(after_in_child=lambda: os._exit(0))
+
     for worker in multiprocessing.active_children():
         worker.terminate()
 

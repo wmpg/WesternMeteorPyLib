@@ -267,6 +267,10 @@ Run:
 pip install PyQt5
 ```
 
+PyQt5 is only needed by the GUIs (also the one of MetSim), the Dynesty fits and `wmpl.Utils.DynamicMassFit`. The
+trajectory solver and the correlator work without it, e.g. on a server or in a container where it cannot be
+installed.
+
 ### Manually downloading data files
 
 JPL DE430 ephemerids are not a part of the library, but they **will** be downloaded automatically on install. The file can be downloaded separately and put into the **`shared`** directory:
@@ -318,6 +322,9 @@ lasun = sollon.jd2SolLonJPL(jd_now)
 
 print(math.degrees(lasun), ' deg')
 ```
+
+Every module is imported when it is first used, so `import wmpl` is quick, and a missing package only affects the
+modules which need it.
 
 
 ## Contributing
