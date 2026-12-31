@@ -728,11 +728,11 @@ def ablate(met, consts, no_atmosphere_end_ht=-1):
     # g at height h in m/s^2
     gv = g0/((1 + met.h/R_EARTH)**2)
 
-    # Vertical component of a
-    av = -gv - a_current*met.vv/met.v + met.vh*met.v/(R_EARTH + met.h)
+    # Vertical component of a, with the turn of the local vertical
+    av = -gv - a_current*met.vv/met.v + met.vh*met.vh/(R_EARTH + met.h)
 
     # Horizontal component of a
-    ah = -a_current*met.vh/met.v - met.vv*met.v/(R_EARTH + met.h)
+    ah = -a_current*met.vh/met.v - met.vv*met.vh/(R_EARTH + met.h)
 
     # Deceleration
     v_dot = math.sqrt(av**2 + ah**2)
