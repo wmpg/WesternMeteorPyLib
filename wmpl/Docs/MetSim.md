@@ -72,7 +72,9 @@ no ionization, as the formulas of both are out of their range there.
 
 The height comes from the length: the path is a straight line in space from the beginning height at the
 beginning zenith angle, so the height follows the curvature of the Earth, and gravity pulls the fragment
-below the line (next section).
+below the line (next section). The vertical and horizontal components of the velocity turn with the local
+vertical along the line. A grazing fragment climbs after the lowest point of the line and keeps ablating, and
+it leaves the simulation when it climbs above the beginning height.
 
 ## The drag coefficient: 0.78 for fireballs, 1.21 for faint meteors
 
@@ -563,7 +565,8 @@ disruption by the dynamic pressure (`disruption_on`) still happens at the end of
 the pressure exceeds the strength.
 
 A fragment which ends because it is too slow (`v_kill`), too low (`h_kill`) or too far (`len_kill`) does not
-release the grains of its last step, as grains with its speed and height would end soon after.
+release the grains of its last step, as grains with its speed and height would end soon after. Neither does a
+fragment which climbs above the beginning height, as its grains would leave the atmosphere with it.
 
 The wake (`compute_wake`) has the light of all fragments which shine in the step, also of the grains which are
 released or end in it, so the light of the wake adds up to the light curve. As the luminosity is the average

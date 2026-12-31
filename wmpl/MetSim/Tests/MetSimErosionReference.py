@@ -379,18 +379,19 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
 
         # Compute the local zenith angle of the straight path, at the distance of the point on the path
         #   from the centre of the Earth without the drop
-        cos_z = (r_cos_zc - frag.length)/(frag.h + frag.h_grav_drop_total + const.r_earth)
+        r_path = frag.h + frag.h_grav_drop_total + const.r_earth
+        cos_z = (r_cos_zc - frag.length)/r_path
         sin_z_sq = 1.0 - cos_z*cos_z
         sin_z = math.sqrt(sin_z_sq) if (sin_z_sq > 0) else 0.0
 
         # Gravity along the path changes the speed, and the drag is only the deceleration by the air
         accel_along = deceleration_total + gv*cos_z
 
-        # Vertical component of a
-        av = -accel_along*frag.vv/frag.v + frag.vh*frag.v/(const.r_earth + frag.h)
+        # Vertical component of a, as the local vertical turns along the straight path
+        av = -accel_along*frag.vv/frag.v - frag.vh*frag.vh/r_path
 
         # Horizontal component of a
-        ah = -accel_along*frag.vh/frag.v - frag.vv*frag.v/(const.r_earth + frag.h)
+        ah = -accel_along*frag.vh/frag.v + frag.vv*frag.vh/r_path
 
         # Gravity across the path drops the meteoroid below it, and the drag slows the speed of the drop
         #   as it slows the meteoroid
@@ -406,14 +407,6 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
         frag.vv -= av*dt
         frag.vh -= ah*dt
         frag.v = math.sqrt(frag.vh*frag.vh + frag.vv*frag.vv)
-
-        # Only allow the meteoroid to go down, and stop the ablation if it stars going up
-        if frag.vv > 0:
-
-            frag.vv = 0
-
-            # Setting the height to zero will stop the ablation during the if catch below
-            frag.h = 0
 
         # Update length along the track
         frag.length += length_change
@@ -557,6 +550,9 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
                 luminosity_eroded += frag.lum
                 tau_eroded += tau*frag.lum
 
+        # A fragment which climbs above the beginning height has left the atmosphere
+        left_atmosphere = (frag.vv > 0) and (frag.h > const.h_init)
+
         # If the fragment is done, stop ablating
         if  (
             (frag.m <= const.m_kill)
@@ -564,13 +560,14 @@ def ablateStep(fragments, const, dt, time_end, fragmented_entry_ids, compute_wak
             or (frag.h < const.h_kill)
             or (frag.lum < 0)
             or ((const.len_kill > 0) and (frag.length > const.len_kill))
+            or left_atmosphere
             ):
 
             # Grains released at the speed and the height of a fragment which is too slow, too low or too far
             #   would be killed in their first step, which they would take outside of the range of the
             #   luminous efficiency, so they are released only by a fragment which has run out of mass
             release_grains = (frag.v >= const.v_kill) and (frag.h >= const.h_kill) \
-                and not ((const.len_kill > 0) and (frag.length > const.len_kill))
+                and not ((const.len_kill > 0) and (frag.length > const.len_kill)) and not left_atmosphere
 
             # Release the mass eroded in this step, as the grains are made below only for living fragments
             if release_grains and frag.erosion_enabled and (abs(mass_loss_erosion) > 0):
