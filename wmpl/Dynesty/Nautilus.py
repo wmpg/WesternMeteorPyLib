@@ -24,7 +24,7 @@ try:
 except ImportError:
     NAUTILUS_FOUND = False
 
-from wmpl.Dynesty.FitProgress import N_EFFECTIVE
+from wmpl.Dynesty.FitProgress import N_EFFECTIVE, hasMissedSolutions
 from wmpl.Dynesty.Likelihood import logLikelihoodDynesty
 from wmpl.Dynesty.Priors import priorDynesty
 from wmpl.Dynesty.Results import RestoredDynestyResults, priorVolumeFromWeights
@@ -334,6 +334,37 @@ def protectCheckpoint(sampler, nautilus_file):
 
 
 
+def noteMissedSolutions(sampler):
+    """ Let a sampler print a note when it seems that the search has missed good solutions. The samples are
+        not changed.
+
+    Arguments:
+        sampler: [nautilus.Sampler] The sampler.
+    """
+
+    addSamples = sampler.add_samples
+    noted = False
+
+
+    def _addSamples(shell, verbose=False):
+
+        nonlocal noted
+        n_update = addSamples(shell, verbose=verbose)
+
+        if (not noted) and hasMissedSolutions(sampler):
+            noted = True
+            print("\nNOTE: There are only {:.0f} effective samples after {:d} simulations. The search has " \
+                "probably missed good solutions, and the run may take very long. Stop it, and start a new " \
+                "one with more live points, e.g. -new --nlive {:d}".format(sampler.n_eff, sampler.n_like, \
+                2*sampler.n_live))
+
+        return n_update
+
+
+    sampler.add_samples = _addSamples
+
+
+
 def simulationBatchSize(pool, n_live):
     """ Compute how many simulations are run before nautilus takes the results. All processes wait while the
         results are saved and new samples are drawn, so every process needs several simulations.
@@ -519,6 +550,7 @@ def runNautilus(nautilus_file, obs_data, bounds, flags_dict, fixed_values, n_cor
             signal.signal(signal.SIGINT, signal_handler or signal.default_int_handler)
 
     protectCheckpoint(sampler, nautilus_file)
+    noteMissedSolutions(sampler)
 
     # Draw new samples in the final regions, as the ones which were used to find the regions are biased
     run_options = {'n_eff': N_EFFECTIVE, 'discard_exploration': True}

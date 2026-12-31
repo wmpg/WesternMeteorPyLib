@@ -408,6 +408,12 @@ def testStatusOfEndedRuns(tmp_path):
     assert stateAfter(2*FitRun.START_TIMEOUT, state='starting') == 'failed'
     assert FitRun.currentStatus(run_dir)['message'] == "ImportError: no module"
 
+    # The final sampling is stuck
+    status = {'state': 'running', 'n_processes': 2, 'stopping': False, 'explored': True, 'n_eff': 43.0, \
+        'n_eff_needed': 10000}
+    assert "live points" not in FitRun.describeStatus(status)
+    assert "with more live points" in FitRun.describeStatus(dict(status, missed_solutions=True))
+
     # The lock cannot be seen on another computer
     assert stateAfter(60, host='other', state='running') == 'running'
     assert stateAfter(2*FitRun.OTHER_COMPUTER_TIMEOUT, host='other', state='running') == 'stopped'

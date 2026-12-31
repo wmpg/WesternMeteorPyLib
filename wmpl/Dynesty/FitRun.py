@@ -26,7 +26,8 @@ import numpy as np
 import wmpl
 from wmpl.Dynesty.FitPriors import FitPriorsError
 from wmpl.Dynesty.FitProblem import checkSameSimulation, fitProblemText, loadFitProblem, saveFitProblem
-from wmpl.Dynesty.FitProgress import HISTORY_FILE, HISTORY_QUANTILES, RunProgress, readHistory
+from wmpl.Dynesty.FitProgress import HISTORY_FILE, HISTORY_QUANTILES, RunProgress, hasMissedSolutions, \
+    readHistory
 from wmpl.Dynesty.QuickFit import QuickFitResult, QuickFitRun, compareWithObservations, dataProblem, \
     lowerKillSettings, loweredNote, startProblem, valuesRelativeToGround
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE
@@ -659,6 +660,9 @@ def describeStatus(status):
     elif status.get('explored'):
         progress = "Phase 2 of 2: sampling of the best solutions, {:.0f} of {:.0f} effective " \
             "samples.".format(status['n_eff'], status['n_eff_needed'])
+        if status.get('missed_solutions'):
+            progress += " The search has probably missed good solutions, and the run may take very long. " \
+                "Start a new run with more live points."
     elif status.get('f_live') is not None:
         progress = "Phase 1 of 2: search for the best solutions."
 
@@ -771,7 +775,9 @@ class RunStatus(object):
 
         # Forget what an earlier run in the same folder has saved
         if not resumed:
-            for name in ('progress', 'sampling_time', 'plot_time', 'n_sims', 'n_eff', 'explored', 'f_live'):
+            for name in ('progress', 'sampling_time', 'plot_time', 'n_sims', 'n_eff', 'explored', 'f_live', \
+                'missed_solutions'):
+
                 self.values.pop(name, None)
 
             history_path = os.path.join(self.run_dir, HISTORY_FILE)
@@ -795,7 +801,8 @@ class RunStatus(object):
 
         n_eff = float(sampler.n_eff)
         stopped = os.path.exists(os.path.join(self.run_dir, STOP_FILE))
-        self.update('running', n_sims=int(sampler.n_like), explored=bool(sampler.explored), n_eff=n_eff)
+        self.update('running', n_sims=int(sampler.n_like), explored=bool(sampler.explored), n_eff=n_eff, \
+            missed_solutions=hasMissedSolutions(sampler))
 
         # Save the last ranges when the run ends
         if self.run_progress is not None:

@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import os
 import time
 from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -182,6 +183,33 @@ def testTimeLeft(followedRun):
 
     # There are no live points after the search
     assert all([(update['f_live'] is None) == explored for _, explored, update in values])
+
+
+
+def testMissedSolutionsAreNoticed():
+    """ Check that a run is called stuck if its final sampling takes longer than the search and hardly gets
+        effective samples, but not a usual one, one with few live points or one at the beginning of it.
+    """
+
+
+    def isStuck(n_search, n_final, n_eff, n_dim=16, explored=True):
+
+        return FitProgress.hasMissedSolutions(SimpleNamespace(explored=explored, n_dim=n_dim, n_eff=n_eff, \
+            shell_end_exp=np.array([n_search - 100, 100]), n_like=(n_search + n_final)))
+
+
+    # Three runs of real meteors which were stuck
+    assert isStuck(258000, 300000, 50)
+    assert isStuck(77000, 154000, 636, n_dim=17)
+    assert isStuck(124000, 3000000, 43, n_dim=15)
+
+    # Usual runs with many and with few live points
+    assert not isStuck(50000, 130000, 9000)
+    assert not isStuck(1700, 6400, 4100, n_dim=4)
+
+    # The number of effective samples can also fall in a usual run
+    assert not isStuck(258000, 20000, 30)
+    assert not isStuck(258000, 0, 0, explored=False)
 
 
 

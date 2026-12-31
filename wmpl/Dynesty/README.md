@@ -292,6 +292,22 @@ Nautilus prints a table, the last line of which is updated during the run:
 
 Most meteors need 50 000 to 100 000 simulations, but some need several times more, and their time can only be predicted roughly from the first part of the run. The fit window of the MetSim GUI shows [an estimate of the time left](../Docs/MetSimGUI.md#step-4-the-fit).
 
+#### If the effective samples do not grow
+
+`N_eff` can fall for a short time at the beginning of the final sampling. If it falls again and again, the search has missed a part of the good solutions, usually because of too few live points. The final sampling then finds some of them by chance, and each one counts more than many of the others. Such a run could go on for days, so it prints this note once:
+
+```
+NOTE: There are only 43 effective samples after 3193250 simulations. The search has probably missed good solutions, and the run may take very long. Stop it, and start a new one with more live points, e.g. -new --nlive 2000
+```
+
+Follow the advice, as more time does not help much. A resumed run keeps its number of live points, so `-new` is needed.
+
+![Effective samples of the same meteor with 1000 and 2000 live points](../Docs/figures/Dynesty_live_points.png)
+
+*The final sampling of two runs of the same meteor with 15 parameters. With 1000 live points it was stuck, and had 43 effective samples after 3 million simulations. With 2000 live points, the default, it had 2900 after 17 000.*
+
+The run with 1000 live points already had 1100 effective samples before they fell, so many effective samples do not prove that nothing was missed. Use at least 2000 live points for final results, and repeat an important run with more of them to see if the ranges stay the same.
+
 With `--sampler dynesty` the terminal displays this status line instead:
 
 ```text
