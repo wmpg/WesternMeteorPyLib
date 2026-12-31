@@ -365,7 +365,9 @@ parameter is wrong.
 
 - **Live points:** 2000 for a final result, and 500 for a first look. The mass and the speed of a simulated meteor
   needed 23 000 simulations with 300 live points and 79 000 with 2000, and the ranges were the same. With more parameters
-  there can be other groups of good solutions, which a run with few live points can miss.
+  there can be other groups of good solutions, which a run with few live points can miss. The state of the run says so if
+  its effective samples do not grow because of this. Start a new run with more live points then
+  ([details](../Dynesty/README.md#if-the-effective-samples-do-not-grow)).
 - **Processes:** the number of simulations which run at the same time. Choose fewer to go on working on the computer.
 - **More settings:** the noise of the light curve which is relative to the brightness, and where in the frame the meteor
   was measured. The defaults are right for most meteors.

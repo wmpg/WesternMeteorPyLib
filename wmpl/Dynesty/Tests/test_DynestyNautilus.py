@@ -296,6 +296,30 @@ def testStoppedRunGoesOnAsBefore(tmp_path, monkeypatch):
 
 
 
+def testNoteOfMissedSolutions(tmp_path, monkeypatch, capsys):
+    """ Check that a run prints the advice to use more live points once if it is stuck, and only then, and
+        that this does not change the samples.
+    """
+
+    pytest.importorskip('nautilus')
+
+    monkeypatch.setattr(Nautilus, 'logLikelihoodDynesty', gaussianLogLikelihood)
+    monkeypatch.setattr(Nautilus, 'N_EFFECTIVE', 2000)
+
+    results = []
+    for name, isStuck in (('usual', Nautilus.hasMissedSolutions), \
+        ('stuck', lambda sampler: sampler.explored)):
+
+        monkeypatch.setattr(Nautilus, 'hasMissedSolutions', isStuck)
+        results.append(Nautilus.runNautilus(str(tmp_path/(name + '_nautilus.h5')), None, BOUNDS, FLAGS, {}, \
+            n_live=300, seed=1, verbose=False))
+
+        assert capsys.readouterr().out.count("more live points, e.g. -new --nlive 600") == (name == 'stuck')
+
+    assert np.array_equal(results[0].samples, results[1].samples)
+
+
+
 def testCheckpointIsKeptIfItCannotBeWritten(tmp_path, monkeypatch, capsys):
     """ Check that a checkpoint is not lost if it cannot be written, e.g. on a full disk, that the run goes on
         from the last copy if the checkpoint cannot be read, and that the samples are not changed by this.

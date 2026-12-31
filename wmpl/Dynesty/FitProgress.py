@@ -78,6 +78,24 @@ FINAL_FACTORS = (0.75, 1.0, 1.35)
 #   known yet
 SAMPLING_SIMS = (0.7, 1.3, 2.5)
 
+# How many times more simulations than the highest usual number the final sampling needs for one effective
+#   sample if the search has missed good solutions
+MISSED_FACTOR = 5.0
+
+
+
+def highestFinalSims(n_dim):
+    """ Give the highest usual number of simulations of the final sampling for one effective sample.
+
+    Arguments:
+        n_dim: [int] Number of the sampled parameters, with the noise.
+
+    Return:
+        [float] Number of simulations.
+    """
+
+    return FINAL_SIMS[1] + MANY_PARAMETERS_SIMS*max(n_dim - MANY_PARAMETERS, 0)
+
 
 
 def expectedRunTime(n_dim, n_live, n_processes, sim_time):
@@ -94,11 +112,36 @@ def expectedRunTime(n_dim, n_live, n_processes, sim_time):
         (low, high): [tuple of float] Shortest and longest time (s).
     """
 
-    final_sims = (FINAL_SIMS[0], FINAL_SIMS[1] + MANY_PARAMETERS_SIMS*max(n_dim - MANY_PARAMETERS, 0))
+    final_sims = (FINAL_SIMS[0], highestFinalSims(n_dim))
 
     return tuple([(n_live*(constant + slope*n_dim) + N_EFFECTIVE*n_final)*(factor*sim_time/n_processes \
         + sampler_time) for (constant, slope), n_final, factor, sampler_time in zip(SEARCH_SIMS, final_sims, \
         SIM_TIME_FACTORS, SAMPLER_TIMES)])
+
+
+
+def hasMissedSolutions(sampler):
+    """ Check if the search has probably missed good solutions, which happens with too few live points. The
+        final sampling then finds them by chance far from the others, and as there are only a few samples
+        there, each of them counts more than many others. So the effective number of samples falls again and
+        again, and the run may never end.
+
+    Arguments:
+        sampler: [nautilus.Sampler] The sampler.
+
+    Return:
+        [bool] True if the final sampling already took more simulations than the search, and has much fewer
+            effective samples than usual.
+    """
+
+    if not sampler.explored:
+        return False
+
+    n_search = np.sum(sampler.shell_end_exp)
+    n_final = sampler.n_like - n_search
+
+    return bool((n_final > n_search) \
+        and (n_final > MISSED_FACTOR*highestFinalSims(sampler.n_dim)*sampler.n_eff))
 
 
 
