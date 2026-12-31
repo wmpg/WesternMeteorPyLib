@@ -15,6 +15,11 @@ from wmpl.Utils.TrajConversions import jd2Date, raDec2AltAz_vect, equatorialCoor
     altAz2RADec_vect
 
 
+# Largest time between two consecutive points of a flare (median steps between the points of the station). It
+#   leaves room for two missing points, e.g. on saturated frames
+FLARE_MAX_STEPS = 3.5
+
+
 
 class MeteorObservation(object):
     """ Container for meteor observations. 
@@ -183,6 +188,24 @@ def pointsToUse(meteor):
 
 
 
+def flareStarts(meteor):
+    """ Find the points which start a flare: the flagged ones whose previous point is not flagged, or is too
+        far in time to be of the same flare (see FLARE_MAX_STEPS).
+
+    Arguments:
+        meteor: [MeteorObservation object] Observation with flare_data.
+
+    Return:
+        [ndarray] True for the first point of each flare.
+    """
+
+    flare_data = np.array(meteor.flare_data, dtype=bool)
+    steps = np.diff(meteor.time_data)
+
+    return flare_data & np.r_[True, ~flare_data[:-1] | (steps > FLARE_MAX_STEPS*np.median(steps))]
+
+
+
 def flareTimes(meteor):
     """ Find the times of the flares of an observation, the first point of each one.
 
@@ -197,10 +220,7 @@ def flareTimes(meteor):
     if (flare_data is None) or (not np.any(flare_data)):
         return None
 
-    # Take the points whose previous point does not belong to a flare
-    flare_data = np.array(flare_data, dtype=bool)
-
-    return meteor.time_data[flare_data & np.r_[True, ~flare_data[:-1]]]
+    return meteor.time_data[flareStarts(meteor)]
 
 
 

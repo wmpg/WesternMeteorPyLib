@@ -10,6 +10,7 @@ from __future__ import print_function, division, absolute_import
 import numpy as np
 
 from wmpl.Formats.ECSV import loadECSVs
+from wmpl.Formats.GenericFunctions import flareStarts
 from wmpl.Trajectory.FragmentTrajectories import addToReport, mainDragFit, monteCarloRuns, \
     originalPicksTrajectory, saveWithOriginalPicks, solvedObservations, updateKML
 from wmpl.Utils.FragmentFlight import lengthPerRadian, pickNoise, stationNoise
@@ -18,7 +19,7 @@ from wmpl.Utils.TrajConversions import cartesian2Geo, jd2Date
 
 
 # Largest time between the flares of two stations which are the same flare of the meteor (frames of the slower
-#   camera)
+#   camera), unless it is given in seconds
 FLARE_JOIN_FRAMES = 2.0
 
 
@@ -46,14 +47,19 @@ def frameDuration(meteor):
 
 
 
-def joinFlares(flares):
+def joinFlares(flares, join_time=None):
     """ Join the flare points into the flares of the meteor, by their times. The points of a station in
-        consecutive rows of its file are one flare, so a point not flagged separates two. The flares of
-        different stations are the same one if they are at most FLARE_JOIN_FRAMES apart in time.
+        consecutive rows of its file are one flare, so a point not flagged separates two, and so does a
+        long time without points (see flareStarts()). The flares of different stations are the same one if
+        they are at most FLARE_JOIN_FRAMES apart in time.
 
     Arguments:
         flares: [list] Flare points from flareHeights(). Each one gets the number of its flare, from 1 on in
             the order of time.
+
+    Keyword arguments:
+        join_time: [float] Largest time between the flares of two stations which are the same one (s). None
+            by default, for FLARE_JOIN_FRAMES.
     """
 
     # Join the points of every file in consecutive rows
@@ -61,7 +67,8 @@ def joinFlares(flares):
     for flare in sorted(flares, key=lambda flare: (flare['ecsv_file'], flare['row'])):
 
         prev = station_flares[-1][-1] if station_flares else {'ecsv_file': None}
-        if (flare['ecsv_file'] == prev['ecsv_file']) and (flare['row'] == prev['row'] + 1):
+        if (flare['ecsv_file'] == prev['ecsv_file']) and (flare['row'] == prev['row'] + 1) \
+            and (not flare['starts']):
             station_flares[-1].append(flare)
         else:
             station_flares.append([flare])
@@ -72,9 +79,11 @@ def joinFlares(flares):
 
         prev = joined[-1] if joined else []
         gap = points[0]['t_rel'] - max([flare['t_rel'] for flare in prev], default=-np.inf)
-        frame_dt = max(flare['frame_dt'] for flare in prev + points)
+        max_gap = join_time
+        if max_gap is None:
+            max_gap = FLARE_JOIN_FRAMES*max(flare['frame_dt'] for flare in prev + points)
 
-        if (gap <= FLARE_JOIN_FRAMES*frame_dt) \
+        if (gap <= max_gap) \
             and (points[0]['ecsv_file'] not in [flare['ecsv_file'] for flare in prev]):
             prev += points
         else:
@@ -85,7 +94,7 @@ def joinFlares(flares):
 
 
 
-def flareHeights(traj, ecsv_paths, mc_trajs=None):
+def flareHeights(traj, ecsv_paths, mc_trajs=None, join_time=None):
     """ Compute the times and heights of the points of the main fragment flagged as flares in ECSV files, on
         a solution of it, with their uncertainties from its Monte Carlo runs. A point used in the trajectory
         is where the solver put it, and a point not used is where the drag fit of the trajectory was at its
@@ -98,12 +107,15 @@ def flareHeights(traj, ecsv_paths, mc_trajs=None):
 
     Keyword arguments:
         mc_trajs: [list] Its Monte Carlo runs. None by default.
+        join_time: [float] Largest time between the flares of two stations which are the same one (s), see
+            joinFlares(). None by default.
 
     Return:
         [list] Dictionaries of the flare points sorted by time, empty if there are none or if the motion of
             the main fragment could not be modelled, with:
             - number, the flare of the meteor the point belongs to (see joinFlares()).
             - station_id, ecsv_file, row (position among the points of the file) and used (in the trajectory).
+            - starts, True for the first point of a flare of the station (see flareStarts()).
             - jd, t_rel (s from the reference time of the trajectory) and frame_dt (duration of a frame, s).
             - ht (m above sea level), lat and lon (rad).
             - v, the speed relative to the ground (m/s), and p, the dynamic pressure (Pa).
@@ -159,6 +171,7 @@ def flareHeights(traj, ecsv_paths, mc_trajs=None):
 
         # Leave out the points not used in the trajectory at times the drag fit does not reach
         rows = np.flatnonzero(meteor.flare_data)
+        starts = flareStarts(meteor)
         t_rel = (obs.JD_data[rows] - traj.jdt_ref)*86400
         used = obs.ignore_list[rows] == 0
         known = used | np.isfinite(drag_fit.heightAtTime(t_rel))
@@ -211,11 +224,12 @@ def flareHeights(traj, ecsv_paths, mc_trajs=None):
 
         for i, row in enumerate(rows):
             flares.append({'station_id': str(obs.station_id), 'ecsv_file': meteor.ecsv_file, \
-                'row': int(row), 'used': bool(used[i]), 'jd': jd[i], 't_rel': t_rel[i], \
-                'frame_dt': frame_dt, 'ht': ht[i], 'lat': lat[i], 'lon': lon[i], 'v': v[i], 'p': p[i], \
+                'row': int(row), 'starts': bool(starts[row]), 'used': bool(used[i]), 'jd': jd[i], \
+                't_rel': t_rel[i], 'frame_dt': frame_dt, 'ht': ht[i], 'lat': lat[i], 'lon': lon[i], \
+                'v': v[i], 'p': p[i], \
                 't_std': stds[0][i], 'ht_std': stds[1][i], 'v_std': stds[2][i], 'p_std': stds[3][i]})
 
-    joinFlares(flares)
+    joinFlares(flares, join_time=join_time)
 
     return sorted(flares, key=lambda flare: flare['jd'])
 
@@ -250,7 +264,7 @@ def timeReferenceStr(traj):
 
 
 
-def flareReport(flares, clock_str=""):
+def flareReport(flares, clock_str="", join_time=None):
     """ Report the flares of the meteor and their points.
 
     Arguments:
@@ -258,6 +272,7 @@ def flareReport(flares, clock_str=""):
 
     Keyword arguments:
         clock_str: [str] The clock the times refer to, from timeReferenceStr(). Empty by default.
+        join_time: [float] Largest time given to joinFlares() (s). None by default.
 
     Return:
         [str] The report.
@@ -298,7 +313,10 @@ def flareReport(flares, clock_str=""):
     out_str += "\n"
 
     # List the flares of the meteor with the values of their first points in time
-    out_str += "Flares joined by their times between the stations, at their first points:\n"
+    out_str += "Flares joined by their times between the stations"
+    if join_time is not None:
+        out_str += " if at most {:.3f} s apart".format(join_time)
+    out_str += ", at their first points:\n"
     out_str += " #  {:s}  Stations\n".format(header)
     for number in range(1, flares[-1]['number'] + 1):
 
@@ -319,7 +337,7 @@ def flareReport(flares, clock_str=""):
 
 
 
-def processFlares(traj, ecsv_paths, save_kml=False, kml_measured=False):
+def processFlares(traj, ecsv_paths, save_kml=False, kml_measured=False, join_time=None):
     """ Report the flares of the main fragment flagged in ECSV files. The report is printed and added to the
         saved one, and the flares are kept in the saved solution and added to its 3D KML if it was asked for.
 
@@ -330,6 +348,8 @@ def processFlares(traj, ecsv_paths, save_kml=False, kml_measured=False):
     Keyword arguments:
         save_kml: [bool] Save the 3D KML again with the flares. False by default.
         kml_measured: [bool] Whether the 3D KML has the measured points. False by default.
+        join_time: [float] Largest time between the flares of two stations which are the same one (s), see
+            joinFlares(). None by default.
 
     Return:
         [list] Flare points from flareHeights(), empty without flares.
@@ -338,11 +358,11 @@ def processFlares(traj, ecsv_paths, save_kml=False, kml_measured=False):
     # Use the solution with the original picks, which the saved report describes
     traj_orig = originalPicksTrajectory(traj)
 
-    flares = flareHeights(traj_orig, ecsv_paths, mc_trajs=monteCarloRuns(traj))
+    flares = flareHeights(traj_orig, ecsv_paths, mc_trajs=monteCarloRuns(traj), join_time=join_time)
     if not flares:
         return []
 
-    addToReport(traj, flareReport(flares, clock_str=timeReferenceStr(traj_orig)))
+    addToReport(traj, flareReport(flares, clock_str=timeReferenceStr(traj_orig), join_time=join_time))
 
     # Keep the flares in the saved solution
     traj_orig = saveWithOriginalPicks(traj, flares=flares)

@@ -255,8 +255,10 @@ at that time, from the drag fit of the trajectory (`wmpl.Utils.DragFit`), which 
 point.
 
 The flares of a station are its flare points in consecutive rows of its file, among the points of the main
-fragment: to separate two flares, leave a point between them that is not flagged. This works in the same way
-for any frame rate, and when only every second frame or fewer were picked.
+fragment: to separate two flares, leave a point between them that is not flagged. A flare goes on over one or
+two missing points, e.g. on saturated frames, but three or more separate two flares. This is measured with the
+median step between the points of the station, so it works in the same way for any frame rate, and when only
+every second frame or fewer were picked.
 
 The uncertainties come from the Monte Carlo runs, with the noise and the slow drift of the picks along the
 path (see above), and from the duration of the frame the flare was seen in, as it happened at any time within
@@ -278,7 +280,9 @@ its station has no flare in that one yet, so two flares which one station separa
 40 simulated fireballs, seen by 3 stations which flagged 1 to 3 frames, starting up to a frame off each
 fragmentation, this gave exactly the 54 fragmentations with flares. If only one station separates two flares
 which are close in time, the single flare of the others is joined to the first one. The report also lists the
-points of every flare, to check it.
+points of every flare, to check it. `--flarejoin SECONDS` gives another limit instead of the two frames, e.g.
+a shorter one to separate two flares close in time which slow cameras join. It changes the flares of the
+report, not the knots of K below.
 
 Every joined flare takes the values of its first point in time among its stations. A camera flags a flare once
 the light it integrates over a frame stands out, on average after the fragmentation, so the earliest camera is

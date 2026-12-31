@@ -349,6 +349,7 @@ def flarePoint(station_id, frame, frame_dt=0.04, late=0.0):
 
     t = frame*frame_dt + late
 
-    return {'station_id': station_id, 'ecsv_file': station_id + '.ecsv', 'row': frame, 'used': True, \
-        'jd': 2461070.9 + t/86400, 't_rel': t, 'frame_dt': frame_dt, 'ht': 90000.0 - 10000.0*t, \
-        'v': 15000.0, 'p': 50000.0, 't_std': 0.0115, 'ht_std': 115.0, 'v_std': 30.0, 'p_std': 900.0}
+    return {'station_id': station_id, 'ecsv_file': station_id + '.ecsv', 'row': frame, 'starts': False, \
+        'used': True, 'jd': 2461070.9 + t/86400, 't_rel': t, 'frame_dt': frame_dt, \
+        'ht': 90000.0 - 10000.0*t, 'v': 15000.0, 'p': 50000.0, \
+        't_std': 0.0115, 'ht_std': 115.0, 'v_std': 30.0, 'p_std': 900.0}

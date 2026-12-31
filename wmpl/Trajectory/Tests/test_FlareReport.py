@@ -77,6 +77,16 @@ def testAFrameWithoutAPointInAFlareDoesNotSeparateIt(tmp_path):
 
 
 
+def testThreeFramesWithoutAPointSeparateTwoFlares(tmp_path):
+    """ Check that flagged points in consecutive rows, but with three frames missing between them, are two
+        flares.
+    """
+
+    unpicked = [FIRST + 1, FIRST + 2, FIRST + 3]
+    assert flareCount(tmp_path, [FIRST, FIRST + 4], unpicked=unpicked) == 2
+
+
+
 def testTheFlaresOfTheStationsAreJoinedByTheirTimes():
     """ Check that the flares of three stations at the same times are the same flares, whatever the order of
         their points, and that one seen by a single station is another one.
