@@ -2469,11 +2469,67 @@ class TrajectoryDatabase(object):
 
 
 
-    def mergeFailedTrajectories(self, source_db_path):
+    def _mergeTrajRows(self):
+        """ Add the trajectories of the attached database sourcedb, except the ones which were removed there.
+            This is a part of an open transaction.
+        """
+
+        # Use the columns common to both databases, without the claims, which only hold in their own database
+        src_cols = set(rw[1] for rw in self.dbhandle.execute( \
+            'pragma sourcedb.table_info(trajectories)').fetchall())
+        cols = [rw[1] for rw in self.dbhandle.execute('pragma table_info(trajectories)').fetchall() \
+            if (rw[1] in src_cols) and (rw[1] not in ('claim_owner', 'claim_token'))]
+
+        rows = self.dbhandle.execute('select {} from sourcedb.trajectories where ' \
+            'ifnull(status, 1)<>0'.format(','.join(cols))).fetchall()
+
+        n_added = 0
+        for row in rows:
+            vals = dict(zip(cols, row))
+            vals['status'] = 1
+
+            traj = DummyTrajReduced(json_dict=dict(vals, obs_ids=json.loads(vals['obs_ids'] or '[]'), \
+                ign_obs_ids=json.loads(vals['ign_obs_ids'] or '[]')))
+
+            # Keep a better solution of the same meteor, and one which is being processed
+            if self.isTrajectoryRejected(traj) or (self.getTrajStatus(vals['traj_id']) == 2):
+                continue
+
+            self.dbhandle.execute('insert or replace into trajectories ({}) values ({})'.format( \
+                ','.join(cols), ','.join(':' + col for col in cols)), vals)
+            n_added += 1
+
+        log.info('merged {:d} of {:d} trajectories'.format(n_added, len(rows)))
+
+
+
+    def mergeTrajDatabase(self, source_db_path):
+        """ Merge in the trajectories and the failed trajectories from the database of a separate run, for
+            example of a container which solved a part of the data. A trajectory is skipped if this database
+            has a better solution of the meteor, if it was removed here, or if it is being processed.
+
+            The files of the trajectories are not copied. The parent of a distributed run does not use this
+            function, as it imports the uploaded solutions of the child nodes from their files.
+
+        Arguments:
+            source_db_path: [str] Full name of the source database from which to merge in the records.
+
+        Return:
+            [bool] True if the records were merged, False otherwise.
+        """
+
+        return self.mergeFailedTrajectories(source_db_path, merge_all=True)
+
+
+
+    def mergeFailedTrajectories(self, source_db_path, merge_all=False):
         """ Merge in the failed trajectories from the database of a child node.
 
         Arguments:
             source_db_path: [str] Full name of the source database from which to merge in the records.
+
+        Keyword arguments:
+            merge_all: [bool] Also merge in the other trajectories, see mergeTrajDatabase(). False by default.
 
         Return:
             [bool] True if the records were merged, False otherwise.
@@ -2496,6 +2552,11 @@ class TrajectoryDatabase(object):
                 fail_src_cols = set(rw[1] for rw in self.dbhandle.execute( \
                     'pragma sourcedb.table_info(failed_trajectories)').fetchall())
                 fail_common = ','.join([c for c in fail_main_cols if c in fail_src_cols])
+
+                # Check and add the trajectories in one transaction, so no other process changes them between
+                if merge_all:
+                    self.dbhandle.execute('begin immediate')
+                    self._mergeTrajRows()
 
                 self.dbhandle.execute('insert or replace into failed_trajectories ({}) select {} from ' \
                     'sourcedb.failed_trajectories where traj_id not in (select traj_id from ' \
