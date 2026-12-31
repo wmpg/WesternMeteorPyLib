@@ -1398,6 +1398,65 @@ def testMergeFailedTrajectories():
 
 
 
+def testMergeTrajDatabase(tmp_path):
+    """ Test merging all trajectories of a source database, also a second time. """
+
+    shutil.copyfile(os.path.join(dbloc, 'test_traj.db'), str(tmp_path/'trajectories.db'))
+    cdb = TrajectoryDatabase(str(tmp_path))
+    n_failed = cdb.dbhandle.execute('select count(*) from failed_trajectories').fetchone()[0]
+
+    for _ in range(2):
+        assert cdb.mergeTrajDatabase(os.path.join(dbloc, 'test_mt.db'))
+        assert [cdb.dbhandle.execute('select count(*) from {}'.format(table)).fetchone()[0] \
+            for table in ('trajectories', 'failed_trajectories')] == [71, n_failed + 3]
+
+    assert not cdb.mergeTrajDatabase(str(tmp_path/'missing.db'))
+    cdb.closeTrajDatabase()
+
+
+
+def testMergeKeepsBetterSolutions(tmp_path):
+    """ Check that a merge adds new solutions and replaces worse ones, but not the ones which are better,
+        being processed or removed, and that it takes neither claims nor removed trajectories from the source.
+    """
+
+    traj_db = TrajectoryDatabase(str(tmp_path))
+    source_db = TrajectoryDatabase(str(tmp_path), 'source.db')
+
+    # Observations of the solutions in both databases, for meteors on different days
+    meteors = {
+        'new': (None, ('A', 'B')),
+        'worse': (('A', 'B'), ('A', 'B', 'C')),
+        'better': (('A', 'B', 'C'), ('A', 'B')),
+        'processed': (('A', 'B'), ('A', 'B')),
+        'removed': (('A', 'B'), ('A', 'B')),
+        'claimed_there': (None, ('A', 'B')),
+        'removed_there': (None, ('A', 'B'))}
+
+    for i, (traj_id, all_obs_ids) in enumerate(meteors.items()):
+        for database, obs_ids in zip((traj_db, source_db), all_obs_ids):
+            if obs_ids is not None:
+                assert database.addTrajectory(makeVersionedTraj(1, obs_ids, traj_id=traj_id, \
+                    jdt_ref=2461200.5 + i))
+
+    traj_db.markBeingProcessed('processed', owner='node', token='abc')
+    traj_db.removeTrajectoryById('removed')
+    source_db.markBeingProcessed('claimed_there')
+    source_db.removeTrajectoryById('removed_there')
+    source_db.closeTrajDatabase()
+
+    assert traj_db.mergeTrajDatabase(str(tmp_path/'source.db'))
+
+    rows = traj_db.dbhandle.execute('select traj_id, status, obs_ids from trajectories').fetchall()
+    assert {traj_id: (status, len(json.loads(obs_ids))) for traj_id, status, obs_ids in rows} == { \
+        'new': (1, 2), 'worse': (1, 3), 'better': (1, 3), 'processed': (2, 2), 'removed': (0, 2), \
+        'claimed_there': (1, 2)}
+    assert traj_db.getClaimToken('processed') == ('node', 'abc')
+    assert traj_db.getClaimToken('claimed_there') == (None, None)
+    traj_db.closeTrajDatabase()
+
+
+
 def makeOldTrajDatabase(db_path):
     """ Extract the example database, which is from before the versions. The extracted one of the other tests
         was already updated by them.
@@ -1532,6 +1591,7 @@ def testDatabaseOfANewerVersionIsNotChanged(tmp_path):
 
     cdb = TrajectoryDatabase(str(tmp_path))
     assert not cdb.mergeFailedTrajectories(newer_path)
+    assert not cdb.mergeTrajDatabase(newer_path)
     assert _content() == content
 
     # The database can still be used after the refused merge

@@ -102,7 +102,8 @@ def loadLeapSeconds(leap_seconds_file):
         and are announced by USNO, the data about them have to be pulled from the USNO website.
 
         The local file is used if it is younger than 24 hours, otherwise the table is downloaded. If that does
-        not work, the older local file is used, and the hardcoded table if there is no usable file.
+        not work, the older local file is used, and the hardcoded table if there is no usable file. Nothing is
+        written to the standard output, as this runs when WMPL is imported.
 
     Arguments:
         leap_seconds_file: [str] Path to the local leap seconds file.
@@ -125,9 +126,6 @@ def loadLeapSeconds(leap_seconds_file):
 
         # Use it if it was downloaded within the last 24 hrs
         if local_data and (os.path.getmtime(leap_seconds_file) > (time.time() - 24*60*60)):
-
-            print('Loaded leap seconds from a local file:', leap_seconds_file)
-
             return local_data
 
 
@@ -141,8 +139,6 @@ def loadLeapSeconds(leap_seconds_file):
 
 
     if leap_data:
-
-        print('Downloaded leap seconds from:', usno_leap_url)
 
         # Save the leap seconds file locally, the installation can be read-only
         try:
@@ -159,7 +155,9 @@ def loadLeapSeconds(leap_seconds_file):
         return local_data
 
 
-    print('Leap second data could not be downloaded from', usno_leap_url, 'using default values...')
+    # Keep the standard output free for the results of scripts which import WMPL
+    print('Leap second data could not be downloaded from', usno_leap_url, 'using default values...', \
+        file=sys.stderr)
 
     return parseLeapSeconds(DEFAULT_LEAP_SECONDS)
 

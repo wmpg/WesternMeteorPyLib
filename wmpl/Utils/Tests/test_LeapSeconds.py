@@ -4,6 +4,8 @@ from __future__ import print_function, division, absolute_import
 
 import io
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -85,6 +87,31 @@ def testUnusableFileAndDownload(tmp_path, server, contents, answer):
 
     assert Config.loadLeapSeconds(str(path)) == TABLE
     assert path.read_text() == contents
+
+
+
+def testNothingIsPrintedOnImport(tmp_path, server, capsys):
+    """ Check that the standard output stays free for scripts which print a result of WMPL, also without a
+        connection.
+    """
+
+    path = str(tmp_path/'tai-utc.dat')
+
+    # Download the table, use the saved one, and use the hardcoded one
+    Config.loadLeapSeconds(path)
+    Config.loadLeapSeconds(path)
+    assert capsys.readouterr() == ('', '')
+
+    server[0] = None
+    Config.loadLeapSeconds(str(tmp_path/'missing.dat'))
+    output = capsys.readouterr()
+    assert output.out == '' and "could not be downloaded" in output.err
+
+    # Run a command as a shell script does
+    result = subprocess.run([sys.executable, '-c', \
+        "from wmpl.Utils.TrajConversions import date2JD; print(date2JD(2026, 12, 31, 8, 0, 0))"], \
+        stdout=subprocess.PIPE, check=True)
+    assert result.stdout.decode().split() == ['2461405.8333333335']
 
 
 

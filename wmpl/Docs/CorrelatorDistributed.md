@@ -493,6 +493,28 @@ To find out which child solved a trajectory, search the parent's log for the chi
 - Keep the WMPL versions of the parent and the children the same.
 - Every child needs its own account and its own key.
 
+### Merging the databases of separate runs
+
+A separate run is one which has its own databases and is not a child, for example a container which solves
+one part of the data. Copy its trajectory folders into the main `trajectories/` folder first, then merge its
+databases:
+
+``` python
+from wmpl.Trajectory.CorrelateDB import ObservationsDatabase, TrajectoryDatabase
+
+obs_db = ObservationsDatabase('/path/to/main/databases')
+obs_db.mergeObsDatabase('/path/to/run/observations.db')
+obs_db.closeObsDatabase()
+
+traj_db = TrajectoryDatabase('/path/to/main/databases')
+traj_db.mergeTrajDatabase('/path/to/run/trajectories.db')
+traj_db.closeTrajDatabase()
+```
+
+Both functions return `True` if the merge worked. `mergeTrajDatabase()` skips a trajectory if the main
+database has a better solution of the same meteor, if it was removed there, or if it is being processed. Do
+not use this for a child, whose results the parent imports from the files.
+
 ## What to expect
 
 A child gets work as soon as the parent writes new candidates or simple solutions, or at the end of the
