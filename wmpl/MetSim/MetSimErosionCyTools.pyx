@@ -2170,13 +2170,6 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
         if not frag.active:
             continue
 
-        # Get atmosphere density for the given height, which the step of a grain gives itself
-        if not frag.grain:
-            if atm_table is None:
-                rho_atm = atmDensityPoly(frag.h, dens_co_poly)
-            else:
-                rho_atm = atm_table.density(frag.h)
-
         # Take the erosion coefficient of the fragment if it erodes
         if frag.erosion_enabled and (frag.erosion_coeff > 0):
             erosion_coeff = frag.erosion_coeff
@@ -2324,6 +2317,14 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
         # Keep track of the total luminosity weighted lum eff
         tau_total += tau*frag.lum
 
+        # Get atmosphere density at the height at the end of the step, where the speed is, which the step of a
+        #   grain gives itself
+        if not frag.grain:
+            if atm_table is None:
+                rho_atm = atmDensityPoly(frag.h, dens_co_poly)
+            else:
+                rho_atm = atm_table.density(frag.h)
+
         # Compute aerodynamic loading on the grain (always assume Gamma = 1.0)
         dyn_press = 1.0*rho_atm*frag.v*frag.v
         frag.dyn_press = dyn_press
@@ -2449,7 +2450,13 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
                     if const_obj.erosion_beg_vel is None:
                         const_obj.erosion_beg_vel = frag.v
                         const_obj.erosion_beg_mass = frag.m
-                        const_obj.erosion_beg_dyn_press = dyn_press
+
+                        # Take the air density at the beginning of the step, where the erosion started
+                        if atm_table is None:
+                            rho_atm = atmDensityPoly(start[4], dens_co_poly)
+                        else:
+                            rho_atm = atm_table.density(start[4])
+                        const_obj.erosion_beg_dyn_press = 1.0*rho_atm*frag.v*frag.v
 
                     # Record the mass when erosion is changed
                     elif (const_obj.erosion_height_change >= frag.h) \
