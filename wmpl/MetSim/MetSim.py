@@ -802,8 +802,8 @@ def ablate(met, consts, no_atmosphere_end_ht=-1):
 
 
     # The visual luminosity is the kinetic energy lost in this step times lum_eff, the coefficient of luminous intensity. It is also corrected to a range of 100 km.
-    # Ionization produced in this step as well
-    q_ed, lum = lumIntensity(met, consts, m_dot, v_dot)
+    # Ionization produced in this step as well, and the light from the deceleration by the air only
+    q_ed, lum = lumIntensity(met, consts, m_dot, a_current)
 
     met.q_ed = q_ed
     met.lum = lum
