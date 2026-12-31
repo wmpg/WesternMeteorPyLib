@@ -822,7 +822,8 @@ def _runUntilStopped(state):
 
     Arguments:
         state: [str] What the process does when it is stopped: 'pool' if some workers of a pool are waiting,
-            or 'fork' if the workers are started.
+            'replace' if the pool also has the time to replace its stopped workers, or 'fork' if the workers
+            are started.
     """
 
     main_pid = os.getpid()
@@ -839,8 +840,14 @@ def _runUntilStopped(state):
         print('started', flush=True)
         os.register_at_fork(after_in_parent=lambda: os.kill(main_pid, signal.SIGINT))
 
-    # Keep only one of the workers busy
-    with multiprocessing.get_context('fork').Pool(4) as pool:
+    # Make the exit slow
+    if state == 'replace':
+        logging.shutdown = lambda: time.sleep(1.0)
+
+    # Keep only one of the workers busy, which ignore CTRL-C as in domainParallelizer()
+    with multiprocessing.get_context('fork').Pool(4, initializer=signal.signal, \
+        initargs=(signal.SIGINT, signal.SIG_IGN)) as pool:
+
         pool.map(abs, range(4))
         print('started', flush=True)
         pool.map(time.sleep, [60])
@@ -848,7 +855,7 @@ def _runUntilStopped(state):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason="Worker processes are not forked on Windows")
-@pytest.mark.parametrize('state', ['pool', 'fork'])
+@pytest.mark.parametrize('state', ['pool', 'replace', 'fork'])
 def testExitProcess(state):
     """ A process and all its workers exit after CTRL-C, which a terminal sends to all of them. """
 
@@ -861,13 +868,14 @@ def testExitProcess(state):
             assert proc.poll() is None
 
         # Stop the process while the pool computes
-        if state == 'pool':
+        if state != 'fork':
             time.sleep(0.5)
             os.killpg(proc.pid, signal.SIGINT)
-        assert proc.wait(timeout=20) == 0
 
         # The output is closed when the last worker exits
-        assert proc.stdout.read() == ""
+        output, _ = proc.communicate(timeout=20)
+        assert output == ""
+        assert proc.returncode == 0
 
     finally:
         try:
