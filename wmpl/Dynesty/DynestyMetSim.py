@@ -52,7 +52,8 @@ from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, N_EFFECTIVE, \
     RunStopped, nautilusFilePath, isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, \
     runNautilus, restoreNautilusResults
-from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile, findWakeFolder
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile, copyWakeFiles, \
+    findWakeFolder
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, plotJSONDataVsObs, \
     plotSimVsObsResiduals, _init_worker, \
@@ -857,7 +858,12 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
         plotUSGLightCurve(obs_data, output_folder=out_folder, file_name=base_name)
     else:
         plotSimVsObsResiduals(obs_data, output_folder=out_folder, file_name=base_name)
-    
+
+    # Show the measured wake and save its files with the run
+    if getattr(obs_data, 'wake_files', None):
+        plotWake(obs_data, None, out_folder, base_name + '_measured')
+        copyWakeFiles(obs_data.wake_files, out_folder)
+
     dynesty_file_in_output_path = os.path.join(out_folder,os.path.basename(dynesty_file))
     # copy the dynesty file to the output folder if not already there
     if not os.path.exists(dynesty_file_in_output_path) and os.path.isfile(dynesty_file):

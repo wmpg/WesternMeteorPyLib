@@ -677,7 +677,8 @@ class ObservationData:
         self.available_data = tuple(getattr(self, 'available_data', DEFAULT_FIT_DATA)) + ('wake', )
 
         # Save the content of the files with the run
-        files_hash = wakeFilesHash(findWakeFiles(traj, wake_dir))
+        self.wake_files = findWakeFiles(traj, wake_dir)
+        files_hash = wakeFilesHash(self.wake_files)
 
         n_fitted, n_all = sum([profile.fitted for profile in self.wake_profiles]), len(self.wake_profiles)
         n_text = "{:d}".format(n_all) if n_fitted == n_all else "{:d} of {:d}".format(n_fitted, n_all)

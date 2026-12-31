@@ -37,7 +37,7 @@ from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, run
     leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
     logLikelihoodDynesty
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
-from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes, pointSpread
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE, RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
@@ -1920,7 +1920,8 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     Arguments:
         obs_data: [object] Observations with the wake profiles and the relative error of the wake.
-        sim_data: [SimulationResults object] Simulation with the wakes of all profiles.
+        sim_data: [SimulationResults object] Simulation with the wakes of all profiles. None to plot the
+            measured profiles without a simulation, with the point spread function of the camera.
         output_folder: [str] Path to the output folder.
         file_name: [str] Beginning of the name of the plot.
 
@@ -1931,15 +1932,18 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     # Take the fitted profiles and fill the plot up with the others
     profiles = obs_data.wake_profiles
-    matched = matchWakes(profiles, sim_data)
+    fits_wake = 'wake' in getattr(obs_data, 'fit_data', ('wake', ))
+    is_fitted = [profile.fitted and fits_wake for profile in profiles]
+    matched = matchWakes(profiles, sim_data) if sim_data is not None else None
     chosen = []
     for fitted in (True, False):
-        indices = [i for i, profile in enumerate(profiles) if profile.fitted == fitted]
+        indices = [i for i in range(len(profiles)) if is_fitted[i] == fitted]
         n_plots = min(max_plots - len(chosen), len(indices))
         chosen += [indices[i] for i in np.linspace(0, len(indices) - 1, n_plots).astype(int)]
     chosen = sorted(chosen)
 
-    n_columns = min(8, len(chosen))
+    # Use about twice as many columns as rows
+    n_columns = min(int(np.ceil(np.sqrt(2*len(chosen)))), len(chosen))
     n_rows = int(np.ceil(len(chosen)/n_columns))
     fig, axes = plt.subplots(n_rows, n_columns, figsize=(2.8*n_columns, 2.4*n_rows), sharex=True, \
         squeeze=False, constrained_layout=True)
@@ -1947,26 +1951,41 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
     for ax, index in zip(axes.ravel(), chosen):
 
         profile = profiles[index]
-        sim_length, sim_luminosity = profile.simulatedProfile(matched[index])
-        _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, \
-            obs_data.noise_wake, return_fit=True)
-
-        # Take the simulated profile where the camera measured it
-        simulated = np.zeros(len(profile.length))
-        if sim_length is not None:
-            simulated = scale*np.interp(profile.length - shift, sim_length, \
-                sim_luminosity/np.max(sim_luminosity), left=0, right=0)
-
-        # Plot everything relative to the peak of the measured profile, without the background
         peak = np.max(profile.smoothIntensity())
-        error = np.hypot(profile.noise_floor, obs_data.noise_wake*simulated)
+
+        if sim_data is None:
+
+            # Show what the leading fragment would look like without a wake, as bright as the measured peak
+            #   if both are smoothed
+            single = copy.copy(profile)
+            single.intensity = pointSpread(profile.length, *profile.psf)
+            simulated = peak*single.intensity/np.max(single.smoothIntensity())
+            background, error, peak = 0.0, profile.noise_floor, np.max(simulated)
+
+        else:
+
+            sim_length, sim_luminosity = profile.simulatedProfile(matched[index])
+            _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, \
+                obs_data.noise_wake, return_fit=True)
+
+            # Take the simulated profile where the camera measured it
+            simulated = np.zeros(len(profile.length))
+            if sim_length is not None:
+                simulated = scale*np.interp(profile.length - shift, sim_length, \
+                    sim_luminosity/np.max(sim_luminosity), left=0, right=0)
+
+            error = np.hypot(profile.noise_floor, obs_data.noise_wake*simulated)
+
+        # Plot everything relative to the peak, without the background
         ax.fill_between(profile.length, (simulated - error)/peak, (simulated + error)/peak, color='0.85', \
             linewidth=0)
         ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
-        ax.plot(profile.length, simulated/peak, color='tab:red', linewidth=1)
+        ax.plot(profile.length, simulated/peak, color='tab:blue' if sim_data is None else 'tab:red', \
+            linewidth=1)
 
-        ax.set_title("{:.2f} km, site {:s}{:s}".format(profile.height/1000, profile.site_id, \
-            "" if profile.fitted else ", not fitted"), fontsize=8, color='k' if profile.fitted else '0.5')
+        ax.set_title("{:.2f} km, site {:s}, frame {:d}{:s}".format(profile.height/1000, profile.site_id, \
+            profile.frame_n, "" if is_fitted[index] else ", not fitted"), fontsize=8, \
+            color='k' if is_fitted[index] else '0.5')
         ax.tick_params(labelsize=7)
 
     # Remove the empty plots, and label the axis of the plots above them
@@ -1976,7 +1995,13 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     fig.supxlabel("Distance from the leading fragment (m)", fontsize=9)
     fig.supylabel("Relative brightness", fontsize=9)
-    fig.suptitle("Wake: measured (black), simulated (red) and the noise (gray)", fontsize=9)
+    title = "Wake: measured (black), simulated (red) and the noise (gray)"
+    if sim_data is None:
+        title = "Wake: measured (black), a leading fragment without a wake (blue) and the noise of the " \
+            "background (gray)"
+    if len(chosen) < len(profiles):
+        title += ", {:d} of {:d} frames".format(len(chosen), len(profiles))
+    fig.suptitle(title, fontsize=9)
 
     if not os.path.exists(output_folder):
         os.makedirs(output_folder)
