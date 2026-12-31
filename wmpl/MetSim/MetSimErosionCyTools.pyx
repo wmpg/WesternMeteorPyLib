@@ -2108,8 +2108,9 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
     # Values of a fragment in the step, as C numbers
     cdef double rho_atm, erosion_coeff, m_start, v_start, ablation_fraction, mass_loss_total, velocity_change
     cdef double length_change, energy_step, electrons_step, mass_loss_erosion, mass_loss_ablation, m_new
-    cdef double deceleration_total, gv, cos_z, sin_z_sq, sin_z, accel_along, av, ah, tau, lum, q, dyn_press
-    cdef bint release_grains
+    cdef double deceleration_total, gv, r_path, cos_z, sin_z_sq, sin_z, accel_along, av, ah, tau, lum, q
+    cdef double dyn_press
+    cdef bint release_grains, left_atmosphere
 
     # Motion of an eroding fragment at the beginning of the step
     cdef double[7] start
@@ -2251,16 +2252,17 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
 
         # Compute the local zenith angle of the straight path, at the distance of the point on the path from
         #   the centre of the Earth without the drop
-        cos_z = (r_cos_zc - frag.length)/(frag.h + frag.h_grav_drop_total + r_earth)
+        r_path = frag.h + frag.h_grav_drop_total + r_earth
+        cos_z = (r_cos_zc - frag.length)/r_path
         sin_z_sq = 1.0 - cos_z*cos_z
         sin_z = sqrt(sin_z_sq) if (sin_z_sq > 0) else 0.0
 
         # Gravity along the path changes the speed, and the drag is only the deceleration by the air
         accel_along = deceleration_total + gv*cos_z
 
-        # Vertical and horizontal components of a
-        av = -accel_along*frag.vv/frag.v + frag.vh*frag.v/(r_earth + frag.h)
-        ah = -accel_along*frag.vh/frag.v - frag.vv*frag.v/(r_earth + frag.h)
+        # Vertical and horizontal components of a, as the local vertical turns along the straight path
+        av = -accel_along*frag.vv/frag.v - frag.vh*frag.vh/r_path
+        ah = -accel_along*frag.vh/frag.v + frag.vv*frag.vh/r_path
 
         # Gravity across the path drops the meteoroid below it, and the drag slows the speed of the drop as it
         #   slows the meteoroid
@@ -2276,14 +2278,6 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
         frag.vv -= av*dt
         frag.vh -= ah*dt
         frag.v = sqrt(frag.vh*frag.vh + frag.vv*frag.vv)
-
-        # Only allow the meteoroid to go down, and stop the ablation if it stars going up
-        if frag.vv > 0:
-
-            frag.vv = 0
-
-            # Setting the height to zero will stop the ablation during the if catch below
-            frag.h = 0
 
         # Update length along the track
         frag.length += length_change
@@ -2413,15 +2407,18 @@ def ablateAllCy(list fragments, const_obj, double dt, double time_end, set fragm
                 luminosity_eroded += frag.lum
                 tau_eroded += tau*frag.lum
 
+        # A fragment which climbs above the beginning height has left the atmosphere
+        left_atmosphere = (frag.vv > 0) and (frag.h > h_init)
+
         # If the fragment is done, stop ablating
         if (frag.m <= m_kill) or (frag.v < v_kill) or (frag.h < h_kill) or (frag.lum < 0) \
-            or ((len_kill > 0) and (frag.length > len_kill)):
+            or ((len_kill > 0) and (frag.length > len_kill)) or left_atmosphere:
 
             # Grains released at the speed and the height of a fragment which is too slow, too low or too far
             #   would be killed in their first step, which they would take outside of the range of the
             #   luminous efficiency, so they are released only by a fragment which has run out of mass
             release_grains = (frag.v >= v_kill) and (frag.h >= h_kill) \
-                and not ((len_kill > 0) and (frag.length > len_kill))
+                and not ((len_kill > 0) and (frag.length > len_kill)) and not left_atmosphere
 
             # Release the mass eroded in this step, as the grains are made below only for living fragments
             if release_grains and frag.erosion_enabled and (abs(mass_loss_erosion) > 0):
