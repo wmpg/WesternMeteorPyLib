@@ -715,9 +715,13 @@ def loadWakeProfiles(traj, wake_dir, psf=None, n_profiles=WAKE_N_PROFILES):
         length = -np.array([point.leading_frag_length for point in container.points])
         intensity = np.array([point.intens_sum for point in container.points])
 
+        # Skip the part outside the image, where mirfit writes zero for every point
+        empty = np.append(intensity == 0, False)
+        outside = empty[:-1] & (empty[1:] | np.roll(empty, 1)[:-1])
+
         # Use the part of the wake close to the leading fragment
         used = np.isfinite(length) & np.isfinite(intensity) & (length > -WAKE_LENGTH_BEHIND) \
-            & (length < WAKE_LENGTH_FRONT)
+            & (length < WAKE_LENGTH_FRONT) & (~outside)
         if (np.sum(used) < WAKE_MIN_POINTS) or (not np.any(intensity[used] > 0)):
             continue
 
