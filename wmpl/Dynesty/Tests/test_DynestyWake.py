@@ -22,8 +22,9 @@ from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, 
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE, _observations
 from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_COPY_FOLDER, WAKE_NOISE, WAKE_NOISE_RANGE, \
     WAKE_PSF, WAKE_SCALE_SIGMA, WakeError, WakeProfile, bestWakeNoise, chooseWakeProfiles, copyWakeFiles, \
-    defaultPointSpread, findWakeFiles, findWakeFolder, lightExtent, logLikelihoodWake, matchWakes, \
-    measureBackgroundNoise, measurePointSpread, pointSpread, wakeExtension, wakeHeightsToSimulate
+    defaultPointSpread, findWakeFiles, findWakeFolder, lightExtent, loadWakeProfiles, logLikelihoodWake, \
+    matchWakes, measureBackgroundNoise, measurePointSpread, pointSpread, wakeExtension, \
+    wakeHeightsToSimulate
 from wmpl.MetSim.GUI import SimulationResults
 from wmpl.MetSim.MetSimErosion import Constants, runSimulation
 from wmpl.Utils.Math import scaleByNoise
@@ -436,6 +437,42 @@ def testFoundWakeIsFitted(tmp_path):
         assert len(finder.base_names) == n_events
         if n_events:
             assert not getattr(finder.obsInstance(finder.base_names[0]), 'wake_profiles', None)
+
+
+
+def testWakeOutsideTheImageIsNotUsed(tmp_path):
+    """ Check that the points outside the image, for which mirfit writes zero, are not compared. """
+
+    with open(os.path.join(EXAMPLE_DIR, EXAMPLE_PICKLE), 'rb') as f:
+        traj = pickle.load(f, encoding='latin1')
+
+    obs, = [obs for obs in traj.observations if obs.station_id.startswith('01T')]
+    _writeWake(tmp_path, obs.elev_data, obs.azim_data, frames=(7, ))
+    file_path = tmp_path/'wid_01_007.txt'
+    header, lines = file_path.read_text().splitlines()[0], file_path.read_text().splitlines()[1:]
+
+    # Replace the brightness of the given points, and give the others a background
+    def loadedPoints(zero):
+        rows = [line.split() for line in lines]
+        for i, row in enumerate(rows):
+            row[7] = '0' if i in zero else str(int(row[7]) + 20)
+
+        file_path.write_text("\n".join([header] + [" ".join(row) for row in rows]) + "\n")
+        profile, = loadWakeProfiles(traj, str(tmp_path))
+        return profile
+
+    full = loadedPoints([])
+    assert full.length[0] < -190
+
+    # The wake leaves the image 20 points behind the leading fragment, which is the point 40
+    cut = loadedPoints(range(60, len(lines)))
+    n_cut = len(cut.length)
+    assert -70 < cut.length[0] < -60
+    assert np.allclose(cut.length, full.length[-n_cut:])
+    assert np.allclose(cut.intensity, full.intensity[-n_cut:])
+
+    # A single zero is a measurement
+    assert len(loadedPoints([70]).length) == len(full.length)
 
 
 
