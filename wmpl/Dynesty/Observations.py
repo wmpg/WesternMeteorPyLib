@@ -1899,6 +1899,10 @@ class ObservationData:
             if 'wake_profiles' in restored_dict:
                 self.wake_profiles = [WakeProfile(**profile) for profile in restored_dict['wake_profiles']]
 
+            # Keep the paths to the wake files as a plain list of strings
+            if 'wake_files' in restored_dict:
+                self.wake_files = [str(file_path) for file_path in restored_dict['wake_files']]
+
             # The data saved by an older version of wmpl was simulated with the shape kept
             if isinstance(getattr(self, 'const', None), dict):
                 self.const.setdefault('shape_change_coeff', 2/3.0)

@@ -18,6 +18,7 @@ import pandas as pd
 from scipy.ndimage import gaussian_filter as norm_kde
 from scipy.stats import norm
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 import matplotlib.cm as cm
 from matplotlib.ticker import MaxNLocator, ScalarFormatter, FormatStrFormatter
@@ -37,7 +38,8 @@ from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, run
     leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
     logLikelihoodDynesty
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
-from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes, pointSpread
+from wmpl.Dynesty.Wake import WAKE_LENGTH_BEHIND, WAKE_LENGTH_FRONT, WAKE_MAX_DT, bestWakeNoise, \
+    matchWakes, pointSpread
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE, RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
@@ -1915,7 +1917,8 @@ def plotObsVsHeight(obs_data, sim_data=None, output_folder='', file_name='', col
 
 
 
-def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
+def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32, color_sim='tab:red', \
+    label_sim='simulated'):
     """ Plot the measured wake profiles and the simulated ones.
 
     Arguments:
@@ -1928,6 +1931,8 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
     Keyword arguments:
         max_plots: [int] Largest number of plotted profiles, 32 by default. If there are more, the fitted ones
             are taken first, and both kinds evenly in height.
+        color_sim: [str] Color of the simulated curve. 'tab:red' by default.
+        label_sim: [str] Label of the simulated curve in the title. 'simulated' by default.
     """
 
     # Take the fitted profiles and fill the plot up with the others
@@ -1970,7 +1975,7 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
             # Take the simulated profile where the camera measured it
             simulated = np.zeros(len(profile.length))
-            if sim_length is not None:
+            if (sim_length is not None) and (np.max(sim_luminosity) > 0):
                 simulated = scale*np.interp(profile.length - shift, sim_length, \
                     sim_luminosity/np.max(sim_luminosity), left=0, right=0)
 
@@ -1980,7 +1985,7 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
         ax.fill_between(profile.length, (simulated - error)/peak, (simulated + error)/peak, color='0.85', \
             linewidth=0)
         ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
-        ax.plot(profile.length, simulated/peak, color='tab:blue' if sim_data is None else 'tab:red', \
+        ax.plot(profile.length, simulated/peak, color='tab:blue' if sim_data is None else color_sim, \
             linewidth=1)
 
         ax.set_title("{:.2f} km, site {:s}, frame {:d}{:s}".format(profile.height/1000, profile.site_id, \
@@ -1995,7 +2000,8 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     fig.supxlabel("Distance from the leading fragment (m)", fontsize=9)
     fig.supylabel("Relative brightness", fontsize=9)
-    title = "Wake: measured (black), simulated (red) and the noise (gray)"
+    color_name = color_sim.replace('tab:', '')
+    title = "Wake: measured (black), {:s} ({:s}) and the noise (gray)".format(label_sim, color_name)
     if sim_data is None:
         title = "Wake: measured (black), a leading fragment without a wake (blue) and the noise of the " \
             "background (gray)"
@@ -2010,7 +2016,87 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
 
 
-def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, file_name, log_file_path=""):
+def plotWakeOverview(obs_data, sim_data, output_folder, file_name, max_plots=10, color_sim='tab:red', \
+    label_sim='Simulated'):
+    """ Plot the measured and simulated wake profiles stacked by height, in the style of the MetSim wake
+        overview plot.
+
+    Arguments:
+        obs_data: [object] Observations with the wake profiles and the relative error of the wake.
+        sim_data: [SimulationResults object] Simulation with the wakes of all profiles.
+        output_folder: [str] Path to the output folder.
+        file_name: [str] Beginning of the name of the plot.
+
+    Keyword arguments:
+        max_plots: [int] Largest number of stacked heights. 10 by default.
+        color_sim: [str] Color of the simulated curve. 'tab:red' by default.
+        label_sim: [str] Label of the simulated curve in the legend. 'Simulated' by default.
+    """
+
+    profiles = obs_data.wake_profiles
+    if not profiles:
+        return
+
+    # Use the fitted profiles when available, otherwise take evenly spaced heights
+    fits_wake = 'wake' in getattr(obs_data, 'fit_data', ('wake', ))
+    fitted_indices = [i for i, profile in enumerate(profiles) if profile.fitted and fits_wake]
+    pool = fitted_indices if fitted_indices else list(range(len(profiles)))
+    n_plots = min(max_plots, len(pool))
+    chosen = [pool[i] for i in np.linspace(0, len(pool) - 1, n_plots).astype(int)]
+
+    matched = matchWakes(profiles, sim_data)
+
+    fig, axes = plt.subplots(figsize=(8, max(6.0, 0.9*len(chosen))), nrows=len(chosen), sharex=True)
+    axes = np.atleast_1d(axes)
+
+    for ax, index in zip(axes, chosen):
+
+        profile = profiles[index]
+        peak = np.max(profile.smoothIntensity())
+
+        sim_length, sim_luminosity = profile.simulatedProfile(matched[index])
+        _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, \
+            obs_data.noise_wake, return_fit=True)
+
+        simulated = np.zeros(len(profile.length))
+        if (sim_length is not None) and (np.max(sim_luminosity) > 0):
+            simulated = scale*np.interp(profile.length - shift, sim_length, \
+                sim_luminosity/np.max(sim_luminosity), left=0, right=0)
+
+        error = np.hypot(profile.noise_floor, obs_data.noise_wake*simulated)
+
+        # Plot relative brightness with the leading fragment on the left, matching MetSim plotWakeOverview
+        ax.fill_between(profile.length, (simulated - error)/peak, (simulated + error)/peak, color='0.85', \
+            linewidth=0)
+        ax.plot(profile.length, (profile.intensity - background)/peak, color='black', linestyle='--', \
+            linewidth=1.0, alpha=0.8)
+        ax.plot(profile.length, simulated/peak, color=color_sim, linestyle='solid', linewidth=1.3)
+
+        ax.set_yticks([])
+        ax.text(0.98, 0.85, "{:.2f} km, site {:s}, frame {:d}".format(profile.height/1000, profile.site_id, \
+            profile.frame_n), transform=ax.transAxes, fontsize=8, ha='right', va='top')
+
+    axes[-1].set_xlabel("Distance from the leading fragment (m)", fontsize=11)
+    axes[-1].set_xlim(-WAKE_LENGTH_BEHIND, WAKE_LENGTH_FRONT)
+    axes[-1].invert_xaxis()
+
+    handles = [
+        Line2D([0], [0], color='black', linestyle='--', linewidth=1.0, label="Measured"),
+        Line2D([0], [0], color=color_sim, linestyle='solid', linewidth=1.3, label=label_sim),
+        Patch(facecolor='0.85', edgecolor='none', label="Noise (1 sigma)")
+    ]
+    fig.legend(handles=handles, loc='upper center', ncol=len(handles), fontsize=9, frameon=False)
+    fig.subplots_adjust(hspace=0, top=0.95)
+
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+    fig.savefig(os.path.join(output_folder, file_name + '_wake_overview.png'), dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+
+
+def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, file_name, log_file_path="", \
+    color_sim='tab:red', label_sim='Best Fit'):
     """ Plot the wake which the fit of the other data predicts, and print how well it agrees with the
         measured one.
 
@@ -2024,6 +2110,8 @@ def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, f
 
     Keyword arguments:
         log_file_path: [str] Path to the log file, to which the agreement is added. Empty string by default.
+        color_sim: [str] Color of the simulated curve. 'tab:red' by default.
+        label_sim: [str] Label of the simulated curve. 'Best Fit' by default.
 
     Return:
         noise_wake: [float] Relative error of the wake for which the simulation is the most likely.
@@ -2046,16 +2134,60 @@ def plotPredictedWake(obs_data, guess, variables, fixed_values, output_folder, f
     for profile in profiles:
         profile.fitted = False
     obs_wake.wake_profiles = profiles
-    plotWake(obs_wake, simulation_results, output_folder, file_name)
+    plotWake(obs_wake, simulation_results, output_folder, file_name, color_sim=color_sim, \
+        label_sim=label_sim)
+    plotWakeOverview(obs_wake, simulation_results, output_folder, file_name, color_sim=color_sim, \
+        label_sim=label_sim)
 
-    message = "The best fit without the wake predicts the wake with a relative error of {:.0f}%".format( \
-        100*noise_wake)
+    solution_name = label_sim.lower() if label_sim else "best fit"
+    message = "The {:s} without the wake predicts the wake with a relative error of {:.0f}%".format( \
+        solution_name, 100*noise_wake)
     print(message)
     if log_file_path:
         with open(log_file_path, 'a') as f:
             f.write("\n" + message + "\n")
 
     return noise_wake
+
+
+
+def plotSolutionWake(obs_data, values, variables, fixed_values, output_folder, file_name, sim_data=None, \
+    color_sim='tab:red', label_sim='Best Fit', log_file_path=""):
+    """ Plot the wake grid and stacked overview for a posterior solution, whether the wake was fitted or only
+        loaded for comparison.
+
+    Arguments:
+        obs_data: [object] Observations.
+        values: [list/ndarray] Linear values of the sampled parameters.
+        variables: [list] Names of the sampled parameters.
+        fixed_values: [dict] Values of the fixed parameters.
+        output_folder: [str] Path to the output folder.
+        file_name: [str] Beginning of the names of the plots.
+
+    Keyword arguments:
+        sim_data: [SimulationResults object] Simulation with all wakes already computed. None by default.
+        color_sim: [str] Color of the simulated curve. 'tab:red' by default.
+        label_sim: [str] Label of the simulated curve. 'Best Fit' by default.
+        log_file_path: [str] Path to the log file for predicted wake messages. Empty string by default.
+    """
+
+    if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
+
+        obs_wake = copy.copy(obs_data)
+        obs_wake.noise_wake = resolveTiedValues(dict(fixed_values, \
+            **dict(zip(variables, values))))['noise_wake']
+
+        if sim_data is None:
+            sim_data = runSimulationDynesty(values, obs_wake, variables, fixed_values, compute_wake=True, \
+                all_wakes=True)
+
+        plotWake(obs_wake, sim_data, output_folder, file_name, color_sim=color_sim, label_sim=label_sim)
+        plotWakeOverview(obs_wake, sim_data, output_folder, file_name, color_sim=color_sim, \
+            label_sim=label_sim)
+
+    elif getattr(obs_data, 'wake_profiles', None):
+        plotPredictedWake(obs_data, values, variables, fixed_values, output_folder, file_name, \
+            log_file_path=log_file_path, color_sim=color_sim, label_sim=label_sim)
 
 
 
@@ -2105,8 +2237,10 @@ def plotSummarySample(obs_data, values, variables, fixed_values, output_folder, 
 
     plots_folder = os.path.join(output_folder, 'fit_plots')
     label = name.capitalize()
+    fits_wake = 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA)
 
-    simulation_results = runSimulationDynesty(values, obs_data, variables, fixed_values)
+    simulation_results = runSimulationDynesty(values, obs_data, variables, fixed_values, \
+        compute_wake=fits_wake, all_wakes=fits_wake)
 
     if getattr(obs_data, 'usg_input', False):
         plotUSGSimulation(obs_data, simulation_results, plots_folder, "{:s}_{:s}".format(file_name, name), \
@@ -2117,6 +2251,11 @@ def plotSummarySample(obs_data, values, variables, fixed_values, output_folder, 
             "{:s}_{:s}".format(file_name, name), color, label)
         plotObsVsHeight(obs_data, simulation_results, plots_folder, \
             "{:s}_{:s}_height".format(file_name, name), color_sim=color, label_sim=label)
+
+    if fits_wake or getattr(obs_data, 'wake_profiles', None):
+        plotSolutionWake(obs_data, values, variables, fixed_values, plots_folder, \
+            "{:s}_{:s}".format(file_name, name), sim_data=(simulation_results if fits_wake else None), \
+            color_sim=color, label_sim=label)
 
     constructConstants(values, obs_data, variables, fixed_values, dir_path=plots_folder, \
         file_name="{:s}_sim_fit_dynesty_{:s}.json".format(file_name, name))
@@ -2732,17 +2871,17 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     # approx_modes = [approximate_mode_1d(samples_equal[:, d]) for d in range(ndim)]
     # approx_modes_all = [approximate_mode_1d(all_samples[:, d]) for d in range(ndim)]
 
-    # Plot the wake of the best fit with the noise of the best sample
+    # Plot the wake of the best fit, or compare with the measured wake if it was given but not fitted
     if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
-        obs_data.noise_wake = dict(fixed_values, **dict(zip(variables, best_guess)))['noise_wake']
-        plotWake(obs_data, runSimulationDynesty(best_guess, obs_data, variables, fixed_values, \
-            compute_wake=True, all_wakes=True), os.path.join(output_folder, 'fit_plots'), \
-            file_name + '_best_fit')
+        obs_data.noise_wake = resolveTiedValues(dict(fixed_values, \
+            **dict(zip(variables, best_guess))))['noise_wake']
 
-    # Compare the best fit with the measured wake if it was given but not fitted
-    elif getattr(obs_data, 'wake_profiles', None):
-        plotPredictedWake(obs_data, best_guess, variables, fixed_values, \
-            os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit', log_file_path=log_file)
+    if ('wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA)) \
+        or getattr(obs_data, 'wake_profiles', None):
+
+        plotSolutionWake(obs_data, best_guess, variables, fixed_values, \
+            os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit', color_sim='tab:red', \
+            label_sim='Best Fit', log_file_path=log_file)
 
     ### PLOTS and json files of the mode, the mean and the median ###
 

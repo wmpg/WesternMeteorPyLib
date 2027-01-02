@@ -17,7 +17,7 @@ import scipy.stats
 from wmpl.Dynesty import DynestyMetSim
 from wmpl.Dynesty.DynestyMetSim import autoSetupDynestyFiles, constructConstants, describeRunSettings, \
     jsonDefault, runSimulationDynesty
-from wmpl.Dynesty.Plots import plotWake
+from wmpl.Dynesty.Plots import plotSolutionWake, plotSummarySample, plotWake, plotWakeOverview
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA, FIT_DATA_NOISE, addWakeNoise, boundsMinMaxFlags
 from wmpl.Dynesty.Tests.test_DynestyGroundFrame import EXAMPLE_DIR, EXAMPLE_PICKLE, _observations
 from wmpl.Dynesty.Wake import WAKE_BACKGROUND_SIGMA, WAKE_COPY_FOLDER, WAKE_NOISE, WAKE_NOISE_RANGE, \
@@ -706,3 +706,127 @@ def testBestWakeNoise():
 
     wrong = makeConstants(erosion_coeff=3*const.erosion_coeff)
     assert bestWakeNoise(simulateWakes(wrong, profiles), profiles) > 2*noise_wake
+
+
+
+def testCopyWakeFilesEdgeCases(tmp_path):
+    """ Check that copyWakeFiles handles empty, array, and missing paths and returns the copied paths. """
+
+    assert copyWakeFiles(None, str(tmp_path)) == []
+    assert copyWakeFiles([], str(tmp_path)) == []
+    assert copyWakeFiles([str(tmp_path/'missing'/'wid_01_001.txt')], str(tmp_path)) == []
+
+    src_dir = tmp_path/'src'
+    src_dir.mkdir()
+    src_file = src_dir/'wid_01_004.txt'
+    src_file.write_text("# wid\n")
+
+    out_dir = tmp_path/'out'
+    out_dir.mkdir()
+    copied = copyWakeFiles(np.array([str(src_file)], dtype=str), str(out_dir))
+    assert copied == [str(out_dir/WAKE_COPY_FOLDER/'wid_01_004.txt')]
+    assert os.path.isfile(copied[0])
+
+    # Calling again with paths already inside the output folder returns them without duplicating
+    assert copyWakeFiles(copied, str(out_dir)) == copied
+
+
+
+def testMovedObsDataJsonWithWake(tmp_path):
+    """ Check that a moved obs_data JSON file with wake profiles can be loaded and plotted without the
+        original wake files.
+    """
+
+    pytest.importorskip('dynesty')
+
+    event_dir = tmp_path/'event'
+    event_dir.mkdir()
+    shutil.copy(os.path.join(EXAMPLE_DIR, EXAMPLE_PICKLE), str(event_dir))
+    with open(str(event_dir/EXAMPLE_PICKLE), 'rb') as f:
+        traj = pickle.load(f, encoding='latin1')
+
+    obs, = [obs for obs in traj.observations if obs.station_id.startswith('01T')]
+    _writeWake(event_dir/'event_mir', obs.elev_data, obs.azim_data)
+
+    DynestyMetSim.setupDirAndRunDynesty(str(event_dir/EXAMPLE_PICKLE), output_dir=str(tmp_path/'out'), \
+        prior=os.path.join(EXAMPLE_DIR, 'stony_meteoroid.prior'), only_plot=True, cores=1)
+    out_dir, = (tmp_path/'out').iterdir()
+    obs_json, = out_dir.glob('obs_data_*.json')
+
+    # Move only the JSON and prior to a new folder without the original wake files
+    moved_dir = tmp_path/'moved_json'
+    moved_dir.mkdir()
+    shutil.copy(str(obs_json), str(moved_dir))
+    shutil.copy(os.path.join(EXAMPLE_DIR, 'stony_meteoroid.prior'), str(moved_dir))
+    shutil.rmtree(str(event_dir))
+    shutil.rmtree(str(tmp_path/'out'))
+
+    DynestyMetSim.setupDirAndRunDynesty(str(moved_dir/obs_json.name), only_plot=True, cores=1)
+    assert len(list(moved_dir.glob('*_measured_wake.png'))) == 1
+
+
+
+def testShallowInputPicklePreferredOverOutputCopy(tmp_path):
+    """ Check that scanning a directory which already contains an output subfolder prefers the top-level
+        input pickle so the original wake folder is still found.
+    """
+
+    shutil.copy(os.path.join(EXAMPLE_DIR, EXAMPLE_PICKLE), str(tmp_path))
+    with open(str(tmp_path/EXAMPLE_PICKLE), 'rb') as f:
+        traj = pickle.load(f, encoding='latin1')
+
+    obs, = [obs for obs in traj.observations if obs.station_id.startswith('01T')]
+    _writeWake(tmp_path/'wake', obs.elev_data, obs.azim_data)
+
+    # Put a copy of the pickle in an existing output subfolder without wake_files
+    out_sub = tmp_path/'20191023_091225'
+    out_sub.mkdir()
+    shutil.copy(str(tmp_path/EXAMPLE_PICKLE), str(out_sub/EXAMPLE_PICKLE))
+
+    finder = autoSetupDynestyFiles(str(tmp_path), output_dir=str(tmp_path))
+    obs_data = finder.obsInstance(finder.base_names[0])
+    assert 'wake' in obs_data.available_data
+    assert len(obs_data.wake_profiles) == 3
+
+
+
+@pytest.mark.parametrize('fit_wake', [True, False])
+def testPosteriorSolutionWakePlots(tmp_path, fit_wake):
+    """ Check that separate grid and MetSim-style stacked wake plots are created in fit_plots for best-fit,
+        mode, mean, and median solutions, both when the wake is fitted and when it is only compared.
+    """
+
+    obs = _observations()
+    const = makeConstants(v_init=obs.v_init, zenith_angle=obs.zenith_angle, m_init=obs.m_init, \
+        erosion_height_start=float(np.max(obs.height_lum)), \
+        erosion_height_change=float(np.min(obs.height_lum)))
+    heights = np.linspace(float(np.max(obs.height_lum)) - 2000.0, float(np.min(obs.height_lum)) + 2000.0, 4)
+    length = np.arange(-190.0, 38.0, 1.5)
+    profiles = [WakeProfile('1', i, height, length, np.zeros(len(length)), NOISE_FLOOR, WAKE_PSF) \
+        for i, height in enumerate(heights)]
+    sim_ref = simulateWakes(const, profiles)
+    for profile, wakes in zip(profiles, matchWakes(profiles, sim_ref)):
+        sim_len, sim_lum = profile.simulatedProfile(wakes)
+        profile.intensity = 1e4*np.interp(length, sim_len, sim_lum/np.max(sim_lum)) + 50.0
+    obs.wake_profiles = profiles
+    obs.noise_wake = NOISE_WAKE
+    obs.fit_data = ('lum', 'lag', 'wake') if fit_wake else ('lum', 'lag')
+
+    variables = ['v_init', 'zenith_angle', 'm_init', 'erosion_height_start', 'erosion_coeff', \
+        'erosion_mass_min', 'erosion_mass_max']
+    values = [obs.v_init, obs.zenith_angle, obs.m_init, float(np.max(obs.height_lum)), 1e-7, 1e-10, 1e-8]
+    fixed_values = {'rho': 800.0, 'sigma': 3e-8, 'erosion_mass_index': 1.8}
+    if fit_wake:
+        variables.append('noise_wake')
+        values.append(NOISE_WAKE)
+
+    fit_plots = tmp_path/'fit_plots'
+    plotSolutionWake(obs, values, variables, fixed_values, str(fit_plots), 'event_best_fit', \
+        color_sim='tab:red', label_sim='Best Fit')
+
+    for name, color in (('mode', 'red'), ('mean', 'blue'), ('median', 'cornflowerblue')):
+        plotSummarySample(obs, values, variables, fixed_values, str(tmp_path), 'event', name, color)
+
+    for solution in ('best_fit', 'mode', 'mean', 'median'):
+        assert (fit_plots/'event_{:s}_wake.png'.format(solution)).is_file()
+        assert (fit_plots/'event_{:s}_wake_overview.png'.format(solution)).is_file()

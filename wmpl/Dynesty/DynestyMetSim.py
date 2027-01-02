@@ -60,7 +60,7 @@ from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, p
     _apply_log_flags_to_sample, _compute_sim_lag, _worker_simulate_and_interp, _quantiles_from_samples, \
     weightedHistogram, parameterSamples, _maybe_integrate_luminosity, _plot_distrib_weighted, \
     posteriorBandsVsHeightParallel, _plot_bands_obs_best, posteriorBandsTopkCheck, plotObsVsHeight, \
-    plotUSGLightCurve, plotUSGSimulation, plotWake, plotDynestyResults
+    plotUSGLightCurve, plotUSGSimulation, plotWake, plotWakeOverview, plotDynestyResults
 from wmpl.MetSim.MetSimErosion import Fragment
 from wmpl.Utils.AtmosphereDensity import addAtmosphereArguments, setAtmosphere
 from wmpl.Utils.OSTools import lockFileProcess, mkdirP, oneThreadPerProcess, unlockFileProcess
@@ -859,10 +859,15 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
     else:
         plotSimVsObsResiduals(obs_data, output_folder=out_folder, file_name=base_name)
 
-    # Show the measured wake and save its files with the run
-    if getattr(obs_data, 'wake_files', None):
+    # Save the wake files with the run and show the measured wake
+    wake_files = getattr(obs_data, 'wake_files', None)
+    if (wake_files is not None) and len(wake_files):
+        copied_wake_files = copyWakeFiles(wake_files, out_folder)
+        if copied_wake_files:
+            obs_data.wake_files = copied_wake_files
+
+    if getattr(obs_data, 'wake_profiles', None):
         plotWake(obs_data, None, out_folder, base_name + '_measured')
-        copyWakeFiles(obs_data.wake_files, out_folder)
 
     dynesty_file_in_output_path = os.path.join(out_folder,os.path.basename(dynesty_file))
     # copy the dynesty file to the output folder if not already there
@@ -931,7 +936,7 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
         dest_path = os.path.join(out_folder, new_base_name)
 
         # check if pickle_file and dest_path are the same
-        if pickle_file != dest_path:
+        if os.path.realpath(pickle_file) != os.path.realpath(dest_path):
             # Copy the file
             shutil.copy(pickle_file, dest_path)
             print(f"Copied {pickle_file} to {dest_path}")
@@ -1148,8 +1153,8 @@ class autoSetupDynestyFiles:
             print("No valid trajectory data found.")
             return []
 
-        # Sort by time
-        df = pd.DataFrame(data).sort_values('jdt_ref').reset_index(drop=True)
+        # Sort by time, keeping the order of equal timestamps
+        df = pd.DataFrame(data).sort_values('jdt_ref', kind='mergesort').reset_index(drop=True)
 
         # ---------------------------------------------
         # Cluster by checking consecutive files' times
@@ -1206,9 +1211,11 @@ class autoSetupDynestyFiles:
             files_with_all = [r for r in cluster_rows if r['stations'] == union_stations]
 
             if files_with_all:
-                # Keep only the FIRST file that has the entire station set
-                # If you prefer the last, do [-1] instead
-                chosen = files_with_all[0]  
+
+                # Prefer the shallowest path so an original input pickle is chosen before a copy in an output
+                #   subfolder
+                chosen = min(files_with_all, \
+                    key=lambda row: len(os.path.normpath(row['filename']).split(os.sep)))
                 cluster_filenames = [chosen['filename']]
             else:
                 # Otherwise, keep all unique station sets
@@ -1819,8 +1826,11 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
 
     # Master-only: do any setup that requires file I/O
     if (pool_MPI is None) or (pool_MPI.is_master()):
-        # e.g. check if dynesty_file exists, remove old logs, etc.
-        pass
+        wake_files = getattr(obs_data, 'wake_files', None)
+        if output_folder and (wake_files is not None) and len(wake_files):
+            copied_wake_files = copyWakeFiles(wake_files, output_folder)
+            if copied_wake_files:
+                obs_data.wake_files = copied_wake_files
 
     # Start or resume a run with nautilus
     if isNautilusFile(dynesty_file):
