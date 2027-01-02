@@ -637,13 +637,24 @@ def copyWakeFiles(wake_files, out_folder):
     Arguments:
         wake_files: [list of str] Paths to the files, which are all in the same folder.
         out_folder: [str] Path to the output folder.
+
+    Return:
+        [list of str] Paths to the wake files in the output folder, or an empty list if there are no existing
+            files to copy.
     """
+
+    if (wake_files is None) or (len(wake_files) == 0):
+        return []
+
+    wake_files = [str(file_path) for file_path in wake_files if os.path.isfile(str(file_path))]
+    if not wake_files:
+        return []
 
     # The files are found without a copy if they are already in the output folder
     wake_dir, out_dir = [os.path.join(os.path.realpath(folder), '') for folder in \
         (os.path.dirname(wake_files[0]), out_folder)]
     if wake_dir.startswith(out_dir):
-        return
+        return wake_files
 
     copy_folder = os.path.join(out_folder, WAKE_COPY_FOLDER)
     os.makedirs(copy_folder, exist_ok=True)
@@ -654,10 +665,14 @@ def copyWakeFiles(wake_files, out_folder):
         if os.path.basename(file_path) not in names:
             os.remove(file_path)
 
+    copied_files = []
     for file_path in wake_files:
         shutil.copy(file_path, copy_folder)
+        copied_files.append(os.path.join(copy_folder, os.path.basename(file_path)))
 
     print("Wake files copied to output folder:", copy_folder)
+
+    return copied_files
 
 
 
